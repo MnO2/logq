@@ -373,24 +373,25 @@ impl RecordStream for LimitStream {
     }
 }
 
+/// Row filter for WHERE and HAVING.
+///
+/// An AND tree is flattened into its conjuncts, which are evaluated in written order with
+/// exactly the semantics of `Formula::And` (and of the batch evaluator in
+/// `batch_predicate.rs`): a FALSE conjunct rejects the row and skips the rest, an UNKNOWN
+/// conjunct rejects the row but the remaining conjuncts are still evaluated, so an error they
+/// raise is reported; any error stops the query. The order is never changed at run time, so
+/// whether a query fails does not depend on timing. The Lean model proves this loop equal to
+/// evaluating the whole predicate (`Form.filterConj_flattenAnd` in `lean/Logq/Formula.lean`).
 pub struct FilterStream {
-    /// When the formula is an AND tree, we flatten it into conjuncts for
-    /// adaptive reordering. Otherwise this is empty and `formula` is used.
+    /// The conjuncts of an AND tree, left to right; empty for any other formula.
     conjuncts: Vec<Formula>,
-    /// Tracks (rows_in, rows_dropped, elapsed_ns) per conjunct for reordering.
-    conjunct_stats: Vec<(u64, u64, u64)>,
-    /// Row counter for periodic reordering.
-    rows_seen: u64,
-    /// Original formula, used when conjuncts is empty (non-AND formula).
+    /// The formula when it is not an AND tree.
     formula: Option<Formula>,
     variables: Variables,
     has_scope: bool,
     source: Box<dyn RecordStream>,
     registry: Arc<FunctionRegistry>,
 }
-
-/// Interval (in rows) between adaptive reorder checks.
-const REORDER_INTERVAL: u64 = 1024;
 
 impl FilterStream {
     pub fn new(
@@ -399,115 +400,48 @@ impl FilterStream {
         source: Box<dyn RecordStream>,
         registry: Arc<FunctionRegistry>,
     ) -> Self {
-        // Fold constant sub-expressions before execution
+        // Fold constant sub-expressions before execution, as the batch filter does.
         let formula = formula.fold_constants();
         let has_scope = !variables.is_empty();
-        // Try to flatten AND trees for adaptive reordering
-        if matches!(&formula, Formula::And(_, _)) {
-            let conjuncts = formula.flatten_and();
-            let n = conjuncts.len();
-            FilterStream {
-                conjuncts,
-                conjunct_stats: vec![(0, 0, 0); n],
-                rows_seen: 0,
-                formula: None,
-                variables,
-                has_scope,
-                source,
-                registry,
-            }
+        let (conjuncts, formula) = if matches!(&formula, Formula::And(_, _)) {
+            (formula.flatten_and(), None)
         } else {
-            FilterStream {
-                conjuncts: Vec::new(),
-                conjunct_stats: Vec::new(),
-                rows_seen: 0,
-                formula: Some(formula),
-                variables,
-                has_scope,
-                source,
-                registry,
-            }
+            (Vec::new(), Some(formula))
+        };
+        FilterStream {
+            conjuncts,
+            formula,
+            variables,
+            has_scope,
+            source,
+            registry,
         }
-    }
-
-    /// Reorder conjuncts so the cheapest, most selective predicate runs first.
-    fn maybe_reorder(&mut self) {
-        if self.conjuncts.len() < 2 {
-            return;
-        }
-        // Build (cost_per_drop, original_index) for sorting.
-        // cost_per_drop = elapsed_ns / max(rows_dropped, 1)
-        // Lower is better — cheap predicates that eliminate many rows go first.
-        let mut order: Vec<(u64, usize)> = self
-            .conjunct_stats
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, dropped, elapsed))| {
-                let cost = elapsed / dropped.max(1);
-                (cost, i)
-            })
-            .collect();
-        order.sort_unstable();
-
-        // Apply the permutation
-        let mut new_conjuncts = Vec::with_capacity(self.conjuncts.len());
-        let mut new_stats = Vec::with_capacity(self.conjuncts.len());
-        // Use a temporary placeholder to avoid borrow issues
-        let mut conjuncts = std::mem::take(&mut self.conjuncts);
-        let stats = std::mem::take(&mut self.conjunct_stats);
-
-        // Build index mapping: we need to extract in sorted order
-        // Since we can't index-move from a Vec without invalidating, use Option wrappers
-        let mut slots: Vec<Option<Formula>> = conjuncts.drain(..).map(Some).collect();
-        for &(_, idx) in &order {
-            new_conjuncts.push(slots[idx].take().unwrap());
-            new_stats.push(stats[idx]);
-        }
-        self.conjuncts = new_conjuncts;
-        self.conjunct_stats = new_stats;
     }
 }
 
 impl RecordStream for FilterStream {
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.source.next()? {
-            // Non-AND path: single formula evaluation
-            if self.conjuncts.is_empty() {
-                let formula = self.formula.as_ref().unwrap();
-                let predicate = if self.has_scope {
-                    formula.evaluate_in_scope(record.to_variables(), &self.variables, &self.registry)?
-                } else {
-                    formula.evaluate(record.to_variables(), &self.registry)?
-                };
-                if predicate == Some(true) {
-                    return Ok(Some(record));
-                }
-                continue;
-            }
-
-            // Adaptive AND path: evaluate conjuncts in order, tracking stats
-            self.rows_seen += 1;
-            if self.rows_seen % REORDER_INTERVAL == 0 {
-                self.maybe_reorder();
-            }
-
             let vars = record.to_variables();
             let scope = if self.has_scope { Some(&self.variables) } else { None };
-            let mut passed = true;
-            for (i, conjunct) in self.conjuncts.iter().enumerate() {
-                let start = std::time::Instant::now();
-                let result = conjunct.evaluate_impl(vars, scope, &self.registry)?;
-                let elapsed = start.elapsed().as_nanos() as u64;
-                let stats = &mut self.conjunct_stats[i];
-                stats.0 += 1; // rows_in
-                stats.2 += elapsed;
-                if result != Some(true) {
-                    stats.1 += 1; // rows_dropped
-                    passed = false;
-                    break;
+            let passed = match &self.formula {
+                Some(formula) => formula.evaluate_impl(vars, scope, &self.registry)? == Some(true),
+                None => {
+                    let mut passed = true;
+                    for conjunct in &self.conjuncts {
+                        match conjunct.evaluate_impl(vars, scope, &self.registry)? {
+                            Some(true) => {}
+                            Some(false) => {
+                                passed = false;
+                                break;
+                            }
+                            // UNKNOWN: the row is rejected, but `a AND b` still evaluates `b`.
+                            None => passed = false,
+                        }
+                    }
+                    passed
                 }
-            }
-
+            };
             if passed {
                 return Ok(Some(record));
             }

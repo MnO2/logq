@@ -610,13 +610,23 @@ pub fn run_with_memory_limit(
     let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
     let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
 
+    // A blocking operator can fail while it consumes its input during construction; render
+    // that row error exactly like one raised later by `next()`.
+    let creation_error = |error: execution::types::CreateStreamError| match error {
+        execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
+        error => AppError::CreateStream(error),
+    };
     if matches!(output_mode, OutputMode::Json | OutputMode::Ndjson) {
-        let stream = physical_plan.get_output_with_memory_limit(variables, registry, threads, max_memory)?;
+        let stream = physical_plan
+            .get_output_with_memory_limit(variables, registry, threads, max_memory)
+            .map_err(creation_error)?;
         let stdout = std::io::stdout();
         let writer = std::io::BufWriter::new(stdout.lock());
         return write_json_stream(writer, stream, matches!(output_mode, OutputMode::Json), query_str);
     }
-    let mut stream = physical_plan.get_with_memory_limit(variables, registry, threads, max_memory)?;
+    let mut stream = physical_plan
+        .get_with_memory_limit(variables, registry, threads, max_memory)
+        .map_err(creation_error)?;
 
     match output_mode {
         OutputMode::Table => {

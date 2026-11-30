@@ -7,7 +7,7 @@ use nom::{
     branch::alt,
     bytes::complete::{escaped, tag, tag_no_case},
     character::complete::{char, digit1, multispace0, multispace1, none_of, one_of, satisfy, space0, space1},
-    combinator::{cut, map, map_res, not, opt, recognize},
+    combinator::{cut, map, map_res, not, opt, recognize, success},
     error::{Error, ErrorKind, context},
     multi::{many0, many1, separated_list0},
     number::complete,
@@ -24,7 +24,7 @@ fn case_when_branch(i: &str) -> IResult<&str, (ast::Expression, ast::Expression)
         tuple((multispace0, tag_no_case("when"), space1)),
         expression,
         tuple((multispace0, tag_no_case("then"), space1)),
-        factor,
+        expression,
     ))(i)?;
 
     Ok((remaining_input, (condition, then_expr)))
@@ -36,10 +36,10 @@ fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::
         many1(case_when_branch),
         opt(delimited(
             tuple((multispace0, tag_no_case("else"), space1)),
-            factor,
+            expression,
             multispace0,
         )),
-        tag_no_case("end"),
+        preceded(multispace0, tag_no_case("end")),
     ))(i)?;
 
     Ok((
@@ -51,8 +51,9 @@ fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::
     ))
 }
 
+/// The text between double quotes; may be empty.
 fn double_quote_string_literal_interior(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
-    escaped(none_of("\""), '\\', one_of("\"n\\"))(i)
+    alt((escaped(none_of("\""), '\\', one_of("\"n\\")), success("")))(i)
 }
 
 fn double_quote_string_literal(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
@@ -68,8 +69,9 @@ fn double_quote_string_literal(i: &str) -> IResult<&str, ast::Value, nom::error:
     )(i)
 }
 
+/// The text between single quotes; may be empty.
 fn single_quote_string_literal_interior(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
-    escaped(none_of("'"), '\\', one_of("\"n\\"))(i)
+    alt((escaped(none_of("'"), '\\', one_of("\"n\\")), success("")))(i)
 }
 
 fn single_quote_string_literal(i: &str) -> IResult<&str, String, nom::error::Error<&str>> {
@@ -208,12 +210,14 @@ fn missing_literal(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>
     Ok((i, ast::Value::Missing))
 }
 
+/// A literal. PartiQL string literals are single-quoted; logq also accepts double quotes.
 fn value(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
     alt((
         integral,
         float,
         boolean,
         double_quote_string_literal,
+        map(single_quote_string_literal, ast::Value::StringLiteral),
         null_literal,
         missing_literal,
     ))(i)
@@ -286,19 +290,6 @@ fn factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
             map(select_column_reference, ast::Expression::Column),
         )),
         space0,
-    )(i)
-}
-
-fn expression_term_opt_not(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    map(
-        pair(opt(tuple((space1, tag_no_case("not"), space1))), factor),
-        |(opt_not, factor)| {
-            if opt_not.is_some() {
-                ast::Expression::UnaryOperator(ast::UnaryOperator::Not, Box::new(factor))
-            } else {
-                factor
-            }
-        },
     )(i)
 }
 
@@ -712,8 +703,21 @@ fn parse_expression_atom(i: &str) -> IResult<&str, ast::Expression, nom::error::
             map(case_when_expression, ast::Expression::CaseWhenExpression),
         ),
         cast_expression,
-        expression_term_opt_not,
+        factor,
     ))(i)
+}
+
+/// The precedence at which a prefix `NOT` takes its operand: above AND and OR, at the level of
+/// `=`, so that `NOT a = b` is `NOT (a = b)` and `NOT a AND b` is `(NOT a) AND b`, as in SQL.
+const NOT_PRECEDENCE: u32 = 3;
+
+/// The keyword `NOT` as a prefix operator (not the `NOT` of `NOT LIKE`, `NOT IN`, `NOT BETWEEN`
+/// or `IS NOT`, which follow an operand and are parsed as postfix forms).
+fn prefix_not(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
+    map(
+        preceded(multispace0, terminated(tag_no_case("not"), literal_boundary)),
+        |_| (),
+    )(i)
 }
 
 fn parse_expression_op(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
@@ -883,11 +887,20 @@ fn parse_expression_at_precedence<'a>(
     current_precedence: u32,
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
-    let (i1, expr) = parse_expression_atom(i0)?;
-    let (i1, expr) = parse_postfix_is(i1, expr)?;
-    let (i1, expr) = parse_postfix_like(i1, expr)?;
-    let (i1, expr) = parse_postfix_in(i1, expr)?;
-    let (mut i1, mut expr) = parse_postfix_between(i1, expr)?;
+    let (mut i1, mut expr) = if let Ok((rest, ())) = prefix_not(i0) {
+        let (rest, operand) =
+            parse_expression_at_precedence(rest, NOT_PRECEDENCE.max(current_precedence), precedence_table)?;
+        (
+            rest,
+            ast::Expression::UnaryOperator(ast::UnaryOperator::Not, Box::new(operand)),
+        )
+    } else {
+        let (i1, expr) = parse_expression_atom(i0)?;
+        let (i1, expr) = parse_postfix_is(i1, expr)?;
+        let (i1, expr) = parse_postfix_like(i1, expr)?;
+        let (i1, expr) = parse_postfix_in(i1, expr)?;
+        parse_postfix_between(i1, expr)?
+    };
     while let Ok((i2, op)) = preceded(multispace0, parse_expression_op)(i1) {
         let (op_precedence, op_left_associative) = match precedence_table.get(op) {
             Some(&v) => v,

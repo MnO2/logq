@@ -42,8 +42,10 @@ pub enum CreateStreamError {
     Io,
     #[error("Reader Error")]
     Reader,
-    #[error("Stream Error")]
-    Stream,
+    /// A row error raised while a blocking operator (sort, top-N, grouping) consumed its input
+    /// during stream construction; it keeps the original error for the diagnostic.
+    #[error("{0}")]
+    Stream(Box<StreamError>),
     #[error("query exceeded memory budget (--max-memory)")]
     MemoryBudgetExceeded,
 }
@@ -64,7 +66,7 @@ impl From<StreamError> for CreateStreamError {
     fn from(error: StreamError) -> CreateStreamError {
         match error {
             StreamError::MemoryBudgetExceeded => CreateStreamError::MemoryBudgetExceeded,
-            _ => CreateStreamError::Stream,
+            error => CreateStreamError::Stream(Box::new(error)),
         }
     }
 }
@@ -293,53 +295,46 @@ pub enum Relation {
     LessEqual,
 }
 
+/// The order of two non-absent values under `<`, `<=`, `>`, `>=`: numbers compare exactly
+/// across Int and Float (both convert to f64 without rounding, as in ORDER BY), strings by
+/// bytes, timestamps by instant; any other pair is a type mismatch. `OrderedFloat` puts NaN
+/// above every number. The Lean model proves this order transitive and equal to the ORDER BY
+/// order on numbers (`compareRel_eq_sortCmp` in `lean/Logq/Value.lean`); rounding the integer
+/// to f32 first, as earlier versions did, is not transitive (`compareOld_not_transitive`).
+fn ordered_cmp(left: &Value, right: &Value) -> ExpressionResult<std::cmp::Ordering> {
+    match (left, right) {
+        (Value::Int(l), Value::Int(r)) => Ok(l.cmp(r)),
+        (Value::Float(l), Value::Float(r)) => Ok(l.cmp(r)),
+        (Value::Int(l), Value::Float(r)) => {
+            Ok(OrderedFloat(f64::from(*l)).cmp(&OrderedFloat(f64::from(r.into_inner()))))
+        }
+        (Value::Float(l), Value::Int(r)) => {
+            Ok(OrderedFloat(f64::from(l.into_inner())).cmp(&OrderedFloat(f64::from(*r))))
+        }
+        (Value::String(l), Value::String(r)) => Ok(l.cmp(r)),
+        (Value::DateTime(l), Value::DateTime(r)) => Ok(l.cmp(r)),
+        _ => Err(ExpressionError::TypeMismatch),
+    }
+}
+
 impl Relation {
     /// Compare two Values by reference. Avoids cloning when values are
     /// already available as references (e.g., from LinkedHashMap::get).
+    ///
+    /// NULL or MISSING on either side is UNKNOWN; `=` and `!=` are `Value` equality (an Int
+    /// never equals a Float); the ordered relations use [`ordered_cmp`].
     pub(crate) fn compare_ref(&self, left: &Value, right: &Value) -> ExpressionResult<Option<bool>> {
         if matches!(left, Value::Null | Value::Missing) || matches!(right, Value::Null | Value::Missing) {
             return Ok(None);
         }
-        match self {
-            Relation::Equal => Ok(Some(left == right)),
-            Relation::NotEqual => Ok(Some(left != right)),
-            Relation::GreaterEqual => match (left, right) {
-                (Value::Int(l), Value::Int(r)) => Ok(Some(l >= r)),
-                (Value::Float(l), Value::Float(r)) => Ok(Some(l >= r)),
-                (Value::Int(l), Value::Float(r)) => Ok(Some(OrderedFloat::from(*l as f32) >= *r)),
-                (Value::Float(l), Value::Int(r)) => Ok(Some(*l >= OrderedFloat::from(*r as f32))),
-                (Value::String(l), Value::String(r)) => Ok(Some(l >= r)),
-                (Value::DateTime(l), Value::DateTime(r)) => Ok(Some(l >= r)),
-                _ => Err(ExpressionError::TypeMismatch),
-            },
-            Relation::LessEqual => match (left, right) {
-                (Value::Int(l), Value::Int(r)) => Ok(Some(l <= r)),
-                (Value::Float(l), Value::Float(r)) => Ok(Some(l <= r)),
-                (Value::Int(l), Value::Float(r)) => Ok(Some(OrderedFloat::from(*l as f32) <= *r)),
-                (Value::Float(l), Value::Int(r)) => Ok(Some(*l <= OrderedFloat::from(*r as f32))),
-                (Value::String(l), Value::String(r)) => Ok(Some(l <= r)),
-                (Value::DateTime(l), Value::DateTime(r)) => Ok(Some(l <= r)),
-                _ => Err(ExpressionError::TypeMismatch),
-            },
-            Relation::MoreThan => match (left, right) {
-                (Value::Int(l), Value::Int(r)) => Ok(Some(l > r)),
-                (Value::Float(l), Value::Float(r)) => Ok(Some(l > r)),
-                (Value::Int(l), Value::Float(r)) => Ok(Some(OrderedFloat::from(*l as f32) > *r)),
-                (Value::Float(l), Value::Int(r)) => Ok(Some(*l > OrderedFloat::from(*r as f32))),
-                (Value::String(l), Value::String(r)) => Ok(Some(l > r)),
-                (Value::DateTime(l), Value::DateTime(r)) => Ok(Some(l > r)),
-                _ => Err(ExpressionError::TypeMismatch),
-            },
-            Relation::LessThan => match (left, right) {
-                (Value::Int(l), Value::Int(r)) => Ok(Some(l < r)),
-                (Value::Float(l), Value::Float(r)) => Ok(Some(l < r)),
-                (Value::Int(l), Value::Float(r)) => Ok(Some(OrderedFloat::from(*l as f32) < *r)),
-                (Value::Float(l), Value::Int(r)) => Ok(Some(*l < OrderedFloat::from(*r as f32))),
-                (Value::String(l), Value::String(r)) => Ok(Some(l < r)),
-                (Value::DateTime(l), Value::DateTime(r)) => Ok(Some(l < r)),
-                _ => Err(ExpressionError::TypeMismatch),
-            },
-        }
+        Ok(Some(match self {
+            Relation::Equal => left == right,
+            Relation::NotEqual => left != right,
+            Relation::GreaterEqual => ordered_cmp(left, right)?.is_ge(),
+            Relation::LessEqual => ordered_cmp(left, right)?.is_le(),
+            Relation::MoreThan => ordered_cmp(left, right)?.is_gt(),
+            Relation::LessThan => ordered_cmp(left, right)?.is_lt(),
+        }))
     }
 
     #[cfg(test)]
@@ -393,8 +388,12 @@ pub enum Formula {
     NotIn(Box<Expression>, Vec<Expression>),
 }
 
+/// Translate a LIKE pattern into an anchored regex: `%` matches any sequence of characters and
+/// `_` exactly one, including line breaks (`(?s)`); every other character matches itself.
+/// `lean/Logq/Like.lean` models this text character by character and proves that the regex
+/// matches exactly the SQL LIKE semantics (`regex_dotAll_iff`, `readRegex_likePatternToRegex`).
 pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
-    let mut regex = String::from("^");
+    let mut regex = String::from("(?s)^");
     for ch in pattern.chars() {
         match ch {
             '%' => regex.push_str(".*"),
@@ -1665,7 +1664,11 @@ impl Node {
                                     memory: &memory,
                                 },
                             )
-                            .unwrap_or(Err(CreateStreamError::Stream))
+                            .unwrap_or_else(|| {
+                                Err(CreateStreamError::Stream(Box::new(StreamError::General(
+                                    "a JSON shard cannot be read by the batch scanner".into(),
+                                ))))
+                            })
                             .map(Some)
                             .map_err(StreamError::from)
                         });
@@ -2204,6 +2207,11 @@ impl Node {
                 if let Node::OrderBy(column_names, orderings, order_source) = source.as_ref() {
                     let mut record_stream =
                         order_source.get_with_context(variables, registry, threads, memory.clone(), required_roots)?;
+                    if *row_count == 0 {
+                        // No row is needed, so none is read or evaluated, as on every other
+                        // LIMIT 0 path (row LimitStream, batch limit operator).
+                        return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
+                    }
                     let mut top_n = super::prefix_sort::BoundedTopN::new_with_memory_tracker(
                         *row_count as usize,
                         column_names.clone(),
@@ -4300,14 +4308,14 @@ mod tests {
 
     #[test]
     fn test_like_pattern_to_regex() {
-        assert_eq!(like_pattern_to_regex("%"), "^.*$");
-        assert_eq!(like_pattern_to_regex("_"), "^.$");
-        assert_eq!(like_pattern_to_regex("%foo%"), "^.*foo.*$");
-        assert_eq!(like_pattern_to_regex("foo_bar"), "^foo.bar$");
-        assert_eq!(like_pattern_to_regex("hello"), "^hello$");
+        assert_eq!(like_pattern_to_regex("%"), "(?s)^.*$");
+        assert_eq!(like_pattern_to_regex("_"), "(?s)^.$");
+        assert_eq!(like_pattern_to_regex("%foo%"), "(?s)^.*foo.*$");
+        assert_eq!(like_pattern_to_regex("foo_bar"), "(?s)^foo.bar$");
+        assert_eq!(like_pattern_to_regex("hello"), "(?s)^hello$");
         // Regex special chars should be escaped
-        assert_eq!(like_pattern_to_regex("a.b"), "^a\\.b$");
-        assert_eq!(like_pattern_to_regex("a+b"), "^a\\+b$");
+        assert_eq!(like_pattern_to_regex("a.b"), "(?s)^a\\.b$");
+        assert_eq!(like_pattern_to_regex("a+b"), "(?s)^a\\+b$");
     }
 
     #[test]

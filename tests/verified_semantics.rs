@@ -1,0 +1,237 @@
+//! Regression tests for the behaviour that the Lean model (`lean/`) pins down.
+//!
+//! Each test names the Lean theorem that states the property for every input; the test checks
+//! the Rust engine on the row (stdin), batch (file, one thread) and parallel (file, four
+//! threads) pipelines. `docs/verification.md` describes how the model was used to find these
+//! cases.
+
+use std::process::{Command, Output, Stdio};
+
+/// Run `sql` over a JSONL table on one pipeline: `row` reads stdin (the row reader), otherwise
+/// the table is a file read with `threads` workers.
+fn query(input: &str, sql: &str, threads: usize, row: bool) -> Output {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.jsonl");
+    std::fs::write(&path, input).unwrap();
+    let source = if row {
+        "stdin".into()
+    } else {
+        path.display().to_string()
+    };
+    Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            &threads.to_string(),
+            "--table",
+        ])
+        .arg(format!("it:jsonl={source}"))
+        .arg(sql)
+        .stdin(if row {
+            Stdio::from(std::fs::File::open(&path).unwrap())
+        } else {
+            Stdio::null()
+        })
+        .output()
+        .unwrap()
+}
+
+/// The three pipelines.
+const PIPELINES: [(usize, bool, &str); 3] = [(1, true, "row"), (1, false, "batch"), (4, false, "parallel")];
+
+/// Every pipeline returns `expected` (compact JSON).
+fn assert_all(input: &str, sql: &str, expected: &str) {
+    for (threads, row, name) in PIPELINES {
+        let output = query(input, sql, threads, row);
+        assert!(
+            output.status.success(),
+            "{name}: `{sql}` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected,
+            "{name}: `{sql}`"
+        );
+    }
+}
+
+/// Every pipeline fails with an error message containing `message`.
+fn assert_all_fail(input: &str, sql: &str, message: &str) {
+    for (threads, row, name) in PIPELINES {
+        let output = query(input, sql, threads, row);
+        assert!(!output.status.success(), "{name}: `{sql}` unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{name}: `{sql}`: {stderr}");
+    }
+}
+
+/// `Form.filterConj_flattenAnd`: an UNKNOWN conjunct rejects the row but does not skip the
+/// conjuncts after it, so their errors are reported exactly as by the batch evaluator. The
+/// row filter used to stop at the first non-TRUE conjunct (`filterConjOld_hides_error`) and
+/// reordered conjuncts by measured cost, so stdin queries could succeed where file queries
+/// failed.
+#[test]
+fn unknown_conjunct_does_not_hide_a_later_error() {
+    let input = "{\"a\": null, \"s\": \"bad\"}\n{\"a\": 5, \"s\": \"7\"}\n";
+    assert_all_fail(
+        input,
+        "select s from it where a > 1 and cast(s as int) > 0",
+        "Type Mismatch",
+    );
+    // A FALSE conjunct still short-circuits: the cast is never evaluated for the first row.
+    assert_all(
+        "{\"a\": 0, \"s\": \"bad\"}\n{\"a\": 5, \"s\": \"7\"}\n",
+        "select s from it where a > 1 and cast(s as int) > 0",
+        "[{\"s\":\"7\"}]",
+    );
+    // Nested and reordered spellings of the same conjunction agree on every pipeline.
+    for sql in [
+        "select s from it where (a > 1 and a < 9) and cast(s as int) > 0",
+        "select s from it where a > 1 and (a < 9 and cast(s as int) > 0)",
+    ] {
+        assert_all_fail(input, sql, "Type Mismatch");
+    }
+}
+
+/// `Like.regex_dotAll_iff`: `%` and `_` match any character, including a line break.
+#[test]
+fn like_wildcards_match_line_breaks() {
+    let input =
+        "{\"n\": 1, \"m\": \"first line\\nerror here\"}\n{\"n\": 2, \"m\": \"a\\nb\"}\n{\"n\": 3, \"m\": \"error\"}\n";
+    assert_all(
+        input,
+        "select n from it where m like \"%error%\"",
+        "[{\"n\":1},{\"n\":3}]",
+    );
+    assert_all(input, "select n from it where m like \"a_b\"", "[{\"n\":2}]");
+    assert_all(
+        input,
+        "select n from it where m like \"%\"",
+        "[{\"n\":1},{\"n\":2},{\"n\":3}]",
+    );
+    assert_all(input, "select n from it where m not like \"%error%\"", "[{\"n\":2}]");
+}
+
+/// PartiQL string literals are single-quoted; logq also keeps accepting double quotes.
+#[test]
+fn single_quoted_strings_are_string_literals() {
+    let input = "{\"n\": 1, \"s\": \"x\"}\n{\"n\": 2, \"s\": \"Chrome/1\"}\n{\"n\": 3, \"s\": \"y\"}\n";
+    assert_all(input, "select n from it where s = 'x'", "[{\"n\":1}]");
+    assert_all(input, "select n from it where s like '%Chrome%'", "[{\"n\":2}]");
+    assert_all(input, "select n from it where s in ('x', 'y')", "[{\"n\":1},{\"n\":3}]");
+    assert_all(input, "select 'tag' as t from it where n = 1", "[{\"t\":\"tag\"}]");
+    assert_all(input, "select n from it where s = \"x\"", "[{\"n\":1}]");
+}
+
+/// The README examples use single-quoted literals on the bundled ELB sample.
+#[test]
+fn readme_single_quoted_examples_parse() {
+    let table = format!("it:elb={}/data/AWSELB.log", env!("CARGO_MANIFEST_DIR"));
+    for sql in [
+        "select * from it where elb_status_code = '500' and sent_bytes > 1000",
+        "select * from it where user_agent like '%Chrome%'",
+        "select * from it where elb_status_code in ('500', '502', '503')",
+        "select time_bucket('5m', timestamp) as t, sum(sent_bytes) as s from it group by time_bucket('5m', timestamp) as t",
+        "select case when elb_status_code = '200' then 'ok' when elb_status_code = '500' then 'error' else 'other' end as status from it",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", sql, "--table", &table, "--output", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "`{sql}`: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// `Value.compareOld_not_transitive`, `Value.compareRel_eq_sortCmp`: ordered comparisons
+/// between an Int and a Float are exact, so WHERE agrees with ORDER BY, MIN and MAX.
+/// 16777217 = 2^24 + 1 is the first integer an f32 cannot represent.
+#[test]
+fn mixed_integer_float_comparisons_are_exact() {
+    let input = "{\"i\": 16777217, \"f\": 16777216.0}\n{\"i\": 16777216, \"f\": 16777216.0}\n";
+    assert_all(input, "select i from it where i > f", "[{\"i\":16777217}]");
+    assert_all(input, "select i from it where f < i", "[{\"i\":16777217}]");
+    assert_all(input, "select i from it where i > 16777216.0", "[{\"i\":16777217}]");
+    assert_all(input, "select i from it where i >= f and i <= f", "[{\"i\":16777216}]");
+    assert_all(
+        input,
+        "select i from it where 16777217 > 16777216.0",
+        "[{\"i\":16777217},{\"i\":16777216}]",
+    );
+    assert_all(
+        "{\"v\": 16777216.0}\n{\"v\": 16777217}\n",
+        "select max(v) as m from it",
+        "[{\"m\":16777217}]",
+    );
+}
+
+/// SQL precedence: NOT binds looser than comparisons and tighter than AND, so `NOT s = 'a'` is
+/// `NOT (s = 'a')`. It used to parse as `(NOT s) = 'a'`, which silently returned no rows, and
+/// `NOT x > 1` failed with a type mismatch. NOT is also accepted inside parentheses and in
+/// SELECT, where it used to be a syntax error.
+#[test]
+fn not_binds_looser_than_comparisons() {
+    let input = "{\"x\": 2, \"s\": \"a\", \"b\": true}\n{\"x\": 0, \"s\": \"b\", \"b\": false}\n";
+    assert_all(input, "select x from it where not s = 'a'", "[{\"x\":0}]");
+    assert_all(input, "select x from it where not x > 1", "[{\"x\":0}]");
+    assert_all(input, "select x from it where not b and x > 1", "[]");
+    assert_all(input, "select x from it where (not b)", "[{\"x\":0}]");
+    assert_all(input, "select x from it where x < 1 and (not b)", "[{\"x\":0}]");
+    assert_all(input, "select x from it where not not b", "[{\"x\":2}]");
+    assert_all(input, "select not b as nb from it", "[{\"nb\":false},{\"nb\":true}]");
+    assert_all(input, "select x from it where not x is null", "[{\"x\":2},{\"x\":0}]");
+}
+
+/// `''` and `""` are the empty string.
+#[test]
+fn empty_string_literals_parse() {
+    let input = "{\"s\": \"\"}\n{\"s\": \"a\"}\n";
+    assert_all(input, "select s from it where s = ''", "[{\"s\":\"\"}]");
+    assert_all(input, "select s from it where s = \"\"", "[{\"s\":\"\"}]");
+    assert_all(input, "select s from it where s like ''", "[{\"s\":\"\"}]");
+    assert_all(input, "select '' as e from it where s = 'a'", "[{\"e\":\"\"}]");
+}
+
+/// CASE branches take any expression, including arithmetic and a nested CASE.
+#[test]
+fn case_branches_accept_expressions() {
+    let input = "{\"x\": 2}\n{\"x\": null}\n";
+    assert_all(
+        input,
+        "select case when x > 1 then x + 1 else 0 end as c from it",
+        "[{\"c\":3},{\"c\":0}]",
+    );
+    assert_all(
+        input,
+        "select case when x is null then case when true then 7 end else x * 10 end as c from it",
+        "[{\"c\":20},{\"c\":7}]",
+    );
+}
+
+/// `LIMIT 0` needs no input row, so no row is evaluated and no row error is reported, whatever
+/// the query shape (`Logq.runQuery`). Row-path `ORDER BY … LIMIT 0` used to sort, and
+/// therefore evaluate, the whole input first.
+#[test]
+fn limit_zero_evaluates_nothing() {
+    let input = "{\"x\": 1, \"s\": \"a\"}\n{\"x\": 2, \"s\": \"bad\"}\n";
+    for sql in [
+        "select cast(s as int) as c from it limit 0",
+        "select cast(s as int) as c from it order by c asc limit 0",
+        "select distinct cast(s as int) as c from it limit 0",
+        "select x, sum(cast(s as int)) as t from it group by x order by x asc limit 0",
+        "select sum(cast(s as int)) as t from it limit 0",
+    ] {
+        assert_all(input, sql, "[]");
+    }
+    assert_all_fail(
+        input,
+        "select cast(s as int) as c from it order by c asc limit 1",
+        "Type Mismatch",
+    );
+}
