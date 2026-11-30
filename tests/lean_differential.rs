@@ -1,0 +1,1023 @@
+//! Differential test against the Lean reference interpreter.
+//!
+//! The theorems in `lean/Logq` are about a model of logq's semantics, not about this crate's
+//! code. This test ties the two together. It generates random JSONL tables with NULL, MISSING,
+//! mixed numeric types, strings with line breaks and wildcards, and random queries over them
+//! (projections, WHERE with three-valued logic, CASE, COALESCE, NULLIF, CAST, arithmetic,
+//! LIKE, IN, BETWEEN, DISTINCT, GROUP BY with COUNT/SUM/AVG/MIN/MAX, ORDER BY, LIMIT). Every
+//! query runs through `logq-model` — the Lean interpreter compiled to a native executable,
+//! evaluating the very definitions the theorems are about — and through the logq CLI on three
+//! pipelines:
+//!
+//! * row: the table is piped through stdin (the row reader and row operators);
+//! * batch: the table is one file read with one thread (typed batches, bitmap predicates);
+//! * parallel: the table is split into shards read with four threads (worker-local scans and
+//!   partial aggregation merged in task order).
+//!
+//! All three must return the model's answer: the same rows in the same order (or the same
+//! multiset where SQL leaves the order open), or an error when the model reports one.
+//!
+//! Build the model first:
+//!
+//! ```text
+//! (cd lean && lake build)
+//! cargo test --test lean_differential -- --nocapture
+//! ```
+//!
+//! If the executable is missing, the test is skipped (it passes with a notice) unless
+//! `LOGQ_REQUIRE_LEAN_MODEL=1` is set. `LOGQ_LEAN_MODEL` may point to the executable,
+//! `LOGQ_DIFF_SCENARIOS` sets the number of random tables (default 48, twelve queries each)
+//! and `LOGQ_DIFF_SEED` the first seed.
+
+use serde_json::Value as Json;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn model_path() -> Option<PathBuf> {
+    let path = match std::env::var_os("LOGQ_LEAN_MODEL") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean/.lake/build/bin/logq-model"),
+    };
+    if path.is_file() {
+        return Some(path);
+    }
+    if std::env::var_os("LOGQ_REQUIRE_LEAN_MODEL").is_some() {
+        panic!("Lean model executable not found at {}", path.display());
+    }
+    eprintln!(
+        "SKIPPED: Lean model executable not found at {} (run `lake build` in lean/)",
+        path.display()
+    );
+    None
+}
+
+/// SplitMix64: small, fast, and reproducible across platforms.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `0..n` for `0 < n < 2^32`.
+    fn below(&mut self, n: usize) -> usize {
+        (((self.next() >> 32) * n as u64) >> 32) as usize
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())].clone()
+    }
+}
+
+/// A runtime value of the fragment. `Missing` is an absent field.
+#[derive(Clone, Debug, PartialEq)]
+enum V {
+    Int(i32),
+    Float(f32),
+    Bool(bool),
+    Str(String),
+    Null,
+    Missing,
+}
+
+const NICE_FLOATS: [f32; 14] = [
+    0.0, -0.0, 0.5, 1.0, 1.5, -2.25, 3.0, 7.0, 0.125, -8.5, 16777216.0, 1024.75, 0.1, 2.5e-3,
+];
+const BIG_INTS: [i32; 6] = [
+    16_777_216,
+    16_777_217,
+    -16_777_217,
+    2_147_483_647,
+    -2_147_483_648,
+    1_000_000,
+];
+const STRINGS: [&str; 12] = [
+    "",
+    "a",
+    "ab",
+    "abc",
+    "a\nb",
+    "error",
+    "first line\nerror here",
+    "%",
+    "_x",
+    "é",
+    "日本",
+    "Chrome/1",
+];
+const PATTERNS: [&str; 12] = [
+    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%",
+];
+
+impl V {
+    /// The JSON text logq reads back as exactly this value.
+    fn json(&self) -> String {
+        match self {
+            V::Int(i) => i.to_string(),
+            V::Float(f) => {
+                let text = format!("{f:?}");
+                assert_eq!((text.parse::<f64>().unwrap() as f32).to_bits(), f.to_bits());
+                text
+            }
+            V::Bool(b) => b.to_string(),
+            V::Str(s) => serde_json::to_string(s).unwrap(),
+            V::Null => "null".into(),
+            V::Missing => unreachable!("MISSING is an absent field"),
+        }
+    }
+
+    /// The model's S-expression for this value.
+    fn model(&self) -> String {
+        match self {
+            V::Int(i) => format!("(i {i})"),
+            V::Float(f) => format!("(f {:08x})", f.to_bits()),
+            V::Bool(b) => format!("(b {})", u8::from(*b)),
+            V::Str(s) if s.is_empty() => "(s)".into(),
+            V::Str(s) => {
+                let mut out = String::from("(s ");
+                for byte in s.as_bytes() {
+                    write!(out, "{byte:02x}").unwrap();
+                }
+                out.push(')');
+                out
+            }
+            V::Null => "null".into(),
+            V::Missing => "missing".into(),
+        }
+    }
+
+    /// A SQL literal for this value. Strings never contain quotes or backslashes here.
+    fn sql(&self, rng: &mut Rng) -> String {
+        match self {
+            V::Int(i) if *i < 0 => format!("({i})"),
+            V::Int(i) => i.to_string(),
+            V::Float(f) if f.is_sign_negative() => format!("({f:?})"),
+            V::Float(f) => format!("{f:?}"),
+            V::Bool(b) => b.to_string(),
+            V::Str(s) if rng.chance(50) => format!("'{s}'"),
+            V::Str(s) => format!("\"{s}\""),
+            V::Null => "null".into(),
+            V::Missing => "missing".into(),
+        }
+    }
+}
+
+/// Scalar expressions.
+#[derive(Clone, Debug)]
+enum E {
+    Col(&'static str),
+    Lit(V),
+    Arith(&'static str, Box<E>, Box<E>),
+    Case(Vec<(C, E)>, Option<Box<E>>),
+    Coalesce(Vec<E>),
+    Nullif(Box<E>, Box<E>),
+    Cast(Box<E>, &'static str),
+    Logic(Box<C>),
+}
+
+/// Predicates.
+#[derive(Clone, Debug)]
+enum C {
+    Const(bool),
+    Cmp(&'static str, E, E),
+    IsNull(E, bool),
+    IsMissing(E, bool),
+    Like(E, String, bool),
+    In(E, Vec<E>, bool),
+    Truthy(E),
+    Between(E, E, E, bool),
+    And(Box<C>, Box<C>),
+    Or(Box<C>, Box<C>),
+    Not(Box<C>),
+}
+
+const RELS: [(&str, &str); 6] = [
+    ("=", "eq"),
+    ("!=", "ne"),
+    ("<", "lt"),
+    ("<=", "le"),
+    (">", "gt"),
+    (">=", "ge"),
+];
+
+fn rel_model(sql: &str) -> &'static str {
+    RELS.iter().find(|(s, _)| *s == sql).unwrap().1
+}
+
+impl E {
+    fn sql(&self, rng: &mut Rng) -> String {
+        match self {
+            E::Col(name) => (*name).into(),
+            E::Lit(v) => v.sql(rng),
+            E::Arith(op, a, b) => format!("({} {op} {})", a.sql(rng), b.sql(rng)),
+            E::Case(branches, otherwise) => {
+                let mut out = String::from("case");
+                for (c, e) in branches {
+                    write!(out, " when {} then {}", c.sql(rng), e.sql(rng)).unwrap();
+                }
+                if let Some(e) = otherwise {
+                    write!(out, " else {}", e.sql(rng)).unwrap();
+                }
+                out.push_str(" end");
+                out
+            }
+            E::Coalesce(args) => {
+                let args: Vec<_> = args.iter().map(|e| e.sql(rng)).collect();
+                format!("coalesce({})", args.join(", "))
+            }
+            E::Nullif(a, b) => format!("nullif({}, {})", a.sql(rng), b.sql(rng)),
+            E::Cast(e, t) => format!("cast({} as {t})", e.sql(rng)),
+            E::Logic(c) => c.sql(rng),
+        }
+    }
+
+    fn model(&self) -> String {
+        match self {
+            E::Col(name) => format!("(col {name})"),
+            E::Lit(v) => format!("(lit {})", v.model()),
+            E::Arith(op, a, b) => format!("({op} {} {})", a.model(), b.model()),
+            E::Case(branches, otherwise) => {
+                let mut out = String::from("(case");
+                for (c, e) in branches {
+                    write!(out, " (when {} {})", c.model(), e.model()).unwrap();
+                }
+                if let Some(e) = otherwise {
+                    write!(out, " (else {})", e.model()).unwrap();
+                }
+                out.push(')');
+                out
+            }
+            E::Coalesce(args) => {
+                let args: Vec<_> = args.iter().map(E::model).collect();
+                format!("(coalesce {})", args.join(" "))
+            }
+            E::Nullif(a, b) => format!("(nullif {} {})", a.model(), b.model()),
+            E::Cast(e, t) => format!("(cast {} {t})", e.model()),
+            E::Logic(c) => format!("(logic {})", c.model()),
+        }
+    }
+}
+
+impl C {
+    fn sql(&self, rng: &mut Rng) -> String {
+        match self {
+            C::Const(b) => b.to_string(),
+            C::Cmp(op, a, b) => format!("({} {op} {})", a.sql(rng), b.sql(rng)),
+            C::IsNull(e, neg) => format!("({} is {}null)", e.sql(rng), if *neg { "not " } else { "" }),
+            C::IsMissing(e, neg) => format!("({} is {}missing)", e.sql(rng), if *neg { "not " } else { "" }),
+            C::Like(e, pattern, neg) => {
+                let quoted = if rng.chance(50) {
+                    format!("'{pattern}'")
+                } else {
+                    format!("\"{pattern}\"")
+                };
+                format!("({} {}like {quoted})", e.sql(rng), if *neg { "not " } else { "" })
+            }
+            C::In(e, items, neg) => {
+                let items: Vec<_> = items.iter().map(|i| i.sql(rng)).collect();
+                format!(
+                    "({} {}in ({}))",
+                    e.sql(rng),
+                    if *neg { "not " } else { "" },
+                    items.join(", ")
+                )
+            }
+            C::Truthy(e) => e.sql(rng),
+            C::Between(e, lo, hi, neg) => format!(
+                "({} {}between {} and {})",
+                e.sql(rng),
+                if *neg { "not " } else { "" },
+                lo.sql(rng),
+                hi.sql(rng)
+            ),
+            C::And(a, b) => format!("({} and {})", a.sql(rng), b.sql(rng)),
+            C::Or(a, b) => format!("({} or {})", a.sql(rng), b.sql(rng)),
+            C::Not(c) => format!("(not {})", c.sql(rng)),
+        }
+    }
+
+    fn model(&self) -> String {
+        let neg = |n: bool| u8::from(n);
+        match self {
+            C::Const(b) => format!("(const {})", u8::from(*b)),
+            C::Cmp(op, a, b) => format!("(cmp {} {} {})", rel_model(op), a.model(), b.model()),
+            C::IsNull(e, n) => format!("(isnull {} {})", e.model(), neg(*n)),
+            C::IsMissing(e, n) => format!("(ismissing {} {})", e.model(), neg(*n)),
+            C::Like(e, pattern, n) => format!(
+                "(like {} (lit {}) {})",
+                e.model(),
+                V::Str(pattern.clone()).model(),
+                neg(*n)
+            ),
+            C::In(e, items, n) => {
+                let items: Vec<_> = items.iter().map(E::model).collect();
+                format!("(in {} {} {})", e.model(), neg(*n), items.join(" "))
+            }
+            C::Truthy(e) => format!("(truthy {})", e.model()),
+            // `desugar_expr`: x BETWEEN lo AND hi is x >= lo AND x <= hi; NOT BETWEEN is
+            // x < lo OR x > hi.
+            C::Between(e, lo, hi, false) => format!(
+                "(and (cmp ge {x} {}) (cmp le {x} {}))",
+                lo.model(),
+                hi.model(),
+                x = e.model()
+            ),
+            C::Between(e, lo, hi, true) => format!(
+                "(or (cmp lt {x} {}) (cmp gt {x} {}))",
+                lo.model(),
+                hi.model(),
+                x = e.model()
+            ),
+            C::And(a, b) => format!("(and {} {})", a.model(), b.model()),
+            C::Or(a, b) => format!("(or {} {})", a.model(), b.model()),
+            C::Not(c) => format!("(not {})", c.model()),
+        }
+    }
+}
+
+/// An aggregate call: function name and argument (`None` for `count(*)`).
+#[derive(Clone, Debug)]
+struct Agg {
+    func: &'static str,
+    arg: Option<E>,
+}
+
+/// How a result is compared with the model's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Compare {
+    /// Same rows in the same order.
+    Exact,
+    /// Same multiset of rows (SQL leaves the order open).
+    Multiset,
+}
+
+#[derive(Clone, Debug)]
+struct Query {
+    sql: String,
+    model: String,
+    compare: Compare,
+}
+
+struct Gen<'a> {
+    rng: &'a mut Rng,
+}
+
+impl Gen<'_> {
+    fn value(&mut self, field: &str) -> V {
+        let r = &mut *self.rng;
+        let roll = r.below(100);
+        match field {
+            "k" => match roll {
+                0..60 => V::Int(r.below(4) as i32),
+                60..75 => V::Str(r.pick(&["a", "b"]).into()),
+                75..85 => V::Null,
+                85..95 => V::Missing,
+                _ => V::Float(r.pick(&[1.0, 0.5])),
+            },
+            "x" => match roll {
+                0..50 => V::Int(r.below(16) as i32 - 5),
+                50..60 => V::Int(r.pick(&BIG_INTS)),
+                60..75 => V::Float(r.pick(&NICE_FLOATS)),
+                75..85 => V::Null,
+                85..95 => V::Missing,
+                _ => V::Str(r.pick(&["7", "bad"]).into()),
+            },
+            "y" => match roll {
+                0..70 => V::Float(r.pick(&NICE_FLOATS)),
+                70..80 => V::Int(r.below(10) as i32),
+                80..90 => V::Null,
+                _ => V::Missing,
+            },
+            "s" => match roll {
+                0..70 => V::Str(r.pick(&STRINGS).into()),
+                70..80 => V::Null,
+                80..90 => V::Missing,
+                _ => V::Int(7),
+            },
+            _ => match roll {
+                0..60 => V::Bool(r.chance(50)),
+                60..80 => V::Null,
+                _ => V::Missing,
+            },
+        }
+    }
+
+    fn literal(&mut self) -> V {
+        let r = &mut *self.rng;
+        match r.below(10) {
+            0..4 => V::Int(r.below(12) as i32 - 3),
+            4 => V::Int(r.pick(&BIG_INTS)),
+            5..7 => V::Float(r.pick(&NICE_FLOATS)),
+            7..9 => V::Str(r.pick(&STRINGS).replace('\n', " ")),
+            _ => V::Null,
+        }
+    }
+
+    fn column(&mut self) -> E {
+        E::Col(self.rng.pick(&["k", "x", "x", "y", "s", "b"]))
+    }
+
+    fn numeric(&mut self, depth: usize) -> E {
+        match self.rng.below(if depth == 0 { 3 } else { 5 }) {
+            0 => E::Col(self.rng.pick(&["x", "y", "k"])),
+            1 => E::Lit(if self.rng.chance(60) {
+                V::Int(self.rng.below(12) as i32 - 3)
+            } else {
+                V::Float(self.rng.pick(&NICE_FLOATS))
+            }),
+            2 => E::Lit(V::Int(self.rng.pick(&BIG_INTS))),
+            _ => E::Arith(
+                self.rng.pick(&["+", "-", "*", "/"]),
+                Box::new(self.numeric(depth - 1)),
+                Box::new(self.numeric(depth - 1)),
+            ),
+        }
+    }
+
+    fn expr(&mut self, depth: usize) -> E {
+        let choice = if depth == 0 {
+            self.rng.below(2)
+        } else {
+            self.rng.below(10)
+        };
+        match choice {
+            0 => self.column(),
+            1 => E::Lit(self.literal()),
+            2 | 3 => self.numeric(depth),
+            4 => {
+                let branches = (0..1 + self.rng.below(2))
+                    .map(|_| (self.cond(depth - 1), self.expr(depth - 1)))
+                    .collect();
+                let otherwise = self.rng.chance(70).then(|| Box::new(self.expr(depth - 1)));
+                E::Case(branches, otherwise)
+            }
+            5 => E::Coalesce((0..2 + self.rng.below(2)).map(|_| self.expr(depth - 1)).collect()),
+            6 => E::Nullif(Box::new(self.expr(depth - 1)), Box::new(self.expr(depth - 1))),
+            7 => {
+                let (e, t) = self
+                    .rng
+                    .pick(&[("s", "int"), ("x", "int"), ("b", "varchar"), ("s", "varchar")]);
+                E::Cast(Box::new(E::Col(e)), t)
+            }
+            _ => {
+                // A bare column in a SELECT list is its value, not its truth value, so a
+                // top-level truthiness test is spelled `not not b` there.
+                let c = match self.cond(depth - 1) {
+                    c @ C::Truthy(_) => C::Not(Box::new(C::Not(Box::new(c)))),
+                    c => c,
+                };
+                E::Logic(Box::new(c))
+            }
+        }
+    }
+
+    fn cond(&mut self, depth: usize) -> C {
+        let choice = if depth == 0 {
+            self.rng.below(7)
+        } else {
+            self.rng.below(11)
+        };
+        match choice {
+            0 | 1 => {
+                let (op, _) = self.rng.pick(&RELS);
+                let left = if self.rng.chance(70) {
+                    self.column()
+                } else {
+                    self.expr(depth)
+                };
+                let right = if self.rng.chance(70) {
+                    E::Lit(self.literal())
+                } else {
+                    self.expr(depth)
+                };
+                C::Cmp(op, left, right)
+            }
+            2 => {
+                let e = self.column();
+                if self.rng.chance(50) {
+                    C::IsNull(e, self.rng.chance(50))
+                } else {
+                    C::IsMissing(e, self.rng.chance(50))
+                }
+            }
+            3 => {
+                let e = if self.rng.chance(85) {
+                    E::Col("s")
+                } else {
+                    self.column()
+                };
+                C::Like(e, self.rng.pick(&PATTERNS).into(), self.rng.chance(30))
+            }
+            4 => {
+                let e = self.column();
+                let items = (0..1 + self.rng.below(3)).map(|_| E::Lit(self.literal())).collect();
+                C::In(e, items, self.rng.chance(30))
+            }
+            5 => C::Between(
+                E::Col(self.rng.pick(&["x", "y", "k"])),
+                E::Lit(self.literal()),
+                E::Lit(self.literal()),
+                self.rng.chance(30),
+            ),
+            6 => {
+                if self.rng.chance(80) {
+                    C::Truthy(E::Col("b"))
+                } else {
+                    C::Const(self.rng.chance(50))
+                }
+            }
+            7 | 8 => C::And(Box::new(self.cond(depth - 1)), Box::new(self.cond(depth - 1))),
+            9 => C::Or(Box::new(self.cond(depth - 1)), Box::new(self.cond(depth - 1))),
+            _ => C::Not(Box::new(self.cond(depth - 1))),
+        }
+    }
+
+    fn where_clause(&mut self) -> Option<C> {
+        self.rng.chance(75).then(|| self.cond(2))
+    }
+
+    fn limit(&mut self) -> Option<usize> {
+        self.rng.chance(35).then(|| self.rng.below(5))
+    }
+
+    fn query(&mut self) -> Query {
+        if self.rng.chance(55) {
+            self.scan_query()
+        } else {
+            self.aggregate_query()
+        }
+    }
+
+    fn scan_query(&mut self) -> Query {
+        let distinct = self.rng.chance(15);
+        let columns: Vec<(String, E)> = (0..1 + self.rng.below(3))
+            .map(|i| (format!("c{i}"), self.expr(2)))
+            .collect();
+        let filter = self.where_clause();
+        // Without DISTINCT the scan order is the input order on every pipeline, so any ORDER BY
+        // (stable) and LIMIT are compared exactly. With DISTINCT the order is only defined
+        // through an ORDER BY over every output column.
+        let (order, limit, compare) = if distinct {
+            if self.rng.chance(60) {
+                let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
+                (order, self.limit(), Compare::Exact)
+            } else {
+                (Vec::new(), None, Compare::Multiset)
+            }
+        } else {
+            let mut order = Vec::new();
+            if self.rng.chance(45) {
+                for (c, _) in &columns {
+                    if self.rng.chance(70) {
+                        order.push((c.clone(), self.rng.chance(50)));
+                    }
+                }
+            }
+            (order, self.limit(), Compare::Exact)
+        };
+        let rng = &mut *self.rng;
+        let mut sql = String::from("select ");
+        if distinct {
+            sql.push_str("distinct ");
+        }
+        let items: Vec<_> = columns.iter().map(|(c, e)| format!("{} as {c}", e.sql(rng))).collect();
+        sql.push_str(&items.join(", "));
+        sql.push_str(" from it");
+        if let Some(c) = &filter {
+            write!(sql, " where {}", c.sql(rng)).unwrap();
+        }
+        push_order_limit(&mut sql, &order, limit);
+        let proj: Vec<_> = columns.iter().map(|(c, e)| format!("({c} {})", e.model())).collect();
+        let model = format!(
+            "(scan {} (proj {}) {} {} {})",
+            u8::from(distinct),
+            proj.join(" "),
+            where_model(&filter),
+            order_model(&order),
+            limit_model(limit)
+        );
+        Query { sql, model, compare }
+    }
+
+    fn aggregate_query(&mut self) -> Query {
+        let keys: Vec<&'static str> = match self.rng.below(4) {
+            0 => Vec::new(),
+            1 | 2 => vec!["k"],
+            _ => vec!["k", "b"],
+        };
+        let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(4))
+            .map(|i| {
+                let func = self.rng.pick(&["countstar", "count", "sum", "avg", "min", "max"]);
+                let arg = (func != "countstar").then(|| match self.rng.below(5) {
+                    0..3 => E::Col(self.rng.pick(&["x", "y", "k", "s", "b"])),
+                    _ => self.numeric(1),
+                });
+                (format!("a{i}"), Agg { func, arg })
+            })
+            .collect();
+        let filter = self.where_clause();
+        let mut columns: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        columns.extend(aggs.iter().map(|(name, _)| name.clone()));
+        let (order, limit, compare) = if keys.is_empty() {
+            (Vec::new(), None, Compare::Exact)
+        } else if self.rng.chance(50) {
+            let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
+            (order, self.limit(), Compare::Exact)
+        } else {
+            (Vec::new(), None, Compare::Multiset)
+        };
+        let rng = &mut *self.rng;
+        let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        for (name, agg) in &aggs {
+            let call = match (&agg.arg, agg.func) {
+                (None, _) => "count(*)".to_string(),
+                (Some(e), func) => format!("{func}({})", e.sql(rng)),
+            };
+            items.push(format!("{call} as {name}"));
+        }
+        let mut sql = format!("select {} from it", items.join(", "));
+        if let Some(c) = &filter {
+            write!(sql, " where {}", c.sql(rng)).unwrap();
+        }
+        if !keys.is_empty() {
+            write!(sql, " group by {}", keys.join(", ")).unwrap();
+        }
+        push_order_limit(&mut sql, &order, limit);
+        let aggs_model: Vec<_> = aggs
+            .iter()
+            .map(|(name, agg)| match &agg.arg {
+                None => format!("({name} countstar)"),
+                Some(e) => format!("({name} {} {})", agg.func, e.model()),
+            })
+            .collect();
+        let model = format!(
+            "(agg (keys {}) (aggs {}) {} {} {})",
+            keys.join(" "),
+            aggs_model.join(" "),
+            where_model(&filter),
+            order_model(&order),
+            limit_model(limit)
+        );
+        Query { sql, model, compare }
+    }
+}
+
+fn push_order_limit(sql: &mut String, order: &[(String, bool)], limit: Option<usize>) {
+    if !order.is_empty() {
+        let items: Vec<_> = order
+            .iter()
+            .map(|(c, desc)| format!("{c} {}", if *desc { "desc" } else { "asc" }))
+            .collect();
+        write!(sql, " order by {}", items.join(", ")).unwrap();
+    }
+    if let Some(n) = limit {
+        write!(sql, " limit {n}").unwrap();
+    }
+}
+
+fn where_model(filter: &Option<C>) -> String {
+    match filter {
+        Some(c) => format!("(where {})", c.model()),
+        None => "(where)".into(),
+    }
+}
+
+fn order_model(order: &[(String, bool)]) -> String {
+    let items: Vec<_> = order
+        .iter()
+        .map(|(c, desc)| format!("({c} {})", if *desc { "desc" } else { "asc" }))
+        .collect();
+    format!("(order {})", items.join(" "))
+}
+
+fn limit_model(limit: Option<usize>) -> String {
+    match limit {
+        Some(n) => format!("(limit {n})"),
+        None => "(limit)".into(),
+    }
+}
+
+/// A model result value, decoded from `logq-model` output.
+#[derive(Clone, Debug, PartialEq)]
+enum M {
+    Int(i64),
+    Float(u32),
+    Bool(bool),
+    Str(String),
+    Absent,
+}
+
+/// The model's answer to one query.
+#[derive(Debug)]
+enum Answer {
+    Rows(Vec<String>, Vec<Vec<M>>),
+    Error(String),
+}
+
+impl Answer {
+    fn describe(&self) -> String {
+        match self {
+            Answer::Rows(columns, rows) => format!("columns {columns:?}, rows {rows:?}"),
+            Answer::Error(kind) => format!("error ({kind})"),
+        }
+    }
+}
+
+fn decode_value(tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) -> M {
+    match tokens.next().map(String::as_str) {
+        Some("null") | Some("missing") => M::Absent,
+        Some("(") => {
+            let tag = tokens.next().unwrap().clone();
+            let value = if tokens.peek().map(|t| t.as_str()) == Some(")") {
+                None
+            } else {
+                tokens.next().cloned()
+            };
+            assert_eq!(tokens.next().map(String::as_str), Some(")"));
+            match (tag.as_str(), value) {
+                ("i", Some(v)) => M::Int(v.parse().unwrap()),
+                ("f", Some(v)) => M::Float(u32::from_str_radix(&v, 16).unwrap()),
+                ("b", Some(v)) => M::Bool(v == "1"),
+                ("s", None) => M::Str(String::new()),
+                ("s", Some(v)) => {
+                    let bytes: Vec<u8> = (0..v.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&v[i..i + 2], 16).unwrap())
+                        .collect();
+                    M::Str(String::from_utf8(bytes).unwrap())
+                }
+                other => panic!("unexpected model value {other:?}"),
+            }
+        }
+        other => panic!("unexpected model token {other:?}"),
+    }
+}
+
+fn parse_answers(text: &str) -> Vec<Answer> {
+    let mut answers = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some(kind) = line.strip_prefix("error ") {
+            answers.push(Answer::Error(kind.into()));
+            assert_eq!(lines.next(), Some("end"));
+            continue;
+        }
+        assert_eq!(line, "ok", "unexpected model output line");
+        let columns: Vec<String> = lines.next().unwrap().split(' ').skip(1).map(String::from).collect();
+        let mut rows = Vec::new();
+        for line in lines.by_ref() {
+            if line == "end" {
+                break;
+            }
+            let spaced = line.replace('(', " ( ").replace(')', " ) ");
+            let tokens: Vec<String> = spaced.split_whitespace().map(String::from).collect();
+            let mut tokens = tokens.iter().peekable();
+            assert_eq!(tokens.next().map(String::as_str), Some("row"));
+            let mut row = Vec::new();
+            while tokens.peek().is_some() {
+                row.push(decode_value(&mut tokens));
+            }
+            rows.push(row);
+        }
+        answers.push(Answer::Rows(columns, rows));
+    }
+    answers
+}
+
+/// Whether a JSON output value is the model's value. JSON cannot distinguish NULL from MISSING
+/// (both are `null`), renders NaN and infinities as `null`, and prints an integral Float
+/// without a fraction, so numbers are compared by value: an Int exactly, a Float by its f32.
+fn same_value(model: &M, json: &Json) -> bool {
+    match model {
+        M::Absent => json.is_null(),
+        M::Bool(b) => json.as_bool() == Some(*b),
+        M::Str(s) => json.as_str() == Some(s.as_str()),
+        M::Int(i) => json.as_i64() == Some(*i),
+        M::Float(bits) => {
+            let f = f32::from_bits(*bits);
+            if !f.is_finite() {
+                json.is_null()
+            } else {
+                json.as_f64().is_some_and(|x| (x as f32).to_bits() == *bits)
+            }
+        }
+    }
+}
+
+fn same_row(model: &[M], columns: &[String], json: &Json) -> bool {
+    let Some(object) = json.as_object() else { return false };
+    object.len() == columns.len()
+        && columns
+            .iter()
+            .zip(model)
+            .all(|(c, m)| object.get(c).is_some_and(|j| same_value(m, j)))
+}
+
+/// Bipartite matching of output rows to model rows (Kuhn's algorithm).
+fn same_multiset(model: &[Vec<M>], columns: &[String], actual: &[Json]) -> bool {
+    if model.len() != actual.len() {
+        return false;
+    }
+    let edges: Vec<Vec<usize>> = actual
+        .iter()
+        .map(|a| (0..model.len()).filter(|&m| same_row(&model[m], columns, a)).collect())
+        .collect();
+    let mut owner: Vec<Option<usize>> = vec![None; model.len()];
+    fn augment(a: usize, edges: &[Vec<usize>], seen: &mut [bool], owner: &mut [Option<usize>]) -> bool {
+        for &m in &edges[a] {
+            if !seen[m] {
+                seen[m] = true;
+                if owner[m].is_none_or(|other| augment(other, edges, seen, owner)) {
+                    owner[m] = Some(a);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    (0..actual.len()).all(|a| augment(a, &edges, &mut vec![false; model.len()], &mut owner))
+}
+
+/// One pipeline's result: rows, or the error message.
+fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+    command.args(["query", "--output", "json"]);
+    let full = dir.join("table.jsonl");
+    match pipeline {
+        "row" => {
+            command.args(["--threads", "1", "--table", "it:jsonl=stdin"]);
+            command.stdin(Stdio::from(std::fs::File::open(&full).unwrap()));
+        }
+        "batch" => {
+            command.args(["--threads", "1", "--table"]);
+            command.arg(format!("it:jsonl={}", full.display()));
+            command.stdin(Stdio::null());
+        }
+        _ => {
+            let shards: Vec<String> = (0..3)
+                .map(|i| dir.join(format!("part-{i}.jsonl")).display().to_string())
+                .collect();
+            command.args(["--threads", "4", "--table"]);
+            command.arg(format!("it:jsonl={}", shards.join(",")));
+            command.stdin(Stdio::null());
+        }
+    }
+    command.arg(sql);
+    let output = command.output().unwrap();
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    match serde_json::from_slice::<Json>(&output.stdout) {
+        Ok(Json::Array(rows)) => Ok(rows),
+        other => Err(format!("unparseable output {other:?}")),
+    }
+}
+
+/// Generate one table and its queries, run everything, and return a description of every
+/// disagreement.
+fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
+    let mut rng = Rng(seed);
+    let dir = tempfile::Builder::new().prefix("logq-diff-").tempdir().unwrap();
+    let rows = rng.below(40);
+    let mut table: Vec<Vec<(&'static str, V)>> = Vec::new();
+    {
+        let mut generator = Gen { rng: &mut rng };
+        for _ in 0..rows {
+            let mut row = Vec::new();
+            for field in ["k", "x", "y", "s", "b"] {
+                let v = generator.value(field);
+                if v != V::Missing {
+                    row.push((field, v));
+                }
+            }
+            table.push(row);
+        }
+    }
+    // Shards: consecutive slices, so that path order is input order.
+    let cut1 = rng.below(rows + 1);
+    let cut2 = cut1 + rng.below(rows - cut1 + 1);
+    let json_line = |row: &Vec<(&str, V)>| {
+        let fields: Vec<_> = row.iter().map(|(k, v)| format!("\"{k}\": {}", v.json())).collect();
+        format!("{{{}}}\n", fields.join(", "))
+    };
+    let mut full = String::new();
+    for (i, range) in [0..cut1, cut1..cut2, cut2..rows].into_iter().enumerate() {
+        let mut shard = String::new();
+        for row in &table[range] {
+            shard.push_str(&json_line(row));
+        }
+        full.push_str(&shard);
+        std::fs::write(dir.path().join(format!("part-{i}.jsonl")), shard).unwrap();
+    }
+    std::fs::write(dir.path().join("table.jsonl"), &full).unwrap();
+
+    let generated: Vec<Query> = {
+        let mut generator = Gen { rng: &mut rng };
+        (0..queries).map(|_| generator.query()).collect()
+    };
+    let mut case = String::new();
+    for row in &table {
+        let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
+        writeln!(case, "(row {})", fields.join(" ")).unwrap();
+    }
+    for q in &generated {
+        writeln!(case, "(query {})", q.model).unwrap();
+    }
+    let case_path = dir.path().join("case.txt");
+    std::fs::File::create(&case_path)
+        .unwrap()
+        .write_all(case.as_bytes())
+        .unwrap();
+    let output = Command::new(model).arg(&case_path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "model failed on seed {seed}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
+    assert_eq!(answers.len(), generated.len(), "model answered every query");
+
+    let mut failures = Vec::new();
+    for (q, answer) in generated.iter().zip(&answers) {
+        for pipeline in ["row", "batch", "parallel"] {
+            let actual = run_logq(dir.path(), &q.sql, pipeline);
+            let agree = match (answer, &actual) {
+                (Answer::Error(_), Err(_)) => true,
+                (Answer::Rows(columns, rows), Ok(json)) => match q.compare {
+                    Compare::Exact => {
+                        rows.len() == json.len() && rows.iter().zip(json).all(|(m, j)| same_row(m, columns, j))
+                    }
+                    Compare::Multiset => same_multiset(rows, columns, json),
+                },
+                _ => false,
+            };
+            if !agree {
+                let kept = dir.path().to_path_buf();
+                failures.push(format!(
+                    "diverge: seed {seed}, pipeline {pipeline}\n  sql:   {}\n  model: {}\n  lean:  {}\n  rust:  {actual:?}\n  table: {}",
+                    q.sql,
+                    q.model,
+                    answer.describe(),
+                    kept.display()
+                ));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        // keep the inputs for inspection
+        let _ = dir.keep();
+    }
+    failures
+}
+
+#[test]
+fn logq_agrees_with_the_lean_model_on_every_pipeline() {
+    let Some(model) = model_path() else { return };
+    let scenarios: u64 = std::env::var("LOGQ_DIFF_SCENARIOS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(48);
+    let first: u64 = std::env::var("LOGQ_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as u64;
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let model = &model;
+                scope.spawn(move || {
+                    let mut failures = Vec::new();
+                    let mut seed = first + w;
+                    while seed < first + scenarios {
+                        failures.extend(scenario(model, seed, 12));
+                        seed += workers;
+                    }
+                    failures
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    eprintln!(
+        "lean differential: {scenarios} tables, {} queries, 3 pipelines each, {} divergences",
+        scenarios * 12,
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} divergences from the Lean model; first ones:\n{}",
+        failures.len(),
+        failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
