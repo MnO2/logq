@@ -1,4 +1,8 @@
-// src/logical/optimizer.rs
+//! Conjunct utilities: flattening an AND tree and a static cost order for conjuncts.
+//!
+//! `reorder_and_conjuncts` is not used by the planner. Reordering conjuncts changes which
+//! errors a query reports (see `filterConjOld_order_matters` in `lean/Logq/Formula.lean`), so
+//! enabling it would require the conjuncts to be error-free.
 
 use crate::logical::types::{Expression, Formula, LogicInfixOp};
 

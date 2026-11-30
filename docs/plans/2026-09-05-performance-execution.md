@@ -74,4 +74,4 @@ push, tag or release is included in this authorization.
 - Final controls identified unchanged memory charges contending on the shared
   mutex. A failing concurrency regression preceded the no-op guard in `874153c`;
   full tests/Clippy passed and comparisons were rerun. See
-  [final measurements and boundaries](../performance-2026-09-05.md).
+  [final measurements and boundaries](../performance/2026-09-05-results.md).

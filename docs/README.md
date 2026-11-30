@@ -1,0 +1,48 @@
+# Documentation
+
+Start with the [README](../README.md) for installation, the SQL reference and the CLI.
+
+## Guides
+
+| Document | Contents |
+| --- | --- |
+| [architecture.md](architecture.md) | Parsing, planning, pipeline selection (row and batch), parallel scans and aggregation, the memory budget, the data model and output. |
+| [verification.md](verification.md) | The Lean 4 model: what is proved, the differential test that ties the Rust engine to it, the defects it found, and the remaining deviations. |
+| [benchmarks.md](benchmarks.md) | End-to-end benchmark methodology, the historical comparison with DuckDB, ClickHouse local and angle-grinder, and the current measurements. |
+
+## Performance reports
+
+Dated, answer-checked measurements. Each keeps the source revision, data and query
+identities it was measured with; a later report does not rewrite an earlier one.
+
+| Date | Report |
+| --- | --- |
+| 2026-04-05 | [Optimization log](performance/2026-04-05-optimization-log.md): microbenchmark-driven work on parsing, tokenizing and execution |
+| 2026-09-05 | [Implementation and measurements](performance/2026-09-05-results.md): parallel scans, thread scaling, memory ceilings |
+| 2026-09-05 | [Expanded workloads](performance/2026-09-05-expansion.md): paired 100K/500K-row workloads and scanner experiments |
+| 2026-09-05 | [Operator and file controls](performance/2026-09-05-next-milestones.md): predicate selectivity, gzip and multi-file controls |
+| 2026-09-06 | [Execution milestones](performance/2026-09-06-execution.md): nested pruning, batch output, arithmetic, plan reuse, external sorting |
+
+## Proposals
+
+| Document | Status |
+| --- | --- |
+| [proposals/numeric-migration.md](proposals/numeric-migration.md) | Proposed Int64/Float64 compatibility contract; not the current runtime. |
+
+## Reference
+
+| Document | Contents |
+| --- | --- |
+| [reference/PartiQL-Specification.pdf](reference/PartiQL-Specification.pdf) | The PartiQL specification (draft of August 1, 2019), the semantic ground truth for the supported subset. |
+| [../tests/conformance/README.md](../tests/conformance/README.md) | Executable PartiQL examples adapted from `partiql-tests`, and the explicitly skipped areas. |
+
+## Elsewhere in the repository
+
+| Document | Contents |
+| --- | --- |
+| [../lean/README.md](../lean/README.md) | The Lean project: files, build, and the input format of the reference interpreter. |
+| [../scripts/bench_e2e/README.md](../scripts/bench_e2e/README.md) | The benchmark harness and its validation rules. |
+| [../fuzz/README.md](../fuzz/README.md) | Parser fuzzing. |
+| [../CONTRIBUTING.md](../CONTRIBUTING.md) | Repository layout, development workflow, checks and releases. |
+| [../CHANGELOG.md](../CHANGELOG.md) | Changes by release. |
+| [plans/README.md](plans/README.md) | Design history: proposals, reviews and implementation plans, by topic. |

@@ -1,3 +1,5 @@
+//! Bitwise functions on Int32; shift widths must be between 0 and 31.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

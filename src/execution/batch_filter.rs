@@ -1,4 +1,5 @@
-// src/execution/batch_filter.rs
+//! The batch WHERE operator: folds constants, evaluates the predicate over each batch with
+//! `evaluate_batch_predicate`, and narrows the selection vector.
 
 use crate::common::types::Variables;
 use crate::execution::batch::*;

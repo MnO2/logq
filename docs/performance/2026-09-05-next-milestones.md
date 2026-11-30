@@ -1,7 +1,7 @@
 # Performance next milestones — 2026-09-05
 
 This implements the M1–M4 plan after `00b7d67`. The earlier raw-input and
-ClickHouse measurements are in [the expansion report](performance-expansion-2026-09-05.md).
+ClickHouse measurements are in [the expansion report](2026-09-05-expansion.md).
 The scope is query CPU, ownership, complete input pipelines and measured reuse
 experiments. No source data is converted automatically.
 
@@ -305,7 +305,7 @@ of the experiments, not evidence that those problems have been solved.
 
 ## Reproduction and decision record
 
-See [the benchmark README](../scripts/bench_e2e/README.md) for runnable commands,
+See [the benchmark README](../../scripts/bench_e2e/README.md) for runnable commands,
 argument contracts and phase boundaries. Final artifacts used here:
 
 | Directory under `scripts/bench_e2e/results/` | Purpose |

@@ -1,3 +1,7 @@
+//! Builds the logical plan from the AST: resolves tables, separates aggregates from scalar
+//! projection, binds HAVING, and places Filter, Map, GroupBy, Distinct, OrderBy, Limit, joins
+//! and set operations according to query semantics.
+
 use super::types;
 use crate::common::types as common;
 use crate::common::types::ParsingContext;

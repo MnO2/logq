@@ -1,4 +1,6 @@
-// src/execution/batch_scan.rs
+//! Typed batch scans of the fixed log formats (ELB, ALB, S3, Squid, CLF, combined),
+//! parsing only the required fields, with an optional scan-time aggregation mode for
+//! COUNT/SUM-style queries.
 
 use crate::common::types::Variables;
 use crate::execution::batch::*;

@@ -1,3 +1,5 @@
+//! URL functions over HTTP request fields: host, port, path, query, fragment, segments and path bucketing.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

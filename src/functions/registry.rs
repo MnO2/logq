@@ -1,3 +1,7 @@
+//! The scalar function registry: definitions with arity and NULL handling, case-insensitive
+//! lookup, and resolved handles for repeated calls. With `NullHandling::Propagate`, any MISSING
+//! argument gives MISSING, otherwise any NULL gives NULL.
+
 use crate::common::types::Value;
 use crate::execution::types::{ExpressionError, ExpressionResult};
 use std::collections::HashMap;

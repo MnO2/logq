@@ -5,12 +5,57 @@ JSONL parsing, query execution, and result formatting. They are intended to make
 performance work reproducible and to identify gaps, not to claim that the tools
 have identical goals or execution models.
 
-See [the 2026-09-05 implementation and measurements](performance-2026-09-05.md)
+See [the 2026-09-05 implementation and measurements](performance/2026-09-05-results.md)
 for later results, thread controls and memory tradeoffs. Additional September 5
-reports cover [expanded workloads](performance-expansion-2026-09-05.md) and
-[operator/file-pipeline controls](performance-next-milestones-2026-09-05.md).
-The results below are the historical 0.2.0 development baseline, measured with
-the `logq 0.1.19` binary listed under Versions; they do not describe the current checkout.
+reports cover [expanded workloads](performance/2026-09-05-expansion.md) and
+[operator/file-pipeline controls](performance/2026-09-05-next-milestones.md).
+The first section below is the current measurement; the sections after it are the
+historical 0.2.0 development baseline, measured with the `logq 0.1.19` binary listed
+under Versions, and do not describe the current checkout.
+
+## Current measurements (2026-11-30)
+
+Same corpus as the historical results (`jsonl-100mb.jsonl`, 457,048 rows, SHA-256
+`39768e2134e7a47c838700ca84d3dba455960d51d0fdd206b3aeb4fc48971a4a`), same host model
+(Apple M4 Pro, macOS 27.0.1, rustc 1.97.0), and the same answer-checked harness: before
+any timing, `scripts/bench_e2e/benchmark.py` checks every answer against an independent
+reading of the corpus. Two rounds per configuration with the binary order reversed in the
+second, five measured runs after one warmup each; the table shows the median of the ten
+samples. `0.3.0` is commit `fbbfb7c` (binary SHA-256 `6d96feb9…`); `fixes` is commit
+`2d163ac`, the defects fixed by the [Lean verification](verification.md#6-defects-found-and-fixed)
+(binary SHA-256 `5d18824d…`). Both are release builds from clean worktrees, and their
+answers were identical in every run.
+
+| Query | 0.3.0, default threads | fixes, default threads | 0.3.0, 1 thread | fixes, 1 thread |
+| --- | ---: | ---: | ---: | ---: |
+| Full-file count | 21.8 ms | 20.9 ms | 110.7 ms | 111.0 ms |
+| Selective status filter | 25.5 ms | 25.4 ms | 135.9 ms | 133.1 ms |
+| Group by status | 26.4 ms | 25.6 ms | 136.5 ms | 138.2 ms |
+| Top-10 latency | 32.2 ms | 31.1 ms | 154.7 ms | 155.4 ms |
+| User-agent substring | 26.1 ms | 27.0 ms | 135.3 ms | 136.3 ms |
+
+Default threads resolve to 12 workers on this host. Peak RSS is unchanged: 7.5–8.8 MiB on
+one thread, and 108–114 MiB with default threads, which mostly counts the memory-mapped
+input. The differences are within run-to-run variation (±4% with default threads, ±2% on
+one thread): the fixes do not change the file-based pipelines' performance.
+
+The row pipeline is where the WHERE evaluation changed, so it was measured separately,
+reading the same corpus from stdin with a three-conjunct filter
+(`status_code >= 500 and latency > 0.25 and user_agent like "%Chrome%"`, nine runs after one
+warmup, both orders; identical answers):
+
+| Order | 0.3.0 | fixes |
+| --- | ---: | ---: |
+| 0.3.0 first | 305.9 ms | 291.2 ms |
+| fixes first | 298.4 ms | 297.1 ms |
+
+The fixed row filter is as fast or up to 5% faster: it no longer reads the clock twice per
+conjunct and row to drive the removed run-time reordering.
+
+Against the historical baseline, `count(*)` over this corpus went from 671 ms (0.1.19) to
+about 21 ms with default threads and 111 ms on one thread. DuckDB, ClickHouse local and
+angle-grinder were not installed on the measurement host and were not re-measured; their
+numbers below are from July 2026 and are not a like-for-like comparison with these.
 
 ## Historical 0.2.0 results
 

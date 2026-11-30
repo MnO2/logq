@@ -1,3 +1,7 @@
+//! The runtime [`Value`] and the shared types around it: hosts and HTTP requests of the
+//! fixed log formats, time intervals, path lookup in records (`get_value_by_path_expr`), and
+//! the data source registry. A field that is absent reads as MISSING.
+
 use crate::common;
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast;

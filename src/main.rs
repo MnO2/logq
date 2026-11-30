@@ -1,3 +1,7 @@
+//! The `logq` command-line interface: `query`, `explain` and `schema`, table mappings
+//! (`--table name:format=path`, globs and comma lists), `--format-file` for regex formats,
+//! `--threads`, `--max-memory` and the output format.
+
 use logq::app::{self, AppError, OutputMode};
 use logq::common;
 use logq::execution;

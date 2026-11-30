@@ -1,3 +1,6 @@
+//! GROUP BY over `time_bucket` keys for the fixed log formats: buckets are computed once per
+//! row and grouped with the shared hash aggregator, without assuming sorted timestamps.
+
 // Raw log formats do not establish an ordering contract for a query. Compute
 // time buckets once per row, then use the shared hash aggregator so repeated,
 // unsorted, and NULL/MISSING-separated buckets remain one logical group.

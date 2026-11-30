@@ -166,6 +166,18 @@ Grouping still consumes its input before returning final results. Low-cardinalit
 grouping can use little retained state, while high-cardinality grouping can grow
 with the input. Time-bucket grouping does not assume source timestamps are sorted.
 
+### Predicate Semantics
+
+WHERE and HAVING use Kleene three-valued logic, and every pipeline evaluates a
+predicate with the same short-circuit rules as `Formula::evaluate_impl`: AND skips its
+right operand only when the left one is FALSE, OR only when it is TRUE, so an UNKNOWN
+left operand still evaluates — and can still fail on — the right one. The row filter
+flattens an AND tree and evaluates the conjuncts in written order; the batch evaluator
+(`batch_predicate.rs`) keeps TRUE and UNKNOWN bitmaps and evaluates each operand only
+on the rows the row evaluator would. Both fold constant comparisons first. The Lean
+model proves these evaluators equal, including which rows raise errors
+([verification](verification.md)).
+
 ### Parallel Scanning and Aggregation
 
 `--threads 0` uses `available_parallelism`; `1` selects sequential execution.
@@ -227,8 +239,8 @@ Integer arithmetic uses checked operations so overflow is an error in both
 debug and release builds.
 
 Equality distinguishes Int32 from Float32, while ordered comparisons compare
-across numeric types. For example, SUM returns a float and `SUM(x) = 5.0`
-differs from `SUM(x) = 5`. The [numeric migration proposal](numeric-migration.md)
+across numeric types exactly (both convert to f64 without rounding, as in ORDER BY). For example, SUM returns a float and `SUM(x) = 5.0`
+differs from `SUM(x) = 5`. The [numeric migration proposal](proposals/numeric-migration.md)
 specifies the compatibility work required for a future Int64/Float64 runtime;
 it does not change the current representation.
 

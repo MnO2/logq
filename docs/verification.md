@@ -1,0 +1,398 @@
+# Verification
+
+This document says precisely what is proved about logq, what is only tested, and how the two
+are connected. The short version:
+
+* The **semantics** that a query depends on — three-valued logic, predicate evaluation with
+  errors and short-circuiting, value comparison, LIKE, aggregation, sorting, top-N, the
+  prefix-sort keys, bitmaps — are modelled in Lean 4, and their correctness properties are
+  **proved** for all inputs.
+* The **optimized algorithms** are proved equal to the plain semantics: the bitmap evaluator of
+  the batch pipeline, the row filter over flattened conjuncts, constant folding, worker-local
+  aggregation merged in task order, the bounded top-N heap, the prefix sort with its
+  IEEE-754 bit tricks, and the word-level bitmap kernels.
+* The **Rust code** is **not** verified line by line. It is tied to the model by differential
+  testing: the model is compiled into a reference interpreter, and on random tables and
+  queries the row, batch and parallel pipelines of the logq CLI must all return the model's
+  answer, including when the answer is an error.
+* Building the model and running the differential test found **nine defects** in logq
+  (section 6). All are fixed, each with a regression test that names the theorem it checks.
+
+This is the approach known as verification-guided development, used for example by AWS
+Cedar: a proved model plus differential testing of the production implementation against it.
+
+Contents:
+
+1. [Reproducing everything](#1-reproducing-everything)
+2. [The model](#2-the-model)
+3. [What is proved](#3-what-is-proved)
+4. [Axioms](#4-axioms)
+5. [Differential testing](#5-differential-testing)
+6. [Defects found and fixed](#6-defects-found-and-fixed)
+7. [Deviations and open findings](#7-deviations-and-open-findings)
+8. [What is not proved](#8-what-is-not-proved)
+9. [Keeping model and code in sync](#9-keeping-model-and-code-in-sync)
+
+## 1. Reproducing everything
+
+```bash
+./scripts/verify.sh
+```
+
+This runs `lake build` in [`lean/`](../lean) (checks every proof, runs the axiom audit, builds
+the `logq-model` executable) and then `cargo test --all-features` with the differential test
+required rather than optional and 400 random tables (`LOGQ_DIFF_SCENARIOS` changes the depth).
+
+Requirements: a Rust toolchain and [elan](https://github.com/leanprover/elan), which fetches
+the Lean version pinned in `lean/lean-toolchain` (4.36.0). The Lean project uses core Lean
+only — no Mathlib, no network dependencies — has about 8,600 lines, and builds from scratch
+in about ten seconds.
+
+The pieces separately:
+
+```bash
+(cd lean && lake build)                                    # proofs + audit + model
+LOGQ_REQUIRE_LEAN_MODEL=1 cargo test --test lean_differential -- --nocapture
+cargo test --test verified_semantics                       # regression tests of section 6
+```
+
+Without the model executable, `lean_differential` passes with a "SKIPPED" notice, so a plain
+`cargo test` works without Lean. CI's `verified-model` job builds the model and runs the
+differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
+
+## 2. The model
+
+| Module | Models | Rust source |
+| --- | --- | --- |
+| [`Truth`](../lean/Logq/Truth.lean) | `Option<bool>` truth values, AND/OR/NOT | `Formula::evaluate_impl` (`src/execution/types.rs`) |
+| [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
+| [`Value`](../lean/Logq/Value.lean) | Int, Float (f32 bits), Bool, String, NULL, MISSING; equality; comparison; the ORDER BY order; arithmetic | `Value` (`src/common/types.rs`), `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
+| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators and their merge; grouping | `AccumulatorState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/batch_groupby.rs`) |
+| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order | `PartialAggregateState::merge`, `ParallelAggregateStream` (`src/execution/parallel.rs`) |
+| [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
+| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
+| [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
+| [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE decoding | `OrderedFloat<f32>` as used by `Value` equality and `compare_ref` |
+| [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
+| [`Query`](../lean/Logq/Query.lean) | The reference interpreter | the planner and operators, for the fragment of section 5 |
+
+Floats are modelled by their bit patterns. Everything that decides a result through an
+*order* — comparisons, sorting, grouping, MIN/MAX — is defined in pure Lean on those bits and
+is therefore provable; `cmpKey_f32Scaled` proves the interpreter's float order equal to the
+IEEE-754 order `OrderedFloat<f32>::cmp` of the `IEEE` module. Float *arithmetic* (`+ - * /` on f32, the f64 accumulators of SUM and
+AVG) uses Lean's native IEEE-754 operations, which are the same correctly rounded operations
+Rust uses; the theorems never depend on the values of float arithmetic.
+
+## 3. What is proved
+
+Statements are summarised; the exact forms are in the files named, and
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 161 headline theorems.
+
+### Three-valued logic and predicates
+
+* Kleene logic as the Rust `match` arms compute it is a De Morgan algebra: AND and OR are
+  commutative, associative and distribute; NOT is an involution; absorption holds
+  (`Truth.lean`). `passes_and3`: a conjunction is TRUE exactly when both sides are, so
+  conjuncts may be split into successive filters.
+* `Form.filterConj_flattenAnd`: the row filter — the AND tree flattened into conjuncts,
+  evaluated left to right, stopping at FALSE, continuing past UNKNOWN — returns exactly what
+  evaluating the whole predicate returns, **including which error**, for every predicate.
+* `Form.evalB_spec`: the bitmap evaluator of the batch pipeline computes, for every row of a
+  batch, the TRUE/UNKNOWN encoding of the row evaluator's result, and fails exactly when the
+  row evaluator fails on some selected row. The masks with which it evaluates the right
+  operands of AND and OR select exactly the rows on which the row evaluator evaluates them, so
+  no error is invented and none is lost. `evalB_yes`: the rows kept by WHERE are the rows the
+  row evaluator accepts.
+* Constant folding (`fold_invariant`): on every row, either the original predicate fails, or
+  folding does not change its result. So folding never changes a successful answer and never
+  introduces an error (`eval_fold_ok`, `eval_fold_of_ok`); it may drop the error of an operand
+  of `AND FALSE` or `OR TRUE` (`fold_hides_error`) — see section 7.
+* `evalCond_eq_eval`, `whereTruth_of_ok`: the reference interpreter's WHERE is literally
+  folding followed by this row evaluator, so the theorems above apply to it.
+
+### Values and comparison
+
+* `compareRel_eq_sortCmp`: on numbers, `<`, `<=`, `>`, `>=` agree with the ORDER BY order
+  `compare_values`; `compareRel_lt_trans`: comparisons are transitive across any mix of
+  integers and floats. `compareOld_not_transitive`: the previous comparison, which rounded the
+  integer to f32 first, was not (section 6).
+* `compareRel_absent`: NULL or MISSING makes every comparison UNKNOWN before any type check;
+  `compareRel_eq_ok`: equality never fails.
+* Arithmetic: MISSING takes precedence over NULL (`arith_missing`); checked Int32 arithmetic is
+  exact or an overflow error (`arith_int_add`); integer division by zero is NULL
+  (`arith_div_zero`); `i32::MIN / -1` is the only overflowing division (`arith_div_overflow`).
+
+### IEEE-754 sort keys and conversions
+
+For a generic binary format with `E` exponent and `M` fraction bits (instantiated at f32 and
+f64):
+
+* `compare_encodeKey`, `compare_encodeNumber64`: comparing `encode_number` keys as unsigned
+  integers is exactly `OrderedFloat::cmp` (NaNs equal and greatest, `-0.0 = 0.0`, infinities
+  at the ends, finite values by value). `orderedCmp_eq_specCmp` checks this order against a
+  literal transcription of ordered-float 5.3.0's `cmp`. `realValue_pack` relates the decoded
+  values to the textbook IEEE formula for normal and subnormal numbers.
+* `decode_ofInt32`, `decode_widen`: `i as f64` and `f32 as f64` are exact, so
+  `specCmp64_ofInt32_widen_real`: comparing an `i32` with an `f32` through f64 is the exact
+  comparison of the integer with the real value of the float.
+* `cmpKey_f32Scaled`, `eqv_float_iff`: the reference interpreter's float keys order floats
+  exactly as `OrderedFloat<f32>`, and its float equality is `OrderedFloat` equality.
+* `compare_prefixKey`, `lexCmp_numericSlot`: end to end, comparing whole numeric sort slots
+  bytewise (null byte, type tag, big-endian key, zero padding) is exactly the numeric part of
+  `compare_values`, and equal slots mean equal values — which justifies the prefix sort's
+  `continue` on equal numeric slots.
+
+### Sorting and top-N
+
+* Lawfulness of comparators is preserved by DESC, lexicographic composition and the ordinal
+  tie-break (`Lawful.desc`, `Lawful.lex`, `Lawful.ranked`, `compareRecords_lawful`).
+* `stableSort_eq_map_ranked`, `map_fst_eq_stableSort`: sorting by (key, input position) as a
+  strict total order is the stable sort.
+* `topN_eq_take`: the bounded top-N heap returns `(stable sort).take k` for every `k`,
+  including 0; `topNLazy_eq_take`: the same with lazy materialisation of rejected rows
+  (`try_push_lazy`), which decides acceptance without ordinals exactly as `try_push` does
+  (`topNAcceptsLazy_eq`).
+* `prefixSort_eq_stableSort`, `strategies_agree`: for any threshold, the prefix sort — phase 2
+  comparing encoded slots, falling back to `compare_records` for the incomplete string,
+  timestamp, host and request tags — returns the stable sort, given sound slot encodings
+  (`PrefixKey.Sound`; proved for numbers by `lexCmp_numericSlot`, and preserved by DESC byte
+  inversion, `PrefixKey.Sound.desc`, `bytesCmp_complement`).
+
+### LIKE
+
+* `likeMatch_iff`: the O(|s|·|p|) matcher is sound and complete for SQL LIKE as defined by
+  SQL:2016 §8.5 (`%` any sequence of characters, `_` exactly one).
+* `readRegex_likePatternToRegex`: the regex text `like_pattern_to_regex` emits — modelled
+  character by character — reads back as the dot-matches-newline flag and exactly the
+  tokenised pattern: every metacharacter is escaped. `regex_dotAll_iff`: with `(?s)` the regex
+  matches exactly LIKE. `regex_default_counterexample`: without it, `'a\nb' LIKE '%'` was false
+  (section 6).
+* Pattern algebra: `%` matches everything; literal, prefix, suffix and infix patterns mean
+  equality, `starts with`, `ends with` and `contains`; `_`·k matches exactly length k; `%%` is
+  `%`.
+
+### Bitmaps and kernels
+
+Under the tail-bit invariant `WF n` (bits at positions ≥ n are 0, `(n + 63) / 64` words):
+`all_set`, `all_unset`, `set`, `unset`, `and`, `and_inplace`, `or`, `not`, `count_ones`,
+`any`, `pack_from_bytes`, `unpack_to_bytes` and the selection-vector queries denote the
+expected Boolean-list operations and preserve `WF`; the i32/f32 filter kernels produce
+well-formed bitmaps of the predicate; `sumI32Selected_no_overflow`: the i64 accumulator of
+`sum_i32_selected` cannot overflow for up to 2^32 rows. `not_oversized` states exactly what
+`not` does when the word count does not match the length (callers always pass matching
+lengths).
+
+### Aggregation
+
+* `foldAcc_append`: for COUNT(*), COUNT, SUM and AVG over an associative addition with a zero,
+  accumulating `xs ++ ys` equals merging the state of `xs` with the state of `ys`, and fails
+  with the same error.
+* `groupAcc_append`, `groupAcc_chunks`, `groupAcc_chunks_cons`: the same for whole grouping
+  states. For any split of the input into consecutive chunks, merging the workers' states in
+  task order — starting from the first chunk's state, as `ParallelAggregateStream` does —
+  gives the sequential grouping: the same groups, representative key values, accumulators,
+  order of first occurrence and error. This is the correctness argument of parallel GROUP BY.
+* NULL/MISSING policies: COUNT(*) counts rows (`foldAcc_countStar`); COUNT counts arguments that
+  are neither NULL nor MISSING (`foldAcc_count`); SUM of only NULL/MISSING stays empty, i.e.
+  NULL (`foldAcc_sum_absent`); MIN, MAX, SUM, AVG ignore NULL and MISSING (`step_absent`).
+* `minMerge_not_sequential`: MIN over values of incomparable types cannot be merged this way;
+  logq accordingly plans worker-local aggregation only for COUNT, SUM and AVG.
+* `gkey_eq_iff`: two values fall into the same group exactly when Rust's `Value` equality says
+  they are equal (`OrderedFloat` for floats; an Int never equals a Float).
+
+### The reference interpreter
+
+`scanRows_prefix`: a scan with `LIMIT n` depends only on the shortest input prefix that yields
+`n` rows, so later rows — including rows whose evaluation would fail — are never evaluated.
+`runQuery_limit_zero`: `LIMIT 0` returns no rows and evaluates nothing.
+
+## 4. Axioms
+
+[`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
+build if any of the 161 headline theorems depends on anything other than Lean's three standard
+axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
+`native_decide`:
+
+```text
+info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- three-valued logic
+info: Logq/Audit.lean: 10 theorems checked: standard axioms only    -- predicate evaluation
+info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- values
+info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- aggregation
+info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
+info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- float order of the interpreter
+info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- interpreter
+info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
+info: Logq/Audit.lean: 24 theorems checked: standard axioms only    -- sorting and top-N
+info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps
+info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- IEEE-754
+```
+
+## 5. Differential testing
+
+[`tests/lean_differential.rs`](../tests/lean_differential.rs) generates random JSONL tables
+and queries, runs every query through `logq-model` — the Lean interpreter compiled to native
+code, evaluating the very definitions the theorems are about — and through the logq CLI on
+three pipelines:
+
+| Pipeline | How the table is read | What it exercises |
+| --- | --- | --- |
+| row | piped through stdin | the row reader, `FilterStream`, row operators, `BoundedTopN`, `PrefixSortEncoder` |
+| batch | one file, `--threads 1` | typed batch scans, bitmap predicates, batch projection, grouping, sorting |
+| parallel | three shards, `--threads 4` | worker-local scans and partial aggregation merged in task order |
+
+**Tables** have up to 40 rows over five fields with deliberately awkward values: small and
+boundary integers (16777216, 16777217, `i32::MIN`, `i32::MAX`), dyadic and decimal floats,
+`-0.0`, strings with line breaks, `%`, `_`, accents and CJK characters, Booleans, NULL, MISSING,
+and fields of the wrong type.
+
+**Queries** are scans (projection, WHERE, DISTINCT, ORDER BY, LIMIT) and aggregations (global
+or grouped by one or two keys, COUNT(*)/COUNT/SUM/AVG/MIN/MAX of columns or arithmetic,
+WHERE, ORDER BY, LIMIT). Expressions include arithmetic with overflow and division by zero,
+CASE, COALESCE, NULLIF, CAST; predicates include all six comparisons between any two types,
+AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, [NOT] BETWEEN, truthiness and
+constants. String literals are randomly single- or double-quoted.
+
+**Comparison**: the same rows in the same order where SQL defines the order (scans in input
+order, any ORDER BY, which must be stable, and LIMIT after it); the same multiset where it
+does not (GROUP BY and DISTINCT without ORDER BY); and an error exactly when the model
+reports one. JSON output cannot distinguish NULL from MISSING, renders NaN and infinities as
+`null`, and prints an integral float without a fraction, so values are compared accordingly
+(an integer exactly, a float by its f32 bit pattern).
+
+**Depth**: `cargo test` runs 48 tables × 12 queries × 3 pipelines; CI and `scripts/verify.sh`
+run 400 tables. A run of 600 tables (7,200 queries, 21,600 pipeline runs) found no divergence.
+
+**Does it detect bugs?** Each of the defects of section 6 that is visible in query results was
+re-introduced on its own, and the differential test (200 tables) reported it:
+
+| Re-introduced defect | Divergences |
+| --- | ---: |
+| LIKE regex without `(?s)` | 30 |
+| Int/Float comparison through f32 | 3 |
+| Row filter stops at the first UNKNOWN conjunct | 30 |
+| Row-path `ORDER BY … LIMIT 0` reads the input | 32 |
+
+## 6. Defects found and fixed
+
+Each fix has a regression test in [`tests/verified_semantics.rs`](../tests/verified_semantics.rs)
+that runs on all three pipelines and names the theorem it checks.
+
+1. **The row filter could hide errors, and whether a query failed depended on timing.**
+   `FilterStream` stopped evaluating at the first conjunct that was not TRUE, and reordered
+   conjuncts every 1024 rows by measured evaluation time. The batch evaluator — like
+   `Formula::evaluate_impl` — skips the right operand of AND only when the left is FALSE. So
+   `select s from it where a > 1 and cast(s as int) > 0` on `{"a": null, "s": "bad"}` succeeded
+   from stdin and failed from a file, and with conjuncts such as `x = 2 and cast(s as int) > 0`
+   the outcome depended on which order the timing heuristic chose
+   (`filterConjOld_hides_error`, `filterConjOld_order_matters`). The filter now evaluates
+   conjuncts in written order with the same semantics (`filterConj_flattenAnd`); dropping the
+   per-conjunct timers also removes two clock reads per conjunct and row.
+2. **LIKE wildcards did not match line breaks.** The regex crate's `.` excludes `\n`, so
+   `msg like '%error%'` missed `"first line\nerror here"` and `'%'` did not match every string.
+   The regex is now compiled with `(?s)` (`regex_dotAll_iff`, `regex_default_counterexample`).
+3. **Mixed Int/Float comparisons rounded the integer to f32.** `16777217 > 16777216.0` was
+   false, `<` was not transitive, and WHERE disagreed with ORDER BY, MIN and MAX, which compare
+   exactly. Comparisons are now exact through f64, as PartiQL requires
+   (`compareOld_not_transitive`, `compareRel_eq_sortCmp`, `specCmp64_ofInt32_widen_real`).
+4. **Single-quoted string literals did not parse**, although they are PartiQL's string syntax
+   and the README used them throughout (`where elb_status_code = '500'`). They are now string
+   literals; double quotes keep working.
+5. **Empty string literals (`''`, `""`) did not parse.**
+6. **`NOT` had the wrong precedence and was rejected in most positions.** `not s = 'a'` parsed
+   as `(not s) = 'a'` and silently returned no rows; `not x > 1` failed with a type mismatch;
+   `(not b)` and `select not b` were syntax errors. `NOT` is now a prefix operator that binds
+   looser than comparisons and tighter than AND, as in SQL.
+7. **CASE branches accepted only a primary expression**, so `then x + 1` and a nested CASE
+   without parentheses were syntax errors.
+8. **Row-path `ORDER BY … LIMIT 0` evaluated the whole input**, reporting errors from rows that
+   no other pipeline reads (every other `LIMIT 0` returns before reading;
+   `runQuery_limit_zero`).
+9. **Row errors raised while a blocking row operator consumed its input were reported as
+   `Stream Error`**, without the cause or location. They are now rendered like every other
+   runtime error.
+
+Findings 4–9 came from the differential test; findings 1–3 from writing the model and its
+proofs. The proof work also confirmed several things the code does right, for example that the
+prefix sort's bit tricks are exact (`compare_encodeKey`), that the bitmap evaluator's masks are
+exactly the short-circuit semantics (`evalB_spec`), and that `try_push_lazy` decides like
+`try_push` (`topNAcceptsLazy_eq`).
+
+## 7. Deviations and open findings
+
+These are documented behaviours or findings that were not changed, because they are either
+deliberate or need a product decision:
+
+* **Constant folding may drop errors.** `x > 1 and 2 < 1` folds to FALSE before `x > 1` is
+  evaluated, so a type error in `x > 1` is not reported (`fold_hides_error`). SQL leaves the
+  evaluation order of AND unspecified, and both pipelines fold, so they agree.
+* **Conjunct reordering stays off.** `logical/optimizer.rs` has a static cost order for
+  conjuncts (`reorder_and_conjuncts`) that the planner does not use. Any reordering changes
+  which errors a query reports (`filterConjOld_order_matters`), so enabling it needs either
+  conjuncts that cannot fail or a decision that error reporting may depend on the plan.
+* **Equality distinguishes Int from Float** (`1 = 1.0` is false) while ordered comparisons are
+  numeric. This is documented behaviour; `BETWEEN 1.0 AND 1.0` therefore accepts `1` although
+  `= 1.0` does not.
+* **ORDER BY differs from the PartiQL order in two places**: NaN sorts after every number
+  (PartiQL: before `-inf`), and strings sort before timestamps (PartiQL: timestamps first).
+* **String escapes are recognised but not decoded**: `"a\"b"` keeps the backslash and `"a\nb"`
+  is four characters. Decoding them would change the meaning of existing queries.
+* **Operator precedence**: postfix `IS`, `LIKE`, `IN` and `BETWEEN` bind tighter than
+  arithmetic (`a + b is null` is `a + (b is null)`), and `=`/`!=` bind looser than `<`/`>`
+  (SQL gives all comparisons one level). Parenthesise such expressions.
+* **LIKE** has no `ESCAPE` clause, and patterns with more than about ten thousand wildcards
+  exceed the regex size limit and fail.
+* **Parallel float sums** add f64 partial sums in a different association than a sequential
+  scan. Integer inputs are summed exactly (the accumulator is exact below 2^53), and so are
+  floats whose partial sums are exactly representable; in general the last bits of a float
+  SUM or AVG can depend on the thread setting. `foldAcc_append` is stated for associative
+  addition for this reason.
+* **Preconditions checked only by `debug_assert`**: bitmap operands of equal length, bytes 0/1
+  for `pack_from_bytes`, a key per sort column for `try_push_lazy`. The model states what
+  happens outside them (`not_oversized`, `packFromBytes_lowbit_spec`); all call sites satisfy
+  them. The prefix sort stores row indices as u32 and would misbehave beyond 2^32 rows in one
+  sort.
+
+## 8. What is not proved
+
+* **That the Rust code implements the model.** There is no mechanical translation from Rust to
+  Lean. The link is the differential test of section 5 and the regression tests: strong
+  evidence, not proof.
+* **The parser and the planner.** The grammar is exercised by the differential test (every
+  generated query is parsed by the real parser) but not modelled; neither is planning.
+* **Language outside the fragment**: joins, set operations, subqueries, GROUP AS,
+  percentiles, approximate aggregates, DateTime/Host/HttpRequest values, object and array
+  paths, and the function library beyond arithmetic and CAST.
+* **Input formats**: JSON validation and selective parsing, ELB/ALB/S3/Squid/CLF/regex
+  readers, gzip decoding.
+* **Resource behaviour**: the `--max-memory` accounting, worker queues, cancellation and
+  thread interleavings (the parallel pipeline is tested, not proved).
+* **Float arithmetic values.** Orders, keys and conversions of floats are proved; the results
+  of float `+ - * /` are trusted to be the correctly rounded IEEE-754 operations, which both Lean
+  and Rust delegate to the hardware.
+
+## 9. Keeping model and code in sync
+
+When changing one of these Rust items, update the Lean definition that names it in its doc
+comment, rebuild the model, and run `./scripts/verify.sh`:
+
+| Rust | Lean |
+| --- | --- |
+| `Formula::evaluate_impl`, `BoundFormula::evaluate` | `Form.eval`, `evalCond` |
+| `FilterStream::next` | `Form.filterConj` |
+| `Formula::fold_constants`, `evaluate_constant_comparison` | `Form.fold`, `constVal` |
+| `evaluate_truth` (`batch_predicate.rs`) | `Form.evalB` |
+| `Relation::compare_ref`, `ordered_cmp` | `Value.compareRel` |
+| `compare_values`, `type_rank` | `Value.sortCmp`, `Value.typeRank` |
+| `value_less_than` | `Value.lessThan` |
+| `src/functions/arithmetic.rs`, `FunctionDef::call` | `Value.arith` |
+| `cast_value` | `castValue` |
+| `like_pattern_to_regex` | `Like.likePatternToRegex`, `Like.tokenize` |
+| `AccumulatorState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `finalize` |
+| `PartialAggregateState::merge` | `Group.mergeGroups` |
+| `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort` |
+| `encode_number`, `encode_value` | `IEEE.encodeNumber64`, `IEEE.numericSlot` |
+| `Bitmap`, `SelectionVector`, `kernels.rs` | `Bitmap.Bitmap`, `Bitmap.SelectionVector`, `Bitmap.filter*` |
+
+A change of semantics that the differential test exercises makes it fail until the model is
+updated; a change of an optimized algorithm should come with the corresponding equivalence
+theorem.

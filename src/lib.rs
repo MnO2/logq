@@ -1,3 +1,15 @@
+//! logq: a PartiQL query engine for server logs.
+//!
+//! The `logq` binary is the main interface (see the README); this library exposes the same
+//! engine. [`app::run`] and [`app::run_with_memory_limit`] parse, plan and execute a query
+//! against a [`common::types::DataSourceRegistry`] of named tables and write the result to
+//! stdout; [`app::explain`] prints the plan.
+//!
+//! The pipeline is `syntax` (parser, desugaring) → `logical` (planning) → `execution` (row
+//! and columnar batch operators, readers, parallel scans) with `functions` (the scalar
+//! function registry) and `simd` (bitmaps and typed kernels). The core semantics are
+//! modelled and proved in Lean 4 (`lean/` in the repository, see `docs/verification.md`).
+
 extern crate chrono;
 extern crate nom;
 extern crate prettytable;

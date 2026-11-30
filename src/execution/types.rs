@@ -1,3 +1,13 @@
+//! Physical plan nodes, expression and predicate evaluation, and aggregate state.
+//!
+//! * `Expression::expression_value_impl` and `Formula::evaluate_impl` are the reference
+//!   scalar semantics: errors propagate, AND skips its right operand only when the left one is
+//!   FALSE, OR only when it is TRUE (`Form.eval` in `lean/Logq/Formula.lean`).
+//! * `Relation::compare_ref` compares values; Int and Float compare exactly (`ordered_cmp`).
+//! * `AccumulatorState` holds COUNT/SUM/AVG/MIN/MAX/… state; SUM and AVG accumulate in f64.
+//! * `Node::get_with_memory_limit` chooses the batch or row pipeline for each subtree and
+//!   builds the executable stream.
+
 use super::datasource::{ReaderBuilder, ReaderError};
 use super::stream::{
     CrossJoinStream, DistinctStream, ExceptStream, FilterStream, GroupByStream, HashJoinStream, InMemoryStream,

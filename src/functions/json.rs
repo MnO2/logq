@@ -1,3 +1,5 @@
+//! JSON functions: extracting values and scalars from JSON strings by path.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

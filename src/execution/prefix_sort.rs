@@ -1,3 +1,14 @@
+//! ORDER BY machinery for the row pipeline.
+//!
+//! * `compare_values` is the total order of ORDER BY: numbers compare exactly across Int and
+//!   Float (NaN last), then by type family; NULL and MISSING sort last ascending.
+//! * `BoundedTopN` keeps the best `k` rows of `ORDER BY … LIMIT k` in a max-heap; ties keep
+//!   input order through an ordinal. It returns exactly the first `k` rows of the stable sort
+//!   (`topN_eq_take` in `lean/Logq/Sort.lean`).
+//! * `PrefixSortEncoder` sorts by fixed-width byte keys (`encode_number` is the IEEE-754 total
+//!   order transform, proved in `lean/Logq/IEEE.lean`), falling back to `compare_records` for
+//!   truncated strings and timestamps; the result is the stable sort (`prefixSort_eq_stableSort`).
+
 use chrono;
 use std::collections::VecDeque;
 use std::convert::TryInto;

@@ -1,3 +1,5 @@
+//! Array functions: sorting (with the ORDER BY order), deduplication, membership, slicing and joining.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

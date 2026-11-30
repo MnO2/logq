@@ -1,3 +1,5 @@
+//! Type functions: `typeof` and `try_cast`.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

@@ -1,4 +1,6 @@
-// src/execution/batch.rs
+//! Columnar batches: [`TypedColumn`] (typed data plus NULL and MISSING bitmaps), [`ColumnBatch`]
+//! with a selection vector, the [`BatchStream`] trait, and the adapter that turns batches back
+//! into rows for row-only consumers.
 
 use crate::common::types::Value;
 use crate::execution::stream::{Record, RecordStream};

@@ -1,4 +1,6 @@
-// src/execution/batch_orderby.rs
+//! Batch ORDER BY: compacts active rows, sorts a permutation index with columnar comparators,
+//! and emits sorted batches; with LIMIT it keeps a bounded top-N and materializes only accepted
+//! rows (`try_push_lazy`).
 
 use crate::common::types::Value;
 use crate::execution::batch::*;

@@ -1,3 +1,5 @@
+//! Date and time functions: `date_part`, `time_bucket` (compiled once per query) and related helpers.
+
 use crate::common;
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;

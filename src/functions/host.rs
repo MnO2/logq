@@ -1,3 +1,5 @@
+//! Host functions: `host_name` and `host_port` of `host:port` fields.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

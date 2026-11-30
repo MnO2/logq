@@ -1,3 +1,6 @@
+//! The abstract syntax tree produced by the parser: queries and set operations, SELECT
+//! statements, FROM clauses with joins, expressions, paths and literals.
+
 use crate::common::types::VariableName;
 use ordered_float::OrderedFloat;
 use std::fmt;

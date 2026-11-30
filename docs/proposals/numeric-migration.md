@@ -3,14 +3,14 @@
 Status: proposed contract, **not the current runtime**. The 2026-09-06 milestones
 retain `Value::Int(i32)`, `Value::Float(OrderedFloat<f32>)`, Int32 / Float32
 columns, and their current output behavior. The boundary regression in
-[`tests/execution_matrix.rs`](../tests/execution_matrix.rs) deliberately records
+[`tests/execution_matrix.rs`](../../tests/execution_matrix.rs) deliberately records
 today's precision loss outside the i32 range. It is not an endorsement of that
 behavior for a future wider runtime.
 
 This proposal makes the gates in the
-[earlier numeric contract](performance-expansion-2026-09-05.md#numeric-migration-contract)
+[earlier numeric contract](../performance/2026-09-05-expansion.md#numeric-migration-contract)
 concrete. It requires an explicit compatibility release and a corresponding
-change to the invariant in [`CLAUDE.md`](../CLAUDE.md). Increasing the widths in a
+change to the invariant in [`CLAUDE.md`](../../CLAUDE.md). Increasing the widths in a
 reader or a fast kernel alone is not an acceptable migration.
 
 ## Input and representation

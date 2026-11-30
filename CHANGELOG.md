@@ -1,5 +1,28 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Lean verification and semantic fixes (2026-11-30)
+
+### Verification
+
+- Add a Lean 4 model of logq's query semantics in `lean/` (core Lean only): three-valued logic, predicate evaluation with errors and short-circuiting, the row filter, constant folding, the batch bitmap evaluator, exact value comparison, LIKE, accumulators and the merge of parallel partial states, stable sort, top-N, the prefix sort and its IEEE-754 keys, and the bitmap kernels. Merging worker-local GROUP BY states in task order is proved equal to sequential grouping. A build-time audit checks that the 161 headline theorems use only Lean's standard axioms.
+- Add `tests/lean_differential.rs`, which runs random queries over random tables through the row, batch and parallel pipelines and requires each to return the answer of the model's reference interpreter, a `verified-model` CI job, and `scripts/verify.sh`. See [the verification guide](docs/verification.md).
+
+### Fixed
+
+- The row filter evaluates conjuncts in written order with the semantics of the batch evaluator: an UNKNOWN conjunct no longer skips later conjuncts (and their errors), and conjuncts are no longer reordered by measured evaluation time, which made errors depend on timing. Queries read from stdin and from files now fail or succeed alike.
+- `LIKE` wildcards `%` and `_` match line breaks.
+- Ordered comparisons between Int and Float are exact instead of rounding the integer to Float32, so `16777217 > 16777216.0` holds and WHERE agrees with ORDER BY, MIN and MAX.
+- Single-quoted string literals (`'500'`, PartiQL's syntax, used throughout the README) and empty string literals (`''`, `""`) parse.
+- `NOT` binds looser than comparisons and tighter than `AND`: `not s = 'a'` means `not (s = 'a')` instead of `(not s) = 'a'`, which silently returned no rows. `NOT` is accepted inside parentheses and in SELECT.
+- CASE `THEN`/`ELSE` branches accept any expression, including arithmetic and a nested CASE.
+- Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
+- Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
+
+### Documentation
+
+- Reorganize `docs/`: an index ([docs/README.md](docs/README.md)), dated performance reports under `docs/performance/`, the numeric proposal under `docs/proposals/`, the PartiQL specification under `docs/reference/`, and an index of the design history ([docs/plans/README.md](docs/plans/README.md)). Add [CONTRIBUTING.md](CONTRIBUTING.md) with the repository layout, workflow and release steps, and current benchmark measurements to [docs/benchmarks.md](docs/benchmarks.md).
+- Exclude `lean/` from the published crate.
+
 ## 0.3.0 - 2026-09-07
 
 ### execution, reuse, and capacity milestones (2026-09-06)
@@ -10,7 +33,7 @@
 - Keep SQL constants out of the source-field namespace, apply FROM aliases to stdin consistently with files, and fix duplicate-alias full-sort/Top-N binding and a Top-N panic. Accept following clauses after IN, postfix and CAST expressions.
 - Add a same-engine fresh/reused-plan diagnostic and a bounded fixed-schema external-sort example with temporary-disk quotas and exact-output validation. Retain both as experiments: measurements do not justify a production session API, and production spilling still needs lossless dynamic-value storage and shared query accounting.
 - Add generated cross-path correctness checks and a generated conformance index checked in CI. Runtime numbers remain Int32/Float32.
-- Publish reproducible CLI, lifecycle, kernel and external-sort runners with independent answer checks, immutable manifests and archived source/binary identities. Record the completed plan, [measured adoption decisions](docs/performance-execution-2026-09-06.md), and a proposed [Int64/Float64 compatibility contract](docs/numeric-migration.md).
+- Publish reproducible CLI, lifecycle, kernel and external-sort runners with independent answer checks, immutable manifests and archived source/binary identities. Record the completed plan, [measured adoption decisions](docs/performance/2026-09-06-execution.md), and a proposed [Int64/Float64 compatibility contract](docs/proposals/numeric-migration.md).
 
 ### correctness, performance, and documentation audit (2026-09-06)
 
@@ -34,7 +57,7 @@
 - Add diagnostic aggregation, expression, reader/task and gzip phase probes. Keep plain aggregate task scheduling unchanged after skew controls; do not enable broader kernels from isolated timings alone.
 - Add opt-in Parquet/persisted ClickHouse reuse experiments with full representation checks, immutable prepared identities, preparation/storage costs and actual 1/10/100-query fresh-process and session controls. General transparent caching remains deferred outside the validated input contract.
 - Resolve the existing lru dependency to 0.18.2 for RUSTSEC-2026-0253 and pass the advisory gates.
-- Record final paired CLI controls, phase measurements, adoption decisions and limitations in [the next-milestones report](docs/performance-next-milestones-2026-09-05.md).
+- Record final paired CLI controls, phase measurements, adoption decisions and limitations in [the next-milestones report](docs/performance/2026-09-05-next-milestones.md).
 
 ### performance expansion (2026-09-05)
 
@@ -43,7 +66,7 @@
 - Correct computed SUM/AVG/COUNT inputs that previously read missing projection fields. Keep separate function occurrences independent and report COUNT/approximate cardinality outside the public Int32 range instead of silently narrowing, including the fixed-format COUNT scan fast path.
 - Add deterministic paired workloads with independent answer checking, thread/CPU/RSS controls and reproducible provenance. Add identical-kernel JSON reader and allocation probes; JSON dictionary construction remains experimental because measured total query cost did not show a stable benefit.
 - Track implementation and the acceptance criteria for subsequent aggregation, Top-K, shard scheduling, spilling, columnar reuse and numeric-width work in [the expansion plan](docs/plans/2026-09-05-performance-expansion.md).
-- Recorded paired 100K/500K-row workloads, isolated scanner/allocation experiments and original JSONL/ELB/ClickHouse controls in [the expansion report](docs/performance-expansion-2026-09-05.md), including the remaining COUNT gap and CPU/RSS tradeoffs.
+- Recorded paired 100K/500K-row workloads, isolated scanner/allocation experiments and original JSONL/ELB/ClickHouse controls in [the expansion report](docs/performance/2026-09-05-expansion.md), including the remaining COUNT gap and CPU/RSS tradeoffs.
 
 ### performance corrections (2026-09-05)
 
@@ -55,7 +78,7 @@
 - Reuse LIKE regex search caches and dictionary matching, tokenizer offset storage and group key buffers. Compare TopK keys before constructing rejected payloads, and move full-sort output through its permutation.
 - Compile time-bucket intervals once and aggregate computed batch buckets without assuming raw logs are sorted. Preserve timezone offsets, fractional timestamps and arbitrary input ordering.
 - Make benchmark queries fail visibly, validate answers against an independent oracle, fix multi-key ORDER BY parsing and LIMIT timing, and record thread settings, data/query/binary hashes and build provenance.
-- Recorded answer-checked 100 MiB/1 GiB comparisons, 1/2/4/8-thread scaling and memory-ceiling controls in [the performance report](docs/performance-2026-09-05.md).
+- Recorded answer-checked 100 MiB/1 GiB comparisons, 1/2/4/8-thread scaling and memory-ceiling controls in [the performance report](docs/performance/2026-09-05-results.md).
 
 ## 0.2.0 - 2026-07-11
 

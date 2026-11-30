@@ -1,3 +1,6 @@
+//! The logical plan (`Node`, `Expression`, `Formula`) and its conversion into the physical
+//! plan of `execution::types`. Literals become constants, so JSON fields cannot shadow them.
+
 use crate::common::types as common;
 use crate::common::types::{DataSource, VariableName};
 use crate::execution::types as execution;

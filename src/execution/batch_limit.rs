@@ -1,4 +1,5 @@
-// src/execution/batch_limit.rs
+//! Batch LIMIT: truncates the selection and stops pulling batches once the limit is reached,
+//! so later input is not read.
 
 use crate::execution::batch::*;
 use crate::execution::types::StreamResult;

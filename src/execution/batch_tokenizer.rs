@@ -1,4 +1,5 @@
-// src/execution/batch_tokenizer.rs
+//! Tokenizes log lines into field byte ranges (quoted, bracketed and plain fields) with memchr,
+//! for the batch scans of the fixed formats.
 
 /// Tokenize a single line into field byte ranges (start, end).
 /// Mirrors the existing LogTokenizer but works on &[u8] and returns

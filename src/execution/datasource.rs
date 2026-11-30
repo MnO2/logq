@@ -1,3 +1,7 @@
+//! Readers for every input: built-in log formats, JSONL, regex formats, stdin, files,
+//! globs and comma lists, with gzip detected by extension or magic bytes (all members of a
+//! concatenated gzip are read). Also the field schemas of the fixed formats.
+
 use super::regex_format::{RegexFormat, RegexFormatError};
 use super::stream::Record;
 use crate::common;

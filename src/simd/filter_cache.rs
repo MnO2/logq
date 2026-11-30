@@ -1,4 +1,4 @@
-// src/simd/filter_cache.rs
+//! Two-pass string filters: evaluate each distinct value once, then broadcast the result to its rows.
 
 use crate::simd::bitmap::Bitmap;
 use hashbrown::HashMap;

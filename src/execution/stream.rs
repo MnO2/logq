@@ -1,3 +1,7 @@
+//! Row execution: [`Record`] and the pull-based [`RecordStream`] operators (scan, filter,
+//! map, limit, distinct, grouping, joins, set operations). Records preserve insertion order;
+//! LIMIT stops pulling as soon as it has its rows.
+
 use super::datasource::RecordRead;
 use super::types::{
     AggregateDef, Expression, ExtractionStrategy, Formula, GroupState, LogicalJoinType, Named, NamedAggregate, Node,

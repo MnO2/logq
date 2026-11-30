@@ -1,3 +1,6 @@
+//! The JSONL batch scan: decodes required fields straight into column builders, validating
+//! every consumed line in full.
+
 use crate::common::types::Value;
 use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};

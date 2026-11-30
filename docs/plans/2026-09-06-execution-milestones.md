@@ -105,5 +105,5 @@ repairs are enabled. M4 and M5 remain reproducible diagnostic experiments after
 measuring reuse benefit and fixed-schema sorting capacity; a production session
 API, native Parquet reader and general spilling are not adopted. Runtime widening
 and per-operator timing remain gated by their explicit compatibility/accounting
-contracts. See the [measured report](../performance-execution-2026-09-06.md) for
+contracts. See the [measured report](../performance/2026-09-06-execution.md) for
 final binary identity, full-query controls, experiment results and next gates.

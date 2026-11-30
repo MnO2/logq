@@ -1,10 +1,12 @@
+//! Vectors with zeroed padding past the end, so SIMD loads may overshoot the last element safely.
+
 use std::ops::Deref;
 use std::ptr;
 
 /// Number of bytes of zeroed padding appended past the logical end.
 const SIMD_PADDING: usize = 32;
 
-/// An immutable vector that guarantees at least [`SIMD_PADDING`] bytes of
+/// An immutable vector that guarantees at least `SIMD_PADDING` bytes of
 /// zeroed memory past the logical end.  This makes it safe for SIMD routines
 /// to perform unaligned reads that overshoot the last element without
 /// triggering undefined behaviour from uninitialised memory.
@@ -28,7 +30,7 @@ impl<T: Copy + Default> PaddedVec<T> {
     }
 
     /// Creates a `PaddedVec` of `len` default-initialised elements with
-    /// at least [`SIMD_PADDING`] bytes of zeroed padding past the logical
+    /// at least `SIMD_PADDING` bytes of zeroed padding past the logical
     /// end.
     pub fn with_len(len: usize) -> Self {
         let pad = Self::pad_elements();

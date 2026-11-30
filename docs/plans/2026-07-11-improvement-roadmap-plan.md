@@ -125,7 +125,7 @@ WS1 and WS2 are independent and can run in parallel. Everything else should land
 
 ## WS5 — Competitor benchmark suite
 
-**Why:** All current numbers are self-relative (see `docs/perf-analysis.md`). Publishing comparisons against established tools both finds real weaknesses and is the strongest README asset a tool like this can have.
+**Why:** All current numbers are self-relative (see `docs/performance/2026-04-05-optimization-log.md`). Publishing comparisons against established tools both finds real weaknesses and is the strongest README asset a tool like this can have.
 
 **Tasks:**
 

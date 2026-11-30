@@ -1,6 +1,6 @@
 # Execution, reuse and capacity results — 2026-09-06
 
-The [six-milestone plan](plans/2026-09-06-execution-milestones.md) produced three
+The [six-milestone plan](../plans/2026-09-06-execution-milestones.md) produced three
 production execution improvements, several SQL correctness repairs, and two
 bounded architecture experiments. This report supersedes intermediate samples
 for this work; the earlier September 5 and audit reports retain their original
@@ -55,7 +55,7 @@ in `build-verified.json` and `source-verified.tar.gz`, and final architecture
 results in `verified-architecture/architecture-results/`. These temporary files
 are not repository dependencies. Archived scripts, exact argv, input manifests
 and binary hashes make their measurement identity inspectable. Reproduction
-commands are in the [benchmark README](../scripts/bench_e2e/README.md#execution-and-architecture-milestones-2026-09-06).
+commands are in the [benchmark README](../../scripts/bench_e2e/README.md#execution-and-architecture-milestones-2026-09-06).
 
 ## M1–M3: full-query results
 
@@ -165,7 +165,7 @@ does not justify introducing a public session lifecycle, invalidation protocol
 or result cache. Retain the diagnostic so a future workload can establish a
 material benefit.
 
-The prior [prepared-data experiment](performance-next-milestones-2026-09-05.md#representation-and-adoption-boundaries)
+The prior [prepared-data experiment](2026-09-05-next-milestones.md#representation-and-adoption-boundaries)
 already charges conversion, validation and storage under a restricted schema.
 Its ClickHouse/Parquet results do not measure a native logq reader. A future
 native pilot should use explicit schema/presence metadata, versioned numeric
@@ -229,7 +229,7 @@ fixed-schema proof is retained without adding a partially supported `--spill`.
   whitespace after IN/postfix/CAST expressions no longer blocks later clauses.
 - Generated cross-path fixtures compare stdin, file, concatenated gzip and mixed
   shards at one/four threads with independent answers. Boundary fixtures pin
-  current Int32/Float32 behavior; [the migration contract](numeric-migration.md)
+  current Int32/Float32 behavior; [the migration contract](../proposals/numeric-migration.md)
   specifies a future wider runtime without changing precision in these kernels.
 - The conformance index is generated from 61 executable cases. Run
   `python3 scripts/render_conformance.py`; CI uses `--check` to reject drift.

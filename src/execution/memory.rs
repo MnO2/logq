@@ -1,3 +1,6 @@
+//! The query-wide `--max-memory` tracker and per-operator reservations. Estimates retained
+//! execution state (keys, values, records, hash tables, candidate rows), not process RSS.
+
 use crate::common::types::Value;
 use crate::execution::stream::Record;
 use crate::execution::types::{StreamError, StreamResult};

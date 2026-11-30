@@ -1,3 +1,5 @@
+//! The scalar function library and its registry.
+
 pub mod arithmetic;
 pub mod array;
 pub mod bitwise;

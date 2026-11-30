@@ -1,4 +1,5 @@
-// src/execution/batch_distinct.rs
+//! Batch DISTINCT: deselects rows whose key was already seen, keeping first occurrences and
+//! reserving memory for the seen-key set.
 
 use crate::common::types::Value;
 use crate::execution::batch::*;

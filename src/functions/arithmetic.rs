@@ -1,3 +1,7 @@
+//! Arithmetic and math functions. Integer `+ - * /` and `abs` are checked: a result outside
+//! Int32 is an error; integer division by zero is NULL. Int/Float mixtures round the integer to
+//! Float32 first.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

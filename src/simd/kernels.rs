@@ -1,4 +1,6 @@
-// src/simd/kernels.rs
+//! Auto-vectorizable kernels: column-versus-constant comparisons producing byte masks,
+//! string equality and substring search, selected sums and counts, and hashing. The f32
+//! comparisons use IEEE semantics and are only used when no NaN is involved.
 
 use crate::simd::bitmap::Bitmap;
 

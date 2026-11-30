@@ -90,7 +90,7 @@ Generated measurements live under ignored benchmark results directories.
   answer validation. Historical arithmetic/CASE failures remain explicitly
   untimed. Default/all-feature Rust suites passed 982/983 tests; Python passed
   30 tests; formatting, Clippy, Rust 1.85 and five Criterion targets passed.
-- See [the final report](../performance-expansion-2026-09-05.md) for complete
+- See [the final report](../performance/2026-09-05-expansion.md) for complete
   tables, regression/CPU/RSS caveats, exact provenance and the next experiment
   order. Follow-on directions above remain separately scoped work, not completed
   architecture changes.

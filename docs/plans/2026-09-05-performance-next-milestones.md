@@ -88,7 +88,7 @@ isolated under newly created benchmark directories.
 
 Completed M1–M4 with explicit adoption/rejection decisions. Runtime commits are
 `1706b8a`, `6cf329d` and `cc09911`. See
-[the measured results and limitations](../performance-next-milestones-2026-09-05.md)
+[the measured results and limitations](../performance/2026-09-05-next-milestones.md)
 and [benchmark commands](../../scripts/bench_e2e/README.md).
 
 All final CLI matrices passed their complete answer and provenance checks.

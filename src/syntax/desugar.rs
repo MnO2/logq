@@ -1,3 +1,7 @@
+//! Rewrites syntactic sugar into core expressions before planning: `BETWEEN` and
+//! `NOT BETWEEN` into comparisons, `COALESCE` into nested CASE, `NULLIF` into CASE. The
+//! rewrites preserve three-valued logic and evaluation order.
+
 use super::ast::*;
 
 /// Desugar a top-level Query (which may be a set operation or a single SELECT).

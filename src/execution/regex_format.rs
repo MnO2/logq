@@ -1,3 +1,6 @@
+//! User-defined regex formats from a TOML file: named captures become columns, with optional
+//! int, float and datetime types.
+
 use crate::common::types::{Value, Variables};
 use ordered_float::OrderedFloat;
 use regex::Regex;

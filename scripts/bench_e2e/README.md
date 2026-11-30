@@ -68,7 +68,7 @@ python3 scripts/bench_e2e/architecture_milestones.py --work-dir /tmp/logq-archit
 
 The runner exclusively creates `architecture-results`, hashes inputs/binaries,
 and archives its source. Allow space for the generated source, SQLite oracle,
-temporary runs and complete output files. Read [the measured decisions](../../docs/performance-execution-2026-09-06.md)
+temporary runs and complete output files. Read [the measured decisions](../../docs/performance/2026-09-06-execution.md)
 before treating probe-only timings as production performance.
 
 ## Prerequisites

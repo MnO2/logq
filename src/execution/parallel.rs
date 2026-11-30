@@ -1,3 +1,11 @@
+//! Parallel scans and aggregation.
+//!
+//! Plain files of at least 16 MiB are memory-mapped and split into newline-aligned tasks;
+//! independent JSONL shards are scheduled per file. Workers send batches or partial aggregate
+//! states over bounded queues, which the consumer drains in task order, so output order and
+//! the first error are those of a sequential scan. Partial COUNT/SUM/AVG states are merged in
+//! task order (see `batch_groupby.rs`).
+
 #[cfg(test)]
 use crate::common::types::Value;
 use crate::common::types::Variables;

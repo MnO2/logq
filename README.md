@@ -17,11 +17,14 @@ JSONL file (Apple M4 Pro, warm filesystem cache, five measured runs; lower is be
 | Top-10 latency | 848 ms | 59 ms | 295 ms | unsupported |
 | User-agent substring | 1,982 ms | 55 ms | 300 ms | 593 ms |
 
-logq's streaming queries used 8–9 MiB peak RSS in that run. Subsequent execution
-changes are measured in the September 5 [performance results](docs/performance-2026-09-05.md),
-[expanded workloads](docs/performance-expansion-2026-09-05.md), and
-[operator and file controls](docs/performance-next-milestones-2026-09-05.md).
-The September 6 [execution milestones](docs/performance-execution-2026-09-06.md)
+logq's streaming queries used 8–9 MiB peak RSS in that run. Re-measured on
+November 30, 2026 with the same corpus, host model, and answer-checked harness,
+logq answers these five queries in 21–32 ms with default threads and 111–155 ms on
+one thread (the other tools were not re-measured). Subsequent execution
+changes are measured in the September 5 [performance results](docs/performance/2026-09-05-results.md),
+[expanded workloads](docs/performance/2026-09-05-expansion.md), and
+[operator and file controls](docs/performance/2026-09-05-next-milestones.md).
+The September 6 [execution milestones](docs/performance/2026-09-06-execution.md)
 cover nested pruning, batch output, arithmetic, plan reuse, and external sorting.
 See the [benchmark guide](docs/benchmarks.md) for versions, methodology, and limitations.
 
@@ -175,6 +178,9 @@ logq query 'select path, status from it where status >= 500' \
 
 ## SQL Feature Reference
 
+String literals use single quotes (`'500'`), as in PartiQL; double quotes (`"500"`) are
+also accepted as string literals. `''` is the empty string.
+
 ### SELECT and Projection
 
 ```sql
@@ -203,7 +209,8 @@ select * from it where backend_processing_time > 1.0
 -- Boolean logic with AND/OR/NOT
 select * from it where elb_status_code = '500' and sent_bytes > 1000
 
--- LIKE pattern matching (% = any chars, _ = single char)
+-- LIKE pattern matching (% = any sequence of characters, _ = one character;
+-- both also match line breaks)
 select * from it where user_agent like '%Chrome%'
 
 -- BETWEEN
@@ -259,7 +266,13 @@ when only distinct keys are needed. See the [executable SQL examples](tests/conf
 
 Numeric equality currently distinguishes integers from floats. SUM returns a
 float, so use `having sum(score) = 25.0` for equality; ordered comparisons such
-as `sum(score) > 25` compare across numeric types.
+as `sum(score) > 25` compare across numeric types, exactly (an Int is never
+rounded to Float32 for a comparison).
+
+`NOT` binds more loosely than comparisons and more tightly than `AND`, as in SQL:
+`not status = 200 and x > 1` means `(not (status = 200)) and (x > 1)`. Postfix
+`IS`, `LIKE`, `IN`, and `BETWEEN` bind more tightly than arithmetic, so write
+`(a + b) is null`.
 
 ### ORDER BY and LIMIT
 
@@ -555,7 +568,24 @@ PIVOT, Ion literals, and bag literals (`<<>>`). See the
 coverage. Equality joins use hash joins where supported; other join predicates
 can require nested loops. Full sorts, high-cardinality groups, exact percentiles,
 and deduplication may retain substantial state. See [the architecture](docs/architecture.md)
-for execution and memory behavior.
+for execution and memory behavior. LIKE has no `ESCAPE` clause, and string literal
+escapes such as `\"` are accepted but kept verbatim.
+
+## Verification
+
+The core query semantics are modelled in Lean 4 and proved correct: three-valued
+logic and predicate evaluation (including errors and short-circuiting), the batch
+pipeline's bitmap evaluator, exact value comparison, LIKE, aggregation and the merge
+of parallel partial results, stable sorting, top-N, the IEEE-754 sort keys, and the
+bitmap kernels. The model also compiles to a reference interpreter: a differential
+test runs random queries over random tables through the row, batch, and parallel
+pipelines and requires all three to return the model's answer. See
+[docs/verification.md](docs/verification.md) for what is proved, what is tested, and
+the defects this work found and fixed.
+
+```bash
+./scripts/verify.sh        # lake build (proofs + axiom audit) + cargo test with the differential test
+```
 
 ## Development
 
@@ -574,7 +604,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-features
 cargo check --all-features
 python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'
+(cd lean && lake build)   # proofs, axiom audit, and the reference model (needs elan)
 ```
+
+`cargo test` skips the differential test when the Lean model has not been built;
+`./scripts/verify.sh` builds it and makes the test mandatory. The repository layout is
+described in [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/README.md](docs/README.md)
+indexes the documentation.
 
 The `bench-internals` feature exposes benchmark helpers and probe examples; it is
 not required to run the CLI. See the [benchmark harness](scripts/bench_e2e/README.md)

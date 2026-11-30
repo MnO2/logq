@@ -1,4 +1,4 @@
-// src/simd/selection.rs
+//! The selection vector of a batch: all rows, or a bitmap of active rows.
 
 use crate::simd::bitmap::Bitmap;
 

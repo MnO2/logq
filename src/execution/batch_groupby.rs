@@ -1,3 +1,10 @@
+//! Batch GROUP BY and the mergeable partial aggregation state used by parallel workers.
+//!
+//! `PartialAggregateState` keeps groups in first-occurrence order; `merge` folds a later
+//! chunk's state into an earlier one (`merge_accumulator`: COUNT/SUM/AVG only). Merging the
+//! chunk states in task order equals sequential aggregation for exact addition
+//! (`foldAcc_append` in `lean/Logq/Aggregate.lean`).
+
 // Batch aggregation keeps one set of shared accumulator states per group. Keys
 // are encoded from columns directly, so dictionary strings and existing groups
 // do not require a row map or a cloned Value tuple.

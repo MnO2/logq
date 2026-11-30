@@ -1,4 +1,11 @@
-// src/execution/batch_predicate.rs
+//! Batch predicate evaluation over bitmaps.
+//!
+//! A predicate yields two bitmaps, TRUE rows and UNKNOWN rows. AND evaluates its right operand
+//! only on rows where the left one is TRUE or UNKNOWN, OR only where it is not TRUE, so errors
+//! are raised for exactly the rows the row evaluator would evaluate. Column-versus-constant
+//! comparisons use typed kernels when they cannot differ from `Relation::compare_ref` (no NaN);
+//! everything else falls back to bound row evaluation. Proved equal to the row evaluator in
+//! `lean/Logq/Formula.lean` (`evalB_spec`).
 
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, TypedColumn};

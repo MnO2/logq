@@ -4,7 +4,7 @@ This milestone tests the next set of performance hypotheses against the already
 optimized `0d21af7` baseline. It implements direct JSON column construction and
 bound batch expressions, fixes computed aggregate inputs and cardinality
 narrowing, and retains experiments that can be reproduced. The
-[execution plan](plans/2026-09-05-performance-expansion.md) lists acceptance
+[execution plan](../plans/2026-09-05-performance-expansion.md) lists acceptance
 criteria and the subsequent architecture work.
 
 ## Changes and correctness boundaries
@@ -273,7 +273,7 @@ There is no established broad fixed-format regression in these controls.
 ## Next implementation sequence
 
 The follow-on experiments are specified in the
-[plan](plans/2026-09-05-performance-expansion.md), with advancement gates rather
+[plan](../plans/2026-09-05-performance-expansion.md), with advancement gates rather
 than assumed speedups. The evidence now supports this order:
 
 1. **File and decompression scheduling**, alongside a COUNT-only profile.
@@ -348,7 +348,7 @@ python3 scripts/bench_e2e/explore.py \
 For scale controls, use `--rows 500000 --groups 500000 --shard-rows 4000`, a new
 corpus/results directory, and select the nine scale cases shown above. Probe
 build/reproduction commands and measurement boundaries are documented in the
-[benchmark README](../scripts/bench_e2e/README.md#json-scanner-and-allocation-probes).
+[benchmark README](../../scripts/bench_e2e/README.md#json-scanner-and-allocation-probes).
 
 Raw artifacts remain in ignored `scripts/bench_e2e/results/` directories:
 

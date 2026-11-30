@@ -1,3 +1,10 @@
+//! Packed `u64` bitmaps for validity and selection.
+//!
+//! Operations assume the tail bits past the logical length are zero (`WF` in
+//! `lean/Logq/Bitmap.lean`), which every constructor establishes and every operation keeps;
+//! `count_ones` and `any` rely on it. Operands of `and`/`or` must have the same word count
+//! (checked by `debug_assert`).
+
 /// A bitmap stored as packed u64 words.
 /// Bit 1 = present/true, Bit 0 = absent/false.
 #[derive(Clone, Debug)]

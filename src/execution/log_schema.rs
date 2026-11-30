@@ -1,3 +1,5 @@
+//! Field names and types of the fixed log formats, and lookups by name or index.
+
 use crate::execution::datasource::{DataType, LogFormat};
 
 /// Schema information for a structured log format.

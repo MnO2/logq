@@ -1,3 +1,5 @@
+//! Physical execution: plan nodes, row and batch operators, readers, parallel scans, sorting and memory accounting.
+
 pub mod batch;
 pub(crate) mod batch_distinct;
 pub(crate) mod batch_expression;

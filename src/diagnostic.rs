@@ -1,3 +1,6 @@
+//! Rendering of error diagnostics with a caret under the query position, and "did you mean"
+//! suggestions by edit distance.
+
 pub(crate) fn render(query: &str, offset: usize, message: &str, label: &str, hint: Option<&str>) -> String {
     let offset = offset.min(query.len());
     let line_start = query[..offset].rfind('\n').map_or(0, |position| position + 1);

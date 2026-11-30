@@ -12,6 +12,7 @@ sharded tables, and a soft retained-state memory budget. Rust 1.85 is the MSRV.
 - **Common Types** (`src/common/`): `Value` enum, type definitions shared across layers
 - **Functions** (`src/functions/`): Scalar registry and bound function handles
 - **Typed kernels** (`src/simd/`): Bitmaps, selection vectors, padded columns, numeric kernels
+- **Lean model** (`lean/`): Proved semantics and the differential-test reference interpreter
 
 See `docs/architecture.md` for current pipeline selection, source ownership,
 numeric representation, and memory behavior.
@@ -44,6 +45,13 @@ surface. Changes to benchmark scripts also require
 `python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'`.
 Feature-gated probes and Criterion benchmarks require `--features bench-internals`.
 See `fuzz/README.md` for the separate nightly parser-fuzz workflow.
+
+The Lean model in `lean/` (see `docs/verification.md`) proves the core semantics and
+compiles to the reference interpreter of `tests/lean_differential.rs`. After changing
+semantics it covers (predicates, comparisons, LIKE, aggregation, sorting, bitmaps), update
+the Lean definition that names the Rust item and run `./scripts/verify.sh`
+(`lake build` + `cargo test --all-features` with the differential test required). Add a
+regression test to `tests/verified_semantics.rs` for every defect the model exposes.
 
 ## Execution invariants
 

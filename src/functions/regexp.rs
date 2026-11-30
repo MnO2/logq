@@ -1,3 +1,5 @@
+//! Regular expression functions, with a per-thread cache of compiled patterns.
+
 use lru::LruCache;
 use regex::Regex;
 use std::cell::RefCell;

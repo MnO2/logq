@@ -1,3 +1,7 @@
+//! Query orchestration: parse, desugar, plan and execute a query, then write the result as a
+//! table, CSV, JSON or NDJSON. Errors become [`AppError`]s; runtime errors are rendered as
+//! diagnostics that point into the query text.
+
 use csv::Writer;
 use prettytable::{Row, Table};
 use std::io::Write;

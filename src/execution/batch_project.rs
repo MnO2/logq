@@ -1,4 +1,5 @@
-// src/execution/batch_project.rs
+//! Batch projection: moves whole columns for plain column maps, and evaluates bound scalar
+//! expressions over the active rows for computed projections.
 
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::*;

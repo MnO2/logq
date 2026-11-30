@@ -1,3 +1,5 @@
+//! Object (map) functions: keys, values and lookups.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

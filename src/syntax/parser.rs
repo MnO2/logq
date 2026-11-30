@@ -1,3 +1,10 @@
+//! The nom parser from query text to the AST (`ast::Query`).
+//!
+//! Expressions use precedence climbing (OR < AND < prefix NOT < `=`/`!=` < `<`/`>` …
+//! < `+`/`-`/`||` < `*`/`/`); postfix IS, LIKE, IN and BETWEEN bind to the preceding operand.
+//! String literals are single- or double-quoted; keywords are case-insensitive. The
+//! application rejects queries with unconsumed input.
+
 use super::ast;
 use ordered_float::OrderedFloat;
 use std::str::FromStr;

@@ -1,3 +1,5 @@
+//! String functions: concatenation, case, length in characters, substring, trim, padding, search and splitting.
+
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};

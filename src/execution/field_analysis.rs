@@ -1,3 +1,7 @@
+//! Required-field analysis: which source fields (and which nested JSON paths) a plan reads,
+//! so scans can skip parsing or retaining the others. Whole-value, array and wildcard uses keep
+//! the complete root.
+
 use hashbrown::HashSet;
 
 use crate::execution::log_schema::LogSchema;

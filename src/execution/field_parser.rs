@@ -1,3 +1,6 @@
+//! Parses tokenized fields of the fixed log formats directly into typed columns (Int32,
+//! Float32, UTF-8, DateTime), with optional dictionary encoding of repetitive strings.
+
 use crate::common::types::Value;
 use crate::execution::batch::TypedColumn;
 use crate::execution::datasource::DataType;
