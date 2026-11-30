@@ -1,0 +1,99 @@
+import Lean
+import Logq.Truth
+import Logq.Formula
+import Logq.Value
+import Logq.Aggregate
+import Logq.Query
+import Logq.Like
+import Logq.Sort
+import Logq.Bitmap
+import Logq.IEEE
+
+/-!
+# Axiom audit
+
+`lake build` fails here if any headline theorem depends on an axiom other than Lean's three
+standard ones (`propext`, `Classical.choice`, `Quot.sound`); in particular, none of them may
+depend on `sorry` or on `native_decide` (which adds `Lean.ofReduceBool`).
+-/
+
+open Lean Elab Command
+
+private def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+
+/-- Fails unless every listed theorem depends only on the standard axioms. -/
+elab "assert_standard_axioms " ids:ident+ : command => do
+  let mut checked : Nat := 0
+  for id in ids do
+    let name ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
+    let axioms ← collectAxioms name
+    let bad := axioms.filter fun a => !standardAxioms.contains a
+    unless bad.isEmpty do
+      throwErrorAt id "{name} depends on non-standard axioms: {bad}"
+    checked := checked + 1
+  logInfo m!"{checked} theorems checked: standard axioms only"
+
+open Logq
+
+-- Three-valued logic.
+assert_standard_axioms Truth.and3_comm Truth.and3_assoc Truth.or3_comm Truth.or3_assoc
+  Truth.not3_not3 Truth.not3_and3 Truth.not3_or3 Truth.and3_or3 Truth.and3_or3_self
+  Truth.passes_and3 Truth.or3_eq_false Truth.passes_not3
+
+-- Predicate evaluation: row filter, constant folding, bitmaps.
+assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.filterConjOld_hides_error
+  Form.filterConjOld_order_matters Form.fold_invariant Form.eval_fold_of_ok Form.eval_fold_ok
+  Form.fold_hides_error Form.evalB_spec Form.evalB_yes
+
+-- Values: exact comparison, the ORDER BY order, arithmetic.
+assert_standard_axioms cmpKey_swap cmpKey_le_trans cmpKey_lt_trans compareRel_lt_trans
+  compareRel_eq_sortCmp compareOld_not_transitive compareRel_absent compareRel_eq_ok
+  arith_missing arith_int_add arith_div_zero arith_div_overflow
+
+-- Aggregation and merging of partial states.
+assert_standard_axioms intOps_lawful Acc.merge_step Acc.merge_step_error Acc.foldAcc_from
+  Acc.foldAcc_append Acc.step_absent Acc.foldAcc_countStar Acc.foldAcc_count Acc.foldAcc_sum_absent
+  minMerge_not_sequential gkey_eq_iff
+
+-- The reference interpreter.
+assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
+  runQuery_limit_zero
+
+-- LIKE.
+assert_standard_axioms Like.likeMatch_iff Like.regex_dotAll_iff Like.regex_default_iff
+  Like.regex_default_counterexample Like.regexMatch_sound Like.like_any Like.like_lits_iff
+  Like.like_prefix_iff Like.like_suffix_iff Like.like_infix_iff Like.like_replicate_one_iff
+  Like.like_collapse_any_iff Like.readRegex_likePatternToRegex Like.likeString_iff
+  Like.likeString_iff_regex_dotAll Like.likeString_iff_regex_default
+
+-- ORDER BY: comparators, stable sort, top-N, prefix sort.
+assert_standard_axioms Sort.Lawful.desc Sort.Lawful.then Sort.Lawful.lex Sort.Lawful.ranked
+  Sort.compareRecords_lawful Sort.rankedCmp_eq_iff Sort.rankedCmp_lt_or_gt Sort.stableSort_perm
+  Sort.stableSort_sorted Sort.stableSort_filter_tied Sort.stableSort_eq_map_ranked
+  Sort.eq_of_perm_of_sorted Sort.map_fst_eq_stableSort Sort.popMax_unique Sort.topN_eq_take
+  Sort.rankedCmp_lt_iff_of_lt Sort.topNAcceptsLazy_eq Sort.topNLazy_eq_take Sort.bytesCmp_complement
+  Sort.PrefixKey.Sound.desc Sort.phase2Cmp_eq Sort.prefixSort_eq_stableSort
+  Sort.prefixSort_eq_directSort Sort.strategies_agree
+
+-- Bitmaps, selection vectors and byte kernels.
+assert_standard_axioms Bitmap.Bitmap.allSet_spec Bitmap.Bitmap.allUnset_spec Bitmap.Bitmap.allSet_zero
+  Bitmap.Bitmap.allSet_mul64 Bitmap.Bitmap.isSet_spec Bitmap.Bitmap.set_spec Bitmap.Bitmap.unset_spec
+  Bitmap.Bitmap.and_spec Bitmap.Bitmap.or_spec Bitmap.Bitmap.andInplace_spec Bitmap.Bitmap.not_spec
+  Bitmap.Bitmap.not_oversized Bitmap.Bitmap.countOnes_spec Bitmap.Bitmap.any_spec
+  Bitmap.Bitmap.unpackToBytes_spec Bitmap.Bitmap.packFromBytes_spec
+  Bitmap.Bitmap.packFromBytes_lowbit_spec Bitmap.Bitmap.pack_unpack Bitmap.Bitmap.unpack_pack
+  Bitmap.SelectionVector.anyActive_spec Bitmap.SelectionVector.countActive_spec
+  Bitmap.SelectionVector.toBitmap_spec Bitmap.SelectionVector.isActive_spec
+  Bitmap.filterGeI32ToBitmap_spec Bitmap.filterEqI32ToBitmap_spec Bitmap.filterI32_spec
+  Bitmap.filterCmpF32_spec Bitmap.sumI32Selected_spec Bitmap.sumI32Selected_no_overflow
+  Bitmap.countSelected_spec
+
+-- IEEE-754 order keys and exact conversions.
+assert_standard_axioms IEEE.magOf_lt_magOf IEEE.compare_encodeKey IEEE.specCmp_self IEEE.specCmp_swap
+  IEEE.specCmp_trans_lt IEEE.specCmp_trans_le IEEE.encodeKey_eq_iff IEEE.orderedCmp_eq_specCmp
+  IEEE.toNat_encodeNumber64 IEEE.compare_encodeNumber64 IEEE.toNat_encodeNumber32
+  IEEE.compare_encodeNumber32 IEEE.decode_ofInt32 IEEE.specCmp64_ofInt32 IEEE.decode_widen
+  IEEE.specCmp64_widen IEEE.specCmp64_ofInt32_widen IEEE.specCmp64_ofInt32_widen_real
+  IEEE.realValue_pack IEEE.realValue_ofInt32 IEEE.realValue_widen IEEE.compare_prefixKey
+  IEEE.prefixKey_eq_iff IEEE.compareValues_self IEEE.compareValues_swap IEEE.compareValues_trans_lt
+  IEEE.compareValues_trans_le IEEE.lexCmp_numericSlot

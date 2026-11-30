@@ -1,0 +1,10 @@
+name = "logq"
+version = "0.1.0"
+defaultTargets = ["Logq", "logq-model"]
+
+[[lean_lib]]
+name = "Logq"
+
+[[lean_exe]]
+name = "logq-model"
+root = "Main"

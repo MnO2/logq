@@ -1,0 +1,557 @@
+import Logq.Formula
+import Logq.Value
+import Logq.Aggregate
+import Logq.Like
+import Logq.Sort
+
+/-!
+# The reference interpreter
+
+An executable semantics for the query fragment that the differential test
+(`tests/lean_differential.rs`) generates, built from the verified pieces:
+
+* expressions and predicates over JSON-like rows, with the NULL/MISSING rules of
+  `Logq.Value` and the LIKE semantics of `Logq.Like`;
+* WHERE through constant folding (`Form.fold`) and the row evaluator (`Form.eval`), as the
+  row and batch filters do (`evalCond_eq_eval` connects the interpreter to `Logq.Formula`);
+* grouping with first-occurrence order and the accumulators of `Logq.Aggregate`
+  (f64 sums, as in Rust);
+* ORDER BY as the stable sort of `Logq.Sort` under `compare_values` (`Value.sortCmp`);
+* LIMIT demand-driven for scans: rows after the last needed one are not evaluated, so their
+  errors are not observed (`runScan_limit_prefix`).
+
+The fragment: `SELECT [DISTINCT] e AS c, … FROM it [WHERE p] [ORDER BY c [ASC|DESC], …]
+[LIMIT n]` and `SELECT k, …, agg(e) AS c, … FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …]
+[LIMIT n]`, with column references, literals, `+ - * /`, CASE, COALESCE, NULLIF, CAST,
+comparisons, AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, BETWEEN (desugared),
+and COUNT(*)/COUNT/SUM/AVG/MIN/MAX.
+-/
+
+namespace Logq
+
+open Value
+
+/-- A JSONL record: field names to values. An absent field reads as MISSING. -/
+abbrev Row := List (String × Value)
+
+/-- Field lookup (`scoped_get`): MISSING when the field is absent. -/
+def Row.get (r : Row) (k : String) : Value :=
+  match r.find? (·.1 == k) with
+  | some (_, v) => v
+  | none => .missing
+
+/-- CAST targets (`ast::CastType`). -/
+inductive CastType where
+  | int | float | varchar | boolean
+  deriving Repr, DecidableEq, Inhabited
+
+mutual
+/-- Scalar expressions of the fragment (`execution::Expression`). A CASE without ELSE has
+the ELSE value NULL. -/
+inductive Expr where
+  | col (name : String)
+  | lit (v : Value)
+  | arith (op : ArithOp) (a b : Expr)
+  | caseWhen (branches : Branches)
+  | coalesce (args : Exprs)
+  | nullif (a b : Expr)
+  | cast (e : Expr) (t : CastType)
+  | logic (c : Cond)
+
+/-- The WHEN/THEN branches of a CASE, ending with the ELSE value. -/
+inductive Branches where
+  | done (els : Expr)
+  | cons (c : Cond) (e : Expr) (rest : Branches)
+
+/-- A list of expressions (arguments of COALESCE, items of IN). -/
+inductive Exprs where
+  | nil
+  | cons (e : Expr) (rest : Exprs)
+
+/-- Predicates of the fragment (`execution::Formula`). -/
+inductive Cond where
+  | const (b : Bool)
+  | cmp (rel : Rel) (a b : Expr)
+  | isNull (e : Expr) (neg : Bool)
+  | isMissing (e : Expr) (neg : Bool)
+  | like (e p : Expr) (neg : Bool)
+  | inList (e : Expr) (items : Exprs) (neg : Bool)
+  | truthy (e : Expr)
+  | and (l r : Cond)
+  | or (l r : Cond)
+  | not (c : Cond)
+end
+
+instance : Inhabited Expr := ⟨.lit .null⟩
+instance : Inhabited Cond := ⟨.const true⟩
+
+/-! ## Casts -/
+
+/-- `str::parse::<i32>`: an optional `+` or `-`, then at least one ASCII digit, nothing else,
+and the value must fit an i32. -/
+def parseI32 (s : String) : Option Int :=
+  let cs := s.toList
+  let (neg, digits) :=
+    match cs with
+    | '-' :: rest => (true, rest)
+    | '+' :: rest => (false, rest)
+    | _ => (false, cs)
+  if digits.isEmpty || !digits.all Char.isDigit then none else
+  let n : Nat := digits.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
+  let v : Int := if neg then -(n : Int) else n
+  if inI32 v then some v else none
+
+/-- `f as i32` for an f32: truncation toward zero, saturating at the i32 bounds, NaN to 0. -/
+def f32ToI32 (b : UInt32) : Int :=
+  if f32IsNaN b then 0 else
+  let m : Int := (f32Mag b / 2 ^ 149 : Nat)
+  let v := if f32Sign b then -m else m
+  if v < I32Min then I32Min else if v > I32Max then I32Max else v
+
+/-- `cast_value` (`src/execution/types.rs`) for the casts the fragment uses. NULL and MISSING
+pass through. Float-to-string and string-to-float casts (which go through Rust's float
+formatting and parsing) are outside the fragment. -/
+def castValue (v : Value) (t : CastType) : Except EvalError Value :=
+  match v, t with
+  | .null, _ => .ok .null
+  | .missing, _ => .ok .missing
+  | .int i, .int => .ok (.int i)
+  | .float b, .int => .ok (.int (f32ToI32 b))
+  | .str s, .int => match parseI32 s with
+    | some i => .ok (.int i)
+    | none => .error .typeMismatch
+  | .bool b, .int => .ok (.int (if b then 1 else 0))
+  | .float b, .float => .ok (.float b)
+  | .int i, .float => .ok (.float (intToF32 i))
+  | .str s, .varchar => .ok (.str s)
+  | .int i, .varchar => .ok (.str (toString i))
+  | .bool b, .varchar => .ok (.str (if b then "true" else "false"))
+  | .bool b, .boolean => .ok (.bool b)
+  | .str s, .boolean =>
+    if s.toLower == "true" then .ok (.bool true)
+    else if s.toLower == "false" then .ok (.bool false)
+    else .error .typeMismatch
+  | _, _ => .error .typeMismatch
+
+/-! ## Evaluation -/
+
+/-- `Formula::evaluate_impl`'s leaf arms, given already evaluated operands. -/
+def isLeaf : Cond → Bool
+  | .and _ _ | .or _ _ | .not _ | .const _ => false
+  | _ => true
+
+mutual
+/-- `Expression::expression_value_impl`. Operands are evaluated left to right; an error
+stops evaluation. -/
+def evalExpr (r : Row) : Expr → Except EvalError Value
+  | .col n => .ok (r.get n)
+  | .lit v => .ok v
+  | .arith op a b =>
+    match evalExpr r a with
+    | .error e => .error e
+    | .ok x =>
+      match evalExpr r b with
+      | .error e => .error e
+      | .ok y => arith op x y
+  | .caseWhen bs => evalBranches r bs
+  | .coalesce args => evalCoalesce r args
+  | .nullif a b =>
+    -- desugared: CASE WHEN a = b THEN NULL ELSE a END
+    match evalExpr r a with
+    | .error e => .error e
+    | .ok x =>
+      match evalExpr r b with
+      | .error e => .error e
+      | .ok y =>
+        match compareRel .eq x y with
+        | .ok (some true) => .ok .null
+        | .ok _ => .ok x
+        | .error e => .error e
+  | .cast e t =>
+    match evalExpr r e with
+    | .error e => .error e
+    | .ok x => castValue x t
+  | .logic c =>
+    match evalCond r c with
+    | .error e => .error e
+    | .ok (some b) => .ok (.bool b)
+    | .ok none => .ok .null
+
+/-- `Expression::Branch`: the first branch whose condition is TRUE; else the ELSE value. -/
+def evalBranches (r : Row) : Branches → Except EvalError Value
+  | .done els => evalExpr r els
+  | .cons c e bs =>
+    match evalCond r c with
+    | .error err => .error err
+    | .ok (some true) => evalExpr r e
+    | .ok _ => evalBranches r bs
+
+/-- COALESCE as desugared by `desugar_coalesce`: the first argument that is neither NULL nor
+MISSING; if there is none, the value of the last argument (NULL for no arguments). -/
+def evalCoalesce (r : Row) : Exprs → Except EvalError Value
+  | .nil => .ok .null
+  | .cons e .nil => evalExpr r e
+  | .cons e es =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok v => if v.isAbsent then evalCoalesce r es else .ok v
+
+/-- The item loop of `Formula::In`: stop at the first equal item; remember NULL/MISSING
+items. Returns `some true` on a match, `none` if an item was NULL/MISSING, else `some false`. -/
+def evalIn (r : Row) (v : Value) (sawNull : Bool) : Exprs → Except EvalError Truth
+  | .nil => .ok (if sawNull then none else some false)
+  | .cons e es =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok item =>
+      if item.isAbsent then evalIn r v true es
+      else if eqv v item then .ok (some true)
+      else evalIn r v sawNull es
+
+/-- `Formula::evaluate_impl`: the connectives as in `Form.eval`, the leaves as in Rust. -/
+def evalCond (r : Row) : Cond → Except EvalError Truth
+  | .const b => .ok (some b)
+  | .cmp rel a b =>
+    match evalExpr r a with
+    | .error e => .error e
+    | .ok x =>
+      match evalExpr r b with
+      | .error e => .error e
+      | .ok y => compareRel rel x y
+  | .isNull e neg =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok v => .ok (some ((v == .null) != neg))
+  | .isMissing e neg =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok v => .ok (some ((v == .missing) != neg))
+  | .like e p neg =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok v =>
+      match evalExpr r p with
+      | .error err => .error err
+      | .ok pv =>
+        if v.isAbsent || pv.isAbsent then .ok none else
+        match v, pv with
+        | .str s, .str pat => .ok (some (Like.likeString s pat != neg))
+        | _, _ => .error .typeMismatch
+  | .inList e items neg =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok v =>
+      if v.isAbsent then .ok none else
+      match evalIn r v false items with
+      | .error err => .error err
+      | .ok t => .ok (if neg then Truth.not3 t else t)
+  | .truthy e =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok (.bool b) => .ok (some b)
+    | .ok .null | .ok .missing => .ok none
+    | .ok _ => .ok (some true)
+  | .and l rr =>
+    match evalCond r l with
+    | .error e => .error e
+    | .ok (some false) => .ok (some false)
+    | .ok x =>
+      match evalCond r rr with
+      | .error e => .error e
+      | .ok y => .ok (Truth.and3 x y)
+  | .or l rr =>
+    match evalCond r l with
+    | .error e => .error e
+    | .ok (some true) => .ok (some true)
+    | .ok x =>
+      match evalCond r rr with
+      | .error e => .error e
+      | .ok y => .ok (Truth.or3 x y)
+  | .not c =>
+    match evalCond r c with
+    | .error e => .error e
+    | .ok x => .ok (Truth.not3 x)
+end
+
+/-- The Boolean skeleton of a predicate; the leaves become atoms. -/
+def Cond.toForm : Cond → Form Cond
+  | .const b => .const b
+  | .and l r => .and l.toForm r.toForm
+  | .or l r => .or l.toForm r.toForm
+  | .not c => .not c.toForm
+  | c => .atom c
+
+/-- The interpreter's predicate evaluation is the row evaluator of `Logq.Formula` over its
+leaves; so every theorem about `Form.eval` (filter, folding, bitmaps) applies to it. -/
+theorem evalCond_eq_eval (r : Row) : (c : Cond) → evalCond r c = c.toForm.eval (evalCond r)
+  | .and l rr => by
+    simp only [Cond.toForm, Form.eval]
+    rw [← evalCond_eq_eval r l, ← evalCond_eq_eval r rr]
+    simp only [evalCond]
+    rcases evalCond r l with e | x
+    · rfl
+    · rcases Truth.cases3 x with rfl | rfl | rfl <;> (try rfl) <;>
+        (rcases evalCond r rr with e | y <;> rfl)
+  | .or l rr => by
+    simp only [Cond.toForm, Form.eval]
+    rw [← evalCond_eq_eval r l, ← evalCond_eq_eval r rr]
+    simp only [evalCond]
+    rcases evalCond r l with e | x
+    · rfl
+    · rcases Truth.cases3 x with rfl | rfl | rfl <;> (try rfl) <;>
+        (rcases evalCond r rr with e | y <;> rfl)
+  | .not c => by
+    simp only [Cond.toForm, Form.eval]
+    rw [← evalCond_eq_eval r c]
+    simp only [evalCond]
+    rcases evalCond r c with e | x <;> rfl
+  | .const _ => rfl
+  | .cmp .. => rfl
+  | .isNull .. => rfl
+  | .isMissing .. => rfl
+  | .like .. => rfl
+  | .inList .. => rfl
+  | .truthy _ => rfl
+
+/-- The operand types for which `evaluate_constant_comparison` decides a comparison of two
+constants at plan time: Int/Int, Float/Float and String/String under all six relations,
+Bool/Bool under `=` and `!=`. -/
+def constOk (rel : Rel) : Value → Value → Bool
+  | .int _, .int _ | .float _, .float _ | .str _, .str _ => true
+  | .bool _, .bool _ => rel == .eq || rel == .ne
+  | _, _ => false
+
+/-- The comparisons that constant folding replaces by their value. -/
+def constVal : Cond → Option Bool
+  | .cmp rel (.lit a) (.lit b) =>
+    if constOk rel a b then
+      match compareRel rel a b with
+      | .ok (some t) => some t
+      | _ => none
+    else none
+  | _ => none
+
+/-- Folding only replaces comparisons that evaluate to the same constant on every row. -/
+theorem constVal_sound (r : Row) (c : Cond) (b : Bool) (h : constVal c = some b) :
+    evalCond r c = .ok (some b) := by
+  cases c with
+  | cmp rel x y =>
+    cases x with
+    | lit a =>
+      cases y with
+      | lit b' =>
+        simp only [constVal] at h
+        simp only [evalCond, evalExpr]
+        split at h
+        · split at h
+          · rename_i t ht; cases h; exact ht
+          · cases h
+        · cases h
+      | _ => simp [constVal] at h
+    | _ => simp [constVal] at h
+  | _ => simp [constVal] at h
+
+/-- The WHERE semantics of both pipelines: fold the predicate's constants, then evaluate. -/
+def whereTruth (r : Row) (c : Cond) : Except EvalError Truth :=
+  (Form.fold constVal c.toForm).eval (evalCond r)
+
+/-- Folding is invisible whenever the predicate evaluates without error. -/
+theorem whereTruth_of_ok (r : Row) (c : Cond) (t : Truth) (h : evalCond r c = .ok t) :
+    whereTruth r c = .ok t := by
+  unfold whereTruth
+  apply Form.eval_fold_ok constVal (evalCond r) (fun a b hab => constVal_sound r a b hab)
+  rw [← evalCond_eq_eval]; exact h
+
+/-! ## Queries -/
+
+/-- Sort direction. -/
+abbrev Dir := Sort.Dir
+
+/-- The aggregate calls of the fragment. -/
+inductive AggCall where
+  | countStar
+  | count (e : Expr)
+  | sum (e : Expr)
+  | avg (e : Expr)
+  | min (e : Expr)
+  | max (e : Expr)
+  deriving Inhabited
+
+/-- A query of the fragment. -/
+inductive Query where
+  /-- `SELECT [DISTINCT] e AS c, … FROM it [WHERE p] [ORDER BY …] [LIMIT n]` -/
+  | scan (distinct : Bool) (proj : List (String × Expr)) (where_ : Option Cond)
+      (order : List (String × Dir)) (limit : Option Nat)
+  /-- `SELECT k, …, agg AS c, … FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …] [LIMIT n]`;
+  no keys is a global aggregate, which yields one row even for an empty input. -/
+  | agg (keys : List String) (aggs : List (String × AggCall)) (where_ : Option Cond)
+      (order : List (String × Dir)) (limit : Option Nat)
+  deriving Inhabited
+
+/-- A result: column names and rows. -/
+structure Result where
+  columns : List String
+  rows : List (List Value)
+
+/-- Whether a row passes an optional WHERE clause. -/
+def passesWhere (r : Row) : Option Cond → Except EvalError Bool
+  | none => .ok true
+  | some c => (whereTruth r c).map Truth.passes
+
+/-- Evaluate a projection list. -/
+def project (r : Row) (proj : List (String × Expr)) : Except EvalError (List Value) :=
+  proj.mapM fun (_, e) => evalExpr r e
+
+/-- Row-at-a-time scan with an optional output budget: stops reading input once `limit`
+outputs exist (the demand-driven LIMIT of the scan/filter/project pipelines). -/
+def scanRows (proj : List (String × Expr)) (w : Option Cond) :
+    Option Nat → List Row → Except EvalError (List (List Value))
+  | some 0, _ => .ok []
+  | _, [] => .ok []
+  | lim, r :: rs =>
+    match passesWhere r w with
+    | .error e => .error e
+    | .ok false => scanRows proj w lim rs
+    | .ok true =>
+      match project r proj with
+      | .error e => .error e
+      | .ok vs =>
+        match scanRows proj w (lim.map (· - 1)) rs with
+        | .error e => .error e
+        | .ok out => .ok (vs :: out)
+
+/-- Tuple equality of `DistinctStream` (`Value` `Eq`/`Hash`). -/
+def rowKey (vs : List Value) : List GKey := vs.map gkey
+
+/-- Keep the first occurrence of every distinct row. -/
+def dedup (rows : List (List Value)) : List (List Value) :=
+  (rows.foldl (fun (acc : List (List Value) × List (List GKey)) vs =>
+    if acc.2.contains (rowKey vs) then acc else (acc.1 ++ [vs], acc.2 ++ [rowKey vs])) ([], [])).1
+
+/-- ORDER BY over output columns: the stable sort of `Logq.Sort` by `compare_values`. -/
+def orderRows (cols : List String) (order : List (String × Dir)) (rows : List (List Value)) :
+    List (List Value) :=
+  let idx := fun (c : String) => cols.findIdx (· == c)
+  let keys : List (List Value → Value) := order.map fun (c, _) => fun vs => vs.getD (idx c) .null
+  let dirs : List Dir := order.map (·.2)
+  Sort.directSort sortCmp keys dirs rows
+
+/-- `take` for an optional LIMIT. -/
+def applyLimit (lim : Option Nat) (rows : List (List Value)) : List (List Value) :=
+  match lim with
+  | none => rows
+  | some n => rows.take n
+
+/-- The aggregate kind and argument expression of a call. -/
+def AggCall.kind : AggCall → AggKind
+  | .countStar => .countStar
+  | .count _ => .count
+  | .sum _ => .sum
+  | .avg _ => .avg
+  | .min _ => .min
+  | .max _ => .max
+
+def AggCall.arg : AggCall → Expr
+  | .countStar => .lit (.bool true)
+  | .count e | .sum e | .avg e | .min e | .max e => e
+
+/-- `AccumulatorState::finalize` with f64 accumulators. -/
+def finalize : Acc Float → Value
+  | .countStar n | .count n => .int n
+  | .sum none => .null
+  | .sum (some s) => .float s.toFloat32.toBits
+  | .avg _ 0 => .null
+  | .avg s n => .float (s / n.toFloat).toFloat32.toBits
+  | .min none | .max none => .null
+  | .min (some v) | .max (some v) => v
+
+/-- Grouped (or global) aggregation over the rows that pass WHERE. -/
+def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
+    (rows : List Row) : Except EvalError (List (List Value)) := do
+  let kinds := aggs.map (·.2.kind)
+  let init : List (Group Float) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
+  let groups ← rows.foldlM (init := init) fun gs r => do
+    if !(← passesWhere r w) then return gs
+    let kvals := keys.map r.get
+    let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
+    Group.insertRow f64Ops kinds gs (kvals, args)
+  return groups.map fun g => g.rep ++ g.accs.map finalize
+
+/-- The output columns of a query. -/
+def Query.columns : Query → List String
+  | .scan _ proj _ _ _ => proj.map (·.1)
+  | .agg keys aggs _ _ _ => keys ++ aggs.map (·.1)
+
+/-- The LIMIT of a query. -/
+def Query.limit : Query → Option Nat
+  | .scan _ _ _ _ lim | .agg _ _ _ _ lim => lim
+
+/-- Run a query whose LIMIT is not 0. -/
+def runQueryRows (rows : List Row) : Query → Except EvalError Result
+  | .scan distinct proj w order lim => do
+    let cols := proj.map (·.1)
+    -- demand-driven LIMIT only when nothing after the scan needs the whole input
+    let streaming := !distinct && order.isEmpty
+    let out ← scanRows proj w (if streaming then lim else none) rows
+    let out := if distinct then dedup out else out
+    let out := if order.isEmpty then out else orderRows cols order out
+    return ⟨cols, applyLimit lim out⟩
+  | .agg keys aggs w order lim => do
+    let cols := keys ++ aggs.map (·.1)
+    let out ← aggregate keys aggs w rows
+    let out := if order.isEmpty then out else orderRows cols order out
+    return ⟨cols, applyLimit lim out⟩
+
+/-- Run a query on a table. `LIMIT 0` needs no input row, so nothing is evaluated (every
+pipeline returns before reading the input). -/
+def runQuery (rows : List Row) (q : Query) : Except EvalError Result :=
+  if q.limit == some 0 then .ok ⟨q.columns, []⟩ else runQueryRows rows q
+
+/-- `LIMIT 0` never fails and returns no rows, whatever the input. -/
+theorem runQuery_limit_zero (rows : List Row) (q : Query) (h : q.limit = some 0) :
+    runQuery rows q = .ok ⟨q.columns, []⟩ := by
+  simp [runQuery, h]
+
+/-! ## LIMIT is demand-driven -/
+
+/-- A scan with LIMIT `n` depends only on the shortest prefix of the input that yields `n`
+output rows: whatever follows — including rows whose evaluation would fail — is never
+evaluated. -/
+theorem scanRows_prefix (proj : List (String × Expr)) (w : Option Cond) (n : Nat)
+    (xs ys : List Row) (out : List (List Value))
+    (h : scanRows proj w (some n) xs = .ok out) (hlen : out.length = n) :
+    scanRows proj w (some n) (xs ++ ys) = .ok out := by
+  induction xs generalizing n out with
+  | nil =>
+    cases n with
+    | zero =>
+      have h0 : ∀ l, scanRows proj w (some 0) l = .ok [] := fun l => by cases l <;> rfl
+      rw [h0] at h; cases h; exact h0 _
+    | succ n =>
+      have h1 : scanRows proj w (some (n + 1)) [] = .ok [] := rfl
+      rw [h1] at h; cases h; simp at hlen
+  | cons x xs ih =>
+    cases n with
+    | zero =>
+      have h0 : ∀ l, scanRows proj w (some 0) l = .ok [] := fun l => by cases l <;> rfl
+      rw [h0] at h ⊢; exact h
+    | succ n =>
+      simp only [scanRows, List.cons_append] at h ⊢
+      revert h
+      split
+      · intro h; exact h
+      · intro h; exact ih (n + 1) out h hlen
+      · split
+        · intro h; exact h
+        · rename_i vs _
+          split
+          · intro h; cases h
+          · rename_i rest hrest
+            intro h
+            cases h
+            simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
+            simp only [Option.map_some, Nat.add_sub_cancel] at hrest ⊢
+            rw [ih n rest hrest hlen]
+
+end Logq

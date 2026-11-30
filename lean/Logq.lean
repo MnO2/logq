@@ -1,0 +1,31 @@
+import Logq.Truth
+import Logq.Formula
+import Logq.Value
+import Logq.Aggregate
+import Logq.Like
+import Logq.Sort
+import Logq.IEEE
+import Logq.Bitmap
+import Logq.Query
+import Logq.Audit
+
+/-!
+# logq: verified model
+
+A Lean 4 model of the semantics of logq (the Rust crate in the parent directory), proofs of
+its correctness properties, and an executable reference interpreter that the Rust engine is
+compared against. What is proved, what is not, and how the Rust code is tied to the model is
+described in `docs/verification.md`.
+
+* `Truth`     – three-valued logic (`Option<bool>`) and its laws
+* `Formula`   – predicate evaluation: row evaluator with errors, the row filter over
+                conjuncts, constant folding, and the bitmap (batch) evaluator
+* `Value`     – runtime values, exact Int/Float comparison, the ORDER BY order, arithmetic
+* `Aggregate` – COUNT/SUM/AVG/MIN/MAX accumulators, merging of worker-local partial states
+* `Like`      – SQL LIKE, an O(|s|·|p|) matcher, and the regex translation
+* `Sort`      – lawful comparators, stable sort, bounded top-N, and the prefix sort
+* `IEEE`      – IEEE-754 bit patterns: the order of sort keys and exact conversions
+* `Bitmap`    – word-level bitmaps, selection vectors and byte kernels
+* `Query`     – the reference interpreter used by `tests/lean_differential.rs`
+* `Audit`     – axiom audit of the headline theorems
+-/

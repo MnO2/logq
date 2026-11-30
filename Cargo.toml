@@ -10,7 +10,7 @@ keywords = ["log", "sql", "query", "search"]
 categories = ["command-line-utilities"]
 edition = "2024"
 rust-version = "1.85"
-exclude = ["/benches/**", "/data/**"]
+exclude = ["/benches/**", "/data/**", "/lean/**"]
 
 [features]
 bench-internals = []
