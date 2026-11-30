@@ -1,0 +1,980 @@
+import Logq.Aggregate
+
+/-!
+# Parallel grouping equals sequential grouping
+
+A parallel COUNT(*)/COUNT/SUM/AVG query in logq groups each contiguous chunk of the input in a
+separate worker (`PartialAggregateState`, `src/execution/batch_groupby.rs`): an insertion-ordered
+list of groups, each with its key, the key values of its first row and its accumulators. The
+consumer (`ParallelAggregateStream`, `src/execution/parallel.rs`) takes the first worker's state
+and merges the others into it in task order (`PartialAggregateState::merge`): a group whose key
+already exists is merged accumulator by accumulator (`merge_accumulator`), a new group is appended.
+This file proves that the result is the sequential grouping of all rows (`Group.groupAcc`), with
+the same groups, the same order of first occurrence, the same representative key values, the
+same accumulators, and the same error.
+
+## Results
+
+* `groupAcc_append`: grouping `xs ++ ys` equals merging the grouping of `ys` into that of `xs`.
+* `groupAcc_chunks`: for any split of the input into consecutive chunks, merging the chunk
+  states from left to right gives the sequential result; `groupAcc_chunks_cons` is the same
+  statement in the consumer's form (start from the first chunk's state).
+* `Group.mergeGroups_nil_left`, `groupAcc_distinct`: merging a state that grouping produced into
+  the empty state returns it unchanged.
+
+The hypotheses are those of `Acc.foldAcc_append`: lawful (associative, unital) SUM/AVG addition,
+which exact arithmetic satisfies and f64 addition only up to rounding, and no MIN or MAX
+(`minMerge_not_sequential`). Every row must also carry one argument per aggregate, as the
+interpreter's rows do (`aggregate` in `Logq/Query.lean` evaluates one argument per aggregate).
+
+## Proof outline
+
+1. `mergeGroups` merges by index into a list (`List.findIdx?`, `List.set`). On states with
+   distinct keys it equals `mergeSpec`: the earlier groups in order, each merged with the later
+   group of the same key if any, then the later groups with new keys in order
+   (`mergeGroups_eq_mergeSpec`).
+2. Grouping states have distinct keys and accumulators of the aggregates' kinds (`Inv`).
+3. Inserting a row commutes with merging (`insertRow_mergeSpec`). Whether the row's key lies in
+   the later state, only in the earlier one, or in neither, `Acc.merge_step`,
+   `Acc.merge_step_error` and `Acc.merge_init` show that both sides step the same accumulators
+   and fail with the same error.
+4. Induction over the rows of the later chunk (`foldlM_insertRow_mergeSpec`).
+-/
+
+namespace Logq
+
+open Value
+
+/-! ## `Except` helpers -/
+
+section ExceptHelpers
+
+variable {ε α β γ : Type}
+
+private theorem except_map_ok (f : α → β) (a : α) :
+    (Except.ok a : Except ε α).map f = .ok (f a) := rfl
+
+private theorem except_map_error (f : α → β) (e : ε) :
+    (Except.error e : Except ε α).map f = .error e := rfl
+
+private theorem except_map_map (f : α → β) (g : β → γ) (x : Except ε α) :
+    (x.map f).map g = x.map (g ∘ f) := by
+  cases x <;> rfl
+
+private theorem except_map_congr {f g : α → β} (h : ∀ a, f a = g a) (x : Except ε α) :
+    x.map f = x.map g := by
+  cases x with
+  | error e => rfl
+  | ok a => exact congrArg Except.ok (h a)
+
+end ExceptHelpers
+
+attribute [local simp] except_map_ok except_map_error
+
+namespace Acc
+
+variable {σ : Type}
+
+/-- The aggregate kind of an accumulator state. -/
+def kindOf : Acc σ → AggKind
+  | .countStar _ => .countStar
+  | .count _ => .count
+  | .sum _ => .sum
+  | .avg _ _ => .avg
+  | .min _ => .min
+  | .max _ => .max
+
+variable (ops : SumOps σ)
+
+@[simp] theorem kindOf_init (k : AggKind) : kindOf (init ops k) = k := by
+  cases k <;> rfl
+
+theorem kindOf_step {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') :
+    kindOf a' = kindOf a := by
+  cases a with
+  | countStar n => simp only [step] at h; cases h; rfl
+  | count n => simp only [step] at h; cases h; rfl
+  | sum s =>
+    simp only [step] at h
+    split at h
+    · cases h; rfl
+    · split at h <;> cases h; rfl
+  | avg s n =>
+    simp only [step] at h
+    split at h
+    · cases h; rfl
+    · split at h <;> cases h; rfl
+  | min c => simp only [step] at h; cases h; rfl
+  | max c => simp only [step] at h; cases h; rfl
+
+theorem sameKind_of_kindOf {a b : Acc σ} (h : kindOf a = kindOf b)
+    (hm : kindOf a ≠ .min ∧ kindOf a ≠ .max) : SameKind a b := by
+  cases a <;> cases b <;> simp_all [kindOf, SameKind]
+
+end Acc
+
+namespace Group
+
+variable {σ : Type} (ops : SumOps σ)
+
+/-! ## Structural forms of the definitions -/
+
+/-- The accumulator-wise merge used by `mergeGroups`. -/
+def mergeAccs (as bs : List (Acc σ)) : List (Acc σ) :=
+  (as.zip bs).map fun (a, b) => Acc.merge ops a b
+
+@[simp] theorem mergeAccs_nil_left (bs : List (Acc σ)) : mergeAccs ops [] bs = [] := rfl
+
+@[simp] theorem mergeAccs_nil_right (as : List (Acc σ)) : mergeAccs ops as [] = [] := by
+  cases as <;> rfl
+
+@[simp] theorem mergeAccs_cons (a : Acc σ) (as : List (Acc σ)) (b : Acc σ) (bs : List (Acc σ)) :
+    mergeAccs ops (a :: as) (b :: bs) = Acc.merge ops a b :: mergeAccs ops as bs := rfl
+
+/-- `g` with the accumulators of a later partial state `h` merged into its own. -/
+def absorb (g h : Group σ) : Group σ := { g with accs := mergeAccs ops g.accs h.accs }
+
+/-- The body of the fold in `mergeGroups`, verbatim (`mergeGroups_eq_foldl` holds by `rfl`). -/
+def mergeStep (acc : List (Group σ)) (h : Group σ) : List (Group σ) :=
+  match acc.findIdx? (·.key == h.key) with
+  | some i =>
+    match acc[i]? with
+    | some g => acc.set i { g with accs := (g.accs.zip h.accs).map fun (a, b) => Acc.merge ops a b }
+    | none => acc
+  | none => acc ++ [h]
+
+theorem mergeGroups_eq_foldl (gs hs : List (Group σ)) :
+    mergeGroups ops gs hs = hs.foldl (mergeStep ops) gs := rfl
+
+/-- One step of `mergeGroups`, by structural recursion. -/
+def mergeOne : List (Group σ) → Group σ → List (Group σ)
+  | [], h => [h]
+  | g :: gs, h => if g.key = h.key then absorb ops g h :: gs else g :: mergeOne gs h
+
+theorem mergeStep_eq_mergeOne (gs : List (Group σ)) (h : Group σ) :
+    mergeStep ops gs h = mergeOne ops gs h := by
+  induction gs with
+  | nil => rfl
+  | cons g gs ih =>
+    unfold mergeStep at ih ⊢
+    rw [List.findIdx?_cons]
+    by_cases hk : g.key = h.key
+    · simp [hk, mergeOne, absorb, mergeAccs]
+    · have hb : (g.key == h.key) = false := by simpa using hk
+      simp only [hb, Bool.false_eq_true, ite_false, mergeOne, hk]
+      rcases hi : List.findIdx? (fun x => x.key == h.key) gs with _ | i
+      · simp only [hi] at ih ⊢
+        simp [← ih]
+      · simp only [hi, Option.map_some, List.getElem?_cons_succ] at ih ⊢
+        rcases hg : gs[i]? with _ | g'
+        · simp only [hg] at ih ⊢
+          simp [← ih]
+        · simp only [hg] at ih ⊢
+          simp [← ih, List.set_cons_succ]
+
+theorem mergeGroups_cons (gs : List (Group σ)) (h : Group σ) (hs : List (Group σ)) :
+    mergeGroups ops gs (h :: hs) = mergeGroups ops (mergeOne ops gs h) hs := by
+  rw [mergeGroups_eq_foldl, mergeGroups_eq_foldl, List.foldl_cons, mergeStep_eq_mergeOne]
+
+@[simp] theorem mergeGroups_nil (gs : List (Group σ)) : mergeGroups ops gs [] = gs := rfl
+
+/-! ### `insertRow` -/
+
+theorem insertRow_nil (kinds : List AggKind) (row : List Value × List Value) :
+    insertRow ops kinds [] row =
+      (stepAll ops (kinds.map (Acc.init ops)) row.2).map
+        fun accs => [⟨row.1.map gkey, row.1, accs⟩] := by
+  unfold insertRow
+  simp only [List.findIdx?_nil, List.nil_append]
+  cases stepAll ops (kinds.map (Acc.init ops)) row.2 <;> rfl
+
+theorem insertRow_cons_of_eq (kinds : List AggKind) (g : Group σ) (gs : List (Group σ))
+    (row : List Value × List Value) (hk : g.key = row.1.map gkey) :
+    insertRow ops kinds (g :: gs) row =
+      (stepAll ops g.accs row.2).map fun accs => { g with accs := accs } :: gs := by
+  unfold insertRow
+  have hb : (g.key == row.1.map gkey) = true := by simpa using hk
+  simp only [List.findIdx?_cons, hb, ite_true, List.getElem?_cons_zero, List.set_cons_zero]
+  cases stepAll ops g.accs row.2 <;> rfl
+
+theorem insertRow_cons_of_ne (kinds : List AggKind) (g : Group σ) (gs : List (Group σ))
+    (row : List Value × List Value) (hk : g.key ≠ row.1.map gkey) :
+    insertRow ops kinds (g :: gs) row = (insertRow ops kinds gs row).map (g :: ·) := by
+  unfold insertRow
+  have hb : (g.key == row.1.map gkey) = false := by simpa using hk
+  simp only [List.findIdx?_cons, hb, Bool.false_eq_true, ite_false]
+  rcases hi : List.findIdx? (fun x => x.key == row.1.map gkey) gs with _ | i
+  · simp only [hi, Option.map_none]
+    cases stepAll ops (kinds.map (Acc.init ops)) row.2 <;> rfl
+  · simp only [hi, Option.map_some, List.getElem?_cons_succ]
+    rcases hg : gs[i]? with _ | g'
+    · rfl
+    · simp only [List.set_cons_succ]
+      cases stepAll ops g'.accs row.2 <;> rfl
+
+/-! ### `stepAll` -/
+
+@[simp] theorem stepAll_nil_left (args : List Value) :
+    stepAll ops ([] : List (Acc σ)) args = .ok [] := rfl
+
+@[simp] theorem stepAll_nil_right (as : List (Acc σ)) : stepAll ops as [] = .ok [] := by
+  cases as <;> rfl
+
+theorem stepAll_cons (a : Acc σ) (as : List (Acc σ)) (v : Value) (vs : List Value) :
+    stepAll ops (a :: as) (v :: vs) =
+      match Acc.step ops a v with
+      | .error e => .error e
+      | .ok c => (stepAll ops as vs).map (c :: ·) := by
+  have : stepAll ops (a :: as) (v :: vs) =
+      (do let c ← Acc.step ops a v; let cs ← stepAll ops as vs; pure (c :: cs)) := by
+    simp only [stepAll, List.zip_cons_cons, List.mapM_cons]
+  rw [this]
+  cases Acc.step ops a v <;> cases stepAll ops as vs <;> rfl
+
+/-- Stepping merged accumulators is stepping the later ones, then merging (`Acc.merge_step`,
+`Acc.merge_step_error`, position by position). -/
+theorem stepAll_mergeAccs (hl : ops.Lawful) :
+    ∀ (as bs : List (Acc σ)) (args : List Value), as.map Acc.kindOf = bs.map Acc.kindOf →
+      (∀ a ∈ as, Acc.kindOf a ≠ .min ∧ Acc.kindOf a ≠ .max) →
+      stepAll ops (mergeAccs ops as bs) args = (stepAll ops bs args).map (mergeAccs ops as)
+  | [], [], args, _, _ => by simp
+  | [], _ :: _, _, h, _ => by simp at h
+  | _ :: _, [], _, h, _ => by simp at h
+  | a :: as, b :: bs, [], _, _ => by simp
+  | a :: as, b :: bs, v :: vs, h, hm => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    rw [mergeAccs_cons, stepAll_cons, stepAll_cons]
+    have hsk : Acc.SameKind a b := Acc.sameKind_of_kindOf h.1 (hm a (by simp))
+    rcases hb : Acc.step ops b v with e | b'
+    · rw [Acc.merge_step_error ops a b v e hsk hb]; rfl
+    · rw [Acc.merge_step ops hl a b b' v hsk hb]
+      simp only
+      rw [stepAll_mergeAccs hl as bs vs h.2 (fun x hx => hm x (by simp [hx]))]
+      cases stepAll ops bs vs <;> rfl
+
+/-- Merging the initial accumulators changes nothing (`Acc.merge_init`). -/
+theorem mergeAccs_init (hl : ops.Lawful) :
+    ∀ (as : List (Acc σ)) (kinds : List AggKind), as.map Acc.kindOf = kinds →
+      (∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) →
+      mergeAccs ops as (kinds.map (Acc.init ops)) = as
+  | [], [], _, _ => rfl
+  | [], _ :: _, h, _ => by simp at h
+  | _ :: _, [], h, _ => by simp at h
+  | a :: as, k :: ks, h, hm => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    have hka : Acc.kindOf a ≠ .min ∧ Acc.kindOf a ≠ .max := h.1 ▸ hm k (by simp)
+    have hsk : Acc.SameKind a (Acc.init ops k) := Acc.sameKind_of_kindOf (by simp [h.1]) hka
+    simp only [List.map_cons, mergeAccs_cons]
+    rw [Acc.merge_init ops hl a (Acc.init ops k) hsk ⟨k, rfl⟩,
+      mergeAccs_init hl as ks h.2 (fun k' hk' => hm k' (by simp [hk']))]
+
+/-- Stepping an existing group's accumulators is stepping fresh ones and merging. -/
+theorem stepAll_eq_init (hl : ops.Lawful) (accs : List (Acc σ)) (kinds : List AggKind)
+    (h : accs.map Acc.kindOf = kinds) (hm : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
+    (args : List Value) :
+    stepAll ops accs args =
+      (stepAll ops (kinds.map (Acc.init ops)) args).map (mergeAccs ops accs) := by
+  conv => lhs; rw [← mergeAccs_init ops hl accs kinds h hm]
+  refine stepAll_mergeAccs ops hl accs _ args ?_ ?_
+  · rw [h, List.map_map]; simp [Function.comp_def]
+  · intro a ha
+    exact hm _ (h ▸ List.mem_map_of_mem ha)
+
+/-- Stepping preserves the kinds of the accumulators. -/
+theorem stepAll_kindOf : ∀ (as : List (Acc σ)) (args : List Value) (bs : List (Acc σ)),
+    as.length = args.length → stepAll ops as args = .ok bs →
+      bs.map Acc.kindOf = as.map Acc.kindOf
+  | [], [], bs, _, h => by cases h; rfl
+  | [], _ :: _, _, h, _ => by simp at h
+  | _ :: _, [], _, h, _ => by simp at h
+  | a :: as, v :: vs, bs, hl, h => by
+    rw [stepAll_cons] at h
+    rcases ha : Acc.step ops a v with e | a'
+    · rw [ha] at h; cases h
+    · rw [ha] at h
+      rcases hs : stepAll ops as vs with e | cs
+      · rw [hs] at h; cases h
+      · rw [hs] at h; cases h
+        simp [Acc.kindOf_step ops ha, stepAll_kindOf as vs cs (by simpa using hl) hs]
+
+/-! ### Lookup by key and distinct keys -/
+
+/-- The first group with key `k`. -/
+def lookup (k : List GKey) : List (Group σ) → Option (Group σ)
+  | [] => none
+  | g :: gs => if g.key = k then some g else lookup k gs
+
+/-- The keys of a list of groups are pairwise distinct. -/
+def Distinct (gs : List (Group σ)) : Prop := gs.Pairwise fun a b => a.key ≠ b.key
+
+theorem lookup_eq_none_iff {k : List GKey} {gs : List (Group σ)} :
+    lookup k gs = none ↔ ∀ g ∈ gs, g.key ≠ k := by
+  induction gs with
+  | nil => simp [lookup]
+  | cons g gs ih => by_cases h : g.key = k <;> simp [lookup, h, ih]
+
+theorem lookup_eq_some {k : List GKey} {gs : List (Group σ)} {g : Group σ}
+    (h : lookup k gs = some g) : g ∈ gs ∧ g.key = k := by
+  induction gs with
+  | nil => simp [lookup] at h
+  | cons g' gs ih =>
+    simp only [lookup] at h
+    split at h
+    · cases h; exact ⟨by simp, by assumption⟩
+    · exact ⟨by simp [(ih h).1], (ih h).2⟩
+
+theorem lookup_of_mem {k : List GKey} {gs : List (Group σ)} {g : Group σ} (hd : Distinct gs)
+    (hg : g ∈ gs) (hk : g.key = k) : lookup k gs = some g := by
+  induction gs with
+  | nil => simp at hg
+  | cons g' gs ih =>
+    unfold Distinct at hd
+    rw [List.pairwise_cons] at hd
+    simp only [lookup]
+    rcases List.mem_cons.1 hg with rfl | hg
+    · simp [hk]
+    · have : g'.key ≠ k := by rw [← hk]; exact hd.1 g hg
+      simp [this, ih hd.2 hg]
+
+theorem lookup_map (f : Group σ → Group σ) (hf : ∀ g, (f g).key = g.key) (k : List GKey)
+    (gs : List (Group σ)) : lookup k (gs.map f) = (lookup k gs).map f := by
+  induction gs with
+  | nil => rfl
+  | cons g gs ih => by_cases h : g.key = k <;> simp [lookup, hf, h, ih]
+
+theorem lookup_append (k : List GKey) (as bs : List (Group σ)) :
+    lookup k (as ++ bs) = (lookup k as).or (lookup k bs) := by
+  induction as with
+  | nil => simp [lookup]
+  | cons a as ih => by_cases h : a.key = k <;> simp [lookup, h, ih]
+
+theorem lookup_singleton (k : List GKey) (g : Group σ) :
+    lookup k [g] = if g.key = k then some g else none := rfl
+
+theorem lookup_filter (q : List GKey → Bool) (k : List GKey) (gs : List (Group σ)) :
+    lookup k (gs.filter fun g => q g.key) = if q k then lookup k gs else none := by
+  induction gs with
+  | nil => simp [lookup]
+  | cons g gs ih =>
+    by_cases h : g.key = k
+    · subst h
+      by_cases hq : q g.key <;> simp [lookup, hq, ih]
+    · by_cases hq : q g.key <;> simp [lookup, hq, h, ih]
+
+theorem distinct_nil : Distinct ([] : List (Group σ)) := List.Pairwise.nil
+
+theorem distinct_map (f : Group σ → Group σ) (hf : ∀ g, (f g).key = g.key)
+    {gs : List (Group σ)} (hd : Distinct gs) : Distinct (gs.map f) := by
+  unfold Distinct at *
+  rw [List.pairwise_map]
+  simpa [hf] using hd
+
+theorem distinct_append_singleton {gs : List (Group σ)} {h : Group σ} (hd : Distinct gs)
+    (hn : lookup h.key gs = none) : Distinct (gs ++ [h]) := by
+  unfold Distinct at *
+  rw [List.pairwise_append]
+  refine ⟨hd, List.pairwise_singleton _ _, ?_⟩
+  intro a ha b hb
+  simp only [List.mem_singleton] at hb
+  subst hb
+  exact lookup_eq_none_iff.1 hn a ha
+
+theorem Distinct.tail {g : Group σ} {gs : List (Group σ)} (hd : Distinct (g :: gs)) :
+    Distinct gs :=
+  (List.pairwise_cons.1 hd).2
+
+theorem Distinct.lookup_head {g : Group σ} {gs : List (Group σ)} (hd : Distinct (g :: gs)) :
+    lookup g.key gs = none :=
+  lookup_eq_none_iff.2 fun g' hg' h => (List.pairwise_cons.1 hd).1 g' hg' h.symm
+
+/-! ### `insertRow` on lists with distinct keys -/
+
+/-- Replace the accumulators of the group with key `k` (if any). -/
+def setAccs (k : List GKey) (accs : List (Acc σ)) (g : Group σ) : Group σ :=
+  if g.key = k then { g with accs := accs } else g
+
+@[simp] theorem setAccs_key (k : List GKey) (accs : List (Acc σ)) (g : Group σ) :
+    (setAccs k accs g).key = g.key := by
+  unfold setAccs; split <;> rfl
+
+theorem setAccs_of_ne {k : List GKey} {g : Group σ} (accs : List (Acc σ)) (h : g.key ≠ k) :
+    setAccs k accs g = g := by
+  simp [setAccs, h]
+
+theorem setAccs_of_eq {k : List GKey} {g : Group σ} (accs : List (Acc σ)) (h : g.key = k) :
+    setAccs k accs g = { g with accs := accs } := by
+  simp [setAccs, h]
+
+theorem map_setAccs_of_none {k : List GKey} {gs : List (Group σ)} (accs : List (Acc σ))
+    (h : lookup k gs = none) : gs.map (setAccs k accs) = gs := by
+  conv => rhs; rw [← List.map_id gs]
+  exact List.map_congr_left fun g hg => setAccs_of_ne accs (lookup_eq_none_iff.1 h g hg)
+
+/-- A row with a new key appends a group, with the row's key values as representative. -/
+theorem insertRow_of_lookup_none (kinds : List AggKind) (gs : List (Group σ))
+    (row : List Value × List Value) (h : lookup (row.1.map gkey) gs = none) :
+    insertRow ops kinds gs row =
+      (stepAll ops (kinds.map (Acc.init ops)) row.2).map
+        fun accs => gs ++ [⟨row.1.map gkey, row.1, accs⟩] := by
+  induction gs with
+  | nil => rw [insertRow_nil]; rfl
+  | cons g gs ih =>
+    have hne : g.key ≠ row.1.map gkey := lookup_eq_none_iff.1 h g (by simp)
+    have h' : lookup (row.1.map gkey) gs = none := by simpa [lookup, hne] using h
+    rw [insertRow_cons_of_ne ops kinds g gs row hne, ih h', except_map_map]
+    rfl
+
+/-- A row with an existing key steps that group's accumulators. -/
+theorem insertRow_of_lookup_some (kinds : List AggKind) (gs : List (Group σ))
+    (row : List Value × List Value) {g : Group σ} (hd : Distinct gs)
+    (h : lookup (row.1.map gkey) gs = some g) :
+    insertRow ops kinds gs row =
+      (stepAll ops g.accs row.2).map fun accs => gs.map (setAccs (row.1.map gkey) accs) := by
+  induction gs with
+  | nil => simp [lookup] at h
+  | cons g' gs ih =>
+    by_cases hk : g'.key = row.1.map gkey
+    · simp only [lookup, hk, ite_true, Option.some.injEq] at h
+      subst h
+      rw [insertRow_cons_of_eq ops kinds g' gs row hk]
+      apply except_map_congr
+      intro accs
+      rw [List.map_cons, setAccs_of_eq accs hk,
+        map_setAccs_of_none accs (hk ▸ hd.lookup_head)]
+    · have h' : lookup (row.1.map gkey) gs = some g := by simpa [lookup, hk] using h
+      rw [insertRow_cons_of_ne ops kinds g' gs row hk, ih hd.tail h', except_map_map]
+      apply except_map_congr
+      intro accs
+      simp [setAccs_of_ne accs hk]
+
+/-- The two ways a row can be inserted successfully. -/
+theorem insertRow_ok_cases (kinds : List AggKind) (gs : List (Group σ))
+    (row : List Value × List Value) (gs' : List (Group σ)) (hd : Distinct gs)
+    (h : insertRow ops kinds gs row = .ok gs') :
+    (∃ g accs, lookup (row.1.map gkey) gs = some g ∧ stepAll ops g.accs row.2 = .ok accs ∧
+        gs' = gs.map (setAccs (row.1.map gkey) accs)) ∨
+      (∃ accs, lookup (row.1.map gkey) gs = none ∧
+        stepAll ops (kinds.map (Acc.init ops)) row.2 = .ok accs ∧
+        gs' = gs ++ [⟨row.1.map gkey, row.1, accs⟩]) := by
+  rcases hl : lookup (row.1.map gkey) gs with _ | g
+  · rw [insertRow_of_lookup_none ops kinds gs row hl] at h
+    rcases hs : stepAll ops (kinds.map (Acc.init ops)) row.2 with e | accs
+    · rw [hs] at h; cases h
+    · rw [hs] at h; cases h
+      exact Or.inr ⟨accs, rfl, rfl, rfl⟩
+  · rw [insertRow_of_lookup_some ops kinds gs row hd hl] at h
+    rcases hs : stepAll ops g.accs row.2 with e | accs
+    · rw [hs] at h; cases h
+    · rw [hs] at h; cases h
+      exact Or.inl ⟨g, accs, rfl, hs, rfl⟩
+
+theorem distinct_insertRow (kinds : List AggKind) (gs : List (Group σ))
+    (row : List Value × List Value) (gs' : List (Group σ)) (hd : Distinct gs)
+    (h : insertRow ops kinds gs row = .ok gs') : Distinct gs' := by
+  rcases insertRow_ok_cases ops kinds gs row gs' hd h with
+    ⟨g, accs, -, -, rfl⟩ | ⟨accs, hl, -, rfl⟩
+  · exact distinct_map _ (setAccs_key _ _) hd
+  · exact distinct_append_singleton hd hl
+
+/-! ### The invariant of a grouping state -/
+
+/-- What every grouping state satisfies: distinct keys, and one accumulator per aggregate, of the
+aggregate's kind. -/
+structure Inv (kinds : List AggKind) (gs : List (Group σ)) : Prop where
+  distinct : Distinct gs
+  kinds : ∀ g ∈ gs, g.accs.map Acc.kindOf = kinds
+
+theorem inv_nil (kinds : List AggKind) : Inv kinds ([] : List (Group σ)) :=
+  ⟨distinct_nil, fun _ h => by simp at h⟩
+
+theorem inv_insertRow (kinds : List AggKind) (gs : List (Group σ)) (row : List Value × List Value)
+    (gs' : List (Group σ)) (hinv : Inv kinds gs) (hrow : row.2.length = kinds.length)
+    (h : insertRow ops kinds gs row = .ok gs') : Inv kinds gs' := by
+  refine ⟨distinct_insertRow ops kinds gs row gs' hinv.distinct h, ?_⟩
+  rcases insertRow_ok_cases ops kinds gs row gs' hinv.distinct h with
+    ⟨g, accs, hl, hs, rfl⟩ | ⟨accs, hl, hs, rfl⟩
+  · intro g' hg'
+    obtain ⟨g'', hg'', rfl⟩ := List.mem_map.1 hg'
+    by_cases hk : g''.key = row.1.map gkey
+    · rw [setAccs_of_eq accs hk]
+      have hgk := hinv.kinds g (lookup_eq_some hl).1
+      rw [stepAll_kindOf ops g.accs row.2 accs (by rw [hrow, ← hgk, List.length_map]) hs, hgk]
+    · rw [setAccs_of_ne accs hk]
+      exact hinv.kinds g'' hg''
+  · intro g' hg'
+    rcases List.mem_append.1 hg' with hg' | hg'
+    · exact hinv.kinds g' hg'
+    · simp only [List.mem_singleton] at hg'
+      subst hg'
+      rw [stepAll_kindOf ops _ row.2 accs (by simp [hrow]) hs, List.map_map]
+      simp [Function.comp_def]
+
+theorem inv_foldlM (kinds : List AggKind) :
+    ∀ (rows : List (List Value × List Value)) (gs gs' : List (Group σ)), Inv kinds gs →
+      (∀ r ∈ rows, r.2.length = kinds.length) →
+      rows.foldlM (insertRow ops kinds) gs = .ok gs' → Inv kinds gs'
+  | [], gs, gs', hinv, _, h => by cases h; exact hinv
+  | r :: rows, gs, gs', hinv, hrows, h => by
+    rw [List.foldlM_cons] at h
+    rcases hr : insertRow ops kinds gs r with e | gs1
+    · rw [hr] at h; cases h
+    · rw [hr] at h
+      exact inv_foldlM kinds rows gs1 gs'
+        (inv_insertRow ops kinds gs r gs1 hinv (hrows r (by simp)) hr)
+        (fun r' hr' => hrows r' (by simp [hr'])) h
+
+theorem distinct_foldlM (kinds : List AggKind) :
+    ∀ (rows : List (List Value × List Value)) (gs gs' : List (Group σ)), Distinct gs →
+      rows.foldlM (insertRow ops kinds) gs = .ok gs' → Distinct gs'
+  | [], gs, gs', hd, h => by cases h; exact hd
+  | r :: rows, gs, gs', hd, h => by
+    rw [List.foldlM_cons] at h
+    rcases hr : insertRow ops kinds gs r with e | gs1
+    · rw [hr] at h; cases h
+    · rw [hr] at h
+      exact distinct_foldlM kinds rows gs1 gs' (distinct_insertRow ops kinds gs r gs1 hd hr) h
+
+/-! ### `mergeGroups` on lists with distinct keys -/
+
+/-- A group `g` of the earlier state once the later state `hs` has been merged into it. -/
+def upd (hs : List (Group σ)) (g : Group σ) : Group σ :=
+  match lookup g.key hs with
+  | some h => absorb ops g h
+  | none => g
+
+/-- The merge, described directly: the earlier groups in their order, each merged with the
+later group of the same key if there is one, followed by the later groups with new keys in
+their order. -/
+def mergeSpec (gs hs : List (Group σ)) : List (Group σ) :=
+  gs.map (upd ops hs) ++ hs.filter fun h => (lookup h.key gs).isNone
+
+@[simp] theorem absorb_key (g h : Group σ) : (absorb ops g h).key = g.key := rfl
+
+@[simp] theorem upd_key (hs : List (Group σ)) (g : Group σ) : (upd ops hs g).key = g.key := by
+  unfold upd; split <;> rfl
+
+theorem upd_of_lookup_none {hs : List (Group σ)} {g : Group σ} (h : lookup g.key hs = none) :
+    upd ops hs g = g := by
+  simp [upd, h]
+
+theorem upd_of_lookup_some {hs : List (Group σ)} {g h : Group σ} (hh : lookup g.key hs = some h) :
+    upd ops hs g = absorb ops g h := by
+  simp [upd, hh]
+
+@[simp] theorem upd_nil (g : Group σ) : upd ops [] g = g := rfl
+
+theorem upd_cons_of_ne {h g : Group σ} (hs : List (Group σ)) (hk : h.key ≠ g.key) :
+    upd ops (h :: hs) g = upd ops hs g := by
+  simp [upd, lookup, hk]
+
+theorem upd_cons_of_eq {h g : Group σ} (hs : List (Group σ)) (hk : h.key = g.key) :
+    upd ops (h :: hs) g = absorb ops g h := by
+  simp [upd, lookup, hk]
+
+theorem mergeSpec_nil_right (gs : List (Group σ)) : mergeSpec ops gs [] = gs := by
+  simp only [mergeSpec, List.filter_nil, List.append_nil]
+  exact List.map_id'' (upd_nil ops) gs
+
+theorem mergeSpec_nil_left (hs : List (Group σ)) : mergeSpec ops [] hs = hs := by
+  simp [mergeSpec, lookup]
+
+theorem distinct_mergeSpec {gs hs : List (Group σ)} (hgs : Distinct gs) (hhs : Distinct hs) :
+    Distinct (mergeSpec ops gs hs) := by
+  unfold mergeSpec
+  have h1 : Distinct (gs.map (upd ops hs)) := distinct_map _ (upd_key ops hs) hgs
+  have h2 : Distinct (hs.filter fun h => (lookup h.key gs).isNone) := List.Pairwise.filter _ hhs
+  unfold Distinct at *
+  rw [List.pairwise_append]
+  refine ⟨h1, h2, ?_⟩
+  intro a ha b hb
+  obtain ⟨g, hg, rfl⟩ := List.mem_map.1 ha
+  have hb' := (List.mem_filter.1 hb).2
+  rw [Option.isNone_iff_eq_none] at hb'
+  rw [upd_key]
+  exact lookup_eq_none_iff.1 hb' g hg
+
+theorem lookup_mergeSpec_of_some {gs : List (Group σ)} (hs : List (Group σ)) {k : List GKey}
+    {g : Group σ} (h : lookup k gs = some g) :
+    lookup k (mergeSpec ops gs hs) = some (upd ops hs g) := by
+  unfold mergeSpec
+  rw [lookup_append, lookup_map _ (upd_key ops hs), h]
+  rfl
+
+theorem lookup_mergeSpec_of_none {gs : List (Group σ)} (hs : List (Group σ)) {k : List GKey}
+    (h : lookup k gs = none) : lookup k (mergeSpec ops gs hs) = lookup k hs := by
+  unfold mergeSpec
+  rw [lookup_append, lookup_map _ (upd_key ops hs), h,
+    lookup_filter (fun k => (lookup k gs).isNone) k hs]
+  simp [h]
+
+theorem mergeOne_of_lookup_none {gs : List (Group σ)} {h : Group σ}
+    (hn : lookup h.key gs = none) : mergeOne ops gs h = gs ++ [h] := by
+  induction gs with
+  | nil => rfl
+  | cons g gs ih =>
+    have hne : g.key ≠ h.key := lookup_eq_none_iff.1 hn g (by simp)
+    have hn' : lookup h.key gs = none := by simpa [lookup, hne] using hn
+    simp [mergeOne, hne, ih hn']
+
+/-- Merge `h` into `g` if they have the same key. -/
+def absorbIf (h g : Group σ) : Group σ := if g.key = h.key then absorb ops g h else g
+
+@[simp] theorem absorbIf_key (h g : Group σ) : (absorbIf ops h g).key = g.key := by
+  unfold absorbIf; split <;> rfl
+
+theorem mergeOne_of_lookup_some {gs : List (Group σ)} {h g : Group σ} (hd : Distinct gs)
+    (hs : lookup h.key gs = some g) : mergeOne ops gs h = gs.map (absorbIf ops h) := by
+  induction gs with
+  | nil => simp [lookup] at hs
+  | cons g' gs ih =>
+    by_cases hk : g'.key = h.key
+    · have hn : lookup h.key gs = none := hk ▸ hd.lookup_head
+      simp only [mergeOne, hk, ite_true, List.map_cons, absorbIf]
+      congr 1
+      conv => lhs; rw [← List.map_id gs]
+      exact List.map_congr_left fun x hx => by
+        simp [absorbIf, lookup_eq_none_iff.1 hn x hx]
+    · have hs' : lookup h.key gs = some g := by simpa [lookup, hk] using hs
+      simp [mergeOne, hk, ih hd.tail hs', absorbIf]
+
+theorem distinct_mergeOne {gs : List (Group σ)} (h : Group σ) (hd : Distinct gs) :
+    Distinct (mergeOne ops gs h) := by
+  rcases hl : lookup h.key gs with _ | g
+  · rw [mergeOne_of_lookup_none ops hl]
+    exact distinct_append_singleton hd hl
+  · rw [mergeOne_of_lookup_some ops hd hl]
+    exact distinct_map _ (absorbIf_key ops h) hd
+
+/-- Merging one more later group: the inductive step of `mergeGroups_eq_mergeSpec`. -/
+theorem mergeSpec_mergeOne {gs : List (Group σ)} {h : Group σ} {hs : List (Group σ)}
+    (hgs : Distinct gs) (hhs : Distinct (h :: hs)) :
+    mergeSpec ops (mergeOne ops gs h) hs = mergeSpec ops gs (h :: hs) := by
+  have hn : lookup h.key hs = none := hhs.lookup_head
+  rcases hl : lookup h.key gs with _ | g
+  · -- a new key: appended
+    rw [mergeOne_of_lookup_none ops hl]
+    unfold mergeSpec
+    rw [List.map_append, List.map_singleton, upd_of_lookup_none ops hn,
+      List.filter_cons_of_pos (by simp [hl]), List.append_assoc, List.singleton_append]
+    have hne : ∀ g' ∈ gs, h.key ≠ g'.key := fun g' hg' e =>
+      lookup_eq_none_iff.1 hl g' hg' e.symm
+    congr 1
+    · exact List.map_congr_left fun g' hg' => (upd_cons_of_ne ops hs (hne g' hg')).symm
+    · congr 1
+      apply List.filter_congr
+      intro h' hh'
+      have hne' : h.key ≠ h'.key := (List.pairwise_cons.1 hhs).1 h' hh'
+      rw [lookup_append, lookup_singleton]
+      simp [hne']
+  · -- an existing key: merged in place
+    rw [mergeOne_of_lookup_some ops hgs hl]
+    unfold mergeSpec
+    rw [List.filter_cons_of_neg (by simp [hl]), List.map_map]
+    congr 1
+    · apply List.map_congr_left
+      intro g' _
+      by_cases hk : g'.key = h.key
+      · simp only [Function.comp_apply, absorbIf, hk, ite_true]
+        rw [upd_of_lookup_none ops (by simpa [hk] using hn), upd_cons_of_eq ops hs hk.symm]
+      · simp only [Function.comp_apply, absorbIf, hk, ite_false]
+        rw [upd_cons_of_ne ops hs (Ne.symm hk)]
+    · apply List.filter_congr
+      intro h' _
+      rw [lookup_map _ (absorbIf_key ops h), Option.isNone_map]
+
+/-- **The merge, characterised.** On states with distinct keys, `mergeGroups` keeps the earlier
+groups in their order, merges into each the later group with the same key, and appends the later
+groups with new keys in their order. -/
+theorem mergeGroups_eq_mergeSpec :
+    ∀ (hs gs : List (Group σ)), Distinct gs → Distinct hs →
+      mergeGroups ops gs hs = mergeSpec ops gs hs
+  | [], gs, _, _ => by rw [mergeGroups_nil, mergeSpec_nil_right]
+  | h :: hs, gs, hgs, hhs => by
+    rw [mergeGroups_cons, mergeGroups_eq_mergeSpec hs (mergeOne ops gs h)
+      (distinct_mergeOne ops h hgs) hhs.tail]
+    exact mergeSpec_mergeOne ops hgs hhs
+
+/-- Merging into an empty state changes nothing (on a state with distinct keys, such as every
+state that `groupAcc` produces). -/
+theorem mergeGroups_nil_left {hs : List (Group σ)} (hd : Distinct hs) :
+    mergeGroups ops [] hs = hs := by
+  rw [mergeGroups_eq_mergeSpec ops hs [] distinct_nil hd, mergeSpec_nil_left]
+
+/-! ### Inserting a row commutes with merging -/
+
+@[simp] theorem absorb_accs (g h : Group σ) :
+    (absorb ops g h).accs = mergeAccs ops g.accs h.accs := rfl
+
+theorem key_ne_of_mem_filter {gs hs : List (Group σ)} {k : List GKey} {g : Group σ}
+    (hg : lookup k gs = some g) {h' : Group σ}
+    (hh' : h' ∈ hs.filter fun h => (lookup h.key gs).isNone) : h'.key ≠ k := by
+  intro e
+  have := (List.mem_filter.1 hh').2
+  rw [e, hg] at this
+  simp at this
+
+theorem upd_map_setAccs_of_ne {hs : List (Group σ)} {k : List GKey} (accs : List (Acc σ))
+    {g : Group σ} (hk : g.key ≠ k) : upd ops (hs.map (setAccs k accs)) g = upd ops hs g := by
+  unfold upd
+  rw [lookup_map _ (setAccs_key k accs)]
+  rcases hl : lookup g.key hs with _ | h
+  · rfl
+  · have hh : h.key = g.key := (lookup_eq_some hl).2
+    simp only [Option.map_some]
+    rw [setAccs_of_ne accs (hh ▸ hk)]
+
+theorem upd_append_of_ne {hs : List (Group σ)} {n g : Group σ} (hk : g.key ≠ n.key) :
+    upd ops (hs ++ [n]) g = upd ops hs g := by
+  unfold upd
+  rw [lookup_append, lookup_singleton, ite_eq_right (Ne.symm hk)]
+  cases lookup g.key hs <;> rfl
+
+theorem filter_map_setAccs (gs hs : List (Group σ)) (k : List GKey) (accs : List (Acc σ)) :
+    (hs.map (setAccs k accs)).filter (fun h => (lookup h.key gs).isNone) =
+      (hs.filter fun h => (lookup h.key gs).isNone).map (setAccs k accs) := by
+  rw [List.filter_map]
+  congr 1
+  apply List.filter_congr
+  intro h _
+  simp
+
+/-- **Inserting a row after a merge is merging after inserting the row into the later state.**
+The three cases: the row's key is in the later state (both step the same accumulators, merged or
+not: `Acc.merge_step`), only in the earlier state (the later state starts a fresh group, whose
+merge into the earlier one equals stepping the earlier one: `Acc.merge_init`), or in neither
+(both append the same new group). Errors agree because a failing step fails with an error that
+depends only on the aggregate kind and the value (`Acc.merge_step_error`). -/
+theorem insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
+    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) {gs hs : List (Group σ)}
+    (hgs : Inv kinds gs) (hhs : Inv kinds hs) (row : List Value × List Value) :
+    insertRow ops kinds (mergeSpec ops gs hs) row =
+      (insertRow ops kinds hs row).map (mergeSpec ops gs) := by
+  have hdM := distinct_mergeSpec ops hgs.distinct hhs.distinct
+  have hmk : ∀ g ∈ gs, ∀ a ∈ g.accs, Acc.kindOf a ≠ .min ∧ Acc.kindOf a ≠ .max := by
+    intro g hg a ha
+    exact hk _ (hgs.kinds g hg ▸ List.mem_map_of_mem ha)
+  rcases hg : lookup (row.1.map gkey) gs with _ | g
+  · -- the key is not in the earlier state
+    rcases hh : lookup (row.1.map gkey) hs with _ | h
+    · -- nor in the later one: both append the same new group
+      rw [insertRow_of_lookup_none ops kinds _ row (by rw [lookup_mergeSpec_of_none ops hs hg, hh]),
+        insertRow_of_lookup_none ops kinds hs row hh, except_map_map]
+      apply except_map_congr
+      intro accs
+      simp only [Function.comp_apply, mergeSpec, List.filter_append, List.append_assoc]
+      congr 1
+      · exact List.map_congr_left fun g' hg' =>
+          (upd_append_of_ne ops (lookup_eq_none_iff.1 hg g' hg')).symm
+      · congr 1
+        simp [hg]
+    · -- only in the later state: both step the same group of the later state
+      have hl' := lookup_mergeSpec_of_none ops hs hg
+      rw [hh] at hl'
+      rw [insertRow_of_lookup_some ops kinds _ row hdM hl',
+        insertRow_of_lookup_some ops kinds hs row hhs.distinct hh, except_map_map]
+      apply except_map_congr
+      intro accs
+      simp only [Function.comp_apply, mergeSpec, List.map_append, filter_map_setAccs, List.map_map]
+      congr 1
+      exact List.map_congr_left fun g' hg' => by
+        have hne : g'.key ≠ row.1.map gkey := lookup_eq_none_iff.1 hg g' hg'
+        simp only [Function.comp_apply]
+        rw [setAccs_of_ne accs (by rw [upd_key]; exact hne), upd_map_setAccs_of_ne ops accs hne]
+  · -- the key is in the earlier state
+    have hgk : g.key = row.1.map gkey := (lookup_eq_some hg).2
+    have hgm : g ∈ gs := (lookup_eq_some hg).1
+    have huniq : ∀ g' ∈ gs, g'.key = row.1.map gkey → g' = g := fun g' hg' e => by
+      have := lookup_of_mem hgs.distinct hg' e
+      rw [hg] at this
+      exact (Option.some.inj this).symm
+    have hfilt : ∀ X : List (Acc σ),
+        (hs.filter fun h => (lookup h.key gs).isNone).map (setAccs (row.1.map gkey) X) =
+          hs.filter fun h => (lookup h.key gs).isNone := by
+      intro X
+      conv => rhs; rw [← List.map_id (hs.filter _)]
+      exact List.map_congr_left fun h' hh' => setAccs_of_ne X (key_ne_of_mem_filter hg hh')
+    rw [insertRow_of_lookup_some ops kinds _ row hdM (lookup_mergeSpec_of_some ops hs hg)]
+    rcases hh : lookup (row.1.map gkey) hs with _ | h
+    · -- but not in the later one, which starts a fresh group
+      have hup : upd ops hs g = g := upd_of_lookup_none ops (hgk ▸ hh)
+      rw [hup, stepAll_eq_init ops hl g.accs kinds (hgs.kinds g hgm) hk,
+        insertRow_of_lookup_none ops kinds hs row hh, except_map_map, except_map_map]
+      apply except_map_congr
+      intro accs
+      simp only [Function.comp_apply, mergeSpec, List.map_append, List.filter_append, hfilt,
+        List.map_map]
+      have hnew : List.filter (fun h => (lookup h.key gs).isNone)
+          [(⟨row.1.map gkey, row.1, accs⟩ : Group σ)] = [] := by
+        simp [hg]
+      rw [hnew, List.append_nil]
+      congr 1
+      apply List.map_congr_left
+      intro g' hg'
+      by_cases e : g'.key = row.1.map gkey
+      · have := huniq g' hg' e
+        subst this
+        simp only [Function.comp_apply]
+        rw [hup, setAccs_of_eq _ hgk,
+          upd_of_lookup_some ops (h := ⟨row.1.map gkey, row.1, accs⟩)
+            (by rw [lookup_append, hgk, hh, lookup_singleton]; simp)]
+        rfl
+      · simp only [Function.comp_apply]
+        rw [setAccs_of_ne _ (by rw [upd_key]; exact e), upd_append_of_ne ops e]
+    · -- and in the later one: the merged group is stepped like the later group
+      have hhk : h.key = row.1.map gkey := (lookup_eq_some hh).2
+      have hhm : h ∈ hs := (lookup_eq_some hh).1
+      have hup : upd ops hs g = absorb ops g h := upd_of_lookup_some ops (hgk ▸ hh)
+      rw [hup, absorb_accs,
+        stepAll_mergeAccs ops hl g.accs h.accs row.2
+          (by rw [hgs.kinds g hgm, hhs.kinds h hhm]) (hmk g hgm),
+        insertRow_of_lookup_some ops kinds hs row hhs.distinct hh, except_map_map, except_map_map]
+      apply except_map_congr
+      intro accs
+      simp only [Function.comp_apply, mergeSpec, List.map_append, filter_map_setAccs, hfilt,
+        List.map_map]
+      congr 1
+      apply List.map_congr_left
+      intro g' hg'
+      by_cases e : g'.key = row.1.map gkey
+      · have := huniq g' hg' e
+        subst this
+        simp only [Function.comp_apply]
+        rw [hup, setAccs_of_eq _ (by rw [absorb_key]; exact hgk),
+          upd_of_lookup_some ops (h := setAccs (row.1.map gkey) accs h)
+            (by rw [lookup_map _ (setAccs_key _ accs), hgk, hh]; rfl),
+          setAccs_of_eq _ hhk]
+        rfl
+      · simp only [Function.comp_apply]
+        rw [setAccs_of_ne _ (by rw [upd_key]; exact e), upd_map_setAccs_of_ne ops accs e]
+
+/-- Continuing a merged state with more rows is continuing the later state, then merging. -/
+theorem foldlM_insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
+    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) {gs : List (Group σ)} (hgs : Inv kinds gs) :
+    ∀ (ys : List (List Value × List Value)) (hs : List (Group σ)), Inv kinds hs →
+      (∀ r ∈ ys, r.2.length = kinds.length) →
+      ys.foldlM (insertRow ops kinds) (mergeSpec ops gs hs) =
+        (ys.foldlM (insertRow ops kinds) hs).map (mergeSpec ops gs)
+  | [], _, _, _ => rfl
+  | r :: ys, hs, hhs, hys => by
+    rw [List.foldlM_cons, List.foldlM_cons, insertRow_mergeSpec ops hl kinds hk hgs hhs r]
+    rcases h : insertRow ops kinds hs r with e | hs'
+    · rfl
+    · exact foldlM_insertRow_mergeSpec hl kinds hk hgs ys hs'
+        (inv_insertRow ops kinds hs r hs' hhs (hys r (by simp)) h)
+        (fun r' hr' => hys r' (by simp [hr']))
+
+end Group
+
+/-! ## Parallel grouping equals sequential grouping -/
+
+open Group in
+/-- **Merging two workers' groupings gives the sequential grouping.** Suppose logq's parallel
+aggregation hands the rows `xs` to one worker and the following rows `ys` to another, each worker
+groups its rows, and the consumer merges the second worker's state into the first one's
+(`PartialAggregateState::merge`). For COUNT(*), COUNT, SUM and AVG, with SUM/AVG addition that is
+associative and has zero as identity, the result is exactly that of grouping `xs ++ ys` in one
+pass: the same groups in the same order of first occurrence, each showing the key values of its
+first row, with the same accumulators. If a row has an argument that SUM or AVG rejects, both
+computations fail, with the same error. Each row must carry one argument per aggregate, as the
+rows that the engine evaluates always do. -/
+theorem groupAcc_append {σ : Type} (ops : SumOps σ) (hl : ops.Lawful) (kinds : List AggKind)
+    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
+    (xs ys : List (List Value × List Value))
+    (hargs : ∀ r ∈ xs ++ ys, r.2.length = kinds.length) :
+    Group.groupAcc ops kinds (xs ++ ys) =
+      (Group.groupAcc ops kinds xs).bind fun gs =>
+        (Group.groupAcc ops kinds ys).map fun hs => Group.mergeGroups ops gs hs := by
+  have hx : ∀ r ∈ xs, r.2.length = kinds.length :=
+    fun r hr => hargs r (List.mem_append_left _ hr)
+  have hy : ∀ r ∈ ys, r.2.length = kinds.length :=
+    fun r hr => hargs r (List.mem_append_right _ hr)
+  unfold groupAcc
+  rw [List.foldlM_append]
+  rcases hxs : List.foldlM (insertRow ops kinds) [] xs with e | gs
+  · rfl
+  · have hgs : Inv kinds gs := inv_foldlM ops kinds xs [] gs (inv_nil kinds) hx hxs
+    have key := foldlM_insertRow_mergeSpec ops hl kinds hk hgs ys [] (inv_nil kinds) hy
+    rw [mergeSpec_nil_right] at key
+    show List.foldlM (insertRow ops kinds) gs ys = _
+    rw [key]
+    rcases hys : List.foldlM (insertRow ops kinds) [] ys with e | hs
+    · rfl
+    · have hhs : Inv kinds hs := inv_foldlM ops kinds ys [] hs (inv_nil kinds) hy hys
+      show Except.ok (mergeSpec ops gs hs) = Except.ok (mergeGroups ops gs hs)
+      rw [mergeGroups_eq_mergeSpec ops hs gs hgs.distinct hhs.distinct]
+
+open Group in
+/-- Grouping a prefix followed by consecutive chunks: the state of the prefix, with the chunk
+states merged into it one after another. -/
+theorem groupAcc_append_chunks {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
+    (kinds : List AggKind) (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) :
+    ∀ (chunks : List (List (List Value × List Value))) (pre : List (List Value × List Value)),
+      (∀ r ∈ pre, r.2.length = kinds.length) →
+      (∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) →
+      Group.groupAcc ops kinds (pre ++ chunks.flatten) =
+        (Group.groupAcc ops kinds pre).bind fun s =>
+          (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
+            states.foldl (Group.mergeGroups ops) s
+  | [], pre, _, _ => by
+    rw [List.flatten_nil, List.append_nil]
+    cases groupAcc ops kinds pre <;> rfl
+  | c :: cs, pre, hpre, hcs => by
+    have hc : ∀ r ∈ c, r.2.length = kinds.length := hcs c (by simp)
+    have hcs' : ∀ c' ∈ cs, ∀ r ∈ c', r.2.length = kinds.length :=
+      fun c' hc' => hcs c' (by simp [hc'])
+    have hpc : ∀ r ∈ pre ++ c, r.2.length = kinds.length := by
+      intro r hr
+      rcases List.mem_append.1 hr with hr | hr
+      · exact hpre r hr
+      · exact hc r hr
+    rw [List.flatten_cons, ← List.append_assoc,
+      groupAcc_append_chunks ops hl kinds hk cs (pre ++ c) hpc hcs',
+      groupAcc_append ops hl kinds hk pre c hpc, List.mapM_cons]
+    cases groupAcc ops kinds pre <;> cases groupAcc ops kinds c <;>
+      cases cs.mapM (groupAcc ops kinds) <;> rfl
+
+open Group in
+/-- **Parallel grouping over any number of workers gives the sequential grouping.** However the
+input rows are split into consecutive chunks, grouping each chunk separately and merging the
+chunk states from left to right, i.e. in task order as `ParallelAggregateStream` does, gives
+exactly the one-pass grouping of all rows: the same groups, in the same order of first
+occurrence, with the same representative key values and the same COUNT(*), COUNT, SUM and AVG
+accumulators; and if either computation fails, both fail with the same error. The hypotheses are
+those of `groupAcc_append`. The merge here starts from the empty state, which changes nothing
+(`Group.mergeGroups_nil_left`, `groupAcc_distinct`); `groupAcc_chunks_cons` is the consumer's
+form, which starts from the first chunk's state. -/
+theorem groupAcc_chunks {σ : Type} (ops : SumOps σ) (hl : ops.Lawful) (kinds : List AggKind)
+    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
+    (chunks : List (List (List Value × List Value)))
+    (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
+    Group.groupAcc ops kinds chunks.flatten =
+      (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
+        states.foldl (Group.mergeGroups ops) [] := by
+  have := groupAcc_append_chunks ops hl kinds hk chunks [] (by simp) hargs
+  rw [List.nil_append] at this
+  rw [this]
+  rfl
+
+open Group in
+/-- `groupAcc_chunks` in the consumer's form: the first chunk's state is the starting point,
+and the states of the later chunks are merged into it in task order. -/
+theorem groupAcc_chunks_cons {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
+    (kinds : List AggKind) (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
+    (c : List (List Value × List Value)) (cs : List (List (List Value × List Value)))
+    (hargs : ∀ c' ∈ c :: cs, ∀ r ∈ c', r.2.length = kinds.length) :
+    Group.groupAcc ops kinds (c :: cs).flatten =
+      (Group.groupAcc ops kinds c).bind fun s =>
+        (cs.mapM (Group.groupAcc ops kinds)).map fun states =>
+          states.foldl (Group.mergeGroups ops) s := by
+  rw [List.flatten_cons]
+  exact groupAcc_append_chunks ops hl kinds hk cs c (hargs c (by simp))
+    (fun c' hc' => hargs c' (by simp [hc']))
+
+/-- Every state that `groupAcc` produces has distinct keys, so merging it into the empty state
+returns it unchanged (`Group.mergeGroups_nil_left`). -/
+theorem groupAcc_distinct {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (rows : List (List Value × List Value)) (gs : List (Group σ))
+    (h : Group.groupAcc ops kinds rows = .ok gs) : Group.Distinct gs :=
+  Group.distinct_foldlM ops kinds rows [] gs Group.distinct_nil h
+
+end Logq

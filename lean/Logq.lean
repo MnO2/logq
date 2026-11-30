@@ -2,6 +2,7 @@ import Logq.Truth
 import Logq.Formula
 import Logq.Value
 import Logq.Aggregate
+import Logq.GroupMerge
 import Logq.Like
 import Logq.Sort
 import Logq.IEEE
@@ -23,6 +24,7 @@ described in `docs/verification.md`.
                 conjuncts, constant folding, and the bitmap (batch) evaluator
 * `Value`     – runtime values, exact Int/Float comparison, the ORDER BY order, arithmetic
 * `Aggregate` – COUNT/SUM/AVG/MIN/MAX accumulators, merging of worker-local partial states
+* `GroupMerge` – parallel GROUP BY: merging chunk states in task order is sequential grouping
 * `Like`      – SQL LIKE, an O(|s|·|p|) matcher, and the regex translation
 * `Sort`      – lawful comparators, stable sort, bounded top-N, and the prefix sort
 * `IEEE`      – IEEE-754 bit patterns: the order of sort keys and exact conversions

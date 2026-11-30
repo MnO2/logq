@@ -18,6 +18,10 @@ floats can differ from the sequential one in the last bits of the f64 accumulato
 
 * `foldAcc_append`: accumulating `xs ++ ys` equals merging the states of `xs` and of `ys`,
   including the error (a type error in either part is the same error).
+* `groupAcc_append`, `groupAcc_chunks` (in `Logq.GroupMerge`): the same for grouping: the
+  groups of `xs ++ ys` are the merge of the groups of `xs` and of `ys`, with the same keys,
+  representative key values, accumulators and order of first occurrence; so merging the
+  chunk states of any split in task order gives the sequential result.
 * `minMerge_not_sequential`: MIN over values of incomparable types cannot be merged this way;
   logq therefore plans parallel aggregation only for COUNT, SUM and AVG
   (`merge_accumulator` rejects the others).
