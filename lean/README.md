@@ -13,7 +13,7 @@ lake build                                   # checks every proof, runs the axio
 .lake/build/bin/logq-model cases.txt         # runs queries through the reference interpreter
 ```
 
-A clean build takes about a minute; incremental builds take seconds. From the repository
+A clean build takes about ten seconds. From the repository
 root, `./scripts/verify.sh` builds this project and then runs the Rust test suite with the
 differential test required rather than optional.
 
@@ -28,6 +28,7 @@ differential test required rather than optional.
 | `Logq/Like.lean` | SQL LIKE (SQL:2016 §8.5), an O(\|s\|·\|p\|) matcher proved sound and complete (`likeMatch_iff`), the character-exact regex text emitted by `like_pattern_to_regex` (`readRegex_likePatternToRegex`) and its language with and without `(?s)` (`regex_dotAll_iff`, `regex_default_counterexample`). |
 | `Logq/Sort.lean` | Lawful comparators and their lexicographic/DESC/ordinal compositions; stable sort; bounded top-N equals `take k` of the stable sort (`topN_eq_take`), also with lazy materialisation (`topNLazy_eq_take`); the prefix sort equals the stable sort for any threshold (`prefixSort_eq_stableSort`, `strategies_agree`). |
 | `Logq/IEEE.lean` | IEEE-754 binary formats from bit patterns: `encode_number`'s key order is `OrderedFloat::cmp` (`compare_encodeKey`, `compare_encodeNumber64`); `i32 as f64` and `f32 as f64` are exact (`decode_ofInt32`, `decode_widen`); whole numeric sort slots compare bytewise exactly as `compare_values` (`lexCmp_numericSlot`). |
+| `Logq/ValueIEEE.lean` | The interpreter's float order is `OrderedFloat<f32>::cmp`: the bit fields of `Value` are those of `IEEE` (`f32Exp_eq`, `f32Sign_eq`, …), and comparing `f32Scaled` keys is `specCmp32` (`cmpKey_f32Scaled`), so float equality is `OrderedFloat` equality (`eqv_float_iff`). |
 | `Logq/Bitmap.lean` | Word-level `Bitmap`, `SelectionVector` and the byte kernels against their Boolean-list meaning, under the tail-bit invariant `WF` (`and_spec`, `not_spec`, `countOnes_spec`, `pack_unpack`, `sumI32Selected_no_overflow`, …), and the exact behaviour outside it (`not_oversized`). |
 | `Logq/Query.lean` | The reference interpreter of the differential test: scans, WHERE (folded, then evaluated by `Form.eval`: `evalCond_eq_eval`, `whereTruth_of_ok`), DISTINCT, GROUP BY with f64 accumulators, ORDER BY by the stable sort, demand-driven LIMIT (`scanRows_prefix`, `runQuery_limit_zero`). |
 | `Logq/Audit.lean` | Build-time check that the headline theorems use only `propext`, `Classical.choice` and `Quot.sound`. |

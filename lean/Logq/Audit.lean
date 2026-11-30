@@ -8,6 +8,7 @@ import Logq.Like
 import Logq.Sort
 import Logq.Bitmap
 import Logq.IEEE
+import Logq.ValueIEEE
 
 /-!
 # Axiom audit
@@ -54,6 +55,10 @@ assert_standard_axioms cmpKey_swap cmpKey_le_trans cmpKey_lt_trans compareRel_lt
 assert_standard_axioms intOps_lawful Acc.merge_step Acc.merge_step_error Acc.foldAcc_from
   Acc.foldAcc_append Acc.step_absent Acc.foldAcc_countStar Acc.foldAcc_count Acc.foldAcc_sum_absent
   minMerge_not_sequential gkey_eq_iff
+
+-- The interpreter's float order is OrderedFloat<f32> (bit fields as in the IEEE module).
+assert_standard_axioms f32Exp_eq f32Frac_eq f32Sign_eq f32IsNaN_eq f32Mag_eq cmpKey_f32Scaled
+  eqv_float_iff
 
 -- The reference interpreter.
 assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix

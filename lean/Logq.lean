@@ -5,6 +5,7 @@ import Logq.Aggregate
 import Logq.Like
 import Logq.Sort
 import Logq.IEEE
+import Logq.ValueIEEE
 import Logq.Bitmap
 import Logq.Query
 import Logq.Audit
@@ -25,6 +26,7 @@ described in `docs/verification.md`.
 * `Like`      – SQL LIKE, an O(|s|·|p|) matcher, and the regex translation
 * `Sort`      – lawful comparators, stable sort, bounded top-N, and the prefix sort
 * `IEEE`      – IEEE-754 bit patterns: the order of sort keys and exact conversions
+* `ValueIEEE` – the interpreter's float order is `OrderedFloat<f32>::cmp`
 * `Bitmap`    – word-level bitmaps, selection vectors and byte kernels
 * `Query`     – the reference interpreter used by `tests/lean_differential.rs`
 * `Audit`     – axiom audit of the headline theorems
