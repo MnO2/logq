@@ -334,8 +334,9 @@ deliberate or need a product decision:
   `= 1.0` does not.
 * **ORDER BY differs from the PartiQL order in two places**: NaN sorts after every number
   (PartiQL: before `-inf`), and strings sort before timestamps (PartiQL: timestamps first).
-* **String escapes are recognised but not decoded**: `"a\"b"` keeps the backslash and `"a\nb"`
-  is four characters. Decoding them would change the meaning of existing queries.
+* **String literals have no escapes**: a backslash is an ordinary character (`"a\nb"` is four
+  characters, and `'\d+'` reaches the regex functions verbatim), and a literal cannot contain
+  its own quote character: `"a\"b"`, `'a\'b'` and SQL's doubled `'it''s'` are syntax errors.
 * **Operator precedence**: postfix `IS`, `LIKE`, `IN` and `BETWEEN` bind tighter than
   arithmetic (`a + b is null` is `a + (b is null)`), and `=`/`!=` bind looser than `<`/`>`
   (SQL gives all comparisons one level). Parenthesise such expressions.

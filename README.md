@@ -568,8 +568,9 @@ PIVOT, Ion literals, and bag literals (`<<>>`). See the
 coverage. Equality joins use hash joins where supported; other join predicates
 can require nested loops. Full sorts, high-cardinality groups, exact percentiles,
 and deduplication may retain substantial state. See [the architecture](docs/architecture.md)
-for execution and memory behavior. LIKE has no `ESCAPE` clause, and string literal
-escapes such as `\"` are accepted but kept verbatim.
+for execution and memory behavior. LIKE has no `ESCAPE` clause. String literals have
+no escape sequences: a backslash is an ordinary character, and a literal cannot contain
+its own quote character (use the other quote style, e.g. `"it's"`).
 
 ## Verification
 
