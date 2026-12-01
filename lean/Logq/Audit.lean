@@ -65,6 +65,10 @@ assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons grou
 -- Parallel DISTINCT: grouping without aggregates, merged in task order, is DISTINCT.
 assert_standard_axioms dedup_eq_groupAcc dedup_chunks
 
+-- Partitioned parallel merging: per-partition merges restored to task order are the same merge.
+assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq
+  Group.filter_mergeSpec Group.restore_foldl
+
 -- The interpreter's float order is OrderedFloat<f32> (bit fields as in the IEEE module).
 assert_standard_axioms f32Exp_eq f32Frac_eq f32Sign_eq f32IsNaN_eq f32Mag_eq cmpKey_f32Scaled
   eqv_float_iff

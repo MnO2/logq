@@ -23,6 +23,7 @@ identities it was measured with; a later report does not rewrite an earlier one.
 | 2026-09-05 | [Operator and file controls](performance/2026-09-05-next-milestones.md): predicate selectivity, gzip and multi-file controls |
 | 2026-09-06 | [Execution milestones](performance/2026-09-06-execution.md): nested pruning, batch output, arithmetic, plan reuse, external sorting |
 | 2026-11-30 | [DuckDB comparison](performance/2026-11-30-duckdb-comparison.md): 15 queries against DuckDB 2.0.1 at 100 MB and 1 GB, profiles of both engines, and what to adopt |
+| 2026-11-30 | [High-cardinality GROUP BY](performance/2026-11-30-high-cardinality-groupby.md): stored hashes, flat group storage and a parallel partitioned merge, measured step by step |
 
 ## Proposals
 

@@ -3143,14 +3143,17 @@ pub(crate) enum AccumulatorState {
         percentile: OrderedFloat<f32>,
         ordering: Ordering,
     },
-    // ordering is stored for future use (TDigest quantile estimation is always ascending)
-    #[allow(dead_code)]
-    ApproxPercentile {
-        digest: TDigest,
-        buffer: Vec<Value>,
-        percentile: OrderedFloat<f32>,
-        ordering: Ordering,
-    },
+    /// Boxed: kept inline, the t-digest would more than double the size of every
+    /// accumulator, and GROUP BY keeps one accumulator per group and aggregate.
+    ApproxPercentile(Box<ApproxPercentileState>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ApproxPercentileState {
+    pub(crate) digest: TDigest,
+    pub(crate) buffer: Vec<Value>,
+    pub(crate) percentile: OrderedFloat<f32>,
+    pub(crate) ordering: Ordering,
 }
 
 impl AccumulatorState {
@@ -3175,12 +3178,14 @@ impl AccumulatorState {
                 percentile: *percentile,
                 ordering: *ordering,
             },
-            AccumulatorKind::ApproxPercentile { percentile, ordering } => AccumulatorState::ApproxPercentile {
-                digest: TDigest::new_with_size(100),
-                buffer: Vec::new(),
-                percentile: *percentile,
-                ordering: *ordering,
-            },
+            AccumulatorKind::ApproxPercentile { percentile, ordering } => {
+                AccumulatorState::ApproxPercentile(Box::new(ApproxPercentileState {
+                    digest: TDigest::new_with_size(100),
+                    buffer: Vec::new(),
+                    percentile: *percentile,
+                    ordering: *ordering,
+                }))
+            }
         }
     }
 
@@ -3197,7 +3202,7 @@ impl AccumulatorState {
         if matches!(val, Value::Null)
             && matches!(
                 self,
-                Self::Min(_) | Self::Max(_) | Self::PercentileDisc { .. } | Self::ApproxPercentile { .. }
+                Self::Min(_) | Self::Max(_) | Self::PercentileDisc { .. } | Self::ApproxPercentile(_)
             )
         {
             return Ok(());
@@ -3273,7 +3278,8 @@ impl AccumulatorState {
             AccumulatorState::PercentileDisc { values, .. } => {
                 values.push(val.clone());
             }
-            AccumulatorState::ApproxPercentile { digest, buffer, .. } => {
+            AccumulatorState::ApproxPercentile(state) => {
+                let ApproxPercentileState { digest, buffer, .. } = state.as_mut();
                 if !matches!(val, Value::Int(_) | Value::Float(_)) {
                     return Err(AggregateError::InvalidType);
                 }
@@ -3344,12 +3350,13 @@ impl AccumulatorState {
                 let idx = discrete_percentile_index(values.len(), percentile.into_inner());
                 Ok(values[idx].clone())
             }
-            AccumulatorState::ApproxPercentile {
-                digest,
-                buffer,
-                percentile,
-                ordering,
-            } => {
+            AccumulatorState::ApproxPercentile(state) => {
+                let ApproxPercentileState {
+                    digest,
+                    buffer,
+                    percentile,
+                    ordering,
+                } = state.as_mut();
                 validate_percentile(percentile.into_inner())?;
                 if buffer.is_empty() && digest.count() <= f64::EPSILON {
                     return Ok(Value::Null);
@@ -3441,18 +3448,17 @@ impl AccumulatorState {
             ) => {
                 a_vals.extend(b_vals.iter().cloned());
             }
-            (
-                AccumulatorState::ApproxPercentile {
+            (AccumulatorState::ApproxPercentile(a), AccumulatorState::ApproxPercentile(b)) => {
+                let ApproxPercentileState {
                     digest: a_digest,
                     buffer: a_buf,
                     ..
-                },
-                AccumulatorState::ApproxPercentile {
+                } = a.as_mut();
+                let ApproxPercentileState {
                     digest: b_digest,
                     buffer: b_buf,
                     ..
-                },
-            ) => {
+                } = b.as_ref();
                 // Flush a's buffer
                 if !a_buf.is_empty() {
                     let mut a_values: Vec<f64> = a_buf

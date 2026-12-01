@@ -270,3 +270,58 @@ fn sql_time_bucket_uses_batch_and_preserves_aggregate_dependencies() {
         );
     }
 }
+
+#[test]
+fn partitioned_parallel_grouping_prints_the_one_thread_answer() {
+    // Three shards, so each of three workers groups one of them, with enough groups in total
+    // for the consumer to merge partitions in parallel. Keys are unique, shared by every shard,
+    // or represented in a way that their canonical key does not keep (-0.0 before 0.0).
+    let dir = tempfile::tempdir().unwrap();
+    let mut shards = Vec::new();
+    let mut all = String::new();
+    for shard in 0..3 {
+        let mut text = String::new();
+        for row in 0..30_000 {
+            let id = shard * 30_000 + row;
+            let key = match id % 50 {
+                0 => format!("\"shared-{}\"", id % 7),
+                1 => "-0.0".to_string(),
+                2 => "0.0".to_string(),
+                3 => format!("{}", id % 13),
+                _ => format!("\"id-{id}\""),
+            };
+            text.push_str(&format!("{{\"k\":{key},\"x\":{}}}\n", id % 9));
+        }
+        let path = dir.path().join(format!("part-{shard}.jsonl"));
+        std::fs::write(&path, &text).unwrap();
+        shards.push(path.display().to_string());
+        all.push_str(&text);
+    }
+    let whole = dir.path().join("all.jsonl");
+    std::fs::write(&whole, &all).unwrap();
+    let query = "select k, count(*) as n, sum(x) as s, avg(x) as a from it group by k";
+    let run = |table: String, threads: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                threads,
+                "--table",
+                &table,
+                query,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let sequential = run(format!("it:jsonl={}", whole.display()), "1");
+    assert!(sequential.lines().count() > 80_000);
+    assert!(
+        sequential.lines().any(|line| line.contains("-0")),
+        "first value -0.0 is kept"
+    );
+    assert_eq!(run(format!("it:jsonl={}", shards.join(",")), "4"), sequential);
+}

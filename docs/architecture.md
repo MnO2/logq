@@ -188,9 +188,18 @@ below the mmap threshold and gzip inputs. Query shape and source type determine
 which route is available.
 
 Eligible COUNT/SUM/AVG plans accumulate groups locally in workers and merge
-partial states. Other aggregate shapes keep their supported sequential operator
-path. Eligible `SELECT DISTINCT` plans take the same route, grouping by every
-projected column with no aggregates. Merging the worker states in task order
+partial states in task order. A state keeps its groups flat, in first-occurrence
+order: one byte arena of canonical key encodings, the accumulators with a fixed
+stride per group, and each group's key hash, computed once by the worker that
+groups the key's first row. Merging and table resizes reuse the stored hashes.
+When every worker produces one state, the consumer keeps them all; from 65,536
+groups in total it partitions the groups by hash, merges the partitions in
+parallel and builds each task's share of the output in parallel, as several
+batches in order. Fewer groups, or more tasks than workers, merge serially.
+Other aggregate shapes keep their supported sequential operator path.
+
+Eligible `SELECT DISTINCT` plans take the parallel aggregation route, grouping by
+every projected column with no aggregates. Merging the worker states in task order
 keeps the first occurrence of each row in input order, which is what the
 streaming DISTINCT operator emits (`dedup_chunks` in
 [verification](verification.md)). A LIMIT above DISTINCT keeps the streaming
