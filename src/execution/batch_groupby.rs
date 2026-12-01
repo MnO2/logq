@@ -1609,4 +1609,324 @@ mod tests {
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(op.next_batch().unwrap().is_none());
     }
+
+    /// A deterministic generator for the model tests below.
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Rows of (key, value), in batches of at most five rows with `Mixed` columns `k` and `v`.
+    fn keyed(rows: &[(Value, Value)]) -> Box<dyn BatchStream> {
+        let schema = BatchSchema {
+            names: vec!["k".into(), "v".into()],
+            types: vec![ColumnType::Mixed; 2],
+        };
+        Box::new(ManyBatches {
+            batches: rows
+                .chunks(5)
+                .map(|rows| ColumnBatch {
+                    columns: vec![
+                        mixed(rows.iter().map(|(key, _)| key.clone()).collect()),
+                        mixed(rows.iter().map(|(_, value)| value.clone()).collect()),
+                    ],
+                    names: schema.names.clone(),
+                    selection: SelectionVector::All,
+                    len: rows.len(),
+                })
+                .collect(),
+            schema,
+        })
+    }
+
+    /// `GROUP BY k` with COUNT(v), COUNT(*), SUM(v) and AVG(v), or with no aggregate at all.
+    fn keyed_operator(rows: &[(Value, Value)], with_aggregates: bool) -> BatchGroupByOperator {
+        use crate::execution::types::*;
+        let v = || {
+            Named::Expression(
+                Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("v".into())])),
+                None,
+            )
+        };
+        let aggregates = if with_aggregates {
+            vec![
+                NamedAggregate::new(Aggregate::Count(CountAggregate::new(), v()), Some("count_v".into())),
+                NamedAggregate::new(
+                    Aggregate::Count(CountAggregate::new(), Named::Star),
+                    Some("rows".into()),
+                ),
+                NamedAggregate::new(Aggregate::Sum(SumAggregate::new(), v()), Some("sum_v".into())),
+                NamedAggregate::new(Aggregate::Avg(AvgAggregate::new(), v()), Some("avg_v".into())),
+            ]
+        } else {
+            vec![]
+        };
+        BatchGroupByOperator::new(
+            keyed(rows),
+            vec![PathExpr::new(vec![PathSegment::AttrName("k".into())])],
+            aggregates,
+            Variables::new(),
+            Arc::new(FunctionRegistry::new()),
+        )
+    }
+
+    /// Sequential grouping written independently of the operator: groups in order of first
+    /// occurrence under `Value` equality, each showing its first row's key value, with COUNT(v),
+    /// COUNT(*), SUM(v) and AVG(v) accumulated in f64 and rounded to f32 at the end.
+    fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec<Vec<Value>> {
+        struct Group {
+            key: Value,
+            count: i32,
+            rows: i32,
+            sum: Option<f64>,
+            total: f64,
+            numbers: i32,
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        for (key, value) in rows {
+            let index = match groups.iter().position(|group| &group.key == key) {
+                Some(index) => index,
+                None => {
+                    groups.push(Group {
+                        key: key.clone(),
+                        count: 0,
+                        rows: 0,
+                        sum: None,
+                        total: 0.0,
+                        numbers: 0,
+                    });
+                    groups.len() - 1
+                }
+            };
+            let group = &mut groups[index];
+            group.rows += 1;
+            if !matches!(value, Value::Null | Value::Missing) {
+                group.count += 1;
+            }
+            let number = match value {
+                Value::Int(value) => Some(*value as f64),
+                Value::Float(value) => Some(value.0 as f64),
+                _ => None,
+            };
+            if let Some(number) = number {
+                group.sum = Some(group.sum.map_or(number, |sum| sum + number));
+                group.total += number;
+                group.numbers += 1;
+            }
+        }
+        groups
+            .into_iter()
+            .map(|group| {
+                let mut row = vec![group.key];
+                if with_aggregates {
+                    row.push(Value::Int(group.count));
+                    row.push(Value::Int(group.rows));
+                    row.push(
+                        group
+                            .sum
+                            .map_or(Value::Null, |sum| Value::Float(OrderedFloat(sum as f32))),
+                    );
+                    row.push(if group.numbers == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float(OrderedFloat((group.total / group.numbers as f64) as f32))
+                    });
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// Equal values that are also represented alike: the same float bits (`-0.0`, NaN payloads)
+    /// and the same date-time offsets, recursively.
+    fn same_representation(left: &Value, right: &Value) -> bool {
+        match (left, right) {
+            (Value::Float(left), Value::Float(right)) => left.0.to_bits() == right.0.to_bits(),
+            (Value::DateTime(left), Value::DateTime(right)) => left == right && left.offset() == right.offset(),
+            (Value::Array(left), Value::Array(right)) => {
+                left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_representation(l, r))
+            }
+            (Value::Object(left), Value::Object(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right.iter())
+                        .all(|((lk, lv), (rk, rv))| lk == rk && same_representation(lv, rv))
+            }
+            _ => left == right,
+        }
+    }
+
+    fn assert_rows(batch: Option<&ColumnBatch>, expected: &[Vec<Value>], context: &str) {
+        assert_eq!(
+            batch.map_or(0, |batch| batch.len),
+            expected.len(),
+            "{context}: row count"
+        );
+        for (row, want) in expected.iter().enumerate() {
+            let got: Vec<Value> = batch
+                .unwrap()
+                .columns
+                .iter()
+                .map(|column| BatchToRowAdapter::extract_value(column, row))
+                .collect();
+            assert!(
+                got.len() == want.len() && got.iter().zip(want).all(|(g, w)| same_representation(g, w)),
+                "{context}: row {row}: {got:?} != {want:?}"
+            );
+        }
+    }
+
+    /// Keys of every encoded kind, including values whose canonical key loses their
+    /// representation (`-0.0`, a NaN payload, a date-time offset) and composite values.
+    fn key_pool() -> Vec<Value> {
+        use crate::common::types::{Host, HttpRequest};
+        let instant = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00.5Z").unwrap();
+        let shifted = chrono::DateTime::parse_from_rfc3339("2024-01-01T02:00:00.5+02:00").unwrap();
+        let mut object = Variables::new();
+        object.insert("a".into(), Value::Float(OrderedFloat(-0.0)));
+        vec![
+            Value::Int(1),
+            Value::Int(-7),
+            Value::Float(OrderedFloat(1.0)),
+            Value::Float(OrderedFloat(0.0)),
+            Value::Float(OrderedFloat(-0.0)),
+            Value::Float(OrderedFloat(f32::NAN)),
+            Value::Float(OrderedFloat(f32::from_bits(0x7fc0_0001))),
+            Value::Boolean(true),
+            Value::String("a".into()),
+            Value::String("a string too long to be stored inline".into()),
+            Value::Null,
+            Value::Missing,
+            Value::DateTime(instant),
+            Value::DateTime(shifted),
+            Value::Array(vec![Value::Int(1), Value::Float(OrderedFloat(-0.0))]),
+            Value::Object(Box::new(object)),
+            Value::Host(Box::new(Host {
+                hostname: "example.com".into(),
+                port: 443,
+            })),
+            Value::HttpRequest(Box::new(HttpRequest {
+                http_method: "GET",
+                url_raw: "https://example.com/".into(),
+                http_version: "HTTP/1.1",
+            })),
+        ]
+    }
+
+    fn random_rows(rng: &mut Lcg) -> Vec<(Value, Value)> {
+        let keys = key_pool();
+        let values = [
+            Value::Int(-3),
+            Value::Int(2),
+            Value::Int(5),
+            Value::Float(OrderedFloat(2.0)),
+            Value::Float(OrderedFloat(-0.0)),
+            Value::Null,
+            Value::Missing,
+        ];
+        let unique = rng.below(2) == 0;
+        let len = rng.below(400);
+        (0..len)
+            .map(|_| {
+                let key = if unique && rng.below(4) != 0 {
+                    Value::String(format!("req-{:012}", rng.below(len)).into())
+                } else {
+                    keys[rng.below(keys.len())].clone()
+                };
+                (key, values[rng.below(values.len())].clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_batch_groupby_sequential_and_merged_partials_match_first_occurrence_model() {
+        let mut rng = Lcg(0x5eed);
+        for case in 0..60 {
+            let rows = random_rows(&mut rng);
+            for with_aggregates in [true, false] {
+                let expected = first_occurrence_model(&rows, with_aggregates);
+                let context = format!("case {case}, aggregates {with_aggregates}");
+                let sequential = keyed_operator(&rows, with_aggregates).next_batch().unwrap();
+                assert_rows(sequential.as_ref(), &expected, &format!("{context}, sequential"));
+
+                // Consecutive chunks, some of them empty, merged in order as the parallel
+                // consumer does.
+                let mut cuts: Vec<usize> = (0..rng.below(6)).map(|_| rng.below(rows.len() + 1)).collect();
+                cuts.extend([0, rows.len()]);
+                cuts.sort_unstable();
+                let memory = MemoryTracker::new(Some(usize::MAX / 2));
+                let mut merged: Option<PartialAggregateState> = None;
+                for chunk in cuts.windows(2) {
+                    let partial = keyed_operator(&rows[chunk[0]..chunk[1]], with_aggregates)
+                        .with_memory_tracker(memory.clone())
+                        .consume_partial()
+                        .unwrap();
+                    match merged.as_mut() {
+                        Some(merged) => merged.merge(partial).unwrap(),
+                        None => merged = Some(partial),
+                    }
+                }
+                let (batch, reservation) = merged.unwrap().finish().unwrap();
+                assert_rows(Some(&batch), &expected, &format!("{context}, merged at {cuts:?}"));
+                assert_eq!(memory.used(), estimate_batch(&batch), "{context}");
+                drop(reservation);
+                assert_eq!(memory.used(), 0, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_batch_groupby_output_keys_are_the_first_rows_values() {
+        let instant = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").unwrap();
+        let shifted = chrono::DateTime::parse_from_rfc3339("2024-01-01T02:00:00+02:00").unwrap();
+        let payload = Value::Float(OrderedFloat(f32::from_bits(0x7fc0_0001)));
+        let one = Value::Int(1);
+        let rows =
+            |keys: &[Value]| -> Vec<(Value, Value)> { keys.iter().map(|key| (key.clone(), one.clone())).collect() };
+        let early = rows(&[
+            Value::Float(OrderedFloat(-0.0)),
+            Value::DateTime(shifted),
+            Value::Float(OrderedFloat(0.0)),
+        ]);
+        let late = rows(&[
+            Value::Float(OrderedFloat(0.0)),
+            payload.clone(),
+            Value::DateTime(instant),
+            Value::Float(OrderedFloat(f32::NAN)),
+        ]);
+        let expected = vec![
+            vec![Value::Float(OrderedFloat(-0.0))],
+            vec![Value::DateTime(shifted)],
+            vec![payload],
+        ];
+        let all: Vec<_> = early.iter().chain(&late).cloned().collect();
+        assert_rows(
+            keyed_operator(&all, false).next_batch().unwrap().as_ref(),
+            &expected,
+            "sequential",
+        );
+        let mut merged = keyed_operator(&early, false).consume_partial().unwrap();
+        merged
+            .merge(keyed_operator(&late, false).consume_partial().unwrap())
+            .unwrap();
+        assert_rows(Some(&merged.finish().unwrap().0), &expected, "merged");
+        // A group that first appears in a later chunk keeps that chunk's first value.
+        let mut merged = keyed_operator(&late[..1], false).consume_partial().unwrap();
+        merged
+            .merge(keyed_operator(&late[1..], false).consume_partial().unwrap())
+            .unwrap();
+        let expected = vec![
+            vec![Value::Float(OrderedFloat(0.0))],
+            vec![Value::Float(OrderedFloat(f32::from_bits(0x7fc0_0001)))],
+            vec![Value::DateTime(instant)],
+        ];
+        assert_rows(Some(&merged.finish().unwrap().0), &expected, "merged, new groups");
+    }
 }
