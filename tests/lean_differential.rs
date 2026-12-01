@@ -123,7 +123,7 @@ const BIG_INTS: [i32; 6] = [
     -2_147_483_648,
     1_000_000,
 ];
-const STRINGS: [&str; 12] = [
+const STRINGS: [&str; 15] = [
     "",
     "a",
     "ab",
@@ -136,9 +136,12 @@ const STRINGS: [&str; 12] = [
     "é",
     "日本",
     "Chrome/1",
+    "it's",
+    "say \"hi\"",
+    "a\\d",
 ];
-const PATTERNS: [&str; 12] = [
-    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%",
+const PATTERNS: [&str; 15] = [
+    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%", "%'%", "%\"%", "a\\_",
 ];
 
 impl V {
@@ -178,7 +181,8 @@ impl V {
         }
     }
 
-    /// A SQL literal for this value. Strings never contain quotes or backslashes here.
+    /// A SQL literal for this value. A string's own quote character is written twice, and a
+    /// backslash stands for itself.
     fn sql(&self, rng: &mut Rng) -> String {
         match self {
             V::Int(i) if *i < 0 => format!("({i})"),
@@ -186,8 +190,8 @@ impl V {
             V::Float(f) if f.is_sign_negative() => format!("({f:?})"),
             V::Float(f) => format!("{f:?}"),
             V::Bool(b) => b.to_string(),
-            V::Str(s) if rng.chance(50) => format!("'{s}'"),
-            V::Str(s) => format!("\"{s}\""),
+            V::Str(s) if rng.chance(50) => format!("'{}'", s.replace('\'', "''")),
+            V::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
             V::Null => "null".into(),
             V::Missing => "missing".into(),
         }

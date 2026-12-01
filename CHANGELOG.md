@@ -6,7 +6,7 @@
 
 - Add a Lean 4 model of logq's query semantics in `lean/` (core Lean only): three-valued logic, predicate evaluation with errors and short-circuiting, the row filter, constant folding, the batch bitmap evaluator, exact value comparison, LIKE, accumulators and the merge of parallel partial states, stable sort, top-N, the prefix sort and its IEEE-754 keys, and the bitmap kernels. Merging worker-local GROUP BY states in task order is proved equal to sequential grouping. A build-time audit checks that the 161 headline theorems use only Lean's standard axioms.
 - Add `tests/lean_differential.rs`, which runs random queries over random tables through the row, batch and parallel pipelines and requires each to return the answer of the model's reference interpreter, a `verified-model` CI job, and `scripts/verify.sh`. See [the verification guide](docs/verification.md).
-- The differential test prints queries with only the parentheses the grammar requires, and generates arithmetic and other expressions as operands of IS, LIKE, IN and BETWEEN and comparisons as left operands of comparisons, so it also checks operator precedence.
+- The differential test prints queries with only the parentheses the grammar requires, and generates arithmetic and other expressions as operands of IS, LIKE, IN and BETWEEN and comparisons as left operands of comparisons, so it also checks operator precedence. String literals in its queries contain quotes and backslashes.
 
 ### Changed
 
@@ -15,11 +15,11 @@
 ### Fixed
 
 - `IS`, `LIKE`, `IN` and `BETWEEN` bind looser than arithmetic: `a + b is null` means `(a + b) is null` instead of `a + (b is null)`, which was a type error, and a LIKE pattern or a BETWEEN bound may be an arithmetic expression (`x between y - 1 and y + 1`).
-
 - The row filter evaluates conjuncts in written order with the semantics of the batch evaluator: an UNKNOWN conjunct no longer skips later conjuncts (and their errors), and conjuncts are no longer reordered by measured evaluation time, which made errors depend on timing. Queries read from stdin and from files now fail or succeed alike.
 - `LIKE` wildcards `%` and `_` match line breaks.
 - Ordered comparisons between Int and Float are exact instead of rounding the integer to Float32, so `16777217 > 16777216.0` holds and WHERE agrees with ORDER BY, MIN and MAX.
 - Single-quoted string literals (`'500'`, PartiQL's syntax, used throughout the README) and empty string literals (`''`, `""`) parse.
+- A quote inside a string literal is written twice, as in SQL: `'it''s'`, and `"say ""hi"""` in double-quoted literals. Such literals were syntax errors; a backslash remains an ordinary character, so no query that parsed before changes meaning.
 - `NOT` binds looser than comparisons and tighter than `AND`: `not s = 'a'` means `not (s = 'a')` instead of `(not s) = 'a'`, which silently returned no rows. `NOT` is accepted inside parentheses and in SELECT.
 - CASE `THEN`/`ELSE` branches accept any expression, including arithmetic and a nested CASE.
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.

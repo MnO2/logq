@@ -15,7 +15,7 @@ are connected. The short version:
   testing: the model is compiled into a reference interpreter, and on random tables and
   queries the row, batch and parallel pipelines of the logq CLI must all return the model's
   answer, including when the answer is an error.
-* Building the model and running the differential test found **eleven defects** in logq
+* Building the model and running the differential test found **twelve defects** in logq
   (section 6). All are fixed, each with a regression test that names the theorem it checks
   where the defect is in modelled semantics.
 
@@ -243,8 +243,8 @@ three pipelines:
 
 **Tables** have up to 40 rows over five fields with deliberately awkward values: small and
 boundary integers (16777216, 16777217, `i32::MIN`, `i32::MAX`), dyadic and decimal floats,
-`-0.0`, strings with line breaks, `%`, `_`, accents and CJK characters, Booleans, NULL, MISSING,
-and fields of the wrong type.
+`-0.0`, strings with line breaks, `%`, `_`, quotes, backslashes, accents and CJK characters,
+Booleans, NULL, MISSING, and fields of the wrong type.
 
 **Queries** are scans (projection, WHERE, DISTINCT, ORDER BY, LIMIT) and aggregations (global
 or grouped by one or two keys, COUNT(*)/COUNT/SUM/AVG/MIN/MAX of columns or arithmetic,
@@ -253,7 +253,8 @@ CASE, COALESCE, NULLIF, CAST; predicates include all six comparisons between any
 AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, [NOT] BETWEEN, truthiness and
 constants. The operands of IS, LIKE, IN and BETWEEN, LIKE patterns, IN items and BETWEEN
 bounds may be arithmetic or other expressions, and a comparison's left operand may be another
-comparison or predicate. String literals are randomly single- or double-quoted.
+comparison or predicate. String literals are randomly single- or double-quoted, with that
+quote character written twice inside.
 
 **Printing**: the model receives each query as an explicit tree, while the SQL text carries
 only the parentheses the grammar requires (plus an occasional redundant pair). So the test also
@@ -280,8 +281,9 @@ deterministic was re-introduced on its own, and the differential test (200 table
 | Int/Float comparison through f32 | 6 |
 | Row filter stops at the first UNKNOWN conjunct | 36 |
 | Row-path `ORDER BY … LIMIT 0` reads the input | 40 |
-| `IS`, `LIKE`, `IN`, `BETWEEN` bind to the operand before them | 345 |
+| `IS`, `LIKE`, `IN`, `BETWEEN` bind to the operand before them | 342 |
 | `=` and `!=` bind looser than `<`, `<=`, `>`, `>=` | 12 |
+| A doubled quote ends a string literal | 96 |
 
 Finding 11 is not in the table: its hash order was random, so a single run reported it only
 by chance, and repeated runs found it.
@@ -337,12 +339,19 @@ that runs on all three pipelines and names the theorem it checks.
     (`groupAcc_chunks`). Rows that tie under ORDER BY — the groups of `1` and `1.0`, or a MIN of
     `-0.0` and one of `0.0` — therefore came out in a different order on every run from stdin.
     The row pipeline now emits groups in order of first occurrence too.
+12. **A string literal could not contain its own quote character.** The parser used nom's
+    `escaped` combinator, but its ordinary-character parser also accepted the backslash, so no
+    escape was ever recognised: `"a\"b"`, `'a\'b'` and SQL's `'it''s'` were syntax errors. As
+    in SQL and PartiQL, a quote inside a literal is now written twice (`'it''s'`, and
+    `"say ""hi"""` in logq's double-quoted literals), and a backslash stays an ordinary
+    character, so no query that parsed before changes meaning.
 
-Findings 4–11 came from the differential test, 10 and 11 after its generator started printing
-queries without redundant parentheses; findings 1–3 from writing the model and its proofs. The proof work also confirmed several things the code does right, for example that the
-prefix sort's bit tricks are exact (`compare_encodeKey`), that the bitmap evaluator's masks are
-exactly the short-circuit semantics (`evalB_spec`), and that `try_push_lazy` decides like
-`try_push` (`topNAcceptsLazy_eq`).
+Findings 4–12 came from the differential test: its first version worked around 10 and 12 with
+parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
+from writing the model and its proofs. The proof work also confirmed several things the code
+does right, for example that the prefix sort's bit tricks are exact (`compare_encodeKey`), that
+the bitmap evaluator's masks are exactly the short-circuit semantics (`evalB_spec`), and that
+`try_push_lazy` decides like `try_push` (`topNAcceptsLazy_eq`).
 
 ## 7. Deviations and open findings
 
@@ -361,9 +370,10 @@ deliberate or need a product decision:
   `= 1.0` does not.
 * **ORDER BY differs from the PartiQL order in two places**: NaN sorts after every number
   (PartiQL: before `-inf`), and strings sort before timestamps (PartiQL: timestamps first).
-* **String literals have no escapes**: a backslash is an ordinary character (`"a\nb"` is four
-  characters, and `'\d+'` reaches the regex functions verbatim), and a literal cannot contain
-  its own quote character: `"a\"b"`, `'a\'b'` and SQL's doubled `'it''s'` are syntax errors.
+* **Double-quoted text is a string literal**, where PartiQL reads `"…"` as a quoted
+  identifier. In both kinds of literal the quote character is written twice (`'it''s'`,
+  `"say ""hi"""`; finding 12), and a backslash is an ordinary character, as in SQL:
+  `"a\nb"` is four characters and `'\d+'` reaches the regex functions verbatim.
 * **Operator precedence** follows partiql-lang-kotlin's grammar (finding 10), with one
   difference: `||` binds like `+` and `-`, where PartiQL gives it its own level, looser than
   theirs, so `'a' || 1 + 2` is `('a' || 1) + 2`. The two PartiQL reference parsers disagree on

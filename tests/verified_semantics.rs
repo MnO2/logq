@@ -245,6 +245,41 @@ fn comparisons_share_one_level() {
     assert_all(input, "select x from it where x = 2 in (true)", "[{\"x\":2}]");
 }
 
+/// SQL string literals: a quote inside a literal is written twice (`'it''s'`, and in logq's
+/// double-quoted literals `"say ""hi"""`); a backslash is an ordinary character, so `'\d'`
+/// is two characters. A literal could not contain its own quote character before.
+#[test]
+fn doubled_quotes_in_string_literals() {
+    let input = r#"{"s": "it's"}
+{"s": "say \"hi\""}
+{"s": "a\\d"}
+"#;
+    assert_all(input, r#"select s from it where s = 'it''s'"#, r#"[{"s":"it's"}]"#);
+    assert_all(input, r#"select s from it where s = "it's""#, r#"[{"s":"it's"}]"#);
+    assert_all(
+        input,
+        r#"select s from it where s = "say ""hi""""#,
+        r#"[{"s":"say \"hi\""}]"#,
+    );
+    assert_all(
+        input,
+        r#"select s from it where s = 'say "hi"'"#,
+        r#"[{"s":"say \"hi\""}]"#,
+    );
+    assert_all(input, r#"select s from it where s = 'a\d'"#, r#"[{"s":"a\\d"}]"#);
+    assert_all(input, r#"select s from it where s like '%''%'"#, r#"[{"s":"it's"}]"#);
+    assert_all(
+        input,
+        r#"select s from it where s in ('x', 'it''s')"#,
+        r#"[{"s":"it's"}]"#,
+    );
+    assert_all(
+        input,
+        r#"select 'it''s' as a, '''' as q, """" as d, '' as e from it limit 1"#,
+        r#"[{"a":"it's","q":"'","d":"\"","e":""}]"#,
+    );
+}
+
 /// `''` and `""` are the empty string.
 #[test]
 fn empty_string_literals_parse() {

@@ -179,9 +179,9 @@ logq query 'select path, status from it where status >= 500' \
 ## SQL Feature Reference
 
 String literals use single quotes (`'500'`), as in PartiQL; double quotes (`"500"`) are
-also accepted as string literals. `''` is the empty string. A literal cannot contain its
-own quote character, so use the other style (`"it's"`, `'say "hi"'`); a backslash is an
-ordinary character, so `'\d+'` reaches `regexp_like` as written.
+also accepted as string literals. `''` is the empty string. As in SQL, a quote inside a
+literal is written twice (`'it''s'`, `"say ""hi"""`), and a backslash is an ordinary
+character, so `'\d+'` reaches `regexp_like` as written.
 
 ### SELECT and Projection
 
@@ -576,8 +576,8 @@ coverage. Equality joins use hash joins where supported; other join predicates
 can require nested loops. Full sorts, high-cardinality groups, exact percentiles,
 and deduplication may retain substantial state. See [the architecture](docs/architecture.md)
 for execution and memory behavior. LIKE has no `ESCAPE` clause. String literals have
-no escape sequences: a backslash is an ordinary character, and a literal cannot contain
-its own quote character (use the other quote style, e.g. `"it's"`).
+no backslash escapes: as in SQL, a backslash is an ordinary character, and a quote
+inside a literal is written twice (`'it''s'`, `"say ""hi"""`).
 
 ## Verification
 

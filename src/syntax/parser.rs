@@ -3,8 +3,8 @@
 //! Expressions use precedence climbing with the levels of PartiQL's reference grammar:
 //! OR < AND < prefix NOT < the comparisons and the predicates IS, LIKE, IN and BETWEEN (one
 //! left-associative level) < `+`/`-`/`||` < `*`/`/`. String literals are single- or
-//! double-quoted; keywords are case-insensitive. The application rejects queries with
-//! unconsumed input.
+//! double-quoted, with the quote written twice inside (`'it''s'`) and no backslash escapes;
+//! keywords are case-insensitive. The application rejects queries with unconsumed input.
 
 use super::ast;
 use ordered_float::OrderedFloat;
@@ -13,11 +13,11 @@ use std::str::FromStr;
 use nom::{
     AsChar, IResult, InputTakeAtPosition,
     branch::alt,
-    bytes::complete::{escaped, tag, tag_no_case},
-    character::complete::{char, digit1, multispace0, multispace1, none_of, one_of, satisfy, space0, space1},
-    combinator::{cut, map, map_res, not, opt, recognize, success},
+    bytes::complete::{is_not, tag, tag_no_case},
+    character::complete::{char, digit1, multispace0, multispace1, satisfy, space0, space1},
+    combinator::{cut, map, map_res, not, opt, recognize},
     error::{Error, ErrorKind, context},
-    multi::{many0, many1, separated_list0},
+    multi::{fold_many0, many0, many1, separated_list0},
     number::complete,
     sequence::{delimited, pair, preceded, terminated, tuple},
 };
@@ -59,38 +59,45 @@ fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::
     ))
 }
 
-/// The text between double quotes; may be empty.
-fn double_quote_string_literal_interior(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
-    alt((escaped(none_of("\""), '\\', one_of("\"n\\")), success("")))(i)
+/// The text of a string literal between two `quote`s, as in SQL: the quote written twice
+/// (`doubled`) stands for one quote, as in `'it''s'`, and every other character, a backslash
+/// included, stands for itself. May be empty.
+fn string_literal_interior<'a>(
+    quote: &'static str,
+    doubled: &'static str,
+) -> impl FnMut(&'a str) -> IResult<&'a str, String, nom::error::Error<&'a str>> {
+    fold_many0(
+        alt((is_not(quote), map(tag(doubled), move |_| quote))),
+        String::new,
+        |mut text, piece| {
+            text.push_str(piece);
+            text
+        },
+    )
 }
 
+/// A double-quoted string literal, a logq extension (PartiQL reads `"…"` as a quoted
+/// identifier); `""` inside it is one `"`.
 fn double_quote_string_literal(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
     context(
         "string",
         map(
             preceded(
-                char('\"'),
-                cut(terminated(double_quote_string_literal_interior, char('\"'))),
+                char('"'),
+                cut(terminated(string_literal_interior("\"", "\"\""), char('"'))),
             ),
-            |s| ast::Value::StringLiteral(s.to_string()),
+            ast::Value::StringLiteral,
         ),
     )(i)
 }
 
-/// The text between single quotes; may be empty.
-fn single_quote_string_literal_interior(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
-    alt((escaped(none_of("'"), '\\', one_of("\"n\\")), success("")))(i)
-}
-
+/// A single-quoted string literal, PartiQL's syntax; `''` inside it is one `'`.
 fn single_quote_string_literal(i: &str) -> IResult<&str, String, nom::error::Error<&str>> {
     context(
         "single_quote_string_literal",
-        map(
-            preceded(
-                char('\''),
-                cut(terminated(single_quote_string_literal_interior, char('\''))),
-            ),
-            |s| s.to_string(),
+        preceded(
+            char('\''),
+            cut(terminated(string_literal_interior("'", "''"), char('\''))),
         ),
     )(i)
 }
@@ -2030,6 +2037,28 @@ mod test {
         let (_, ans) = single_quote_string_literal("'a'").unwrap();
         let expected = "a".to_string();
         assert_eq!(expected, ans);
+    }
+
+    /// SQL string literals: the quote character is written twice inside a literal, and a
+    /// backslash is an ordinary character.
+    #[test]
+    fn doubled_quotes_in_string_literals() {
+        let single = single_quote_string_literal;
+        assert_eq!(single("'it''s' rest"), Ok((" rest", "it's".to_string())));
+        assert_eq!(single("''''"), Ok(("", "'".to_string())));
+        assert_eq!(single("'' and x"), Ok((" and x", String::new())));
+        assert_eq!(single("'a\\d+'"), Ok(("", "a\\d+".to_string())));
+        assert_eq!(single("'say \"hi\"'"), Ok(("", "say \"hi\"".to_string())));
+        assert!(single("'it''s").is_err(), "unterminated");
+
+        let double = double_quote_string_literal;
+        let string = |s: &str| ast::Value::StringLiteral(s.to_string());
+        assert_eq!(double("\"say \"\"hi\"\"\""), Ok(("", string("say \"hi\""))));
+        assert_eq!(double("\"\"\"\""), Ok(("", string("\""))));
+        assert_eq!(double("\"\""), Ok(("", string(""))));
+        assert_eq!(double("\"it's\""), Ok(("", string("it's"))));
+        // A backslash does not escape the quote after it.
+        assert_eq!(double("\"a\\\"b\""), Ok(("b\"", string("a\\"))));
     }
 
     #[test]
