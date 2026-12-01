@@ -326,7 +326,7 @@ impl BatchStream for JsonFileScan {
 
 enum ScanMessage {
     Batch(ColumnBatch, MemoryReservation),
-    Partial(PartialAggregateState),
+    Partial(Box<PartialAggregateState>),
     TaskFinished,
     Finished(StreamResult<()>),
 }
@@ -794,7 +794,7 @@ impl ParallelBatchStream {
                                 let count = factory(task, cancelled.clone())?;
                                 let state = PartialAggregateState::count_star(count, name.clone(), memory.clone())?;
                                 if cancelled.load(AtomicOrdering::Relaxed)
-                                    || sender.send(ScanMessage::Partial(state)).is_err()
+                                    || sender.send(ScanMessage::Partial(Box::new(state))).is_err()
                                 {
                                     break;
                                 }
@@ -848,7 +848,7 @@ impl ParallelBatchStream {
             .with_memory_tracker(memory.clone())
             .consume_partial()?;
             if !cancelled.load(AtomicOrdering::Relaxed) {
-                let _ = sender.send(ScanMessage::Partial(state));
+                let _ = sender.send(ScanMessage::Partial(Box::new(state)));
             }
             return Ok(());
         }
@@ -982,9 +982,9 @@ impl ParallelAggregateStream {
             match message {
                 Some(Ok(ScanMessage::Partial(state))) => {
                     if let Some(merged) = merged.as_mut() {
-                        merged.merge(state)?;
+                        merged.merge(*state)?;
                     } else {
-                        merged = Some(state);
+                        merged = Some(*state);
                     }
                 }
                 Some(Ok(ScanMessage::TaskFinished)) => {

@@ -120,7 +120,7 @@ impl BatchGroupByOperator {
                 .collect();
             if keys.is_empty() && sources.iter().all(InputSource::is_direct) {
                 accumulate_ungrouped(
-                    &mut state.groups[0].accumulators,
+                    &mut state.accumulators[..state.stride],
                     &sources,
                     &batch,
                     &mut state.reservation,
@@ -145,13 +145,19 @@ impl BatchGroupByOperator {
                     0
                 } else {
                     state.find_or_insert(hash_key(&key_bytes), &key_bytes, &defs, || {
-                        keys.iter()
-                            .map(|source| key_value(source, &batch, row, &row_vars, &self.variables))
-                            .collect()
+                        let exact = keys
+                            .iter()
+                            .all(|source| key_is_exact(source, &batch, row, &row_vars, &self.variables));
+                        (!exact).then(|| {
+                            keys.iter()
+                                .map(|source| key_value(source, &batch, row, &row_vars, &self.variables))
+                                .collect()
+                        })
                     })?
                 };
-                let group = &mut state.groups[group_index];
-                for (accumulator, source) in group.accumulators.iter_mut().zip(&sources) {
+                let stride = state.stride;
+                let accumulators = &mut state.accumulators[group_index * stride..(group_index + 1) * stride];
+                for (accumulator, source) in accumulators.iter_mut().zip(&sources) {
                     let previous = if state.reservation.is_enabled() {
                         estimate_accumulator(accumulator)
                     } else {
@@ -190,7 +196,7 @@ impl BatchStream for BatchGroupByOperator {
                 return Err(error);
             }
         };
-        if state.groups.is_empty() {
+        if state.len() == 0 {
             return Ok(None);
         }
         let (batch, reservation) = state.finish()?;
@@ -203,13 +209,6 @@ impl BatchStream for BatchGroupByOperator {
     fn close(&self) {
         self.child.close();
     }
-}
-
-struct RetainedGroup {
-    hash: u64,
-    bytes: Vec<u8>,
-    key: Vec<Value>,
-    accumulators: Vec<AccumulatorState>,
 }
 
 /// Hash an encoded key. Every state of the process uses this one seeded hasher, so that
@@ -273,11 +272,31 @@ fn check_group_count(groups: usize) -> StreamResult<()> {
 
 /// Worker output owns its memory charge until merging or final output transfers
 /// the retained state. SUM/AVG remain f64 here; only finish converts to Value f32.
+///
+/// Groups are stored flat, in order of first occurrence. Group `g` has the stored hash
+/// `hashes[g]`, the canonical key encoding that ends at `key_ends[g]` in `keys` (and starts
+/// where group `g - 1`'s ends), and the accumulators `accumulators[g * stride..][..stride]`.
+/// A key is kept once, as its encoding, and `finish` decodes the output values from it. Only
+/// when the encoding does not reproduce the first row's key values (`key_is_exact`), as for
+/// `-0.0` or a date-time offset, are those values kept as well, in `exact_keys`.
 pub(crate) struct PartialAggregateState {
     table: hashbrown::HashTable<GroupSlot>,
-    groups: Vec<RetainedGroup>,
+    hashes: Vec<u64>,
+    keys: Vec<u8>,
+    key_ends: Vec<usize>,
+    accumulators: Vec<AccumulatorState>,
+    stride: usize,
+    key_columns: usize,
+    /// The first row's key values of each group that needs them, by ascending group index.
+    exact_keys: Vec<(usize, Box<[Value]>)>,
     names: Vec<String>,
     reservation: MemoryReservation,
+}
+
+/// Group `group`'s encoded key in a flat key store.
+fn stored_key<'a>(keys: &'a [u8], key_ends: &[usize], group: usize) -> &'a [u8] {
+    let start = if group == 0 { 0 } else { key_ends[group - 1] };
+    &keys[start..key_ends[group]]
 }
 
 impl PartialAggregateState {
@@ -288,14 +307,20 @@ impl PartialAggregateState {
             name: Some(output_name.clone()),
         }];
         let mut state = Self::new(vec![output_name], &defs, true, memory)?;
-        state.groups[0].accumulators[0] = AccumulatorState::CountStar(count);
+        state.accumulators[0] = AccumulatorState::CountStar(count);
         Ok(state)
     }
 
     fn new(names: Vec<String>, defs: &[AggregateDef], ungrouped: bool, memory: MemoryTracker) -> StreamResult<Self> {
         let mut state = Self {
             table: hashbrown::HashTable::new(),
-            groups: Vec::new(),
+            hashes: Vec::new(),
+            keys: Vec::new(),
+            key_ends: Vec::new(),
+            accumulators: Vec::new(),
+            stride: defs.len(),
+            key_columns: names.len().saturating_sub(defs.len()),
+            exact_keys: Vec::new(),
             names,
             reservation: MemoryReservation::new(memory),
         };
@@ -310,47 +335,54 @@ impl PartialAggregateState {
             )?;
         }
         if ungrouped {
-            state.find_or_insert(hash_key(&[]), &[], defs, Vec::new)?;
+            state.find_or_insert(hash_key(&[]), &[], defs, || None)?;
         }
         Ok(state)
     }
 
-    /// The index of the group with this encoded key, found with one probe. A new group takes
-    /// its key values from `key`; it is added only once its memory charge succeeds.
+    /// The number of groups.
+    pub(crate) fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// The index of the group with this encoded key, found with one probe. For a new group,
+    /// `exact` gives the first row's key values if the encoding does not reproduce them. A new
+    /// group is added only once its memory charge succeeds.
     fn find_or_insert(
         &mut self,
         hash: u64,
         bytes: &[u8],
         defs: &[AggregateDef],
-        key: impl FnOnce() -> Vec<Value>,
+        exact: impl FnOnce() -> Option<Box<[Value]>>,
     ) -> StreamResult<usize> {
-        let Self {
-            table,
-            groups,
-            reservation,
-            ..
-        } = self;
-        let entry = table.entry(
+        let entry = self.table.entry(
             table_hash(hash),
-            |slot| slot.matches(hash) && groups[slot.index()].bytes == bytes,
+            |slot| slot.matches(hash) && stored_key(&self.keys, &self.key_ends, slot.index()) == bytes,
             slot_hash,
         );
         match entry {
             Entry::Occupied(entry) => Ok(entry.get().index()),
             Entry::Vacant(entry) => {
-                let index = groups.len();
+                let index = self.hashes.len();
                 check_group_count(index)?;
-                let group = RetainedGroup {
-                    hash,
-                    bytes: bytes.to_vec(),
-                    key: key(),
-                    accumulators: defs.iter().map(|def| AccumulatorState::new(&def.kind)).collect(),
-                };
-                if reservation.is_enabled() {
-                    reservation.add(estimate_group(&group))?;
+                let exact = exact();
+                let first = self.accumulators.len();
+                self.accumulators
+                    .extend(defs.iter().map(|def| AccumulatorState::new(&def.kind)));
+                if self.reservation.is_enabled() {
+                    let charge = estimate_group(bytes.len(), &self.accumulators[first..], exact.as_deref());
+                    if let Err(error) = self.reservation.add(charge) {
+                        self.accumulators.truncate(first);
+                        return Err(error);
+                    }
                 }
                 entry.insert(GroupSlot::new(hash, index));
-                groups.push(group);
+                self.hashes.push(hash);
+                self.keys.extend_from_slice(bytes);
+                self.key_ends.push(self.keys.len());
+                if let Some(values) = exact {
+                    self.exact_keys.push((index, values));
+                }
                 Ok(index)
             }
         }
@@ -360,38 +392,55 @@ impl PartialAggregateState {
         // Move ownership; no finalized values or cloned group payloads cross the
         // queue. Release the donor charge before charging transferred storage.
         later.reservation.resize(0)?;
-        let Self {
-            table,
-            groups,
-            reservation,
-            ..
-        } = self;
+        let stride = self.stride;
         // Room for the case where every later group is new: the table never grows during
         // the merge, and each later group is found or placed with one probe by its stored hash.
-        table.reserve(later.groups.len(), slot_hash);
-        groups.reserve(later.groups.len());
-        for later_group in later.groups {
-            let hash = later_group.hash;
-            let entry = table.entry(
+        self.table.reserve(later.len(), slot_hash);
+        self.hashes.reserve(later.len());
+        self.key_ends.reserve(later.len());
+        self.keys.reserve(later.keys.len());
+        self.accumulators.reserve(later.accumulators.len());
+        let mut later_exact = later.exact_keys.into_iter().peekable();
+        let mut later_accumulators = later.accumulators.into_iter();
+        let mut start = 0;
+        for (group, (&hash, &end)) in later.hashes.iter().zip(&later.key_ends).enumerate() {
+            let bytes = &later.keys[start..end];
+            start = end;
+            let exact = later_exact
+                .next_if(|(index, _)| *index == group)
+                .map(|(_, values)| values);
+            let entry = self.table.entry(
                 table_hash(hash),
-                |slot| slot.matches(hash) && groups[slot.index()].bytes == later_group.bytes,
+                |slot| slot.matches(hash) && stored_key(&self.keys, &self.key_ends, slot.index()) == bytes,
                 slot_hash,
             );
             match entry {
                 Entry::Occupied(entry) => {
-                    let group = &mut groups[entry.get().index()];
-                    for (left, right) in group.accumulators.iter_mut().zip(later_group.accumulators) {
+                    let index = entry.get().index();
+                    let earlier = &mut self.accumulators[index * stride..(index + 1) * stride];
+                    for (left, right) in earlier.iter_mut().zip(later_accumulators.by_ref().take(stride)) {
                         merge_accumulator(left, right);
                     }
                 }
                 Entry::Vacant(entry) => {
-                    let index = groups.len();
+                    let index = self.hashes.len();
                     check_group_count(index)?;
-                    if reservation.is_enabled() {
-                        reservation.add(estimate_group(&later_group))?;
+                    let first = self.accumulators.len();
+                    self.accumulators.extend(later_accumulators.by_ref().take(stride));
+                    if self.reservation.is_enabled() {
+                        let charge = estimate_group(bytes.len(), &self.accumulators[first..], exact.as_deref());
+                        if let Err(error) = self.reservation.add(charge) {
+                            self.accumulators.truncate(first);
+                            return Err(error);
+                        }
                     }
                     entry.insert(GroupSlot::new(hash, index));
-                    groups.push(later_group);
+                    self.hashes.push(hash);
+                    self.keys.extend_from_slice(bytes);
+                    self.key_ends.push(self.keys.len());
+                    if let Some(values) = exact {
+                        self.exact_keys.push((index, values));
+                    }
                 }
             }
         }
@@ -399,17 +448,30 @@ impl PartialAggregateState {
     }
 
     pub(crate) fn finish(mut self) -> StreamResult<(ColumnBatch, MemoryReservation)> {
-        let len = self.groups.len();
+        let len = self.len();
         let mut columns: Vec<Vec<Value>> = (0..self.names.len()).map(|_| Vec::with_capacity(len)).collect();
         // Finalization can clone retained payload (e.g. GROUP AS); account for
         // output together with still-live state, then release the state charge.
         let retained_bytes = self.reservation.bytes();
-        for mut group in self.groups.drain(..) {
-            let key_len = group.key.len();
-            for (column, value) in columns.iter_mut().zip(group.key) {
-                column.push(value);
+        let (key_columns, aggregate_columns) = columns.split_at_mut(self.key_columns);
+        let mut exact = std::mem::take(&mut self.exact_keys).into_iter().peekable();
+        let mut start = 0;
+        for (group, &end) in self.key_ends.iter().enumerate() {
+            if let Some((_, values)) = exact.next_if(|(index, _)| *index == group) {
+                for (column, value) in key_columns.iter_mut().zip(values) {
+                    column.push(value);
+                }
+            } else {
+                let mut bytes = &self.keys[start..end];
+                for column in key_columns.iter_mut() {
+                    let value = decode_value(&mut bytes)
+                        .ok_or_else(|| StreamError::General("GROUP BY key could not be decoded".into()))?;
+                    column.push(value);
+                }
             }
-            for (column, accumulator) in columns.iter_mut().skip(key_len).zip(&mut group.accumulators) {
+            start = end;
+            let accumulators = &mut self.accumulators[group * self.stride..(group + 1) * self.stride];
+            for (column, accumulator) in aggregate_columns.iter_mut().zip(accumulators) {
                 column.push(accumulator.finalize()?);
             }
         }
@@ -437,7 +499,9 @@ impl PartialAggregateState {
         if self.reservation.is_enabled() {
             let output_bytes = estimate_batch(&batch);
             self.reservation.resize(retained_bytes.saturating_add(output_bytes))?;
-            self.table.clear();
+            self.table = hashbrown::HashTable::new();
+            self.keys = Vec::new();
+            self.accumulators = Vec::new();
             self.reservation.resize(output_bytes)?;
         }
         Ok((batch, self.reservation))
@@ -725,16 +789,20 @@ fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
 }
-fn encode_float(value: f32, out: &mut Vec<u8>) {
-    out.push(1);
-    let normalized = if value == 0.0 {
+/// The bits that represent a float in a key: `-0.0` as `0.0`, and every NaN as one NaN,
+/// as `OrderedFloat` equality requires.
+fn canonical_float(value: f32) -> u32 {
+    if value == 0.0 {
         0
     } else if value.is_nan() {
         f32::NAN.to_bits()
     } else {
         value.to_bits()
-    };
-    out.extend_from_slice(&normalized.to_le_bytes());
+    }
+}
+fn encode_float(value: f32, out: &mut Vec<u8>) {
+    out.push(1);
+    out.extend_from_slice(&canonical_float(value).to_le_bytes());
 }
 fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(3);
@@ -828,6 +896,81 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// Whether a row's key value is exactly what its encoding decodes to (`decode_value`), so
+/// that the group need not keep the value itself.
+fn key_is_exact(
+    source: &KeySource<'_>,
+    batch: &ColumnBatch,
+    row: usize,
+    variables: &Variables,
+    scope: &Variables,
+) -> bool {
+    match source {
+        KeySource::Column(index) => cell_is_exact(&batch.columns[*index], row),
+        KeySource::Value(value) => value_is_exact(value),
+        KeySource::Path(_) => value_is_exact(&key_value(source, batch, row, variables, scope)),
+    }
+}
+fn cell_is_exact(column: &TypedColumn, row: usize) -> bool {
+    let (null, missing) = masks(column);
+    if !missing.is_set(row) || !null.is_set(row) {
+        return true;
+    }
+    match column {
+        TypedColumn::Float32 { data, .. } => float_is_exact(data[row]),
+        TypedColumn::Mixed { data, .. } => value_is_exact(&data[row]),
+        // A string column's key holds the same lossy UTF-8 conversion that its values show,
+        // and a date-time column holds UTC instants.
+        _ => true,
+    }
+}
+fn value_is_exact(value: &Value) -> bool {
+    match value {
+        Value::Int(_) | Value::Boolean(_) | Value::String(_) | Value::Null | Value::Missing => true,
+        Value::Float(value) => float_is_exact(value.0),
+        Value::DateTime(value) => {
+            value.offset().local_minus_utc() == 0
+                && chrono::DateTime::from_timestamp(value.timestamp(), value.timestamp_subsec_nanos()).is_some()
+        }
+        Value::HttpRequest(_) | Value::Host(_) | Value::Object(_) | Value::Array(_) => false,
+    }
+}
+fn float_is_exact(value: f32) -> bool {
+    canonical_float(value) == value.to_bits()
+}
+
+/// Decode the next value of an encoded key, if it is of a kind whose exact values the
+/// encoding keeps whole (`value_is_exact`): an integer, float, boolean, string, NULL,
+/// MISSING, or a UTC date-time.
+fn decode_value(bytes: &mut &[u8]) -> Option<Value> {
+    let (&tag, rest) = bytes.split_first()?;
+    *bytes = rest;
+    Some(match tag {
+        0 => Value::Int(i32::from_le_bytes(take(bytes)?)),
+        1 => Value::Float(OrderedFloat(f32::from_bits(u32::from_le_bytes(take(bytes)?)))),
+        2 => Value::Boolean(take::<1>(bytes)?[0] != 0),
+        3 => {
+            let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+            let (text, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            Value::String(std::str::from_utf8(text).ok()?.into())
+        }
+        4 => Value::Null,
+        5 => {
+            let seconds = i64::from_le_bytes(take(bytes)?);
+            let nanos = u32::from_le_bytes(take(bytes)?);
+            Value::DateTime(chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset())
+        }
+        8 => Value::Missing,
+        _ => return None,
+    })
+}
+fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = bytes.split_first_chunk::<N>()?;
+    *bytes = rest;
+    Some(*head)
+}
+
 pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     let payload = match accumulator {
         AccumulatorState::Min(value)
@@ -845,13 +988,20 @@ pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     };
     size_of::<AccumulatorState>() + payload
 }
-fn estimate_group(group: &RetainedGroup) -> usize {
-    // Includes conservative hash-table load factor and spare group-vector slots.
-    96 + 2 * size_of::<RetainedGroup>()
-        + group.bytes.capacity()
-        + group.key.capacity() * size_of::<Value>()
-        + group.key.iter().map(estimate_value).sum::<usize>()
-        + group.accumulators.iter().map(estimate_accumulator).sum::<usize>()
+/// The retained bytes of one group: its key encoding, key end and hash, its table entry,
+/// its accumulators and any first-row key values. Each flat vector may hold up to twice its
+/// contents after doubling, and the table up to three entries per group at its load factors.
+fn estimate_group(key_len: usize, accumulators: &[AccumulatorState], exact: Option<&[Value]>) -> usize {
+    let flat = key_len + size_of::<usize>() + size_of::<u64>() + size_of_val(accumulators);
+    let table = 3 * (size_of::<GroupSlot>() + 1);
+    let payloads = accumulators
+        .iter()
+        .map(|accumulator| estimate_accumulator(accumulator).saturating_sub(size_of::<AccumulatorState>()))
+        .sum::<usize>();
+    let exact = exact.map_or(0, |values| {
+        2 * size_of::<(usize, Box<[Value]>)>() + size_of_val(values) + values.iter().map(estimate_value).sum::<usize>()
+    });
+    2 * flat + table + payloads + exact
 }
 
 #[cfg(test)]
@@ -1611,15 +1761,181 @@ mod tests {
         assert_eq!(key_hashes() - before, 2500, "merging and finishing hash no key again");
     }
     #[test]
+    fn test_batch_groupby_decoding_reproduces_exactly_the_exact_keys() {
+        let leap = chrono::NaiveDate::from_ymd_opt(2016, 12, 31)
+            .unwrap()
+            .and_hms_nano_opt(23, 59, 59, 1_500_000_000)
+            .unwrap()
+            .and_utc()
+            .fixed_offset();
+        let mut values = key_pool();
+        values.extend([
+            Value::Int(i32::MIN),
+            Value::Int(i32::MAX),
+            Value::Float(OrderedFloat(f32::INFINITY)),
+            Value::Float(OrderedFloat(f32::NEG_INFINITY)),
+            Value::Float(OrderedFloat(f32::from_bits(1))),
+            Value::Float(OrderedFloat(-1.5)),
+            Value::Float(OrderedFloat(f32::from_bits(0xffc0_0000))),
+            Value::Boolean(false),
+            Value::String("".into()),
+            Value::String("ünïcødé ✓".into()),
+            Value::DateTime(chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:59.999999999Z").unwrap()),
+            Value::DateTime(leap),
+        ]);
+        // One multi-column key holding every exact value decodes back to the same values.
+        let (exact, inexact): (Vec<_>, Vec<_>) = values.into_iter().partition(value_is_exact);
+        let mut bytes = Vec::new();
+        for value in &exact {
+            encode_value(value, &mut bytes);
+        }
+        let mut cursor = bytes.as_slice();
+        for value in &exact {
+            let decoded = decode_value(&mut cursor).unwrap();
+            assert!(same_representation(&decoded, value), "{decoded:?} != {value:?}");
+        }
+        assert!(cursor.is_empty());
+        // The canonical key of every other value does not reproduce it.
+        for value in &inexact {
+            let mut bytes = Vec::new();
+            encode_value(value, &mut bytes);
+            let decoded = decode_value(&mut bytes.as_slice());
+            assert!(
+                decoded.is_none_or(|decoded| !same_representation(&decoded, value)),
+                "{value:?} could be decoded"
+            );
+        }
+    }
+    #[test]
+    fn test_batch_groupby_keeps_each_key_once_and_first_values_only_where_needed() {
+        let one = Value::Int(1);
+        let keys = [
+            Value::Int(1),
+            Value::String("a".into()),
+            Value::Float(OrderedFloat(1.5)),
+            Value::Float(OrderedFloat(-0.0)),
+            Value::Float(OrderedFloat(0.0)),
+            Value::Array(vec![Value::Int(1)]),
+            Value::Int(1),
+        ];
+        let rows: Vec<_> = keys.iter().map(|key| (key.clone(), one.clone())).collect();
+        let state = keyed_operator(&rows, true).consume_partial().unwrap();
+        assert_eq!(state.len(), 5);
+        let kept: Vec<_> = state.exact_keys.iter().map(|(group, _)| *group).collect();
+        assert_eq!(kept, vec![3, 4], "only -0.0 and the array need their first values");
+        let (batch, _) = state.finish().unwrap();
+        assert_rows(
+            Some(&batch),
+            &[
+                vec![
+                    Value::Int(1),
+                    Value::Int(2),
+                    Value::Int(2),
+                    Value::Float(OrderedFloat(2.0)),
+                    Value::Float(OrderedFloat(1.0)),
+                ],
+                vec![
+                    Value::String("a".into()),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Float(OrderedFloat(1.0)),
+                    Value::Float(OrderedFloat(1.0)),
+                ],
+                vec![
+                    Value::Float(OrderedFloat(1.5)),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Float(OrderedFloat(1.0)),
+                    Value::Float(OrderedFloat(1.0)),
+                ],
+                vec![
+                    Value::Float(OrderedFloat(-0.0)),
+                    Value::Int(2),
+                    Value::Int(2),
+                    Value::Float(OrderedFloat(2.0)),
+                    Value::Float(OrderedFloat(1.0)),
+                ],
+                vec![
+                    Value::Array(vec![Value::Int(1)]),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Float(OrderedFloat(1.0)),
+                    Value::Float(OrderedFloat(1.0)),
+                ],
+            ],
+            "flat state",
+        );
+    }
+    #[test]
+    fn test_batch_groupby_typed_column_keys_keep_first_row_values() {
+        use crate::simd::padded_vec::PaddedVec;
+        let floats = [-0.0, 0.0, f32::from_bits(0x7fc0_0001), f32::NAN, 2.5];
+        let float_column = TypedColumn::Float32 {
+            data: PaddedVec::from_vec(floats.to_vec()),
+            null: Bitmap::all_set(floats.len()),
+            missing: Bitmap::all_set(floats.len()),
+        };
+        let bytes: [&[u8]; 3] = [b"a\xff", b"a\xfe", b"plain"];
+        let mut data = Vec::new();
+        let mut offsets = vec![0u32];
+        for value in bytes {
+            data.extend_from_slice(value);
+            offsets.push(data.len() as u32);
+        }
+        let utf8_column = TypedColumn::Utf8 {
+            data: PaddedVec::from_vec(data),
+            offsets: PaddedVec::from_vec(offsets),
+            null: Bitmap::all_set(3),
+            missing: Bitmap::all_set(3),
+        };
+        let micros = [1_700_000_000_123_456i64, -1];
+        let time_column = TypedColumn::DateTime {
+            data: PaddedVec::from_vec(micros.to_vec()),
+            null: Bitmap::all_set(2),
+            missing: Bitmap::all_set(2),
+        };
+        for column in [float_column, utf8_column, time_column] {
+            let len = match &column {
+                TypedColumn::Float32 { .. } => floats.len(),
+                TypedColumn::Utf8 { .. } => bytes.len(),
+                _ => micros.len(),
+            };
+            let expected: Vec<Vec<Value>> = {
+                let values: Vec<Value> = (0..len)
+                    .map(|row| BatchToRowAdapter::extract_value(&column, row))
+                    .collect();
+                let mut firsts: Vec<Value> = Vec::new();
+                for value in values {
+                    if !firsts.contains(&value) {
+                        firsts.push(value);
+                    }
+                }
+                firsts.into_iter().map(|value| vec![value]).collect()
+            };
+            let child = OneBatch {
+                batch: Some(ColumnBatch {
+                    columns: vec![column],
+                    names: vec!["x".into()],
+                    selection: SelectionVector::All,
+                    len,
+                }),
+                schema: BatchSchema {
+                    names: vec!["x".into()],
+                    types: vec![ColumnType::Mixed],
+                },
+            };
+            let batch = operator(Box::new(child), true, &[]).next_batch().unwrap();
+            assert_rows(batch.as_ref(), &expected, "typed column");
+        }
+    }
+    #[test]
     fn test_batch_groupby_partial_count_stays_i64_until_finish() {
         let mut first =
             PartialAggregateState::count_star(i32::MAX as i64, "n".into(), MemoryTracker::default()).unwrap();
         first
             .merge(PartialAggregateState::count_star(2, "n".into(), MemoryTracker::default()).unwrap())
             .unwrap();
-        assert!(
-            matches!(first.groups[0].accumulators[0], AccumulatorState::CountStar(value) if value == i32::MAX as i64 + 2)
-        );
+        assert!(matches!(first.accumulators[0], AccumulatorState::CountStar(value) if value == i32::MAX as i64 + 2));
     }
     #[test]
     fn test_batch_groupby_high_cardinality_partial_merge_matches_value_keys() {

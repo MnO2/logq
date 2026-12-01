@@ -230,7 +230,7 @@ fn run_phases(config: &GroupProbeConfig, verify: bool, clock: &impl Fn() -> u64)
             partition,
             rows: input.rows,
             batches: input.batches,
-            groups: state.groups.len(),
+            groups: state.len(),
             elapsed_ns,
         });
         states.push(state);
@@ -238,8 +238,8 @@ fn run_phases(config: &GroupProbeConfig, verify: bool, clock: &impl Fn() -> u64)
     let mut states = states.into_iter();
     let mut merged = states.next().ok_or("no partitions")?;
     for (offset, donor) in states.enumerate() {
-        let groups_before = merged.groups.len();
-        let donor_groups = donor.groups.len();
+        let groups_before = merged.len();
+        let donor_groups = donor.len();
         let start = clock();
         merged.merge(donor)?;
         let elapsed_ns = clock().saturating_sub(start);
@@ -247,7 +247,7 @@ fn run_phases(config: &GroupProbeConfig, verify: bool, clock: &impl Fn() -> u64)
             donor_partition: offset + 1,
             groups_before,
             donor_groups,
-            groups_after: merged.groups.len(),
+            groups_after: merged.len(),
             elapsed_ns,
         });
     }
