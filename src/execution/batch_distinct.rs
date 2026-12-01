@@ -1,27 +1,40 @@
 //! Batch DISTINCT: deselects rows whose key was already seen, keeping first occurrences and
 //! reserving memory for the seen-key set.
+//!
+//! A row's key is the GROUP BY key encoding of its columns (`encode_column` in
+//! `batch_groupby.rs`): two rows get the same key exactly when their values are equal as
+//! `Value`s (`Eq`/`Hash`, as the row pipeline compares them), whatever the column
+//! representation. NULL and MISSING stay apart, 1 and 1.0 differ, -0.0 equals 0.0, every NaN
+//! is one value, datetimes compare as instants with their nanoseconds, and objects keep their
+//! field order. The worker-local DISTINCT of `ParallelAggregateStream` groups by the same
+//! encoding, so one-thread and parallel runs agree on duplicates.
+//!
+//! The key is encoded from the borrowed column values into a reused buffer; only a row not seen
+//! before allocates, to store its key.
 
-use crate::common::types::Value;
 use crate::execution::batch::*;
-use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
+use crate::execution::batch_groupby::encode_column;
+use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::types::StreamResult;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
-use hashbrown::HashSet;
+use hashbrown::HashMap;
+use hashbrown::hash_map::EntryRef;
+
+/// Retained bytes of a stored key besides its encoding: its hash-table slot with spare
+/// capacity, and its allocation.
+const KEY_OVERHEAD: usize = 64;
 
 /// Batch-native DISTINCT operator. Tracks seen row keys and deselects
 /// duplicate rows by updating the selection bitmap.
 pub(crate) struct BatchDistinctOperator {
     child: Box<dyn BatchStream>,
     schema: BatchSchema,
-    seen: HashSet<RowKey>,
+    seen: HashMap<Vec<u8>, ()>,
+    /// The current row's encoded key, reused from row to row.
+    key: Vec<u8>,
     memory: MemoryReservation,
 }
-
-/// Keep the same typed equality and hashing as the row pipeline. Datetime
-/// precision and complex values must not collapse into string representations.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct RowKey(Vec<Value>);
 
 impl BatchDistinctOperator {
     pub fn new(child: Box<dyn BatchStream>) -> Self {
@@ -32,7 +45,8 @@ impl BatchDistinctOperator {
         Self {
             child,
             schema,
-            seen: HashSet::new(),
+            seen: HashMap::new(),
+            key: Vec::new(),
             memory: MemoryReservation::default(),
         }
     }
@@ -46,43 +60,32 @@ impl BatchDistinctOperator {
 impl BatchStream for BatchDistinctOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         while let Some(batch) = self.child.next_batch()? {
-            let mut active_count = 0;
-            let mut sel_bytes = vec![0u8; batch.len];
-
-            for (row, selected) in sel_bytes.iter_mut().enumerate().take(batch.len) {
+            // Allocated at the batch's first new row; a batch of duplicates allocates nothing.
+            let mut selected: Option<Bitmap> = None;
+            for row in 0..batch.len {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
                 }
-                // Build row key from all columns
-                let key_vals: Vec<Value> = batch
-                    .columns
-                    .iter()
-                    .map(|col| BatchToRowAdapter::extract_value(col, row))
-                    .collect();
-                let key = RowKey(key_vals);
-
-                if !self.seen.contains(&key) {
-                    if self.memory.is_enabled() {
-                        let key_bytes = 64usize
-                            .saturating_add(key.0.capacity() * std::mem::size_of::<Value>())
-                            .saturating_add(key.0.iter().map(estimate_value).sum::<usize>());
-                        self.memory.add(key_bytes)?;
-                    }
-                    self.seen.insert(key);
-                    *selected = 1;
-                    active_count += 1;
+                self.key.clear();
+                for column in &batch.columns {
+                    encode_column(column, row, &mut self.key);
                 }
+                let EntryRef::Vacant(entry) = self.seen.entry_ref(self.key.as_slice()) else {
+                    continue;
+                };
+                if self.memory.is_enabled() {
+                    self.memory.add(KEY_OVERHEAD.saturating_add(self.key.len()))?;
+                }
+                entry.insert(());
+                selected.get_or_insert_with(|| Bitmap::all_unset(batch.len)).set(row);
             }
-
-            if active_count == 0 {
+            let Some(selected) = selected else {
                 continue; // All rows were duplicates, skip this batch
-            }
-
-            let sel_bitmap = Bitmap::pack_from_bytes(&sel_bytes);
+            };
             let result = ColumnBatch {
                 columns: batch.columns,
                 names: batch.names,
-                selection: SelectionVector::Bitmap(sel_bitmap),
+                selection: SelectionVector::Bitmap(selected),
                 len: batch.len,
             };
             if self.memory.is_enabled() {
@@ -384,6 +387,339 @@ mod tests {
         assert_eq!(v3, vec![Value::Int(30)]);
 
         assert!(op.next_batch().unwrap().is_none());
+    }
+
+    /// The reference DISTINCT: first occurrences under `Value` equality (`Eq`/`Hash`) of the
+    /// rows that `BatchToRowAdapter` extracts, which the row pipeline compares.
+    fn reference_distinct(batches: &[ColumnBatch]) -> Vec<Vec<Value>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for batch in batches {
+            for row in (0..batch.len).filter(|&row| batch.selection.is_active(row, batch.len)) {
+                let values: Vec<Value> = batch
+                    .columns
+                    .iter()
+                    .map(|column| BatchToRowAdapter::extract_value(column, row))
+                    .collect();
+                if seen.insert(values.clone()) {
+                    rows.push(values);
+                }
+            }
+        }
+        rows
+    }
+
+    fn distinct_rows(batches: Vec<ColumnBatch>) -> Vec<Vec<Value>> {
+        let schema = BatchSchema {
+            names: batches.first().map_or_else(Vec::new, |batch| batch.names.clone()),
+            types: batches
+                .first()
+                .map_or_else(Vec::new, |batch| vec![ColumnType::Mixed; batch.columns.len()]),
+        };
+        let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
+            batches,
+            idx: 0,
+            schema,
+        }));
+        let mut rows = Vec::new();
+        while let Some(batch) = op.next_batch().unwrap() {
+            for row in (0..batch.len).filter(|&row| batch.selection.is_active(row, batch.len)) {
+                rows.push(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|column| BatchToRowAdapter::extract_value(column, row))
+                        .collect(),
+                );
+            }
+        }
+        rows
+    }
+
+    fn mixed(values: Vec<Value>) -> TypedColumn {
+        let len = values.len();
+        let mut null = Bitmap::all_set(len);
+        let mut missing = Bitmap::all_set(len);
+        for (row, value) in values.iter().enumerate() {
+            match value {
+                Value::Null => null.unset(row),
+                Value::Missing => missing.unset(row),
+                _ => {}
+            }
+        }
+        TypedColumn::Mixed {
+            data: values,
+            null,
+            missing,
+        }
+    }
+
+    fn batch(len: usize, columns: Vec<TypedColumn>, inactive: &[usize]) -> ColumnBatch {
+        let selection = if inactive.is_empty() {
+            SelectionVector::All
+        } else {
+            let mut active = Bitmap::all_set(len);
+            for &row in inactive {
+                active.unset(row);
+            }
+            SelectionVector::Bitmap(active)
+        };
+        ColumnBatch {
+            names: (0..columns.len()).map(|index| format!("c{index}")).collect(),
+            columns,
+            selection,
+            len,
+        }
+    }
+
+    fn date_time(text: &str) -> Value {
+        Value::DateTime(chrono::DateTime::parse_from_rfc3339(text).unwrap())
+    }
+
+    /// The same values in every column representation a scan produces: one row's key must
+    /// equal another's exactly when their extracted `Value`s are equal.
+    fn typed_batches() -> Vec<ColumnBatch> {
+        use crate::execution::json_batch_scan::typed_column;
+        let float = |value: f32| Value::Float(ordered_float::OrderedFloat(value));
+        let string = |text: &str| Value::String(text.into());
+        let dictionary = {
+            let words: [&[u8]; 3] = [b"a", b"b", b"\xffa"];
+            let mut offsets = vec![0u32];
+            let mut data = Vec::new();
+            for word in words {
+                data.extend_from_slice(word);
+                offsets.push(data.len() as u32);
+            }
+            let mut null = Bitmap::all_set(8);
+            null.unset(6);
+            let mut missing = Bitmap::all_set(8);
+            missing.unset(7);
+            TypedColumn::DictUtf8 {
+                dict_data: PaddedVec::from_vec(data),
+                dict_offsets: PaddedVec::from_vec(offsets),
+                codes: PaddedVec::from_vec(vec![0, 1, 0, 2, 2, 1, 0, 0]),
+                null,
+                missing,
+            }
+        };
+        let utf8 = {
+            let words: [&[u8]; 8] = [b"a", b"", b"\xffa", b"\xef\xbf\xbda", b"b", b"a", b"", b""];
+            let mut offsets = vec![0u32];
+            let mut data = Vec::new();
+            for word in words {
+                data.extend_from_slice(word);
+                offsets.push(data.len() as u32);
+            }
+            let mut null = Bitmap::all_set(8);
+            null.unset(6);
+            let mut missing = Bitmap::all_set(8);
+            missing.unset(7);
+            TypedColumn::Utf8 {
+                data: PaddedVec::from_vec(data),
+                offsets: PaddedVec::from_vec(offsets),
+                null,
+                missing,
+            }
+        };
+        let micros = {
+            let mut null = Bitmap::all_set(6);
+            null.unset(4);
+            let mut missing = Bitmap::all_set(6);
+            missing.unset(5);
+            TypedColumn::DateTime {
+                data: PaddedVec::from_vec(vec![0, 1_000_000, 0, 1, 0, 0]),
+                null,
+                missing,
+            }
+        };
+        vec![
+            batch(
+                8,
+                vec![
+                    typed_column(vec![
+                        Value::Int(1),
+                        Value::Int(2),
+                        Value::Int(1),
+                        Value::Int(0),
+                        Value::Null,
+                        Value::Missing,
+                        Value::Int(9),
+                        Value::Int(1),
+                    ]),
+                    utf8,
+                ],
+                &[6],
+            ),
+            batch(
+                8,
+                vec![
+                    mixed(vec![
+                        Value::Int(1),
+                        float(1.0),
+                        Value::Int(1),
+                        Value::Null,
+                        Value::Missing,
+                        Value::Int(0),
+                        float(-0.0),
+                        Value::Int(2),
+                    ]),
+                    dictionary,
+                ],
+                &[],
+            ),
+            batch(
+                8,
+                vec![
+                    typed_column(vec![
+                        float(1.0),
+                        float(-0.0),
+                        float(0.0),
+                        float(f32::NAN),
+                        float(f32::from_bits(0x7fc0_0001)),
+                        float(-f32::NAN),
+                        Value::Null,
+                        float(2.5),
+                    ]),
+                    mixed(vec![
+                        string("a"),
+                        string("a"),
+                        string("a"),
+                        string("q"),
+                        string("q"),
+                        string("q"),
+                        Value::Null,
+                        Value::Missing,
+                    ]),
+                ],
+                &[7],
+            ),
+            batch(
+                6,
+                vec![
+                    typed_column(vec![
+                        Value::Boolean(true),
+                        Value::Boolean(false),
+                        Value::Boolean(true),
+                        Value::Null,
+                        Value::Missing,
+                        Value::Boolean(false),
+                    ]),
+                    micros,
+                ],
+                &[],
+            ),
+            batch(
+                6,
+                vec![
+                    mixed(vec![
+                        Value::Boolean(true),
+                        string("true"),
+                        Value::Boolean(true),
+                        Value::Boolean(true),
+                        Value::Boolean(true),
+                        Value::Boolean(true),
+                    ]),
+                    mixed(vec![
+                        // The epoch again, at another offset: the same instant.
+                        date_time("1970-01-01T02:00:00+02:00"),
+                        date_time("1970-01-01T00:00:00Z"),
+                        date_time("1970-01-01T00:00:00.000000001Z"),
+                        date_time("1969-12-31T19:00:00.000001-05:00"),
+                        string("1970-01-01T00:00:00Z"),
+                        date_time("1970-01-01T00:00:01.000000000Z"),
+                    ]),
+                ],
+                &[],
+            ),
+        ]
+    }
+
+    #[test]
+    fn distinct_keys_agree_with_value_equality_across_column_representations() {
+        let expected = reference_distinct(&typed_batches());
+        assert_eq!(distinct_rows(typed_batches()), expected);
+        // The batches contribute 7, 6, 4, 4 and 5 rows. Duplicates: Int 1 again (typed, then
+        // Mixed); 0.0 after -0.0; NaNs with other payloads or signs; the epoch at +02:00. Kept
+        // apart: 1 and 1.0, NULL and MISSING, a string and the value it spells, and instants
+        // that differ by one nanosecond. Invalid UTF-8 equals its lossy decoding.
+        assert_eq!(expected.len(), 27);
+    }
+
+    fn value_pool() -> Vec<Value> {
+        let float = |value: f32| Value::Float(ordered_float::OrderedFloat(value));
+        let string = |text: &str| Value::String(text.into());
+        let object = |fields: &[(&str, Value)]| {
+            let mut map = linked_hash_map::LinkedHashMap::new();
+            for (name, value) in fields {
+                map.insert(name.to_string(), value.clone());
+            }
+            Value::Object(Box::new(map))
+        };
+        vec![
+            Value::Int(0),
+            Value::Int(1),
+            float(0.0),
+            float(-0.0),
+            float(1.0),
+            float(f32::NAN),
+            float(-f32::NAN),
+            Value::Boolean(true),
+            string(""),
+            string("1"),
+            string("true"),
+            string("[Int(1)]"),
+            Value::Null,
+            Value::Missing,
+            date_time("2026-01-01T00:00:00Z"),
+            date_time("2026-01-01T01:00:00+01:00"),
+            date_time("2026-01-01T00:00:00.000000001Z"),
+            Value::Array(vec![Value::Int(1)]),
+            Value::Array(vec![float(1.0)]),
+            Value::Array(vec![]),
+            object(&[("a", Value::Int(1)), ("b", Value::Null)]),
+            object(&[("b", Value::Null), ("a", Value::Int(1))]),
+            object(&[("a", Value::Int(1)), ("b", Value::Missing)]),
+            Value::HttpRequest(Box::new(crate::common::types::HttpRequest {
+                http_method: "GET",
+                url_raw: "/a".into(),
+                http_version: "HTTP/1.1",
+            })),
+            Value::Host(Box::new(crate::common::types::Host {
+                hostname: "/a".into(),
+                port: 80,
+            })),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn distinct_agrees_with_value_equality_on_random_batches(
+            rows in proptest::collection::vec((0usize..25, 0usize..25, proptest::bool::weighted(0.15)), 0..80),
+            batch_rows in 1usize..17,
+        ) {
+            let pool = value_pool();
+            let batches = || -> Vec<ColumnBatch> {
+                rows.chunks(batch_rows)
+                    .map(|chunk| {
+                        let inactive: Vec<usize> = chunk
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, row)| row.2)
+                            .map(|(index, _)| index)
+                            .collect();
+                        batch(
+                            chunk.len(),
+                            vec![
+                                mixed(chunk.iter().map(|row| pool[row.0].clone()).collect()),
+                                mixed(chunk.iter().map(|row| pool[row.1 % 6].clone()).collect()),
+                            ],
+                            &inactive,
+                        )
+                    })
+                    .collect()
+            };
+            proptest::prop_assert_eq!(distinct_rows(batches()), reference_distinct(&batches()));
+        }
     }
 
     #[test]

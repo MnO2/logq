@@ -631,7 +631,10 @@ fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(3);
     encode_bytes(String::from_utf8_lossy(bytes).as_bytes(), out);
 }
-fn encode_column(column: &TypedColumn, row: usize, out: &mut Vec<u8>) {
+/// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings exactly when the
+/// extracted `Value`s are equal. Inlined into both per-row loops, as it was into GROUP BY's alone.
+#[inline]
+pub(crate) fn encode_column(column: &TypedColumn, row: usize, out: &mut Vec<u8>) {
     let (null, missing) = masks(column);
     if !missing.is_set(row) {
         out.push(8);
