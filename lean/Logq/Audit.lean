@@ -61,6 +61,10 @@ assert_standard_axioms intOps_lawful Acc.merge_step Acc.merge_step_error Acc.fol
 assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons groupAcc_append_chunks
   groupAcc_distinct Group.mergeGroups_nil_left
 
+-- Partitioned parallel merging: per-partition merges restored to task order are the same merge.
+assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq
+  Group.filter_mergeSpec Group.restore_foldl
+
 -- The interpreter's float order is OrderedFloat<f32> (bit fields as in the IEEE module).
 assert_standard_axioms f32Exp_eq f32Frac_eq f32Sign_eq f32IsNaN_eq f32Mag_eq cmpKey_f32Scaled
   eqv_float_iff

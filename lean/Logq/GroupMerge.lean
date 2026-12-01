@@ -977,4 +977,245 @@ theorem groupAcc_distinct {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
     (h : Group.groupAcc ops kinds rows = .ok gs) : Group.Distinct gs :=
   Group.distinct_foldlM ops kinds rows [] gs Group.distinct_nil h
 
+/-! ## Partitioned merging
+
+With many groups, the consumer merges the chunk states in parallel
+(`PartialAggregateState::finish_merged`, `src/execution/batch_groupby.rs`). It assigns every key
+a partition by bits of its hash, a function `part` of the key. Each partition merges its own
+groups of every chunk state, chunk by chunk in task order, as `mergeGroups` does (`partMerge`).
+The output then walks the chunk states in task order and emits each group whose key occurs in no
+earlier chunk, as its partition merged it (`restore`).
+
+* `Group.partMerge_eq`: a partition's merge is the task-order merge restricted to the partition.
+* `Group.restore_partMerge`: the walk restores the task-order merge, groups and order.
+* `groupAcc_chunks_partitioned`: so the partitioned merge also gives the sequential grouping.
+-/
+
+namespace Group
+
+variable {σ : Type} (ops : SumOps σ)
+
+/-- Partition `p`'s merge: the groups of every chunk state whose key `part` maps to `p`, merged
+chunk by chunk in task order. -/
+def partMerge (part : List GKey → Nat) (states : List (List (Group σ))) (p : Nat) :
+    List (Group σ) :=
+  states.foldl (fun acc s => mergeGroups ops acc (s.filter fun g => part g.key == p)) []
+
+/-- The groups of the chunk states `ss`, in task order, whose key occurs in no earlier chunk,
+each as `find` gives the group of its key. `seen` holds the groups of the chunks before `ss`. -/
+def restore (find : List GKey → Option (Group σ)) (seen : List (Group σ)) :
+    List (List (Group σ)) → List (Group σ)
+  | [] => []
+  | s :: ss =>
+    (s.filter fun h => (lookup h.key seen).isNone).filterMap (fun h => find h.key) ++
+      restore find (seen ++ s) ss
+
+theorem distinct_filter (q : Group σ → Bool) {gs : List (Group σ)} (hd : Distinct gs) :
+    Distinct (gs.filter q) :=
+  List.Pairwise.filter _ hd
+
+theorem upd_filter (q : List GKey → Bool) (hs : List (Group σ)) {g : Group σ}
+    (hq : q g.key = true) : upd ops (hs.filter fun h => q h.key) g = upd ops hs g := by
+  unfold upd
+  rw [lookup_filter]
+  simp [hq]
+
+/-- Restricting both states to keys that satisfy `q` commutes with merging them. -/
+theorem filter_mergeSpec (q : List GKey → Bool) (gs hs : List (Group σ)) :
+    (mergeSpec ops gs hs).filter (fun g => q g.key) =
+      mergeSpec ops (gs.filter fun g => q g.key) (hs.filter fun h => q h.key) := by
+  unfold mergeSpec
+  rw [List.filter_append, List.filter_map]
+  congr 1
+  · have hp : ((fun g => q g.key) ∘ upd ops hs) = fun g => q g.key := by
+      funext g
+      simp
+    rw [hp]
+    exact List.map_congr_left fun g hg => (upd_filter ops q hs (List.mem_filter.1 hg).2).symm
+  · rw [List.filter_filter, List.filter_filter]
+    apply List.filter_congr
+    intro h _
+    rw [lookup_filter]
+    cases hq : q h.key <;> simp
+
+theorem distinct_mergeGroups {gs hs : List (Group σ)} (hgs : Distinct gs) (hhs : Distinct hs) :
+    Distinct (mergeGroups ops gs hs) := by
+  rw [mergeGroups_eq_mergeSpec ops hs gs hgs hhs]
+  exact distinct_mergeSpec ops hgs hhs
+
+theorem distinct_foldl_mergeGroups :
+    ∀ (ss : List (List (Group σ))) (acc : List (Group σ)), Distinct acc →
+      (∀ s ∈ ss, Distinct s) → Distinct (ss.foldl (mergeGroups ops) acc)
+  | [], _, hacc, _ => hacc
+  | s :: ss, acc, hacc, hss => by
+    rw [List.foldl_cons]
+    exact distinct_foldl_mergeGroups ss _ (distinct_mergeGroups ops hacc (hss s (by simp)))
+      fun s' hs' => hss s' (by simp [hs'])
+
+/-- Merging chunk states restricted to keys that satisfy `q` is restricting their merge. -/
+theorem foldl_mergeGroups_filter (q : List GKey → Bool) :
+    ∀ (ss : List (List (Group σ))) (acc : List (Group σ)), Distinct acc →
+      (∀ s ∈ ss, Distinct s) →
+      ss.foldl (fun a s => mergeGroups ops a (s.filter fun h => q h.key))
+          (acc.filter fun g => q g.key) =
+        (ss.foldl (mergeGroups ops) acc).filter fun g => q g.key
+  | [], _, _, _ => rfl
+  | s :: ss, acc, hacc, hss => by
+    have hs : Distinct s := hss s (by simp)
+    rw [List.foldl_cons, List.foldl_cons,
+      mergeGroups_eq_mergeSpec ops _ _ (distinct_filter _ hacc) (distinct_filter _ hs),
+      ← filter_mergeSpec, ← mergeGroups_eq_mergeSpec ops s acc hacc hs]
+    exact foldl_mergeGroups_filter q ss _ (distinct_mergeGroups ops hacc hs)
+      fun s' hs' => hss s' (by simp [hs'])
+
+/-- **A partition's merge is the task-order merge restricted to the partition.** -/
+theorem partMerge_eq (part : List GKey → Nat) (states : List (List (Group σ)))
+    (hs : ∀ s ∈ states, Distinct s) (p : Nat) :
+    partMerge ops part states p =
+      (states.foldl (mergeGroups ops) []).filter fun g => part g.key == p :=
+  foldl_mergeGroups_filter ops (fun k => part k == p) states [] distinct_nil hs
+
+/-- Merging keeps the keys of the earlier groups, in their order, in front. -/
+theorem keys_foldl_mergeGroups :
+    ∀ (ss : List (List (Group σ))) (acc : List (Group σ)), Distinct acc →
+      (∀ s ∈ ss, Distinct s) →
+      ∃ rest, (ss.foldl (mergeGroups ops) acc).map (·.key) = acc.map (·.key) ++ rest
+  | [], _, _, _ => ⟨[], by simp⟩
+  | s :: ss, acc, hacc, hss => by
+    have hs : Distinct s := hss s (by simp)
+    obtain ⟨rest, h⟩ := keys_foldl_mergeGroups ss (mergeGroups ops acc s)
+      (distinct_mergeGroups ops hacc hs) fun s' hs' => hss s' (by simp [hs'])
+    refine ⟨(s.filter fun h => (lookup h.key acc).isNone).map (·.key) ++ rest, ?_⟩
+    rw [List.foldl_cons, h, mergeGroups_eq_mergeSpec ops s acc hacc hs]
+    simp [mergeSpec, List.map_map, Function.comp_def]
+
+/-- Looking up the key of each group of `L` in `F` gives back `L`, when `F` holds `L`'s groups
+and has distinct keys. -/
+theorem filterMap_lookup_self {F : List (Group σ)} (hF : Distinct F) :
+    ∀ (L : List (Group σ)), (∀ g ∈ L, g ∈ F) → L.filterMap (fun g => lookup g.key F) = L
+  | [], _ => rfl
+  | g :: L, hL => by
+    rw [List.filterMap_cons, lookup_of_mem hF (hL g (by simp)) rfl]
+    simp only [List.cons.injEq, true_and]
+    exact filterMap_lookup_self hF L fun g' hg' => hL g' (by simp [hg'])
+
+/-- The walk over the chunk states `ss`, looking groups up in their merge into `acc`, emits the
+merged groups after `acc`'s, when `seen` (the earlier chunks) has the keys of `acc`. -/
+theorem restore_foldl :
+    ∀ (ss : List (List (Group σ))) (acc seen : List (Group σ)), Distinct acc →
+      (∀ s ∈ ss, Distinct s) → (∀ k, (lookup k seen).isNone = (lookup k acc).isNone) →
+      restore (fun k => lookup k (ss.foldl (mergeGroups ops) acc)) seen ss =
+        (ss.foldl (mergeGroups ops) acc).drop acc.length
+  | [], acc, _, _, _, _ => by simp [restore]
+  | s :: ss, acc, seen, hacc, hss, hseen => by
+    have hs : Distinct s := hss s (by simp)
+    have hss' : ∀ s' ∈ ss, Distinct s' := fun s' hs' => hss s' (by simp [hs'])
+    have hacc' : Distinct (mergeGroups ops acc s) := distinct_mergeGroups ops hacc hs
+    have hmerge := mergeGroups_eq_mergeSpec ops s acc hacc hs
+    -- `F` is the merge of all the chunks, `N` the groups of `s` with new keys.
+    generalize hF : ss.foldl (mergeGroups ops) (mergeGroups ops acc s) = F
+    have hFd : Distinct F := hF ▸ distinct_foldl_mergeGroups ops ss _ hacc' hss'
+    generalize hN : (s.filter fun h => (lookup h.key acc).isNone) = N
+    have hlen : (mergeGroups ops acc s).length = acc.length + N.length := by
+      rw [hmerge, ← hN]
+      simp [mergeSpec]
+    have hseen' : ∀ k, (lookup k (seen ++ s)).isNone = (lookup k (mergeGroups ops acc s)).isNone := by
+      intro k
+      rw [hmerge, lookup_append]
+      rcases hk : lookup k acc with _ | g
+      · rw [lookup_mergeSpec_of_none ops s hk]
+        have : lookup k seen = none := by
+          rw [← Option.isNone_iff_eq_none, hseen k, hk]; rfl
+        rw [this]
+        rfl
+      · rw [lookup_mergeSpec_of_some ops s hk]
+        have : (lookup k seen).isNone = false := by rw [hseen k, hk]; rfl
+        cases hl : lookup k seen with
+        | none => rw [hl] at this; cases this
+        | some _ => rfl
+    have ih := restore_foldl ss (mergeGroups ops acc s) (seen ++ s) hacc' hss' hseen'
+    rw [hF] at ih
+    simp only [restore, List.foldl_cons]
+    rw [hF, ih]
+    have hfilt : (s.filter fun h => (lookup h.key seen).isNone) = N := by
+      rw [← hN]
+      exact List.filter_congr fun h _ => hseen h.key
+    rw [hfilt]
+    -- The keys of `F` start with those of `acc` and then those of `N`.
+    obtain ⟨rest, hrest⟩ := keys_foldl_mergeGroups ops ss (mergeGroups ops acc s) hacc' hss'
+    rw [hF, hmerge] at hrest
+    have hkeys : ((F.drop acc.length).take N.length).map (·.key) = N.map (·.key) := by
+      rw [List.map_take, List.map_drop, hrest, ← hN]
+      simp [mergeSpec, List.map_map, Function.comp_def]
+    have hmem : ∀ g ∈ (F.drop acc.length).take N.length, g ∈ F :=
+      fun g hg => List.mem_of_mem_drop (List.mem_of_mem_take hg)
+    have hfirst : N.filterMap (fun h => lookup h.key F) = (F.drop acc.length).take N.length := by
+      have e1 : N.filterMap (fun h => lookup h.key F) =
+          (N.map (·.key)).filterMap (fun k => lookup k F) := by
+        rw [List.filterMap_map]; rfl
+      have e2 : ((F.drop acc.length).take N.length).filterMap (fun g => lookup g.key F) =
+          (((F.drop acc.length).take N.length).map (·.key)).filterMap (fun k => lookup k F) := by
+        rw [List.filterMap_map]; rfl
+      rw [e1, ← hkeys, ← e2, filterMap_lookup_self hFd _ hmem]
+    rw [hfirst, hlen, ← List.drop_drop, List.take_append_drop]
+
+/-- **The walk restores the task-order merge.** Merging each partition separately and then
+emitting, in task order, every group whose key occurs in no earlier chunk, as its partition merged
+it, gives exactly the merge of the chunk states in task order: the same groups, in the same order,
+with the same representatives and accumulators. -/
+theorem restore_partMerge (part : List GKey → Nat) (states : List (List (Group σ)))
+    (hs : ∀ s ∈ states, Distinct s) :
+    restore (fun k => lookup k (partMerge ops part states (part k))) [] states =
+      states.foldl (mergeGroups ops) [] := by
+  have hfind : (fun k => lookup k (partMerge ops part states (part k))) =
+      fun k => lookup k (states.foldl (mergeGroups ops) []) := by
+    funext k
+    rw [partMerge_eq ops part states hs, lookup_filter (fun k' => part k' == part k)]
+    simp
+  rw [hfind, restore_foldl ops states [] [] distinct_nil hs fun _ => rfl]
+  rfl
+
+end Group
+
+theorem mapM_groupAcc_distinct {σ : Type} (ops : SumOps σ) (kinds : List AggKind) :
+    ∀ (chunks : List (List (List Value × List Value))) (states : List (List (Group σ))),
+      chunks.mapM (Group.groupAcc ops kinds) = .ok states → ∀ s ∈ states, Group.Distinct s
+  | [], states, h => by
+    cases h
+    simp
+  | c :: cs, states, h => by
+    rw [List.mapM_cons] at h
+    rcases hc : Group.groupAcc ops kinds c with e | s
+    · rw [hc] at h; cases h
+    · rcases hcs : cs.mapM (Group.groupAcc ops kinds) with e | ss
+      · rw [hc, hcs] at h; cases h
+      · rw [hc, hcs] at h
+        cases h
+        intro s' hs'
+        rcases List.mem_cons.1 hs' with rfl | hs'
+        · exact groupAcc_distinct ops kinds c _ hc
+        · exact mapM_groupAcc_distinct ops kinds cs ss hcs s' hs'
+
+open Group in
+/-- **Partitioned parallel grouping also gives the sequential grouping.** Split the input rows into
+consecutive chunks and group each chunk, as `groupAcc_chunks` does. Then, for any assignment `part`
+of keys to partitions, merge each partition's groups chunk by chunk, and walk the chunk states in
+task order, emitting every group whose key occurs in no earlier chunk, as its partition merged it.
+The result is the one-pass grouping of all rows: the same groups, in the same order of first
+occurrence, with the same representative key values and the same COUNT(*), COUNT, SUM and AVG
+accumulators; and if either computation fails, both fail with the same error. The hypotheses are
+those of `groupAcc_append`. -/
+theorem groupAcc_chunks_partitioned {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
+    (kinds : List AggKind) (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) (part : List GKey → Nat)
+    (chunks : List (List (List Value × List Value)))
+    (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
+    Group.groupAcc ops kinds chunks.flatten =
+      (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
+        restore (fun k => lookup k (partMerge ops part states (part k))) [] states := by
+  rw [groupAcc_chunks ops hl kinds hk chunks hargs]
+  rcases h : chunks.mapM (Group.groupAcc ops kinds) with e | states
+  · rfl
+  · exact congrArg Except.ok
+      (restore_partMerge ops part states (mapM_groupAcc_distinct ops kinds chunks states h)).symm
+
 end Logq
