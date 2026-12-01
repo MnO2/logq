@@ -4,8 +4,9 @@
 
 ### Verification
 
-- Add a Lean 4 model of logq's query semantics in `lean/` (core Lean only): three-valued logic, predicate evaluation with errors and short-circuiting, the row filter, constant folding, the batch bitmap evaluator, exact value comparison, LIKE, accumulators and the merge of parallel partial states, stable sort, top-N, the prefix sort and its IEEE-754 keys, and the bitmap kernels. Merging worker-local GROUP BY states in task order is proved equal to sequential grouping. A build-time audit checks that the 161 headline theorems use only Lean's standard axioms.
+- Add a Lean 4 model of logq's query semantics in `lean/` (core Lean only): three-valued logic, predicate evaluation with errors and short-circuiting, the row filter, constant folding, the batch bitmap evaluator, exact value comparison, LIKE, accumulators and the merge of parallel partial states, stable sort, top-N, the prefix sort and its IEEE-754 keys, and the bitmap kernels. Merging worker-local GROUP BY states in task order is proved equal to sequential grouping. A build-time audit checks that the 166 headline theorems use only Lean's standard axioms.
 - Add `tests/lean_differential.rs`, which runs random queries over random tables through the row, batch and parallel pipelines and requires each to return the answer of the model's reference interpreter, a `verified-model` CI job, and `scripts/verify.sh`. See [the verification guide](docs/verification.md).
+- Prove that the partitioned parallel GROUP BY merge restores the task-order merge (`groupAcc_chunks_partitioned`): merging each key partition's groups chunk by chunk, then walking the chunk states in task order and emitting each key at its first occurrence, gives the sequential grouping.
 
 ### Fixed
 
@@ -17,6 +18,15 @@
 - CASE `THEN`/`ELSE` branches accept any expression, including arithmetic and a nested CASE.
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
+
+### Performance
+
+- High-cardinality GROUP BY (recommendation 3 of the DuckDB comparison), measured step by step in [the report](docs/performance/2026-11-30-high-cardinality-groupby.md). Grouping 4.68 million JSONL rows by a unique key now takes 454 ms and 1,360 MiB peak RSS with default threads (was 1,137 ms and 2,936 MiB) and 2,065 ms and 772 MiB on one thread (was 2,934 ms and 1,497 MiB).
+  - Each group's key hash is computed once by the worker and stored; table entries are 8 bytes (hash half and group index), so resizes and merges never re-read or re-hash a key, and merging reserves room and probes once per group. All states hash with copies of one seeded hasher.
+  - Groups are stored flat (stored hashes, one byte arena of canonical key encodings, accumulators with a fixed stride), keeping each key once and decoding output values in `finish`. Groups whose first-row key values the encoding cannot reproduce (`-0.0`, NaN payloads, date-time offsets, composite values) keep those values, so output is unchanged.
+  - `approx_percentile`'s t-digest state is boxed, so every accumulator slot shrinks from 96 to 40 bytes.
+  - When every worker produces one state, the consumer merges 65,536 or more groups in parallel key partitions and builds each task's share of the output in parallel, in first-occurrence order; fewer groups or more tasks than workers keep the serial merge.
+  - Answers, first-occurrence order at every `--threads` setting, COUNT/SUM/AVG states (i64/f64 until output) and their NULL/MISSING policies, `--max-memory` charges, and error and cancellation behaviour are unchanged. Low-cardinality grouping is unchanged.
 
 ### Documentation
 
