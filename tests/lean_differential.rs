@@ -15,7 +15,8 @@
 //!   partial aggregation merged in task order).
 //!
 //! All three must return the model's answer: the same rows in the same order (or the same
-//! multiset where SQL leaves the order open), or an error when the model reports one.
+//! multiset where SQL leaves the order open), or, when the model reports an error, an error of
+//! the same kind (the CLI's message, mapped by `error_kind`).
 //!
 //! Build the model first:
 //!
@@ -848,6 +849,20 @@ fn same_multiset(model: &[Vec<M>], columns: &[String], actual: &[Json]) -> bool 
     (0..actual.len()).all(|a| augment(a, &edges, &mut vec![false; model.len()], &mut owner))
 }
 
+/// The model's name (`showError` in `lean/Main.lean`) for the error the CLI reported. A runtime
+/// error's diagnostic starts with `error: MESSAGE`, where MESSAGE is the Display text of the
+/// `ExpressionError` or `AggregateError` in `src/execution/types.rs`. Any other message, such
+/// as `Aggregate Error` or `Key Not Found`, has no model kind and never matches.
+fn error_kind(stderr: &str) -> Option<&'static str> {
+    match stderr.lines().next()?.strip_prefix("error: ")? {
+        "Type Mismatch" => Some("type-mismatch"),
+        "Invalid Arguments" => Some("invalid-arguments"),
+        "Numeric result exceeds the 32-bit integer range" => Some("numeric-overflow"),
+        "Invalid Type" => Some("invalid-type"),
+        _ => None,
+    }
+}
+
 /// One pipeline's result: rows, or the error message.
 fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
@@ -883,9 +898,37 @@ fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> 
     }
 }
 
+/// Run the model on a table and queries; the case file is written to `path`.
+fn model_answers(
+    model: &Path,
+    path: &Path,
+    rows: &[Vec<(&'static str, V)>],
+    queries: &[Query],
+    seed: u64,
+) -> Vec<Answer> {
+    let mut case = String::new();
+    for row in rows {
+        let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
+        writeln!(case, "(row {})", fields.join(" ")).unwrap();
+    }
+    for q in queries {
+        writeln!(case, "(query {})", q.model).unwrap();
+    }
+    std::fs::File::create(path).unwrap().write_all(case.as_bytes()).unwrap();
+    let output = Command::new(model).arg(path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "model failed on seed {seed}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
+    assert_eq!(answers.len(), queries.len(), "model answered every query");
+    answers
+}
+
 /// Generate one table and its queries, run everything, and return a description of every
-/// disagreement.
-fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
+/// disagreement and the number of tolerated batch/parallel errors of another failing row.
+fn scenario(model: &Path, seed: u64, queries: usize) -> (Vec<String>, usize) {
     let mut rng = Rng(seed);
     let dir = tempfile::Builder::new().prefix("logq-diff-").tempdir().unwrap();
     let rows = rng.below(40);
@@ -925,34 +968,37 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         let mut generator = Gen { rng: &mut rng };
         (0..queries).map(|_| generator.query()).collect()
     };
-    let mut case = String::new();
-    for row in &table {
-        let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
-        writeln!(case, "(row {})", fields.join(" ")).unwrap();
-    }
-    for q in &generated {
-        writeln!(case, "(query {})", q.model).unwrap();
-    }
-    let case_path = dir.path().join("case.txt");
-    std::fs::File::create(&case_path)
-        .unwrap()
-        .write_all(case.as_bytes())
-        .unwrap();
-    let output = Command::new(model).arg(&case_path).output().unwrap();
-    assert!(
-        output.status.success(),
-        "model failed on seed {seed}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
-    assert_eq!(answers.len(), generated.len(), "model answered every query");
+    let answers = model_answers(model, &dir.path().join("case.txt"), &table, &generated, seed);
+    // The model's answers on each row of the table alone, computed when first needed.
+    let mut single_rows: Option<Vec<Vec<Answer>>> = None;
+    let mut tolerated = 0;
 
     let mut failures = Vec::new();
-    for (q, answer) in generated.iter().zip(&answers) {
+    for (index, (q, answer)) in generated.iter().zip(&answers).enumerate() {
         for pipeline in ["row", "batch", "parallel"] {
             let actual = run_logq(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
-                (Answer::Error(_), Err(_)) => true,
+                (Answer::Error(kind), Err(stderr)) => match error_kind(stderr) {
+                    Some(reported) if reported == kind.as_str() => true,
+                    // Temporary, until batch and parallel report the first failing row's error
+                    // (docs/verification.md section 7): they may report the kind that the model
+                    // gives another row of the table on its own. The row pipeline must match.
+                    Some(reported) if pipeline != "row" => {
+                        let single = single_rows.get_or_insert_with(|| {
+                            let path = dir.path().join("case-row.txt");
+                            table
+                                .iter()
+                                .map(|row| model_answers(model, &path, std::slice::from_ref(row), &generated, seed))
+                                .collect()
+                        });
+                        let other_row = single
+                            .iter()
+                            .any(|answers| matches!(&answers[index], Answer::Error(k) if k.as_str() == reported));
+                        tolerated += usize::from(other_row);
+                        other_row
+                    }
+                    _ => false,
+                },
                 (Answer::Rows(columns, rows), Ok(json)) => match q.compare {
                     Compare::Exact => {
                         rows.len() == json.len() && rows.iter().zip(json).all(|(m, j)| same_row(m, columns, j))
@@ -963,8 +1009,16 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
             };
             if !agree {
                 let kept = dir.path().to_path_buf();
+                let rust = match &actual {
+                    Ok(rows) => format!("{rows:?}"),
+                    Err(stderr) => format!(
+                        "error ({}) {:?}",
+                        error_kind(stderr).unwrap_or("no model kind"),
+                        stderr.lines().next().unwrap_or_default()
+                    ),
+                };
                 failures.push(format!(
-                    "diverge: seed {seed}, pipeline {pipeline}\n  sql:   {}\n  model: {}\n  lean:  {}\n  rust:  {actual:?}\n  table: {}",
+                    "diverge: seed {seed}, pipeline {pipeline}\n  sql:   {}\n  model: {}\n  lean:  {}\n  rust:  {rust}\n  table: {}",
                     q.sql,
                     q.model,
                     answer.describe(),
@@ -977,7 +1031,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         // keep the inputs for inspection
         let _ = dir.keep();
     }
-    failures
+    (failures, tolerated)
 }
 
 #[test]
@@ -992,25 +1046,33 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as u64;
-    let failures: Vec<String> = std::thread::scope(|scope| {
+    let (failures, tolerated): (Vec<String>, usize) = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|w| {
                 let model = &model;
                 scope.spawn(move || {
-                    let mut failures = Vec::new();
+                    let (mut failures, mut tolerated) = (Vec::new(), 0);
                     let mut seed = first + w;
                     while seed < first + scenarios {
-                        failures.extend(scenario(model, seed, 12));
+                        let (found, other_row) = scenario(model, seed, 12);
+                        failures.extend(found);
+                        tolerated += other_row;
                         seed += workers;
                     }
-                    failures
+                    (failures, tolerated)
                 })
             })
             .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        handles.into_iter().map(|h| h.join().unwrap()).fold(
+            (Vec::new(), 0),
+            |(mut failures, tolerated), (found, other_row)| {
+                failures.extend(found);
+                (failures, tolerated + other_row)
+            },
+        )
     });
     eprintln!(
-        "lean differential: {scenarios} tables, {} queries, 3 pipelines each, {} divergences",
+        "lean differential: {scenarios} tables, {} queries, 3 pipelines each, {} divergences; {tolerated} batch/parallel errors of another failing row tolerated (docs/verification.md section 7)",
         scenarios * 12,
         failures.len()
     );
