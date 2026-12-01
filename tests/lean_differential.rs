@@ -18,7 +18,11 @@
 //! multiset where SQL leaves the order open, as for GROUP BY without ORDER BY), or an error when
 //! the model reports one. DISTINCT keeps the first occurrence of each row in input order on
 //! every pipeline, so its results are compared in order; each table also gets four DISTINCT
-//! queries over mostly plain columns, which the parallel pipeline groups in its scan workers.
+//! queries over mostly plain columns, which the parallel pipeline groups in its scan workers,
+//! and four `ORDER BY … LIMIT k` queries over duplicate-heavy keys, which the parallel pipeline
+//! answers with a bounded top-N heap per scan task (`topN_merge` in `lean/Logq/Sort.lean`).
+//! The top-N queries additionally run with two and eight threads, so the `(task, row)`
+//! tie-break is checked across task-to-worker assignments.
 //!
 //! Build the model first:
 //!
@@ -29,7 +33,7 @@
 //!
 //! If the executable is missing, the test is skipped (it passes with a notice) unless
 //! `LOGQ_REQUIRE_LEAN_MODEL=1` is set. `LOGQ_LEAN_MODEL` may point to the executable,
-//! `LOGQ_DIFF_SCENARIOS` sets the number of random tables (default 48, sixteen queries each)
+//! `LOGQ_DIFF_SCENARIOS` sets the number of random tables (default 48, twenty queries each)
 //! and `LOGQ_DIFF_SEED` the first seed.
 
 use serde_json::Value as Json;
@@ -651,6 +655,94 @@ impl Gen<'_> {
         }
     }
 
+    /// `ORDER BY … LIMIT k` over duplicate-heavy keys: the shape whose parallel pipeline keeps
+    /// a bounded top-N heap per scan task and merges at most `k` candidates per task on the
+    /// consumer. The order keys are a nonempty prefix of the output columns, so ties are
+    /// common and must be broken by input order exactly (`topN_merge`); `k` includes `0` and
+    /// values above the table size.
+    fn topn_query(&mut self) -> Query {
+        if self.rng.chance(30) {
+            return self.aggregate_topn_query();
+        }
+        let columns: Vec<(String, E)> = (0..1 + self.rng.below(3))
+            .map(|i| {
+                let e = if self.rng.chance(75) {
+                    self.column()
+                } else {
+                    self.expr(1)
+                };
+                (format!("c{i}"), e)
+            })
+            .collect();
+        let filter = self.rng.chance(40).then(|| self.cond(1));
+        let keys = 1 + self.rng.below(columns.len());
+        let order: Vec<_> = columns
+            .iter()
+            .take(keys)
+            .map(|(c, _)| (c.clone(), self.rng.chance(50)))
+            .collect();
+        let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 4, 5, 7, 50]));
+        self.scan_sql(false, &columns, &filter, &order, limit)
+    }
+
+    /// GROUP BY whose output is ordered by an aggregate with a LIMIT: the parallel pipeline
+    /// prunes each merged output batch to its top `k` before the consumer's heap. The order
+    /// covers every output column — aggregates first, so the leading key has heavy ties — and
+    /// not a subset, because the row pipeline emits groups in hash order: under a subset
+    /// order, ties at the LIMIT cut would make even `--threads 1` output nondeterministic.
+    fn aggregate_topn_query(&mut self) -> Query {
+        let keys: Vec<&'static str> = if self.rng.chance(50) { vec!["k"] } else { vec!["k", "b"] };
+        let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(2))
+            .map(|i| {
+                let func = self.rng.pick(&["countstar", "count", "sum", "avg", "min", "max"]);
+                let arg = (func != "countstar").then(|| E::Col(self.rng.pick(&["x", "y", "k", "s", "b"])));
+                (format!("a{i}"), Agg { func, arg })
+            })
+            .collect();
+        let filter = self.rng.chance(40).then(|| self.cond(1));
+        let mut columns: Vec<String> = Vec::new();
+        // Aggregate outputs first: ordering by a COUNT of few distinct values leaves ties.
+        columns.extend(aggs.iter().map(|(name, _)| name.clone()));
+        columns.extend(keys.iter().map(|k| (*k).to_string()));
+        let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
+        let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 5, 50]));
+        let rng = &mut *self.rng;
+        let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        for (name, agg) in &aggs {
+            let call = match (&agg.arg, agg.func) {
+                (None, _) => "count(*)".to_string(),
+                (Some(e), func) => format!("{func}({})", e.sql(rng)),
+            };
+            items.push(format!("{call} as {name}"));
+        }
+        let mut sql = format!("select {} from it", items.join(", "));
+        if let Some(c) = &filter {
+            write!(sql, " where {}", c.sql(rng)).unwrap();
+        }
+        write!(sql, " group by {}", keys.join(", ")).unwrap();
+        push_order_limit(&mut sql, &order, limit);
+        let aggs_model: Vec<_> = aggs
+            .iter()
+            .map(|(name, agg)| match &agg.arg {
+                None => format!("({name} countstar)"),
+                Some(e) => format!("({name} {} {})", agg.func, e.model()),
+            })
+            .collect();
+        let model = format!(
+            "(agg (keys {}) (aggs {}) {} {} {})",
+            keys.join(" "),
+            aggs_model.join(" "),
+            where_model(&filter),
+            order_model(&order),
+            limit_model(limit)
+        );
+        Query {
+            sql,
+            model,
+            compare: Compare::Exact,
+        }
+    }
+
     fn aggregate_query(&mut self) -> Query {
         let keys: Vec<&'static str> = match self.rng.below(4) {
             0 => Vec::new(),
@@ -906,10 +998,15 @@ fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> 
             command.stdin(Stdio::null());
         }
         _ => {
+            let threads = match pipeline.strip_prefix("parallel") {
+                Some("") => "4",
+                Some(threads) => threads,
+                None => panic!("unknown pipeline {pipeline}"),
+            };
             let shards: Vec<String> = (0..3)
                 .map(|i| dir.join(format!("part-{i}.jsonl")).display().to_string())
                 .collect();
-            command.args(["--threads", "4", "--table"]);
+            command.args(["--threads", threads, "--table"]);
             command.arg(format!("it:jsonl={}", shards.join(",")));
             command.stdin(Stdio::null());
         }
@@ -927,6 +1024,9 @@ fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> 
 
 /// DISTINCT queries per table, in addition to the general ones.
 const DISTINCT_QUERIES: usize = 4;
+
+/// `ORDER BY … LIMIT` queries per table; these also run at two and eight threads.
+const TOPN_QUERIES: usize = 4;
 
 /// Generate one table and its queries, run everything, and return a description of every
 /// disagreement.
@@ -971,6 +1071,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         let mut generated: Vec<Query> = (0..queries).map(|_| generator.query()).collect();
         // Drawn after the others, so that the queries above stay those of earlier versions.
         generated.extend((0..DISTINCT_QUERIES).map(|_| generator.distinct_query()));
+        generated.extend((0..TOPN_QUERIES).map(|_| generator.topn_query()));
         generated
     };
     let mut case = String::new();
@@ -996,8 +1097,12 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
     assert_eq!(answers.len(), generated.len(), "model answered every query");
 
     let mut failures = Vec::new();
-    for (q, answer) in generated.iter().zip(&answers) {
-        for pipeline in ["row", "batch", "parallel"] {
+    for (index, (q, answer)) in generated.iter().zip(&answers).enumerate() {
+        let mut pipelines = vec!["row", "batch", "parallel"];
+        if index >= queries + DISTINCT_QUERIES {
+            pipelines.extend(["parallel2", "parallel8"]);
+        }
+        for pipeline in pipelines {
             let actual = run_logq(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
                 (Answer::Error(_), Err(_)) => true,
@@ -1058,8 +1163,8 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     eprintln!(
-        "lean differential: {scenarios} tables, {} queries, 3 pipelines each, {} divergences",
-        scenarios * (12 + DISTINCT_QUERIES as u64),
+        "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), {} divergences",
+        scenarios * (12 + (DISTINCT_QUERIES + TOPN_QUERIES) as u64),
         failures.len()
     );
     assert!(
