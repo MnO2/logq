@@ -757,7 +757,7 @@ fn merge_partition(
 /// Run `run(index, job)` for every job on up to `threads` scoped threads, taking jobs in
 /// order. The results in job order; or, if a job fails, the error of the first job that
 /// failed, after the jobs already running have finished.
-fn run_parallel<J: Send, T: Send>(
+pub(crate) fn run_parallel<J: Send, T: Send>(
     threads: usize,
     jobs: Vec<J>,
     run: impl Fn(usize, J) -> StreamResult<T> + Sync,

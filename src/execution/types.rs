@@ -804,14 +804,23 @@ struct BatchOptions<'a> {
     memory: &'a crate::execution::memory::MemoryTracker,
 }
 
-/// What the scan workers group by before their states are merged in task order.
+/// What the scan workers reduce their rows to before the consumer merges in task order.
 #[derive(Clone, Copy)]
 enum ParallelGrouping<'a> {
     /// GROUP BY these keys with mergeable aggregates.
     Aggregate(&'a [PathExpr], &'a [NamedAggregate]),
     /// SELECT DISTINCT: every projected column is a key, and there are no aggregates.
     Distinct,
+    /// `ORDER BY … LIMIT k` directly above the scan: each task keeps a bounded top-N heap
+    /// and sends at most `k` candidate rows, in the task's own stable order.
+    TopN(&'a [PathExpr], &'a [Ordering], usize),
 }
+
+/// `ORDER BY … LIMIT k` runs per-task bounded heaps only up to this `k`. Each in-flight task
+/// retains up to `k` rows (plus the queued candidate batches), so a huge LIMIT would multiply
+/// retained rows by the worker count where the single consumer heap retains `k` in all; above
+/// the cap the consumer-side heap alone runs, as before.
+const PARALLEL_TOP_N_MAX_LIMIT: usize = 16_384;
 
 impl Node {
     pub fn execution_pipeline(&self) -> ExecutionPipeline {
@@ -1241,7 +1250,77 @@ impl Node {
             registry,
             required_fields,
             options,
+            None,
         )
+    }
+
+    /// `ORDER BY … LIMIT k`: keep a bounded heap of `k` candidates per parallel task instead
+    /// of sending every row to the consumer. Over an eligible scan, each task's heap runs in
+    /// the worker and sends at most `k` rows; over an eligible parallel GROUP BY, each merged
+    /// output batch is pruned to its local top `k` in parallel (the groups exist only after
+    /// the merge). Either way the consumer's own bounded heap merges the candidates in task
+    /// order, which returns exactly the sequential plan's rows at every `--threads` setting,
+    /// duplicate sort keys included (`topN_merge` and `topN_flatten` in
+    /// `lean/Logq/Sort.lean`): candidates leave each task in the task's stable order, tasks
+    /// arrive in input order, so the consumer's arrival ordinal breaks ties exactly like the
+    /// `(task index, row index in task)` pair — the input order. Errors surface as on the
+    /// sequential path: ORDER BY never pushes the limit into the scan, so every task still
+    /// reads its whole range, a heap rejects a row only after its keys were read, and a scan
+    /// or memory error cancels the query through the same task-ordered channels as today.
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_parallel_top_n(
+        sort_columns: &[PathExpr],
+        orderings: &[Ordering],
+        row_limit: Option<usize>,
+        source: &Node,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        required_fields: &[usize],
+        options: BatchOptions<'_>,
+    ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+        let limit = row_limit?;
+        if options.threads <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
+            return None;
+        }
+        let candidates = match source {
+            Node::GroupBy(keys, aggregates, group_source) if !keys.is_empty() => {
+                let materialized = Self::materialized_aggregate_inputs(aggregates, group_source, variables);
+                Self::try_build_parallel_grouping(
+                    ParallelGrouping::Aggregate(keys, &materialized),
+                    group_source,
+                    variables,
+                    registry,
+                    required_fields,
+                    options,
+                    Some(parallel::TopNPruneSpec {
+                        sort_columns: sort_columns.to_vec(),
+                        orderings: orderings.to_vec(),
+                        limit,
+                    }),
+                )
+            }
+            source => Self::try_build_parallel_grouping(
+                ParallelGrouping::TopN(sort_columns, orderings, limit),
+                source,
+                variables,
+                registry,
+                required_fields,
+                options,
+                None,
+            ),
+        }?;
+        let candidates = match candidates {
+            Ok(stream) => stream,
+            Err(error) => return Some(Err(error)),
+        };
+        let consumer = crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
+            candidates,
+            sort_columns.to_vec(),
+            orderings.to_vec(),
+            limit,
+        )
+        .with_memory_tracker(options.memory.clone());
+        Some(Ok(Box::new(consumer) as Box<dyn BatchStream>))
     }
 
     /// `SELECT DISTINCT` as grouping by every projected column, with no aggregates (DuckDB
@@ -1262,9 +1341,11 @@ impl Node {
             registry,
             required_fields,
             options,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_build_parallel_grouping(
         grouping: ParallelGrouping<'_>,
         source: &Node,
@@ -1272,6 +1353,7 @@ impl Node {
         registry: &Arc<FunctionRegistry>,
         required_fields: &[usize],
         options: BatchOptions<'_>,
+        prune: Option<parallel::TopNPruneSpec>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         let BatchOptions {
             threads,
@@ -1361,6 +1443,11 @@ impl Node {
                 if memory.limit().is_some() {
                     return None;
                 }
+                // The gzip pipeline only merges aggregate states; a single gzip file's
+                // top-N keeps today's consumer-side heap.
+                if matches!(grouping, ParallelGrouping::TopN(..)) {
+                    return None;
+                }
                 Ok(ParallelInput::Gzip(path.clone()))
             } else {
                 let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) else {
@@ -1417,19 +1504,6 @@ impl Node {
             types: vec![ColumnType::Mixed; mapped_names.len()],
             names: mapped_names,
         };
-        let (keys, aggregates) = match grouping {
-            ParallelGrouping::Aggregate(keys, aggregates) => (keys.to_vec(), aggregates.to_vec()),
-            // Every column of the worker projection, which keeps the last of repeated output
-            // names as the streaming operator's input batches do.
-            ParallelGrouping::Distinct => (
-                mapped_schema
-                    .names
-                    .iter()
-                    .map(|name| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
-                    .collect(),
-                Vec::new(),
-            ),
-        };
         let named_list = named_list.clone();
         let scope = variables.clone();
         let functions = registry.clone();
@@ -1454,27 +1528,72 @@ impl Node {
                 Box::new(BatchProjectOperator::with_projection(child, projection.clone()).with_scope(scope.clone()))
             }
         };
-        let stream: Box<dyn BatchStream> = match scan {
-            ParallelInput::Scan(scan) => Box::new(scan.map_workers(mapped_schema, wrapper).into_aggregate(
-                keys,
-                aggregates,
-                variables.clone(),
-                registry.clone(),
-                memory.clone(),
-            )),
-            ParallelInput::Gzip(path) => Box::new(
-                parallel::gzip_probe::GzipAggregateStream::new(
-                    path,
-                    threads - 1,
-                    json_fields?.clone(),
-                    keys,
-                    aggregates,
-                    variables.clone(),
-                    registry.clone(),
-                    memory.clone(),
-                )
-                .map_workers(wrapper),
-            ),
+        let stream: Box<dyn BatchStream> = match grouping {
+            ParallelGrouping::TopN(sort_columns, orderings, limit) => {
+                let ParallelInput::Scan(scan) = scan else {
+                    unreachable!("a gzip top-N scan returned above");
+                };
+                let sort_columns = sort_columns.to_vec();
+                let orderings = orderings.to_vec();
+                let task_memory = memory.clone();
+                let task_wrapper = move |child: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
+                    Box::new(
+                        crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
+                            wrapper(child),
+                            sort_columns.clone(),
+                            orderings.clone(),
+                            limit,
+                        )
+                        .with_memory_tracker(task_memory.clone()),
+                    )
+                };
+                Box::new(scan.into_worker_ranges().map_workers(mapped_schema, task_wrapper))
+            }
+            grouping => {
+                let (keys, aggregates) = match grouping {
+                    ParallelGrouping::Aggregate(keys, aggregates) => (keys.to_vec(), aggregates.to_vec()),
+                    // Every column of the worker projection, which keeps the last of repeated
+                    // output names as the streaming operator's input batches do.
+                    ParallelGrouping::Distinct => (
+                        mapped_schema
+                            .names
+                            .iter()
+                            .map(|name| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
+                            .collect(),
+                        Vec::new(),
+                    ),
+                    ParallelGrouping::TopN(..) => unreachable!("handled above"),
+                };
+                match scan {
+                    ParallelInput::Scan(scan) => {
+                        let stream = scan.map_workers(mapped_schema, wrapper).into_aggregate(
+                            keys,
+                            aggregates,
+                            variables.clone(),
+                            registry.clone(),
+                            memory.clone(),
+                        );
+                        let stream = match prune {
+                            Some(spec) => stream.with_top_n_prune(spec),
+                            None => stream,
+                        };
+                        Box::new(stream)
+                    }
+                    ParallelInput::Gzip(path) => Box::new(
+                        parallel::gzip_probe::GzipAggregateStream::new(
+                            path,
+                            threads - 1,
+                            json_fields?.clone(),
+                            keys,
+                            aggregates,
+                            variables.clone(),
+                            registry.clone(),
+                            memory.clone(),
+                        )
+                        .map_workers(wrapper),
+                    ),
+                }
+            }
         };
         Some(Ok(stream))
     }
@@ -2040,6 +2159,18 @@ impl Node {
                 }
             }
             Node::OrderBy(sort_columns, orderings, source) => {
+                if let Some(result) = Self::try_build_parallel_top_n(
+                    sort_columns,
+                    orderings,
+                    row_limit,
+                    source,
+                    variables,
+                    registry,
+                    required_fields,
+                    options,
+                ) {
+                    return Some(result);
+                }
                 match source.try_get_batch_limited(
                     variables,
                     registry,
@@ -4131,6 +4262,100 @@ mod tests {
             let input = Node::Map(named, source.clone());
             assert!(Node::try_build_parallel_distinct(&input, &Variables::new(), &registry, &[], options(4)).is_none());
         }
+    }
+
+    #[test]
+    fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
+        let directory = tempfile::tempdir().unwrap();
+        let (input, registry, _threads) = recorded_distinct_input(distinct_shards(directory.path(), false));
+        let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
+        let memory = crate::execution::memory::MemoryTracker::default();
+        let options = |threads| BatchOptions {
+            threads,
+            json_fields: Some(&fields),
+            memory: &memory,
+        };
+        let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+        let keys = vec![path("g"), path("x")];
+        let orderings = vec![Ordering::Asc, Ordering::Desc];
+        let top_n = |row_limit, options| {
+            Node::try_build_parallel_top_n(
+                &keys,
+                &orderings,
+                row_limit,
+                &input,
+                &Variables::new(),
+                &registry,
+                &[],
+                options,
+            )
+        };
+        assert!(top_n(Some(6), options(4)).is_some());
+        assert!(top_n(Some(PARALLEL_TOP_N_MAX_LIMIT), options(4)).is_some());
+        assert!(top_n(Some(6), options(1)).is_none(), "one thread keeps the plain plan");
+        assert!(
+            top_n(None, options(4)).is_none(),
+            "ORDER BY without LIMIT reads everything"
+        );
+        assert!(top_n(Some(0), options(4)).is_none(), "LIMIT 0 returns before scanning");
+        assert!(
+            top_n(Some(PARALLEL_TOP_N_MAX_LIMIT + 1), options(4)).is_none(),
+            "a huge LIMIT keeps the single consumer heap"
+        );
+        // A GROUP BY source routes too: the merged output batches are pruned instead.
+        let group = Node::GroupBy(
+            vec![path("g")],
+            vec![NamedAggregate::new(
+                Aggregate::Count(CountAggregate::new(), Named::Star),
+                Some("n".into()),
+            )],
+            Box::new(input.clone()),
+        );
+        let group_keys = vec![path("n")];
+        let group_orderings = vec![Ordering::Desc];
+        let group_top_n = |row_limit, options| {
+            Node::try_build_parallel_top_n(
+                &group_keys,
+                &group_orderings,
+                row_limit,
+                &group,
+                &Variables::new(),
+                &registry,
+                &[],
+                options,
+            )
+        };
+        assert!(group_top_n(Some(3), options(4)).is_some());
+        assert!(group_top_n(Some(3), options(1)).is_none());
+        assert!(group_top_n(None, options(4)).is_none());
+    }
+
+    #[test]
+    fn parallel_top_n_runs_task_heaps_in_the_scan_workers_and_keeps_the_sequential_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let (input, registry, threads) = recorded_distinct_input(distinct_shards(directory.path(), false));
+        let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+        let query = Node::Limit(
+            6,
+            Box::new(Node::OrderBy(
+                vec![path("g"), path("x")],
+                vec![Ordering::Asc, Ordering::Desc],
+                Box::new(input),
+            )),
+        );
+        let mut sequential = query.get(Variables::new(), registry.clone(), 1).unwrap();
+        let expected = distinct_rows(sequential.as_mut());
+        assert_eq!(expected.len(), 6);
+        threads.lock().unwrap().clear();
+        for workers in [2, 4, 8] {
+            let mut stream = query.get(Variables::new(), registry.clone(), workers).unwrap();
+            assert_eq!(distinct_rows(stream.as_mut()), expected, "{workers} workers");
+        }
+        let threads = threads.lock().unwrap();
+        assert!(
+            threads.iter().any(|name| name.starts_with("logq-scan-")),
+            "the projection under the per-task heaps runs in the scan workers: {threads:?}"
+        );
     }
 
     fn test_registry() -> Arc<FunctionRegistry> {

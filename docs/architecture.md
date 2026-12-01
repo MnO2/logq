@@ -156,7 +156,7 @@ the original evaluation path.
 | Approximate aggregates | Sketch state per group |
 | DISTINCT | Seen row keys (encoded); with worker-local DISTINCT, one key set per worker until merged |
 | ORDER BY without LIMIT | Complete sortable result |
-| ORDER BY with LIMIT k | At most k candidate rows in a bounded heap |
+| ORDER BY with LIMIT k | At most k candidate rows in a bounded heap; on an eligible parallel scan (k ≤ 16,384), one such heap per worker plus the consumer's merge heap |
 | Cross/outer/hash joins | Materialized join inputs and optional hash state |
 | UNION ALL | Left stream followed by right stream |
 | UNION DISTINCT | Concatenated stream plus deduplication state |
@@ -206,6 +206,17 @@ streaming DISTINCT operator emits (`dedup_chunks` in
 operator, so input after the requested rows stays unread. With `--max-memory`,
 DISTINCT also keeps the streaming operator: each worker would retain its own copy
 of a key that occurs in several chunks.
+
+Eligible `ORDER BY … LIMIT k` plans (k ≤ 16,384) run one bounded top-N heap per
+worker over the projected rows — each worker scans one contiguous range, or one
+shard per task — and send only the candidates, in the worker's stable order; the
+consumer's own heap merges at most k rows per task, in task order, which returns
+exactly the sequential rows at every thread setting, duplicate keys included
+(`topN_flatten` in [verification](verification.md)). When the same plan shape
+sits above an eligible parallel GROUP BY, the merged output batches are instead
+each pruned to their local top k in parallel before the consumer's heap. Larger
+LIMITs keep the single consumer heap: per-worker heaps would multiply retained
+rows by the worker count.
 
 A single gzip JSONL file can use one decoder thread and the remaining
 thread budget for parsers on eligible full-aggregation plans; compressed input

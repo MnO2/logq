@@ -40,12 +40,12 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Run a query; `table` is the source after `it:<format>=`, or `None` for stdin.
-fn logq(table: Option<&str>, stdin: Option<&Path>, sql: &str, args: &[&str]) -> Output {
+fn logq(format: &str, table: Option<&str>, stdin: Option<&Path>, sql: &str, args: &[&str]) -> Output {
     let source = table.unwrap_or("stdin");
     let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
     command
         .args(["query", "--output", "ndjson", "--table"])
-        .arg(format!("it:jsonl={source}"))
+        .arg(format!("it:{format}={source}"))
         .args(args)
         .arg(sql);
     match stdin {
@@ -120,7 +120,7 @@ fn assert_same_as(reference: &[String], layouts: &Layouts, sql: &str) {
     ] {
         for &threads in settings {
             let actual = rows(
-                &logq(Some(table), None, sql, &["--threads", threads]),
+                &logq("jsonl", Some(table), None, sql, &["--threads", threads]),
                 &format!("{sql} ({name}, {threads} threads)"),
             );
             assert_eq!(
@@ -133,7 +133,7 @@ fn assert_same_as(reference: &[String], layouts: &Layouts, sql: &str) {
 
 /// Layouts and thread settings that must agree with the stdin row pipeline.
 fn assert_same_everywhere(layouts: &Layouts, sql: &str) -> Vec<String> {
-    let reference = rows(&logq(None, Some(&layouts.plain), sql, &[]), sql);
+    let reference = rows(&logq("jsonl", None, Some(&layouts.plain), sql, &[]), sql);
     assert_same_as(&reference, layouts, sql);
     reference
 }
@@ -239,7 +239,10 @@ fn group_by_top_n_matches_one_thread_at_every_thread_count() {
         "select id, min(n) as m from it group by id order by m asc limit 6",
         "select k, count(*) as c from it group by k order by c asc limit 0",
     ] {
-        let reference = rows(&logq(Some(plain.as_str()), None, sql, &["--threads", "1"]), sql);
+        let reference = rows(
+            &logq("jsonl", Some(plain.as_str()), None, sql, &["--threads", "1"]),
+            sql,
+        );
         assert_same_as(&reference, &layouts, sql);
     }
 }
@@ -254,6 +257,7 @@ fn top_n_memory_budget_fails_and_succeeds_alike() {
     // A generous budget returns the same rows at every thread count.
     let reference = rows(
         &logq(
+            "jsonl",
             Some(plain.as_str()),
             None,
             sql,
@@ -264,6 +268,7 @@ fn top_n_memory_budget_fails_and_succeeds_alike() {
     for threads in ["2", "4", "0"] {
         let actual = rows(
             &logq(
+                "jsonl",
                 Some(plain.as_str()),
                 None,
                 sql,
@@ -279,6 +284,7 @@ fn top_n_memory_budget_fails_and_succeeds_alike() {
     let mut failures = Vec::new();
     for threads in ["1", "4"] {
         let output = logq(
+            "jsonl",
             Some(plain.as_str()),
             None,
             sql,
@@ -300,6 +306,64 @@ fn top_n_memory_budget_fails_and_succeeds_alike() {
         "budget error names the memory budget: {}",
         failures[0].1
     );
+}
+
+#[test]
+fn elb_top_n_matches_one_thread_on_the_typed_parallel_scan() {
+    // The typed-format route parses ELB columns into typed batches; the per-worker heaps and
+    // the consumer merge must return the stdin row pipeline's rows. The status code ties on
+    // five values, and the processing time rises in long ramps, so most rows of a ramp beat a
+    // task-local heap — the worker-range split keeps that cheap.
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut i = 0u64;
+    while bytes < PARALLEL_BYTES {
+        let status = [200, 301, 404, 500, 503][(i % 5) as usize];
+        let line = format!(
+            "2026-07-11T{:02}:{:02}:{:02}.{:06}Z elb-test 192.0.2.{}:{} 10.0.{}.{}:80 \
+             0.0001 {} 0.0002 {status} {status} 0 {} \
+             \"GET https://example.test/p{} HTTP/1.1\" \"logq-test-agent\" \
+             ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2\n",
+            (i / 3600) % 24,
+            (i / 60) % 60,
+            i % 60,
+            i % 1_000_000,
+            i % 250 + 1,
+            10_000 + i % 50_000,
+            i % 16,
+            i % 250 + 1,
+            ((i * 17) % 50_000) as f64 / 10_000.0,
+            i % 9_973,
+            i % 97,
+        );
+        bytes += line.len();
+        lines.push(line);
+        i += 1;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("table.log");
+    std::fs::write(&plain, lines.concat()).unwrap();
+    assert!(std::fs::metadata(&plain).unwrap().len() >= 16 * 1024 * 1024);
+    let table = plain.display().to_string();
+    for sql in [
+        "select elb_status_code, sent_bytes from it order by elb_status_code asc, sent_bytes desc limit 7",
+        "select backend_processing_time, elb_status_code from it order by backend_processing_time desc limit 6",
+        "select elb_status_code, backend_processing_time from it \
+         where elb_status_code in ('500', '503') order by backend_processing_time asc limit 5",
+    ] {
+        let reference = rows(&logq("elb", None, Some(&plain), sql, &[]), sql);
+        assert!(!reference.is_empty(), "{sql} returned rows");
+        for threads in ["1", "2", "4", "0"] {
+            let actual = rows(
+                &logq("elb", Some(table.as_str()), None, sql, &["--threads", threads]),
+                &format!("{sql} (elb, {threads} threads)"),
+            );
+            assert_eq!(
+                actual, reference,
+                "{sql}: elb with --threads {threads} differs from the row pipeline"
+            );
+        }
+    }
 }
 
 #[test]
@@ -329,7 +393,7 @@ fn top_n_surfaces_input_errors_like_one_thread() {
         for (name, table) in [("plain", broken.as_str()), ("shards", bad_shards.as_str())] {
             let mut failures = Vec::new();
             for threads in ["1", "4"] {
-                let output = logq(Some(table), None, sql, &["--threads", threads]);
+                let output = logq("jsonl", Some(table), None, sql, &["--threads", threads]);
                 assert!(
                     !output.status.success(),
                     "{sql} ({name}): malformed input must fail at --threads {threads}"

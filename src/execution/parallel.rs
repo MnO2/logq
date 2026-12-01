@@ -11,7 +11,7 @@ use crate::common::types::Value;
 use crate::common::types::Variables;
 use crate::execution::batch::*;
 use crate::execution::batch_groupby::{
-    BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, output_names,
+    BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, output_names, run_parallel,
 };
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::field_analysis::JsonProjection;
@@ -691,6 +691,25 @@ impl ParallelBatchStream {
         self
     }
 
+    /// Scan one contiguous range per worker (the aggregate split) instead of many small
+    /// tasks, so a worker-local operator — a bounded top-N heap — warms up once per worker
+    /// and not once per 256 KiB task: over gradually increasing sort keys, every small task
+    /// would otherwise re-admit most of its rows. Inputs whose tasks are their natural parts
+    /// (one per shard) are unchanged.
+    pub(crate) fn into_worker_ranges(mut self) -> Self {
+        assert!(
+            self.workers.borrow().is_empty(),
+            "the task split must be chosen before scanning"
+        );
+        if let Some(pending) = self.pending.get_mut() {
+            if let Some(factory) = pending.make_aggregate_stream.take() {
+                pending.make_stream = factory;
+                pending.tasks = pending.count;
+            }
+        }
+        self
+    }
+
     /// Install worker-local filter/projection operators before the first pull.
     pub(crate) fn map_workers<F>(mut self, output_schema: BatchSchema, wrapper: F) -> Self
     where
@@ -765,6 +784,7 @@ impl ParallelBatchStream {
             collect,
             threads,
             parallel_merge_min_groups: PARALLEL_MERGE_MIN_GROUPS,
+            top_n_prune: None,
         }
     }
 
@@ -972,6 +992,14 @@ impl Drop for ParallelBatchStream {
     }
 }
 
+/// With an `ORDER BY … LIMIT` consumer directly above, prune each merged GROUP BY output
+/// batch to the first `limit` rows of the batch's own stable sort, in parallel.
+pub(crate) struct TopNPruneSpec {
+    pub(crate) sort_columns: Vec<PathExpr>,
+    pub(crate) orderings: Vec<crate::execution::types::Ordering>,
+    pub(crate) limit: usize,
+}
+
 /// Worker-local aggregation sends mergeable states, preserving SUM/AVG f64
 /// accumulators until the final result is produced on the consumer thread.
 ///
@@ -990,6 +1018,7 @@ pub(crate) struct ParallelAggregateStream {
     collect: bool,
     threads: usize,
     parallel_merge_min_groups: usize,
+    top_n_prune: Option<TopNPruneSpec>,
 }
 
 impl ParallelAggregateStream {
@@ -997,6 +1026,57 @@ impl ParallelAggregateStream {
     pub(crate) fn with_parallel_merge_min_groups(mut self, groups: usize) -> Self {
         self.parallel_merge_min_groups = groups;
         self
+    }
+
+    pub(crate) fn with_top_n_prune(mut self, spec: TopNPruneSpec) -> Self {
+        self.top_n_prune = Some(spec);
+        self
+    }
+
+    /// Replace each merged output batch by the first `limit` rows of the batch's own stable
+    /// sort, in parallel. The batches stay in task order and a pruned batch keeps tied rows
+    /// in batch order, so the `ORDER BY … LIMIT` consumer's bounded heap over the pruned
+    /// batches returns exactly the rows of the sequential plan (`topN_flatten` in
+    /// `lean/Logq/Sort.lean`). A batch at most `limit` long passes through unsorted, which
+    /// the consumer's heap accepts just the same.
+    fn prune_top_n(
+        &self,
+        batches: Vec<(ColumnBatch, MemoryReservation)>,
+    ) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
+        let Some(spec) = &self.top_n_prune else {
+            return Ok(batches);
+        };
+        if batches.len() <= 1 {
+            return Ok(batches);
+        }
+        let memory = self.scan.memory.clone();
+        let schema = self.schema.clone();
+        let pruned = run_parallel(self.threads, batches, |_, (batch, reservation)| {
+            if batch.len <= spec.limit {
+                return Ok(vec![(batch, reservation)]);
+            }
+            let mut operator = crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
+                Box::new(PrecomputedBatchStream::new(vec![batch], schema.clone())),
+                spec.sort_columns.clone(),
+                spec.orderings.clone(),
+                spec.limit,
+            )
+            .with_memory_tracker(memory.clone());
+            let mut kept = Vec::new();
+            while let Some(output) = operator.next_batch()? {
+                let mut charge = MemoryReservation::new(memory.clone());
+                if charge.is_enabled() {
+                    charge.add(estimate_batch(&output))?;
+                }
+                kept.push((output, charge));
+            }
+            // The input batch's charge and the operator's own are held until here, so the
+            // pruned output is never retained uncharged.
+            drop(operator);
+            drop(reservation);
+            Ok(kept)
+        })?;
+        Ok(pruned.into_iter().flatten().collect())
     }
 
     fn consume(&mut self) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
@@ -1055,7 +1135,8 @@ impl ParallelAggregateStream {
                 .consume_partial()?,
             );
         }
-        PartialAggregateState::finish_merged(states, self.threads, self.parallel_merge_min_groups)
+        let batches = PartialAggregateState::finish_merged(states, self.threads, self.parallel_merge_min_groups)?;
+        self.prune_top_n(batches)
     }
 }
 
@@ -2337,6 +2418,91 @@ mod streaming_tests {
             )
             .with_parallel_merge_min_groups(0);
         assert_eq!(rows(&mut grouped), expected);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn top_n_prune_keeps_the_rows_of_the_sequential_sort_and_releases_its_charges() {
+        use crate::execution::types::{Aggregate, Expression, Named, NamedAggregate, Ordering};
+        use crate::syntax::ast::{PathExpr, PathSegment};
+        let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+        let aggregates = || {
+            vec![NamedAggregate::new(
+                Aggregate::Sum(
+                    SumAggregate::new(),
+                    Named::Expression(Expression::Variable(path("x")), None),
+                ),
+                Some("s".into()),
+            )]
+        };
+        // Mostly distinct keys with recurring hot keys, and heavy ties on the sort key `s`.
+        let data: String = (0..20_000)
+            .map(|i| {
+                let key = if i % 7 == 0 {
+                    format!("\"hot-{}\"", i % 5)
+                } else {
+                    format!("\"k-{}\"", (i * 7919) % 20_000)
+                };
+                format!("{{\"g\":{key},\"x\":{}}}\n", i % 5)
+            })
+            .collect();
+        let sort_columns = vec![path("s"), path("g")];
+        let orderings = vec![Ordering::Desc, Ordering::Asc];
+        let top = |child: Box<dyn BatchStream>, memory: &MemoryTracker| {
+            crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
+                child,
+                sort_columns.clone(),
+                orderings.clone(),
+                9,
+            )
+            .with_memory_tracker(memory.clone())
+        };
+        let rows = |stream: &mut dyn BatchStream| {
+            let mut rows = Vec::new();
+            while let Some(batch) = stream.next_batch().unwrap() {
+                for row in 0..batch.len {
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|column| BatchToRowAdapter::extract_value(column, row))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            rows
+        };
+        let fields = vec!["g".to_string(), "x".to_string()];
+        let sequential = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 1, fields.clone(), None).unwrap();
+        let sequential = BatchGroupByOperator::new(
+            Box::new(sequential),
+            vec![path("g")],
+            aggregates(),
+            Variables::new(),
+            Arc::new(FunctionRegistry::new()),
+        );
+        let no_budget = MemoryTracker::default();
+        let expected = rows(&mut top(Box::new(sequential), &no_budget));
+        assert_eq!(expected.len(), 9);
+        let memory = MemoryTracker::new(Some(256 * 1024 * 1024));
+        let scan = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, fields, None).unwrap();
+        let pruned = scan
+            .into_aggregate(
+                vec![path("g")],
+                aggregates(),
+                Variables::new(),
+                Arc::new(FunctionRegistry::new()),
+                memory.clone(),
+            )
+            .with_parallel_merge_min_groups(0)
+            .with_top_n_prune(TopNPruneSpec {
+                sort_columns: sort_columns.clone(),
+                orderings: orderings.clone(),
+                limit: 9,
+            });
+        let mut consumer = top(Box::new(pruned), &memory);
+        assert_eq!(rows(&mut consumer), expected);
+        drop(consumer);
         assert_eq!(memory.used(), 0);
     }
 
