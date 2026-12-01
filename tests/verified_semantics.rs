@@ -271,6 +271,28 @@ fn case_branches_accept_expressions() {
     );
 }
 
+/// `Group.groupAcc_chunks`: grouping emits groups in the order in which they first occur, and
+/// merging parallel partial states preserves that order. The row pipeline emitted its groups
+/// in hash order, which changed from run to run, so rows that tie under ORDER BY (`1` and
+/// `1.0`, `-0.0` and `0.0`) came out in a different order on every run from stdin.
+#[test]
+fn groups_keep_first_occurrence_order() {
+    let keys = ["e", "c", "a", "h", "b", "g", "d", "f", "j", "i"];
+    let input: String = keys.iter().map(|k| format!("{{\"k\": \"{k}\"}}\n")).collect();
+    let rows: Vec<String> = keys.iter().map(|k| format!("{{\"k\":\"{k}\",\"n\":1}}")).collect();
+    let expected = format!("[{}]", rows.join(","));
+    for _ in 0..3 {
+        assert_all(&input, "select k, count(*) as n from it group by k", &expected);
+    }
+    for _ in 0..3 {
+        assert_all(
+            "{\"k\": 1.0, \"y\": 0.0}\n{\"k\": 1, \"y\": -0.0}\n",
+            "select k, min(y) as m from it group by k order by k asc, m asc",
+            "[{\"k\":1,\"m\":0},{\"k\":1,\"m\":-0.0}]",
+        );
+    }
+}
+
 /// `LIMIT 0` needs no input row, so no row is evaluated and no row error is reported, whatever
 /// the query shape (`Logq.runQuery`). Row-path `ORDER BY … LIMIT 0` used to sort, and
 /// therefore evaluate, the whole input first.

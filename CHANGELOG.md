@@ -22,6 +22,7 @@
 - `NOT` binds looser than comparisons and tighter than `AND`: `not s = 'a'` means `not (s = 'a')` instead of `(not s) = 'a'`, which silently returned no rows. `NOT` is accepted inside parentheses and in SELECT.
 - CASE `THEN`/`ELSE` branches accept any expression, including arithmetic and a nested CASE.
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
+- The row pipeline emits GROUP BY groups in order of first occurrence, like the batch and parallel pipelines, instead of hash order, which changed from run to run and reordered rows that tie under ORDER BY (such as the groups of `1` and `1.0`).
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
 
 ### Documentation

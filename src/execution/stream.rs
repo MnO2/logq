@@ -482,7 +482,8 @@ pub struct GroupByStream {
     variables: Variables,
     aggregate_defs: Vec<AggregateDef>,
     source: Box<dyn RecordStream>,
-    group_iterator: Option<hashbrown::hash_map::IntoIter<Option<Tuple>, GroupState>>,
+    /// The groups in order of first occurrence, as the batch and parallel pipelines emit them.
+    group_iterator: Option<std::vec::IntoIter<(Option<Tuple>, GroupState)>>,
     registry: Arc<FunctionRegistry>,
     memory: crate::execution::memory::MemoryTracker,
 }
@@ -530,7 +531,8 @@ impl GroupByStream {
 impl RecordStream for GroupByStream {
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if self.group_iterator.is_none() {
-            let mut groups: HashMap<Option<Tuple>, GroupState> = HashMap::new();
+            // Each group with the position of its first occurrence.
+            let mut groups: HashMap<Option<Tuple>, (usize, GroupState)> = HashMap::new();
             let has_scope = !self.variables.is_empty();
             while let Some(record) = self.source.next()? {
                 let variables = record.to_variables();
@@ -555,9 +557,10 @@ impl RecordStream for GroupByStream {
                 }
 
                 let missing = Value::Missing;
-                let state = groups
+                let position = groups.len();
+                let (_, state) = groups
                     .entry(key)
-                    .or_insert_with(|| GroupState::new(&self.aggregate_defs));
+                    .or_insert_with(|| (position, GroupState::new(&self.aggregate_defs)));
                 for (i, def) in self.aggregate_defs.iter().enumerate() {
                     match &def.extraction {
                         ExtractionStrategy::Expression(expr) => {
@@ -582,10 +585,14 @@ impl RecordStream for GroupByStream {
             // Empty-input global aggregate: emit one row with defaults
             if groups.is_empty() && self.keys.is_empty() {
                 let state = GroupState::new(&self.aggregate_defs);
-                groups.insert(None, state);
+                groups.insert(None, (0, state));
             }
 
-            self.group_iterator = Some(groups.into_iter());
+            // Hash order varies from run to run; emit groups in order of first occurrence.
+            let mut ordered: Vec<_> = groups.into_iter().collect();
+            ordered.sort_unstable_by_key(|(_, (position, _))| *position);
+            let ordered: Vec<_> = ordered.into_iter().map(|(key, (_, state))| (key, state)).collect();
+            self.group_iterator = Some(ordered.into_iter());
         }
 
         let iter = self.group_iterator.as_mut().unwrap();
