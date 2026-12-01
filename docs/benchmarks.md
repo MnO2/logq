@@ -56,6 +56,9 @@ Against the historical baseline, `count(*)` over this corpus went from 671 ms (0
 about 21 ms with default threads and 111 ms on one thread. DuckDB, ClickHouse local and
 angle-grinder were not installed on the measurement host and were not re-measured; their
 numbers below are from July 2026 and are not a like-for-like comparison with these.
+DuckDB 2.0.1 was measured later the same day against the same `fixes` binary, at 100 MB
+and 1 GB with 15 queries: see the
+[DuckDB comparison](performance/2026-11-30-duckdb-comparison.md).
 
 ## Historical 0.2.0 results
 

@@ -22,6 +22,7 @@
 
 - Reorganize `docs/`: an index ([docs/README.md](docs/README.md)), dated performance reports under `docs/performance/`, the numeric proposal under `docs/proposals/`, the PartiQL specification under `docs/reference/`, and an index of the design history ([docs/plans/README.md](docs/plans/README.md)). Add [CONTRIBUTING.md](CONTRIBUTING.md) with the repository layout, workflow and release steps, and current benchmark measurements to [docs/benchmarks.md](docs/benchmarks.md).
 - Exclude `lean/` from the published crate.
+- Add a [DuckDB comparison](docs/performance/2026-11-30-duckdb-comparison.md): 15 answer-checked queries against DuckDB 2.0.1 at 100 MB and 1 GB, with default threads and with one thread. It includes peak memory, DuckDB's startup and schema-detection costs, a native-table control, and profiles of both engines. It ends with a ranked list of DuckDB techniques to adopt.
 
 ## 0.3.0 - 2026-09-07
 
