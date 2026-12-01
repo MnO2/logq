@@ -981,8 +981,11 @@ pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
             values.capacity() * size_of::<Value>() + values.iter().map(estimate_value).sum::<usize>()
         }
         AccumulatorState::ApproxCountDistinct(_) => 512,
-        AccumulatorState::ApproxPercentile { buffer, .. } => {
-            100 * 32 + buffer.capacity() * size_of::<Value>() + buffer.iter().map(estimate_value).sum::<usize>()
+        AccumulatorState::ApproxPercentile(state) => {
+            size_of::<crate::execution::types::ApproxPercentileState>()
+                + 100 * 32
+                + state.buffer.capacity() * size_of::<Value>()
+                + state.buffer.iter().map(estimate_value).sum::<usize>()
         }
         _ => 0,
     };
@@ -1759,6 +1762,16 @@ mod tests {
         let (batch, _) = first.finish().unwrap();
         assert_eq!(batch.len, 2000);
         assert_eq!(key_hashes() - before, 2500, "merging and finishing hash no key again");
+    }
+    #[test]
+    fn test_batch_groupby_accumulator_slots_hold_no_rare_large_state_inline() {
+        // Every group has one slot per aggregate, so the largest inline state sets the size of
+        // every slot. A t-digest is boxed; the next largest states hold one Value.
+        assert!(
+            size_of::<AccumulatorState>() <= size_of::<Option<Value>>() + 8,
+            "{} bytes",
+            size_of::<AccumulatorState>()
+        );
     }
     #[test]
     fn test_batch_groupby_decoding_reproduces_exactly_the_exact_keys() {
