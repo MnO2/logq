@@ -179,7 +179,9 @@ logq query 'select path, status from it where status >= 500' \
 ## SQL Feature Reference
 
 String literals use single quotes (`'500'`), as in PartiQL; double quotes (`"500"`) are
-also accepted as string literals. `''` is the empty string.
+also accepted as string literals. `''` is the empty string. A literal cannot contain its
+own quote character, so use the other style (`"it's"`, `'say "hi"'`); a backslash is an
+ordinary character, so `'\d+'` reaches `regexp_like` as written.
 
 ### SELECT and Projection
 
@@ -269,10 +271,15 @@ float, so use `having sum(score) = 25.0` for equality; ordered comparisons such
 as `sum(score) > 25` compare across numeric types, exactly (an Int is never
 rounded to Float32 for a comparison).
 
-`NOT` binds more loosely than comparisons and more tightly than `AND`, as in SQL:
-`not status = 200 and x > 1` means `(not (status = 200)) and (x > 1)`. Postfix
-`IS`, `LIKE`, `IN`, and `BETWEEN` bind more tightly than arithmetic, so write
-`(a + b) is null`.
+Operator precedence follows PartiQL's reference grammar, except that `||` binds like
+`+` and `-` (PartiQL gives it its own, looser level). From loosest to tightest:
+`OR`; `AND`; `NOT`; the comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` together with
+`IS`, `LIKE`, `IN`, and `BETWEEN`, all on one left-associative level; `+`, `-`, and
+`||`; `*` and `/`. So `not status = 200 and x > 1` means
+`(not (status = 200)) and (x > 1)`, `a + b is null` means `(a + b) is null`, and
+`x between y - 1 and y + 1` takes arithmetic bounds. A chain of comparisons groups to
+the left: `x > 0 = y > 0` means `((x > 0) = y) > 0`, a type error, so write
+`(x > 0) = (y > 0)` to compare the results of comparisons.
 
 ### ORDER BY and LIMIT
 

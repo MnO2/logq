@@ -6,6 +6,7 @@
 
 - Add a Lean 4 model of logq's query semantics in `lean/` (core Lean only): three-valued logic, predicate evaluation with errors and short-circuiting, the row filter, constant folding, the batch bitmap evaluator, exact value comparison, LIKE, accumulators and the merge of parallel partial states, stable sort, top-N, the prefix sort and its IEEE-754 keys, and the bitmap kernels. Merging worker-local GROUP BY states in task order is proved equal to sequential grouping. A build-time audit checks that the 161 headline theorems use only Lean's standard axioms.
 - Add `tests/lean_differential.rs`, which runs random queries over random tables through the row, batch and parallel pipelines and requires each to return the answer of the model's reference interpreter, a `verified-model` CI job, and `scripts/verify.sh`. See [the verification guide](docs/verification.md).
+- The differential test prints queries with only the parentheses the grammar requires, and generates arithmetic and other expressions as operands of IS, LIKE, IN and BETWEEN and comparisons as left operands of comparisons, so it also checks operator precedence.
 
 ### Changed
 
