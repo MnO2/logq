@@ -18,9 +18,9 @@
 //! multiset where SQL leaves the order open), or an error when the model reports one.
 //!
 //! The model receives each query as an explicit tree; the SQL text is printed with only the
-//! parentheses that the parser's precedence (PartiQL's grammar) requires, plus an occasional
-//! redundant pair, so the test also checks how the parser groups operators: arithmetic under
-//! IS, LIKE, IN and BETWEEN, chains of comparisons and predicates, NOT, AND and OR.
+//! parentheses that the parser's precedence requires, plus an occasional redundant pair, so
+//! the test also checks how the parser groups operators: arithmetic under IS, LIKE, IN and
+//! BETWEEN, chains of comparisons and predicates, NOT, AND and OR.
 //!
 //! Build the model first:
 //!
@@ -240,20 +240,24 @@ fn rel_model(sql: &str) -> &'static str {
     RELS.iter().find(|(s, _)| *s == sql).unwrap().1
 }
 
-/// How tightly printed SQL binds, by the parser's precedence levels (PartiQL's grammar). A
-/// sub-expression in a position that requires level `min` needs parentheses if its own level
-/// is lower.
+/// How tightly printed SQL binds, by the parser's precedence levels. A sub-expression in a
+/// position that requires level `min` needs parentheses if its own level is lower. Every level
+/// is left-associative.
 mod level {
     pub const OR: u8 = 1;
     pub const AND: u8 = 2;
-    /// A prefix NOT takes a whole predicate, so it binds looser than one: `(not a) = b`, but
+    /// A prefix NOT takes a whole comparison, so it binds looser than one: `(not a) = b`, but
     /// `not a and b`.
     pub const NOT: u8 = 3;
-    /// The comparisons and IS, LIKE, IN and BETWEEN: one left-associative level.
-    pub const PREDICATE: u8 = 4;
-    pub const ADDITIVE: u8 = 5;
-    pub const MULTIPLICATIVE: u8 = 6;
-    pub const ATOM: u8 = 7;
+    /// `=` and `!=` bind looser than the other comparisons: `a = b < c` is `a = (b < c)`.
+    pub const EQUALITY: u8 = 4;
+    /// `<`, `<=`, `>`, `>=`.
+    pub const RELATIONAL: u8 = 5;
+    /// IS, LIKE, IN and BETWEEN: tighter than every comparison, looser than arithmetic.
+    pub const PREDICATE: u8 = 6;
+    pub const ADDITIVE: u8 = 7;
+    pub const MULTIPLICATIVE: u8 = 8;
+    pub const ATOM: u8 = 9;
 }
 
 /// `text`, which binds at `strength`, in a position that requires `min`: parenthesized where
@@ -338,17 +342,24 @@ impl C {
         self.sql_at(rng, 0)
     }
 
-    /// The SQL text in a position that requires binding level `min`. The subject of a
-    /// comparison or predicate may itself be an unparenthesized comparison or predicate (the
-    /// level is left-associative); right operands, LIKE patterns and BETWEEN bounds must bind
-    /// tighter.
+    /// The SQL text in a position that requires binding level `min`. A left operand may bind
+    /// as loosely as the operator itself (every level is left-associative); right operands,
+    /// LIKE patterns and BETWEEN bounds must bind tighter.
     fn sql_at(&self, rng: &mut Rng, min: u8) -> String {
         let not = |negated: bool| if negated { "not " } else { "" };
         let p = level::PREDICATE;
         let (text, strength) = match self {
             C::Const(b) => (b.to_string(), level::ATOM),
             C::Truthy(e) => return e.sql_at(rng, min),
-            C::Cmp(op, a, b) => (format!("{} {op} {}", a.sql_at(rng, p), b.sql_at(rng, p + 1)), p),
+            C::Cmp(op, a, b) => {
+                let strength = if matches!(*op, "=" | "!=") {
+                    level::EQUALITY
+                } else {
+                    level::RELATIONAL
+                };
+                let text = format!("{} {op} {}", a.sql_at(rng, strength), b.sql_at(rng, strength + 1));
+                (text, strength)
+            }
             C::IsNull(e, neg) => (format!("{} is {}null", e.sql_at(rng, p), not(*neg)), p),
             C::IsMissing(e, neg) => (format!("{} is {}missing", e.sql_at(rng, p), not(*neg)), p),
             C::Like(e, pattern, neg) => (
@@ -613,7 +624,8 @@ impl Gen<'_> {
     }
 
     /// A comparison. Its left operand may be a comparison or predicate itself, printed without
-    /// parentheses: `a = b < c` is `(a = b) < c`, `x is null = true` is `(x is null) = true`.
+    /// parentheses where it binds at least as tightly: `a < b = c` is `(a < b) = c`, and
+    /// `x is null = true` is `(x is null) = true`.
     fn comparison(&mut self, depth: usize) -> C {
         let (op, _) = self.rng.pick(&RELS);
         let left = match self.rng.below(10) {

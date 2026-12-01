@@ -1,10 +1,10 @@
 //! The nom parser from query text to the AST (`ast::Query`).
 //!
-//! Expressions use precedence climbing with the levels of PartiQL's reference grammar:
-//! OR < AND < prefix NOT < the comparisons and the predicates IS, LIKE, IN and BETWEEN (one
-//! left-associative level) < `+`/`-`/`||` < `*`/`/`. String literals are single- or
-//! double-quoted, with the quote written twice inside (`'it''s'`) and no backslash escapes;
-//! keywords are case-insensitive. The application rejects queries with unconsumed input.
+//! Expressions use precedence climbing: OR < AND < prefix NOT < `=`/`!=` < `<`/`<=`/`>`/`>=`
+//! < the postfix predicates IS, LIKE, IN and BETWEEN < `+`/`-`/`||` < `*`/`/`, every level
+//! left-associative. String literals are single- or double-quoted, with the quote written
+//! twice inside (`'it''s'`) and no backslash escapes; keywords are case-insensitive. The
+//! application rejects queries with unconsumed input.
 
 use super::ast;
 use ordered_float::OrderedFloat;
@@ -312,14 +312,16 @@ lazy_static! {
     /// Binary operators: precedence and left associativity.
     static ref PRECEDENCE_TABLE: HashMap<&'static str, (u32, bool)> = {
         let mut m = HashMap::new();
-        m.insert("*", (5, true));
-        m.insert("/", (5, true));
-        m.insert("+", (4, true));
-        m.insert("-", (4, true));
-        m.insert("||", (4, true));
-        for comparison in ["=", "!=", "<", "<=", ">", ">="] {
-            m.insert(comparison, (PREDICATE_PRECEDENCE, true));
+        m.insert("*", (7, true));
+        m.insert("/", (7, true));
+        m.insert("+", (6, true));
+        m.insert("-", (6, true));
+        m.insert("||", (6, true));
+        for comparison in ["<", "<=", ">", ">="] {
+            m.insert(comparison, (RELATIONAL_PRECEDENCE, true));
         }
+        m.insert("=", (EQUALITY_PRECEDENCE, true));
+        m.insert("!=", (EQUALITY_PRECEDENCE, true));
         m.insert("and", (2, true));
         m.insert("or", (1, true));
         m
@@ -720,16 +722,23 @@ fn parse_expression_atom(i: &str) -> IResult<&str, ast::Expression, nom::error::
     ))(i)
 }
 
-/// The precedence of the comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` and of the predicates
-/// IS, LIKE, IN and BETWEEN: one left-associative level, below arithmetic and above NOT, AND
-/// and OR, as in the `exprPredicate` rule of PartiQL's reference grammar. So `a + b IS NULL`
-/// is `(a + b) IS NULL` and `a = b < c` is `(a = b) < c`. A LIKE pattern and the bounds of
-/// BETWEEN are parsed one level higher, as arithmetic expressions.
-const PREDICATE_PRECEDENCE: u32 = 3;
+/// The precedence of `=` and `!=`, which bind looser than `<`, `<=`, `>`, `>=` (as in
+/// partiql-lang-rust and SQLite), so `flag = status >= 500` is `flag = (status >= 500)` and
+/// `x > 0 = y > 0` is `(x > 0) = (y > 0)`.
+const EQUALITY_PRECEDENCE: u32 = 3;
 
-/// The precedence at which a prefix `NOT` takes its operand: a whole predicate, above AND and
+/// The precedence of `<`, `<=`, `>` and `>=`.
+const RELATIONAL_PRECEDENCE: u32 = 4;
+
+/// The precedence of the postfix predicates IS, LIKE, IN and BETWEEN: below arithmetic, so
+/// `a + b IS NULL` is `(a + b) IS NULL`, and above the comparisons, so `flag = x IN (1, 2)` is
+/// `flag = (x IN (1, 2))` as it always was. Left-associative. A LIKE pattern and the bounds of
+/// BETWEEN are parsed one level higher, as arithmetic expressions.
+const PREDICATE_PRECEDENCE: u32 = 5;
+
+/// The precedence at which a prefix `NOT` takes its operand: a whole comparison, above AND and
 /// OR, so that `NOT a = b` is `NOT (a = b)` and `NOT a AND b` is `(NOT a) AND b`, as in SQL.
-const NOT_PRECEDENCE: u32 = PREDICATE_PRECEDENCE;
+const NOT_PRECEDENCE: u32 = EQUALITY_PRECEDENCE;
 
 /// The keyword `NOT` as a prefix operator (not the `NOT` of `NOT LIKE`, `NOT IN`, `NOT BETWEEN`
 /// or `IS NOT`, which follow an operand and are parsed as postfix forms).
@@ -970,8 +979,9 @@ fn parse_expression_at_precedence<'a>(
 
             i1 = i3;
         } else if current_precedence <= PREDICATE_PRECEDENCE {
-            // A postfix predicate applies to everything parsed so far on this level, like a
-            // left-associative comparison: `a + b IS NULL`, `a = b IS NULL`.
+            // A postfix predicate applies to the whole operand parsed so far, which binds at
+            // least as tightly: `a + b IS NULL` is `(a + b) IS NULL`, while the right operand of
+            // a comparison takes it first, so `a = b IS NULL` is `a = (b IS NULL)`.
             let (i2, predicate) = parse_postfix_predicates(i1, expr, precedence_table)?;
             expr = predicate;
             if i2.len() == i1.len() {
@@ -1879,11 +1889,11 @@ mod test {
         assert_eq!(expected, ans);
     }
 
-    /// The grammar of PartiQL's reference parser: arithmetic binds tighter than every
-    /// predicate; the six comparisons and IS, LIKE, IN and BETWEEN share one left-associative
-    /// level; a prefix NOT takes a whole predicate and binds tighter than AND.
+    /// Arithmetic binds tighter than IS, LIKE, IN and BETWEEN, which bind tighter than `<`,
+    /// `<=`, `>`, `>=`, which bind tighter than `=` and `!=`; every level is left-associative.
+    /// A prefix NOT takes a whole comparison and binds tighter than AND.
     #[test]
-    fn predicates_and_comparisons_share_one_level() {
+    fn operator_precedence_levels() {
         use ast::BinaryOperator as Op;
         use ast::Expression as E;
         let col = |name: &str| E::Column(PathExpr::new(vec![PathSegment::AttrName(name.to_string())]));
@@ -1928,10 +1938,10 @@ mod test {
                 col("c")
             )
         );
-        // One left-associative level for the comparisons and the predicates.
+        // `=` and `!=` bind looser than `<`, `<=`, `>`, `>=`.
         assert_eq!(
             parse("a = b < c"),
-            bin(Op::LessThan, bin(Op::Equal, col("a"), col("b")), col("c"))
+            bin(Op::Equal, col("a"), bin(Op::LessThan, col("b"), col("c")))
         );
         assert_eq!(
             parse("a < b = c"),
@@ -1940,14 +1950,27 @@ mod test {
         assert_eq!(
             parse("a >= b != c <= d"),
             bin(
-                Op::LessEqual,
-                bin(Op::NotEqual, bin(Op::GreaterEqual, col("a"), col("b")), col("c")),
-                col("d")
+                Op::NotEqual,
+                bin(Op::GreaterEqual, col("a"), col("b")),
+                bin(Op::LessEqual, col("c"), col("d"))
             )
         );
         assert_eq!(
+            parse("a < b < c"),
+            bin(Op::LessThan, bin(Op::LessThan, col("a"), col("b")), col("c"))
+        );
+        // The predicates bind tighter than every comparison.
+        assert_eq!(
+            parse("flag = x in (1, 2)"),
+            bin(Op::Equal, col("flag"), E::In(Box::new(col("x")), vec![int(1), int(2)]))
+        );
+        assert_eq!(
             parse("a = b is not null"),
-            E::IsNotNull(Box::new(bin(Op::Equal, col("a"), col("b"))))
+            bin(Op::Equal, col("a"), E::IsNotNull(Box::new(col("b"))))
+        );
+        assert_eq!(
+            parse("a < b like c"),
+            bin(Op::LessThan, col("a"), E::Like(Box::new(col("b")), Box::new(col("c"))))
         );
         assert_eq!(
             parse("a like b = c"),

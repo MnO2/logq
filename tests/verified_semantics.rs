@@ -188,11 +188,10 @@ fn not_binds_looser_than_comparisons() {
     assert_all(input, "select x from it where not x is null", "[{\"x\":2},{\"x\":0}]");
 }
 
-/// PartiQL precedence: IS, LIKE, IN and BETWEEN are predicates on the level of the
-/// comparisons, below arithmetic, so `a + b IS NULL` is `(a + b) IS NULL`, and a LIKE pattern
-/// or a BETWEEN bound may be an arithmetic expression. The predicates used to bind to the
-/// operand right before them: `a + b is null` was `a + (b is null)`, a type error, and
-/// `a between a - 1 and a * 1` did not parse.
+/// IS, LIKE, IN and BETWEEN bind looser than arithmetic, so `a + b IS NULL` is
+/// `(a + b) IS NULL`, and a LIKE pattern or a BETWEEN bound may be an arithmetic expression.
+/// The predicates used to bind to the operand right before them: `a + b is null` was
+/// `a + (b is null)`, a type error, and `a between a - 1 and a * 1` did not parse.
 #[test]
 fn predicates_bind_looser_than_arithmetic() {
     let input = "{\"a\": 1, \"b\": null, \"s\": \"x\"}\n{\"a\": 2, \"b\": 3, \"s\": \"y\"}\n";
@@ -223,26 +222,41 @@ fn predicates_bind_looser_than_arithmetic() {
     assert_all(input, "select a from it where not s || 'z' like 'x%'", "[{\"a\":2}]");
 }
 
-/// PartiQL precedence: the six comparisons and IS, LIKE, IN and BETWEEN share one
-/// left-associative level. `=` and `!=` used to bind looser than `<`, `<=`, `>` and `>=`, so
-/// `x > 0 = y > 0` meant `(x > 0) = (y > 0)`; it now means `((x > 0) = y) > 0`, an ordered
-/// comparison of a Boolean, which is a type error. Comparing comparison results needs
-/// parentheses.
+/// Comparisons keep the grouping that existing queries rely on: `=` and `!=` bind looser than
+/// `<`, `<=`, `>`, `>=`, and IS, LIKE, IN and BETWEEN bind tighter than every comparison. So
+/// `flag = status >= 500` is `flag = (status >= 500)`, `x > 0 = y > 0` is
+/// `(x > 0) = (y > 0)` and `flag = x in (1, 2)` is `flag = (x in (1, 2))`, as before the
+/// predicates moved below arithmetic. (PartiQL's Kotlin reference grammar would group each of
+/// these to the left.) NOT still takes a whole comparison.
 #[test]
-fn comparisons_share_one_level() {
-    let input = "{\"x\": 1, \"y\": -1}\n{\"x\": 2, \"y\": 5}\n";
-    assert_all_fail(input, "select x from it where x > 0 = y > 0", "Type Mismatch");
-    assert_all_fail(input, "select x from it where x = 1 < 2", "Type Mismatch");
-    assert_all(input, "select x from it where (x > 0) = (y > 0)", "[{\"x\":2}]");
-    assert_all(input, "select x from it where x < 2 = true", "[{\"x\":1}]");
-    assert_all(input, "select x from it where x = 2 != false", "[{\"x\":2}]");
-    // A predicate after a comparison applies to the comparison: `(x = 2) IS NOT NULL`.
+fn comparisons_keep_their_grouping() {
+    let input = "{\"flag\": true, \"status\": 503, \"x\": 1, \"y\": 2}\n\
+                 {\"flag\": true, \"status\": 200, \"x\": 5, \"y\": -1}\n\
+                 {\"flag\": false, \"status\": 404, \"x\": -3, \"y\": -5}\n";
+    for sql in [
+        "select status from it where flag = status >= 500",
+        "select status from it where x > 0 = y > 0",
+        "select status from it where flag = x in (1, 2)",
+        "select status from it where flag = x between 0 and 2",
+        "select status from it where x < 2 = true",
+    ] {
+        assert_all(input, sql, "[{\"status\":503},{\"status\":404}]");
+    }
     assert_all(
         input,
-        "select x from it where x = 2 is not null",
-        "[{\"x\":1},{\"x\":2}]",
+        "select status from it where flag = x is null",
+        "[{\"status\":404}]",
     );
-    assert_all(input, "select x from it where x = 2 in (true)", "[{\"x\":2}]");
+    assert_all(
+        input,
+        "select status from it where not flag = status >= 500",
+        "[{\"status\":200}]",
+    );
+    assert_all(
+        input,
+        "select flag = status >= 500 as r from it",
+        "[{\"r\":true},{\"r\":false},{\"r\":true}]",
+    );
 }
 
 /// SQL string literals: a quote inside a literal is written twice (`'it''s'`, and in logq's

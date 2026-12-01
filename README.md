@@ -271,15 +271,15 @@ float, so use `having sum(score) = 25.0` for equality; ordered comparisons such
 as `sum(score) > 25` compare across numeric types, exactly (an Int is never
 rounded to Float32 for a comparison).
 
-Operator precedence follows PartiQL's reference grammar, except that `||` binds like
-`+` and `-` (PartiQL gives it its own, looser level). From loosest to tightest:
-`OR`; `AND`; `NOT`; the comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` together with
-`IS`, `LIKE`, `IN`, and `BETWEEN`, all on one left-associative level; `+`, `-`, and
-`||`; `*` and `/`. So `not status = 200 and x > 1` means
-`(not (status = 200)) and (x > 1)`, `a + b is null` means `(a + b) is null`, and
-`x between y - 1 and y + 1` takes arithmetic bounds. A chain of comparisons groups to
-the left: `x > 0 = y > 0` means `((x > 0) = y) > 0`, a type error, so write
-`(x > 0) = (y > 0)` to compare the results of comparisons.
+Operator precedence, from loosest to tightest: `OR`; `AND`; `NOT`; `=` and `!=`;
+`<`, `<=`, `>`, and `>=`; `IS`, `LIKE`, `IN`, and `BETWEEN`; `+`, `-`, and `||`;
+`*` and `/`. Every level is left-associative. So `not status = 200 and x > 1` means
+`(not (status = 200)) and (x > 1)`, `flag = status >= 500` means
+`flag = (status >= 500)`, `flag = x in (1, 2)` means `flag = (x in (1, 2))`,
+`a + b is null` means `(a + b) is null`, and `x between y - 1 and y + 1` takes
+arithmetic bounds. PartiQL's reference parser puts all comparisons and these predicates
+on one level, and gives `||` its own level looser than `+` and `-`, so parenthesize
+such expressions in queries meant for other PartiQL engines.
 
 ### ORDER BY and LIMIT
 

@@ -8,13 +8,9 @@
 - Add `tests/lean_differential.rs`, which runs random queries over random tables through the row, batch and parallel pipelines and requires each to return the answer of the model's reference interpreter, a `verified-model` CI job, and `scripts/verify.sh`. See [the verification guide](docs/verification.md).
 - The differential test prints queries with only the parentheses the grammar requires, and generates arithmetic and other expressions as operands of IS, LIKE, IN and BETWEEN and comparisons as left operands of comparisons, so it also checks operator precedence. String literals in its queries contain quotes and backslashes.
 
-### Changed
-
-- Operator precedence follows PartiQL's reference grammar: the six comparisons and `IS`, `LIKE`, `IN` and `BETWEEN` share one left-associative level below arithmetic. `=` and `!=` used to bind looser than `<`, `<=`, `>` and `>=`, so an unparenthesized chain changes meaning: `x > 0 = y > 0` is now `((x > 0) = y) > 0`, a type error, and `flag = x in (1, 2)` is `(flag = x) in (1, 2)`. Parenthesize comparisons of comparison results, as in `(x > 0) = (y > 0)`.
-
 ### Fixed
 
-- `IS`, `LIKE`, `IN` and `BETWEEN` bind looser than arithmetic: `a + b is null` means `(a + b) is null` instead of `a + (b is null)`, which was a type error, and a LIKE pattern or a BETWEEN bound may be an arithmetic expression (`x between y - 1 and y + 1`).
+- `IS`, `LIKE`, `IN` and `BETWEEN` bind looser than arithmetic and tighter than comparisons: `a + b is null` means `(a + b) is null` instead of `a + (b is null)`, which was a type error, and a LIKE pattern or a BETWEEN bound may be an arithmetic expression (`x between y - 1 and y + 1`). Queries that parsed before keep their meaning: `flag = x in (1, 2)` is still `flag = (x in (1, 2))`, and `=` and `!=` still bind looser than `<`, `<=`, `>` and `>=`, so `flag = status >= 500` is `flag = (status >= 500)`.
 - The row filter evaluates conjuncts in written order with the semantics of the batch evaluator: an UNKNOWN conjunct no longer skips later conjuncts (and their errors), and conjuncts are no longer reordered by measured evaluation time, which made errors depend on timing. Queries read from stdin and from files now fail or succeed alike.
 - `LIKE` wildcards `%` and `_` match line breaks.
 - Ordered comparisons between Int and Float are exact instead of rounding the integer to Float32, so `16777217 > 16777216.0` holds and WHERE agrees with ORDER BY, MIN and MAX.

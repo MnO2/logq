@@ -277,13 +277,15 @@ deterministic was re-introduced on its own, and the differential test (200 table
 
 | Re-introduced defect | Divergences |
 | --- | ---: |
-| LIKE regex without `(?s)` | 21 |
+| LIKE regex without `(?s)` | 18 |
 | Int/Float comparison through f32 | 6 |
 | Row filter stops at the first UNKNOWN conjunct | 36 |
 | Row-path `ORDER BY … LIMIT 0` reads the input | 40 |
-| `IS`, `LIKE`, `IN`, `BETWEEN` bind to the operand before them | 342 |
-| `=` and `!=` bind looser than `<`, `<=`, `>`, `>=` | 12 |
+| `IS`, `LIKE`, `IN`, `BETWEEN` bind to the operand before them | 357 |
 | A doubled quote ends a string literal | 96 |
+
+Grouping the comparisons and IS, LIKE, IN and BETWEEN on one level instead, as
+partiql-lang-kotlin does, gives 9 divergences, so the test also pins the grouping logq keeps.
 
 Finding 11 is not in the table: its hash order was random, so a single run reported it only
 by chance, and repeated runs found it.
@@ -326,14 +328,14 @@ that runs on all three pipelines and names the theorem it checks.
 9. **Row errors raised while a blocking row operator consumed its input were reported as
    `Stream Error`**, without the cause or location. They are now rendered like every other
    runtime error.
-10. **`IS`, `LIKE`, `IN` and `BETWEEN` bound tighter than arithmetic, and `=`/`!=` looser
-    than `<`/`>`.** `a + b is null` parsed as `a + (b is null)`, a type error; a BETWEEN
-    bound or LIKE pattern could only be a primary, so `x between y - 1 and y + 1` did not
-    parse. The comparisons and these predicates now share one left-associative level below
-    arithmetic and above `NOT`, as in PartiQL's reference grammar (`exprPredicate` in
-    partiql-lang-kotlin). An unparenthesized chain of comparisons therefore groups to the left:
-    `x > 0 = y > 0` is `((x > 0) = y) > 0`, a type error, where it used to mean
-    `(x > 0) = (y > 0)`.
+10. **`IS`, `LIKE`, `IN` and `BETWEEN` bound tighter than arithmetic.** `a + b is null`
+    parsed as `a + (b is null)`, a type error, and a BETWEEN bound or LIKE pattern could only
+    be a primary, so `x between y - 1 and y + 1` did not parse. The predicates now bind looser
+    than arithmetic and tighter than the comparisons, and a LIKE pattern or BETWEEN bound may
+    be an arithmetic expression. Every query that parsed before keeps its meaning: `=` and
+    `!=` still bind looser than `<`, `<=`, `>`, `>=`, so `flag = status >= 500` is
+    `flag = (status >= 500)` and `x > 0 = y > 0` is `(x > 0) = (y > 0)`, and
+    `flag = x in (1, 2)` is still `flag = (x in (1, 2))`.
 11. **The row pipeline emitted GROUP BY groups in hash order**, which changed from run to run,
     while the batch and parallel pipelines emit them in order of first occurrence
     (`groupAcc_chunks`). Rows that tie under ORDER BY — the groups of `1` and `1.0`, or a MIN of
@@ -374,12 +376,15 @@ deliberate or need a product decision:
   identifier. In both kinds of literal the quote character is written twice (`'it''s'`,
   `"say ""hi"""`; finding 12), and a backslash is an ordinary character, as in SQL:
   `"a\nb"` is four characters and `'\d+'` reaches the regex functions verbatim.
-* **Operator precedence** follows partiql-lang-kotlin's grammar (finding 10), with one
-  difference: `||` binds like `+` and `-`, where PartiQL gives it its own level, looser than
-  theirs, so `'a' || 1 + 2` is `('a' || 1) + 2`. The two PartiQL reference parsers disagree on
-  comparison chains: partiql-lang-rust keeps `=`/`!=` looser than `<`/`>`, as logq did, and
-  rejects `a < b < c`; PostgreSQL rejects all unparenthesized chains. In logq a chain groups to
-  the left, so parenthesise comparisons whose results are compared.
+* **Operator precedence differs from partiql-lang-kotlin's grammar**, which puts the six
+  comparisons and IS, LIKE, IN and BETWEEN on one left-associative level. logq keeps the
+  grouping its queries have always had (finding 10): `=` and `!=` bind looser than `<`, `<=`,
+  `>`, `>=`, as in partiql-lang-rust and SQLite, so `x > 0 = y > 0` is `(x > 0) = (y > 0)`
+  rather than `((x > 0) = y) > 0`; and IS, LIKE, IN and BETWEEN bind tighter than every
+  comparison, so `flag = x in (1, 2)` is `flag = (x in (1, 2))` rather than
+  `(flag = x) in (1, 2)`. partiql-lang-rust instead puts IS looser than `=`, and both PartiQL
+  parsers give `||` its own level, looser than `+` and `-`, where logq binds it like them:
+  `'a' || 1 + 2` is `('a' || 1) + 2`.
 * **LIKE** has no `ESCAPE` clause, and patterns with more than about ten thousand wildcards
   exceed the regex size limit and fail.
 * **Parallel float sums** add f64 partial sums in a different association than a sequential
