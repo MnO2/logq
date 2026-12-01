@@ -154,7 +154,7 @@ the original evaluation path.
 | COUNT/SUM/AVG/MIN/MAX/FIRST/LAST grouping | Group keys and accumulators, rather than every input row |
 | Exact percentile / GROUP AS | Values or records captured for each group |
 | Approximate aggregates | Sketch state per group |
-| DISTINCT | Seen row keys |
+| DISTINCT | Seen row keys (encoded); with worker-local DISTINCT, one key set per worker until merged |
 | ORDER BY without LIMIT | Complete sortable result |
 | ORDER BY with LIMIT k | At most k candidate rows in a bounded heap |
 | Cross/outer/hash joins | Materialized join inputs and optional hash state |
@@ -189,7 +189,16 @@ which route is available.
 
 Eligible COUNT/SUM/AVG plans accumulate groups locally in workers and merge
 partial states. Other aggregate shapes keep their supported sequential operator
-path. A single gzip JSONL file can use one decoder thread and the remaining
+path. Eligible `SELECT DISTINCT` plans take the same route, grouping by every
+projected column with no aggregates. Merging the worker states in task order
+keeps the first occurrence of each row in input order, which is what the
+streaming DISTINCT operator emits (`dedup_chunks` in
+[verification](verification.md)). A LIMIT above DISTINCT keeps the streaming
+operator, so input after the requested rows stays unread. With `--max-memory`,
+DISTINCT also keeps the streaming operator: each worker would retain its own copy
+of a key that occurs in several chunks.
+
+A single gzip JSONL file can use one decoder thread and the remaining
 thread budget for parsers on eligible full-aggregation plans; compressed input
 is never memory-mapped. With `--max-memory`, this single-file decoded-chunk route
 is disabled, preserving the sequential decoder's budget behavior.

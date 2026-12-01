@@ -4,6 +4,7 @@ import Logq.Formula
 import Logq.Value
 import Logq.Aggregate
 import Logq.GroupMerge
+import Logq.Distinct
 import Logq.Query
 import Logq.Like
 import Logq.Sort
@@ -60,6 +61,9 @@ assert_standard_axioms intOps_lawful Acc.merge_step Acc.merge_step_error Acc.fol
 -- Parallel grouping: merging worker states in task order is sequential grouping.
 assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons groupAcc_append_chunks
   groupAcc_distinct Group.mergeGroups_nil_left
+
+-- Parallel DISTINCT: grouping without aggregates, merged in task order, is DISTINCT.
+assert_standard_axioms dedup_eq_groupAcc dedup_chunks
 
 -- The interpreter's float order is OrderedFloat<f32> (bit fields as in the IEEE module).
 assert_standard_axioms f32Exp_eq f32Frac_eq f32Sign_eq f32IsNaN_eq f32Mag_eq cmpKey_f32Scaled
