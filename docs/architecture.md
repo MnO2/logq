@@ -267,7 +267,9 @@ formats use built-in regex definitions through the same reader layer.
 
 JSONL requires one JSON object per line. `json_reader.rs` uses serde visitors
 directly: selected scalars can enter column builders without an intermediate
-JSON DOM or record map. Required-field analysis avoids retaining unused roots,
+JSON DOM or record map. Each reader compares a row's root keys with the previous
+row's keys at the same positions and hashes only the keys that differ; it
+remembers at most 256 positions and keys of at most 64 bytes. Required-field analysis avoids retaining unused roots,
 but discarded values still undergo JSON validation. Selected nested values
 remain dynamic objects/arrays; absent fields become MISSING. Blank lines,
 non-object roots, malformed values, and trailing JSON are errors for consumed

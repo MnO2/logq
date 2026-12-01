@@ -5,12 +5,11 @@ use crate::common::types::Value;
 use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};
 use crate::execution::json_column_builder::JsonColumnBuilder;
-use crate::execution::json_reader::parse_projected_columns;
+use crate::execution::json_reader::{KeyResolver, parse_projected_columns};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::simd::selection::SelectionVector;
-use std::collections::HashMap;
 use std::io::BufRead;
 
 /// A bounded JSONL scan with query-local root names and no whole-file inference.
@@ -18,7 +17,8 @@ use std::io::BufRead;
 pub(crate) struct JsonBatchScanOperator {
     reader: Box<dyn BufRead>,
     schema: BatchSchema,
-    field_indices: HashMap<String, usize>,
+    /// Resolves root keys to columns and remembers the previous row's key order.
+    keys: KeyResolver,
     field_projections: Vec<JsonFieldProjection>,
     line: String,
     done: bool,
@@ -33,23 +33,22 @@ impl JsonBatchScanOperator {
 
     pub(crate) fn new_projected(reader: Box<dyn BufRead>, projection: JsonProjection) -> Self {
         let fields = projection.names();
-        let mut field_indices = HashMap::with_capacity(fields.len());
+        let mut seen = hashbrown::HashSet::with_capacity(fields.len());
         let mut names = Vec::with_capacity(fields.len());
         let mut field_projections = Vec::with_capacity(fields.len());
         for field in fields {
-            if !field_indices.contains_key(field) {
-                field_indices.insert(field.clone(), names.len());
+            if seen.insert(field.as_str()) {
                 names.push(field.clone());
                 field_projections.push(projection.fields()[field].clone());
             }
         }
         Self {
             reader,
+            keys: KeyResolver::new(&names),
             schema: BatchSchema {
                 types: vec![ColumnType::Mixed; names.len()],
                 names,
             },
-            field_indices,
             field_projections,
             line: String::with_capacity(512),
             done: false,
@@ -77,13 +76,8 @@ impl BatchStream for JsonBatchScanOperator {
                 self.done = true;
                 break;
             }
-            parse_projected_columns(
-                &self.line,
-                &self.field_indices,
-                &mut columns,
-                Some(&self.field_projections),
-            )
-            .map_err(|_| StreamError::Reader)?;
+            parse_projected_columns(&self.line, &mut self.keys, &mut columns, Some(&self.field_projections))
+                .map_err(|_| StreamError::Reader)?;
             len += 1;
         }
         if len == 0 {

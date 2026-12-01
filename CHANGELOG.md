@@ -18,6 +18,10 @@
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
 
+### Performance
+
+- JSONL readers resolve an object's root keys to fields by comparing each key with the previous row's key at the same position, the first recommendation of the [DuckDB comparison](docs/performance/2026-11-30-duckdb-comparison.md#what-to-adopt). Only keys that differ are hashed, with hashbrown's default hasher instead of SipHash. This applies to the batch, parallel and row readers. Each reader remembers at most 256 key positions and keys of at most 64 bytes. Duplicate keys, field presence, validation of ignored values and error messages are unchanged. On the 1 GB benchmark file, the four harness queries that read fields run 1.15–1.18× faster on one thread and 1.09–1.23× faster with default threads; `count(*)` is unchanged.
+
 ### Documentation
 
 - Reorganize `docs/`: an index ([docs/README.md](docs/README.md)), dated performance reports under `docs/performance/`, the numeric proposal under `docs/proposals/`, the PartiQL specification under `docs/reference/`, and an index of the design history ([docs/plans/README.md](docs/plans/README.md)). Add [CONTRIBUTING.md](CONTRIBUTING.md) with the repository layout, workflow and release steps, and current benchmark measurements to [docs/benchmarks.md](docs/benchmarks.md).

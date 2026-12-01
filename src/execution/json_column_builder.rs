@@ -238,17 +238,16 @@ fn finish_bitmap(mut bitmap: Bitmap, len: usize) -> Bitmap {
 mod tests {
     use super::*;
     use crate::execution::batch::BatchToRowAdapter;
-    use crate::execution::json_reader::parse_columns;
-    use std::collections::HashMap;
+    use crate::execution::json_reader::{KeyResolver, parse_columns};
 
     #[test]
     fn scalar_json_visitors_write_final_storage_without_dynamic_staging() {
-        let fields = HashMap::from([("n".to_owned(), 0), ("s".to_owned(), 1)]);
+        let mut fields = KeyResolver::new(&["n", "s"]);
         let mut columns = vec![JsonColumnBuilder::new(), JsonColumnBuilder::new()];
         let payload = "long unescaped payload ".repeat(4);
         let line = format!("{{\"n\":7,\"s\":\"{payload}\"}}");
         for _ in 0..100 {
-            parse_columns(&line, &fields, &mut columns).unwrap();
+            parse_columns(&line, &mut fields, &mut columns).unwrap();
         }
         let ColumnData::Int(data) = &columns[0].data else {
             panic!("integers must stay in primitive storage while parsing");

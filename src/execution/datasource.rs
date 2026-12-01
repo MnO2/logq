@@ -870,7 +870,7 @@ impl ReaderBuilder {
 
 // Keep the old conversion as a test oracle for the direct JSON decoder.
 #[cfg(test)]
-fn json_to_data_model(parsed: &JsonValue) -> Value {
+pub(crate) fn json_to_data_model(parsed: &JsonValue) -> Value {
     match parsed {
         JsonValue::Object(o) => {
             let t: LinkedHashMap<String, Value> =
@@ -947,7 +947,7 @@ pub struct Reader<R> {
     datatypes: Vec<DataType>,
     field_count: usize,
     regex_format: Option<RegexFormat>,
-    required_fields: Option<Arc<JsonProjection>>,
+    json: super::json_reader::RecordDecoder,
 }
 
 impl<R: io::Read> Reader<R> {
@@ -974,7 +974,7 @@ impl<R: io::Read> Reader<R> {
             datatypes,
             field_count,
             regex_format,
-            required_fields: builder.required_fields.clone(),
+            json: super::json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
         })
     }
 
@@ -1047,7 +1047,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
             let record = Record::new_with_variables(record_vars);
             Ok(Some(record))
         } else if more_data > 0 && matches!(self.format, LogFormat::Jsonl) {
-            let variables = super::json_reader::parse_record(&self.buf, self.required_fields.as_deref())?;
+            let variables = self.json.decode(&self.buf)?;
             Ok(Some(Record::new_with_variables(variables)))
         } else {
             Ok(None)
