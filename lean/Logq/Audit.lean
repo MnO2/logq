@@ -84,11 +84,12 @@ assert_standard_axioms Like.likeMatch_iff Like.regex_dotAll_iff Like.regex_defau
   Like.like_collapse_any_iff Like.readRegex_likePatternToRegex Like.likeString_iff
   Like.likeString_iff_regex_dotAll Like.likeString_iff_regex_default
 
--- ORDER BY: comparators, stable sort, top-N, prefix sort.
+-- ORDER BY: comparators, stable sort, top-N, per-task top-N merging, prefix sort.
 assert_standard_axioms Sort.Lawful.desc Sort.Lawful.then Sort.Lawful.lex Sort.Lawful.ranked
   Sort.compareRecords_lawful Sort.rankedCmp_eq_iff Sort.rankedCmp_lt_or_gt Sort.stableSort_perm
   Sort.stableSort_sorted Sort.stableSort_filter_tied Sort.stableSort_eq_map_ranked
   Sort.eq_of_perm_of_sorted Sort.map_fst_eq_stableSort Sort.popMax_unique Sort.topN_eq_take
+  Sort.map_fst_stableSort_of_tie_monotone Sort.topN_merge Sort.topN_idem Sort.topN_flatten
   Sort.rankedCmp_lt_iff_of_lt Sort.topNAcceptsLazy_eq Sort.topNLazy_eq_take Sort.bytesCmp_complement
   Sort.PrefixKey.Sound.desc Sort.phase2Cmp_eq Sort.prefixSort_eq_stableSort
   Sort.prefixSort_eq_directSort Sort.strategies_agree

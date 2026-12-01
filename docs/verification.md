@@ -87,7 +87,7 @@ Rust uses; the theorems never depend on the values of float arithmetic.
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 168 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 172 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -220,7 +220,7 @@ lengths).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 168 headline theorems depends on anything other than Lean's three standard
+build if any of the 172 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -231,10 +231,11 @@ info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- values
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- aggregation
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
 info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
+info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- partitioned parallel merging
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- float order of the interpreter
 info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- interpreter
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
-info: Logq/Audit.lean: 24 theorems checked: standard axioms only    -- sorting and top-N
+info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- sorting and top-N
 info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- IEEE-754
 ```

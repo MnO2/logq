@@ -26,6 +26,10 @@ Headline results:
   `(row, input index)` pairs by `compare_ranked`, and *every* sorted permutation of the indexed
   input projects to the stable sort (uniqueness, `eq_of_perm_of_sorted`).
 * `topN_eq_take`: the bounded heap returns exactly the first `k` rows of the stable sort.
+* `map_fst_stableSort_of_tie_monotone`, `topN_merge`, `topN_idem`, `topN_flatten`: running a
+  bounded heap per task and merging the tasks' candidates in task order through one more
+  bounded heap returns exactly the sequential run over the whole input — order-exact with
+  duplicate keys, the arrival ordinal standing in for the `(task, row)` tie-break.
 * `rankedCmp_lt_iff_of_lt`, `topNAcceptsLazy_eq`, `topNLazy_eq_take`: the lazy admission test
   without ordinals decides exactly as `try_push` does.
 * `popMax_unique`: the list abstraction of the heap picks the same root as any correct
@@ -688,6 +692,491 @@ theorem topN_eq_take {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat) 
   simpa using this
 
 end TopN
+
+/-! ## Merging per-task top-N runs (parallel `ORDER BY … LIMIT k`)
+
+Each parallel scan task runs its own `BoundedTopN` over its rows and emits the `finish`ed
+candidates; the consumer concatenates the candidate lists in task order and runs one more
+`BoundedTopN` over them. `topN_merge` (two tasks) and `topN_flatten` (any number of tasks)
+prove the result equals the sequential run over the whole input, duplicate sort keys included.
+
+A candidate's rank in the merge is its `(task index, row index in task)` pair: `finish` keeps
+tied rows in task-local input order (`row index`), and the consumer sees the tasks' candidate
+lists in task order (`task index`), so the consumer's arrival ordinal orders tied candidates
+exactly as the pair — and exactly as the sequential run's global input ordinal. The ordinal
+translation is `map_fst_stableSort_of_tie_monotone`: any distinct, tie-monotone tags sort to
+the stable sort.
+-/
+
+section Merge
+
+variable {α : Type u}
+
+/-- A list whose `snd` projections are distinct is itself distinct. -/
+theorem nodup_of_nodup_map_snd {l : List (α × Nat)} (h : (l.map Prod.snd).Nodup) :
+    l.Nodup :=
+  (List.pairwise_map.mp h).imp fun hne e => hne (congrArg Prod.snd e)
+
+/-- Two sorted permutations of each other with every class of tied rows in the same order are
+equal: sortedness fixes everything except ties, and the tied filters fix the ties. -/
+theorem eq_of_perm_of_sorted_of_filter_tied {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {l₁ l₂ : List α} (hp : l₁.Perm l₂)
+    (h₁ : l₁.Pairwise (fun a b => cmp a b ≠ .gt)) (h₂ : l₂.Pairwise (fun a b => cmp a b ≠ .gt))
+    (hf : ∀ x, l₁.filter (fun y => cmp y x == .eq) = l₂.filter (fun y => cmp y x == .eq)) :
+    l₁ = l₂ := by
+  induction l₁ generalizing l₂ with
+  | nil => exact hp.nil_eq
+  | cons a t₁ ih =>
+    cases l₂ with
+    | nil => exact absurd hp.eq_nil (by simp)
+    | cons b t₂ =>
+      have hab : cmp a b = .eq := by
+        have hab_le : cmp a b ≠ .gt := by
+          rcases List.mem_cons.mp (hp.symm.mem_iff.mp List.mem_cons_self) with h | h
+          · rw [← h, hc.refl]; decide
+          · exact (List.pairwise_cons.mp h₁).1 b h
+        have hba_le : cmp b a ≠ .gt := by
+          rcases List.mem_cons.mp (hp.mem_iff.mp List.mem_cons_self) with h | h
+          · rw [h, hc.refl]; decide
+          · exact (List.pairwise_cons.mp h₂).1 a h
+        exact hc.eq_of_le_of_le hab_le hba_le
+      have hfa := hf a
+      rw [List.filter_cons, List.filter_cons, ite_eq_left (by rw [hc.refl]; rfl),
+        ite_eq_left (by rw [hc.eq_symm hab]; rfl)] at hfa
+      injection hfa with hhead _
+      subst hhead
+      have ht : t₁ = t₂ := by
+        refine ih hp.cons_inv (List.pairwise_cons.mp h₁).2 (List.pairwise_cons.mp h₂).2 ?_
+        intro x
+        have hfx := hf x
+        rw [List.filter_cons, List.filter_cons] at hfx
+        by_cases hax : (cmp a x == .eq) = true
+        · rw [ite_eq_left hax, ite_eq_left hax] at hfx
+          injection hfx
+        · rwa [ite_eq_right hax, ite_eq_right hax] at hfx
+      rw [ht]
+
+/-- A `compare_ranked`-sorted list with distinct ordinals has strictly increasing ordinals on
+every tie. -/
+theorem tie_monotone_of_sorted_ranked {cmp : α → α → Ordering} {L : List (α × Nat)}
+    (hnd : (L.map Prod.snd).Nodup) (hs : L.Pairwise (fun a b => rankedCmp cmp a b ≠ .gt)) :
+    L.Pairwise (fun a b => cmp a.1 b.1 = .eq → a.2 < b.2) := by
+  refine (hs.and (List.pairwise_map.mp hnd)).imp ?_
+  rintro a b ⟨hle, hne⟩ htie
+  have hcle : compare a.2 b.2 ≠ .gt := by
+    intro hgt
+    apply hle
+    rw [rankedCmp, htie, hgt]
+    rfl
+  exact Nat.lt_of_le_of_ne (Nat.compare_ne_gt.mp hcle) hne
+
+/-- **Tags that only break ties sort like input positions.** Sorting rows tagged with *any*
+distinct ordinals that increase along every tie, then dropping the tags, is the stable sort of
+the untagged rows. `stableSort_eq_map_ranked` is the special case where the tags are the input
+positions; here they may be arbitrary — such as `(task index, row index in task)` pairs
+flattened into global ordinals. -/
+theorem map_fst_stableSort_of_tie_monotone {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {p : List (α × Nat)} (hnd : (p.map Prod.snd).Nodup)
+    (hmono : p.Pairwise (fun a b => cmp a.1 b.1 = .eq → a.2 < b.2)) :
+    (stableSort (rankedCmp cmp) p).map Prod.fst = stableSort cmp (p.map Prod.fst) := by
+  have hr := hc.ranked
+  have hpairs : ∀ x : α, (stableSort (rankedCmp cmp) p).filter (fun q => cmp q.1 x == .eq)
+      = p.filter (fun q => cmp q.1 x == .eq) := by
+    intro x
+    have hs₂ : (p.filter (fun q => cmp q.1 x == .eq)).Pairwise
+        (fun a b => rankedCmp cmp a b ≠ .gt) := by
+      refine ((hmono.filter _).and ((List.pairwise_map.mp hnd).filter _)).imp_of_mem ?_
+      rintro a b ha hb ⟨hmab, hneab⟩
+      have hax : cmp a.1 x = .eq := by simpa using (List.mem_filter.mp ha).2
+      have hbx : cmp b.1 x = .eq := by simpa using (List.mem_filter.mp hb).2
+      have htie : cmp a.1 b.1 = .eq := hc.eq_trans hax (hc.eq_symm hbx)
+      have hlt : rankedCmp cmp a b = .lt := by
+        rw [rankedCmp, htie]
+        exact Nat.compare_eq_lt.mpr (hmab htie)
+      rw [hlt]
+      decide
+    refine eq_of_perm_of_sorted hr ?_ ((stableSort_perm _ p).filter _)
+      ((stableSort_sorted hr p).filter _) hs₂
+    intro a ha b hb he
+    exact eq_of_mem_of_snd_eq hnd
+      ((stableSort_perm _ p).mem_iff.mp (List.mem_filter.mp ha).1)
+      (List.mem_filter.mp hb).1 (rankedCmp_eq_ordinal he)
+  refine eq_of_perm_of_sorted_of_filter_tied hc
+    (((stableSort_perm _ p).map Prod.fst).trans (stableSort_perm cmp (p.map Prod.fst)).symm)
+    ?_ (stableSort_sorted hc _) ?_
+  · refine List.pairwise_map.mpr ((stableSort_sorted hr p).imp ?_)
+    intro a b hab hgt
+    apply hab
+    rw [rankedCmp, hgt]
+    rfl
+  · intro x
+    rw [stableSort_filter_tied hc x (p.map Prod.fst), List.filter_map, List.filter_map]
+    exact congrArg (List.map Prod.fst) (hpairs x)
+
+/-- In a `compare_ranked`-sorted list with distinct ordinals, a row is among the first `k`
+exactly when fewer than `k` rows of the list compare strictly below it. The count is over the
+row multiset, so permutations preserve it — the bridge between a task-local run and the run
+over the whole input. -/
+theorem mem_take_ranked_iff {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {L : List (α × Nat)} (hnd : (L.map Prod.snd).Nodup)
+    (hs : L.Pairwise (fun a b => rankedCmp cmp a b ≠ .gt))
+    {e : α × Nat} (he : e ∈ L) {k : Nat} :
+    e ∈ L.take k ↔ L.countP (fun f => rankedCmp cmp f e == .lt) < k := by
+  have hr := hc.ranked
+  obtain ⟨L₁, L₂, rfl⟩ := List.append_of_mem he
+  have hinj : ∀ a ∈ L₁ ++ e :: L₂, ∀ b ∈ L₁ ++ e :: L₂, rankedCmp cmp a b = .eq → a = b :=
+    fun a ha b hb hab => eq_of_mem_of_snd_eq hnd ha hb (rankedCmp_eq_ordinal hab)
+  have hndl := nodup_of_nodup_map_snd hnd
+  have hem : e ∉ L₁ := fun hmem =>
+    (List.nodup_append.mp hndl).2.2 e hmem e List.mem_cons_self rfl
+  have hem₂ : e ∉ L₂ := (List.nodup_cons.mp (List.nodup_append.mp hndl).2.1).1
+  have hcross := (List.pairwise_append.mp hs).2.2
+  have hcount : (L₁ ++ e :: L₂).countP (fun f => rankedCmp cmp f e == .lt) = L₁.length := by
+    rw [List.countP_append, List.countP_cons]
+    have h₁ : L₁.countP (fun f => rankedCmp cmp f e == .lt) = L₁.length := by
+      have hall : ∀ f ∈ L₁, (rankedCmp cmp f e == .lt) = true := by
+        intro f hf
+        have hne : f ≠ e := fun h => hem (h ▸ hf)
+        have hle : rankedCmp cmp f e ≠ .gt := hcross f hf e List.mem_cons_self
+        cases hfe : rankedCmp cmp f e with
+        | lt => rfl
+        | eq => exact absurd (hinj f (List.mem_append_left _ hf) e
+            (List.mem_append_right _ List.mem_cons_self) hfe) hne
+        | gt => exact absurd hfe hle
+      rw [List.countP_eq_length_filter, List.filter_eq_self.mpr hall]
+    have h₂ : L₂.countP (fun f => rankedCmp cmp f e == .lt) = 0 := by
+      rw [List.countP_eq_zero]
+      intro f hf
+      have hne : f ≠ e := fun h => hem₂ (h ▸ hf)
+      have hle : rankedCmp cmp e f ≠ .gt :=
+        (List.pairwise_cons.mp (List.pairwise_append.mp hs).2.1).1 f hf
+      have hlt : rankedCmp cmp e f = .lt := by
+        cases hef : rankedCmp cmp e f with
+        | lt => rfl
+        | eq => exact absurd (hinj e (List.mem_append_right _ List.mem_cons_self) f
+            (List.mem_append_right _ (List.mem_cons_of_mem _ hf)) hef).symm hne
+        | gt => exact absurd hef hle
+      have hgt : rankedCmp cmp f e = .gt := by rw [hr.swap, hlt]; rfl
+      simp [hgt]
+    have h₃ : (rankedCmp cmp e e == .lt) = false := by
+      rw [hr.refl]
+      rfl
+    rw [h₁, h₂]
+    simp [h₃]
+  rw [hcount]
+  constructor
+  · intro hmem
+    rcases Nat.lt_or_ge L₁.length k with hk | hk
+    · exact hk
+    · exfalso
+      rw [List.take_append_of_le_length hk] at hmem
+      exact hem (List.mem_of_mem_take hmem)
+  · intro hk
+    rw [List.take_append, List.take_of_length_le (by omega)]
+    obtain ⟨n, hn⟩ := Nat.exists_eq_add_of_lt hk
+    have hsub : k - L₁.length = n + 1 := by omega
+    rw [hsub, List.take_succ_cons]
+    exact List.mem_append_right _ List.mem_cons_self
+
+/-- The per-part top-`k` prefixes of a concatenation keep distinct ordinals. -/
+theorem prune_map_snd_nodup {cmp : α → α → Ordering} {I₁ I₂ : List (α × Nat)}
+    (hnd : ((I₁ ++ I₂).map Prod.snd).Nodup) (k : Nat) :
+    (((stableSort (rankedCmp cmp) I₁).take k
+        ++ (stableSort (rankedCmp cmp) I₂).take k).map Prod.snd).Nodup := by
+  rw [List.map_append] at hnd ⊢
+  obtain ⟨hnd₁, hnd₂, hdisj⟩ := List.nodup_append.mp hnd
+  have hsub₁ : (((stableSort (rankedCmp cmp) I₁).take k).map Prod.snd).Sublist
+      ((stableSort (rankedCmp cmp) I₁).map Prod.snd) :=
+    (List.take_sublist k _).map Prod.snd
+  have hsub₂ : (((stableSort (rankedCmp cmp) I₂).take k).map Prod.snd).Sublist
+      ((stableSort (rankedCmp cmp) I₂).map Prod.snd) :=
+    (List.take_sublist k _).map Prod.snd
+  have hperm₁ := (stableSort_perm (rankedCmp cmp) I₁).map Prod.snd
+  have hperm₂ := (stableSort_perm (rankedCmp cmp) I₂).map Prod.snd
+  refine List.nodup_append.mpr ⟨hsub₁.nodup (hperm₁.nodup_iff.mpr hnd₁),
+    hsub₂.nodup (hperm₂.nodup_iff.mpr hnd₂), ?_⟩
+  intro a ha b hb
+  exact hdisj a (hperm₁.mem_iff.mp (hsub₁.subset ha)) b (hperm₂.mem_iff.mp (hsub₂.subset hb))
+
+/-- If a part's top-`k` prefix misses one of the part's rows below `e`, the prefix is full and
+every prefix row is below `e`. -/
+theorem countP_take_eq_of_lt_countP {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {P : List (α × Nat)} (hnd : (P.map Prod.snd).Nodup)
+    (hs : P.Pairwise (fun a b => rankedCmp cmp a b ≠ .gt)) {e : α × Nat} {k : Nat}
+    (hlt : (P.take k).countP (fun f => rankedCmp cmp f e == .lt)
+        < P.countP (fun f => rankedCmp cmp f e == .lt)) :
+    (P.take k).countP (fun f => rankedCmp cmp f e == .lt) = k := by
+  have hr := hc.ranked
+  have hsplit : P.take k ++ P.drop k = P := List.take_append_drop k P
+  have hsum : (P.take k ++ P.drop k).countP (fun f => rankedCmp cmp f e == .lt)
+      = (P.take k).countP (fun f => rankedCmp cmp f e == .lt)
+        + (P.drop k).countP (fun f => rankedCmp cmp f e == .lt) := List.countP_append
+  rw [hsplit] at hsum
+  have hdrop : 0 < (P.drop k).countP (fun f => rankedCmp cmp f e == .lt) := by omega
+  obtain ⟨f, hf, hfe⟩ := List.countP_pos_iff.mp hdrop
+  have hklen : k < P.length := by
+    rcases Nat.lt_or_ge k P.length with h | h
+    · exact h
+    · exfalso
+      rw [List.drop_eq_nil_iff.mpr h] at hf
+      exact absurd hf List.not_mem_nil
+  have hs' : (P.take k ++ P.drop k).Pairwise (fun a b => rankedCmp cmp a b ≠ .gt) :=
+    hsplit.symm ▸ hs
+  have hnd' : (P.take k ++ P.drop k).Nodup := hsplit.symm ▸ nodup_of_nodup_map_snd hnd
+  have hcross := (List.pairwise_append.mp hs').2.2
+  have hdisj := (List.nodup_append.mp hnd').2.2
+  have hall : ∀ g ∈ P.take k, (rankedCmp cmp g e == .lt) = true := by
+    intro g hg
+    have hne : g ≠ f := hdisj g hg f hf
+    have hle : rankedCmp cmp g f ≠ .gt := hcross g hg f hf
+    have hgf : rankedCmp cmp g f = .lt := by
+      cases h : rankedCmp cmp g f with
+      | lt => rfl
+      | eq => exact absurd (eq_of_mem_of_snd_eq hnd ((List.take_sublist k P).subset hg)
+          ((List.drop_sublist k P).subset hf) (rankedCmp_eq_ordinal h)) hne
+      | gt => exact absurd h hle
+    have hge : rankedCmp cmp g e = .lt := hr.lt_trans hgf (by simpa using hfe)
+    simp [hge]
+  rw [List.countP_eq_length_filter, List.filter_eq_self.mpr hall, List.length_take,
+    Nat.min_eq_left (by omega)]
+
+/-- **Pruning each part to its top `k` keeps the first `k` of the merge.** For ranked rows with
+distinct ordinals — the `(task index, row index in task)` tags — the first `k` rows of the
+ranked sort of `I₁ ++ I₂` are exactly the first `k` of the ranked sort of the concatenated
+per-part top-`k` prefixes. -/
+theorem take_stableSort_ranked_prune {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {I₁ I₂ : List (α × Nat)} (hnd : ((I₁ ++ I₂).map Prod.snd).Nodup) (k : Nat) :
+    (stableSort (rankedCmp cmp) ((stableSort (rankedCmp cmp) I₁).take k
+        ++ (stableSort (rankedCmp cmp) I₂).take k)).take k
+      = (stableSort (rankedCmp cmp) (I₁ ++ I₂)).take k := by
+  have hr := hc.ranked
+  have hperm₁ : (stableSort (rankedCmp cmp) I₁).Perm I₁ := stableSort_perm _ I₁
+  have hperm₂ : (stableSort (rankedCmp cmp) I₂).Perm I₂ := stableSort_perm _ I₂
+  have hpermL : (stableSort (rankedCmp cmp) (I₁ ++ I₂)).Perm (I₁ ++ I₂) := stableSort_perm _ _
+  have hpermM : (stableSort (rankedCmp cmp) ((stableSort (rankedCmp cmp) I₁).take k
+      ++ (stableSort (rankedCmp cmp) I₂).take k)).Perm
+      ((stableSort (rankedCmp cmp) I₁).take k ++ (stableSort (rankedCmp cmp) I₂).take k) :=
+    stableSort_perm _ _
+  have hndL := (hpermL.map Prod.snd).nodup_iff.mpr hnd
+  have hndp := prune_map_snd_nodup (cmp := cmp) hnd k
+  have hndM := (hpermM.map Prod.snd).nodup_iff.mpr hndp
+  have hnd₁ : ((stableSort (rankedCmp cmp) I₁).map Prod.snd).Nodup :=
+    (hperm₁.map Prod.snd).nodup_iff.mpr
+      (by rw [List.map_append] at hnd; exact (List.nodup_append.mp hnd).1)
+  have hnd₂ : ((stableSort (rankedCmp cmp) I₂).map Prod.snd).Nodup :=
+    (hperm₂.map Prod.snd).nodup_iff.mpr
+      (by rw [List.map_append] at hnd; exact (List.nodup_append.mp hnd).2.1)
+  have hsL := stableSort_sorted hr (I₁ ++ I₂)
+  have hsM := stableSort_sorted hr ((stableSort (rankedCmp cmp) I₁).take k
+      ++ (stableSort (rankedCmp cmp) I₂).take k)
+  have hs₁ := stableSort_sorted hr I₁
+  have hs₂ := stableSort_sorted hr I₂
+  have hsubp : ∀ e ∈ (stableSort (rankedCmp cmp) I₁).take k
+      ++ (stableSort (rankedCmp cmp) I₂).take k, e ∈ I₁ ++ I₂ := by
+    intro e hep
+    rcases List.mem_append.mp hep with h | h
+    · exact List.mem_append_left _ (hperm₁.mem_iff.mp (List.mem_of_mem_take h))
+    · exact List.mem_append_right _ (hperm₂.mem_iff.mp (List.mem_of_mem_take h))
+  have hcount_le : ∀ e : α × Nat,
+      ((stableSort (rankedCmp cmp) I₁).take k ++ (stableSort (rankedCmp cmp) I₂).take k).countP
+          (fun f => rankedCmp cmp f e == .lt)
+        ≤ (I₁ ++ I₂).countP (fun f => rankedCmp cmp f e == .lt) := by
+    intro e
+    rw [List.countP_append, List.countP_append]
+    have h₁ := (List.take_sublist k (stableSort (rankedCmp cmp) I₁)).countP_le
+      (p := fun f => rankedCmp cmp f e == .lt)
+    have h₂ := (List.take_sublist k (stableSort (rankedCmp cmp) I₂)).countP_le
+      (p := fun f => rankedCmp cmp f e == .lt)
+    rw [hperm₁.countP_eq] at h₁
+    rw [hperm₂.countP_eq] at h₂
+    omega
+  -- the first k of the full merge all survive pruning, with fewer than k rows below them
+  have hLM : ∀ e ∈ (stableSort (rankedCmp cmp) (I₁ ++ I₂)).take k,
+      e ∈ (stableSort (rankedCmp cmp) ((stableSort (rankedCmp cmp) I₁).take k
+        ++ (stableSort (rankedCmp cmp) I₂).take k)).take k := by
+    intro e he
+    have heL := List.mem_of_mem_take he
+    have hcnt : (I₁ ++ I₂).countP (fun f => rankedCmp cmp f e == .lt) < k := by
+      have := (mem_take_ranked_iff hc hndL hsL heL).mp he
+      rwa [hpermL.countP_eq] at this
+    have hcnt' : I₁.countP (fun f => rankedCmp cmp f e == .lt)
+        + I₂.countP (fun f => rankedCmp cmp f e == .lt) < k := by
+      rwa [List.countP_append] at hcnt
+    have hep : e ∈ (stableSort (rankedCmp cmp) I₁).take k
+        ++ (stableSort (rankedCmp cmp) I₂).take k := by
+      rcases List.mem_append.mp (hpermL.mem_iff.mp heL) with h | h
+      · refine List.mem_append_left _ ((mem_take_ranked_iff hc hnd₁ hs₁
+          (hperm₁.mem_iff.mpr h)).mpr ?_)
+        rw [hperm₁.countP_eq]
+        omega
+      · refine List.mem_append_right _ ((mem_take_ranked_iff hc hnd₂ hs₂
+          (hperm₂.mem_iff.mpr h)).mpr ?_)
+        rw [hperm₂.countP_eq]
+        omega
+    refine (mem_take_ranked_iff hc hndM hsM (hpermM.mem_iff.mpr hep)).mpr ?_
+    rw [hpermM.countP_eq]
+    exact Nat.lt_of_le_of_lt (hcount_le e) hcnt
+  -- conversely: were k rows of the input below a pruned survivor, k of them would survive too
+  have hML : ∀ e ∈ (stableSort (rankedCmp cmp) ((stableSort (rankedCmp cmp) I₁).take k
+        ++ (stableSort (rankedCmp cmp) I₂).take k)).take k,
+      e ∈ (stableSort (rankedCmp cmp) (I₁ ++ I₂)).take k := by
+    intro e he
+    have heM := List.mem_of_mem_take he
+    have hep := hpermM.mem_iff.mp heM
+    have hcntp : ((stableSort (rankedCmp cmp) I₁).take k
+        ++ (stableSort (rankedCmp cmp) I₂).take k).countP
+        (fun f => rankedCmp cmp f e == .lt) < k := by
+      have := (mem_take_ranked_iff hc hndM hsM heM).mp he
+      rwa [hpermM.countP_eq] at this
+    rw [List.countP_append] at hcntp
+    refine (mem_take_ranked_iff hc hndL hsL (hpermL.mem_iff.mpr (hsubp e hep))).mpr ?_
+    rw [hpermL.countP_eq]
+    rcases Nat.lt_or_ge ((I₁ ++ I₂).countP (fun f => rankedCmp cmp f e == .lt)) k
+      with hlt | hge
+    · exact hlt
+    exfalso
+    rw [List.countP_append] at hge
+    have h₁ := (List.take_sublist k (stableSort (rankedCmp cmp) I₁)).countP_le
+      (p := fun f => rankedCmp cmp f e == .lt)
+    have h₂ := (List.take_sublist k (stableSort (rankedCmp cmp) I₂)).countP_le
+      (p := fun f => rankedCmp cmp f e == .lt)
+    rw [hperm₁.countP_eq] at h₁
+    rw [hperm₂.countP_eq] at h₂
+    rcases Nat.lt_or_ge (((stableSort (rankedCmp cmp) I₁).take k).countP
+        (fun f => rankedCmp cmp f e == .lt)) (I₁.countP (fun f => rankedCmp cmp f e == .lt))
+      with hside | hside
+    · have hlt₁ : ((stableSort (rankedCmp cmp) I₁).take k).countP
+          (fun f => rankedCmp cmp f e == .lt)
+          < (stableSort (rankedCmp cmp) I₁).countP (fun f => rankedCmp cmp f e == .lt) := by
+        rw [hperm₁.countP_eq]
+        omega
+      have := countP_take_eq_of_lt_countP hc hnd₁ hs₁ hlt₁
+      omega
+    · have hlt₂ : ((stableSort (rankedCmp cmp) I₂).take k).countP
+          (fun f => rankedCmp cmp f e == .lt)
+          < (stableSort (rankedCmp cmp) I₂).countP (fun f => rankedCmp cmp f e == .lt) := by
+        rw [hperm₂.countP_eq]
+        omega
+      have := countP_take_eq_of_lt_countP hc hnd₂ hs₂ hlt₂
+      omega
+  -- mutual membership plus distinct ordinals pin both sorted prefixes to the same list
+  have hndLk := (List.take_sublist k _).nodup (nodup_of_nodup_map_snd hndL)
+  have hndMk := (List.take_sublist k _).nodup (nodup_of_nodup_map_snd hndM)
+  refine eq_of_perm_of_sorted hr ?_
+    ((List.perm_ext_iff_of_nodup hndMk hndLk).mpr fun e => ⟨hML e, hLM e⟩)
+    (hsM.sublist (List.take_sublist k _)) (hsL.sublist (List.take_sublist k _))
+  intro a ha b hb hab
+  exact eq_of_mem_of_snd_eq hnd
+    (hsubp a (hpermM.mem_iff.mp (List.mem_of_mem_take ha)))
+    (hpermL.mem_iff.mp (List.mem_of_mem_take hb)) (rankedCmp_eq_ordinal hab)
+
+/-- Ordinals strictly increase along `zipIdx`. -/
+theorem zipIdx_pairwise_snd_lt : ∀ (l : List α) (k : Nat),
+    (l.zipIdx k).Pairwise (fun a b => a.2 < b.2)
+  | [], _ => List.Pairwise.nil
+  | a :: l, k => by
+    rw [List.zipIdx_cons]
+    exact List.pairwise_cons.mpr
+      ⟨fun b hb => Nat.lt_of_succ_le (List.le_snd_of_mem_zipIdx hb),
+        zipIdx_pairwise_snd_lt l (k + 1)⟩
+
+/-- **Merging two per-task top-N runs.** The top `k` of `xs ++ ys` is the top `k` of the two
+parts' top-`k` candidate lists, concatenated in part order — order-exact, including duplicate
+sort keys, because tied candidates reach the merge in input order. This is the consumer heap of
+the parallel `ORDER BY … LIMIT k` scan: each worker task sends its `BoundedTopN::finish`
+output, and the consumer's own `BoundedTopN` ranks a candidate by its arrival ordinal, which
+orders tied rows exactly like the `(task index, row index in task)` pair. -/
+theorem topN_merge {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat) (xs ys : List α) :
+    topN cmp k (topN cmp k xs ++ topN cmp k ys) = topN cmp k (xs ++ ys) := by
+  have hr := hc.ranked
+  simp only [topN_eq_take hc]
+  have hzip : (xs ++ ys).zipIdx 0 = xs.zipIdx 0 ++ ys.zipIdx xs.length := by
+    rw [List.zipIdx_append, Nat.zero_add]
+  have hndI : ((xs.zipIdx 0 ++ ys.zipIdx xs.length).map Prod.snd).Nodup := by
+    rw [← hzip]
+    exact nodup_zipIdx_snd (xs ++ ys) 0
+  have hmonox : (xs.zipIdx 0).Pairwise
+      (fun a b : α × Nat => cmp a.1 b.1 = .eq → a.2 < b.2) :=
+    (zipIdx_pairwise_snd_lt xs 0).imp fun {a b} h (_ : cmp a.1 b.1 = .eq) => h
+  have hmonoy : (ys.zipIdx xs.length).Pairwise
+      (fun a b : α × Nat => cmp a.1 b.1 = .eq → a.2 < b.2) :=
+    (zipIdx_pairwise_snd_lt ys xs.length).imp fun {a b} h (_ : cmp a.1 b.1 = .eq) => h
+  have hmonoxy : ((xs ++ ys).zipIdx 0).Pairwise
+      (fun a b : α × Nat => cmp a.1 b.1 = .eq → a.2 < b.2) :=
+    (zipIdx_pairwise_snd_lt (xs ++ ys) 0).imp fun {a b} h (_ : cmp a.1 b.1 = .eq) => h
+  have hsx : stableSort cmp xs = (stableSort (rankedCmp cmp) (xs.zipIdx 0)).map Prod.fst := by
+    rw [map_fst_stableSort_of_tie_monotone hc (nodup_zipIdx_snd xs 0) hmonox,
+      List.zipIdx_map_fst]
+  have hsy : stableSort cmp ys
+      = (stableSort (rankedCmp cmp) (ys.zipIdx xs.length)).map Prod.fst := by
+    rw [map_fst_stableSort_of_tie_monotone hc (nodup_zipIdx_snd ys xs.length) hmonoy,
+      List.zipIdx_map_fst]
+  have hsxy : stableSort cmp (xs ++ ys)
+      = (stableSort (rankedCmp cmp) (xs.zipIdx 0 ++ ys.zipIdx xs.length)).map Prod.fst := by
+    rw [← hzip, map_fst_stableSort_of_tie_monotone hc (nodup_zipIdx_snd (xs ++ ys) 0) hmonoxy,
+      List.zipIdx_map_fst]
+  have hbound₁ : ∀ e ∈ (stableSort (rankedCmp cmp) (xs.zipIdx 0)).take k, e.2 < xs.length := by
+    intro e he
+    have := List.snd_lt_of_mem_zipIdx ((stableSort_perm _ _).mem_iff.mp
+      (List.mem_of_mem_take he))
+    omega
+  have hbound₂ : ∀ e ∈ (stableSort (rankedCmp cmp) (ys.zipIdx xs.length)).take k,
+      xs.length ≤ e.2 := fun e he =>
+    List.le_snd_of_mem_zipIdx ((stableSort_perm _ _).mem_iff.mp (List.mem_of_mem_take he))
+  have hmono : ((stableSort (rankedCmp cmp) (xs.zipIdx 0)).take k
+      ++ (stableSort (rankedCmp cmp) (ys.zipIdx xs.length)).take k).Pairwise
+      (fun a b => cmp a.1 b.1 = .eq → a.2 < b.2) := by
+    rw [List.pairwise_append]
+    refine ⟨(tie_monotone_of_sorted_ranked (((stableSort_perm _ _).map Prod.snd).nodup_iff.mpr
+        (nodup_zipIdx_snd xs 0)) (stableSort_sorted hr _)).sublist (List.take_sublist k _),
+      (tie_monotone_of_sorted_ranked (((stableSort_perm _ _).map Prod.snd).nodup_iff.mpr
+        (nodup_zipIdx_snd ys xs.length)) (stableSort_sorted hr _)).sublist
+        (List.take_sublist k _), ?_⟩
+    intro a ha b hb _
+    exact Nat.lt_of_lt_of_le (hbound₁ a ha) (hbound₂ b hb)
+  calc (stableSort cmp ((stableSort cmp xs).take k ++ (stableSort cmp ys).take k)).take k
+      = ((stableSort (rankedCmp cmp) ((stableSort (rankedCmp cmp) (xs.zipIdx 0)).take k
+          ++ (stableSort (rankedCmp cmp) (ys.zipIdx xs.length)).take k)).take k).map
+          Prod.fst := by
+        rw [hsx, hsy, ← List.map_take, ← List.map_take, ← List.map_append,
+          ← map_fst_stableSort_of_tie_monotone hc (prune_map_snd_nodup hndI k) hmono,
+          ← List.map_take]
+    _ = ((stableSort (rankedCmp cmp) (xs.zipIdx 0 ++ ys.zipIdx xs.length)).take k).map
+          Prod.fst := by
+        rw [take_stableSort_ranked_prune hc hndI k]
+    _ = (stableSort cmp (xs ++ ys)).take k := by
+        rw [hsxy, ← List.map_take]
+
+/-- A top-`k` run over its own output is the identity: the output is sorted, so re-sorting and
+re-taking change nothing. -/
+theorem topN_idem {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat) (xs : List α) :
+    topN cmp k (topN cmp k xs) = topN cmp k xs := by
+  rw [topN_eq_take hc, topN_eq_take hc]
+  have hs : ((stableSort cmp xs).take k).Pairwise (fun a b => cmp a b ≠ .gt) :=
+    (stableSort_sorted hc xs).sublist (List.take_sublist k _)
+  rw [stableSort, List.mergeSort_of_pairwise (hs.imp bne_gt_iff.mpr), List.take_take,
+    Nat.min_self]
+
+/-- **Merging any number of per-task top-N runs.** Pruning every task's rows to that task's
+top `k` and merging the candidate lists in task order yields the top `k` of the whole input:
+the parallel plan with one bounded heap per task equals the sequential plan at every task
+count and every task split. -/
+theorem topN_flatten {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat)
+    (parts : List (List α)) :
+    topN cmp k (parts.map (topN cmp k)).flatten = topN cmp k parts.flatten := by
+  induction parts with
+  | nil => rfl
+  | cons p ps ih =>
+    rw [List.map_cons, List.flatten_cons, List.flatten_cons]
+    calc topN cmp k (topN cmp k p ++ (ps.map (topN cmp k)).flatten)
+        = topN cmp k (topN cmp k (topN cmp k p)
+            ++ topN cmp k (ps.map (topN cmp k)).flatten) := (topN_merge hc k _ _).symm
+      _ = topN cmp k (topN cmp k p ++ topN cmp k (ps.map (topN cmp k)).flatten) := by
+            rw [topN_idem hc]
+      _ = topN cmp k (topN cmp k p ++ topN cmp k ps.flatten) := by rw [ih]
+      _ = topN cmp k (p ++ ps.flatten) := topN_merge hc k p ps.flatten
+
+end Merge
 
 /-! ## Lazy admission (`BoundedTopN::try_push_lazy`) -/
 
