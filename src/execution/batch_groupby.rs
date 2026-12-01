@@ -4,6 +4,10 @@
 //! chunk's state into an earlier one (`merge_accumulator`: COUNT/SUM/AVG only). Merging the
 //! chunk states in task order equals sequential aggregation for exact addition
 //! (`foldAcc_append` in `lean/Logq/Aggregate.lean`).
+//!
+//! Each group's key hash is computed once, where its first row is grouped, and stored with
+//! the group. Table resizes and merges use the stored hash and never read or hash a key
+//! again; all states of a process share one seeded hasher, so worker hashes agree.
 
 // Batch aggregation keeps one set of shared accumulator states per group. Keys
 // are encoded from columns directly, so dictionary strings and existing groups
@@ -12,15 +16,18 @@ use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
 use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
 use crate::execution::types::{
-    AccumulatorKind, AccumulatorState, AggregateDef, Expression, ExtractionStrategy, NamedAggregate, StreamResult,
+    AccumulatorKind, AccumulatorState, AggregateDef, Expression, ExtractionStrategy, NamedAggregate, StreamError,
+    StreamResult,
 };
 use crate::functions::FunctionRegistry;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
+use hashbrown::hash_table::Entry;
 use ordered_float::OrderedFloat;
+use std::hash::BuildHasher;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(any(feature = "bench-internals", test))]
 #[path = "group_probe.rs"]
@@ -136,14 +143,12 @@ impl BatchGroupByOperator {
                 }
                 let group_index = if keys.is_empty() {
                     0
-                } else if let Some(index) = state.index.get(key_bytes.as_slice()) {
-                    *index
                 } else {
-                    let key = keys
-                        .iter()
-                        .map(|source| key_value(source, &batch, row, &row_vars, &self.variables))
-                        .collect();
-                    state.insert_group(key_bytes.clone(), key, &defs)?
+                    state.find_or_insert(hash_key(&key_bytes), &key_bytes, &defs, || {
+                        keys.iter()
+                            .map(|source| key_value(source, &batch, row, &row_vars, &self.variables))
+                            .collect()
+                    })?
                 };
                 let group = &mut state.groups[group_index];
                 for (accumulator, source) in group.accumulators.iter_mut().zip(&sources) {
@@ -201,14 +206,75 @@ impl BatchStream for BatchGroupByOperator {
 }
 
 struct RetainedGroup {
+    hash: u64,
+    bytes: Vec<u8>,
     key: Vec<Value>,
     accumulators: Vec<AccumulatorState>,
+}
+
+/// Hash an encoded key. Every state of the process uses this one seeded hasher, so that
+/// states built by different workers can be merged by their stored hashes.
+fn hash_key(bytes: &[u8]) -> u64 {
+    static HASHER: OnceLock<hashbrown::DefaultHashBuilder> = OnceLock::new();
+    #[cfg(test)]
+    KEY_HASHES.with(|count| count.set(count.get() + 1));
+    HASHER.get_or_init(Default::default).hash_one(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEY_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of keys this thread has hashed.
+#[cfg(test)]
+fn key_hashes() -> usize {
+    KEY_HASHES.with(|count| count.get())
+}
+
+const LOW_HALF: u64 = 0xffff_ffff;
+
+/// A table entry: the high half of the group's key hash, and the group's index in the low
+/// half. The table takes both the bucket and the tag of an entry from that high half
+/// (`table_hash`), so a resize reads the entries alone, and a probe compares a key only
+/// when 32 bits of its hash match.
+#[derive(Clone, Copy)]
+struct GroupSlot(u64);
+
+impl GroupSlot {
+    fn new(hash: u64, index: usize) -> Self {
+        Self(hash & !LOW_HALF | index as u64)
+    }
+    fn index(self) -> usize {
+        (self.0 & LOW_HALF) as usize
+    }
+    fn matches(self, hash: u64) -> bool {
+        (self.0 ^ hash) & !LOW_HALF == 0
+    }
+}
+
+/// hashbrown takes a bucket from the low bits of a hash and a tag from its top seven bits.
+/// This puts the high half of a key hash in both places.
+fn table_hash(hash: u64) -> u64 {
+    hash & !LOW_HALF | hash >> 32
+}
+
+fn slot_hash(slot: &GroupSlot) -> u64 {
+    table_hash(slot.0)
+}
+
+/// Group indices live in the low half of a table entry.
+fn check_group_count(groups: usize) -> StreamResult<()> {
+    if groups as u64 > LOW_HALF {
+        return Err(StreamError::General(format!("GROUP BY exceeds {LOW_HALF} groups")));
+    }
+    Ok(())
 }
 
 /// Worker output owns its memory charge until merging or final output transfers
 /// the retained state. SUM/AVG remain f64 here; only finish converts to Value f32.
 pub(crate) struct PartialAggregateState {
-    index: hashbrown::HashMap<Vec<u8>, usize>,
+    table: hashbrown::HashTable<GroupSlot>,
     groups: Vec<RetainedGroup>,
     names: Vec<String>,
     reservation: MemoryReservation,
@@ -228,7 +294,7 @@ impl PartialAggregateState {
 
     fn new(names: Vec<String>, defs: &[AggregateDef], ungrouped: bool, memory: MemoryTracker) -> StreamResult<Self> {
         let mut state = Self {
-            index: hashbrown::HashMap::new(),
+            table: hashbrown::HashTable::new(),
             groups: Vec::new(),
             names,
             reservation: MemoryReservation::new(memory),
@@ -244,46 +310,89 @@ impl PartialAggregateState {
             )?;
         }
         if ungrouped {
-            state.insert_group(Vec::new(), Vec::new(), defs)?;
+            state.find_or_insert(hash_key(&[]), &[], defs, Vec::new)?;
         }
         Ok(state)
     }
 
-    fn insert_group(&mut self, bytes: Vec<u8>, key: Vec<Value>, defs: &[AggregateDef]) -> StreamResult<usize> {
-        let group = RetainedGroup {
-            key,
-            accumulators: defs.iter().map(|def| AccumulatorState::new(&def.kind)).collect(),
-        };
-        if self.reservation.is_enabled() {
-            self.reservation.add(estimate_group(&group, bytes.capacity()))?;
+    /// The index of the group with this encoded key, found with one probe. A new group takes
+    /// its key values from `key`; it is added only once its memory charge succeeds.
+    fn find_or_insert(
+        &mut self,
+        hash: u64,
+        bytes: &[u8],
+        defs: &[AggregateDef],
+        key: impl FnOnce() -> Vec<Value>,
+    ) -> StreamResult<usize> {
+        let Self {
+            table,
+            groups,
+            reservation,
+            ..
+        } = self;
+        let entry = table.entry(
+            table_hash(hash),
+            |slot| slot.matches(hash) && groups[slot.index()].bytes == bytes,
+            slot_hash,
+        );
+        match entry {
+            Entry::Occupied(entry) => Ok(entry.get().index()),
+            Entry::Vacant(entry) => {
+                let index = groups.len();
+                check_group_count(index)?;
+                let group = RetainedGroup {
+                    hash,
+                    bytes: bytes.to_vec(),
+                    key: key(),
+                    accumulators: defs.iter().map(|def| AccumulatorState::new(&def.kind)).collect(),
+                };
+                if reservation.is_enabled() {
+                    reservation.add(estimate_group(&group))?;
+                }
+                entry.insert(GroupSlot::new(hash, index));
+                groups.push(group);
+                Ok(index)
+            }
         }
-        let index = self.groups.len();
-        self.groups.push(group);
-        self.index.insert(bytes, index);
-        Ok(index)
     }
 
     pub(crate) fn merge(&mut self, mut later: Self) -> StreamResult<()> {
         // Move ownership; no finalized values or cloned group payloads cross the
         // queue. Release the donor charge before charging transferred storage.
         later.reservation.resize(0)?;
-        let mut keys: Vec<Option<Vec<u8>>> = (0..later.groups.len()).map(|_| None).collect();
-        for (key, index) in later.index {
-            keys[index] = Some(key);
-        }
-        for (key, later_group) in keys.into_iter().zip(later.groups) {
-            let key = key.unwrap();
-            if let Some(index) = self.index.get(key.as_slice()).copied() {
-                for (left, right) in self.groups[index].accumulators.iter_mut().zip(later_group.accumulators) {
-                    merge_accumulator(left, right);
+        let Self {
+            table,
+            groups,
+            reservation,
+            ..
+        } = self;
+        // Room for the case where every later group is new: the table never grows during
+        // the merge, and each later group is found or placed with one probe by its stored hash.
+        table.reserve(later.groups.len(), slot_hash);
+        groups.reserve(later.groups.len());
+        for later_group in later.groups {
+            let hash = later_group.hash;
+            let entry = table.entry(
+                table_hash(hash),
+                |slot| slot.matches(hash) && groups[slot.index()].bytes == later_group.bytes,
+                slot_hash,
+            );
+            match entry {
+                Entry::Occupied(entry) => {
+                    let group = &mut groups[entry.get().index()];
+                    for (left, right) in group.accumulators.iter_mut().zip(later_group.accumulators) {
+                        merge_accumulator(left, right);
+                    }
                 }
-            } else {
-                if self.reservation.is_enabled() {
-                    self.reservation.add(estimate_group(&later_group, key.capacity()))?;
+                Entry::Vacant(entry) => {
+                    let index = groups.len();
+                    check_group_count(index)?;
+                    if reservation.is_enabled() {
+                        reservation.add(estimate_group(&later_group))?;
+                    }
+                    entry.insert(GroupSlot::new(hash, index));
+                    groups.push(later_group);
                 }
-                let index = self.groups.len();
-                self.groups.push(later_group);
-                self.index.insert(key, index);
             }
         }
         Ok(())
@@ -328,7 +437,7 @@ impl PartialAggregateState {
         if self.reservation.is_enabled() {
             let output_bytes = estimate_batch(&batch);
             self.reservation.resize(retained_bytes.saturating_add(output_bytes))?;
-            self.index.clear();
+            self.table.clear();
             self.reservation.resize(output_bytes)?;
         }
         Ok((batch, self.reservation))
@@ -736,10 +845,10 @@ pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     };
     size_of::<AccumulatorState>() + payload
 }
-fn estimate_group(group: &RetainedGroup, key_capacity: usize) -> usize {
+fn estimate_group(group: &RetainedGroup) -> usize {
     // Includes conservative hash-table load factor and spare group-vector slots.
     96 + 2 * size_of::<RetainedGroup>()
-        + key_capacity
+        + group.bytes.capacity()
         + group.key.capacity() * size_of::<Value>()
         + group.key.iter().map(estimate_value).sum::<usize>()
         + group.accumulators.iter().map(estimate_accumulator).sum::<usize>()
@@ -1488,6 +1597,18 @@ mod tests {
             Err(crate::execution::types::StreamError::MemoryBudgetExceeded)
         ));
         assert_eq!(memory.used(), 0);
+    }
+    #[test]
+    fn test_batch_groupby_hashes_each_row_once_and_merges_with_stored_hashes() {
+        let ints = |range: std::ops::Range<i32>| batches(vec![mixed(range.map(Value::Int).collect())]);
+        let before = key_hashes();
+        let mut first = operator(ints(0..1000), true, &["star"]).consume_partial().unwrap();
+        let second = operator(ints(500..2000), true, &["star"]).consume_partial().unwrap();
+        assert_eq!(key_hashes() - before, 2500, "grouping hashes each row's key once");
+        first.merge(second).unwrap();
+        let (batch, _) = first.finish().unwrap();
+        assert_eq!(batch.len, 2000);
+        assert_eq!(key_hashes() - before, 2500, "merging and finishing hash no key again");
     }
     #[test]
     fn test_batch_groupby_partial_count_stays_i64_until_finish() {
