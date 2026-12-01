@@ -235,3 +235,28 @@ fn limit_zero_evaluates_nothing() {
         "Type Mismatch",
     );
 }
+
+/// `evalExpr` (`.logic`) and `evalBranches`: a predicate used as a value or as a CASE condition
+/// passes its error through unchanged, as it does in WHERE. Every such error used to be
+/// reported as `Key Not Found`.
+#[test]
+fn predicate_errors_in_expressions_keep_their_kind() {
+    let input = "{\"x\": 1, \"s\": \"ab\"}\n";
+    for sql in [
+        "select x < true as r from it",
+        "select s like x as r from it",
+        "select x < true and true as r from it",
+        "select case when x < true then 1 end as r from it",
+        "select not (x < true) as r from it",
+        "select coalesce(x < true, false) as r from it",
+        "select x from it where x < true",
+    ] {
+        assert_all_fail(input, sql, "Type Mismatch");
+    }
+    for sql in [
+        "select x + 2147483647 > 0 as r from it",
+        "select case when x + 2147483647 > 0 then 1 end as r from it",
+    ] {
+        assert_all_fail(input, sql, "32-bit integer range");
+    }
+}

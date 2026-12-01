@@ -166,19 +166,11 @@ impl BoundExpression {
                 result
             }
             Self::Cast(inner, kind) => cast_value(inner.evaluate(batch, row)?, kind),
-            Self::Logic(formula) => Ok(formula
-                .evaluate(batch, row)
-                .map_err(|_| ExpressionError::KeyNotFound)?
-                .map_or(Value::Null, Value::Boolean)),
+            // A condition's error passes through unchanged, as in `Expression::expression_value_impl`.
+            Self::Logic(formula) => Ok(formula.evaluate(batch, row)?.map_or(Value::Null, Value::Boolean)),
             Self::Branch(branches, otherwise) => {
                 for (condition, value) in branches {
-                    // Match Expression's existing EvaluateError ->
-                    // ExpressionError conversion at a formula boundary.
-                    if condition
-                        .evaluate(batch, row)
-                        .map_err(|_| ExpressionError::KeyNotFound)?
-                        == Some(true)
-                    {
+                    if condition.evaluate(batch, row)? == Some(true) {
                         return value.evaluate(batch, row);
                     }
                 }
@@ -869,9 +861,21 @@ mod tests {
             assert_scalar_parity(Expression::Logic(Box::new(formula)));
         }
         assert_scalar_parity(Expression::Branch(
-            vec![(Box::new(error), Box::new(variable("x")))],
+            vec![(Box::new(error.clone()), Box::new(variable("x")))],
             Some(Box::new(variable("fallback"))),
         ));
+        // Parity alone holds when both evaluators replace the error; pin the condition's own one.
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        for expression in [
+            Expression::Logic(Box::new(error.clone())),
+            Expression::Branch(vec![(Box::new(error), Box::new(variable("x")))], None),
+        ] {
+            assert_eq!(
+                expression.expression_value(&Variables::new(), &registry),
+                Err(ExpressionError::TypeMismatch),
+                "{expression:?}"
+            );
+        }
     }
 
     #[test]

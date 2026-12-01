@@ -148,9 +148,13 @@ pub enum ExpressionError {
     ParseDatePart(#[from] common::types::ParseDatePartError),
 }
 
+/// A predicate evaluated as a value (`Expression::Logic`, a CASE condition) keeps its error, as
+/// `evalExpr` and `evalBranches` do in `lean/Logq/Query.lean`.
 impl From<EvaluateError> for ExpressionError {
-    fn from(_: EvaluateError) -> ExpressionError {
-        ExpressionError::KeyNotFound
+    fn from(error: EvaluateError) -> ExpressionError {
+        match error {
+            EvaluateError::Expression(error) => error,
+        }
     }
 }
 
