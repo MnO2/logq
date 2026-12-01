@@ -6,6 +6,13 @@
 
 - Add a Lean 4 model of logq's query semantics in `lean/` (core Lean only): three-valued logic, predicate evaluation with errors and short-circuiting, the row filter, constant folding, the batch bitmap evaluator, exact value comparison, LIKE, accumulators and the merge of parallel partial states, stable sort, top-N, the prefix sort and its IEEE-754 keys, and the bitmap kernels. Merging worker-local GROUP BY states in task order is proved equal to sequential grouping. A build-time audit checks that the 161 headline theorems use only Lean's standard axioms.
 - Add `tests/lean_differential.rs`, which runs random queries over random tables through the row, batch and parallel pipelines and requires each to return the answer of the model's reference interpreter, a `verified-model` CI job, and `scripts/verify.sh`. See [the verification guide](docs/verification.md).
+- Prove that DISTINCT is the representatives of grouping without aggregates (`dedup_eq_groupAcc`), so that merging the chunk groupings in task order is DISTINCT of the whole input, in the same order (`dedup_chunks`, `lean/Logq/Distinct.lean`); the audit now checks 163 headline theorems. The differential test now compares DISTINCT results in first-occurrence order and adds four DISTINCT queries per table.
+
+### Performance
+
+- JSONL readers resolve an object's root keys to fields by comparing each key with the previous row's key at the same position, the first recommendation of the [DuckDB comparison](docs/performance/2026-11-30-duckdb-comparison.md#what-to-adopt). Only keys that differ are hashed, with hashbrown's default hasher instead of SipHash. This applies to the batch, parallel and row readers. Each reader remembers at most 256 key positions and keys of at most 64 bytes. Duplicate keys, field presence, validation of ignored values and error messages are unchanged. On the 1 GB benchmark file, the four harness queries that read fields run 1.15–1.18× faster on one thread and 1.09–1.23× faster with default threads; `count(*)` is unchanged.
+- `SELECT DISTINCT` groups in the scan workers when it reads its whole input. An eligible plan (a supported projection over a plain file of at least 16 MiB, JSONL shards, or one gzip JSONL file) groups by every projected column with no aggregates, as GROUP BY does, and the consumer merges the worker states in task order. The result keeps the first occurrence of each row in input order at every `--threads` setting. A LIMIT above DISTINCT keeps the streaming operator, so input after the requested rows stays unread; so does `--max-memory`, because each worker would hold its own copy of a repeated key. An eligible DISTINCT that fails on more than one thread no longer prints rows before the error; the exit status and message are unchanged. On the 1 GB JSONL benchmark file (hyperfine medians, paired), `select distinct region, method from it` takes 216 ms instead of 468 ms with default threads (12 workers), the time of the GROUP BY control `select method, region, count(*), avg(latency) from it group by method, region` (212 ms, unchanged), and 1,530 ms instead of 1,815 ms with `--threads 1` (GROUP BY control: 1,559 ms, unchanged). `select distinct path` (10,000 keys) and `select distinct request_id` (4.68 million keys) are about 1.4× and 1.2× faster with default threads.
+- The streaming DISTINCT operator encodes each row's key from the borrowed column values with GROUP BY's key encoding, so it allocates only for rows not seen before (1.7 KB instead of 2.1 MB for 32,768 rows with 12 keys). It keeps the existing typed equality, NULL/MISSING distinctness and memory charging; a stored key is charged by its encoded size.
 
 ### Fixed
 
@@ -17,10 +24,6 @@
 - CASE `THEN`/`ELSE` branches accept any expression, including arithmetic and a nested CASE.
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
-
-### Performance
-
-- JSONL readers resolve an object's root keys to fields by comparing each key with the previous row's key at the same position, the first recommendation of the [DuckDB comparison](docs/performance/2026-11-30-duckdb-comparison.md#what-to-adopt). Only keys that differ are hashed, with hashbrown's default hasher instead of SipHash. This applies to the batch, parallel and row readers. Each reader remembers at most 256 key positions and keys of at most 64 bytes. Duplicate keys, field presence, validation of ignored values and error messages are unchanged. On the 1 GB benchmark file, the four harness queries that read fields run 1.15–1.18× faster on one thread and 1.09–1.23× faster with default threads; `count(*)` is unchanged.
 
 ### Documentation
 

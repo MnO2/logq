@@ -86,6 +86,11 @@ pub mod bench_internals {
         )
     }
 
+    /// The sequential batch DISTINCT operator over `child`, for allocation and throughput probes.
+    pub fn batch_distinct(child: Box<dyn BatchStream>) -> Box<dyn BatchStream> {
+        Box::new(crate::execution::batch_distinct::BatchDistinctOperator::new(child))
+    }
+
     pub fn json_like_filter(scanner: Box<dyn BatchStream>, field: &str, pattern: &str) -> Box<dyn BatchStream> {
         Box::new(crate::execution::batch_filter::BatchFilterOperator::new(
             scanner,

@@ -69,6 +69,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Value`](../lean/Logq/Value.lean) | Int, Float (f32 bits), Bool, String, NULL, MISSING; equality; comparison; the ORDER BY order; arithmetic | `Value` (`src/common/types.rs`), `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
 | [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators and their merge; grouping | `AccumulatorState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/batch_groupby.rs`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order | `PartialAggregateState::merge`, `ParallelAggregateStream` (`src/execution/parallel.rs`) |
+| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order | `Node::try_build_parallel_distinct` (`src/execution/types.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
 | [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
@@ -195,6 +196,11 @@ lengths).
 * NULL/MISSING policies: COUNT(*) counts rows (`foldAcc_countStar`); COUNT counts arguments that
   are neither NULL nor MISSING (`foldAcc_count`); SUM of only NULL/MISSING stays empty, i.e.
   NULL (`foldAcc_sum_absent`); MIN, MAX, SUM, AVG ignore NULL and MISSING (`step_absent`).
+* `dedup_eq_groupAcc`, `dedup_chunks`: DISTINCT (`dedup`, the first occurrence of every
+  distinct row) is the representatives of grouping by the whole row with no aggregates, so
+  merging the chunk groupings of any split in task order is DISTINCT of the whole input, with
+  the same rows in the same order. This is the correctness argument of parallel DISTINCT; the
+  hypotheses of `groupAcc_chunks` hold trivially without aggregates.
 * `minMerge_not_sequential`: MIN over values of incomparable types cannot be merged this way;
   logq accordingly plans worker-local aggregation only for COUNT, SUM and AVG.
 * `gkey_eq_iff`: two values fall into the same group exactly when Rust's `Value` equality says
@@ -209,7 +215,7 @@ lengths).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 161 headline theorems depends on anything other than Lean's three standard
+build if any of the 163 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -219,6 +225,7 @@ info: Logq/Audit.lean: 10 theorems checked: standard axioms only    -- predicate
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- values
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- aggregation
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
+info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- float order of the interpreter
 info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- interpreter
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
@@ -253,14 +260,17 @@ AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, [NOT] BETWEEN, truthine
 constants. String literals are randomly single- or double-quoted.
 
 **Comparison**: the same rows in the same order where SQL defines the order (scans in input
-order, any ORDER BY, which must be stable, and LIMIT after it); the same multiset where it
-does not (GROUP BY and DISTINCT without ORDER BY); and an error exactly when the model
-reports one. JSON output cannot distinguish NULL from MISSING, renders NaN and infinities as
-`null`, and prints an integral float without a fraction, so values are compared accordingly
-(an integer exactly, a float by its f32 bit pattern).
+order, any ORDER BY, which must be stable, and LIMIT after it) or logq does (DISTINCT keeps
+the first occurrence of each row in input order on every pipeline); the same multiset where
+neither does (GROUP BY without ORDER BY); and an error exactly when the model reports one.
+JSON output cannot distinguish NULL from MISSING, renders NaN and infinities as `null`, and
+prints an integral float without a fraction, so values are compared accordingly (an integer
+exactly, a float by its f32 bit pattern).
 
-**Depth**: `cargo test` runs 48 tables × 12 queries × 3 pipelines; CI and `scripts/verify.sh`
-run 400 tables. A run of 600 tables (7,200 queries, 21,600 pipeline runs) found no divergence.
+**Depth**: `cargo test` runs 48 tables × 16 queries × 3 pipelines (12 general queries and 4
+DISTINCT queries over mostly plain columns, the shape the parallel pipeline groups in its scan
+workers); CI and `scripts/verify.sh` run 400 tables. A run of 600 tables (7,200 queries, 21,600
+pipeline runs) found no divergence.
 
 **Does it detect bugs?** Each of the defects of section 6 that is visible in query results was
 re-introduced on its own, and the differential test (200 tables) reported it:
@@ -271,6 +281,11 @@ re-introduced on its own, and the differential test (200 tables) reported it:
 | Int/Float comparison through f32 | 3 |
 | Row filter stops at the first UNKNOWN conjunct | 30 |
 | Row-path `ORDER BY … LIMIT 0` reads the input | 32 |
+
+The task-order merge of parallel DISTINCT is checked the same way: merging each worker's state
+into the next one's instead, which puts later first occurrences first, gives 271 divergences
+with 200 tables, all of them DISTINCT queries on the parallel pipeline (GROUP BY without
+ORDER BY is compared as a multiset).
 
 ## 6. Defects found and fixed
 

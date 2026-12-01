@@ -3,6 +3,7 @@ import Logq.Formula
 import Logq.Value
 import Logq.Aggregate
 import Logq.GroupMerge
+import Logq.Distinct
 import Logq.Like
 import Logq.Sort
 import Logq.IEEE

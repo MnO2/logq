@@ -15,7 +15,10 @@
 //!   partial aggregation merged in task order).
 //!
 //! All three must return the model's answer: the same rows in the same order (or the same
-//! multiset where SQL leaves the order open), or an error when the model reports one.
+//! multiset where SQL leaves the order open, as for GROUP BY without ORDER BY), or an error when
+//! the model reports one. DISTINCT keeps the first occurrence of each row in input order on
+//! every pipeline, so its results are compared in order; each table also gets four DISTINCT
+//! queries over mostly plain columns, which the parallel pipeline groups in its scan workers.
 //!
 //! Build the model first:
 //!
@@ -26,7 +29,7 @@
 //!
 //! If the executable is missing, the test is skipped (it passes with a notice) unless
 //! `LOGQ_REQUIRE_LEAN_MODEL=1` is set. `LOGQ_LEAN_MODEL` may point to the executable,
-//! `LOGQ_DIFF_SCENARIOS` sets the number of random tables (default 48, twelve queries each)
+//! `LOGQ_DIFF_SCENARIOS` sets the number of random tables (default 48, sixteen queries each)
 //! and `LOGQ_DIFF_SEED` the first seed.
 
 use serde_json::Value as Json;
@@ -564,15 +567,16 @@ impl Gen<'_> {
             .map(|i| (format!("c{i}"), self.expr(2)))
             .collect();
         let filter = self.where_clause();
-        // Without DISTINCT the scan order is the input order on every pipeline, so any ORDER BY
-        // (stable) and LIMIT are compared exactly. With DISTINCT the order is only defined
-        // through an ORDER BY over every output column.
-        let (order, limit, compare) = if distinct {
+        // Every pipeline keeps the input order, and DISTINCT keeps the first occurrence of each
+        // row in that order (the model's `dedup`), so results are compared exactly. DISTINCT
+        // gets a LIMIT only under an ORDER BY over every output column: the model reads the
+        // whole input for DISTINCT, whereas logq stops reading once LIMIT is satisfied.
+        let (order, limit) = if distinct {
             if self.rng.chance(60) {
                 let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
-                (order, self.limit(), Compare::Exact)
+                (order, self.limit())
             } else {
-                (Vec::new(), None, Compare::Multiset)
+                (Vec::new(), None)
             }
         } else {
             let mut order = Vec::new();
@@ -583,8 +587,42 @@ impl Gen<'_> {
                     }
                 }
             }
-            (order, self.limit(), Compare::Exact)
+            (order, self.limit())
         };
+        self.scan_sql(distinct, &columns, &filter, &order, limit)
+    }
+
+    /// `SELECT DISTINCT` over mostly plain columns, the shape whose parallel pipeline groups
+    /// the rows in the scan workers and merges the groups in input order.
+    fn distinct_query(&mut self) -> Query {
+        let columns: Vec<(String, E)> = (0..1 + self.rng.below(3))
+            .map(|i| {
+                let e = if self.rng.chance(70) {
+                    self.column()
+                } else {
+                    self.expr(1)
+                };
+                (format!("c{i}"), e)
+            })
+            .collect();
+        let filter = self.rng.chance(50).then(|| self.cond(1));
+        let (order, limit) = if self.rng.chance(30) {
+            let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
+            (order, self.limit())
+        } else {
+            (Vec::new(), None)
+        };
+        self.scan_sql(true, &columns, &filter, &order, limit)
+    }
+
+    fn scan_sql(
+        &mut self,
+        distinct: bool,
+        columns: &[(String, E)],
+        filter: &Option<C>,
+        order: &[(String, bool)],
+        limit: Option<usize>,
+    ) -> Query {
         let rng = &mut *self.rng;
         let mut sql = String::from("select ");
         if distinct {
@@ -593,20 +631,24 @@ impl Gen<'_> {
         let items: Vec<_> = columns.iter().map(|(c, e)| format!("{} as {c}", e.sql(rng))).collect();
         sql.push_str(&items.join(", "));
         sql.push_str(" from it");
-        if let Some(c) = &filter {
+        if let Some(c) = filter {
             write!(sql, " where {}", c.sql(rng)).unwrap();
         }
-        push_order_limit(&mut sql, &order, limit);
+        push_order_limit(&mut sql, order, limit);
         let proj: Vec<_> = columns.iter().map(|(c, e)| format!("({c} {})", e.model())).collect();
         let model = format!(
             "(scan {} (proj {}) {} {} {})",
             u8::from(distinct),
             proj.join(" "),
-            where_model(&filter),
-            order_model(&order),
+            where_model(filter),
+            order_model(order),
             limit_model(limit)
         );
-        Query { sql, model, compare }
+        Query {
+            sql,
+            model,
+            compare: Compare::Exact,
+        }
     }
 
     fn aggregate_query(&mut self) -> Query {
@@ -883,6 +925,9 @@ fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> 
     }
 }
 
+/// DISTINCT queries per table, in addition to the general ones.
+const DISTINCT_QUERIES: usize = 4;
+
 /// Generate one table and its queries, run everything, and return a description of every
 /// disagreement.
 fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
@@ -923,7 +968,10 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
 
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
-        (0..queries).map(|_| generator.query()).collect()
+        let mut generated: Vec<Query> = (0..queries).map(|_| generator.query()).collect();
+        // Drawn after the others, so that the queries above stay those of earlier versions.
+        generated.extend((0..DISTINCT_QUERIES).map(|_| generator.distinct_query()));
+        generated
     };
     let mut case = String::new();
     for row in &table {
@@ -1011,7 +1059,7 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
     });
     eprintln!(
         "lean differential: {scenarios} tables, {} queries, 3 pipelines each, {} divergences",
-        scenarios * 12,
+        scenarios * (12 + DISTINCT_QUERIES as u64),
         failures.len()
     );
     assert!(

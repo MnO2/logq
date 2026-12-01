@@ -804,6 +804,15 @@ struct BatchOptions<'a> {
     memory: &'a crate::execution::memory::MemoryTracker,
 }
 
+/// What the scan workers group by before their states are merged in task order.
+#[derive(Clone, Copy)]
+enum ParallelGrouping<'a> {
+    /// GROUP BY these keys with mergeable aggregates.
+    Aggregate(&'a [PathExpr], &'a [NamedAggregate]),
+    /// SELECT DISTINCT: every projected column is a key, and there are no aggregates.
+    Distinct,
+}
+
 impl Node {
     pub fn execution_pipeline(&self) -> ExecutionPipeline {
         self.execution_pipeline_with_variables(&Variables::new())
@@ -1225,20 +1234,67 @@ impl Node {
         required_fields: &[usize],
         options: BatchOptions<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+        Self::try_build_parallel_grouping(
+            ParallelGrouping::Aggregate(keys, aggregates),
+            source,
+            variables,
+            registry,
+            required_fields,
+            options,
+        )
+    }
+
+    /// `SELECT DISTINCT` as grouping by every projected column, with no aggregates (DuckDB
+    /// plans it as `HASH_GROUP_BY` too). The merge appends a later chunk's new groups in their
+    /// order, so the merged groups are the first occurrences in input order, as the streaming
+    /// operator emits them (`dedup_chunks` in `lean/Logq/Distinct.lean`).
+    fn try_build_parallel_distinct(
+        source: &Node,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        required_fields: &[usize],
+        options: BatchOptions<'_>,
+    ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+        Self::try_build_parallel_grouping(
+            ParallelGrouping::Distinct,
+            source,
+            variables,
+            registry,
+            required_fields,
+            options,
+        )
+    }
+
+    fn try_build_parallel_grouping(
+        grouping: ParallelGrouping<'_>,
+        source: &Node,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        required_fields: &[usize],
+        options: BatchOptions<'_>,
+    ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         let BatchOptions {
             threads,
             json_fields,
             memory,
         } = options;
         use crate::execution::batch_groupby::BatchGroupByOperator;
-        if threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
+        if threads <= 1 {
             return None;
+        }
+        if let ParallelGrouping::Aggregate(keys, aggregates) = grouping {
+            if !BatchGroupByOperator::supports_parallel(keys, aggregates) {
+                return None;
+            }
         }
         let (named_list, source) = match source {
             Node::Map(named_list, source) => (named_list, source.as_ref()),
             _ => return None,
         };
-        if !BatchExpressionOperator::supports(named_list) {
+        // Without columns DISTINCT has no key; grouping by none would yield one row.
+        if !BatchExpressionOperator::supports(named_list)
+            || (named_list.is_empty() && matches!(grouping, ParallelGrouping::Distinct))
+        {
             return None;
         }
         let mut projection = Vec::with_capacity(named_list.len());
@@ -1361,6 +1417,19 @@ impl Node {
             types: vec![ColumnType::Mixed; mapped_names.len()],
             names: mapped_names,
         };
+        let (keys, aggregates) = match grouping {
+            ParallelGrouping::Aggregate(keys, aggregates) => (keys.to_vec(), aggregates.to_vec()),
+            // Every column of the worker projection, which keeps the last of repeated output
+            // names as the streaming operator's input batches do.
+            ParallelGrouping::Distinct => (
+                mapped_schema
+                    .names
+                    .iter()
+                    .map(|name| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
+                    .collect(),
+                Vec::new(),
+            ),
+        };
         let named_list = named_list.clone();
         let scope = variables.clone();
         let functions = registry.clone();
@@ -1387,8 +1456,8 @@ impl Node {
         };
         let stream: Box<dyn BatchStream> = match scan {
             ParallelInput::Scan(scan) => Box::new(scan.map_workers(mapped_schema, wrapper).into_aggregate(
-                keys.to_vec(),
-                aggregates.to_vec(),
+                keys,
+                aggregates,
                 variables.clone(),
                 registry.clone(),
                 memory.clone(),
@@ -1398,8 +1467,8 @@ impl Node {
                     path,
                     threads - 1,
                     json_fields?.clone(),
-                    keys.to_vec(),
-                    aggregates.to_vec(),
+                    keys,
+                    aggregates,
                     variables.clone(),
                     registry.clone(),
                     memory.clone(),
@@ -2005,6 +2074,18 @@ impl Node {
                 }
             }
             Node::Distinct(source) => {
+                // DISTINCT reads its whole input unless a LIMIT above it stops early, so the
+                // scan workers can group the rows and the consumer merges their states. Under a
+                // LIMIT the streaming operator stays, so later input and its errors stay unread.
+                // A budgeted query keeps it too: each worker would retain its own copy of a key
+                // that occurs in several chunks, so acceptance would depend on the thread count.
+                if row_limit.is_none() && memory.limit().is_none() {
+                    if let Some(result) =
+                        Self::try_build_parallel_distinct(source, variables, registry, required_fields, options)
+                    {
+                        return Some(result);
+                    }
+                }
                 match source.try_get_batch_limited(
                     variables,
                     registry,
@@ -3779,6 +3860,271 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.1.len(), 16, "filtered rows must never reach the projection");
         assert_eq!(calls.0, (0..4).map(|worker| format!("logq-scan-{worker}")).collect());
+    }
+
+    /// Shards for the DISTINCT routing tests, in path (= input) order. Keys first appear in
+    /// later shards and repeat across shards; the values mix NULL, MISSING, numeric types,
+    /// strings and nested values. `keep` filters rows, and `bad` makes the last shard
+    /// unreadable.
+    fn distinct_shards(directory: &std::path::Path, bad: bool) -> Vec<std::path::PathBuf> {
+        use std::io::Write;
+        let shards = [
+            r#"{"g":"a","x":1,"keep":true} {"g":"a","x":1,"keep":true} {"g":"b","x":1.0,"keep":true} {"g":"z","x":9,"keep":false}"#,
+            r#"{"g":"a","x":1,"keep":true} {"g":"a","x":"1","keep":true} {"g":null,"x":1,"keep":true} {"x":1,"keep":true}"#,
+            "",
+            r#"{"g":"c","x":[1],"keep":true} {"g":"c","x":{"k":1},"keep":true} {"g":"b","x":1.0,"keep":true} {"g":"b","x":1,"keep":true}"#,
+            r#"{"g":"z","x":9,"keep":false} {"g":"z","x":9,"keep":true}"#,
+            r#"{"g":"a","x":-0.0,"keep":true} {"g":"a","x":0.0,"keep":true} {"g":"a","x":0,"keep":true}"#,
+            r#"{"g":null,"x":null,"keep":true} {"g":null,"keep":true} {"keep":true} {"keep":true}"#,
+            r#"{"g":"a","x":1,"keep":true} {"x":1,"keep":true} {"g":"z","x":9,"keep":true}"#,
+        ];
+        let mut paths = Vec::new();
+        for (index, shard) in shards.iter().enumerate() {
+            let mut data: String = shard
+                .split(' ')
+                .filter(|row| !row.is_empty())
+                .map(|row| format!("{row}\n"))
+                .collect();
+            if bad && index == shards.len() - 1 {
+                data.push_str("{\"g\": }\n");
+            }
+            let path = directory.join(format!("{index}.jsonl{}", if index % 2 == 0 { ".gz" } else { "" }));
+            if index % 2 == 0 {
+                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(data.as_bytes()).unwrap();
+                std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+            } else {
+                std::fs::write(&path, data).unwrap();
+            }
+            paths.push(path);
+        }
+        paths
+    }
+
+    /// The first occurrences of (g, x) among the rows of `distinct_shards` that pass `keep`.
+    fn distinct_shard_answer() -> Vec<(Value, Value)> {
+        let object = |name: &str, value: Value| {
+            let mut map = linked_hash_map::LinkedHashMap::new();
+            map.insert(name.to_string(), value);
+            Value::Object(Box::new(map))
+        };
+        let string = |text: &str| Value::String(text.into());
+        let float = |value: f32| Value::Float(OrderedFloat(value));
+        vec![
+            (string("a"), Value::Int(1)),
+            (string("b"), float(1.0)),
+            (string("a"), string("1")),
+            (Value::Null, Value::Int(1)),
+            (Value::Missing, Value::Int(1)),
+            (string("c"), Value::Array(vec![Value::Int(1)])),
+            (string("c"), object("k", Value::Int(1))),
+            (string("b"), Value::Int(1)),
+            (string("z"), Value::Int(9)),
+            (string("a"), float(-0.0)),
+            (string("a"), Value::Int(0)),
+            (Value::Null, Value::Null),
+            (Value::Null, Value::Missing),
+            (Value::Missing, Value::Missing),
+        ]
+    }
+
+    /// `SELECT DISTINCT g, x, record_worker(keep) AS w FROM shards WHERE keep`: the recorded
+    /// projection is constant on the rows that pass, and it records the threads that evaluate it.
+    fn recorded_distinct_input(
+        paths: Vec<std::path::PathBuf>,
+    ) -> (Node, Arc<FunctionRegistry>, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::functions::{Arity, FunctionDef, NullHandling};
+        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = threads.clone();
+        let mut registry = crate::functions::register_all().unwrap();
+        registry
+            .register(FunctionDef {
+                name: "record_worker".into(),
+                arity: Arity::Exact(1),
+                null_handling: NullHandling::Custom,
+                func: Box::new(move |args| {
+                    let name = std::thread::current().name().unwrap_or("unnamed").to_string();
+                    recorded.lock().unwrap().push(name);
+                    Ok(args[0].clone())
+                }),
+            })
+            .unwrap();
+        let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+        let input = Node::Map(
+            // The planner names a projected path after its last segment.
+            vec![
+                Named::Expression(Expression::Variable(path("g")), Some("g".into())),
+                Named::Expression(Expression::Variable(path("x")), Some("x".into())),
+                Named::Expression(
+                    Expression::Function(
+                        "record_worker".into(),
+                        vec![Named::Expression(Expression::Variable(path("keep")), None)],
+                    ),
+                    Some("w".into()),
+                ),
+            ],
+            Box::new(Node::Filter(
+                Box::new(Node::DataSource(
+                    DataSource::Files(paths, "jsonl".into(), "it".into()),
+                    vec![],
+                )),
+                Box::new(Formula::ExpressionPredicate(Box::new(Expression::Variable(path(
+                    "keep",
+                ))))),
+            )),
+        );
+        (input, Arc::new(registry), threads)
+    }
+
+    fn distinct_rows(stream: &mut dyn RecordStream) -> Vec<(Value, Value)> {
+        let mut rows = Vec::new();
+        while let Some(record) = stream.next().unwrap() {
+            let row = record.into_variables();
+            assert_eq!(row.get("w"), Some(&Value::Boolean(true)));
+            let get = |name: &str| row.get(name).cloned().unwrap_or(Value::Missing);
+            rows.push((get("g"), get("x")));
+        }
+        rows
+    }
+
+    #[test]
+    fn parallel_distinct_groups_in_shared_workers_and_keeps_first_occurrences() {
+        let directory = tempfile::tempdir().unwrap();
+        let (input, registry, threads) = recorded_distinct_input(distinct_shards(directory.path(), false));
+        let query = Node::Distinct(Box::new(input));
+        for workers in [1, 2, 4, 8] {
+            threads.lock().unwrap().clear();
+            let mut stream = query.get(Variables::new(), registry.clone(), workers).unwrap();
+            assert_eq!(
+                distinct_rows(stream.as_mut()),
+                distinct_shard_answer(),
+                "{workers} threads"
+            );
+            let threads = threads.lock().unwrap();
+            assert_eq!(threads.len(), 22, "every row that passes WHERE is projected once");
+            assert_eq!(
+                threads.iter().all(|name| name.starts_with("logq-scan-")),
+                workers > 1,
+                "{workers} threads: DISTINCT projects and groups in the scan workers: {threads:?}"
+            );
+        }
+        // The consumer receives the merged groups as one batch, not filtered input batches.
+        let ExecutionStream::Batches(mut batches) = query
+            .get_output_with_memory_limit(Variables::new(), registry, 4, None)
+            .unwrap()
+        else {
+            panic!("DISTINCT over projected JSON runs in batches");
+        };
+        let batch = batches.next_batch().unwrap().unwrap();
+        assert!(matches!(batch.selection, crate::simd::selection::SelectionVector::All));
+        assert_eq!(batch.len, distinct_shard_answer().len());
+        assert_eq!(batch.names, ["g", "x", "w"]);
+        assert!(batches.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator() {
+        let directory = tempfile::tempdir().unwrap();
+        let (input, registry, threads) = recorded_distinct_input(distinct_shards(directory.path(), true));
+        let distinct = Node::Distinct(Box::new(input));
+        let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
+        let unlimited = crate::execution::memory::MemoryTracker::default();
+        let budget = crate::execution::memory::MemoryTracker::new(Some(64 * 1024 * 1024));
+        // A LIMIT above DISTINCT pulls only the rows it needs, so the malformed last shard is
+        // never read; the merged aggregate would read it first.
+        for (limit, memory) in [(Some(3), &unlimited), (None, &budget)] {
+            threads.lock().unwrap().clear();
+            let stream = distinct
+                .try_get_batch_limited(
+                    &Variables::new(),
+                    &registry,
+                    &[],
+                    limit,
+                    BatchOptions {
+                        threads: 4,
+                        json_fields: Some(&fields),
+                        memory,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            let stream: Box<dyn BatchStream> = match limit {
+                Some(limit) => Box::new(BatchLimitOperator::new(stream, limit as u32)),
+                None => stream,
+            };
+            let mut rows = BatchToRowAdapter::new(stream);
+            let expected = distinct_shard_answer();
+            match limit {
+                Some(limit) => assert_eq!(distinct_rows(&mut rows), expected[..limit]),
+                None => {
+                    let mut actual = Vec::new();
+                    let error = loop {
+                        match rows.next() {
+                            Ok(Some(record)) => {
+                                let row = record.into_variables();
+                                actual.push((
+                                    row.get("g").cloned().unwrap_or(Value::Missing),
+                                    row.get("x").cloned().unwrap_or(Value::Missing),
+                                ));
+                            }
+                            Ok(None) => panic!("the malformed shard must fail the query"),
+                            Err(error) => break error,
+                        }
+                    };
+                    assert!(matches!(error, StreamError::Reader), "{error:?}");
+                    assert_eq!(actual, expected, "streamed rows precede the error");
+                }
+            }
+            let threads = threads.lock().unwrap();
+            assert!(
+                !threads.iter().any(|name| name.starts_with("logq-scan-")),
+                "limit {limit:?}, budget {:?}: the streaming operator projects on the consumer: {threads:?}",
+                memory.limit()
+            );
+        }
+        // The query-level LIMIT stays demand-driven at every thread count.
+        let query = Node::Limit(3, Box::new(distinct));
+        for workers in [1, 4] {
+            let mut stream = query.get(Variables::new(), registry.clone(), workers).unwrap();
+            assert_eq!(distinct_rows(stream.as_mut()), distinct_shard_answer()[..3]);
+        }
+    }
+
+    #[test]
+    fn parallel_distinct_needs_every_column_of_a_supported_projection() {
+        let directory = tempfile::tempdir().unwrap();
+        let (input, registry, _) = recorded_distinct_input(distinct_shards(directory.path(), false));
+        let Node::Map(named, source) = input else {
+            unreachable!("projection over the shards")
+        };
+        let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
+        let memory = crate::execution::memory::MemoryTracker::default();
+        let options = |threads| BatchOptions {
+            threads,
+            json_fields: Some(&fields),
+            memory: &memory,
+        };
+        let eligible = Node::Map(named.clone(), source.clone());
+        assert!(Node::try_build_parallel_distinct(&eligible, &Variables::new(), &registry, &[], options(4)).is_some());
+        assert!(Node::try_build_parallel_distinct(&eligible, &Variables::new(), &registry, &[], options(1)).is_none());
+        // `*` and subqueries are not worker-local projections; an empty projection has no key.
+        for named in [
+            vec![Named::Star],
+            vec![
+                named[0].clone(),
+                Named::Expression(
+                    Expression::Subquery(Box::new(Node::DataSource(
+                        DataSource::Stdin("jsonl".into(), "it".into()),
+                        vec![],
+                    ))),
+                    Some("q".into()),
+                ),
+            ],
+            vec![],
+        ] {
+            let input = Node::Map(named, source.clone());
+            assert!(Node::try_build_parallel_distinct(&input, &Variables::new(), &registry, &[], options(4)).is_none());
+        }
     }
 
     fn test_registry() -> Arc<FunctionRegistry> {

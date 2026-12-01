@@ -100,3 +100,53 @@ fn cached_regex_reuses_matching_workspace() {
     eprintln!("1,000 cached regex matches allocated {allocated} bytes");
     assert!(allocated < 4096, "cached regex matching allocated {allocated} bytes");
 }
+
+/// A duplicate row must cost DISTINCT no allocation: its key is hashed from the borrowed
+/// column values, and only a row not seen before stores one.
+#[cfg(feature = "bench-internals")]
+#[test]
+fn sequential_distinct_allocates_keys_only_for_new_rows() {
+    use logq::bench_internals::{
+        BatchSchema, Bitmap, ColumnBatch, ColumnType, SelectionVector, TypedColumn, batch_distinct,
+    };
+    use logq::execution::batch::PrecomputedBatchStream;
+    const ROWS: usize = 4096;
+    const BATCHES: usize = 8;
+    let column = |values: &[&str]| TypedColumn::Mixed {
+        data: (0..ROWS)
+            .map(|row| Value::String(values[row % values.len()].into()))
+            .collect(),
+        null: Bitmap::all_set(ROWS),
+        missing: Bitmap::all_set(ROWS),
+    };
+    let names = vec!["region".to_string(), "method".to_string()];
+    let batches = (0..BATCHES)
+        .map(|_| ColumnBatch {
+            columns: vec![
+                column(&["us-west-2", "us-east-1", "eu-west-1"]),
+                column(&["GET", "POST", "PUT", "DELETE"]),
+            ],
+            names: names.clone(),
+            selection: SelectionVector::All,
+            len: ROWS,
+        })
+        .collect();
+    let schema = BatchSchema {
+        names,
+        types: vec![ColumnType::Mixed; 2],
+    };
+    let mut distinct = batch_distinct(Box::new(PrecomputedBatchStream::new(batches, schema)));
+    let mut rows = 0;
+    let allocated = allocated_during(|| {
+        while let Some(batch) = distinct.next_batch().unwrap() {
+            rows += batch.selection.count_active(batch.len);
+        }
+    });
+    assert_eq!(rows, 12, "3 regions x 4 methods");
+    eprintln!(
+        "DISTINCT over {} rows with 12 keys allocated {allocated} bytes",
+        ROWS * BATCHES
+    );
+    // A key per row is at least two Values, 64 bytes, for each of the 32,768 rows.
+    assert!(allocated < 16 * 1024, "DISTINCT allocated {allocated} bytes");
+}
