@@ -457,41 +457,16 @@ impl PartialAggregateState {
         let mut exact = std::mem::take(&mut self.exact_keys).into_iter().peekable();
         let mut start = 0;
         for (group, &end) in self.key_ends.iter().enumerate() {
-            if let Some((_, values)) = exact.next_if(|(index, _)| *index == group) {
-                for (column, value) in key_columns.iter_mut().zip(values) {
-                    column.push(value);
-                }
-            } else {
-                let mut bytes = &self.keys[start..end];
-                for column in key_columns.iter_mut() {
-                    let value = decode_value(&mut bytes)
-                        .ok_or_else(|| StreamError::General("GROUP BY key could not be decoded".into()))?;
-                    column.push(value);
-                }
-            }
+            let exact_values = exact.next_if(|(index, _)| *index == group).map(|(_, values)| values);
+            push_key(key_columns, &self.keys[start..end], exact_values)?;
             start = end;
             let accumulators = &mut self.accumulators[group * self.stride..(group + 1) * self.stride];
             for (column, accumulator) in aggregate_columns.iter_mut().zip(accumulators) {
                 column.push(accumulator.finalize()?);
             }
         }
-        let columns = columns
-            .into_iter()
-            .map(|data| {
-                let mut null = Bitmap::all_set(len);
-                let mut missing = Bitmap::all_set(len);
-                for (row, value) in data.iter().enumerate() {
-                    match value {
-                        Value::Null => null.unset(row),
-                        Value::Missing => missing.unset(row),
-                        _ => {}
-                    }
-                }
-                TypedColumn::Mixed { data, null, missing }
-            })
-            .collect();
         let batch = ColumnBatch {
-            columns,
+            columns: columns.into_iter().map(mixed_column).collect(),
             names: self.names,
             selection: SelectionVector::All,
             len,
@@ -506,6 +481,349 @@ impl PartialAggregateState {
         }
         Ok((batch, self.reservation))
     }
+
+    fn accumulators_of(&self, group: usize) -> &[AccumulatorState] {
+        &self.accumulators[group * self.stride..(group + 1) * self.stride]
+    }
+
+    /// Merge chunk states in task order and finish them: the groups, order and values of
+    /// merging each state into the first one with `merge` and calling `finish`, as non-empty
+    /// batches in order, each with its own memory charge. From `min_groups` groups in all
+    /// (normally `PARALLEL_MERGE_MIN_GROUPS`) and with more than one thread, the merge is
+    /// partitioned and parallel (`finish_partitioned`).
+    pub(crate) fn finish_merged(
+        states: Vec<Self>,
+        threads: usize,
+        min_groups: usize,
+    ) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
+        let groups: usize = states.iter().map(Self::len).sum();
+        if threads > 1 && states.len() > 1 && groups >= min_groups {
+            return Self::finish_partitioned(states, threads);
+        }
+        let mut states = states.into_iter();
+        let Some(mut merged) = states.next() else {
+            return Ok(Vec::new());
+        };
+        for state in states {
+            merged.merge(state)?;
+        }
+        let (batch, reservation) = merged.finish()?;
+        Ok(if batch.len == 0 {
+            Vec::new()
+        } else {
+            vec![(batch, reservation)]
+        })
+    }
+
+    /// The partitioned merge, as `groupAcc_chunks_partitioned` in `lean/Logq/GroupMerge.lean`
+    /// models it. Every key belongs to a partition chosen by bits of its stored hash. Each
+    /// partition, in parallel, merges its groups of every chunk state in task order: the first
+    /// group of a key becomes its owner and stays where it is, and only an owner whose key
+    /// recurs gets a merged copy of its accumulators (`merge_partition`). Then each chunk
+    /// state, in parallel, emits its owners in its own group order, which in task order is the
+    /// order of first occurrence (`finish_segment`).
+    fn finish_partitioned(states: Vec<Self>, threads: usize) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
+        let tracker = states[0].reservation.tracker();
+        let partitions = threads * 4;
+        let mut index_charge = MemoryReservation::new(tracker.clone());
+        if index_charge.is_enabled() {
+            let groups: usize = states.iter().map(Self::len).sum();
+            index_charge.add((groups + states.len() * (partitions + 1)) * size_of::<u32>())?;
+        }
+        let indexes = run_parallel(threads, (0..states.len()).collect(), |_, task| {
+            Ok(PartitionIndex::new(&states[task].hashes, partitions))
+        })?;
+        let merges = run_parallel(threads, (0..partitions).collect(), |_, partition| {
+            merge_partition(&states, &indexes, partition, &tracker)
+        })?;
+        drop(indexes);
+        drop(index_charge);
+        let segments = run_parallel(threads, states, |task, state| state.finish_segment(task, &merges))?;
+        Ok(segments.into_iter().flatten().collect())
+    }
+
+    /// This chunk state's share of the partitioned output: its groups that own their key, in
+    /// group order, with the merged accumulators of the owners whose key recurs.
+    fn finish_segment(
+        mut self,
+        task: usize,
+        merges: &[PartitionMerge],
+    ) -> StreamResult<Option<(ColumnBatch, MemoryReservation)>> {
+        // The owners of this task in each partition, in group order.
+        let mut owners: Vec<_> = merges
+            .iter()
+            .map(|merge| merge.owners_of(task).iter().peekable())
+            .collect();
+        let len: usize = owners.iter().map(|owners| owners.len()).sum();
+        if len == 0 {
+            return Ok(None);
+        }
+        let stride = self.stride;
+        let mut columns: Vec<Vec<Value>> = (0..self.names.len()).map(|_| Vec::with_capacity(len)).collect();
+        let (key_columns, aggregate_columns) = columns.split_at_mut(self.key_columns);
+        let mut exact = std::mem::take(&mut self.exact_keys).into_iter().peekable();
+        let mut start = 0;
+        for (group, (&hash, &end)) in self.hashes.iter().zip(&self.key_ends).enumerate() {
+            let key = &self.keys[start..end];
+            start = end;
+            let exact_values = exact.next_if(|(index, _)| *index == group).map(|(_, values)| values);
+            let partition = partition_of(hash, merges.len());
+            let Some(&owner) = owners[partition].next_if(|owner| owner.group as usize == group) else {
+                // A later occurrence of a key that an earlier task owns.
+                continue;
+            };
+            push_key(key_columns, key, exact_values)?;
+            if owner.merged == UNMERGED {
+                let accumulators = &mut self.accumulators[group * stride..(group + 1) * stride];
+                for (column, accumulator) in aggregate_columns.iter_mut().zip(accumulators) {
+                    column.push(accumulator.finalize()?);
+                }
+            } else {
+                let merged = owner.merged as usize;
+                let accumulators = &merges[partition].merged[merged * stride..(merged + 1) * stride];
+                for (column, accumulator) in aggregate_columns.iter_mut().zip(accumulators) {
+                    column.push(accumulator.clone().finalize()?);
+                }
+            }
+        }
+        debug_assert!(owners.iter_mut().all(|owners| owners.next().is_none()));
+        let batch = ColumnBatch {
+            columns: columns.into_iter().map(mixed_column).collect(),
+            names: self.names.clone(),
+            selection: SelectionVector::All,
+            len,
+        };
+        // Charge the output while this state's charge is still held; dropping the state
+        // releases its charge.
+        let mut reservation = MemoryReservation::new(self.reservation.tracker());
+        if reservation.is_enabled() {
+            reservation.add(estimate_batch(&batch))?;
+        }
+        Ok(Some((batch, reservation)))
+    }
+}
+
+/// From this many groups in all chunk states, `finish_merged` merges partitions in parallel.
+pub(crate) const PARALLEL_MERGE_MIN_GROUPS: usize = 1 << 16;
+
+/// The partition of a key hash: the low half of the hash scaled to `0..partitions`. Table
+/// entries keep only the high half, so each partition's table sees well-mixed hashes.
+fn partition_of(hash: u64, partitions: usize) -> usize {
+    (((hash & LOW_HALF) * partitions as u64) >> 32) as usize
+}
+
+/// One chunk state's group indices, by partition, each partition's in group order.
+struct PartitionIndex {
+    starts: Vec<u32>,
+    groups: Vec<u32>,
+}
+
+impl PartitionIndex {
+    fn new(hashes: &[u64], partitions: usize) -> Self {
+        let mut starts = vec![0u32; partitions + 1];
+        for &hash in hashes {
+            starts[partition_of(hash, partitions) + 1] += 1;
+        }
+        for partition in 0..partitions {
+            starts[partition + 1] += starts[partition];
+        }
+        let mut next = starts.clone();
+        let mut groups = vec![0u32; hashes.len()];
+        for (group, &hash) in hashes.iter().enumerate() {
+            let slot = &mut next[partition_of(hash, partitions)];
+            groups[*slot as usize] = group as u32;
+            *slot += 1;
+        }
+        Self { starts, groups }
+    }
+
+    fn of(&self, partition: usize) -> &[u32] {
+        &self.groups[self.starts[partition] as usize..self.starts[partition + 1] as usize]
+    }
+}
+
+/// The first group of a key in task order: its task and its index in that task's state, and
+/// the position of its merged accumulators if its key recurs in a later task.
+#[derive(Clone, Copy)]
+struct Owner {
+    task: u32,
+    group: u32,
+    merged: u32,
+}
+
+const UNMERGED: u32 = u32::MAX;
+
+/// One partition's merge: the owners of its keys, in task and group order, and the merged
+/// accumulators of the owners whose key recurs.
+struct PartitionMerge {
+    owners: Vec<Owner>,
+    /// Where each task's owners end in `owners`.
+    task_ends: Vec<usize>,
+    merged: Vec<AccumulatorState>,
+    _reservation: MemoryReservation,
+}
+
+impl PartitionMerge {
+    fn owners_of(&self, task: usize) -> &[Owner] {
+        let start = if task == 0 { 0 } else { self.task_ends[task - 1] };
+        &self.owners[start..self.task_ends[task]]
+    }
+}
+
+/// Merge one partition's groups of every chunk state, task by task, as `merge` would: a key's
+/// first group becomes its owner, and later groups of the key are merged into a copy of the
+/// owner's accumulators. The states are not changed.
+fn merge_partition(
+    states: &[PartialAggregateState],
+    indexes: &[PartitionIndex],
+    partition: usize,
+    tracker: &MemoryTracker,
+) -> StreamResult<PartitionMerge> {
+    let stride = states[0].stride;
+    let candidates: usize = indexes.iter().map(|index| index.of(partition).len()).sum();
+    let mut reservation = MemoryReservation::new(tracker.clone());
+    if reservation.is_enabled() {
+        reservation.add(
+            candidates * (size_of::<Owner>() + 3 * (size_of::<GroupSlot>() + 1)) + states.len() * size_of::<usize>(),
+        )?;
+    }
+    let mut table = hashbrown::HashTable::with_capacity(candidates);
+    let mut owners: Vec<Owner> = Vec::with_capacity(candidates);
+    let mut task_ends = Vec::with_capacity(states.len());
+    let mut merged: Vec<AccumulatorState> = Vec::new();
+    let mut merged_groups = 0;
+    for (task, (state, index)) in states.iter().zip(indexes).enumerate() {
+        for &group in index.of(partition) {
+            let group = group as usize;
+            let hash = state.hashes[group];
+            let key = stored_key(&state.keys, &state.key_ends, group);
+            let entry = table.entry(
+                table_hash(hash),
+                |slot: &GroupSlot| {
+                    let owner = owners[slot.index()];
+                    let first = &states[owner.task as usize];
+                    slot.matches(hash) && stored_key(&first.keys, &first.key_ends, owner.group as usize) == key
+                },
+                slot_hash,
+            );
+            match entry {
+                Entry::Occupied(entry) => {
+                    let owner = &mut owners[entry.get().index()];
+                    if owner.merged == UNMERGED {
+                        let first = states[owner.task as usize].accumulators_of(owner.group as usize);
+                        if reservation.is_enabled() {
+                            reservation.add(estimate_group(0, first, None))?;
+                        }
+                        owner.merged = merged_groups;
+                        merged_groups += 1;
+                        merged.extend_from_slice(first);
+                    }
+                    let copy = owner.merged as usize;
+                    let earlier = &mut merged[copy * stride..(copy + 1) * stride];
+                    for (left, right) in earlier.iter_mut().zip(state.accumulators_of(group)) {
+                        merge_accumulator(left, right.clone());
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    check_group_count(owners.len())?;
+                    entry.insert(GroupSlot::new(hash, owners.len()));
+                    owners.push(Owner {
+                        task: task as u32,
+                        group: group as u32,
+                        merged: UNMERGED,
+                    });
+                }
+            }
+        }
+        task_ends.push(owners.len());
+    }
+    Ok(PartitionMerge {
+        owners,
+        task_ends,
+        merged,
+        _reservation: reservation,
+    })
+}
+
+/// Run `run(index, job)` for every job on up to `threads` scoped threads, taking jobs in
+/// order. The results in job order; or, if a job fails, the error of the first job that
+/// failed, after the jobs already running have finished.
+fn run_parallel<J: Send, T: Send>(
+    threads: usize,
+    jobs: Vec<J>,
+    run: impl Fn(usize, J) -> StreamResult<T> + Sync,
+) -> StreamResult<Vec<T>> {
+    let count = jobs.len();
+    let queue = std::sync::Mutex::new(jobs.into_iter().enumerate());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let finished: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.clamp(1, count.max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        let Some((index, job)) = queue.lock().unwrap().next() else {
+                            break;
+                        };
+                        let result = run(index, job);
+                        if result.is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        done.push((index, result));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers.into_iter().map(|worker| worker.join()).collect()
+    });
+    let mut results: Vec<Option<StreamResult<T>>> = (0..count).map(|_| None).collect();
+    for done in finished {
+        let done = done.map_err(|_| StreamError::General("parallel GROUP BY merge panicked".into()))?;
+        for (index, result) in done {
+            results[index] = Some(result);
+        }
+    }
+    // Jobs are taken in order, so every job before a failed one has a result.
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err(StreamError::General("parallel GROUP BY merge stopped".into()))))
+        .collect()
+}
+
+/// Append one group's key values to the key columns: its exact first-row values if the group
+/// kept them, else the values decoded from its encoded key.
+fn push_key(columns: &mut [Vec<Value>], mut key: &[u8], exact: Option<Box<[Value]>>) -> StreamResult<()> {
+    match exact {
+        Some(values) => {
+            for (column, value) in columns.iter_mut().zip(values) {
+                column.push(value);
+            }
+        }
+        None => {
+            for column in columns.iter_mut() {
+                let value = decode_value(&mut key)
+                    .ok_or_else(|| StreamError::General("GROUP BY key could not be decoded".into()))?;
+                column.push(value);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A `Mixed` column with its NULL and MISSING masks.
+fn mixed_column(data: Vec<Value>) -> TypedColumn {
+    let len = data.len();
+    let mut null = Bitmap::all_set(len);
+    let mut missing = Bitmap::all_set(len);
+    for (row, value) in data.iter().enumerate() {
+        match value {
+            Value::Null => null.unset(row),
+            Value::Missing => missing.unset(row),
+            _ => {}
+        }
+    }
+    TypedColumn::Mixed { data, null, missing }
 }
 
 fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) {
@@ -2332,6 +2650,135 @@ mod tests {
         }
     }
 
+    /// The rows of finished batches, in order.
+    fn rows_of(batches: &[(ColumnBatch, MemoryReservation)]) -> Vec<Vec<Value>> {
+        batches
+            .iter()
+            .flat_map(|(batch, _)| {
+                (0..batch.len).map(move |row| {
+                    batch
+                        .columns
+                        .iter()
+                        .map(|column| BatchToRowAdapter::extract_value(column, row))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    fn random_cuts(rng: &mut Lcg, len: usize) -> Vec<usize> {
+        let mut cuts: Vec<usize> = (0..1 + rng.below(6)).map(|_| rng.below(len + 1)).collect();
+        cuts.extend([0, len]);
+        cuts.sort_unstable();
+        cuts
+    }
+
+    #[test]
+    fn test_batch_groupby_partitioned_merge_matches_first_occurrence_model() {
+        let mut rng = Lcg(0xbad_c0de);
+        for case in 0..40 {
+            let rows = random_rows(&mut rng);
+            let cuts = random_cuts(&mut rng, rows.len());
+            for with_aggregates in [true, false] {
+                let expected = first_occurrence_model(&rows, with_aggregates);
+                // One thread merges serially; more threads merge partitions in parallel.
+                for threads in [1, 2, 5] {
+                    let context =
+                        format!("case {case}, aggregates {with_aggregates}, threads {threads}, cuts {cuts:?}");
+                    let memory = MemoryTracker::new(Some(usize::MAX / 2));
+                    let states: Vec<_> = cuts
+                        .windows(2)
+                        .map(|chunk| {
+                            keyed_operator(&rows[chunk[0]..chunk[1]], with_aggregates)
+                                .with_memory_tracker(memory.clone())
+                                .consume_partial()
+                                .unwrap()
+                        })
+                        .collect();
+                    let batches = PartialAggregateState::finish_merged(states, threads, 0).unwrap();
+                    let got = rows_of(&batches);
+                    assert_eq!(got.len(), expected.len(), "{context}");
+                    for (row, (got, want)) in got.iter().zip(&expected).enumerate() {
+                        assert!(
+                            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| same_representation(g, w)),
+                            "{context}: row {row}: {got:?} != {want:?}"
+                        );
+                    }
+                    assert!(batches.iter().all(|(batch, _)| batch.len > 0), "{context}");
+                    let output: usize = batches.iter().map(|(batch, _)| estimate_batch(batch)).sum();
+                    assert_eq!(memory.used(), output, "{context}");
+                    drop(batches);
+                    assert_eq!(memory.used(), 0, "{context}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn test_batch_groupby_partitioned_merge_of_ungrouped_states() {
+        let states: Vec<_> = [
+            vec![Value::Int(16_777_216), Value::Int(1)],
+            vec![],
+            vec![Value::Int(-16_777_216)],
+        ]
+        .into_iter()
+        .map(|values| {
+            operator(batches(vec![mixed(values)]), false, &["sum", "avg", "count", "star"])
+                .consume_partial()
+                .unwrap()
+        })
+        .collect();
+        let batches = PartialAggregateState::finish_merged(states, 3, 0).unwrap();
+        assert_eq!(
+            rows_of(&batches),
+            vec![vec![
+                Value::Float(OrderedFloat(1.0)),
+                Value::Float(OrderedFloat(1.0 / 3.0)),
+                Value::Int(3),
+                Value::Int(3)
+            ]]
+        );
+    }
+    #[test]
+    fn test_batch_groupby_partitioned_merge_errors_like_the_serial_merge_and_releases_memory() {
+        // Ten keys in each of three chunks; one key's COUNT(*) overflows only after merging.
+        let rows: Vec<(Value, Value)> = (0..30).map(|row| (Value::Int(row % 10), Value::Int(1))).collect();
+        let states = |memory: &MemoryTracker| -> Vec<PartialAggregateState> {
+            let mut states: Vec<_> = rows
+                .chunks(10)
+                .map(|chunk| {
+                    keyed_operator(chunk, true)
+                        .with_memory_tracker(memory.clone())
+                        .consume_partial()
+                        .unwrap()
+                })
+                .collect();
+            states[1].accumulators[3 * 4 + 1] = AccumulatorState::CountStar(i32::MAX as i64);
+            states
+        };
+        let serial = PartialAggregateState::finish_merged(states(&MemoryTracker::default()), 1, 0)
+            .err()
+            .unwrap();
+        for threads in [2, 3] {
+            let memory = MemoryTracker::new(Some(usize::MAX / 2));
+            let error = PartialAggregateState::finish_merged(states(&memory), threads, 0)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), serial.to_string());
+            assert_eq!(memory.used(), 0);
+        }
+        // The partitions' charges count against the shared budget too.
+        let unlimited = MemoryTracker::new(Some(usize::MAX / 2));
+        let retained = {
+            let states = states(&unlimited);
+            unlimited.used() + states.iter().map(|state| state.len()).sum::<usize>() * size_of::<GroupSlot>() / 2
+        };
+        let memory = MemoryTracker::new(Some(retained));
+        let error = PartialAggregateState::finish_merged(states(&memory), 2, 0)
+            .err()
+            .unwrap();
+        assert!(matches!(error, StreamError::MemoryBudgetExceeded), "{error}");
+        assert_eq!(memory.used(), 0);
+    }
     #[test]
     fn test_batch_groupby_output_keys_are_the_first_rows_values() {
         let instant = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").unwrap();

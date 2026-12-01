@@ -68,7 +68,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
 | [`Value`](../lean/Logq/Value.lean) | Int, Float (f32 bits), Bool, String, NULL, MISSING; equality; comparison; the ORDER BY order; arithmetic | `Value` (`src/common/types.rs`), `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
 | [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators and their merge; grouping | `AccumulatorState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/batch_groupby.rs`) |
-| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order | `PartialAggregateState::merge`, `ParallelAggregateStream` (`src/execution/parallel.rs`) |
+| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition | `PartialAggregateState::merge`, `PartialAggregateState::finish_merged`, `ParallelAggregateStream` (`src/execution/parallel.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
 | [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
@@ -192,6 +192,11 @@ lengths).
   task order — starting from the first chunk's state, as `ParallelAggregateStream` does —
   gives the sequential grouping: the same groups, representative key values, accumulators,
   order of first occurrence and error. This is the correctness argument of parallel GROUP BY.
+* `groupAcc_chunks_partitioned`: the same for the partitioned merge that the consumer uses for
+  many groups. Keys are assigned to partitions by any function of the key; each partition
+  merges its groups of every chunk state in task order (`partMerge_eq`: the task-order merge
+  restricted to the partition); then the chunk states are walked in task order, emitting each
+  group whose key occurs in no earlier chunk as its partition merged it (`restore_partMerge`).
 * NULL/MISSING policies: COUNT(*) counts rows (`foldAcc_countStar`); COUNT counts arguments that
   are neither NULL nor MISSING (`foldAcc_count`); SUM of only NULL/MISSING stays empty, i.e.
   NULL (`foldAcc_sum_absent`); MIN, MAX, SUM, AVG ignore NULL and MISSING (`step_absent`).

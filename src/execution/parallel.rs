@@ -10,7 +10,9 @@
 use crate::common::types::Value;
 use crate::common::types::Variables;
 use crate::execution::batch::*;
-use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateState, output_names};
+use crate::execution::batch_groupby::{
+    BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, output_names,
+};
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::log_schema::LogSchema;
@@ -736,11 +738,15 @@ impl ParallelBatchStream {
             types: vec![ColumnType::Mixed; names.len()],
             names,
         };
+        let mut collect = false;
+        let mut threads = 1;
         if let Some(pending) = self.pending.get_mut() {
             if let Some(factory) = pending.make_aggregate_stream.take() {
                 pending.make_stream = factory;
                 pending.tasks = pending.count;
             }
+            collect = pending.tasks <= pending.count;
+            threads = pending.count;
         }
         self.memory = memory;
         self.remaining = None;
@@ -755,6 +761,10 @@ impl ParallelBatchStream {
             schema,
             consumed: false,
             output_memory: MemoryReservation::default(),
+            pending: VecDeque::new(),
+            collect,
+            threads,
+            parallel_merge_min_groups: PARALLEL_MERGE_MIN_GROUPS,
         }
     }
 
@@ -964,24 +974,44 @@ impl Drop for ParallelBatchStream {
 
 /// Worker-local aggregation sends mergeable states, preserving SUM/AVG f64
 /// accumulators until the final result is produced on the consumer thread.
+///
+/// When every worker sends one state (no more tasks than workers), the consumer keeps all
+/// of them and merges them at once (`PartialAggregateState::finish_merged`), in parallel
+/// partitions when they hold many groups; the output may then come in several batches, in
+/// order. Otherwise it merges each state as it arrives, so that only the merged state and
+/// the queued states are retained.
 pub(crate) struct ParallelAggregateStream {
     scan: ParallelBatchStream,
     schema: BatchSchema,
     consumed: bool,
     output_memory: MemoryReservation,
+    /// Output batches not yet returned, each with its memory charge.
+    pending: VecDeque<(ColumnBatch, MemoryReservation)>,
+    collect: bool,
+    threads: usize,
+    parallel_merge_min_groups: usize,
 }
 
 impl ParallelAggregateStream {
-    fn consume(&mut self) -> StreamResult<Option<ColumnBatch>> {
+    #[cfg(test)]
+    pub(crate) fn with_parallel_merge_min_groups(mut self, groups: usize) -> Self {
+        self.parallel_merge_min_groups = groups;
+        self
+    }
+
+    fn consume(&mut self) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
         self.scan
             .start_workers()
             .map_err(|error| StreamError::General(format!("could not start parallel aggregate worker: {error}")))?;
         let mut merged: Option<PartialAggregateState> = None;
+        let mut states = Vec::new();
         loop {
             let message = self.scan.receivers.borrow().front().map(Receiver::recv);
             match message {
                 Some(Ok(ScanMessage::Partial(state))) => {
-                    if let Some(merged) = merged.as_mut() {
+                    if self.collect {
+                        states.push(*state);
+                    } else if let Some(merged) = merged.as_mut() {
                         merged.merge(*state)?;
                     } else {
                         merged = Some(*state);
@@ -1010,10 +1040,10 @@ impl ParallelAggregateStream {
             }
         }
         self.scan.stop();
-        let state = match merged {
-            Some(state) => state,
-            None => {
-                let spec = self.scan.aggregate.as_ref().unwrap();
+        states.extend(merged);
+        if states.is_empty() {
+            let spec = self.scan.aggregate.as_ref().unwrap();
+            states.push(
                 BatchGroupByOperator::new(
                     Box::new(PrecomputedBatchStream::new(vec![], self.scan.schema.clone())),
                     spec.keys.clone(),
@@ -1022,31 +1052,36 @@ impl ParallelAggregateStream {
                     spec.registry.clone(),
                 )
                 .with_memory_tracker(self.scan.memory.clone())
-                .consume_partial()?
-            }
-        };
-        let (batch, reservation) = state.finish()?;
-        self.output_memory = reservation;
-        if batch.len == 0 {
-            self.output_memory.resize(0)?;
-            return Ok(None);
+                .consume_partial()?,
+            );
         }
-        Ok(Some(batch))
+        PartialAggregateState::finish_merged(states, self.threads, self.parallel_merge_min_groups)
     }
 }
 
 impl BatchStream for ParallelAggregateStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        if self.consumed {
-            self.output_memory.resize(0)?;
-            return Ok(None);
+        if !self.consumed {
+            self.consumed = true;
+            match self.consume() {
+                Ok(batches) => self.pending = batches.into(),
+                Err(error) => {
+                    self.scan.stop();
+                    return Err(error);
+                }
+            }
         }
-        self.consumed = true;
-        let result = self.consume();
-        if result.is_err() {
-            self.scan.stop();
+        // Each batch's charge lasts until the next pull, as for a single output batch.
+        match self.pending.pop_front() {
+            Some((batch, reservation)) => {
+                self.output_memory = reservation;
+                Ok(Some(batch))
+            }
+            None => {
+                self.output_memory.resize(0)?;
+                Ok(None)
+            }
         }
-        result
     }
     fn schema(&self) -> &BatchSchema {
         &self.schema
@@ -2231,6 +2266,77 @@ mod streaming_tests {
             );
         }
         assert!(grouped.next_batch().unwrap().is_none());
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn parallel_partitioned_merge_keeps_sequential_groups_and_order() {
+        use crate::execution::types::{Aggregate, Expression, Named, NamedAggregate};
+        use crate::syntax::ast::{PathExpr, PathSegment};
+        let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+        let aggregates = || {
+            vec![
+                NamedAggregate::new(Aggregate::Count(CountAggregate::new(), Named::Star), Some("n".into())),
+                NamedAggregate::new(
+                    Aggregate::Sum(
+                        SumAggregate::new(),
+                        Named::Expression(Expression::Variable(path("x")), None),
+                    ),
+                    Some("s".into()),
+                ),
+            ]
+        };
+        // Mostly distinct keys, and a few that recur in every task.
+        let data: String = (0..20_000)
+            .map(|i| {
+                let key = if i % 7 == 0 {
+                    format!("\"hot-{}\"", i % 5)
+                } else {
+                    format!("\"k-{}\"", (i * 7919) % 20_000)
+                };
+                format!("{{\"g\":{key},\"x\":{}}}\n", i % 11)
+            })
+            .collect();
+        let rows = |stream: &mut dyn BatchStream| {
+            let mut rows = Vec::new();
+            while let Some(batch) = stream.next_batch().unwrap() {
+                for row in 0..batch.len {
+                    if batch.selection.is_active(row, batch.len) {
+                        rows.push(
+                            batch
+                                .columns
+                                .iter()
+                                .map(|column| BatchToRowAdapter::extract_value(column, row))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+            }
+            rows
+        };
+        let fields = vec!["g".to_string(), "x".to_string()];
+        let sequential = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 1, fields.clone(), None).unwrap();
+        let mut sequential = BatchGroupByOperator::new(
+            Box::new(sequential),
+            vec![path("g")],
+            aggregates(),
+            Variables::new(),
+            Arc::new(FunctionRegistry::new()),
+        );
+        let expected = rows(&mut sequential);
+        assert!(expected.len() > 10_000);
+        let memory = MemoryTracker::new(Some(256 * 1024 * 1024));
+        let scan = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, fields, None).unwrap();
+        let mut grouped = scan
+            .into_aggregate(
+                vec![path("g")],
+                aggregates(),
+                Variables::new(),
+                Arc::new(FunctionRegistry::new()),
+                memory.clone(),
+            )
+            .with_parallel_merge_min_groups(0);
+        assert_eq!(rows(&mut grouped), expected);
         assert_eq!(memory.used(), 0);
     }
 
