@@ -93,8 +93,10 @@ pub enum StreamError {
     Expression(#[from] ExpressionError),
     #[error("Reader Error")]
     Reader,
-    #[error("Aggregate Error")]
-    Aggregate,
+    /// An aggregate's own error, with its kind and message (`Acc.step` in
+    /// `lean/Logq/Aggregate.lean` for `InvalidType`).
+    #[error("{0}")]
+    Aggregate(#[from] AggregateError),
     #[error("query exceeded memory budget (--max-memory)")]
     MemoryBudgetExceeded,
     #[error("{0}")]
@@ -104,17 +106,6 @@ pub enum StreamError {
 impl From<ReaderError> for StreamError {
     fn from(_: ReaderError) -> StreamError {
         StreamError::Reader
-    }
-}
-
-impl From<AggregateError> for StreamError {
-    fn from(error: AggregateError) -> StreamError {
-        match error {
-            AggregateError::CardinalityOverflow | AggregateError::InvalidPercentile => {
-                StreamError::General(error.to_string())
-            }
-            _ => StreamError::Aggregate,
-        }
     }
 }
 

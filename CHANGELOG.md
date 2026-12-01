@@ -18,6 +18,7 @@
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
 - A predicate used as a value (a SELECT item, a CASE condition, a function argument) reports its own error, as it does in WHERE: `select x < true as r from it` fails with `Type Mismatch` instead of `Key Not Found` and the hint to check the column name.
+- Aggregate errors keep their kind and message on every pipeline: `sum(s)` over a string fails with `Invalid Type`, pointing at the aggregate call, instead of `Aggregate Error`. `StreamError::Aggregate` now carries the `AggregateError`, including cardinality and percentile errors, which were `StreamError::General` before.
 
 ### Documentation
 

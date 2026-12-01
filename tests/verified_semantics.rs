@@ -260,3 +260,20 @@ fn predicate_errors_in_expressions_keep_their_kind() {
         assert_all_fail(input, sql, "32-bit integer range");
     }
 }
+
+/// `Acc.step`: SUM and AVG of a value that is not a number, NULL or MISSING fail with
+/// `invalidType`. Every pipeline used to report it as `Aggregate Error`.
+#[test]
+fn aggregate_type_errors_keep_their_kind() {
+    let input = "{\"k\": 1, \"x\": 2, \"s\": \"ab\", \"b\": true}\n";
+    for sql in [
+        "select sum(s) as t from it",
+        "select avg(s) as t from it",
+        "select sum(b) as t from it",
+        "select count(*) as n, sum(x) as t, avg(b) as a from it",
+        "select k, sum(s) as t from it group by k",
+        "select k, avg(b) as a from it group by k order by k asc limit 1",
+    ] {
+        assert_all_fail(input, sql, "error: Invalid Type");
+    }
+}

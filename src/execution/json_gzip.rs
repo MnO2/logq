@@ -664,6 +664,7 @@ fn run_profile(
 #[cfg(all(test, feature = "bench-internals"))]
 mod tests {
     use super::*;
+    use crate::execution::types::AggregateError;
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
 
@@ -757,7 +758,7 @@ mod tests {
                     flate2::read::MultiGzDecoder::new(io::Cursor::new(bytes)),
                     config(4, 1024)
                 ),
-                Err(StreamError::Aggregate)
+                Err(StreamError::Aggregate(AggregateError::InvalidType))
             ),
             "the earlier parser/aggregate failure precedes the late decoder CRC error"
         );
@@ -806,7 +807,7 @@ mod tests {
                 if rows < crate::execution::batch::BATCH_SIZE {
                     StreamError::Reader
                 } else {
-                    StreamError::Aggregate
+                    StreamError::Aggregate(AggregateError::InvalidType)
                 }
             );
             let actual = completes_with_released_memory(
