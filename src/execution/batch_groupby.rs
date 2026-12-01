@@ -144,7 +144,8 @@ impl BatchGroupByOperator {
                 let group_index = if keys.is_empty() {
                     0
                 } else {
-                    state.find_or_insert(hash_key(&key_bytes), &key_bytes, &defs, || {
+                    let hash = state.hash_key(&key_bytes);
+                    state.find_or_insert(hash, &key_bytes, &defs, || {
                         let exact = keys
                             .iter()
                             .all(|source| key_is_exact(source, &batch, row, &row_vars, &self.variables));
@@ -211,13 +212,11 @@ impl BatchStream for BatchGroupByOperator {
     }
 }
 
-/// Hash an encoded key. Every state of the process uses this one seeded hasher, so that
-/// states built by different workers can be merged by their stored hashes.
-fn hash_key(bytes: &[u8]) -> u64 {
+/// The process's one seeded key hasher. Every state hashes with a copy of it, so that states
+/// built by different workers can be merged by their stored hashes.
+fn key_hasher() -> &'static hashbrown::DefaultHashBuilder {
     static HASHER: OnceLock<hashbrown::DefaultHashBuilder> = OnceLock::new();
-    #[cfg(test)]
-    KEY_HASHES.with(|count| count.set(count.get() + 1));
-    HASHER.get_or_init(Default::default).hash_one(bytes)
+    HASHER.get_or_init(Default::default)
 }
 
 #[cfg(test)]
@@ -280,6 +279,7 @@ fn check_group_count(groups: usize) -> StreamResult<()> {
 /// when the encoding does not reproduce the first row's key values (`key_is_exact`), as for
 /// `-0.0` or a date-time offset, are those values kept as well, in `exact_keys`.
 pub(crate) struct PartialAggregateState {
+    hasher: hashbrown::DefaultHashBuilder,
     table: hashbrown::HashTable<GroupSlot>,
     hashes: Vec<u64>,
     keys: Vec<u8>,
@@ -313,6 +313,7 @@ impl PartialAggregateState {
 
     fn new(names: Vec<String>, defs: &[AggregateDef], ungrouped: bool, memory: MemoryTracker) -> StreamResult<Self> {
         let mut state = Self {
+            hasher: key_hasher().clone(),
             table: hashbrown::HashTable::new(),
             hashes: Vec::new(),
             keys: Vec::new(),
@@ -335,9 +336,17 @@ impl PartialAggregateState {
             )?;
         }
         if ungrouped {
-            state.find_or_insert(hash_key(&[]), &[], defs, || None)?;
+            let hash = state.hash_key(&[]);
+            state.find_or_insert(hash, &[], defs, || None)?;
         }
         Ok(state)
+    }
+
+    /// Hash an encoded key (with the process's key hasher).
+    fn hash_key(&self, bytes: &[u8]) -> u64 {
+        #[cfg(test)]
+        KEY_HASHES.with(|count| count.set(count.get() + 1));
+        self.hasher.hash_one(bytes)
     }
 
     /// The number of groups.
