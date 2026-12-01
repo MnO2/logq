@@ -1,9 +1,10 @@
 //! The nom parser from query text to the AST (`ast::Query`).
 //!
-//! Expressions use precedence climbing (OR < AND < prefix NOT < `=`/`!=` < `<`/`>` …
-//! < `+`/`-`/`||` < `*`/`/`); postfix IS, LIKE, IN and BETWEEN bind to the preceding operand.
-//! String literals are single- or double-quoted; keywords are case-insensitive. The
-//! application rejects queries with unconsumed input.
+//! Expressions use precedence climbing with the levels of PartiQL's reference grammar:
+//! OR < AND < prefix NOT < the comparisons and the predicates IS, LIKE, IN and BETWEEN (one
+//! left-associative level) < `+`/`-`/`||` < `*`/`/`. String literals are single- or
+//! double-quoted; keywords are case-insensitive. The application rejects queries with
+//! unconsumed input.
 
 use super::ast;
 use ordered_float::OrderedFloat;
@@ -300,27 +301,25 @@ fn factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     )(i)
 }
 
-fn expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    lazy_static! {
-        static ref PRECEDENCE_TABLE: HashMap<&'static str, (u32, bool)> = {
-            let mut m = HashMap::new();
-            m.insert("*", (7, true));
-            m.insert("/", (7, true));
-            m.insert("+", (6, true));
-            m.insert("-", (6, true));
-            m.insert("||", (6, true));
-            m.insert("<", (4, true));
-            m.insert("<=", (4, true));
-            m.insert(">", (4, true));
-            m.insert(">=", (4, true));
-            m.insert("=", (3, true));
-            m.insert("!=", (3, true));
-            m.insert("and", (2, true));
-            m.insert("or", (1, true));
-            m
-        };
-    }
+lazy_static! {
+    /// Binary operators: precedence and left associativity.
+    static ref PRECEDENCE_TABLE: HashMap<&'static str, (u32, bool)> = {
+        let mut m = HashMap::new();
+        m.insert("*", (5, true));
+        m.insert("/", (5, true));
+        m.insert("+", (4, true));
+        m.insert("-", (4, true));
+        m.insert("||", (4, true));
+        for comparison in ["=", "!=", "<", "<=", ">", ">="] {
+            m.insert(comparison, (PREDICATE_PRECEDENCE, true));
+        }
+        m.insert("and", (2, true));
+        m.insert("or", (1, true));
+        m
+    };
+}
 
+fn expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     let (i1, expr) = parse_expression_at_precedence(i, 1, &PRECEDENCE_TABLE)?;
     // Atoms historically consumed trailing whitespace, but CAST/CASE and
     // postfix forms such as IN do not. Normalize at the expression boundary
@@ -714,9 +713,16 @@ fn parse_expression_atom(i: &str) -> IResult<&str, ast::Expression, nom::error::
     ))(i)
 }
 
-/// The precedence at which a prefix `NOT` takes its operand: above AND and OR, at the level of
-/// `=`, so that `NOT a = b` is `NOT (a = b)` and `NOT a AND b` is `(NOT a) AND b`, as in SQL.
-const NOT_PRECEDENCE: u32 = 3;
+/// The precedence of the comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` and of the predicates
+/// IS, LIKE, IN and BETWEEN: one left-associative level, below arithmetic and above NOT, AND
+/// and OR, as in the `exprPredicate` rule of PartiQL's reference grammar. So `a + b IS NULL`
+/// is `(a + b) IS NULL` and `a = b < c` is `(a = b) < c`. A LIKE pattern and the bounds of
+/// BETWEEN are parsed one level higher, as arithmetic expressions.
+const PREDICATE_PRECEDENCE: u32 = 3;
+
+/// The precedence at which a prefix `NOT` takes its operand: a whole predicate, above AND and
+/// OR, so that `NOT a = b` is `NOT (a = b)` and `NOT a AND b` is `(NOT a) AND b`, as in SQL.
+const NOT_PRECEDENCE: u32 = PREDICATE_PRECEDENCE;
 
 /// The keyword `NOT` as a prefix operator (not the `NOT` of `NOT LIKE`, `NOT IN`, `NOT BETWEEN`
 /// or `IS NOT`, which follow an operand and are parsed as postfix forms).
@@ -781,21 +787,34 @@ fn parse_postfix_is(input: &str, expr: ast::Expression) -> IResult<&str, ast::Ex
     Ok((input, expr))
 }
 
-fn parse_postfix_like(input: &str, expr: ast::Expression) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
+/// The pattern of LIKE and the bounds of BETWEEN: an arithmetic expression, which stops before
+/// a comparison, a predicate and the AND that separates the bounds.
+fn parse_predicate_operand<'a>(
+    i: &'a str,
+    precedence_table: &HashMap<&str, (u32, bool)>,
+) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
+    parse_expression_at_precedence(i, PREDICATE_PRECEDENCE + 1, precedence_table)
+}
+
+fn parse_postfix_like<'a>(
+    input: &'a str,
+    expr: ast::Expression,
+    precedence_table: &HashMap<&str, (u32, bool)>,
+) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
     let i = multispace0::<&str, nom::error::Error<&str>>(input)?.0;
     // Check for NOT LIKE first (before LIKE)
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = multispace1::<&str, nom::error::Error<&str>>(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
                 let (i, _) = multispace1(i)?;
-                let (i, pattern) = parse_expression_atom(i)?;
+                let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((i, ast::Expression::NotLike(Box::new(expr), Box::new(pattern))));
             }
         }
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
         let (i, _) = multispace1::<&str, nom::error::Error<&str>>(i)?;
-        let (i, pattern) = parse_expression_atom(i)?;
+        let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
         return Ok((i, ast::Expression::Like(Box::new(expr), Box::new(pattern))));
     }
     Ok((input, expr))
@@ -855,21 +874,22 @@ fn parse_postfix_in<'a>(
     }
 }
 
-fn parse_postfix_between(
-    input: &str,
+fn parse_postfix_between<'a>(
+    input: &'a str,
     expr: ast::Expression,
-) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
+    precedence_table: &HashMap<&str, (u32, bool)>,
+) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
     let i = multispace0::<&str, nom::error::Error<&str>>(input)?.0;
     // Check for NOT BETWEEN first
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = multispace1::<&str, nom::error::Error<&str>>(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("between")(i) {
                 let (i, _) = multispace1(i)?;
-                let (i, lo) = parse_expression_atom(i)?;
+                let (i, lo) = parse_predicate_operand(i, precedence_table)?;
                 let (i, _) = multispace0(i)?;
                 let (i, _) = tag_no_case("and")(i)?;
                 let (i, _) = multispace0(i)?;
-                let (i, hi) = parse_expression_atom(i)?;
+                let (i, hi) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((
                     i,
                     ast::Expression::NotBetween(Box::new(expr), Box::new(lo), Box::new(hi)),
@@ -879,14 +899,27 @@ fn parse_postfix_between(
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("between")(i) {
         let (i, _) = multispace1::<&str, nom::error::Error<&str>>(i)?;
-        let (i, lo) = parse_expression_atom(i)?;
+        let (i, lo) = parse_predicate_operand(i, precedence_table)?;
         let (i, _) = multispace0(i)?;
         let (i, _) = tag_no_case("and")(i)?;
         let (i, _) = multispace0(i)?;
-        let (i, hi) = parse_expression_atom(i)?;
+        let (i, hi) = parse_predicate_operand(i, precedence_table)?;
         return Ok((i, ast::Expression::Between(Box::new(expr), Box::new(lo), Box::new(hi))));
     }
     Ok((input, expr))
+}
+
+/// The postfix predicates IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN and [NOT] BETWEEN
+/// applied to `expr`; the input is returned unchanged if none follows.
+fn parse_postfix_predicates<'a>(
+    input: &'a str,
+    expr: ast::Expression,
+    precedence_table: &HashMap<&str, (u32, bool)>,
+) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
+    let (i, expr) = parse_postfix_is(input, expr)?;
+    let (i, expr) = parse_postfix_like(i, expr, precedence_table)?;
+    let (i, expr) = parse_postfix_in(i, expr)?;
+    parse_postfix_between(i, expr, precedence_table)
 }
 
 fn parse_expression_at_precedence<'a>(
@@ -902,36 +935,45 @@ fn parse_expression_at_precedence<'a>(
             ast::Expression::UnaryOperator(ast::UnaryOperator::Not, Box::new(operand)),
         )
     } else {
-        let (i1, expr) = parse_expression_atom(i0)?;
-        let (i1, expr) = parse_postfix_is(i1, expr)?;
-        let (i1, expr) = parse_postfix_like(i1, expr)?;
-        let (i1, expr) = parse_postfix_in(i1, expr)?;
-        parse_postfix_between(i1, expr)?
+        parse_expression_atom(i0)?
     };
-    while let Ok((i2, op)) = preceded(multispace0, parse_expression_op)(i1) {
-        let (op_precedence, op_left_associative) = match precedence_table.get(op) {
-            Some(&v) => v,
-            None => {
-                // Handle case-insensitive keywords (AND, OR, etc.)
-                let lowered = op.to_ascii_lowercase();
-                *precedence_table.get(lowered.as_str()).unwrap()
-            }
-        };
+    loop {
+        if let Ok((i2, op)) = preceded(multispace0, parse_expression_op)(i1) {
+            let (op_precedence, op_left_associative) = match precedence_table.get(op) {
+                Some(&v) => v,
+                None => {
+                    // Handle case-insensitive keywords (AND, OR, etc.)
+                    let lowered = op.to_ascii_lowercase();
+                    *precedence_table.get(lowered.as_str()).unwrap()
+                }
+            };
 
-        if op_precedence < current_precedence {
+            if op_precedence < current_precedence {
+                break;
+            }
+
+            let (i3, b) = if op_left_associative {
+                parse_expression_at_precedence(i2, op_precedence + 1, precedence_table)?
+            } else {
+                parse_expression_at_precedence(i2, op_precedence, precedence_table)?
+            };
+
+            let op = ast::BinaryOperator::from_str(op).unwrap();
+            expr = ast::Expression::BinaryOperator(op, Box::new(expr), Box::new(b));
+
+            i1 = i3;
+        } else if current_precedence <= PREDICATE_PRECEDENCE {
+            // A postfix predicate applies to everything parsed so far on this level, like a
+            // left-associative comparison: `a + b IS NULL`, `a = b IS NULL`.
+            let (i2, predicate) = parse_postfix_predicates(i1, expr, precedence_table)?;
+            expr = predicate;
+            if i2.len() == i1.len() {
+                break;
+            }
+            i1 = i2;
+        } else {
             break;
         }
-
-        let (i3, b) = if op_left_associative {
-            parse_expression_at_precedence(i2, op_precedence + 1, precedence_table)?
-        } else {
-            parse_expression_at_precedence(i2, op_precedence, precedence_table)?
-        };
-
-        let op = ast::BinaryOperator::from_str(op).unwrap();
-        expr = ast::Expression::BinaryOperator(op, Box::new(expr), Box::new(b));
-
-        i1 = i3;
     }
 
     Ok((i1, expr))
@@ -1812,21 +1854,7 @@ mod test {
 
     #[test]
     fn test_parse_expression_at_precedence() {
-        let mut precedence_table: HashMap<&str, (u32, bool)> = HashMap::new();
-        precedence_table.insert("*", (7, true));
-        precedence_table.insert("/", (7, true));
-        precedence_table.insert("+", (6, true));
-        precedence_table.insert("-", (6, true));
-        precedence_table.insert("||", (6, true));
-        precedence_table.insert("<", (4, true));
-        precedence_table.insert("<=", (4, true));
-        precedence_table.insert(">", (4, true));
-        precedence_table.insert(">=", (4, true));
-        precedence_table.insert("=", (3, true));
-        precedence_table.insert("!=", (3, true));
-        precedence_table.insert("and", (2, true));
-        precedence_table.insert("or", (1, true));
-        let (_, ans) = parse_expression_at_precedence(" 1 +1*2- 3", 1, &precedence_table).unwrap();
+        let (_, ans) = parse_expression_at_precedence(" 1 +1*2- 3", 1, &PRECEDENCE_TABLE).unwrap();
         let expected = ast::Expression::BinaryOperator(
             ast::BinaryOperator::Minus,
             Box::new(ast::Expression::BinaryOperator(
@@ -1842,6 +1870,103 @@ mod test {
         );
 
         assert_eq!(expected, ans);
+    }
+
+    /// The grammar of PartiQL's reference parser: arithmetic binds tighter than every
+    /// predicate; the six comparisons and IS, LIKE, IN and BETWEEN share one left-associative
+    /// level; a prefix NOT takes a whole predicate and binds tighter than AND.
+    #[test]
+    fn predicates_and_comparisons_share_one_level() {
+        use ast::BinaryOperator as Op;
+        use ast::Expression as E;
+        let col = |name: &str| E::Column(PathExpr::new(vec![PathSegment::AttrName(name.to_string())]));
+        let int = |i: i32| E::Value(ast::Value::Integral(i));
+        let string = |s: &str| E::Value(ast::Value::StringLiteral(s.to_string()));
+        let bin = |op: Op, l: E, r: E| E::BinaryOperator(op, Box::new(l), Box::new(r));
+        let negate = |e: E| E::UnaryOperator(ast::UnaryOperator::Not, Box::new(e));
+        let parse = |text: &str| {
+            let (rest, e) = expression(text).unwrap();
+            assert_eq!(rest, "", "`{text}`: unconsumed input");
+            e
+        };
+
+        // Arithmetic binds tighter than the predicates.
+        assert_eq!(
+            parse("a + b is null"),
+            E::IsNull(Box::new(bin(Op::Plus, col("a"), col("b"))))
+        );
+        assert_eq!(
+            parse("a * 2 not in (4, 5)"),
+            E::NotIn(Box::new(bin(Op::Times, col("a"), int(2))), vec![int(4), int(5)])
+        );
+        assert_eq!(
+            parse("s || 'z' like 'x%'"),
+            E::Like(Box::new(bin(Op::Concat, col("s"), string("z"))), Box::new(string("x%")))
+        );
+        // The pattern and the bounds are arithmetic expressions; the AND of BETWEEN is not the
+        // connective.
+        assert_eq!(
+            parse("s not like 'x' || '%'"),
+            E::NotLike(Box::new(col("s")), Box::new(bin(Op::Concat, string("x"), string("%"))))
+        );
+        assert_eq!(
+            parse("a between b - 1 and b + 1 and c"),
+            bin(
+                Op::And,
+                E::Between(
+                    Box::new(col("a")),
+                    Box::new(bin(Op::Minus, col("b"), int(1))),
+                    Box::new(bin(Op::Plus, col("b"), int(1)))
+                ),
+                col("c")
+            )
+        );
+        // One left-associative level for the comparisons and the predicates.
+        assert_eq!(
+            parse("a = b < c"),
+            bin(Op::LessThan, bin(Op::Equal, col("a"), col("b")), col("c"))
+        );
+        assert_eq!(
+            parse("a < b = c"),
+            bin(Op::Equal, bin(Op::LessThan, col("a"), col("b")), col("c"))
+        );
+        assert_eq!(
+            parse("a >= b != c <= d"),
+            bin(
+                Op::LessEqual,
+                bin(Op::NotEqual, bin(Op::GreaterEqual, col("a"), col("b")), col("c")),
+                col("d")
+            )
+        );
+        assert_eq!(
+            parse("a = b is not null"),
+            E::IsNotNull(Box::new(bin(Op::Equal, col("a"), col("b"))))
+        );
+        assert_eq!(
+            parse("a like b = c"),
+            bin(Op::Equal, E::Like(Box::new(col("a")), Box::new(col("b"))), col("c"))
+        );
+        assert_eq!(
+            parse("a is null is missing"),
+            E::IsMissing(Box::new(E::IsNull(Box::new(col("a")))))
+        );
+        // A prefix NOT takes a whole predicate and binds tighter than AND.
+        assert_eq!(
+            parse("not a + 1 between 2 and 3"),
+            negate(E::Between(
+                Box::new(bin(Op::Plus, col("a"), int(1))),
+                Box::new(int(2)),
+                Box::new(int(3))
+            ))
+        );
+        assert_eq!(
+            parse("not a < b = c and d"),
+            bin(
+                Op::And,
+                negate(bin(Op::Equal, bin(Op::LessThan, col("a"), col("b")), col("c"))),
+                col("d")
+            )
+        );
     }
 
     #[test]

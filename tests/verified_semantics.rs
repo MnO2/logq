@@ -188,6 +188,63 @@ fn not_binds_looser_than_comparisons() {
     assert_all(input, "select x from it where not x is null", "[{\"x\":2},{\"x\":0}]");
 }
 
+/// PartiQL precedence: IS, LIKE, IN and BETWEEN are predicates on the level of the
+/// comparisons, below arithmetic, so `a + b IS NULL` is `(a + b) IS NULL`, and a LIKE pattern
+/// or a BETWEEN bound may be an arithmetic expression. The predicates used to bind to the
+/// operand right before them: `a + b is null` was `a + (b is null)`, a type error, and
+/// `a between a - 1 and a * 1` did not parse.
+#[test]
+fn predicates_bind_looser_than_arithmetic() {
+    let input = "{\"a\": 1, \"b\": null, \"s\": \"x\"}\n{\"a\": 2, \"b\": 3, \"s\": \"y\"}\n";
+    assert_all(input, "select a from it where a + b is null", "[{\"a\":1}]");
+    assert_all(
+        input,
+        "select a from it where a + b is not missing",
+        "[{\"a\":1},{\"a\":2}]",
+    );
+    assert_all(
+        input,
+        "select a + b is null as r from it",
+        "[{\"r\":true},{\"r\":false}]",
+    );
+    assert_all(input, "select a from it where a * 2 in (4, 5)", "[{\"a\":2}]");
+    assert_all(input, "select a from it where a * 2 not in (4, 5)", "[{\"a\":1}]");
+    assert_all(input, "select a from it where a + 1 between 2 and 2", "[{\"a\":1}]");
+    assert_all(input, "select a from it where a - 1 not between 0 and 0", "[{\"a\":2}]");
+    assert_all(
+        input,
+        "select a from it where a between a - 1 and a * 1 and s = 'y'",
+        "[{\"a\":2}]",
+    );
+    assert_all(input, "select a from it where s || 'z' like 'x%'", "[{\"a\":1}]");
+    assert_all(input, "select a from it where s like 'x' || '%'", "[{\"a\":1}]");
+    // NOT takes the whole predicate.
+    assert_all(input, "select a from it where not a + 1 between 2 and 2", "[{\"a\":2}]");
+    assert_all(input, "select a from it where not s || 'z' like 'x%'", "[{\"a\":2}]");
+}
+
+/// PartiQL precedence: the six comparisons and IS, LIKE, IN and BETWEEN share one
+/// left-associative level. `=` and `!=` used to bind looser than `<`, `<=`, `>` and `>=`, so
+/// `x > 0 = y > 0` meant `(x > 0) = (y > 0)`; it now means `((x > 0) = y) > 0`, an ordered
+/// comparison of a Boolean, which is a type error. Comparing comparison results needs
+/// parentheses.
+#[test]
+fn comparisons_share_one_level() {
+    let input = "{\"x\": 1, \"y\": -1}\n{\"x\": 2, \"y\": 5}\n";
+    assert_all_fail(input, "select x from it where x > 0 = y > 0", "Type Mismatch");
+    assert_all_fail(input, "select x from it where x = 1 < 2", "Type Mismatch");
+    assert_all(input, "select x from it where (x > 0) = (y > 0)", "[{\"x\":2}]");
+    assert_all(input, "select x from it where x < 2 = true", "[{\"x\":1}]");
+    assert_all(input, "select x from it where x = 2 != false", "[{\"x\":2}]");
+    // A predicate after a comparison applies to the comparison: `(x = 2) IS NOT NULL`.
+    assert_all(
+        input,
+        "select x from it where x = 2 is not null",
+        "[{\"x\":1},{\"x\":2}]",
+    );
+    assert_all(input, "select x from it where x = 2 in (true)", "[{\"x\":2}]");
+}
+
 /// `''` and `""` are the empty string.
 #[test]
 fn empty_string_literals_parse() {
