@@ -1,0 +1,1 @@
+select cast(x as int) as n, 1 as n from it

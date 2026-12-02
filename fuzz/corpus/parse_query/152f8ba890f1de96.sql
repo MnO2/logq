@@ -1,0 +1,1 @@
+select a from it where a * 2 not in (4, 5)

@@ -1,0 +1,1 @@
+select x, sum(cast(s as int)) as t from it group by x order by x asc limit 0

@@ -1,0 +1,1 @@
+select avg(n.v) as mean, min(n.v) as lo, max(n.v) as hi, count(n.v) as n, first(n.v) as first_value, last(n.v) as last_value, approx_count_distinct(n.v) as distinct_values from it

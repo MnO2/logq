@@ -1,0 +1,1 @@
+select * from it where elb_status_code = '500' and sent_bytes > 1000

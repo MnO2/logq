@@ -13,8 +13,14 @@ python3 scripts/extract_sql_corpus.py
 Run the target with nightly Rust. A one-hour local soak is:
 
 ```sh
-cargo +nightly fuzz run parse_query -- -max_len=512 -max_total_time=3600
+cargo +nightly fuzz run parse_query -- -max_len=512 -max_total_time=3600 \
+  -dict=fuzz/parse_query.dict
 ```
+
+`parse_query.dict` mirrors the keyword table and operator tokens in
+`src/syntax/parser.rs` so mutations reach keyword-boundary and precedence
+code without rediscovering the vocabulary; extend it when the grammar gains
+keywords.
 
 CI runs a non-blocking one-minute smoke test. Long fuzz runs remain a local or
 scheduled maintenance task so a transient infrastructure failure cannot block a

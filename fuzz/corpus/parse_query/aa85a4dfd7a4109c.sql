@@ -1,0 +1,1 @@
+select distinct sent_bytes, backend_processing_time from it

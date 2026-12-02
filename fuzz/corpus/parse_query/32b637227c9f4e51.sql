@@ -1,0 +1,1 @@
+select 7 as n, true as flag, "ok" as label from it

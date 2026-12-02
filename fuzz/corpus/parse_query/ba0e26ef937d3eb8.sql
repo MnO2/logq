@@ -1,0 +1,1 @@
+select k from it group by k having coalesce(sum(x), 0) = 0 order by k asc

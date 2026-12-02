@@ -1,0 +1,1 @@
+select s, count(*) as n, sum(v) as total, count(a) as present from it group by s order by s asc

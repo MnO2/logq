@@ -1,0 +1,1 @@
+select distinct x + 1 as n from it limit 1

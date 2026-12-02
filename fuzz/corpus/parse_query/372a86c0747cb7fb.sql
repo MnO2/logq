@@ -1,0 +1,1 @@
+select cast(s as int) as c from it limit 0

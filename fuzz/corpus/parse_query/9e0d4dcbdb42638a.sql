@@ -1,0 +1,1 @@
+input, binding, validation, summaries and output disposal excluded; full kernel evaluation and output construction included, with one untimed preflight per kernel

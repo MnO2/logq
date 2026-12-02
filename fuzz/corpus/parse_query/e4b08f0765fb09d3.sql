@@ -1,0 +1,1 @@
+select x + 1 as n from it where x > 0 limit 1

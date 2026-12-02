@@ -1,0 +1,1 @@
+select approx_percentile(1.0) within group (order by x desc) as p from it

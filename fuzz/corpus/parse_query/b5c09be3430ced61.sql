@@ -1,0 +1,1 @@
+select sum(x + 1) as n, avg(x + 1) as a, count(x + 1) as c from it

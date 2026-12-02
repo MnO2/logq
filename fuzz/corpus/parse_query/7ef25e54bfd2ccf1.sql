@@ -1,0 +1,1 @@
+select k, min(y) as m from it group by k order by k asc, m asc

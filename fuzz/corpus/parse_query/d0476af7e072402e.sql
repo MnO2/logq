@@ -1,0 +1,1 @@
+select sum(x + y) as added, sum(x * 1.25) as scaled from it where keep = true

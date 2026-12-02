@@ -1,0 +1,1 @@
+select count(*) as n from it where sent_bytes < 0

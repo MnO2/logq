@@ -1,0 +1,1 @@
+select distinct k, s from it

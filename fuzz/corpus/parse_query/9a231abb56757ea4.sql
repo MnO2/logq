@@ -1,0 +1,1 @@
+select a from it where a - 1 not between 0 and 0

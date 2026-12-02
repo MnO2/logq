@@ -1,0 +1,1 @@
+select sent_bytes as a, sent_bytes as b from it where true order by a desc limit 2

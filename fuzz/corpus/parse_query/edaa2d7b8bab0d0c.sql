@@ -1,0 +1,1 @@
+select k, count(*) as c from it group by k order by c asc limit 0

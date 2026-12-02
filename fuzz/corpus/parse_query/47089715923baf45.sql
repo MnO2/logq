@@ -1,0 +1,1 @@
+select n from it where m not like "%error%"

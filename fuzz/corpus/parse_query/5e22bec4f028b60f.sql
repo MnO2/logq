@@ -1,0 +1,1 @@
+select elb_status_code from it where sent_bytes > 0

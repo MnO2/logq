@@ -1,0 +1,1 @@
+select x from it where x in (-2,0,2) order by x asc

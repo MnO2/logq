@@ -1,0 +1,1 @@
+select 'it''s' as a, '''' as q, """" as d, '' as e from it limit 1

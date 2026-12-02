@@ -1,0 +1,1 @@
+select * from it group by a

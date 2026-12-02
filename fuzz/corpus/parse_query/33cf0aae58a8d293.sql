@@ -1,0 +1,1 @@
+select k, id, pad from it order by k asc, id asc limit 8

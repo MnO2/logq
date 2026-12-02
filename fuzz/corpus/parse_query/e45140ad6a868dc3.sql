@@ -1,0 +1,1 @@
+SELECT x, y FROM a RIGHT OUTER JOIN b ON a.id = b.id AND a.score < b.threshold

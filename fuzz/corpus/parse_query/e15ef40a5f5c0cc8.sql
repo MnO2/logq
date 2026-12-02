@@ -1,0 +1,1 @@
+select k from it group by k having no_such_function(sum(x)) > 0

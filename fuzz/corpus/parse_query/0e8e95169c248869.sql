@@ -1,0 +1,1 @@
+select x from it where (cast(x as int)) > 0 limit 1

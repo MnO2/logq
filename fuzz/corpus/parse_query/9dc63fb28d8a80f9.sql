@@ -1,0 +1,1 @@
+select x as a, s, o, x + 0.5 as a from it

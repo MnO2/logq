@@ -1,0 +1,1 @@
+select a from it where not s || 'z' like 'x%'

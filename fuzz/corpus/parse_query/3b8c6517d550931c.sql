@@ -1,0 +1,1 @@
+select distinct k, n from it order by k desc, n asc limit 5

@@ -1,0 +1,1 @@
+select k, percentile_disc(1.0) within group (order by k asc) as hi from it group by x as k

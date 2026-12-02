@@ -1,0 +1,1 @@
+select '' as e from it where s = 'a'

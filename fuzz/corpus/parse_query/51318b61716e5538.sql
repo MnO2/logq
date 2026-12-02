@@ -1,0 +1,1 @@
+select x from it where x is not null order by x desc limit 2

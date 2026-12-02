@@ -1,0 +1,1 @@
+select status from it where x < 2 = true

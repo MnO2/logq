@@ -1,0 +1,1 @@
+select k from it group by k having sum(count(*)) > 0

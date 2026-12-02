@@ -1,0 +1,1 @@
+select sum(x) as n from it limit 1

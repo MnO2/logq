@@ -1,0 +1,1 @@
+select count(*) as n, AVG(b) as t from it

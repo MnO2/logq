@@ -1,0 +1,1 @@
+select k from it group by k having case when count(x) = 0 then true else false end order by k asc

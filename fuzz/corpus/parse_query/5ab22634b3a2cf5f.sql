@@ -1,0 +1,1 @@
+SELECT left_side.x, right_side.y FROM a AS left_side JOIN b AS right_side ON left_side.id = right_side.id AND left_side.score < right_side.threshold

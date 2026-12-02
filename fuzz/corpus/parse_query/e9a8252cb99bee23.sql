@@ -1,0 +1,1 @@
+select nested.v as v from it where nested.keep = true order by v desc

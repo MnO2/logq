@@ -1,0 +1,1 @@
+select x + y as n, x * 1.25 as other, (x + y) * 0.5 as n from it where keep = true

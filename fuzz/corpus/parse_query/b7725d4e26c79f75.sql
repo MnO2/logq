@@ -1,0 +1,1 @@
+select backend_processing_time, elb_status_code from it order by backend_processing_time desc limit 6

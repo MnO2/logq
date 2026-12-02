@@ -1,0 +1,1 @@
+select case when x is null then case when true then 7 end else x * 10 end as c from it

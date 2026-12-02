@@ -1,0 +1,1 @@
+select i from it where 16777217 > 16777216.0

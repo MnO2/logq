@@ -1,0 +1,1 @@
+select x, count(*) as n from it group by x

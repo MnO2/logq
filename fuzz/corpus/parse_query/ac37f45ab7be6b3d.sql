@@ -1,0 +1,1 @@
+select a from it where a between a - 1 and a * 1 and s = 'y'

@@ -1,0 +1,1 @@
+select elb_status_code, sent_bytes from it order by elb_status_code asc, sent_bytes desc limit 7

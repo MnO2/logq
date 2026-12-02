@@ -1,0 +1,1 @@
+select status from it where flag = x in (1, 2)

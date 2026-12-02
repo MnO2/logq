@@ -1,0 +1,1 @@
+select case when flag or x is missing then 1 else 0 end as n from it

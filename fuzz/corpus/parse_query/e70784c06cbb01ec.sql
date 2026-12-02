@@ -1,0 +1,1 @@
+select target_group_arn, count(*) as n from it where true group by target_group_arn order by n desc

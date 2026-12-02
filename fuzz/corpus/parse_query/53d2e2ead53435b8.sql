@@ -1,0 +1,1 @@
+select x + 1 as a, x + 2 as b, x + 3 as a from it

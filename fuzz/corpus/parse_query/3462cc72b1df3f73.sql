@@ -1,0 +1,1 @@
+select k, min(s) as m from it group by k order by m asc limit 4

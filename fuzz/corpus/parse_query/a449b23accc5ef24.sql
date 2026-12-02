@@ -1,0 +1,1 @@
+select items[0] as first, items[*].v as values from it

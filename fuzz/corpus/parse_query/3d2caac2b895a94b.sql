@@ -1,0 +1,1 @@
+select case when x in (1, null) then 1 else 0 end as n from it

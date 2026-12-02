@@ -1,0 +1,1 @@
+select s, id from it order by s asc, k asc limit 6

@@ -1,0 +1,1 @@
+select x from it where not b and x > 1

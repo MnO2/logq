@@ -1,0 +1,1 @@
+select {name}(0.9) within group (order by x asc) as p from it

@@ -1,0 +1,1 @@
+select x from it where x not in (1,2) limit 1

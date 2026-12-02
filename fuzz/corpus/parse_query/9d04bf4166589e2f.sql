@@ -1,0 +1,1 @@
+DISTINCT over {} rows with 12 keys allocated {allocated} bytes

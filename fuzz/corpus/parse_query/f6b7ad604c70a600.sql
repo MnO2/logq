@@ -1,0 +1,1 @@
+select cast(bad as int) as n, x * 1.25 as n from it

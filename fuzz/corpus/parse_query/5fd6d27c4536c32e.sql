@@ -1,0 +1,1 @@
+select 1 as one from it having count(*) > 0

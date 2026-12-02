@@ -1,0 +1,1 @@
+select nested.metrics as metrics, nested.metrics.v as v from it

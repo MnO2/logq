@@ -1,0 +1,1 @@
+select x[0] as v from it where x[0] = 9

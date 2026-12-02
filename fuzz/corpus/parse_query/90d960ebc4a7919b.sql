@@ -1,0 +1,1 @@
+select count(*) as n from it having sum(x + 1) = 5.0

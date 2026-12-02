@@ -1,0 +1,1 @@
+select case when x > 5 then 1 when x is null then 2 else 3 end as n from it

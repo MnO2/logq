@@ -1,0 +1,1 @@
+select s, count(*) as n, sum(a) as total from it where s is not missing group by s order by s asc

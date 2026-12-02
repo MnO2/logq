@@ -1,0 +1,1 @@
+select pi() as p from it

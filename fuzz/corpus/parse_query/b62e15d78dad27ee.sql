@@ -1,0 +1,1 @@
+select x * 1.25 as n, cast(bad as int) as bad from it limit 1

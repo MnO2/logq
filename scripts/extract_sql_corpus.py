@@ -56,8 +56,10 @@ def main() -> None:
     args = parser.parse_args()
 
     args.output.mkdir(parents=True, exist_ok=True)
+    # Only .sql files belong to this script; hash-named seeds in the same
+    # directory are fuzzer discoveries and must survive a refresh.
     for old_seed in args.output.iterdir():
-        if old_seed.is_file():
+        if old_seed.is_file() and old_seed.suffix == ".sql":
             old_seed.unlink()
 
     queries = collect(DEFAULT_INPUTS)

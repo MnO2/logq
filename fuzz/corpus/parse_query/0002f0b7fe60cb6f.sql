@@ -1,0 +1,1 @@
+select case when x = 1 then (const_000000000 + 1) else (2147483647 + 1) end as v from it where x = 1

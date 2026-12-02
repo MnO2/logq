@@ -1,0 +1,1 @@
+select k, avg(b) as a from it group by k order by k asc limit 1

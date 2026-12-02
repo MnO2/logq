@@ -1,0 +1,1 @@
+select n, id from it order by n asc, k desc limit 9

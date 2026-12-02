@@ -1,0 +1,1 @@
+select case when const_000000000 is null then 1 else (const_000000000 + 2) end as v from it

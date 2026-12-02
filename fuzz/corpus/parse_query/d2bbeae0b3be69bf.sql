@@ -1,0 +1,1 @@
+select avg(n.v as v_input) as mean, min(items[0] as item_input) as lo from it

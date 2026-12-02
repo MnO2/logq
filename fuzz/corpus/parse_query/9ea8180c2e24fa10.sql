@@ -1,0 +1,1 @@
+select a, sum(b) as t from it group by a

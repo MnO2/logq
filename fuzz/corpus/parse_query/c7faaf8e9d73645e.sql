@@ -1,0 +1,1 @@
+select k, sum(s) as t from it group by k

@@ -1,0 +1,1 @@
+HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT

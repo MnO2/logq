@@ -1,0 +1,1 @@
+select k, sum(k), sum(__logq_aggregate_input_1) as other from it group by x as k

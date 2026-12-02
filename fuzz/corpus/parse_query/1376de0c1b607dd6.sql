@@ -1,0 +1,1 @@
+select 'tag' as t from it where n = 1

@@ -1,0 +1,1 @@
+select not (x < true) as r from it

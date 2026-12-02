@@ -1,0 +1,1 @@
+select id, count(*) as c from it group by id order by c desc, id asc limit 5

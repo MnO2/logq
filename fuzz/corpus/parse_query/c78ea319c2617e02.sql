@@ -1,0 +1,1 @@
+select sent_bytes from it order by sent_bytes asc limit 2

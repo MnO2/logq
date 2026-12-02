@@ -1,0 +1,1 @@
+select g, sum(x + 1) as n, count(*) as c from it group by g order by g asc

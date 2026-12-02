@@ -1,0 +1,1 @@
+select count(*) as n from it where x in (1,2) group by x having n > 0 order by x asc

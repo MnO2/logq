@@ -1,0 +1,1 @@
+select distinct elbname, request from it where elb_status_code = '500'

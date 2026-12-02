@@ -1,0 +1,1 @@
+select s from it where a > 1 and (a < 9 and cast(s as int) > 0)

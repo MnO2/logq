@@ -1,0 +1,1 @@
+select (x + y) * 0.5 as n from it where keep = true order by n asc limit 8

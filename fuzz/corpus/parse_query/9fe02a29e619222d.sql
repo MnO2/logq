@@ -1,0 +1,1 @@
+select cast(bad as int) as n, x + y as n from it

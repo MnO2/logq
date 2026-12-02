@@ -1,0 +1,1 @@
+select sum(nested.v) as total from it where nested.keep = true

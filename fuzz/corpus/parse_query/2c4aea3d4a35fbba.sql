@@ -1,0 +1,1 @@
+select x + y as added, x * 1.25 as scaled, (x + y) * 0.5 + 0.25 as combined from it where keep = true

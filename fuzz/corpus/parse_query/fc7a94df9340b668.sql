@@ -1,0 +1,1 @@
+select a, s from it where a = 999

@@ -1,0 +1,1 @@
+select uppre(a) from it

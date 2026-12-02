@@ -1,0 +1,1 @@
+add `from <table>` after the select list

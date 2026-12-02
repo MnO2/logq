@@ -1,0 +1,1 @@
+select count(*) as n, sum(x) as t, avg(b) as a from it

@@ -1,0 +1,1 @@
+select a from it where not a + 1 between 2 and 2

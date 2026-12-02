@@ -1,0 +1,1 @@
+select {chain} as n, v + 1.25 as other from it where keep = true

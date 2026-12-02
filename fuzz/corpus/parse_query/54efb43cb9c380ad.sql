@@ -1,0 +1,1 @@
+select date_part("minute", from_unixtime(ts)) as minute, time_bucket("5m", from_unixtime(ts)) as bucket from it

@@ -1,0 +1,1 @@
+select x from it where x > 0 limit 1

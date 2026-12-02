@@ -1,0 +1,1 @@
+select sum(b) as t from it

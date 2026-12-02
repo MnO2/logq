@@ -1,0 +1,1 @@
+select avg(s) as t from it

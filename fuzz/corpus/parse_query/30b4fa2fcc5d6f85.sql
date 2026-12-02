@@ -1,0 +1,1 @@
+select category from it group by category having sum(score) > 25 order by category asc

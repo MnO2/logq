@@ -1,0 +1,1 @@
+select case when elb_status_code = '200' then 'ok' when elb_status_code = '500' then 'error' else 'other' end as status from it

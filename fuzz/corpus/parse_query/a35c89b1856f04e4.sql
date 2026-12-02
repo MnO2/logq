@@ -1,0 +1,1 @@
+select upper(nested.name) as name from it where keep = true

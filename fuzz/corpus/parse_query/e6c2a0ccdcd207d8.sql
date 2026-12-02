@@ -1,0 +1,1 @@
+select k, id from it where k >= 3 order by k asc limit 5

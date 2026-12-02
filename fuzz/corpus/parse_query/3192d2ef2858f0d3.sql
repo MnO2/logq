@@ -1,0 +1,1 @@
+select count(*) as n from it having avg(n.v) > 0

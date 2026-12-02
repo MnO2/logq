@@ -1,0 +1,1 @@
+select distinct timestamp from it

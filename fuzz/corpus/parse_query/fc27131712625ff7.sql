@@ -1,0 +1,1 @@
+select sum(const_000000000 + 1) as s from it

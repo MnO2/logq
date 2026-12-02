@@ -1,0 +1,1 @@
+select k, sum(k) as total, count(k) as n, avg(k) as mean, min(k) as lo, max(k) as hi, first(k) as first_value, last(k) as last_value from it group by x as k

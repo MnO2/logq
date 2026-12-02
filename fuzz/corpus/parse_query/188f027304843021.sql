@@ -1,0 +1,1 @@
+select k from it group by k having abs(SUM(x)) >= 4 and k != "b" order by k asc

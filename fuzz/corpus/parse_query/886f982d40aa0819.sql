@@ -1,0 +1,1 @@
+select upper(obj.name) as name, arr[0] + 1 as first, obj as obj from it

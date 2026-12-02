@@ -1,0 +1,1 @@
+select x + 2147483647 > 0 as r from it

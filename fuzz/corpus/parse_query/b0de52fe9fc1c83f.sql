@@ -1,0 +1,1 @@
+select min(x) as lo, max(x) as hi from it

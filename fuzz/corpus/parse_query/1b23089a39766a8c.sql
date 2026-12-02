@@ -1,0 +1,1 @@
+select nested.v as v, nested is missing as absent from it

@@ -1,0 +1,1 @@
+select distinct elb_status_code, user_agent from it

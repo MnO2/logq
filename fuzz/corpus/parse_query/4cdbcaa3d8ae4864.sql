@@ -1,0 +1,1 @@
+select x from it where cast(x as boolean) order by x asc

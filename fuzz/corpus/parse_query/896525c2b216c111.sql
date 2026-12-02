@@ -1,0 +1,1 @@
+select x from it where const_000000000 = 7

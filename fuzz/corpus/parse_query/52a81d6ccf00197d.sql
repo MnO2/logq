@@ -1,0 +1,1 @@
+select uid as id from it order by id desc limit 2

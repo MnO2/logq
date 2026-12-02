@@ -1,0 +1,1 @@
+select distinct s from it order by s asc limit 2

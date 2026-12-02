@@ -1,0 +1,1 @@
+select l.x as x, l.const_000000000 as v from it as l

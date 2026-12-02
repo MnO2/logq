@@ -1,0 +1,1 @@
+select count(target_group_arn) as n from it{filter}

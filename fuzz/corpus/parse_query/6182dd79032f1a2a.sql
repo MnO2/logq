@@ -1,0 +1,1 @@
+select k, sum(x) as total from it group by k having SUM(x) > 0 and count(*) > 1 and count(*) < 4

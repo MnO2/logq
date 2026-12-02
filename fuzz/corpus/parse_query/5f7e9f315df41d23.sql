@@ -1,0 +1,1 @@
+select sum({chain}) as n, count({chain}) as c from it where keep = true

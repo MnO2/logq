@@ -1,0 +1,1 @@
+select only grouped fields and aggregate expressions

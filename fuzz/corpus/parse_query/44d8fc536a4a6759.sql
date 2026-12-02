@@ -1,0 +1,1 @@
+select x as a, x as b from it where true

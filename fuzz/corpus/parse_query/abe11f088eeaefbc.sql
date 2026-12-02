@@ -1,0 +1,1 @@
+select nested.v as v from it limit 1

@@ -1,0 +1,1 @@
+select {name} as x from it

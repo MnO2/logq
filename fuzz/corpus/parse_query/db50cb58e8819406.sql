@@ -1,0 +1,1 @@
+select {expression} as n from it

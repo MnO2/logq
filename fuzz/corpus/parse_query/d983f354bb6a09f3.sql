@@ -1,0 +1,1 @@
+select id, min(n) as m from it group by id order by m asc limit 6

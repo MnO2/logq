@@ -1,0 +1,1 @@
+select coalesce(x, cast("bad" as int)) as n from it where x is not null

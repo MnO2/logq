@@ -1,0 +1,1 @@
+select flag = status >= 500 as r from it

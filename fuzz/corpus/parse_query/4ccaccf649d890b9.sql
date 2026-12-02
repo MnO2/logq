@@ -1,0 +1,1 @@
+select n from it where s in ('x', 'y')

@@ -1,0 +1,1 @@
+select const_000000000 + 1 as v, const_000000001 as original, 2 as literal from it

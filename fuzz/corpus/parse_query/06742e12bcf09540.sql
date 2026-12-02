@@ -1,0 +1,1 @@
+select category, count(*) as n, sum(uid) as n from it group by category order by n desc limit 1

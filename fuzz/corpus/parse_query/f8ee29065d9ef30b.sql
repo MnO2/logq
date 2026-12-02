@@ -1,0 +1,1 @@
+select count(*) as n, sum(x) as s, sum(f + g) as f from it

@@ -1,0 +1,1 @@
+select s like x as r from it

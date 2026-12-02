@@ -1,0 +1,1 @@
+select upper(status) from it

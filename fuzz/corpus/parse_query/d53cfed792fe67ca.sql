@@ -1,0 +1,1 @@
+select elb_status_code, count(*) as n from it where true group by elb_status_code order by n desc{limit}

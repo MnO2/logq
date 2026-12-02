@@ -1,0 +1,1 @@
+select x + 1 as n, cast(x as float) as f, coalesce(x, 7) as c, upper(label) as label from it

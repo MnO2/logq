@@ -1,0 +1,1 @@
+SELECT g, COUNT(*) AS n, COUNT(v) AS present, SUM(v) AS total, AVG(v) AS mean GROUP BY g

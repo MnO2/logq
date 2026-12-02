@@ -1,0 +1,1 @@
+select status, referer, user_agent from it

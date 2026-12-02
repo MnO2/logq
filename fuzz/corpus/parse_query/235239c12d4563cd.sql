@@ -1,0 +1,1 @@
+select a, count(*) from it group by b

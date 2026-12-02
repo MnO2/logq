@@ -1,0 +1,1 @@
+select k, count(*) as n from it group by k having sum(x) > 3 and avg(x) < 5 order by k asc

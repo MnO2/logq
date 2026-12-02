@@ -1,0 +1,1 @@
+select nested.v as n, x + 1 as z, payload from it

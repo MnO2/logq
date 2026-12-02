@@ -1,0 +1,1 @@
+select distinct mod(k, 7) as m, s from it where k > 3

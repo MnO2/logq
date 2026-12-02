@@ -1,0 +1,1 @@
+select status from it where not flag = status >= 500

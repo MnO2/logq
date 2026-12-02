@@ -1,0 +1,1 @@
+select * from it where elb_status_code in ('500', '502', '503')

@@ -1,0 +1,1 @@
+select upper(a, b) from it

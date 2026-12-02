@@ -1,0 +1,1 @@
+select k, n, id from it order by n desc limit 8

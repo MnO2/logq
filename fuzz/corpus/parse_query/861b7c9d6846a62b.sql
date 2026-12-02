@@ -1,0 +1,1 @@
+select * from it where user_agent like '%Chrome%'

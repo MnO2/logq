@@ -1,0 +1,1 @@
+select avg(items[0]) as mean, sum(items[0]) as total from it

@@ -1,0 +1,1 @@
+explicit GROUP BY or an aggregate in SELECT

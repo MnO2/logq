@@ -1,0 +1,1 @@
+bare SELECT * avoids a column-to-row round trip

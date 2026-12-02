@@ -1,0 +1,1 @@
+select k, count(*) as __logq_having_1 from it group by k having sum(x) > 3 order by k asc

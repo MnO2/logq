@@ -1,0 +1,1 @@
+select path, status, body_bytes_sent from it

@@ -1,0 +1,1 @@
+select s from it where s in ('x', 'it''s')

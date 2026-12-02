@@ -1,0 +1,1 @@
+select t, count(*) as n from it group by time_bucket("1d", timestamp) as t order by t asc

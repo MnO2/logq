@@ -1,0 +1,1 @@
+select not b as nb from it

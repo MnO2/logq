@@ -1,0 +1,1 @@
+select k, count(*) as n, sum(x) as n from it group by k order by n desc limit 1

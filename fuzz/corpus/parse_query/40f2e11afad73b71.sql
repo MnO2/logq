@@ -1,0 +1,1 @@
+select sum(cast(x as int)) as n from it where keep = true limit 1

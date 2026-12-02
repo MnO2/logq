@@ -1,0 +1,1 @@
+select k from it group by k having sum(x) is null order by k asc

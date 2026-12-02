@@ -1,0 +1,1 @@
+select cast(x as int) as n, v + 0.5 as n from it

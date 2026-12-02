@@ -1,0 +1,1 @@
+select time_bucket("5m", timestamp) as bucket, sum(sent_bytes) as n from it group by time_bucket("5m", timestamp) as bucket

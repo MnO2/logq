@@ -1,0 +1,1 @@
+select x as a, y as b, x as a from it

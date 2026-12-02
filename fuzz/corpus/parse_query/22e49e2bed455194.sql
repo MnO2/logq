@@ -1,0 +1,1 @@
+select x + 1 as n from it order by n asc limit 1

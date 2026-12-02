@@ -1,0 +1,1 @@
+select distinct timestamp, elbname from it order by timestamp desc limit 7

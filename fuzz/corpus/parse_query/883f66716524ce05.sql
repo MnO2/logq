@@ -1,0 +1,1 @@
+select distinct n from it

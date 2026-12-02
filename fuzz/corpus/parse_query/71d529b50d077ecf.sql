@@ -1,0 +1,1 @@
+select k, id from it order by k desc limit 7

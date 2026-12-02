@@ -1,0 +1,1 @@
+select case when keep then x else 0 end as n from it

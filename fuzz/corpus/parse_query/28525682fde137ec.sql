@@ -1,0 +1,1 @@
+select x < true as r from it

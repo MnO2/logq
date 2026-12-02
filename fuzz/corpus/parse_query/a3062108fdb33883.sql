@@ -1,0 +1,1 @@
+select case when x + 2147483647 > 0 then 1 end as r from it

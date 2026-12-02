@@ -1,0 +1,1 @@
+select nested.* as values from it

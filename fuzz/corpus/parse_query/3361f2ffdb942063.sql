@@ -1,0 +1,1 @@
+select case when flag and x > 0 then 1 else 0 end as n from it

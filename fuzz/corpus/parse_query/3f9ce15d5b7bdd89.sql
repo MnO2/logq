@@ -1,0 +1,1 @@
+select l.const_000000000 + 1 as v from it as l join rhs as r on l.x = r.x where r.x = 1

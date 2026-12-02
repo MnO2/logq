@@ -1,0 +1,1 @@
+select percentile_disc({p}) within group (order by x {order}) as p from it

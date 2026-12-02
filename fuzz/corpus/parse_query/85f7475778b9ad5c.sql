@@ -1,0 +1,1 @@
+select distinct n, k * 2 as twice from it where s = 'β'

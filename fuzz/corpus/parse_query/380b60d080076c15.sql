@@ -1,0 +1,1 @@
+select case when x > 1 then x + 1 else 0 end as c from it

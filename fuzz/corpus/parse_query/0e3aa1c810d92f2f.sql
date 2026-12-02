@@ -1,0 +1,1 @@
+select k, count(*) from it group by k having count(*) > 1 order by k asc

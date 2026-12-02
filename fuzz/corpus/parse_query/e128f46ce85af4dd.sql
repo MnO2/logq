@@ -1,0 +1,1 @@
+select path, status, bytes from it where status >= 500

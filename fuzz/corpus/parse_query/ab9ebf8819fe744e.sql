@@ -1,0 +1,1 @@
+select nonexistent_func(a) from it

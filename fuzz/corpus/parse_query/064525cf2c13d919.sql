@@ -1,0 +1,1 @@
+select category, count(*) as n from it group by category having count(*) > 1 order by category asc

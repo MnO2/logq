@@ -1,0 +1,1 @@
+{"path":"with \"quotes\" and \u00e9scapes","status_code":-1,"latency":1e-3}

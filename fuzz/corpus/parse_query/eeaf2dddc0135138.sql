@@ -1,0 +1,1 @@
+select a from it where s || 'z' like 'x%'

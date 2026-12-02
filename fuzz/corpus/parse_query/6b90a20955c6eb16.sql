@@ -1,0 +1,1 @@
+select date_part("minute", timestamp) as minute, time_bucket("5m", timestamp) as bucket, upper(user_agent) as agent from it

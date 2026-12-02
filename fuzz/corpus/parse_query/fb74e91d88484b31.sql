@@ -1,0 +1,1 @@
+select case when x < true then 1 end as r from it

@@ -1,0 +1,1 @@
+select coalesce(x < true, false) as r from it

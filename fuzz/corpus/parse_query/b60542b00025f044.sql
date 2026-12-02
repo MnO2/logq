@@ -1,0 +1,1 @@
+SELECT lhs.x, rhs.y FROM a AS lhs INNER JOIN b AS rhs ON lhs.id = rhs.id

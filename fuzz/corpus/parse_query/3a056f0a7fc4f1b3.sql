@@ -1,0 +1,1 @@
+select k, count(*) as n, sum(x) as s, avg(x) as a from it group by k

@@ -1,0 +1,1 @@
+select sum(cast(s as int)) as t from it limit 0

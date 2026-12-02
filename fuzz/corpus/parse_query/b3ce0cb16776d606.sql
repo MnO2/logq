@@ -1,0 +1,1 @@
+select a, b, s, n.x as nx, b is missing as bm from it

@@ -1,0 +1,1 @@
+select obj from it order by obj.n asc{limit}
