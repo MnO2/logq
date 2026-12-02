@@ -164,6 +164,10 @@ pub(crate) fn parse_columns(
 }
 
 /// `keys` resolves root keys to column indexes and carries the key order from row to row.
+/// The scan operator now begins rows itself and parses through
+/// [`parse_projected_columns_window`] and [`parse_projected_columns_framed`];
+/// this line-at-a-time equivalent remains the oracle the tests pin them to.
+#[cfg(test)]
 pub(crate) fn parse_projected_columns(
     line: &str,
     keys: &mut KeyResolver,
@@ -173,6 +177,35 @@ pub(crate) fn parse_projected_columns(
     for column in columns.iter_mut() {
         column.begin_row();
     }
+    parse_projected_columns_framed(line, keys, columns, projection)
+}
+
+/// The batch scan's window fast path: `begin_row` runs here, then the scanner
+/// takes the row and its line extent straight from the reader window. On
+/// `Bail` the row stays begun, with possibly a prefix of its writes behind;
+/// the caller frames the complete line as `read_line` would and hands it to
+/// [`parse_projected_columns_framed`], which repeats those writes and decides.
+pub(crate) fn parse_projected_columns_window(
+    window: &[u8],
+    keys: &mut KeyResolver,
+    columns: &mut [JsonColumnBuilder],
+    projection: Option<&[JsonFieldProjection]>,
+) -> Result<usize, crate::execution::json_tokenizer::Bail> {
+    for column in columns.iter_mut() {
+        column.begin_row();
+    }
+    crate::execution::json_tokenizer::parse_columns_fast_window(window, keys, columns, projection)
+}
+
+/// One complete line, framed as `read_line` frames it, parsed into the row
+/// that [`parse_projected_columns`] or [`parse_projected_columns_window`]
+/// began.
+pub(crate) fn parse_projected_columns_framed(
+    line: &str,
+    keys: &mut KeyResolver,
+    columns: &mut [JsonColumnBuilder],
+    projection: Option<&[JsonFieldProjection]>,
+) -> Result<(), serde_json::Error> {
     if crate::execution::json_tokenizer::parse_columns_fast(line, keys, columns, projection).is_ok() {
         return Ok(());
     }

@@ -5,7 +5,7 @@ use crate::common::types::Value;
 use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};
 use crate::execution::json_column_builder::JsonColumnBuilder;
-use crate::execution::json_reader::{KeyResolver, parse_projected_columns};
+use crate::execution::json_reader::{KeyResolver, parse_projected_columns_framed, parse_projected_columns_window};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
@@ -20,7 +20,8 @@ pub(crate) struct JsonBatchScanOperator {
     /// Resolves root keys to columns and remembers the previous row's key order.
     keys: KeyResolver,
     field_projections: Vec<JsonFieldProjection>,
-    line: String,
+    /// Assembles a line that crosses reader windows for the framing fallback.
+    spill: Vec<u8>,
     done: bool,
     dictionary: bool,
 }
@@ -50,7 +51,7 @@ impl JsonBatchScanOperator {
                 names,
             },
             field_projections,
-            line: String::with_capacity(512),
+            spill: Vec::new(),
             done: false,
             dictionary: false,
         }
@@ -63,6 +64,95 @@ impl JsonBatchScanOperator {
     }
 }
 
+/// Waits out `Interrupted` reads, as `read_until` does. The caller takes the
+/// window with its own `fill_buf` call right after, which the readers here
+/// then answer from what is already buffered.
+fn await_data(reader: &mut dyn BufRead) -> StreamResult<()> {
+    loop {
+        match reader.fill_buf() {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(StreamError::Reader),
+        }
+    }
+}
+
+/// Scans the next line into the row it begins: usually straight from the
+/// reader's window, and otherwise through framing that replicates
+/// `BufRead::read_line` byte for byte — split at the first newline, assemble
+/// a line crossing windows in `spill`, validate the complete line's UTF-8,
+/// and hand the line verbatim to the line parsers, so every acceptance,
+/// value, error and position stays that of read_line framing. `Ok(None)` is
+/// the end of input at a line boundary; a reader that ends mid-attempt (a
+/// cancelled scan) may leave its begun row behind, which the batch's `len`
+/// never exposes.
+fn scan_line(
+    reader: &mut dyn BufRead,
+    spill: &mut Vec<u8>,
+    keys: &mut KeyResolver,
+    columns: &mut [JsonColumnBuilder],
+    projection: &[JsonFieldProjection],
+) -> StreamResult<Option<()>> {
+    await_data(reader)?;
+    let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
+    if window.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(consumed) = parse_projected_columns_window(window, keys, columns, Some(projection)) {
+        reader.consume(consumed);
+        return Ok(Some(()));
+    }
+    // The window scan refused the line: frame it as read_line would and let
+    // the line parsers decide.
+    await_data(reader)?;
+    let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
+    if let Some(end) = memchr::memchr(b'\n', window) {
+        let parsed = std::str::from_utf8(&window[..=end])
+            .ok()
+            .map(|line| parse_projected_columns_framed(line, keys, columns, Some(projection)).is_ok());
+        reader.consume(end + 1);
+        return match parsed {
+            Some(true) => Ok(Some(())),
+            _ => Err(StreamError::Reader),
+        };
+    }
+    spill.clear();
+    spill.extend_from_slice(window);
+    let taken = window.len();
+    reader.consume(taken);
+    loop {
+        await_data(reader)?;
+        let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
+        if window.is_empty() {
+            break;
+        }
+        match memchr::memchr(b'\n', window) {
+            Some(end) => {
+                spill.extend_from_slice(&window[..=end]);
+                reader.consume(end + 1);
+                break;
+            }
+            None => {
+                let taken = window.len();
+                spill.extend_from_slice(window);
+                reader.consume(taken);
+            }
+        }
+    }
+    if spill.is_empty() {
+        // The reader ended at this line boundary between the two looks (a
+        // cancelled scan): end of input, as read_line would report it.
+        return Ok(None);
+    }
+    let parsed = std::str::from_utf8(spill)
+        .ok()
+        .map(|line| parse_projected_columns_framed(line, keys, columns, Some(projection)).is_ok());
+    match parsed {
+        Some(true) => Ok(Some(())),
+        _ => Err(StreamError::Reader),
+    }
+}
+
 impl BatchStream for JsonBatchScanOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.done {
@@ -71,14 +161,19 @@ impl BatchStream for JsonBatchScanOperator {
         let mut columns: Vec<_> = (0..self.schema.names.len()).map(|_| JsonColumnBuilder::new()).collect();
         let mut len = 0;
         while len < BATCH_SIZE {
-            self.line.clear();
-            if self.reader.read_line(&mut self.line).map_err(|_| StreamError::Reader)? == 0 {
-                self.done = true;
-                break;
+            match scan_line(
+                &mut *self.reader,
+                &mut self.spill,
+                &mut self.keys,
+                &mut columns,
+                &self.field_projections,
+            )? {
+                Some(()) => len += 1,
+                None => {
+                    self.done = true;
+                    break;
+                }
             }
-            parse_projected_columns(&self.line, &mut self.keys, &mut columns, Some(&self.field_projections))
-                .map_err(|_| StreamError::Reader)?;
-            len += 1;
         }
         if len == 0 {
             return Ok(None);
@@ -618,9 +713,7 @@ mod tests {
             }
             (Value::Object(actual), Value::Object(expected)) => {
                 assert_eq!(actual.len(), expected.len(), "object length: {context}");
-                for ((actual_key, actual_value), (expected_key, expected_value)) in
-                    actual.iter().zip(expected.iter())
-                {
+                for ((actual_key, actual_value), (expected_key, expected_value)) in actual.iter().zip(expected.iter()) {
                     assert_eq!(actual_key, expected_key, "object key: {context}");
                     assert_value_bits_eq(actual_value, expected_value, context);
                 }
@@ -697,17 +790,28 @@ mod tests {
             ("trailing junk on line", b"{\"a\":1} x\n{\"a\":2}\n".to_vec()),
             ("bom before first line", b"\xef\xbb\xbf{\"a\":1}\n".to_vec()),
             ("invalid utf8 in wanted string", b"{\"s\":\"\xff\"}\n".to_vec()),
-            ("invalid utf8 in ignored string", b"{\"a\":1,\"ignored\":\"\xff\"}\n".to_vec()),
+            (
+                "invalid utf8 in ignored string",
+                b"{\"a\":1,\"ignored\":\"\xff\"}\n".to_vec(),
+            ),
             ("invalid utf8 outside strings", b"{\"a\":1}\xff\n{\"a\":2}\n".to_vec()),
-            ("invalid utf8 after valid rows", b"{\"a\":1}\n{\"a\":2}\n\xc3{\"a\":3}\n".to_vec()),
+            (
+                "invalid utf8 after valid rows",
+                b"{\"a\":1}\n{\"a\":2}\n\xc3{\"a\":3}\n".to_vec(),
+            ),
             (
                 "truncated multi-byte before newline",
                 b"{\"s\":\"\xc3\"}\n{\"a\":2}\n".to_vec(),
             ),
-            ("multi-byte key and value", "{\"é\":1,\"s\":\"héllo wörld\"}\n".as_bytes().to_vec()),
+            (
+                "multi-byte key and value",
+                "{\"é\":1,\"s\":\"héllo wörld\"}\n".as_bytes().to_vec(),
+            ),
             (
                 "multi-byte split across windows",
-                "{\"s\":\"ααββγγδδεε\",\"a\":7}\n{\"s\":\"中文日本語\"}\n".as_bytes().to_vec(),
+                "{\"s\":\"ααββγγδδεε\",\"a\":7}\n{\"s\":\"中文日本語\"}\n"
+                    .as_bytes()
+                    .to_vec(),
             ),
             (
                 "long string value",
@@ -715,13 +819,22 @@ mod tests {
             ),
             ("line longer than large windows", long_line.into_bytes()),
             ("control byte in string", b"{\"s\":\"a\x01b\"}\n".to_vec()),
-            ("float and int values", b"{\"a\":3.2087,\"s\":\"q\"}\n{\"a\":-0.0}\n{\"a\":2147483648}\n".to_vec()),
+            (
+                "float and int values",
+                b"{\"a\":3.2087,\"s\":\"q\"}\n{\"a\":-0.0}\n{\"a\":2147483648}\n".to_vec(),
+            ),
             (
                 "nested wanted and ignored values",
                 b"{\"a\":{\"deep\":[1,2.5,null]},\"ignored\":{\"x\":[true,false]},\"s\":\"v\"}\n".to_vec(),
             ),
-            ("duplicate keys", b"{\"a\":\"drop\",\"a\":42,\"s\":\"kept\",\"s\":\"last\"}\n".to_vec()),
-            ("escapes in wanted string", b"{\"s\":\"\\u0041\\\\ \\\"q\\\" \\uD83D\\uDE00\"}\n".to_vec()),
+            (
+                "duplicate keys",
+                b"{\"a\":\"drop\",\"a\":42,\"s\":\"kept\",\"s\":\"last\"}\n".to_vec(),
+            ),
+            (
+                "escapes in wanted string",
+                b"{\"s\":\"\\u0041\\\\ \\\"q\\\" \\uD83D\\uDE00\"}\n".to_vec(),
+            ),
             ("empty object lines", b"{}\n{}\n".to_vec()),
             ("deep nesting bails to serde", {
                 let mut line = b"{\"a\":".to_vec();
