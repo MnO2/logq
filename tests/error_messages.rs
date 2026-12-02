@@ -222,3 +222,23 @@ fn runtime_type_failures_point_to_the_failing_expression() {
         assert!(output.contains(hint), "missing hint {hint:#?} in {output:#?}");
     }
 }
+
+#[test]
+fn aggregate_type_failures_point_to_the_aggregate() {
+    for (query, location) in [
+        ("select a, sum(b) as t from it group by a", "--> query:1:11"),
+        ("select count(*) as n, AVG(b) as t from it", "--> query:1:23"),
+    ] {
+        let output = run_query(query);
+        assert!(output.starts_with("error: Invalid Type\n"), "{output:#?}");
+        assert!(output.contains(location), "missing {location:#?} in {output:#?}");
+        assert!(
+            output.contains("aggregate input is not a number"),
+            "missing label in {output:#?}"
+        );
+        assert!(
+            output.contains("SUM, AVG and approx_percentile take numeric arguments"),
+            "missing hint in {output:#?}"
+        );
+    }
+}

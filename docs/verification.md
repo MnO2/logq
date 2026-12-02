@@ -389,6 +389,13 @@ deliberate or need a product decision:
   conjuncts (`reorder_and_conjuncts`) that the planner does not use. Any reordering changes
   which errors a query reports (`filterConjOld_order_matters`), so enabling it needs either
   conjuncts that cannot fail or a decision that error reporting may depend on the plan.
+* **Which row's error batch and parallel report.** The row pipeline reports the first
+  failing row's error. The batch and parallel pipelines evaluate whole batches and tasks, so
+  they may surface the error of a different row of the input. The differential test therefore
+  requires the row pipeline to match the model's error kind exactly, and for batch and
+  parallel it also accepts a kind the model gives another row of the same table on its own;
+  it prints how many runs used that tolerance. Reporting the first failing row's error on
+  every pipeline is open.
 * **Equality distinguishes Int from Float** (`1 = 1.0` is false) while ordered comparisons are
   numeric. This is documented behaviour; `BETWEEN 1.0 AND 1.0` therefore accepts `1` although
   `= 1.0` does not.

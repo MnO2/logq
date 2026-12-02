@@ -412,7 +412,7 @@ pub(crate) fn datatype_to_column_type(dt: &DataType) -> ColumnType {
 mod tests {
     use super::*;
     use crate::common::types::{Value, Variables};
-    use crate::execution::types::{Expression, Formula, Relation};
+    use crate::execution::types::{AggregateError, Expression, Formula, Relation};
     use crate::syntax::ast::{PathExpr, PathSegment};
     use std::io::Cursor;
     use std::sync::Arc;
@@ -465,7 +465,10 @@ mod tests {
         }
         for count in [i64::from(i32::MAX) + 1, i64::from(u32::MAX) + 1, i64::MAX, -1] {
             assert!(
-                matches!(scan.count_batch(count), Err(StreamError::General(message)) if message.contains("cardinality exceeds")),
+                matches!(
+                    scan.count_batch(count),
+                    Err(StreamError::Aggregate(AggregateError::CardinalityOverflow))
+                ),
                 "invalid count {count} must not be narrowed to Int32"
             );
         }

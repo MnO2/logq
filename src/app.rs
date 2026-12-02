@@ -280,9 +280,36 @@ fn expression_offset(query: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn render_runtime_error(query: &str, error: execution::types::StreamError) -> AppError {
-    use execution::types::ExpressionError;
+/// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`).
+fn aggregate_offset(query: &str) -> usize {
+    let lowered = query.to_ascii_lowercase();
+    ["sum", "avg", "approx_percentile"]
+        .into_iter()
+        .filter_map(|name| {
+            lowered.match_indices(name).map(|(offset, _)| offset).find(|&offset| {
+                let word_start = !lowered[..offset]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+                word_start && lowered[offset + name.len()..].trim_start().starts_with('(')
+            })
+        })
+        .min()
+        .unwrap_or(0)
+}
 
+fn render_runtime_error(query: &str, error: execution::types::StreamError) -> AppError {
+    use execution::types::{AggregateError, ExpressionError, StreamError};
+
+    if matches!(error, StreamError::Aggregate(AggregateError::InvalidType)) {
+        return AppError::Runtime(crate::diagnostic::render(
+            query,
+            aggregate_offset(query),
+            &error.to_string(),
+            "aggregate input is not a number",
+            Some("SUM, AVG and approx_percentile take numeric arguments"),
+        ));
+    }
     let (offset, label, hint) = match expression_error(&error) {
         Some(ExpressionError::InvalidArguments) => (
             expression_offset(query),

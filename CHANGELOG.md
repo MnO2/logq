@@ -37,6 +37,8 @@
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
 - The row pipeline emits GROUP BY groups in order of first occurrence, like the batch and parallel pipelines, instead of hash order, which changed from run to run and reordered rows that tie under ORDER BY (such as the groups of `1` and `1.0`). The differential test's aggregate top-N queries again order by a nonempty prefix of the output columns, and `tests/topn_execution.rs` uses the stdin row pipeline as the GROUP BY reference, like the scan tests.
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
+- A predicate used as a value (a SELECT item, a CASE condition, a function argument) reports its own error, as it does in WHERE: `select x < true as r from it` fails with `Type Mismatch` instead of `Key Not Found` and the hint to check the column name.
+- Aggregate errors keep their kind and message on every pipeline: `sum(s)` over a string fails with `Invalid Type`, pointing at the aggregate call, instead of `Aggregate Error`. `StreamError::Aggregate` now carries the `AggregateError`, including cardinality and percentile errors, which were `StreamError::General` before.
 
 ### Documentation
 

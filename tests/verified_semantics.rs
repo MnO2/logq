@@ -363,3 +363,45 @@ fn limit_zero_evaluates_nothing() {
         "Type Mismatch",
     );
 }
+
+/// `evalExpr` (`.logic`) and `evalBranches`: a predicate used as a value or as a CASE condition
+/// passes its error through unchanged, as it does in WHERE. Every such error used to be
+/// reported as `Key Not Found`.
+#[test]
+fn predicate_errors_in_expressions_keep_their_kind() {
+    let input = "{\"x\": 1, \"s\": \"ab\"}\n";
+    for sql in [
+        "select x < true as r from it",
+        "select s like x as r from it",
+        "select x < true and true as r from it",
+        "select case when x < true then 1 end as r from it",
+        "select not (x < true) as r from it",
+        "select coalesce(x < true, false) as r from it",
+        "select x from it where x < true",
+    ] {
+        assert_all_fail(input, sql, "Type Mismatch");
+    }
+    for sql in [
+        "select x + 2147483647 > 0 as r from it",
+        "select case when x + 2147483647 > 0 then 1 end as r from it",
+    ] {
+        assert_all_fail(input, sql, "32-bit integer range");
+    }
+}
+
+/// `Acc.step`: SUM and AVG of a value that is not a number, NULL or MISSING fail with
+/// `invalidType`. Every pipeline used to report it as `Aggregate Error`.
+#[test]
+fn aggregate_type_errors_keep_their_kind() {
+    let input = "{\"k\": 1, \"x\": 2, \"s\": \"ab\", \"b\": true}\n";
+    for sql in [
+        "select sum(s) as t from it",
+        "select avg(s) as t from it",
+        "select sum(b) as t from it",
+        "select count(*) as n, sum(x) as t, avg(b) as a from it",
+        "select k, sum(s) as t from it group by k",
+        "select k, avg(b) as a from it group by k order by k asc limit 1",
+    ] {
+        assert_all_fail(input, sql, "error: Invalid Type");
+    }
+}
