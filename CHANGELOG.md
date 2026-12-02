@@ -37,6 +37,7 @@
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
 - The row pipeline emits GROUP BY groups in order of first occurrence, like the batch and parallel pipelines, instead of hash order, which changed from run to run and reordered rows that tie under ORDER BY (such as the groups of `1` and `1.0`). The differential test's aggregate top-N queries again order by a nonempty prefix of the output columns, and `tests/topn_execution.rs` uses the stdin row pipeline as the GROUP BY reference, like the scan tests.
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
+- `scripts/bench_e2e/benchmark.py` passes `-noheader` to DuckDB: DuckDB 2.0.1 prints a CSV header row in `-csv` mode, which the harness's answer validation reads as data.
 
 ### Documentation
 
