@@ -35,7 +35,7 @@ const PREDICTED_KEY_BYTES: usize = 64;
 /// for it, so a stale prediction costs a lookup, never a wrong field.
 #[derive(Debug)]
 pub(crate) struct KeyResolver {
-    fields: hashbrown::HashMap<Box<str>, usize>,
+    fields: hashbrown::HashMap<Box<[u8]>, usize>,
     /// The last key seen at each position, in slots of `PREDICTED_KEY_BYTES` bytes.
     keys: Vec<u8>,
     /// For each position, the remembered key's length (`usize::MAX` when the key was too
@@ -50,7 +50,7 @@ impl KeyResolver {
     pub(crate) fn new<S: AsRef<str>>(names: &[S]) -> Self {
         let mut fields = hashbrown::HashMap::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
-            fields.entry(name.as_ref().into()).or_insert(index);
+            fields.entry(name.as_ref().as_bytes().into()).or_insert(index);
         }
         Self {
             fields,
@@ -61,15 +61,18 @@ impl KeyResolver {
         }
     }
 
-    /// The field of `key`, the key at `position` (counting from zero) in its object.
+    /// The field of `key`, the key at `position` (counting from zero) in its
+    /// object. Keys are compared as the decoded key text's bytes, which is
+    /// the string comparison it always was; the fast path hands pure-ASCII
+    /// spans here without making a `&str` of them first.
     #[inline]
-    pub(crate) fn resolve(&mut self, position: usize, key: &str) -> Option<usize> {
+    pub(crate) fn resolve(&mut self, position: usize, key: &[u8]) -> Option<usize> {
         if self.fields.is_empty() {
             return None;
         }
         if let Some(&(len, field)) = self.predictions.get(position) {
             let start = position * PREDICTED_KEY_BYTES;
-            if len == key.len() && self.keys[start..start + len] == *key.as_bytes() {
+            if len == key.len() && self.keys[start..start + len] == *key {
                 return field;
             }
         }
@@ -78,7 +81,7 @@ impl KeyResolver {
 
     #[cold]
     #[inline(never)]
-    fn resolve_and_remember(&mut self, position: usize, key: &str) -> Option<usize> {
+    fn resolve_and_remember(&mut self, position: usize, key: &[u8]) -> Option<usize> {
         #[cfg(test)]
         {
             self.misses += 1;
@@ -92,7 +95,7 @@ impl KeyResolver {
             }
             let len = if key.len() <= PREDICTED_KEY_BYTES {
                 let start = position * PREDICTED_KEY_BYTES;
-                self.keys[start..start + key.len()].copy_from_slice(key.as_bytes());
+                self.keys[start..start + key.len()].copy_from_slice(key);
                 key.len()
             } else {
                 usize::MAX
@@ -356,7 +359,7 @@ impl<'de> Visitor<'de> for ColumnKeySeed<'_> {
     }
 
     fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
-        Ok(self.keys.resolve(self.position, key))
+        Ok(self.keys.resolve(self.position, key.as_bytes()))
     }
 }
 
@@ -384,7 +387,7 @@ impl<'de> Visitor<'de> for RecordVisitor<'_> {
             RecordFields::All => visit_record(map, |_, _| Some(None)),
             RecordFields::Named(fields) => visit_record(map, |_, key| fields.get(key).map(Some)),
             RecordFields::Resolved(keys, fields) => visit_record(map, |position, key| {
-                keys.resolve(position, key).map(|field| Some(&fields[field]))
+                keys.resolve(position, key.as_bytes()).map(|field| Some(&fields[field]))
             }),
         }
     }
@@ -687,7 +690,7 @@ mod tests {
                 };
                 for (position, &key) in keys.iter().enumerate() {
                     let expected = names.iter().position(|name| *name == pool[key]);
-                    proptest::prop_assert_eq!(resolver.resolve(position, &pool[key]), expected);
+                    proptest::prop_assert_eq!(resolver.resolve(position, pool[key].as_bytes()), expected);
                 }
                 previous = keys;
             }
@@ -700,7 +703,7 @@ mod tests {
         let resolve_row = |resolver: &mut KeyResolver, keys: &[&str]| {
             keys.iter()
                 .enumerate()
-                .map(|(position, key)| resolver.resolve(position, key))
+                .map(|(position, key)| resolver.resolve(position, key.as_bytes()))
                 .collect::<Vec<_>>()
         };
         let row = ["timestamp", "path", "status", "bytes"];
@@ -730,7 +733,7 @@ mod tests {
         let mut resolver = KeyResolver::new::<&str>(&[]);
         for _ in 0..3 {
             for (position, key) in ["a", "b", "a", ""].into_iter().enumerate() {
-                assert_eq!(resolver.resolve(position, key), None);
+                assert_eq!(resolver.resolve(position, key.as_bytes()), None);
             }
         }
         assert_eq!(resolver.misses, 0);
@@ -756,7 +759,11 @@ mod tests {
                     3 => Some(2),
                     _ => None,
                 };
-                assert_eq!(resolver.resolve(position, key), expected, "position {position}");
+                assert_eq!(
+                    resolver.resolve(position, key.as_bytes()),
+                    expected,
+                    "position {position}"
+                );
             }
         }
         assert!(resolver.remembered_bytes() <= 2 * MAX_PREDICTED_KEYS * (PREDICTED_KEY_BYTES + 32));

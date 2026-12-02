@@ -104,10 +104,14 @@ const QUOTES: u64 = ONES * (b'"' as u64);
 const BACKSLASHES: u64 = ONES * (b'\\' as u64);
 const SPACES: u64 = ONES * 0x20;
 
-/// The first position at or after `pos` holding `"`, `\` or a control byte.
-/// Word-at-a-time; a borrow can only flag a byte after a genuinely special
-/// one, so the lowest flagged byte is always genuine.
-fn find_special(bytes: &[u8], mut pos: usize) -> Option<usize> {
+/// The first position at or after `pos` holding `"`, `\` or a control byte,
+/// and whether a byte with its high bit set was scanned on the way — true is
+/// conservative (the stop byte's word counts in full), false is exact: the
+/// span up to the stop is then pure ASCII, so it is valid UTF-8 without
+/// looking again. Word-at-a-time; a borrow can only flag a byte after a
+/// genuinely special one, so the lowest flagged byte is always genuine.
+fn find_special(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
+    let mut seen = 0u64;
     while let Some(chunk) = bytes.get(pos..pos + 8) {
         let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
         let quote = word ^ QUOTES;
@@ -116,15 +120,20 @@ fn find_special(bytes: &[u8], mut pos: usize) -> Option<usize> {
             | (backslash.wrapping_sub(ONES) & !backslash)
             | (word.wrapping_sub(SPACES) & !word))
             & HIGH;
+        seen |= word;
         if special != 0 {
-            return Some(pos + (special.trailing_zeros() / 8) as usize);
+            return (Some(pos + (special.trailing_zeros() / 8) as usize), seen & HIGH != 0);
         }
         pos += 8;
     }
-    bytes[pos.min(bytes.len())..]
-        .iter()
-        .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
-        .map(|offset| pos + offset)
+    let mut high = seen & HIGH != 0;
+    for (offset, &byte) in bytes[pos.min(bytes.len())..].iter().enumerate() {
+        if byte == b'"' || byte == b'\\' || byte < 0x20 {
+            return (Some(pos + offset), high);
+        }
+        high |= byte >= 0x80;
+    }
+    (None, high)
 }
 
 /// `WINDOW` selects the input contract. `false`: one complete line, already
@@ -137,11 +146,20 @@ fn find_special(bytes: &[u8], mut pos: usize) -> Option<usize> {
 struct Scanner<'a, const WINDOW: bool> {
     bytes: &'a [u8],
     pos: usize,
+    /// Whether the last [`Text::Span`] from [`Scanner::parse_string`] is pure
+    /// ASCII, straight from the string scan. Only fresh for the span that
+    /// call returned: [`Scanner::validate_text`] must run before the next
+    /// `parse_string`.
+    span_ascii: bool,
 }
 
 impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            span_ascii: false,
+        }
     }
 
     #[inline]
@@ -176,12 +194,15 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         std::str::from_utf8(&self.bytes[start..end]).map_err(|_| Bail)
     }
 
-    /// Validates a string whose text no consumer resolves (an ignored value
-    /// or an ignored object key), so that an accepted window line is valid
-    /// UTF-8 in full, exactly as `read_line` required.
+    /// Validates a string the caller will not resolve into UTF-8 text (an
+    /// ignored value, an ignored object key, or a root key compared as
+    /// bytes), so that an accepted window line is valid UTF-8 in full,
+    /// exactly as `read_line` required. Must run right after the
+    /// `parse_string` that produced `text`: a span its scan saw as pure
+    /// ASCII needs no second look.
     #[inline]
     fn validate_text(&self, text: Text) -> Fast<()> {
-        if WINDOW {
+        if WINDOW && !self.span_ascii {
             if let Text::Span(start, end) = text {
                 self.str_span(start, end)?;
             }
@@ -198,6 +219,19 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         match text {
             Text::Span(start, end) => self.str_span(start, end),
             Text::Scratch => Ok(scratch),
+        }
+    }
+
+    /// The decoded text as bytes, for the byte-compared root keys; the
+    /// adjacent [`Scanner::validate_text`] call checks its UTF-8.
+    #[inline]
+    fn text_bytes<'b>(&self, scratch: &'b str, text: Text) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        match text {
+            Text::Span(start, end) => &self.bytes[start..end],
+            Text::Scratch => scratch.as_bytes(),
         }
     }
 
@@ -228,11 +262,13 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     fn parse_string(&mut self, scratch: &mut String) -> Fast<Text> {
         self.pos += 1;
         let start = self.pos;
-        let special = find_special(self.bytes, self.pos).ok_or(Bail)?;
+        let (special, high) = find_special(self.bytes, self.pos);
+        let special = special.ok_or(Bail)?;
         self.pos = special;
         match self.bytes[special] {
             b'"' => {
                 self.pos += 1;
+                self.span_ascii = !high;
                 return Ok(Text::Span(start, special));
             }
             b'\\' => {}
@@ -243,12 +279,15 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         loop {
             self.parse_escape_into(scratch)?;
             let chunk = self.pos;
-            let special = find_special(self.bytes, self.pos).ok_or(Bail)?;
+            let (special, _) = find_special(self.bytes, self.pos);
+            let special = special.ok_or(Bail)?;
             self.pos = special;
             scratch.push_str(self.str_span(chunk, special)?);
             match self.bytes[special] {
                 b'"' => {
                     self.pos += 1;
+                    // Scratch text was validated chunk by chunk above.
+                    self.span_ascii = false;
                     return Ok(Text::Scratch);
                 }
                 b'\\' => {}
@@ -689,7 +728,8 @@ fn parse_columns_scan<const WINDOW: bool>(
             return Err(Bail);
         }
         let key = scanner.parse_string(&mut scratch)?;
-        let index = keys.resolve(position, scanner.resolve_text(&scratch, key)?);
+        scanner.validate_text(key)?;
+        let index = keys.resolve(position, scanner.text_bytes(&scratch, key));
         position += 1;
         scanner.skip_ws();
         scanner.expect(b':')?;
@@ -732,7 +772,8 @@ pub(crate) fn decode_fast(line: &str, keys: &mut KeyResolver, fields: &[JsonFiel
             return Err(Bail);
         }
         let key = scanner.parse_string(&mut scratch)?;
-        let field = keys.resolve(position, scanner.resolve_text(&scratch, key)?);
+        scanner.validate_text(key)?;
+        let field = keys.resolve(position, scanner.text_bytes(&scratch, key));
         position += 1;
         // A retained key is owned (or borrowed from the line) before the value
         // parse reuses the scratch buffer, as the serde_json path does.
