@@ -155,6 +155,36 @@ fn evaluate_truth(
             }
             evaluate_scalar_truth(formula, batch, variables, registry, active)
         }
+        Formula::In(expr, list) | Formula::NotIn(expr, list) => {
+            // A column membership test against batch-invariant items is the OR of the
+            // per-item Equal columns: TRUE on any equal item, UNKNOWN when the row value
+            // or an item is NULL/MISSING and no item matched. Item expressions, which the
+            // row evaluator evaluates per row and only up to the first match, keep the
+            // row fallback, so their errors surface for exactly the same rows.
+            if let Expression::Variable(path) = expr.as_ref() {
+                if let (Some(index), false) = (
+                    single_attr_name(path).and_then(|name| batch.names.iter().rposition(|n| n == name)),
+                    list.is_empty(),
+                ) {
+                    if let Some(items) = list
+                        .iter()
+                        .map(|item| invariant_value(item, batch, variables))
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        let truth = evaluate_column_in_truth(&batch.columns[index], &items, batch.len, active)?;
+                        return Ok(if matches!(formula, Formula::In(..)) {
+                            truth
+                        } else {
+                            PredicateTruth {
+                                yes: active.and(&truth.yes.or(&truth.unknown).not(batch.len)),
+                                unknown: truth.unknown,
+                            }
+                        });
+                    }
+                }
+            }
+            evaluate_scalar_truth(formula, batch, variables, registry, active)
+        }
         _ => evaluate_scalar_truth(formula, batch, variables, registry, active),
     }
 }
@@ -225,6 +255,88 @@ fn evaluate_column_truth(
         }
     }
     Ok(result)
+}
+
+/// The membership truth of `column IN items` for batch-invariant items, before any
+/// NOT: TRUE where some item equals the row value, UNKNOWN where nothing matched and
+/// the row value or an item is NULL/MISSING, FALSE elsewhere. Equality is `Value`
+/// equality, exactly as in the per-item `Relation::Equal` columns this combines.
+/// String columns test all the string items in one pass; an item of any other type
+/// never equals a string, so it only keeps NULL/MISSING rows UNKNOWN, which the
+/// validity mask of a non-empty list covers already.
+fn evaluate_column_in_truth(
+    column: &TypedColumn,
+    items: &[&Value],
+    len: usize,
+    active: &Bitmap,
+) -> StreamResult<PredicateTruth> {
+    let string_needles = || -> Vec<&[u8]> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(needle) => Some(needle.as_bytes()),
+                _ => None,
+            })
+            .collect()
+    };
+    let has_absent_item = items.iter().any(|item| matches!(item, Value::Null | Value::Missing));
+    let (matched, valid) = match column {
+        TypedColumn::Utf8 {
+            data,
+            offsets,
+            null,
+            missing,
+        } => {
+            let needles = string_needles();
+            let matched = if needles.is_empty() {
+                Bitmap::all_unset(len)
+            } else {
+                evaluate_cached_two_pass(data, offsets, &|field: &[u8]| needles.contains(&field), len)
+            };
+            (matched, null.and(missing))
+        }
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            null,
+            missing,
+        } => {
+            let needles = string_needles();
+            let dict_size = dict_offsets.len() - 1;
+            let mut match_table = vec![0u8; dict_size];
+            for (code, matches) in match_table.iter_mut().enumerate() {
+                let entry = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
+                *matches = needles.contains(&entry) as u8;
+            }
+            let mut result_bytes = vec![0u8; len];
+            kernels::dict_broadcast(codes, &match_table, &mut result_bytes);
+            (Bitmap::pack_from_bytes(&result_bytes), null.and(missing))
+        }
+        column => {
+            let mut yes = Bitmap::all_unset(len);
+            let mut unknown = Bitmap::all_unset(len);
+            for item in items {
+                let truth = evaluate_column_truth(column, &Relation::Equal, item, len, active)?;
+                yes = yes.or(&truth.yes);
+                unknown = unknown.or(&truth.unknown);
+            }
+            return Ok(PredicateTruth {
+                unknown: unknown.and(&yes.not(len)),
+                yes,
+            });
+        }
+    };
+    let yes = matched.and(&valid).and(active);
+    let unknown = if has_absent_item {
+        active.clone()
+    } else {
+        valid.not(len).and(active)
+    };
+    Ok(PredicateTruth {
+        unknown: unknown.and(&yes.not(len)),
+        yes,
+    })
 }
 
 fn evaluate_column_vs_constant(
@@ -1140,5 +1252,170 @@ mod tests {
         assert!(actual.is_set(0));
         assert!(!actual.is_set(1));
         assert!(!actual.is_set(2));
+    }
+
+    #[test]
+    fn batch_in_and_not_in_match_row_semantics_across_column_types() {
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let string = |s: &str| Value::String(s.into());
+        let constant = Expression::Constant;
+        // Every typed layout the scanner produces, each with NULL and MISSING rows.
+        let column_values: Vec<Vec<Value>> = vec![
+            vec![
+                string("us-east-1"),
+                string("eu-west-1"),
+                string("us-west-2"),
+                Value::Null,
+                Value::Missing,
+                string(""),
+            ],
+            vec![
+                Value::Int(1),
+                Value::Int(0),
+                Value::Int(-7),
+                Value::Null,
+                Value::Missing,
+                Value::Int(2),
+            ],
+            // Float column without NaN: typed kernels compare these rows.
+            vec![
+                Value::Float(1.0.into()),
+                Value::Float((-0.0).into()),
+                Value::Float(3.5.into()),
+                Value::Null,
+                Value::Missing,
+                Value::Float(2.5.into()),
+            ],
+            // Float column with NaN rows: NaN = NaN under Value equality, unlike IEEE kernels.
+            vec![
+                Value::Float(1.0.into()),
+                Value::Float(f32::NAN.into()),
+                Value::Float((-0.0).into()),
+                Value::Null,
+                Value::Missing,
+                Value::Float(2.5.into()),
+            ],
+            vec![
+                Value::Int(1),
+                string("us-east-1"),
+                Value::Boolean(true),
+                Value::Null,
+                Value::Missing,
+                Value::Float(1.0.into()),
+            ],
+        ];
+        let item_lists: Vec<Vec<Expression>> = vec![
+            vec![constant(string("us-east-1")), constant(string("eu-west-1"))],
+            vec![constant(string("us-east-1")), constant(Value::Null)],
+            vec![constant(Value::Null)],
+            vec![constant(Value::Missing), constant(string("absent"))],
+            vec![constant(Value::Int(1)), constant(Value::Int(2))],
+            // Int never equals Float under Value equality, in either direction.
+            vec![constant(Value::Float(1.0.into())), constant(Value::Int(0))],
+            vec![constant(Value::Float(f32::NAN.into()))],
+            vec![constant(Value::Float(0.0.into()))],
+            vec![
+                constant(Value::Boolean(true)),
+                constant(string("us-east-1")),
+                constant(Value::Int(1)),
+            ],
+            vec![],
+            // A non-constant item keeps the bound row fallback on this list.
+            vec![
+                constant(string("12")),
+                Expression::Cast(Box::new(constant(string("12"))), crate::syntax::ast::CastType::Int),
+            ],
+        ];
+        let mut batches: Vec<ColumnBatch> = column_values
+            .iter()
+            .map(|values| {
+                let len = values.len();
+                ColumnBatch {
+                    columns: vec![crate::execution::json_batch_scan::typed_column(values.clone())],
+                    names: vec!["value".into()],
+                    selection: crate::simd::selection::SelectionVector::All,
+                    len,
+                }
+            })
+            .collect();
+        let mut dict_batch = make_dict_string_batch(&["us-east-1", "eu-west-1", "us-west-2", "us-east-1"]);
+        dict_batch.names[0] = "value".into();
+        if let TypedColumn::DictUtf8 { null, missing, .. } = &mut dict_batch.columns[0] {
+            null.unset(2);
+            missing.unset(3);
+        }
+        batches.push(dict_batch);
+        for batch in &batches {
+            for items in &item_lists {
+                let membership = Formula::In(Box::new(variable("value")), items.clone());
+                let exclusion = Formula::NotIn(Box::new(variable("value")), items.clone());
+                for formula in [
+                    membership.clone(),
+                    exclusion.clone(),
+                    // NOT turns UNKNOWN-versus-FALSE confusions into visible rows.
+                    Formula::Not(Box::new(membership)),
+                    Formula::Not(Box::new(exclusion)),
+                ] {
+                    let actual = evaluate_batch_predicate(&formula, batch, &Variables::new(), &registry).unwrap();
+                    for row in 0..batch.len {
+                        let vars = [("value".into(), BatchToRowAdapter::extract_value(&batch.columns[0], row))]
+                            .into_iter()
+                            .collect();
+                        let expected = formula.evaluate(&vars, &registry).unwrap() == Some(true);
+                        assert_eq!(actual.is_set(row), expected, "{formula:?} row {row}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch_in_respects_selection_and_scope_shadowing() {
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let string = |s: &str| Value::String(s.into());
+        let values = vec![
+            string("us-east-1"),
+            string("eu-west-1"),
+            string("us-west-2"),
+            Value::Null,
+            string("us-east-1"),
+        ];
+        let len = values.len();
+        let mut active = Bitmap::all_unset(len);
+        active.set(1);
+        active.set(2);
+        active.set(3);
+        let batch = ColumnBatch {
+            columns: vec![crate::execution::json_batch_scan::typed_column(values)],
+            names: vec!["value".into()],
+            selection: crate::simd::selection::SelectionVector::Bitmap(active.clone()),
+            len,
+        };
+        // The scope also binds "value"; the batch column must shadow it.
+        let scope: Variables = [
+            ("value".into(), string("us-east-1")),
+            ("external".into(), string("eu-west-1")),
+        ]
+        .into_iter()
+        .collect();
+        let column_subject = Formula::In(
+            Box::new(variable("value")),
+            vec![Expression::Constant(string("us-east-1"))],
+        );
+        let scope_subject = Formula::NotIn(
+            Box::new(variable("external")),
+            vec![Expression::Constant(string("us-west-2"))],
+        );
+        for formula in [column_subject, scope_subject] {
+            let actual = evaluate_batch_predicate(&formula, &batch, &scope, &registry).unwrap();
+            for row in 0..len {
+                let vars = [("value".into(), BatchToRowAdapter::extract_value(&batch.columns[0], row))]
+                    .into_iter()
+                    .collect();
+                let expected =
+                    active.is_set(row) && formula.evaluate_in_scope(&vars, &scope, &registry).unwrap() == Some(true);
+                assert_eq!(actual.is_set(row), expected, "{formula:?} row {row}");
+            }
+        }
     }
 }
