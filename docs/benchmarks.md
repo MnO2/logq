@@ -9,11 +9,54 @@ See [the 2026-09-05 implementation and measurements](performance/2026-09-05-resu
 for later results, thread controls and memory tradeoffs. Additional September 5
 reports cover [expanded workloads](performance/2026-09-05-expansion.md) and
 [operator/file-pipeline controls](performance/2026-09-05-next-milestones.md).
-The first section below is the current measurement; the sections after it are the
-historical 0.2.0 development baseline, measured with the `logq 0.1.19` binary listed
-under Versions, and do not describe the current checkout.
+The first section below is the current measurement and the section after it is the
+previous measurement round; the remaining sections are the historical 0.2.0 development
+baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not
+describe the current checkout.
 
-## Current measurements (2026-11-30)
+## Current measurements (2026-12-01)
+
+Same corpus as the previous round (`jsonl-100mb.jsonl`, 457,048 rows, regenerated with
+`scripts/bench_e2e/gen_data.py` and verified against SHA-256
+`39768e2134e7a47c838700ca84d3dba455960d51d0fdd206b3aeb4fc48971a4a`), same host model
+(Apple M4 Pro, macOS 27.0.1, rustc 1.97.0), and the same answer-checked harness and
+protocol: before any timing, `scripts/bench_e2e/benchmark.py` checks every answer against
+an independent reading of the corpus; two rounds per configuration with the binary order
+reversed in the second, five measured runs after one warmup each; the table shows the
+median of the ten samples. `fixes` is commit `2d163ac`, the previous round's binary — the
+release rebuild from its clean tree reproduced the published binary SHA-256 `5d18824d…`
+bit for bit. `perf` is commit `a4981e4` (binary SHA-256 `0a2d31b8…`), which adds the four
+optimizations adopted from the
+[DuckDB comparison](performance/2026-11-30-duckdb-comparison.md#what-to-adopt):
+previous-key JSON field lookup, worker-local DISTINCT, flat high-cardinality GROUP BY
+state, and per-worker top-N heaps. Answers were identical between the binaries in every
+run.
+
+| Query | fixes, default threads | perf, default threads | fixes, 1 thread | perf, 1 thread |
+| --- | ---: | ---: | ---: | ---: |
+| Full-file count | 20.0 ms | 19.7 ms | 108.1 ms | 107.8 ms |
+| Selective status filter | 23.8 ms | 21.0 ms | 130.3 ms | 110.6 ms |
+| Group by status | 24.8 ms | 22.6 ms | 134.2 ms | 115.0 ms |
+| Top-10 latency | 30.6 ms | 25.7 ms | 151.6 ms | 131.2 ms |
+| User-agent substring | 25.3 ms | 22.7 ms | 132.5 ms | 114.2 ms |
+
+Default threads resolve to 12 workers on this host. The four queries that read fields are
+1.10–1.19× faster with default threads and 1.16–1.18× faster on one thread, driven by the
+previous-key field lookup; Top-10 latency additionally engages the per-worker top-N
+heaps. `count(*)` reads no fields and is unchanged within variation. Peak RSS is also
+unchanged: 7.5–8.9 MiB on one thread, and 108–114 MiB with default threads, which mostly
+counts the memory-mapped input. Run-to-run variation — the disagreement between the two
+rounds' medians — was at most ±2% on one thread and ±6% with default threads: the host
+carried light background load, and occasional outlier runs are tolerated because the
+reported value is the median. The `fixes` medians agree with the previous round's
+published numbers for the same binary within 3% on one thread and within 7% with default
+threads. Parallel DISTINCT and
+high-cardinality GROUP BY are not exercised by this five-query suite; they were measured
+on the 1 GB corpus in the
+[high-cardinality GROUP BY report](performance/2026-11-30-high-cardinality-groupby.md)
+and the CHANGELOG's performance entries.
+
+## Previous measurements (2026-11-30)
 
 Same corpus as the historical results (`jsonl-100mb.jsonl`, 457,048 rows, SHA-256
 `39768e2134e7a47c838700ca84d3dba455960d51d0fdd206b3aeb4fc48971a4a`), same host model
