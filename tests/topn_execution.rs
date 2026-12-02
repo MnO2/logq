@@ -4,9 +4,9 @@
 //! NULL/MISSING class, which sorts as one tie — keep input order exactly (`topN_merge` and
 //! `topN_flatten` in `lean/Logq/Sort.lean`). The answer, its order and any error must not
 //! depend on `--threads` or on how the input is laid out (one file large enough for the
-//! parallel scan, shards, gzip, stdin). The stdin row pipeline is the reference for scans;
-//! for GROUP BY the one-thread batch pipeline is (the row pipeline emits groups in hash
-//! order, so a tie at the LIMIT cut under a partial ORDER BY is not deterministic there).
+//! parallel scan, shards, gzip, stdin). The stdin row pipeline is the reference; grouped
+//! queries emit groups in first-occurrence order on every pipeline, so a tie at the LIMIT
+//! cut under a partial ORDER BY is deterministic there too.
 //! The grammar has no OFFSET, so there is no OFFSET case.
 
 use std::io::Write;
@@ -223,14 +223,13 @@ fn top_n_keeps_the_sequential_order_on_every_layout_and_thread_count() {
 }
 
 #[test]
-fn group_by_top_n_matches_one_thread_at_every_thread_count() {
+fn group_by_top_n_matches_the_row_pipeline_at_every_thread_count() {
     let lines = spread_table();
     let layouts = layouts(&lines, 5);
-    let plain = layouts.plain.display().to_string();
 
     // Low cardinality, a unique key (over 65,536 groups, the partitioned parallel merge), a
-    // partial ORDER BY whose ties at the cut keep first-occurrence order, and LIMIT 0. The
-    // reference is the one-thread batch pipeline over the same file.
+    // partial ORDER BY whose ties at the cut keep first-occurrence group order, and LIMIT 0.
+    // The stdin row pipeline is the reference, like the scan tests.
     for sql in [
         "select k, count(*) as c from it group by k order by c desc, k asc limit 3",
         "select k, min(s) as m from it group by k order by m asc limit 4",
@@ -239,12 +238,58 @@ fn group_by_top_n_matches_one_thread_at_every_thread_count() {
         "select id, min(n) as m from it group by id order by m asc limit 6",
         "select k, count(*) as c from it group by k order by c asc limit 0",
     ] {
-        let reference = rows(
-            &logq("jsonl", Some(plain.as_str()), None, sql, &["--threads", "1"]),
-            sql,
-        );
-        assert_same_as(&reference, &layouts, sql);
+        assert_same_everywhere(&layouts, sql);
     }
+}
+
+#[test]
+fn group_by_emits_groups_in_first_occurrence_order_on_the_row_pipeline() {
+    // Group emission order is the input order of a later ORDER BY, so it decides ties at a
+    // LIMIT cut. The batch pipeline and the Lean model emit groups in first-occurrence
+    // order; the row pipeline (stdin) must emit the same order, not the hash-map iteration
+    // order of a per-process random seed, which made ties differ from run to run.
+    let mut lines = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..120u64 {
+        let k = (i * 77) % 120; // 77 and 120 are coprime: each key occurs exactly once
+        lines.push(format!("{{\"k\":{k},\"b\":{}}}\n", k % 2));
+        expected.push(format!("{{\"k\":{k},\"c\":1}}"));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("table.jsonl");
+    std::fs::write(&plain, lines.concat()).unwrap();
+    let table = plain.display().to_string();
+
+    // Without ORDER BY, groups arrive in first-occurrence order on both pipelines.
+    let sql = "select k, count(*) as c from it group by k";
+    let row = rows(&logq("jsonl", None, Some(&plain), sql, &[]), sql);
+    assert_eq!(
+        row, expected,
+        "row-path GROUP BY emits groups in first-occurrence order"
+    );
+    let batch = rows(
+        &logq("jsonl", Some(table.as_str()), None, sql, &["--threads", "1"]),
+        sql,
+    );
+    assert_eq!(batch, expected, "batch GROUP BY emits groups in first-occurrence order");
+
+    // Every (k, b) group counts one row, so this ORDER BY is a single tie spanning the
+    // LIMIT cut: the first group in first-occurrence order wins, on every pipeline alike.
+    let sql = "select k, b, count(*) as a0 from it group by k, b order by a0 desc limit 1";
+    let tied = vec![r#"{"k":0,"b":0,"a0":1}"#.to_string()];
+    let row = rows(&logq("jsonl", None, Some(&plain), sql, &[]), sql);
+    assert_eq!(
+        row, tied,
+        "the tie at the cut resolves to the first group on the row pipeline"
+    );
+    let batch = rows(
+        &logq("jsonl", Some(table.as_str()), None, sql, &["--threads", "1"]),
+        sql,
+    );
+    assert_eq!(
+        batch, tied,
+        "the tie at the cut resolves to the first group on the batch pipeline"
+    );
 }
 
 #[test]

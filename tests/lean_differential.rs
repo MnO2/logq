@@ -808,9 +808,9 @@ impl Gen<'_> {
 
     /// GROUP BY whose output is ordered by an aggregate with a LIMIT: the parallel pipeline
     /// prunes each merged output batch to its top `k` before the consumer's heap. The order
-    /// covers every output column — aggregates first, so the leading key has heavy ties — and
-    /// not a subset, because the row pipeline emits groups in hash order: under a subset
-    /// order, ties at the LIMIT cut would make even `--threads 1` output nondeterministic.
+    /// keys are a nonempty prefix of the output columns — aggregates first, so the leading
+    /// key has heavy ties — and every pipeline must break ties at the LIMIT cut by
+    /// first-occurrence group order, the model's emission order.
     fn aggregate_topn_query(&mut self) -> Query {
         let keys: Vec<&'static str> = if self.rng.chance(50) { vec!["k"] } else { vec!["k", "b"] };
         let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(2))
@@ -825,7 +825,12 @@ impl Gen<'_> {
         // Aggregate outputs first: ordering by a COUNT of few distinct values leaves ties.
         columns.extend(aggs.iter().map(|(name, _)| name.clone()));
         columns.extend(keys.iter().map(|k| (*k).to_string()));
-        let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
+        let prefix = 1 + self.rng.below(columns.len());
+        let order: Vec<_> = columns
+            .iter()
+            .take(prefix)
+            .map(|c| (c.clone(), self.rng.chance(50)))
+            .collect();
         let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 5, 50]));
         let rng = &mut *self.rng;
         let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
