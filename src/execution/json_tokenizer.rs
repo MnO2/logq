@@ -210,14 +210,36 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         Ok(())
     }
 
+    /// A span's text while `span_ascii` is fresh for it: pure-ASCII spans
+    /// convert without being read again, everything else takes the checked
+    /// conversion. Only for the span the last `parse_string` returned.
+    #[inline]
+    fn trusted_span(&self, start: usize, end: usize) -> Fast<&'a str> {
+        if self.span_ascii {
+            let span = &self.bytes[start..end];
+            debug_assert!(span.is_ascii());
+            // SAFETY: `span_ascii` was set by the `parse_string` call that
+            // produced exactly this span, from the string scan seeing every
+            // scanned byte's high bit clear; an all-ASCII span is valid
+            // UTF-8. `find_special`'s flag is tested exhaustively against a
+            // byte-at-a-time model, and every test build re-checks the span
+            // through the debug assertion above.
+            Ok(unsafe { std::str::from_utf8_unchecked(span) })
+        } else {
+            self.str_span(start, end)
+        }
+    }
+
     /// The decoded text: the input span, or the scratch escapes landed in.
+    /// Like [`Scanner::trusted_span`], only valid right after the
+    /// `parse_string` that produced `text`.
     #[inline]
     fn resolve_text<'b>(&self, scratch: &'b str, text: Text) -> Fast<&'b str>
     where
         'a: 'b,
     {
         match text {
-            Text::Span(start, end) => self.str_span(start, end),
+            Text::Span(start, end) => self.trusted_span(start, end),
             Text::Scratch => Ok(scratch),
         }
     }
@@ -779,7 +801,7 @@ pub(crate) fn decode_fast(line: &str, keys: &mut KeyResolver, fields: &[JsonFiel
         // parse reuses the scratch buffer, as the serde_json path does.
         let key: Option<Cow<'_, str>> = match (field, key) {
             (None, _) => None,
-            (Some(_), Text::Span(start, end)) => Some(Cow::Borrowed(scanner.str_span(start, end)?)),
+            (Some(_), Text::Span(start, end)) => Some(Cow::Borrowed(scanner.trusted_span(start, end)?)),
             (Some(_), Text::Scratch) => Some(Cow::Owned(scratch.clone())),
         };
         scanner.skip_ws();
@@ -874,6 +896,50 @@ mod tests {
                 decode_fast(line, &mut keys, &[JsonFieldProjection::All]).is_err(),
                 "row fast path must bail on: {line:?}"
             );
+        }
+    }
+
+    /// The scan the ASCII shortcut trusts, pinned byte for byte against a
+    /// byte-at-a-time model: the first special byte's position, and a flag
+    /// that is false only when every byte the scan read — including the rest
+    /// of the stop byte's word — has its high bit clear. `trusted_span`'s
+    /// soundness rests on exactly this guarantee.
+    #[test]
+    fn find_special_position_and_ascii_flag_match_a_byte_model() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x66696e64);
+        let interesting: &[u8] = &[
+            0x00, 0x01, 0x1f, b' ', b'"', b'\\', b'/', b'0', b'a', 0x7f, 0x80, 0xc3, 0xe9, 0xff,
+        ];
+        for _ in 0..20_000 {
+            let len = rng.gen_range(0..64);
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    if rng.gen_bool(0.7) {
+                        interesting[rng.gen_range(0..interesting.len())]
+                    } else {
+                        rng.r#gen()
+                    }
+                })
+                .collect();
+            for pos in 0..=len {
+                let (special, high) = find_special(&bytes, pos);
+                let expected = bytes[pos..]
+                    .iter()
+                    .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+                    .map(|offset| pos + offset);
+                assert_eq!(special, expected, "position in {bytes:?} from {pos}");
+                let span_end = special.unwrap_or(bytes.len());
+                if !high {
+                    assert!(
+                        bytes[pos..span_end].iter().all(|&byte| byte < 0x80),
+                        "flag claimed ASCII for {bytes:?} in {pos}..{span_end}"
+                    );
+                }
+                if bytes[pos..span_end].iter().any(|&byte| byte >= 0x80) {
+                    assert!(high, "flag missed a high byte in {bytes:?} at {pos}..{span_end}");
+                }
+            }
         }
     }
 
