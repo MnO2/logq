@@ -9,6 +9,7 @@
 - Prove that DISTINCT is the representatives of grouping without aggregates (`dedup_eq_groupAcc`), so that merging the chunk groupings in task order is DISTINCT of the whole input, in the same order (`dedup_chunks`, `lean/Logq/Distinct.lean`). The differential test now compares DISTINCT results in first-occurrence order and adds four DISTINCT queries per table.
 - Prove that the partitioned parallel GROUP BY merge restores the task-order merge (`groupAcc_chunks_partitioned`): merging each key partition's groups chunk by chunk, then walking the chunk states in task order and emitting each key at its first occurrence, gives the sequential grouping.
 - Prove that merging per-task bounded top-N candidates in task order is the sequential `ORDER BY … LIMIT k` over the whole input, order-exact with duplicate sort keys (`topN_merge`, `topN_idem`, `topN_flatten` in `lean/Logq/Sort.lean`, over `map_fst_stableSort_of_tie_monotone`: tags that are distinct and increase along ties — such as `(task, row)` pairs — sort like input positions). The differential test adds four `ORDER BY … LIMIT` queries per table over duplicate-heavy keys, each also run with two and eight threads, and `tests/topn_execution.rs` pins scan and GROUP BY top-N across layouts and thread counts: tie order, NULL/MISSING keys, `LIMIT 0`, a LIMIT above the input, `--max-memory` acceptance and failure, and input errors.
+- The differential test prints queries with only the parentheses the grammar requires, and generates arithmetic and other expressions as operands of IS, LIKE, IN and BETWEEN and comparisons as left operands of comparisons, so it also checks operator precedence. String literals in its queries contain quotes and backslashes.
 
 ### Performance
 
@@ -25,13 +26,16 @@
 
 ### Fixed
 
+- `IS`, `LIKE`, `IN` and `BETWEEN` bind looser than arithmetic and tighter than comparisons: `a + b is null` means `(a + b) is null` instead of `a + (b is null)`, which was a type error, and a LIKE pattern or a BETWEEN bound may be an arithmetic expression (`x between y - 1 and y + 1`). Queries that parsed before keep their meaning: `flag = x in (1, 2)` is still `flag = (x in (1, 2))`, and `=` and `!=` still bind looser than `<`, `<=`, `>` and `>=`, so `flag = status >= 500` is `flag = (status >= 500)`.
 - The row filter evaluates conjuncts in written order with the semantics of the batch evaluator: an UNKNOWN conjunct no longer skips later conjuncts (and their errors), and conjuncts are no longer reordered by measured evaluation time, which made errors depend on timing. Queries read from stdin and from files now fail or succeed alike.
 - `LIKE` wildcards `%` and `_` match line breaks.
 - Ordered comparisons between Int and Float are exact instead of rounding the integer to Float32, so `16777217 > 16777216.0` holds and WHERE agrees with ORDER BY, MIN and MAX.
 - Single-quoted string literals (`'500'`, PartiQL's syntax, used throughout the README) and empty string literals (`''`, `""`) parse.
+- A quote inside a string literal is written twice, as in SQL: `'it''s'`, and `"say ""hi"""` in double-quoted literals. Such literals were syntax errors; a backslash remains an ordinary character, so no query that parsed before changes meaning.
 - `NOT` binds looser than comparisons and tighter than `AND`: `not s = 'a'` means `not (s = 'a')` instead of `(not s) = 'a'`, which silently returned no rows. `NOT` is accepted inside parentheses and in SELECT.
 - CASE `THEN`/`ELSE` branches accept any expression, including arithmetic and a nested CASE.
 - Row-path `ORDER BY … LIMIT 0` returns before reading input, like every other `LIMIT 0`.
+- The row pipeline emits GROUP BY groups in order of first occurrence, like the batch and parallel pipelines, instead of hash order, which changed from run to run and reordered rows that tie under ORDER BY (such as the groups of `1` and `1.0`).
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
 
 ### Documentation

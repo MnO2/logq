@@ -24,6 +24,11 @@
 //! The top-N queries additionally run with two and eight threads, so the `(task, row)`
 //! tie-break is checked across task-to-worker assignments.
 //!
+//! The model receives each query as an explicit tree; the SQL text is printed with only the
+//! parentheses that the parser's precedence requires, plus an occasional redundant pair, so
+//! the test also checks how the parser groups operators: arithmetic under IS, LIKE, IN and
+//! BETWEEN, chains of comparisons and predicates, NOT, AND and OR.
+//!
 //! Build the model first:
 //!
 //! ```text
@@ -97,8 +102,25 @@ enum V {
     Missing,
 }
 
-const NICE_FLOATS: [f32; 14] = [
-    0.0, -0.0, 0.5, 1.0, 1.5, -2.25, 3.0, 7.0, 0.125, -8.5, 16777216.0, 1024.75, 0.1, 2.5e-3,
+/// Includes the f32 values that `16777217`, `-16777217` and `2147483647` round to, so that
+/// comparisons which rounded the integer to f32 would be wrong.
+const NICE_FLOATS: [f32; 16] = [
+    0.0,
+    -0.0,
+    0.5,
+    1.0,
+    1.5,
+    -2.25,
+    3.0,
+    7.0,
+    0.125,
+    -8.5,
+    16777216.0,
+    -16777216.0,
+    2147483648.0,
+    1024.75,
+    0.1,
+    2.5e-3,
 ];
 const BIG_INTS: [i32; 6] = [
     16_777_216,
@@ -108,7 +130,7 @@ const BIG_INTS: [i32; 6] = [
     -2_147_483_648,
     1_000_000,
 ];
-const STRINGS: [&str; 12] = [
+const STRINGS: [&str; 15] = [
     "",
     "a",
     "ab",
@@ -121,9 +143,12 @@ const STRINGS: [&str; 12] = [
     "é",
     "日本",
     "Chrome/1",
+    "it's",
+    "say \"hi\"",
+    "a\\d",
 ];
-const PATTERNS: [&str; 12] = [
-    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%",
+const PATTERNS: [&str; 15] = [
+    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%", "%'%", "%\"%", "a\\_",
 ];
 
 impl V {
@@ -163,7 +188,8 @@ impl V {
         }
     }
 
-    /// A SQL literal for this value. Strings never contain quotes or backslashes here.
+    /// A SQL literal for this value. A string's own quote character is written twice, and a
+    /// backslash stands for itself.
     fn sql(&self, rng: &mut Rng) -> String {
         match self {
             V::Int(i) if *i < 0 => format!("({i})"),
@@ -171,8 +197,8 @@ impl V {
             V::Float(f) if f.is_sign_negative() => format!("({f:?})"),
             V::Float(f) => format!("{f:?}"),
             V::Bool(b) => b.to_string(),
-            V::Str(s) if rng.chance(50) => format!("'{s}'"),
-            V::Str(s) => format!("\"{s}\""),
+            V::Str(s) if rng.chance(50) => format!("'{}'", s.replace('\'', "''")),
+            V::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
             V::Null => "null".into(),
             V::Missing => "missing".into(),
         }
@@ -199,7 +225,7 @@ enum C {
     Cmp(&'static str, E, E),
     IsNull(E, bool),
     IsMissing(E, bool),
-    Like(E, String, bool),
+    Like(E, E, bool),
     In(E, Vec<E>, bool),
     Truthy(E),
     Between(E, E, E, bool),
@@ -221,12 +247,55 @@ fn rel_model(sql: &str) -> &'static str {
     RELS.iter().find(|(s, _)| *s == sql).unwrap().1
 }
 
+/// How tightly printed SQL binds, by the parser's precedence levels. A sub-expression in a
+/// position that requires level `min` needs parentheses if its own level is lower. Every level
+/// is left-associative.
+mod level {
+    pub const OR: u8 = 1;
+    pub const AND: u8 = 2;
+    /// A prefix NOT takes a whole comparison, so it binds looser than one: `(not a) = b`, but
+    /// `not a and b`.
+    pub const NOT: u8 = 3;
+    /// `=` and `!=` bind looser than the other comparisons: `a = b < c` is `a = (b < c)`.
+    pub const EQUALITY: u8 = 4;
+    /// `<`, `<=`, `>`, `>=`.
+    pub const RELATIONAL: u8 = 5;
+    /// IS, LIKE, IN and BETWEEN: tighter than every comparison, looser than arithmetic.
+    pub const PREDICATE: u8 = 6;
+    pub const ADDITIVE: u8 = 7;
+    pub const MULTIPLICATIVE: u8 = 8;
+    pub const ATOM: u8 = 9;
+}
+
+/// `text`, which binds at `strength`, in a position that requires `min`: parenthesized where
+/// the parser needs it, and now and then redundantly.
+fn parenthesize(rng: &mut Rng, text: String, strength: u8, min: u8) -> String {
+    if strength < min || (strength < level::ATOM && rng.chance(10)) {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
 impl E {
     fn sql(&self, rng: &mut Rng) -> String {
+        self.sql_at(rng, 0)
+    }
+
+    /// The SQL text in a position that requires binding level `min`.
+    fn sql_at(&self, rng: &mut Rng, min: u8) -> String {
         match self {
             E::Col(name) => (*name).into(),
             E::Lit(v) => v.sql(rng),
-            E::Arith(op, a, b) => format!("({} {op} {})", a.sql(rng), b.sql(rng)),
+            E::Arith(op, a, b) => {
+                let strength = if matches!(*op, "+" | "-") {
+                    level::ADDITIVE
+                } else {
+                    level::MULTIPLICATIVE
+                };
+                let text = format!("{} {op} {}", a.sql_at(rng, strength), b.sql_at(rng, strength + 1));
+                parenthesize(rng, text, strength, min)
+            }
             E::Case(branches, otherwise) => {
                 let mut out = String::from("case");
                 for (c, e) in branches {
@@ -244,7 +313,7 @@ impl E {
             }
             E::Nullif(a, b) => format!("nullif({}, {})", a.sql(rng), b.sql(rng)),
             E::Cast(e, t) => format!("cast({} as {t})", e.sql(rng)),
-            E::Logic(c) => c.sql(rng),
+            E::Logic(c) => c.sql_at(rng, min),
         }
     }
 
@@ -277,40 +346,59 @@ impl E {
 
 impl C {
     fn sql(&self, rng: &mut Rng) -> String {
-        match self {
-            C::Const(b) => b.to_string(),
-            C::Cmp(op, a, b) => format!("({} {op} {})", a.sql(rng), b.sql(rng)),
-            C::IsNull(e, neg) => format!("({} is {}null)", e.sql(rng), if *neg { "not " } else { "" }),
-            C::IsMissing(e, neg) => format!("({} is {}missing)", e.sql(rng), if *neg { "not " } else { "" }),
-            C::Like(e, pattern, neg) => {
-                let quoted = if rng.chance(50) {
-                    format!("'{pattern}'")
+        self.sql_at(rng, 0)
+    }
+
+    /// The SQL text in a position that requires binding level `min`. A left operand may bind
+    /// as loosely as the operator itself (every level is left-associative); right operands,
+    /// LIKE patterns and BETWEEN bounds must bind tighter.
+    fn sql_at(&self, rng: &mut Rng, min: u8) -> String {
+        let not = |negated: bool| if negated { "not " } else { "" };
+        let p = level::PREDICATE;
+        let (text, strength) = match self {
+            C::Const(b) => (b.to_string(), level::ATOM),
+            C::Truthy(e) => return e.sql_at(rng, min),
+            C::Cmp(op, a, b) => {
+                let strength = if matches!(*op, "=" | "!=") {
+                    level::EQUALITY
                 } else {
-                    format!("\"{pattern}\"")
+                    level::RELATIONAL
                 };
-                format!("({} {}like {quoted})", e.sql(rng), if *neg { "not " } else { "" })
+                let text = format!("{} {op} {}", a.sql_at(rng, strength), b.sql_at(rng, strength + 1));
+                (text, strength)
             }
-            C::In(e, items, neg) => {
-                let items: Vec<_> = items.iter().map(|i| i.sql(rng)).collect();
-                format!(
-                    "({} {}in ({}))",
-                    e.sql(rng),
-                    if *neg { "not " } else { "" },
-                    items.join(", ")
-                )
-            }
-            C::Truthy(e) => e.sql(rng),
-            C::Between(e, lo, hi, neg) => format!(
-                "({} {}between {} and {})",
-                e.sql(rng),
-                if *neg { "not " } else { "" },
-                lo.sql(rng),
-                hi.sql(rng)
+            C::IsNull(e, neg) => (format!("{} is {}null", e.sql_at(rng, p), not(*neg)), p),
+            C::IsMissing(e, neg) => (format!("{} is {}missing", e.sql_at(rng, p), not(*neg)), p),
+            C::Like(e, pattern, neg) => (
+                format!("{} {}like {}", e.sql_at(rng, p), not(*neg), pattern.sql_at(rng, p + 1)),
+                p,
             ),
-            C::And(a, b) => format!("({} and {})", a.sql(rng), b.sql(rng)),
-            C::Or(a, b) => format!("({} or {})", a.sql(rng), b.sql(rng)),
-            C::Not(c) => format!("(not {})", c.sql(rng)),
-        }
+            C::In(e, items, neg) => {
+                let subject = e.sql_at(rng, p);
+                let items: Vec<_> = items.iter().map(|i| i.sql(rng)).collect();
+                (format!("{subject} {}in ({})", not(*neg), items.join(", ")), p)
+            }
+            C::Between(e, lo, hi, neg) => (
+                format!(
+                    "{} {}between {} and {}",
+                    e.sql_at(rng, p),
+                    not(*neg),
+                    lo.sql_at(rng, p + 1),
+                    hi.sql_at(rng, p + 1)
+                ),
+                p,
+            ),
+            C::And(a, b) => (
+                format!("{} and {}", a.sql_at(rng, level::AND), b.sql_at(rng, level::AND + 1)),
+                level::AND,
+            ),
+            C::Or(a, b) => (
+                format!("{} or {}", a.sql_at(rng, level::OR), b.sql_at(rng, level::OR + 1)),
+                level::OR,
+            ),
+            C::Not(c) => (format!("not {}", c.sql_at(rng, level::NOT)), level::NOT),
+        };
+        parenthesize(rng, text, strength, min)
     }
 
     fn model(&self) -> String {
@@ -320,12 +408,7 @@ impl C {
             C::Cmp(op, a, b) => format!("(cmp {} {} {})", rel_model(op), a.model(), b.model()),
             C::IsNull(e, n) => format!("(isnull {} {})", e.model(), neg(*n)),
             C::IsMissing(e, n) => format!("(ismissing {} {})", e.model(), neg(*n)),
-            C::Like(e, pattern, n) => format!(
-                "(like {} (lit {}) {})",
-                e.model(),
-                V::Str(pattern.clone()).model(),
-                neg(*n)
-            ),
+            C::Like(e, pattern, n) => format!("(like {} {} {})", e.model(), pattern.model(), neg(*n)),
             C::In(e, items, n) => {
                 let items: Vec<_> = items.iter().map(E::model).collect();
                 format!("(in {} {} {})", e.model(), neg(*n), items.join(" "))
@@ -476,16 +559,19 @@ impl Gen<'_> {
                     .pick(&[("s", "int"), ("x", "int"), ("b", "varchar"), ("s", "varchar")]);
                 E::Cast(Box::new(E::Col(e)), t)
             }
-            _ => {
-                // A bare column in a SELECT list is its value, not its truth value, so a
-                // top-level truthiness test is spelled `not not b` there.
-                let c = match self.cond(depth - 1) {
-                    c @ C::Truthy(_) => C::Not(Box::new(C::Not(Box::new(c)))),
-                    c => c,
-                };
-                E::Logic(Box::new(c))
-            }
+            _ => self.logic(depth - 1),
         }
+    }
+
+    /// The value of a predicate.
+    fn logic(&mut self, depth: usize) -> E {
+        // A bare column used as a value is its value, not its truth value, so a top-level
+        // truthiness test is spelled `not not b`.
+        let c = match self.cond(depth) {
+            c @ C::Truthy(_) => C::Not(Box::new(C::Not(Box::new(c)))),
+            c => c,
+        };
+        E::Logic(Box::new(c))
     }
 
     fn cond(&mut self, depth: usize) -> C {
@@ -495,22 +581,10 @@ impl Gen<'_> {
             self.rng.below(11)
         };
         match choice {
-            0 | 1 => {
-                let (op, _) = self.rng.pick(&RELS);
-                let left = if self.rng.chance(70) {
-                    self.column()
-                } else {
-                    self.expr(depth)
-                };
-                let right = if self.rng.chance(70) {
-                    E::Lit(self.literal())
-                } else {
-                    self.expr(depth)
-                };
-                C::Cmp(op, left, right)
-            }
+            0 | 1 => self.comparison(depth),
             2 => {
-                let e = self.column();
+                let usual = self.column();
+                let e = self.subject(depth, usual);
                 if self.rng.chance(50) {
                     C::IsNull(e, self.rng.chance(50))
                 } else {
@@ -518,24 +592,31 @@ impl Gen<'_> {
                 }
             }
             3 => {
-                let e = if self.rng.chance(85) {
+                let usual = if self.rng.chance(85) {
                     E::Col("s")
                 } else {
                     self.column()
                 };
-                C::Like(e, self.rng.pick(&PATTERNS).into(), self.rng.chance(30))
+                let e = self.subject(depth, usual);
+                // Mostly a literal pattern; any other expression is a pattern too.
+                let pattern = if self.rng.chance(85) {
+                    E::Lit(V::Str(self.rng.pick(&PATTERNS).into()))
+                } else {
+                    self.expr(depth)
+                };
+                C::Like(e, pattern, self.rng.chance(30))
             }
             4 => {
-                let e = self.column();
-                let items = (0..1 + self.rng.below(3)).map(|_| E::Lit(self.literal())).collect();
+                let usual = self.column();
+                let e = self.subject(depth, usual);
+                let items = (0..1 + self.rng.below(3)).map(|_| self.bound(depth)).collect();
                 C::In(e, items, self.rng.chance(30))
             }
-            5 => C::Between(
-                E::Col(self.rng.pick(&["x", "y", "k"])),
-                E::Lit(self.literal()),
-                E::Lit(self.literal()),
-                self.rng.chance(30),
-            ),
+            5 => {
+                let usual = E::Col(self.rng.pick(&["x", "y", "k"]));
+                let e = self.subject(depth, usual);
+                C::Between(e, self.bound(depth), self.bound(depth), self.rng.chance(30))
+            }
             6 => {
                 if self.rng.chance(80) {
                     C::Truthy(E::Col("b"))
@@ -546,6 +627,46 @@ impl Gen<'_> {
             7 | 8 => C::And(Box::new(self.cond(depth - 1)), Box::new(self.cond(depth - 1))),
             9 => C::Or(Box::new(self.cond(depth - 1)), Box::new(self.cond(depth - 1))),
             _ => C::Not(Box::new(self.cond(depth - 1))),
+        }
+    }
+
+    /// A comparison. Its left operand may be a comparison or predicate itself, printed without
+    /// parentheses where it binds at least as tightly: `a < b = c` is `(a < b) = c`, and
+    /// `x is null = true` is `(x is null) = true`.
+    fn comparison(&mut self, depth: usize) -> C {
+        let (op, _) = self.rng.pick(&RELS);
+        let left = match self.rng.below(10) {
+            0..6 => self.column(),
+            6..8 => self.expr(depth),
+            8 if depth > 0 => E::Logic(Box::new(self.comparison(depth - 1))),
+            9 if depth > 0 => self.logic(depth - 1),
+            _ => self.column(),
+        };
+        let right = if self.rng.chance(70) {
+            E::Lit(self.literal())
+        } else {
+            self.expr(depth)
+        };
+        C::Cmp(op, left, right)
+    }
+
+    /// The subject of IS, LIKE, IN or BETWEEN: usually `usual`, sometimes arithmetic or any
+    /// other expression, including a comparison or predicate (`x + 1 is null`,
+    /// `x = 1 is null`).
+    fn subject(&mut self, depth: usize, usual: E) -> E {
+        match self.rng.below(10) {
+            0..7 => usual,
+            7 | 8 => self.numeric(depth.max(1)),
+            _ => self.expr(depth),
+        }
+    }
+
+    /// A BETWEEN bound or an IN item: usually a literal, sometimes arithmetic.
+    fn bound(&mut self, depth: usize) -> E {
+        if self.rng.chance(70) {
+            E::Lit(self.literal())
+        } else {
+            self.numeric(depth.max(1))
         }
     }
 

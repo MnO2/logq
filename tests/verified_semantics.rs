@@ -188,6 +188,112 @@ fn not_binds_looser_than_comparisons() {
     assert_all(input, "select x from it where not x is null", "[{\"x\":2},{\"x\":0}]");
 }
 
+/// IS, LIKE, IN and BETWEEN bind looser than arithmetic, so `a + b IS NULL` is
+/// `(a + b) IS NULL`, and a LIKE pattern or a BETWEEN bound may be an arithmetic expression.
+/// The predicates used to bind to the operand right before them: `a + b is null` was
+/// `a + (b is null)`, a type error, and `a between a - 1 and a * 1` did not parse.
+#[test]
+fn predicates_bind_looser_than_arithmetic() {
+    let input = "{\"a\": 1, \"b\": null, \"s\": \"x\"}\n{\"a\": 2, \"b\": 3, \"s\": \"y\"}\n";
+    assert_all(input, "select a from it where a + b is null", "[{\"a\":1}]");
+    assert_all(
+        input,
+        "select a from it where a + b is not missing",
+        "[{\"a\":1},{\"a\":2}]",
+    );
+    assert_all(
+        input,
+        "select a + b is null as r from it",
+        "[{\"r\":true},{\"r\":false}]",
+    );
+    assert_all(input, "select a from it where a * 2 in (4, 5)", "[{\"a\":2}]");
+    assert_all(input, "select a from it where a * 2 not in (4, 5)", "[{\"a\":1}]");
+    assert_all(input, "select a from it where a + 1 between 2 and 2", "[{\"a\":1}]");
+    assert_all(input, "select a from it where a - 1 not between 0 and 0", "[{\"a\":2}]");
+    assert_all(
+        input,
+        "select a from it where a between a - 1 and a * 1 and s = 'y'",
+        "[{\"a\":2}]",
+    );
+    assert_all(input, "select a from it where s || 'z' like 'x%'", "[{\"a\":1}]");
+    assert_all(input, "select a from it where s like 'x' || '%'", "[{\"a\":1}]");
+    // NOT takes the whole predicate.
+    assert_all(input, "select a from it where not a + 1 between 2 and 2", "[{\"a\":2}]");
+    assert_all(input, "select a from it where not s || 'z' like 'x%'", "[{\"a\":2}]");
+}
+
+/// Comparisons keep the grouping that existing queries rely on: `=` and `!=` bind looser than
+/// `<`, `<=`, `>`, `>=`, and IS, LIKE, IN and BETWEEN bind tighter than every comparison. So
+/// `flag = status >= 500` is `flag = (status >= 500)`, `x > 0 = y > 0` is
+/// `(x > 0) = (y > 0)` and `flag = x in (1, 2)` is `flag = (x in (1, 2))`, as before the
+/// predicates moved below arithmetic. (PartiQL's Kotlin reference grammar would group each of
+/// these to the left.) NOT still takes a whole comparison.
+#[test]
+fn comparisons_keep_their_grouping() {
+    let input = "{\"flag\": true, \"status\": 503, \"x\": 1, \"y\": 2}\n\
+                 {\"flag\": true, \"status\": 200, \"x\": 5, \"y\": -1}\n\
+                 {\"flag\": false, \"status\": 404, \"x\": -3, \"y\": -5}\n";
+    for sql in [
+        "select status from it where flag = status >= 500",
+        "select status from it where x > 0 = y > 0",
+        "select status from it where flag = x in (1, 2)",
+        "select status from it where flag = x between 0 and 2",
+        "select status from it where x < 2 = true",
+    ] {
+        assert_all(input, sql, "[{\"status\":503},{\"status\":404}]");
+    }
+    assert_all(
+        input,
+        "select status from it where flag = x is null",
+        "[{\"status\":404}]",
+    );
+    assert_all(
+        input,
+        "select status from it where not flag = status >= 500",
+        "[{\"status\":200}]",
+    );
+    assert_all(
+        input,
+        "select flag = status >= 500 as r from it",
+        "[{\"r\":true},{\"r\":false},{\"r\":true}]",
+    );
+}
+
+/// SQL string literals: a quote inside a literal is written twice (`'it''s'`, and in logq's
+/// double-quoted literals `"say ""hi"""`); a backslash is an ordinary character, so `'\d'`
+/// is two characters. A literal could not contain its own quote character before.
+#[test]
+fn doubled_quotes_in_string_literals() {
+    let input = r#"{"s": "it's"}
+{"s": "say \"hi\""}
+{"s": "a\\d"}
+"#;
+    assert_all(input, r#"select s from it where s = 'it''s'"#, r#"[{"s":"it's"}]"#);
+    assert_all(input, r#"select s from it where s = "it's""#, r#"[{"s":"it's"}]"#);
+    assert_all(
+        input,
+        r#"select s from it where s = "say ""hi""""#,
+        r#"[{"s":"say \"hi\""}]"#,
+    );
+    assert_all(
+        input,
+        r#"select s from it where s = 'say "hi"'"#,
+        r#"[{"s":"say \"hi\""}]"#,
+    );
+    assert_all(input, r#"select s from it where s = 'a\d'"#, r#"[{"s":"a\\d"}]"#);
+    assert_all(input, r#"select s from it where s like '%''%'"#, r#"[{"s":"it's"}]"#);
+    assert_all(
+        input,
+        r#"select s from it where s in ('x', 'it''s')"#,
+        r#"[{"s":"it's"}]"#,
+    );
+    assert_all(
+        input,
+        r#"select 'it''s' as a, '''' as q, """" as d, '' as e from it limit 1"#,
+        r#"[{"a":"it's","q":"'","d":"\"","e":""}]"#,
+    );
+}
+
 /// `''` and `""` are the empty string.
 #[test]
 fn empty_string_literals_parse() {
@@ -212,6 +318,28 @@ fn case_branches_accept_expressions() {
         "select case when x is null then case when true then 7 end else x * 10 end as c from it",
         "[{\"c\":20},{\"c\":7}]",
     );
+}
+
+/// `Group.groupAcc_chunks`: grouping emits groups in the order in which they first occur, and
+/// merging parallel partial states preserves that order. The row pipeline emitted its groups
+/// in hash order, which changed from run to run, so rows that tie under ORDER BY (`1` and
+/// `1.0`, `-0.0` and `0.0`) came out in a different order on every run from stdin.
+#[test]
+fn groups_keep_first_occurrence_order() {
+    let keys = ["e", "c", "a", "h", "b", "g", "d", "f", "j", "i"];
+    let input: String = keys.iter().map(|k| format!("{{\"k\": \"{k}\"}}\n")).collect();
+    let rows: Vec<String> = keys.iter().map(|k| format!("{{\"k\":\"{k}\",\"n\":1}}")).collect();
+    let expected = format!("[{}]", rows.join(","));
+    for _ in 0..3 {
+        assert_all(&input, "select k, count(*) as n from it group by k", &expected);
+    }
+    for _ in 0..3 {
+        assert_all(
+            "{\"k\": 1.0, \"y\": 0.0}\n{\"k\": 1, \"y\": -0.0}\n",
+            "select k, min(y) as m from it group by k order by k asc, m asc",
+            "[{\"k\":1,\"m\":0},{\"k\":1,\"m\":-0.0}]",
+        );
+    }
 }
 
 /// `LIMIT 0` needs no input row, so no row is evaluated and no row error is reported, whatever

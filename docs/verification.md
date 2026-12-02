@@ -15,8 +15,9 @@ are connected. The short version:
   testing: the model is compiled into a reference interpreter, and on random tables and
   queries the row, batch and parallel pipelines of the logq CLI must all return the model's
   answer, including when the answer is an error.
-* Building the model and running the differential test found **nine defects** in logq
-  (section 6). All are fixed, each with a regression test that names the theorem it checks.
+* Building the model and running the differential test found **twelve defects** in logq
+  (section 6). All are fixed, each with a regression test that names the theorem it checks
+  where the defect is in modelled semantics.
 
 This is the approach known as verification-guided development, used for example by AWS
 Cedar: a proved model plus differential testing of the production implementation against it.
@@ -255,15 +256,23 @@ three pipelines:
 
 **Tables** have up to 40 rows over five fields with deliberately awkward values: small and
 boundary integers (16777216, 16777217, `i32::MIN`, `i32::MAX`), dyadic and decimal floats,
-`-0.0`, strings with line breaks, `%`, `_`, accents and CJK characters, Booleans, NULL, MISSING,
-and fields of the wrong type.
+`-0.0`, strings with line breaks, `%`, `_`, quotes, backslashes, accents and CJK characters,
+Booleans, NULL, MISSING, and fields of the wrong type.
 
 **Queries** are scans (projection, WHERE, DISTINCT, ORDER BY, LIMIT) and aggregations (global
 or grouped by one or two keys, COUNT(*)/COUNT/SUM/AVG/MIN/MAX of columns or arithmetic,
 WHERE, ORDER BY, LIMIT). Expressions include arithmetic with overflow and division by zero,
 CASE, COALESCE, NULLIF, CAST; predicates include all six comparisons between any two types,
 AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, [NOT] BETWEEN, truthiness and
-constants. String literals are randomly single- or double-quoted.
+constants. The operands of IS, LIKE, IN and BETWEEN, LIKE patterns, IN items and BETWEEN
+bounds may be arithmetic or other expressions, and a comparison's left operand may be another
+comparison or predicate. String literals are randomly single- or double-quoted, with that
+quote character written twice inside.
+
+**Printing**: the model receives each query as an explicit tree, while the SQL text carries
+only the parentheses the grammar requires (plus an occasional redundant pair). So the test also
+checks how the parser groups operators: `x + 1 is null`, `x between y - 1 and 2`,
+`a = b < c`, `x = 1 is null`, `not x = 1 and b`, `a or b and c`, `x - y * 2`.
 
 **Comparison**: the same rows in the same order where SQL defines the order (scans in input
 order, any ORDER BY, which must be stable, and LIMIT after it) or logq does (DISTINCT keeps
@@ -273,20 +282,30 @@ JSON output cannot distinguish NULL from MISSING, renders NaN and infinities as 
 prints an integral float without a fraction, so values are compared accordingly (an integer
 exactly, a float by its f32 bit pattern).
 
-**Depth**: `cargo test` runs 48 tables × 16 queries × 3 pipelines (12 general queries and 4
-DISTINCT queries over mostly plain columns, the shape the parallel pipeline groups in its scan
-workers); CI and `scripts/verify.sh` run 400 tables. A run of 600 tables (7,200 queries, 21,600
-pipeline runs) found no divergence.
+**Depth**: `cargo test` runs 48 tables × 20 queries × 3 pipelines (12 general queries, 4
+DISTINCT queries over mostly plain columns — the shape the parallel pipeline groups in its
+scan workers — and 4 `ORDER BY … LIMIT` queries, which also run at two and eight threads);
+CI and `scripts/verify.sh` run 400 tables. Larger runs found no divergence: 600 tables with
+the DISTINCT queries (21,600 pipeline runs) and 2,000 tables with the precedence-exercising
+generator (24,000 queries, 72,000 pipeline runs).
 
-**Does it detect bugs?** Each of the defects of section 6 that is visible in query results was
-re-introduced on its own, and the differential test (200 tables) reported it:
+**Does it detect bugs?** Each of the defects of section 6 that is visible in query results and
+deterministic was re-introduced on its own, and the differential test (200 tables) reported it:
 
 | Re-introduced defect | Divergences |
 | --- | ---: |
-| LIKE regex without `(?s)` | 30 |
-| Int/Float comparison through f32 | 3 |
-| Row filter stops at the first UNKNOWN conjunct | 30 |
-| Row-path `ORDER BY … LIMIT 0` reads the input | 32 |
+| LIKE regex without `(?s)` | 18 |
+| Int/Float comparison through f32 | 6 |
+| Row filter stops at the first UNKNOWN conjunct | 36 |
+| Row-path `ORDER BY … LIMIT 0` reads the input | 40 |
+| `IS`, `LIKE`, `IN`, `BETWEEN` bind to the operand before them | 357 |
+| A doubled quote ends a string literal | 96 |
+
+Grouping the comparisons and IS, LIKE, IN and BETWEEN on one level instead, as
+partiql-lang-kotlin does, gives 9 divergences, so the test also pins the grouping logq keeps.
+
+Finding 11 is not in the table: its hash order was random, so a single run reported it only
+by chance, and repeated runs found it.
 
 The task-order merge of parallel DISTINCT is checked the same way: merging each worker's state
 into the next one's instead, which puts later first occurrences first, gives 271 divergences
@@ -331,12 +350,32 @@ that runs on all three pipelines and names the theorem it checks.
 9. **Row errors raised while a blocking row operator consumed its input were reported as
    `Stream Error`**, without the cause or location. They are now rendered like every other
    runtime error.
+10. **`IS`, `LIKE`, `IN` and `BETWEEN` bound tighter than arithmetic.** `a + b is null`
+    parsed as `a + (b is null)`, a type error, and a BETWEEN bound or LIKE pattern could only
+    be a primary, so `x between y - 1 and y + 1` did not parse. The predicates now bind looser
+    than arithmetic and tighter than the comparisons, and a LIKE pattern or BETWEEN bound may
+    be an arithmetic expression. Every query that parsed before keeps its meaning: `=` and
+    `!=` still bind looser than `<`, `<=`, `>`, `>=`, so `flag = status >= 500` is
+    `flag = (status >= 500)` and `x > 0 = y > 0` is `(x > 0) = (y > 0)`, and
+    `flag = x in (1, 2)` is still `flag = (x in (1, 2))`.
+11. **The row pipeline emitted GROUP BY groups in hash order**, which changed from run to run,
+    while the batch and parallel pipelines emit them in order of first occurrence
+    (`groupAcc_chunks`). Rows that tie under ORDER BY — the groups of `1` and `1.0`, or a MIN of
+    `-0.0` and one of `0.0` — therefore came out in a different order on every run from stdin.
+    The row pipeline now emits groups in order of first occurrence too.
+12. **A string literal could not contain its own quote character.** The parser used nom's
+    `escaped` combinator, but its ordinary-character parser also accepted the backslash, so no
+    escape was ever recognised: `"a\"b"`, `'a\'b'` and SQL's `'it''s'` were syntax errors. As
+    in SQL and PartiQL, a quote inside a literal is now written twice (`'it''s'`, and
+    `"say ""hi"""` in logq's double-quoted literals), and a backslash stays an ordinary
+    character, so no query that parsed before changes meaning.
 
-Findings 4–9 came from the differential test; findings 1–3 from writing the model and its
-proofs. The proof work also confirmed several things the code does right, for example that the
-prefix sort's bit tricks are exact (`compare_encodeKey`), that the bitmap evaluator's masks are
-exactly the short-circuit semantics (`evalB_spec`), and that `try_push_lazy` decides like
-`try_push` (`topNAcceptsLazy_eq`).
+Findings 4–12 came from the differential test: its first version worked around 10 and 12 with
+parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
+from writing the model and its proofs. The proof work also confirmed several things the code
+does right, for example that the prefix sort's bit tricks are exact (`compare_encodeKey`), that
+the bitmap evaluator's masks are exactly the short-circuit semantics (`evalB_spec`), and that
+`try_push_lazy` decides like `try_push` (`topNAcceptsLazy_eq`).
 
 ## 7. Deviations and open findings
 
@@ -355,12 +394,19 @@ deliberate or need a product decision:
   `= 1.0` does not.
 * **ORDER BY differs from the PartiQL order in two places**: NaN sorts after every number
   (PartiQL: before `-inf`), and strings sort before timestamps (PartiQL: timestamps first).
-* **String literals have no escapes**: a backslash is an ordinary character (`"a\nb"` is four
-  characters, and `'\d+'` reaches the regex functions verbatim), and a literal cannot contain
-  its own quote character: `"a\"b"`, `'a\'b'` and SQL's doubled `'it''s'` are syntax errors.
-* **Operator precedence**: postfix `IS`, `LIKE`, `IN` and `BETWEEN` bind tighter than
-  arithmetic (`a + b is null` is `a + (b is null)`), and `=`/`!=` bind looser than `<`/`>`
-  (SQL gives all comparisons one level). Parenthesise such expressions.
+* **Double-quoted text is a string literal**, where PartiQL reads `"…"` as a quoted
+  identifier. In both kinds of literal the quote character is written twice (`'it''s'`,
+  `"say ""hi"""`; finding 12), and a backslash is an ordinary character, as in SQL:
+  `"a\nb"` is four characters and `'\d+'` reaches the regex functions verbatim.
+* **Operator precedence differs from partiql-lang-kotlin's grammar**, which puts the six
+  comparisons and IS, LIKE, IN and BETWEEN on one left-associative level. logq keeps the
+  grouping its queries have always had (finding 10): `=` and `!=` bind looser than `<`, `<=`,
+  `>`, `>=`, as in partiql-lang-rust and SQLite, so `x > 0 = y > 0` is `(x > 0) = (y > 0)`
+  rather than `((x > 0) = y) > 0`; and IS, LIKE, IN and BETWEEN bind tighter than every
+  comparison, so `flag = x in (1, 2)` is `flag = (x in (1, 2))` rather than
+  `(flag = x) in (1, 2)`. partiql-lang-rust instead puts IS looser than `=`, and both PartiQL
+  parsers give `||` its own level, looser than `+` and `-`, where logq binds it like them:
+  `'a' || 1 + 2` is `('a' || 1) + 2`.
 * **LIKE** has no `ESCAPE` clause, and patterns with more than about ten thousand wildcards
   exceed the regex size limit and fail.
 * **Parallel float sums** add f64 partial sums in a different association than a sequential
@@ -380,7 +426,9 @@ deliberate or need a product decision:
   Lean. The link is the differential test of section 5 and the regression tests: strong
   evidence, not proof.
 * **The parser and the planner.** The grammar is exercised by the differential test (every
-  generated query is parsed by the real parser) but not modelled; neither is planning.
+  generated query is parsed by the real parser, and printed with minimal parentheses, so the
+  grouping of operators is checked against the model's explicit trees) but not modelled;
+  neither is planning.
 * **Language outside the fragment**: joins, set operations, subqueries, GROUP AS,
   percentiles, approximate aggregates, DateTime/Host/HttpRequest values, object and array
   paths, and the function library beyond arithmetic and CAST.

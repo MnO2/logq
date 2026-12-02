@@ -179,7 +179,9 @@ logq query 'select path, status from it where status >= 500' \
 ## SQL Feature Reference
 
 String literals use single quotes (`'500'`), as in PartiQL; double quotes (`"500"`) are
-also accepted as string literals. `''` is the empty string.
+also accepted as string literals. `''` is the empty string. As in SQL, a quote inside a
+literal is written twice (`'it''s'`, `"say ""hi"""`), and a backslash is an ordinary
+character, so `'\d+'` reaches `regexp_like` as written.
 
 ### SELECT and Projection
 
@@ -269,10 +271,15 @@ float, so use `having sum(score) = 25.0` for equality; ordered comparisons such
 as `sum(score) > 25` compare across numeric types, exactly (an Int is never
 rounded to Float32 for a comparison).
 
-`NOT` binds more loosely than comparisons and more tightly than `AND`, as in SQL:
-`not status = 200 and x > 1` means `(not (status = 200)) and (x > 1)`. Postfix
-`IS`, `LIKE`, `IN`, and `BETWEEN` bind more tightly than arithmetic, so write
-`(a + b) is null`.
+Operator precedence, from loosest to tightest: `OR`; `AND`; `NOT`; `=` and `!=`;
+`<`, `<=`, `>`, and `>=`; `IS`, `LIKE`, `IN`, and `BETWEEN`; `+`, `-`, and `||`;
+`*` and `/`. Every level is left-associative. So `not status = 200 and x > 1` means
+`(not (status = 200)) and (x > 1)`, `flag = status >= 500` means
+`flag = (status >= 500)`, `flag = x in (1, 2)` means `flag = (x in (1, 2))`,
+`a + b is null` means `(a + b) is null`, and `x between y - 1 and y + 1` takes
+arithmetic bounds. PartiQL's reference parser puts all comparisons and these predicates
+on one level, and gives `||` its own level looser than `+` and `-`, so parenthesize
+such expressions in queries meant for other PartiQL engines.
 
 ### ORDER BY and LIMIT
 
@@ -569,8 +576,8 @@ coverage. Equality joins use hash joins where supported; other join predicates
 can require nested loops. Full sorts, high-cardinality groups, exact percentiles,
 and deduplication may retain substantial state. See [the architecture](docs/architecture.md)
 for execution and memory behavior. LIKE has no `ESCAPE` clause. String literals have
-no escape sequences: a backslash is an ordinary character, and a literal cannot contain
-its own quote character (use the other quote style, e.g. `"it's"`).
+no backslash escapes: as in SQL, a backslash is an ordinary character, and a quote
+inside a literal is written twice (`'it''s'`, `"say ""hi"""`).
 
 ## Verification
 
