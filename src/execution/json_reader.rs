@@ -4,6 +4,12 @@
 //! numeric range checks, string decoding and nesting limits match full decoding.
 //! Root keys find their fields through a [`KeyResolver`], which usually confirms the
 //! previous row's key order instead of hashing every key.
+//!
+//! Most lines are decoded by the hand-written scanner in
+//! [`json_tokenizer`](super::json_tokenizer), which replicates serde_json's
+//! semantics exactly for everything it accepts and validates ignored values in
+//! full. Whenever it bails, the serde_json path below re-runs the whole line
+//! and decides, so every error keeps serde_json's message and position.
 
 use crate::common::types::{Value, Variables};
 use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};
@@ -121,6 +127,11 @@ impl RecordDecoder {
     }
 
     pub(crate) fn decode(&mut self, line: &str) -> Result<Variables, serde_json::Error> {
+        if let Some((keys, fields)) = &mut self.roots {
+            if let Ok(variables) = crate::execution::json_tokenizer::decode_fast(line, keys, fields) {
+                return Ok(variables);
+            }
+        }
         let fields = match &mut self.roots {
             None => RecordFields::All,
             Some((keys, fields)) => RecordFields::Resolved(keys, fields),
@@ -162,6 +173,12 @@ pub(crate) fn parse_projected_columns(
     for column in columns.iter_mut() {
         column.begin_row();
     }
+    if crate::execution::json_tokenizer::parse_columns_fast(line, keys, columns, projection).is_ok() {
+        return Ok(());
+    }
+    // The fast path decided nothing: serde_json parses the line and is
+    // authoritative. Column writes the fast path left behind are a prefix of
+    // the writes this parse repeats, and an error discards the batch.
     let mut deserializer = serde_json::Deserializer::from_str(line);
     (&mut deserializer).deserialize_map(ColumnsVisitor {
         keys,
@@ -169,6 +186,18 @@ pub(crate) fn parse_projected_columns(
         projection,
     })?;
     deserializer.end()
+}
+
+/// One JSON value, decoded from exactly `slice` with the seeds above: the fast
+/// path hands nested wanted values here so dynamic decoding stays identical.
+pub(crate) fn parse_value_slice(
+    slice: &str,
+    projection: Option<&JsonFieldProjection>,
+) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(slice);
+    let value = ValueSeed::<true>(projection).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value.expect("a materializing seed yields a value"))
 }
 
 struct ColumnsVisitor<'a> {
@@ -350,7 +379,7 @@ fn visit_record<'de, 'p, A: MapAccess<'de>>(
 
 // serde_json's preserve_order map replaces duplicate values in place, whereas
 // LinkedHashMap::insert moves a replaced key to the end. Update in place here.
-fn insert_preserving_order(variables: &mut Variables, key: Cow<'_, str>, value: Value) {
+pub(crate) fn insert_preserving_order(variables: &mut Variables, key: Cow<'_, str>, value: Value) {
     if let Some(existing) = variables.get_mut(key.as_ref()) {
         *existing = value;
     } else {
