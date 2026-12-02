@@ -881,6 +881,514 @@ mod tests {
         }
     }
 
+    /// serde_json's own verdict on a line: the exact error string of a full
+    /// object parse, or the parsed value for success. Readers must match it.
+    fn serde_outcome(line: &str) -> Result<serde_json::Value, String> {
+        let mut deserializer = serde_json::Deserializer::from_str(line);
+        match (&mut deserializer)
+            .deserialize_map(FullObject)
+            .and_then(|()| deserializer.end())
+        {
+            Err(error) => Err(error.to_string()),
+            Ok(()) => Ok(serde_json::from_str(line).expect("a fully-validated object line reparses")),
+        }
+    }
+
+    /// Equality that `assert_eq!` on `Value` would miss: floats must match in
+    /// bits (-0.0 is not 0.0) and object keys must match in order.
+    fn assert_value_bits_eq(actual: &Value, expected: &Value, line: &str) {
+        match (actual, expected) {
+            (Value::Float(actual), Value::Float(expected)) => {
+                assert_eq!(
+                    actual.0.to_bits(),
+                    expected.0.to_bits(),
+                    "float bits {} vs {}: {line:?}",
+                    actual.0,
+                    expected.0
+                );
+            }
+            (Value::Object(actual), Value::Object(expected)) => {
+                assert_variables_bits_eq(actual, expected, line);
+            }
+            (Value::Array(actual), Value::Array(expected)) => {
+                assert_eq!(actual.len(), expected.len(), "array length: {line:?}");
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert_value_bits_eq(actual, expected, line);
+                }
+            }
+            _ => assert_eq!(actual, expected, "{line:?}"),
+        }
+    }
+
+    fn assert_variables_bits_eq(actual: &Variables, expected: &Variables, line: &str) {
+        assert_eq!(actual.len(), expected.len(), "field count: {line:?}");
+        for ((actual_key, actual_value), (expected_key, expected_value)) in actual.iter().zip(expected.iter()) {
+            assert_eq!(actual_key, expected_key, "key order: {line:?}");
+            assert_value_bits_eq(actual_value, expected_value, line);
+        }
+    }
+
+    /// Runs `lines` in order through a row reader and a column reader that keep
+    /// their state (key predictions, open batch) across lines, as the scan
+    /// operators do, and checks every outcome against [`serde_outcome`]:
+    /// errors by exact message, values bit for bit, pruned to `projection`.
+    fn assert_readers_match_serde(lines: &[String], projection: &JsonProjection) {
+        use crate::execution::batch::BatchToRowAdapter;
+        let names = projection.names();
+        let fields: Vec<JsonFieldProjection> = names.iter().map(|name| projection.fields()[name].clone()).collect();
+        let mut decoder = RecordDecoder::new(Some(projection));
+        let mut keys = KeyResolver::new(names);
+        let mut batch: Vec<JsonColumnBuilder> = names.iter().map(|_| JsonColumnBuilder::new()).collect();
+        let mut expected_rows: Vec<Variables> = Vec::new();
+        assert!(
+            lines.len() <= crate::execution::batch::BATCH_SIZE,
+            "one batch per helper call"
+        );
+        for line in lines {
+            let expected = serde_outcome(line);
+            let decoded = decoder.decode(line);
+            match &expected {
+                Err(message) => {
+                    assert_eq!(
+                        decoded.as_ref().err().map(ToString::to_string).as_ref(),
+                        Some(message),
+                        "row reader error: {line:?}"
+                    );
+                    // An error aborts a real batch; parse into scratch columns so
+                    // the open batch keeps accumulating the valid lines.
+                    let mut scratch: Vec<JsonColumnBuilder> = names.iter().map(|_| JsonColumnBuilder::new()).collect();
+                    let parsed = parse_projected_columns(line, &mut keys, &mut scratch, Some(&fields));
+                    assert_eq!(
+                        parsed.err().map(|error| error.to_string()).as_ref(),
+                        Some(message),
+                        "column reader error: {line:?}"
+                    );
+                }
+                Ok(value) => {
+                    let serde_json::Value::Object(object) = value else {
+                        panic!("object line expected: {line:?}");
+                    };
+                    let expected_variables: Variables = object
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            let field = projection.fields().get(key)?;
+                            Some((key.clone(), full_parse(value, field)))
+                        })
+                        .collect();
+                    assert_variables_bits_eq(&decoded.expect("row reader must accept"), &expected_variables, line);
+                    parse_projected_columns(line, &mut keys, &mut batch, Some(&fields))
+                        .unwrap_or_else(|error| panic!("column reader must accept {line:?}: {error}"));
+                    expected_rows.push(expected_variables);
+                }
+            }
+        }
+        let columns: Vec<_> = batch.into_iter().map(|column| column.finish(false)).collect();
+        for (row, expected) in expected_rows.iter().enumerate() {
+            for (name, column) in names.iter().zip(&columns) {
+                let actual = BatchToRowAdapter::extract_value(column, row);
+                let expected = expected.get(name).cloned().unwrap_or(Value::Missing);
+                assert_value_bits_eq(&actual, &expected, &format!("column {name:?}, batch row {row}"));
+            }
+        }
+    }
+
+    /// Every number conversion the readers perform, pinned against serde_json:
+    /// the i64/u64/f64 visitor split, the Int32 funnel, the lossy f64 algorithm
+    /// (19-digit truncation, POW10 scaling, saturated exponents), range errors,
+    /// and malformed digits — in wanted, ignored, and nested positions.
+    #[test]
+    fn number_conversions_and_errors_match_serde_exactly() {
+        let numbers = [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "7",
+            "2147483647",
+            "2147483648",
+            "-2147483648",
+            "-2147483649",
+            "4294967295",
+            "4294967296",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "18446744073709551616",
+            "184467440737095516159999999",
+            "0.0",
+            "-0.0",
+            "0.5",
+            "3.2087",
+            "0.1",
+            "0.2",
+            "0.3",
+            "1.25",
+            "16777215",
+            "16777216",
+            "16777217",
+            "16777217.0",
+            "-16777217",
+            "9007199254740993",
+            "1.0000000000000002",
+            "1e0",
+            "1E5",
+            "1e+5",
+            "1e-5",
+            "-1.5e3",
+            "1e38",
+            "3.4028235e38",
+            "3.4028236e38",
+            "1.7976931348623157e308",
+            "1e308",
+            "1e309",
+            "-1e309",
+            "1e-308",
+            "2.2250738585072014e-308",
+            "5e-324",
+            "4.9406564584124654e-324",
+            "1e-324",
+            "1e-400",
+            "2.4703282292062327e-324",
+            "2.4703282292062328e-324",
+            "1e2147483647",
+            "1e2147483648",
+            "1e-2147483648",
+            "1e-2147483649",
+            "0e99999999999999999999",
+            "1e99999999999999999999",
+            "-1e99999999999999999999",
+            "1e-99999999999999999999",
+            "-0e-99999999999999999999",
+            "0.00000000000000000000000000001",
+            "1.8446744073709551615",
+            "1.8446744073709551616",
+            "0.18446744073709551616",
+            "18446744073709551615.18446744073709551615",
+            "123456789012345678901234567890.123456789e-25",
+            "0.000123456789123456789123456789e10",
+            "01",
+            "-01",
+            "1.",
+            ".5",
+            "-",
+            "1e",
+            "1e+",
+            "1E-",
+            "+1",
+            "1..0",
+            "1ee1",
+            "0x10",
+            "1.2.3",
+        ];
+        for chunk in numbers.chunks(48) {
+            let mut lines = Vec::new();
+            for number in chunk {
+                lines.push(format!("{{\"a\":{number}}}"));
+                lines.push(format!("{{\"drop\":{number},\"a\":1}}"));
+                lines.push(format!("{{\"a\":[{number}]}}"));
+                lines.push(format!("{{\"n\":{{\"x\":{number}}}}}"));
+            }
+            assert_readers_match_serde(&lines, &projection(&[&["a"], &["n", "x"]]));
+        }
+    }
+
+    /// Every string rule, pinned against serde_json: the simple escapes, hex
+    /// escapes, strict surrogate pairing, control-character rejection, and the
+    /// unescaped fast span — in value, ignored, nested, and key positions.
+    #[test]
+    fn string_escapes_and_errors_match_serde_exactly() {
+        let mut strings: Vec<String> = [
+            "",
+            "abc",
+            "hello world",
+            "héllo",
+            "☃",
+            "/slash",
+            "\u{10348}",
+            r"\n",
+            r"\t",
+            r"\b",
+            r"\f",
+            r"\r",
+            r#"\""#,
+            r"\\",
+            r"\/",
+            r"a\nb\tc",
+            r"A",
+            r"é",
+            r"ࠀ",
+            r"￿",
+            r"�",
+            r"\u0000",
+            r"😀",
+            r"􏿿",
+            r"𐀀",
+            r"\uD800",
+            r"\uDC00",
+            r"\uDFFF",
+            r"\uD800\uD800",
+            r"\uD800x",
+            r"\uD800\n",
+            r"\uD800A",
+            r"\uZZZZ",
+            r"\u12",
+            r"\q",
+            r"\x41",
+            r"\",
+            "\u{7f}",
+            "\u{1}",
+            "\u{1f}",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for length in [7, 8, 9, 15, 16, 17, 63, 64, 65, 200] {
+            strings.push("y".repeat(length));
+            strings.push(format!("{}\\n", "y".repeat(length)));
+            strings.push(format!("{}\u{1}", "y".repeat(length)));
+            strings.push(format!("{}é", "y".repeat(length)));
+        }
+        for chunk in strings.chunks(36) {
+            let mut lines = Vec::new();
+            for string in chunk {
+                lines.push(format!("{{\"a\":\"{string}\"}}"));
+                lines.push(format!("{{\"drop\":\"{string}\",\"a\":1}}"));
+                lines.push(format!("{{\"a\":[\"{string}\"]}}"));
+                lines.push(format!("{{\"{string}\":1,\"a\":2}}"));
+            }
+            assert_readers_match_serde(&lines, &projection(&[&["a"]]));
+        }
+    }
+
+    /// Structure, whitespace, and token-boundary behaviour, pinned against
+    /// serde_json: inter-token whitespace, trailing input, truncation at every
+    /// token, duplicate keys, empty objects, and non-object lines.
+    #[test]
+    fn whitespace_structure_and_errors_match_serde_exactly() {
+        let lines: Vec<String> = [
+            "{}",
+            " { } ",
+            "\t{\"a\" : 1 , \"b\":\t[ 1 ,\n2 ] }\r\n",
+            "{\"a\":1}\n",
+            "{\"a\":1}\r\n",
+            "{\"a\":1}  ",
+            "  {\"a\":1}",
+            "{ \"a\":1,\"a\" : 2 }",
+            "{\"a\": -1.5e2 }",
+            "{\"a\"  :1}",
+            "{\"a\":[ ]}",
+            "{\"a\":{ }}",
+            "{\"a\" :[1, {\"k\" : [true , null]} ] }",
+            "{\"a\":true,\"b\":false,\"s\":null}",
+            "{\"a\":1,}",
+            "{,\"a\":1}",
+            "{\"a\"}",
+            "{\"a\":}",
+            "{\"a\":1 \"b\":2}",
+            "{\"a\":1,,\"b\":2}",
+            "{\"a\";1}",
+            "{a:1}",
+            "{\"a\":1}{",
+            "{\"a\":1} {\"a\":2}",
+            "{\"a\":1}x",
+            "{\"a\"",
+            "{\"a\":",
+            "{\"a\":\"",
+            "{\"a\":\"x",
+            "{\"a\":tru",
+            "{\"a\":truex}",
+            "{\"a\":nul}",
+            "{\"a\":falsehood}",
+            "{\"a\":+1}",
+            "{",
+            "}",
+            "[]",
+            "[\"a\",1]",
+            "null",
+            "true",
+            "\"s\"",
+            "",
+            " ",
+            "\n",
+            "{\"x\":\"old long string that must not survive\",\"x\":7}",
+            "{\"a\":\"x\",\"a\":7,\"a\":null,\"a\":1.5}",
+            "{\"a\":{\"k\":1},\"a\":\"later\"}",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_readers_match_serde(&lines, &projection(&[&["a"], &["b"], &["s"]]));
+    }
+
+    /// The recursion limit, pinned against serde_json for wanted and ignored
+    /// fields across the accept/reject boundary.
+    #[test]
+    fn nesting_depth_matches_serde_for_wanted_and_ignored_fields() {
+        for key in ["a", "drop"] {
+            let lines: Vec<String> = [1usize, 2, 50, 100, 120, 125, 126, 127, 128, 129, 140, 200]
+                .into_iter()
+                .flat_map(|depth| {
+                    [
+                        format!("{{\"{key}\":{}0{}}}", "[".repeat(depth), "]".repeat(depth)),
+                        format!("{{\"{key}\":{}\"v\"{}}}", "{\"k\":".repeat(depth), "}".repeat(depth)),
+                    ]
+                })
+                .collect();
+            assert_readers_match_serde(&lines, &projection(&[&["a"]]));
+        }
+    }
+
+    /// Random JSON-ish lines: structured pieces with whitespace injection and
+    /// occasional mutation, so valid and invalid inputs both appear.
+    mod generated {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn whitespace() -> impl Strategy<Value = String> {
+            prop_oneof![
+                6 => Just(String::new()),
+                1 => proptest::collection::vec(
+                    prop_oneof![Just(" "), Just("\t"), Just("\n"), Just("\r")],
+                    1..3,
+                )
+                .prop_map(|parts| parts.concat()),
+            ]
+        }
+
+        fn number_text() -> impl Strategy<Value = String> {
+            let integral = prop_oneof![
+                4 => "[1-9][0-9]{0,20}",
+                2 => Just("0".to_owned()),
+                1 => "[0-9]{2,6}",
+            ];
+            (
+                proptest::option::weighted(0.3, Just("-")),
+                integral,
+                proptest::option::weighted(0.4, "\\.[0-9]{1,21}"),
+                proptest::option::weighted(0.35, "[eE][+-]?[0-9]{1,11}"),
+                proptest::option::weighted(0.05, prop_oneof![Just("."), Just("e"), Just("e+"), Just("x")]),
+            )
+                .prop_map(|(sign, integral, fraction, exponent, junk)| {
+                    format!(
+                        "{}{integral}{}{}{}",
+                        sign.unwrap_or_default(),
+                        fraction.unwrap_or_default(),
+                        exponent.unwrap_or_default(),
+                        junk.unwrap_or_default(),
+                    )
+                })
+        }
+
+        fn string_text() -> impl Strategy<Value = String> {
+            let piece = prop_oneof![
+                6 => "[a-zA-Z0-9 /_.-]{0,8}",
+                1 => Just("é☃\u{10348}".to_owned()),
+                2 => prop_oneof![
+                    Just(r#"\""#),
+                    Just(r"\\"),
+                    Just(r"\/"),
+                    Just(r"\b"),
+                    Just(r"\f"),
+                    Just(r"\n"),
+                    Just(r"\r"),
+                    Just(r"\t"),
+                ]
+                .prop_map(str::to_owned),
+                2 => "\\\\u[0-9a-fA-F]{4}",
+                1 => prop_oneof![
+                    Just(r"😀"),
+                    Just(r"\uD800"),
+                    Just(r"\uDC00"),
+                    Just(r"\q"),
+                    Just(r"\u12x4"),
+                    Just("\u{7f}"),
+                    Just("\u{1}"),
+                ]
+                .prop_map(str::to_owned),
+            ];
+            proptest::collection::vec(piece, 0..5).prop_map(|pieces| pieces.concat())
+        }
+
+        fn key_text() -> impl Strategy<Value = String> {
+            prop_oneof![
+                5 => prop_oneof![Just("a"), Just("b"), Just("s"), Just("n"), Just("drop"), Just("")]
+                    .prop_map(str::to_owned),
+                1 => Just(r"a".to_owned()),
+                1 => Just("é".to_owned()),
+                1 => "[a-c]{1,2}",
+            ]
+        }
+
+        fn value_text() -> impl Strategy<Value = String> {
+            let leaf = prop_oneof![
+                3 => number_text(),
+                3 => string_text().prop_map(|content| format!("\"{content}\"")),
+                1 => Just("true".to_owned()),
+                1 => Just("false".to_owned()),
+                1 => Just("null".to_owned()),
+            ];
+            leaf.prop_recursive(3, 24, 4, |value| {
+                prop_oneof![
+                    proptest::collection::vec(value.clone(), 0..4).prop_map(|values| format!("[{}]", values.join(","))),
+                    proptest::collection::vec((key_text(), value), 0..4).prop_map(|fields| {
+                        let body: Vec<String> = fields
+                            .into_iter()
+                            .map(|(key, value)| format!("\"{key}\":{value}"))
+                            .collect();
+                        format!("{{{}}}", body.join(","))
+                    }),
+                ]
+            })
+        }
+
+        fn line_text() -> impl Strategy<Value = String> {
+            let field = (whitespace(), key_text(), whitespace(), whitespace(), value_text());
+            (
+                whitespace(),
+                proptest::collection::vec(field, 0..6),
+                whitespace(),
+                proptest::option::weighted(0.08, prop_oneof![Just("x"), Just(" {}"), Just(",")]),
+                any::<u16>(),
+                proptest::bool::weighted(0.08),
+            )
+                .prop_map(|(lead, fields, trail, junk, cut, truncate)| {
+                    let body: Vec<String> = fields
+                        .into_iter()
+                        .map(|(before, key, after_key, before_value, value)| {
+                            format!("{before}\"{key}\"{after_key}:{before_value}{value}")
+                        })
+                        .collect();
+                    let mut line = format!("{lead}{{{}}}{trail}{}", body.join(","), junk.unwrap_or_default());
+                    if truncate {
+                        let mut at = (cut as usize) % (line.len() + 1);
+                        while !line.is_char_boundary(at) {
+                            at -= 1;
+                        }
+                        line.truncate(at);
+                    }
+                    line
+                })
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig {
+                cases: 192,
+                ..proptest::prelude::ProptestConfig::default()
+            })]
+            /// Sequences of random lines, decoded with carried state, must match
+            /// serde_json's values bit for bit and its errors byte for byte.
+            #[test]
+            fn random_line_sequences_match_serde(
+                lines in proptest::collection::vec(line_text(), 1..10),
+            ) {
+                let projection = projection(&[&["a"], &["b"], &["s"], &["n", "x"], &[""], &["é"]]);
+                assert_readers_match_serde(&lines, &projection);
+            }
+        }
+    }
+
     #[test]
     fn nested_projection_preserves_full_decoding_validation_errors() {
         let projection = projection(&[&["n", "x"]]);
