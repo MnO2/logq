@@ -88,7 +88,9 @@ def tool_command(
     elif tool == "duckdb":
         if threads is not None:
             statement = f"SET threads={threads}; {statement}"
-        command = [binary, "-init", "/dev/null", "-csv", ":memory:", statement]
+        # DuckDB 2.0.1 prints a CSV header row in -csv mode; every stdout line
+        # is treated as data downstream, so the header must stay disabled.
+        command = [binary, "-init", "/dev/null", "-csv", "-noheader", ":memory:", statement]
     elif tool == "clickhouse":
         mode = [] if Path(binary).name == "clickhouse-local" else ["local"]
         command = [binary, *mode]

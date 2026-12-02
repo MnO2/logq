@@ -37,6 +37,15 @@ class BenchmarkTest(unittest.TestCase):
         self.assertIn("JSONEachRow", benchmark.tool_command("clickhouse", "clickhouse", query, data))
         self.assertIn("agrind", benchmark.tool_command("angle_grinder", "agrind", query, data))
 
+    def test_duckdb_csv_output_suppresses_the_header_row(self) -> None:
+        # DuckDB 2.0.1 prints a CSV header row in -csv mode. The validator and
+        # the published tables both read every stdout line as data, so the
+        # command must disable the header, and ahead of the database argument.
+        query = json.loads((HERE / "queries.json").read_text())["queries"][0]
+        command = benchmark.tool_command("duckdb", "duckdb", query, Path("/tmp/events.jsonl"))
+        self.assertIn("-noheader", command.split())
+        self.assertLess(command.split().index("-noheader"), command.split().index(":memory:"))
+
     def test_pinned_threads_are_applied_to_each_configurable_engine(self) -> None:
         query = json.loads((HERE / "queries.json").read_text())["queries"][0]
         data = Path("/tmp/events.jsonl")

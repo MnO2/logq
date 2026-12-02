@@ -41,12 +41,14 @@
 - Row errors raised while a blocking row operator consumes its input are reported with their cause and location instead of `Stream Error`.
 - A predicate used as a value (a SELECT item, a CASE condition, a function argument) reports its own error, as it does in WHERE: `select x < true as r from it` fails with `Type Mismatch` instead of `Key Not Found` and the hint to check the column name.
 - Aggregate errors keep their kind and message on every pipeline: `sum(s)` over a string fails with `Invalid Type`, pointing at the aggregate call, instead of `Aggregate Error`. `StreamError::Aggregate` now carries the `AggregateError`, including cardinality and percentile errors, which were `StreamError::General` before.
+- `scripts/bench_e2e/benchmark.py` passes `-noheader` to DuckDB: DuckDB 2.0.1 prints a CSV header row in `-csv` mode, which the harness's answer validation reads as data.
 
 ### Documentation
 
 - Reorganize `docs/`: an index ([docs/README.md](docs/README.md)), dated performance reports under `docs/performance/`, the numeric proposal under `docs/proposals/`, the PartiQL specification under `docs/reference/`, and an index of the design history ([docs/plans/README.md](docs/plans/README.md)). Add [CONTRIBUTING.md](CONTRIBUTING.md) with the repository layout, workflow and release steps, and current benchmark measurements to [docs/benchmarks.md](docs/benchmarks.md).
 - Exclude `lean/` from the published crate.
 - Add a [DuckDB comparison](docs/performance/2026-11-30-duckdb-comparison.md): 15 answer-checked queries against DuckDB 2.0.1 at 100 MB and 1 GB, with default threads and with one thread. It includes peak memory, DuckDB's startup and schema-detection costs, a native-table control, and profiles of both engines. It ends with a ranked list of DuckDB techniques to adopt.
+- Re-measure the five-query 100 MB suite after the four optimizations above and add the 2026-12-01 round to [docs/benchmarks.md](docs/benchmarks.md), paired against the previous round's `2d163ac` binary (rebuilt bit-identically from its clean tree) with the documented answer-checked protocol: the four field-reading queries are 1.10–1.19× faster with default threads and 1.16–1.18× faster on one thread, while `count(*)` and peak RSS are unchanged.
 
 ## 0.3.0 - 2026-09-07
 
