@@ -15,8 +15,10 @@
 //!   partial aggregation merged in task order).
 //!
 //! All three must return the model's answer: the same rows in the same order (or the same
-//! multiset where SQL leaves the order open, as for GROUP BY without ORDER BY), or, when the model
-//! reports an error, an error of the same kind (the CLI's message, mapped by `error_kind`). DISTINCT keeps the first occurrence of each row in input order on
+//! multiset where SQL leaves the order open, as for GROUP BY without ORDER BY), or, when the
+//! model reports an error, an error of the same kind (the CLI's message, mapped by
+//! `error_kind`). When several rows fail, that is the error of the first failing row in input
+//! order, on every pipeline. DISTINCT keeps the first occurrence of each row in input order on
 //! every pipeline, so its results are compared in order; each table also gets four DISTINCT
 //! queries over mostly plain columns, which the parallel pipeline groups in its scan workers,
 //! and four `ORDER BY … LIMIT k` queries over duplicate-heavy keys, which the parallel pipeline
@@ -1197,8 +1199,8 @@ fn model_answers(
 }
 
 /// Generate one table and its queries, run everything, and return a description of every
-/// disagreement and the number of tolerated batch/parallel errors of another failing row.
-fn scenario(model: &Path, seed: u64, queries: usize) -> (Vec<String>, usize) {
+/// disagreement.
+fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
     let mut rng = Rng(seed);
     let dir = tempfile::Builder::new().prefix("logq-diff-").tempdir().unwrap();
     let rows = rng.below(40);
@@ -1243,9 +1245,6 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> (Vec<String>, usize) {
         generated
     };
     let answers = model_answers(model, &dir.path().join("case.txt"), &table, &generated, seed);
-    // The model's answers on each row of the table alone, computed when first needed.
-    let mut single_rows: Option<Vec<Vec<Answer>>> = None;
-    let mut tolerated = 0;
 
     let mut failures = Vec::new();
     for (index, (q, answer)) in generated.iter().zip(&answers).enumerate() {
@@ -1256,27 +1255,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> (Vec<String>, usize) {
         for pipeline in pipelines {
             let actual = run_logq(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
-                (Answer::Error(kind), Err(stderr)) => match error_kind(stderr) {
-                    Some(reported) if reported == kind.as_str() => true,
-                    // Temporary, until batch and parallel report the first failing row's error
-                    // (docs/verification.md section 7): they may report the kind that the model
-                    // gives another row of the table on its own. The row pipeline must match.
-                    Some(reported) if pipeline != "row" => {
-                        let single = single_rows.get_or_insert_with(|| {
-                            let path = dir.path().join("case-row.txt");
-                            table
-                                .iter()
-                                .map(|row| model_answers(model, &path, std::slice::from_ref(row), &generated, seed))
-                                .collect()
-                        });
-                        let other_row = single
-                            .iter()
-                            .any(|answers| matches!(&answers[index], Answer::Error(k) if k.as_str() == reported));
-                        tolerated += usize::from(other_row);
-                        other_row
-                    }
-                    _ => false,
-                },
+                (Answer::Error(kind), Err(stderr)) => error_kind(stderr) == Some(kind.as_str()),
                 (Answer::Rows(columns, rows), Ok(json)) => match q.compare {
                     Compare::Exact => {
                         rows.len() == json.len() && rows.iter().zip(json).all(|(m, j)| same_row(m, columns, j))
@@ -1309,7 +1288,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> (Vec<String>, usize) {
         // keep the inputs for inspection
         let _ = dir.keep();
     }
-    (failures, tolerated)
+    failures
 }
 
 #[test]
@@ -1324,33 +1303,25 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as u64;
-    let (failures, tolerated): (Vec<String>, usize) = std::thread::scope(|scope| {
+    let failures: Vec<String> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|w| {
                 let model = &model;
                 scope.spawn(move || {
-                    let (mut failures, mut tolerated) = (Vec::new(), 0);
+                    let mut failures = Vec::new();
                     let mut seed = first + w;
                     while seed < first + scenarios {
-                        let (found, other_row) = scenario(model, seed, 12);
-                        failures.extend(found);
-                        tolerated += other_row;
+                        failures.extend(scenario(model, seed, 12));
                         seed += workers;
                     }
-                    (failures, tolerated)
+                    failures
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).fold(
-            (Vec::new(), 0),
-            |(mut failures, tolerated), (found, other_row)| {
-                failures.extend(found);
-                (failures, tolerated + other_row)
-            },
-        )
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     eprintln!(
-        "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), {} divergences; {tolerated} batch/parallel errors of another failing row tolerated (docs/verification.md section 7)",
+        "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), {} divergences",
         scenarios * (12 + (DISTINCT_QUERIES + TOPN_QUERIES) as u64),
         failures.len()
     );

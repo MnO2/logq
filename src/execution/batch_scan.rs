@@ -4,7 +4,7 @@
 
 use crate::common::types::Variables;
 use crate::execution::batch::*;
-use crate::execution::batch_predicate::evaluate_batch_predicate;
+use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order;
 use crate::execution::batch_tokenizer::tokenize_line_into;
 use crate::execution::datasource::DataType;
 use crate::execution::field_parser::{parse_field_column, parse_field_column_selected};
@@ -86,6 +86,8 @@ pub(crate) struct BatchScanOperator {
     /// Optional scan-time aggregation. When set, the operator accumulates
     /// the aggregate during scanning and emits a single-row result.
     scan_aggregation: Option<ScanAggregation>,
+    /// A pushed-down predicate's error, raised after the rows before the failing row.
+    failed: DeferredError,
 }
 
 impl BatchScanOperator {
@@ -120,6 +122,7 @@ impl BatchScanOperator {
             field_spans: Vec::with_capacity(BATCH_SIZE),
             arena: BatchLineArena::new(),
             scan_aggregation: None,
+            failed: DeferredError::default(),
         }
     }
 
@@ -245,7 +248,9 @@ impl BatchScanOperator {
                     len,
                 };
                 let (formula, variables, registry) = self.pushed_predicate.as_ref().unwrap();
-                count += evaluate_batch_predicate(formula, &filter_batch, variables, registry)?.count_ones() as i64;
+                count += evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry)
+                    .map_err(|failure| failure.error)?
+                    .count_ones() as i64;
             }
             count
         };
@@ -284,6 +289,7 @@ impl BatchScanOperator {
 
 impl BatchStream for BatchScanOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        self.failed.raise()?;
         // Scan-time aggregation: consume all input, return single-row result
         if self.scan_aggregation.is_some() {
             return self.next_batch_aggregated();
@@ -328,10 +334,21 @@ impl BatchStream for BatchScanOperator {
                     len,
                 };
 
-                let bitmap = evaluate_batch_predicate(formula, &filter_batch, variables, registry)?;
+                // A failing row ends the scan: the rows before it that pass come first.
+                let (bitmap, failed) =
+                    match evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry) {
+                        Ok(bitmap) => (bitmap, None),
+                        Err(failure) => {
+                            self.done = true;
+                            (failure.passed, Some(failure.error))
+                        }
+                    };
 
                 // If all rows filtered out, skip to next batch
                 if bitmap.count_ones() == 0 {
+                    if let Some(error) = failed {
+                        return Err(error);
+                    }
                     continue;
                 }
 
@@ -363,12 +380,16 @@ impl BatchStream for BatchScanOperator {
                     names.push(self.schema.field_name(field_idx).to_string());
                 }
 
-                return Ok(Some(ColumnBatch {
+                let batch = ColumnBatch {
                     columns,
                     names,
                     selection,
                     len,
-                }));
+                };
+                return match failed {
+                    Some(error) => self.failed.defer(batch, error),
+                    None => Ok(Some(batch)),
+                };
             } else {
                 // === Single-phase scan (no predicate) ===
                 let mut columns = Vec::with_capacity(self.projected_fields.len());
@@ -686,6 +707,58 @@ mod tests {
             }
             _ => panic!("expected Bitmap selection"),
         }
+    }
+
+    #[test]
+    fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
+        use crate::syntax::ast::CastType;
+        // `method = 'GET' and cast(elapsed as int) > 0`: row 0 passes, row 1 is a POST, row 2
+        // fails the cast, and row 3 would pass but comes after the failing row.
+        let data = b"ts1 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
+                      ts2 x host2 status2 200 POST url2 rfc2 peer2 type2\n\
+                      ts3 x host3 status3 300 GET url3 rfc3 peer3 type3\n\
+                      ts4 4 host4 status4 400 GET url4 rfc4 peer4 type4\n";
+        let field = |name: &str| Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.into())]));
+        let formula = Formula::And(
+            Box::new(Formula::Predicate(
+                Relation::Equal,
+                Box::new(field("method")),
+                Box::new(Expression::Constant(Value::String("GET".into()))),
+            )),
+            Box::new(Formula::Predicate(
+                Relation::MoreThan,
+                Box::new(Expression::Cast(Box::new(field("elapsed")), CastType::Int)),
+                Box::new(Expression::Constant(Value::Int(0))),
+            )),
+        );
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let scan = || {
+            BatchScanOperator::new(
+                Box::new(Cursor::new(data.to_vec())),
+                LogSchema::from_format("squid"),
+                vec![0, 5],
+                vec![1, 5],
+                Some((formula.clone(), Variables::new(), registry.clone())),
+            )
+        };
+        let mut rows = scan();
+        let batch = rows.next_batch().unwrap().unwrap();
+        let active: Vec<_> = (0..batch.len)
+            .filter(|&row| batch.selection.is_active(row, batch.len))
+            .collect();
+        assert_eq!(active, [0]);
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[0], 0),
+            Value::String("ts1".into())
+        );
+        assert_eq!(rows.next_batch().err().unwrap().to_string(), "Type Mismatch");
+        assert!(
+            rows.next_batch().unwrap().is_none(),
+            "the scan stops at the failing row"
+        );
+
+        let mut count = scan();
+        assert_eq!(count.consume_count().err().unwrap().to_string(), "Type Mismatch");
     }
 
     #[test]

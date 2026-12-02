@@ -5,12 +5,14 @@
 //! are raised for exactly the rows the row evaluator would evaluate. Column-versus-constant
 //! comparisons use typed kernels when they cannot differ from `Relation::compare_ref` (no NaN);
 //! everything else falls back to bound row evaluation. Proved equal to the row evaluator in
-//! `lean/Logq/Formula.lean` (`evalB_spec`).
+//! `lean/Logq/Formula.lean` (`evalB_spec`), including that it fails exactly when some active
+//! row fails. Which row's error it raises is not proved; callers that report errors use
+//! `evaluate_batch_predicate_in_row_order`, which raises the first failing row's.
 
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, TypedColumn};
 use crate::execution::batch_expression::BoundFormula;
-use crate::execution::types::{Expression, Formula, Relation, StreamResult};
+use crate::execution::types::{Expression, Formula, Relation, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::filter_cache::evaluate_cached_two_pass;
@@ -45,6 +47,46 @@ pub(crate) fn evaluate_batch_predicate(
 ) -> StreamResult<Bitmap> {
     let active = batch.selection.to_bitmap(batch.len);
     Ok(evaluate_truth(formula, batch, variables, registry, &active)?.yes)
+}
+
+/// A predicate that fails on an active row of a batch, as the row filter sees it.
+pub(crate) struct PredicateFailure {
+    /// The rows before the first failing row for which the predicate is TRUE.
+    pub(crate) passed: Bitmap,
+    /// The error of the first failing row.
+    pub(crate) error: StreamError,
+}
+
+/// `evaluate_batch_predicate`, failing as the row filter does: with the error of the first
+/// failing row in row order, after the rows before it.
+///
+/// The bitmap evaluator evaluates one operand over the whole batch before the next, so the
+/// error it raises can belong to a later row (`evalB_spec` proves only that it fails exactly
+/// when some active row fails). On that error path the formula is evaluated again row by row,
+/// up to the first row that fails.
+pub(crate) fn evaluate_batch_predicate_in_row_order(
+    formula: &Formula,
+    batch: &ColumnBatch,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+) -> Result<Bitmap, PredicateFailure> {
+    evaluate_batch_predicate(formula, batch, variables, registry).map_err(|error| {
+        let active = batch.selection.to_bitmap(batch.len);
+        let mut passed = Bitmap::all_unset(batch.len);
+        let rows = row_truths(formula, batch, variables, registry, &active, |row, truth| {
+            if truth == Some(true) {
+                passed.set(row);
+            }
+        });
+        match rows {
+            Err(error) => PredicateFailure { passed, error },
+            // The evaluators agree on which rows fail, so this is not reached; keep the error.
+            Ok(()) => PredicateFailure {
+                passed: Bitmap::all_unset(batch.len),
+                error,
+            },
+        }
+    })
 }
 
 fn evaluate_truth(
@@ -591,6 +633,24 @@ fn evaluate_scalar_truth(
     active: &Bitmap,
 ) -> StreamResult<PredicateTruth> {
     let mut result = PredicateTruth::known(Bitmap::all_unset(batch.len), batch.len);
+    row_truths(formula, batch, variables, registry, active, |row, truth| match truth {
+        Some(true) => result.yes.set(row),
+        None => result.unknown.set(row),
+        Some(false) => {}
+    })?;
+    Ok(result)
+}
+
+/// Evaluate `formula` with the row evaluator on the active rows in row order, passing each
+/// row's truth to `record`, up to the first row that fails, whose error is returned.
+fn row_truths(
+    formula: &Formula,
+    batch: &ColumnBatch,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    active: &Bitmap,
+    mut record: impl FnMut(usize, Option<bool>),
+) -> StreamResult<()> {
     if BoundFormula::supports(formula) {
         // Bind once for this batch, reading only actual expression dependencies.
         // The enclosing evaluator retains its column kernels and AND/OR masks.
@@ -603,13 +663,9 @@ fn evaluate_scalar_truth(
             if !active.is_set(row) {
                 continue;
             }
-            match bound.evaluate(batch, row)? {
-                Some(true) => result.yes.set(row),
-                None => result.unknown.set(row),
-                Some(false) => {}
-            }
+            record(row, bound.evaluate(batch, row)?);
         }
-        return Ok(result);
+        return Ok(());
     }
     // Unsupported expressions (notably subqueries) keep their row context.
     // Reuse row-map nodes and keys; scope is borrowed rather than cloned per row.
@@ -626,13 +682,9 @@ fn evaluate_scalar_truth(
                 row_vars.insert(batch.names[index].clone(), value);
             }
         }
-        match formula.evaluate_in_scope(&row_vars, variables, registry)? {
-            Some(true) => result.yes.set(row),
-            None => result.unknown.set(row),
-            Some(false) => {}
-        }
+        record(row, formula.evaluate_in_scope(&row_vars, variables, registry)?);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn single_attr_name(path: &PathExpr) -> Option<&str> {
@@ -752,6 +804,88 @@ mod tests {
 
     fn variable(name: &str) -> Expression {
         Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.into())]))
+    }
+
+    /// The bitmap evaluator raises the error of the first operand that fails anywhere in the
+    /// batch; the row filter raises that of the first row that fails.
+    #[test]
+    fn in_row_order_reports_the_first_failing_row_and_the_rows_before_it() {
+        use crate::execution::types::Named;
+        use crate::simd::selection::SelectionVector;
+        let column = crate::execution::json_batch_scan::typed_column;
+        // Row 0 passes, row 1 does not, row 2 fails `s like 'a%'`, row 3 overflows `x + 1`.
+        let mut batch = ColumnBatch {
+            columns: vec![
+                column(vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(i32::MAX)]),
+                column(vec![
+                    Value::String("ab".into()),
+                    Value::String("cd".into()),
+                    Value::Int(5),
+                    Value::String("ab".into()),
+                ]),
+            ],
+            names: vec!["x".into(), "s".into()],
+            selection: SelectionVector::All,
+            len: 4,
+        };
+        let plus_one = Expression::Function(
+            "plus".into(),
+            vec![
+                Named::Expression(variable("x"), None),
+                Named::Expression(Expression::Constant(Value::Int(1)), None),
+            ],
+        );
+        let formula = Formula::And(
+            Box::new(Formula::Predicate(
+                Relation::MoreThan,
+                Box::new(plus_one),
+                Box::new(Expression::Constant(Value::Int(0))),
+            )),
+            Box::new(Formula::Like(
+                Box::new(variable("s")),
+                Box::new(Expression::Constant(Value::String("a%".into()))),
+            )),
+        );
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let scope = Variables::new();
+        let overflow = "Numeric result exceeds the 32-bit integer range";
+        let rows = |bitmap: &Bitmap| (0..4).filter(|&row| bitmap.is_set(row)).collect::<Vec<_>>();
+
+        let batch_error = evaluate_batch_predicate(&formula, &batch, &scope, &registry)
+            .err()
+            .unwrap();
+        assert_eq!(
+            batch_error.to_string(),
+            overflow,
+            "the left operand fails first, on row 3"
+        );
+        let failure = evaluate_batch_predicate_in_row_order(&formula, &batch, &scope, &registry)
+            .err()
+            .unwrap();
+        assert_eq!(failure.error.to_string(), "Type Mismatch", "row 2 fails first");
+        assert_eq!(rows(&failure.passed), [0]);
+
+        // Inactive rows are not evaluated: without row 2, row 3 is the first failing row.
+        let mut active = Bitmap::all_set(4);
+        active.unset(2);
+        batch.selection = SelectionVector::Bitmap(active);
+        let failure = evaluate_batch_predicate_in_row_order(&formula, &batch, &scope, &registry)
+            .err()
+            .unwrap();
+        assert_eq!(failure.error.to_string(), overflow);
+        assert_eq!(rows(&failure.passed), [0]);
+
+        // Without a failing row both entry points give the same rows.
+        let mut active = Bitmap::all_unset(4);
+        active.set(0);
+        active.set(1);
+        batch.selection = SelectionVector::Bitmap(active);
+        let expected = evaluate_batch_predicate(&formula, &batch, &scope, &registry).unwrap();
+        let actual = evaluate_batch_predicate_in_row_order(&formula, &batch, &scope, &registry)
+            .ok()
+            .unwrap();
+        assert_eq!(rows(&actual), rows(&expected));
+        assert_eq!(rows(&actual), [0]);
     }
 
     fn mixed_batch(values: Vec<Value>) -> ColumnBatch {

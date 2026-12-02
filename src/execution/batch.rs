@@ -4,7 +4,7 @@
 
 use crate::common::types::Value;
 use crate::execution::stream::{Record, RecordStream};
-use crate::execution::types::StreamResult;
+use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::{PaddedVec, PaddedVecBuilder};
 use crate::simd::selection::SelectionVector;
@@ -168,6 +168,34 @@ pub trait BatchStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>>;
     fn schema(&self) -> &BatchSchema;
     fn close(&self);
+}
+
+/// The error of the first failing row of a batch, raised after the rows before it.
+///
+/// The row pipeline processes each row completely before it reads the next (`scanRows` and
+/// `aggregate` in `lean/Logq/Query.lean`), so a later stage can still fail on a row before the
+/// failing one, and a LIMIT those rows satisfy never sees the error. A batch stage whose
+/// evaluation fails on row `p` therefore returns its output for the active rows before `p`,
+/// and raises `p`'s error on the next pull.
+#[derive(Default)]
+pub(crate) struct DeferredError(Option<StreamError>);
+
+impl DeferredError {
+    /// Raise the deferred error, if any. A stage calls this before it pulls more input.
+    pub(crate) fn raise(&mut self) -> StreamResult<()> {
+        self.0.take().map_or(Ok(()), Err)
+    }
+
+    /// Return `batch`, already narrowed to the rows before the failing one, and raise `error`
+    /// on the next pull; when no row is left, raise it now.
+    pub(crate) fn defer(&mut self, batch: ColumnBatch, error: StreamError) -> StreamResult<Option<ColumnBatch>> {
+        if batch.selection.any_active(batch.len) {
+            self.0 = Some(error);
+            Ok(Some(batch))
+        } else {
+            Err(error)
+        }
+    }
 }
 
 /// A [`BatchStream`] backed by pre-computed batches (e.g. from parallel scanning).

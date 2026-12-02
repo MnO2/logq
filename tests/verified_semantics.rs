@@ -405,3 +405,191 @@ fn aggregate_type_errors_keep_their_kind() {
         assert_all_fail(input, sql, "error: Invalid Type");
     }
 }
+
+/// `scanRows` and `aggregate` (`lean/Logq/Query.lean`) take the rows in input order and fail
+/// with the error of the first row that fails; within that row, WHERE comes first, then the
+/// SELECT list or the aggregate arguments, then the accumulator steps. The batch and parallel
+/// pipelines evaluated WHERE over a whole batch before projecting or aggregating any of its
+/// rows, so a WHERE error on a later row won over a projection or aggregate error on an
+/// earlier one.
+#[test]
+fn a_later_where_error_does_not_hide_an_earlier_row_error() {
+    // Row 2 overflows in the SELECT list; row 3 fails WHERE.
+    let input = "{\"x\": 1, \"s\": \"ab\"}\n{\"x\": 2147483647, \"s\": \"ab\"}\n{\"x\": 1, \"s\": 5}\n";
+    for sql in [
+        "select x + 1 as c from it where s like 'a%'",
+        "select distinct x + 1 as c from it where s like 'a%'",
+        "select x + 1 as c from it where s like 'a%' order by c asc",
+    ] {
+        assert_all_fail(input, sql, "32-bit integer range");
+    }
+    // Row 1 adds a Boolean to SUM and AVG; row 2 fails WHERE.
+    let input = "{\"x\": 10, \"b\": false}\n{\"x\": \"bad\", \"b\": 1}\n";
+    for sql in [
+        "select sum(x) as a0, sum(b) as a1 from it where not (x < 8)",
+        "select count(*) as n, avg(b) as a from it where x > 8",
+        "select x, sum(b) as t from it where not (x < 8) group by x",
+    ] {
+        assert_all_fail(input, sql, "error: Invalid Type");
+    }
+}
+
+/// The row pipeline writes each result row before it reads the next input row, so the rows
+/// before the first failing row are in the output when the query fails. The batch and parallel
+/// pipelines wrote none of a failing batch's rows; now they write the same ones.
+#[test]
+fn rows_before_the_failing_row_are_written_on_every_pipeline() {
+    let input =
+        "{\"x\": 1, \"s\": \"ab\"}\n{\"x\": 2, \"s\": \"cd\"}\n{\"x\": 3, \"s\": \"ab\"}\n{\"x\": 4, \"s\": 5}\n";
+    for (sql, written) in [
+        // Row 4 fails WHERE.
+        ("select x from it where s like 'a%'", "[{\"x\":1},{\"x\":3}"),
+        // Row 3 overflows in the SELECT list.
+        (
+            "select x * 1000000000 as y from it",
+            "[{\"y\":1000000000},{\"y\":2000000000}",
+        ),
+    ] {
+        for (threads, row, name) in PIPELINES {
+            let output = query(input, sql, threads, row);
+            assert!(!output.status.success(), "{name}: `{sql}` unexpectedly succeeded");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                written,
+                "{name}: `{sql}`"
+            );
+        }
+    }
+}
+
+/// `aggregate` evaluates all aggregate arguments of a row and then steps its accumulators,
+/// before it reads the next row. The planner computes the arguments in a projection below the
+/// grouping, and the batch and parallel pipelines ran that projection over a whole batch
+/// before accumulating any of its rows, so an argument error on a later row won over a SUM or
+/// AVG error on an earlier one.
+#[test]
+fn a_later_aggregate_argument_error_does_not_hide_an_earlier_step_error() {
+    // Row 1 adds a Boolean to SUM or AVG; row 2 evaluates `x + 1` of a string.
+    let input = "{\"k\": 1, \"x\": 1, \"b\": true}\n{\"k\": 1, \"x\": \"a\", \"b\": 1}\n";
+    for sql in [
+        "select sum(b) as t, count(x + 1) as n from it",
+        "select count(x + 1) as n, sum(b) as t from it",
+        "select k, sum(b) as t, count(x + 1) as n from it group by k",
+        "select k, avg(b) as a, max(x + 1) as m from it group by k order by k asc limit 1",
+    ] {
+        assert_all_fail(input, sql, "error: Invalid Type");
+    }
+    // Within one row the arguments come first: `x + 1` fails before SUM sees the Boolean.
+    assert_all_fail(
+        "{\"x\": \"a\", \"b\": true}\n",
+        "select sum(b) as t, count(x + 1) as n from it",
+        "error: Invalid Arguments",
+    );
+}
+
+/// `Form.evalB_spec` proves only that the bitmap evaluator fails exactly when some selected
+/// row fails, not that it raises that row's error: it evaluates one operand over the whole
+/// batch before the next. So `p and q` reported `p`'s error on row 2 where the row filter
+/// (`whereTruth`, row by row) reports `q`'s on row 1.
+#[test]
+fn a_predicate_reports_the_error_of_its_first_failing_row() {
+    // Row 1: `x + 1 > 0` holds (or `x + 1 < 0` does not) and `s like 'a%'` fails; row 2:
+    // `x + 1` overflows.
+    let input = "{\"x\": 1, \"s\": 5}\n{\"x\": 2147483647, \"s\": \"ab\"}\n";
+    for sql in [
+        "select x from it where x + 1 > 0 and s like 'a%'",
+        "select x from it where x + 1 < 0 or s like 'a%'",
+        "select x from it where not (x + 1 < 0 or s like 'a%')",
+        "select count(*) as n from it where x + 1 > 0 and s like 'a%'",
+        "select x, count(*) as n from it where x + 1 > 0 and s like 'a%' group by x",
+    ] {
+        assert_all_fail(input, sql, "error: Type Mismatch");
+    }
+}
+
+/// `project` evaluates the SELECT list of one row in order before the next row, and a
+/// predicate used as a value keeps its error (`evalExpr`, `.logic`). Neither a predicate
+/// column of a later row nor a WHERE error of an even later row may win over an earlier
+/// column's error on an earlier row (the differential test's seed 358 had this shape).
+#[test]
+fn select_list_errors_are_reported_for_the_first_failing_row() {
+    // Row 1: `x / 2` of a string; row 2: `k >= -2` of a string; row 3 fails WHERE.
+    let input = concat!(
+        "{\"x\": \"7\", \"k\": 1, \"y\": 0}\n",
+        "{\"x\": 1, \"k\": \"b\", \"y\": -8.5}\n",
+        "{\"x\": 1, \"k\": \"b\", \"y\": null}\n",
+    );
+    for sql in [
+        "select x / 2 as c0, k >= -2 as c1 from it",
+        "select k >= -2 as c1, x / 2 as c0 from it",
+        "select x / 2 as c0, null as c1, (k >= (-2)) as c2 from it where (y <= 1.0) or (k between 7 and 8)",
+    ] {
+        assert_all_fail(input, sql, "error: Invalid Arguments");
+    }
+}
+
+/// `scanRows_prefix`: a scan with LIMIT never evaluates the rows after the ones that satisfy
+/// it, so their errors are not reported. The fixed-format batch scan evaluated its pushed-down
+/// WHERE, and the projection its SELECT list, over the whole batch, so the error of a later
+/// row failed the query that the row pipeline answers.
+#[test]
+fn limit_satisfied_before_a_failing_row_reports_no_error() {
+    // Two ELB lines: `sent_bytes` is 85, then 42355, and 42355 * 100000 overflows.
+    let lines: Vec<&str> = include_str!("../data/AWSELB.log").lines().take(2).collect();
+    let input = format!("{}\n{}\n", lines[1], lines[0]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    std::fs::write(&path, &input).unwrap();
+    let run = |sql: &str, threads: &str, stdin: bool| {
+        let table = if stdin {
+            "it:elb=stdin".to_string()
+        } else {
+            format!("it:elb={}", path.display())
+        };
+        Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &table,
+                sql,
+            ])
+            .stdin(if stdin {
+                Stdio::from(std::fs::File::open(&path).unwrap())
+            } else {
+                Stdio::null()
+            })
+            .output()
+            .unwrap()
+    };
+    for (sql, expected) in [
+        (
+            "select sent_bytes from it where sent_bytes * 100000 > 0 limit 1",
+            "[{\"sent_bytes\":85}]",
+        ),
+        (
+            "select sent_bytes * 100000 as b from it where sent_bytes > 0 limit 1",
+            "[{\"b\":8500000}]",
+        ),
+    ] {
+        for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
+            let output = run(sql, threads, stdin);
+            assert!(
+                output.status.success(),
+                "`{sql}` (threads {threads}, stdin {stdin}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected, "`{sql}`");
+        }
+        // Without the LIMIT, every pipeline reaches the second row and fails.
+        let unlimited = sql.trim_end_matches(" limit 1");
+        for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
+            let output = run(unlimited, threads, stdin);
+            assert!(!output.status.success(), "`{unlimited}` succeeded");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("32-bit integer range"));
+        }
+    }
+}

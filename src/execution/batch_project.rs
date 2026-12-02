@@ -1,5 +1,6 @@
 //! Batch projection: moves whole columns for plain column maps, and evaluates bound scalar
-//! expressions over the active rows for computed projections.
+//! expressions over the active rows for computed projections, row by row in SELECT-list order.
+//! When a row fails, the rows before it are passed on and then that row's error is raised.
 
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::*;
@@ -22,6 +23,7 @@ pub(crate) struct BatchExpressionOperator {
     scope: Variables,
     registry: Arc<FunctionRegistry>,
     output_memory: MemoryReservation,
+    failed: DeferredError,
 }
 
 impl BatchExpressionOperator {
@@ -76,6 +78,7 @@ impl BatchExpressionOperator {
             scope,
             registry,
             output_memory: MemoryReservation::default(),
+            failed: DeferredError::default(),
         }
     }
 
@@ -88,6 +91,7 @@ impl BatchExpressionOperator {
 impl BatchStream for BatchExpressionOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.output_memory.resize(0)?;
+        self.failed.raise()?;
         let Some(batch) = self.child.next_batch()? else {
             return Ok(None);
         };
@@ -132,19 +136,31 @@ impl BatchStream for BatchExpressionOperator {
             .zip(&typed)
             .map(|(source, typed)| (source.is_none() && typed.is_none()).then(|| vec![Value::Missing; batch.len]))
             .collect();
-        for row in (0..batch.len).filter(|&row| batch.selection.is_active(row, batch.len)) {
+        // The first failing row and its error; the rows before it are still passed on.
+        let mut failure = None;
+        'rows: for row in (0..batch.len).filter(|&row| batch.selection.is_active(row, batch.len)) {
             // Keep row/SELECT-list evaluation order, including overwritten
             // aliases whose expressions can still report an error.
             for (position, (expression, output)) in self.bound.iter_mut().zip(&self.output_positions).enumerate() {
                 if typed_occurrences[position] || (columns[*output].is_none() && expression.direct_column().is_some()) {
                     continue;
                 }
-                let value = expression.evaluate(&batch, row)?;
+                let value = match expression.evaluate(&batch, row) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        failure = Some((row, error));
+                        break 'rows;
+                    }
+                };
                 if let Some(column) = &mut columns[*output] {
                     column[row] = value;
                 }
             }
         }
+        let selection = match &failure {
+            Some((row, _)) => batch.selection.before(*row, batch.len),
+            None => batch.selection,
+        };
         let mut input: Vec<_> = batch.columns.into_iter().map(Some).collect();
         let output = ColumnBatch {
             columns: columns
@@ -160,13 +176,16 @@ impl BatchStream for BatchExpressionOperator {
                 })
                 .collect(),
             names: self.schema.names.clone(),
-            selection: batch.selection,
+            selection,
             len: batch.len,
         };
         if self.output_memory.is_enabled() {
             self.output_memory.resize(estimate_batch(&output))?;
         }
-        Ok(Some(output))
+        match failure {
+            Some((_, error)) => self.failed.defer(output, error.into()),
+            None => Ok(Some(output)),
+        }
     }
 
     fn schema(&self) -> &BatchSchema {
@@ -358,6 +377,51 @@ mod tests {
 
     fn field(name: &str) -> Expression {
         Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.into())]))
+    }
+
+    #[test]
+    fn failing_row_passes_the_rows_before_it_and_raises_its_error_next() {
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        // `x + 1`: rows 0 and 2 succeed, row 1 fails, and row 3 (inactive) would fail.
+        let batch = || {
+            let mut active = Bitmap::all_set(4);
+            active.unset(3);
+            ColumnBatch {
+                columns: vec![crate::execution::json_batch_scan::typed_column(vec![
+                    Value::Int(1),
+                    Value::String("a".into()),
+                    Value::Int(2),
+                    Value::String("b".into()),
+                ])],
+                names: vec!["x".into()],
+                selection: SelectionVector::Bitmap(active),
+                len: 4,
+            }
+        };
+        let plus_one = Named::Expression(
+            Expression::Function(
+                "plus".into(),
+                vec![
+                    Named::Expression(field("x"), None),
+                    Named::Expression(Expression::Constant(Value::Int(1)), None),
+                ],
+            ),
+            Some("y".into()),
+        );
+        let mut operator = expression_operator(batch(), vec![plus_one.clone()], registry.clone());
+        let output = operator.next_batch().unwrap().unwrap();
+        let rows: Vec<_> = (0..4).filter(|&row| output.selection.is_active(row, 4)).collect();
+        assert_eq!(rows, [0]);
+        assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 0), Value::Int(2));
+        // The child has no more batches: the error must not need another pull.
+        assert_eq!(operator.next_batch().err().unwrap().to_string(), "Invalid Arguments");
+
+        // An earlier SELECT-list column of the same row fails first.
+        let cast = Named::Expression(Expression::Cast(Box::new(field("x")), CastType::Int), Some("c".into()));
+        let mut operator = expression_operator(batch(), vec![cast, plus_one], registry);
+        let output = operator.next_batch().unwrap().unwrap();
+        assert!(output.selection.is_active(0, 4) && !output.selection.is_active(1, 4));
+        assert_eq!(operator.next_batch().err().unwrap().to_string(), "Type Mismatch");
     }
 
     fn float_chain(mut expression: Expression, constants: &[f32]) -> Expression {
