@@ -1,0 +1,1 @@
+select kk from i group by  havingt( a NOT IN

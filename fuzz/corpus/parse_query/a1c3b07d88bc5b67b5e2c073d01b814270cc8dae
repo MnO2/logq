@@ -1,0 +1,1 @@
+select wherekk from i1t group by  havmax(k) as Ahi, fiount(kct, falst,elst,else

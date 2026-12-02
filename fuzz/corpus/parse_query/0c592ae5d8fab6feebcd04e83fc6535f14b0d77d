@@ -1,0 +1,1 @@
+select * from a cross join b cross join it cross join i,s c

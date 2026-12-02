@@ -1,0 +1,1 @@
+SELECT e FROM i GROUP BY s.4e

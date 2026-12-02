@@ -1,0 +1,1 @@
+select i from it group by  havingt(o0[*]

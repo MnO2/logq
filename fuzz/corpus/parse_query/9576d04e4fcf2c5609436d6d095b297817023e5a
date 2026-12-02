@@ -1,0 +1,1 @@
+select wk from it group by  havingt(c like

@@ -1,0 +1,1 @@
+select w from it group by  havingrt(cast(x as bool)

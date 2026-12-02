@@ -1,0 +1,1 @@
+select s from iescapet where  (          select Value [ ]				    from             )             =      (          select Value [ ]				    from iescapet where a                     =   (          select Value [ ]				    from )  

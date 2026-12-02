@@ -1,0 +1,1 @@
+select case when flag  is missingor x is missing then 1 else case when fg or x is missing then 0 else cAsewhen flag or x  then 0 else cAsewhen flag or x is missing then 1 else caseascens 

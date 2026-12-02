@@ -1,0 +1,1 @@
+select adhsc(0.9) within group (order by  e.* asc),dhscdhsc(0.9) within group (order by  e.*.* asc)  9c

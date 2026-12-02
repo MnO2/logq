@@ -1,0 +1,1 @@
+select rkk from it group by limitgn(( select ekk from it group by )erle

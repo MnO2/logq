@@ -1,0 +1,1 @@
+Select wh from it group by  havingbnt(c() within group (order by  e.b asc)

@@ -1,0 +1,1 @@
+SELECT y FROM a LEFT JOIN b ON

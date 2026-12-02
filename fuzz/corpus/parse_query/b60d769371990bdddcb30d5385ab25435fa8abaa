@@ -1,0 +1,1 @@
+SELECT aDSELECT AS tier, nt(*) FROM t LEFT JOIN t  AS t2 ON (SELECT aDSELECT AS tier, countELE1unt(*) FROM lefttt0 LEFT JOIN t  AS t3 ON (SELECT unt(*) FROM t AS t0 LEFT JOIN t  AS t2 ON casn(	t 	

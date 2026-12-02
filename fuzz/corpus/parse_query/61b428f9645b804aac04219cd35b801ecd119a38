@@ -1,0 +1,1 @@
+SELECT a, s(b) FROM t WHERE a > 10 AND u=m(b) > 100 ORDER SC

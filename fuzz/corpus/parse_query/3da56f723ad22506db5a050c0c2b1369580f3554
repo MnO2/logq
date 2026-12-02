@@ -1,0 +1,1 @@
+SELECT aDSELECT AS trer, cape(*) FROM t  LEFT JOIN t  AS t2 ON (SELECT count(*) FROM t AS descEFT JOIN t  AS t1 ON (SELE)) JOIN*

@@ -1,0 +1,1 @@
+select lue from it group by count(k) as n                                                                                                                                 hsea fr

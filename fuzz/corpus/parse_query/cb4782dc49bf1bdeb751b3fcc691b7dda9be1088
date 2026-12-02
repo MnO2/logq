@@ -1,0 +1,1 @@
+SELECT * FROM my			except	all	SELECT * FROM bl	except	all			SELECT * FROM ly		except	all	e

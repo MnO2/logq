@@ -1,0 +1,1 @@
+SELECT tir, count(*) FROM t AS t0 LEFT JOIN t  AS t2 ON (SELECT aDSELECtier, count(*) FROM EFT JOIN t ON (SELECT aDSEL AS tier, count(*) FROM t AS t0eftT JOIN tt  AS t2 ON (SEL)))eSELECT

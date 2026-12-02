@@ -1,0 +1,1 @@
+select ik from t group by  havingt(o199[*

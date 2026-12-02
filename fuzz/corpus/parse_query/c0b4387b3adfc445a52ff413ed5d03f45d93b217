@@ -1,0 +1,1 @@
+select sd from i order by s asc,                              kasc asc,  6

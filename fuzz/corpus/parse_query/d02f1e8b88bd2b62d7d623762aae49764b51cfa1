@@ -1,0 +1,1 @@
+select k as nlue from it group by       (k) as me,       (k) as mean,         (k) asfl

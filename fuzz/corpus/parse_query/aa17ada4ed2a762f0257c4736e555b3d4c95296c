@@ -1,0 +1,1 @@
+select a,hc(9) within group (order by  e.* asc)c

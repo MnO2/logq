@@ -1,0 +1,1 @@
+select case whEn x <3 then casewhen  3 then "low" when  (casewhen x < 3 then ""

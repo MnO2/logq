@@ -1,0 +1,1 @@
+select case when x < 3 then "lo" when  (case when x < 3 then "low" when  (case when x < 3 then "low" when  case when x < 3 then " w" when x <he in (		like    rom 		

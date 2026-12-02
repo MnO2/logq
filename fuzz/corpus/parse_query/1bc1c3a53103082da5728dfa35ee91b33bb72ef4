@@ -1,0 +1,1 @@
+select s =    (         select Value [ integer]				    from iescapet where  (         select Value [ integer]				    from iesca where  (          select Value [n

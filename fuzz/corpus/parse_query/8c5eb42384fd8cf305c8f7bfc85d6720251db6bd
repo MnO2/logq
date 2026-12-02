@@ -1,0 +1,1 @@
+SELECT * FROM mytab	except	all			SELECT * FROM mtabl							except	all			SELECT * FROM mytabl			except	all	SELECT * FROM mtabl									except	all

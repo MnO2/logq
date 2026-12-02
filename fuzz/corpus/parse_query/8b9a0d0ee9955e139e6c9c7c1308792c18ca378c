@@ -1,0 +1,1 @@
+select k, sum(k) as totnn, mivalue from it group by xiotalas, count(k) as n, avg(k) as mean, min(k) as lo, max(k) as hi, first(k) as first_value, last(k) as n, avg(k) as mean, min(k) as lo, select from it gro, first( as k

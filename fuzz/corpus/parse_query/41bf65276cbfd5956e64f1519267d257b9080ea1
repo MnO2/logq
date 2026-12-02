@@ -1,0 +1,1 @@
+select s from i where a            =      (          select Value [ ]				    from iescapet where  (          select Value [ ]				    from ies   )n>=s fal

@@ -1,0 +1,1 @@
+select ses					from it group by  havingfnv(ri= it= il

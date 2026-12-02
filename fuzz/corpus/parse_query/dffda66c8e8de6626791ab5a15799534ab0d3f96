@@ -1,0 +1,1 @@
+select count(*) as n, sum() as n, sumn, sum() as n, sum()as n, ouhen,ouhen,it

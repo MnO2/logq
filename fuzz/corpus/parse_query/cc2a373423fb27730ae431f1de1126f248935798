@@ -1,0 +1,2 @@
+select x from itt group by havingnt( d
+ in 

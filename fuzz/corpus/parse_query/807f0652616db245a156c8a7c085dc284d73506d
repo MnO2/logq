@@ -1,0 +1,1 @@
+select k, sat, lastt_value from it group by xiotal, count(k) as n, avg(k) as mean, min(k) as lo, max(k) as hi, fixst(k) as first_vale, last(k) as lasl, count(k) as n, avg(k) as mean, mlasl, count(k) as n, avg(k) as mean, min(k) as lo, max(k) as hi, tfs() as first_value, lastt_in(k) as lo, max(k) as hi, first(k) as first_value, selela

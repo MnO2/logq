@@ -1,0 +1,1 @@
+select a() within group (order by x desc

@@ -1,0 +1,1 @@
+select 2 != 2 oR 1 oR 2 oR 0 oR

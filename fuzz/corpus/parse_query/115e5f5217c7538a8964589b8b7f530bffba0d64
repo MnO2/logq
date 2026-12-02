@@ -1,0 +1,1 @@
+SELECT a,t(*) FROM t1 LEFT JOIN t ON t LEFT JOIN t AS t2 ON der

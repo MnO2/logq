@@ -1,0 +1,1 @@
+select * from			ounni					right																		outer					== 4

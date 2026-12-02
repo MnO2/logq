@@ -1,0 +1,1 @@
+select wkk from i group by  havingt( dnotbetween  

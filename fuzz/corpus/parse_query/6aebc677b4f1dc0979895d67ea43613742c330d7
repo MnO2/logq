@@ -1,0 +1,1 @@
+SELECT u(anl((select x from it order by x asc limit 19       								ec  

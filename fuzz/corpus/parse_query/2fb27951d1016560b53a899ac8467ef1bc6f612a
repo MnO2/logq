@@ -1,0 +1,1 @@
+select k,d from it order by k asc                                                                                                                                 t||

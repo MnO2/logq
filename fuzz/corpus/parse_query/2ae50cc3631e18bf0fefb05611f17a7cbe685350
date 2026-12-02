@@ -1,0 +1,1 @@
+select o, nt(*) FROM elb GROUP BY elb,		b GROUP  asb

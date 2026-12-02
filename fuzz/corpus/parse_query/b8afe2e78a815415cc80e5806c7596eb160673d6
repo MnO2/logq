@@ -1,0 +1,1 @@
+SELECT aDSELECT AS tier, count(*) FROM t AS t0 LEFT JOIN t  AS t2 ON (SELECT aDSELECT AS tier, countELECT AS tier, count(*) FROM t AS descEFT JOIN t  AS t2 ON (SELECT aDSEL AS tier, count(*) FROM t AS t0 LEFT JOIN tt  AS t2 ON (SELECT aDSer, countELECT AS tier, count(*) FROM t AS descEFT JOIN t  AS t2 ON (SELECT aDSEL AS  ON (SEECT ect x < t

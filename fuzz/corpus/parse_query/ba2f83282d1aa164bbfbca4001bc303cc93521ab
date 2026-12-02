@@ -1,0 +1,1 @@
+select wherekk from it group by  havingn(( select wekk from it group by  havinn(( select wherekk from it group by where

@@ -1,0 +1,1 @@
+select 25 as scaled, (x + y) *wrled, scaled, (x + y) * 005 +wrled(x + y)  where 

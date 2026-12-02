@@ -1,0 +1,1 @@
+select k,aalue from it group by xiotal, count(k) as n, avg(k) as mean, min(k) as lo, max(k) as hi, first(k) as first_value, last(k) as lasl, count(k) as n, avg(k) as mean, mlasl, count(k) as n, avg(k) as mean, min(k) as lo, max(k) as hi, first(k) as first_value, lastt_in(k) as lo, max(k) as hi, first(k) as first_value,st( as k

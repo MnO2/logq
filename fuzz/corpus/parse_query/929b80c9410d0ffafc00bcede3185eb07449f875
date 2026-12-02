@@ -1,0 +1,1 @@
+select a,disc(0.9) within group (order bY b asc) from i group by a1, ledisc(0.9) within group (order by b asc) , rcentidisc(0.9) within group (order by b asc) foup c

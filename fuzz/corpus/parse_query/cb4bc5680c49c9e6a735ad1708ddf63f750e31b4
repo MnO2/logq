@@ -1,0 +1,1 @@
+select t(*) FROM elb GROUP BY lb9			,			b GROUP  as select x 	

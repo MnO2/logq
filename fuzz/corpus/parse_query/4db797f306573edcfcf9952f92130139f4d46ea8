@@ -1,0 +1,1 @@
+select o FROM elb GROUP BY u as a									

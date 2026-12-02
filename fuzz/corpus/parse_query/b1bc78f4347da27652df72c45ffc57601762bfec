@@ -1,0 +1,1 @@
+select s from iescapet where a               =      (         select Value [ integer]				    from iescapet where  (          select Value [not			not	ot			not		 not			not			no ]				    from ie    =      al

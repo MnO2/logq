@@ -1,0 +1,1 @@
+SELECT ebu((select x from tsc limit 1                (P

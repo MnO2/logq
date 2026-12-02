@@ -1,0 +1,1 @@
+SELECT a, unt(*) FROM t1 LEFT JOIN t ON t.i LEFT JOIN t AS t1 ON t1.ili1 LEFT JOIN t2 ON t1.i LEFT JOIN t AS t2 ON t1.ihier

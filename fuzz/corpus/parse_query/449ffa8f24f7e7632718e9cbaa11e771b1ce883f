@@ -1,0 +1,1 @@
+select wderekk from it group by  havingrnt( '96||999ts'

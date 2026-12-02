@@ -1,0 +1,2 @@
+select s in ('x',		
+s in ('x',	 s in ( 'y')

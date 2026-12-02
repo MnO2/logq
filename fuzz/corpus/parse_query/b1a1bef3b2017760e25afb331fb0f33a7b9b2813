@@ -1,0 +1,1 @@
+SELECT a<c LIKE "n"IN2

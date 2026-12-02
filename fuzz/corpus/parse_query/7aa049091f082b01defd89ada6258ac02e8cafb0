@@ -1,0 +1,8 @@
+select case when x <3 then "low" when  (casewhen x <  3 then "low" when  (casewhen x <3 then "low" when  (casewhen x <  3 then "low" when  (casewhen x <3 then "low" when  (casewhen x0<  3 then "low" when  (casewhen x <3 then "low" when  (casewhen x <  3 then "lw" when  (select x  >her
+
+
+
+
+
+
+2

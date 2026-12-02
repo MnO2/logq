@@ -1,0 +1,1 @@
+select nt(*) FROM elb GROUP BY 	4	,		 	98			,	 			9			,1 a

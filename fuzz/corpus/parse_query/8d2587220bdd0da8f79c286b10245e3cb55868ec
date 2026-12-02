@@ -1,0 +1,1 @@
+SELECT a, CASE WHEN b > 5 THEN "mid"ELSE "low" END AS tna, CASEWHEN b > 07 THEN "high" ELSE "low" END AS tna, CASE WHEN b > 5 THEN "mid" ELSE "low" END AS

@@ -1,0 +1,1 @@
+select upper(name) as u, lower(name) as l, char_l(name) as u, lwer(name) as l, nl(name)as l, l(name) as u, loer(name) as l, char_lenlower(name) as l, chaer(name) as u, lower(name) as l, ch(name) as u, lower(name) as l, nl(name) as l, l(name) as u, loer(name) as l, char_lenlower(name)r_len fzom it

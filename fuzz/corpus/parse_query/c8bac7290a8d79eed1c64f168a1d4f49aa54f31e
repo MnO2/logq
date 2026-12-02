@@ -1,0 +1,1 @@
+select k, sum(k) as total, cost(k) as firs from it group by xiotal, count(k) as n, avg(k) as mean,                                                                                                                             hi, first(k) as first, first( as k

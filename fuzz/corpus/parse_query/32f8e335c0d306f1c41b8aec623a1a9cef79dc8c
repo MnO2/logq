@@ -1,0 +1,1 @@
+SELECT aDSELE AS tier, count(*) FROM t AS t0 LEFT JOIN t  AS t2 ON (SELECT r, count(*) FROM t AS t0 LEFT JOIN t  AS t2 ON (SELECT aDSEL AS tier, count(*) FROM t AS t0 LEFT JOIN t  AS t2 ON (SELECT aDSEaDSEL AS tier, count(*) FROM t AS t0 LEFT JOIN t  AS t2 ON (SELECT aDSELECT AS tier, countELE AS JOIN tSCT (E  t AS t0 LEFT JOIN t  t x < t

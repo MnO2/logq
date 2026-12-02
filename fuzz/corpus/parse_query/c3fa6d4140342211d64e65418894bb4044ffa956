@@ -1,0 +1,1 @@
+select a from it union select ba from it union select ba from it union select b  from it union select b from it union select ba from it union select b  from it union select b  from it union se

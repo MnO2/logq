@@ -1,0 +1,1 @@
+SELECT * FROM myt				except										select s, id from it order by s asc					except								SELECT * FROM mytabl											except										select s, id from it order by s asc								except			select s, id from it order by s asc								except	select s, id from it order by s asc					excet 6

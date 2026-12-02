@@ -1,0 +1,1 @@
+select case when x <3 then "how" when  (casewhen x < (casewhen x <3 then "low" when  (casewhen x then "low" when  (casewhen x <  3 then ""

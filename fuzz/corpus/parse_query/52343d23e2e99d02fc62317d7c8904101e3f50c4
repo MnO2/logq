@@ -1,0 +1,2 @@
+select a from t group by havingn( do
+in|ge 

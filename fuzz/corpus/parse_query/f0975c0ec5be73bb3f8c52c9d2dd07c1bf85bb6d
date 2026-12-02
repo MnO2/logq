@@ -1,0 +1,1 @@
+select k from i group by k as aa        >

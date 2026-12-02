@@ -1,0 +1,1 @@
+select case when fssing  or x is missing then 5 else cAsewhen fabnolean then 0 else cAsewhen x  then 0 else cAsewhen  missing  is missing then 2 else caseasc 
