@@ -43,6 +43,7 @@
 - A predicate used as a value (a SELECT item, a CASE condition, a function argument) reports its own error, as it does in WHERE: `select x < true as r from it` fails with `Type Mismatch` instead of `Key Not Found` and the hint to check the column name.
 - Aggregate errors keep their kind and message on every pipeline: `sum(s)` over a string fails with `Invalid Type`, pointing at the aggregate call, instead of `Aggregate Error`. `StreamError::Aggregate` now carries the `AggregateError`, including cardinality and percentile errors, which were `StreamError::General` before.
 - `scripts/bench_e2e/benchmark.py` passes `-noheader` to DuckDB: DuckDB 2.0.1 prints a CSV header row in `-csv` mode, which the harness's answer validation reads as data.
+- `scripts/extract_sql_corpus.py` no longer deletes the whole fuzz seed corpus on refresh, only the `.sql` files it generated, so fuzzer-discovered seeds survive. The parser fuzz corpus gains the current test-suite queries, a keyword dictionary, and 2,196 coverage-minimized seeds from a 360-million-execution soak with no findings.
 
 ### Documentation
 
