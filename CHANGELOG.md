@@ -9,6 +9,7 @@ reading the input from stdin, in the cases below that the first-failing-row work
 ### Fixed
 
 - A failed JSONL line — malformed JSON, invalid UTF-8, or a mid-stream read error — no longer discards or outranks the complete rows before it on the batch and parallel pipelines. Those rows are passed on as a batch of their own and the line's Reader Error is raised after them, so an expression error on an earlier row wins, the rows before the failed line are written, and queries read from stdin and from files report the same error: `{"x": 1}` / `{"x": "a"}` / `{"x": }` with `where x < 2` failed with `Type Mismatch` from stdin but `Reader Error` from a file, and wrote the first row only from stdin.
+- The fixed-format scan's pushed-down WHERE folds constants before evaluation, as the row filter and the batch WHERE operator do (`eval_fold_of_ok`, `fold_hides_error`: folding never changes a successful answer and may drop the error of an operand of `AND FALSE` / `OR TRUE`). `select sent_bytes from it where sent_bytes * 1000000000000000 > 0 and 2 < 1` returned no rows from stdin but failed with the overflow of the never-needed operand from an ELB file; both now return no rows through the one folding path.
 
 ## Unreleased — Columnar parallel full ORDER BY, spill to disk, windowed reads and parallel output (2026-12-04)
 

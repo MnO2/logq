@@ -108,6 +108,11 @@ impl BatchScanOperator {
                 .map(|&i| datatype_to_column_type(&schema.field_type(i)))
                 .collect(),
         };
+        // The row filter and the batch WHERE operator fold constants before evaluation
+        // (`eval_fold_of_ok`, `fold_hides_error`), so a pushed-down WHERE folds the same
+        // way: queries read from files and from stdin take one folding path.
+        let pushed_predicate =
+            pushed_predicate.map(|(formula, variables, registry)| (formula.fold_constants(), variables, registry));
         Self {
             reader,
             schema,

@@ -746,3 +746,70 @@ fn join_left_alias_survives_colliding_right_field_name() {
         );
     }
 }
+
+/// `eval_fold_of_ok`, `fold_hides_error`: both pipelines fold constants before evaluation, so
+/// `AND FALSE` rejects every row and `OR TRUE` accepts every row without evaluating the other
+/// operand or its error. The fixed-format scan's pushed-down WHERE did not fold, so queries
+/// read from an ELB file failed with the operand's error where stdin returned no rows.
+#[test]
+fn the_pushed_down_where_folds_constants_like_the_row_filter() {
+    // `sent_bytes` is 42355, then 85, and 42355 * 1000000000000000 overflows Int64.
+    let lines: Vec<&str> = include_str!("../data/AWSELB.log").lines().take(2).collect();
+    let input = format!("{}\n{}\n", lines[0], lines[1]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    std::fs::write(&path, &input).unwrap();
+    let run = |sql: &str, threads: &str, stdin: bool| {
+        let table = if stdin {
+            "it:elb=stdin".to_string()
+        } else {
+            format!("it:elb={}", path.display())
+        };
+        Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &table,
+                sql,
+            ])
+            .stdin(if stdin {
+                Stdio::from(std::fs::File::open(&path).unwrap())
+            } else {
+                Stdio::null()
+            })
+            .output()
+            .unwrap()
+    };
+    for (sql, expected) in [
+        (
+            "select sent_bytes from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+            "[]",
+        ),
+        (
+            "select count(*) as n from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+            "[{\"n\":0}]",
+        ),
+        (
+            "select sent_bytes from it where 2 > 1 or sent_bytes * 1000000000000000 > 0",
+            "[{\"sent_bytes\":42355},{\"sent_bytes\":85}]",
+        ),
+    ] {
+        for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
+            let output = run(sql, threads, stdin);
+            assert!(
+                output.status.success(),
+                "`{sql}` (threads {threads}, stdin {stdin}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "`{sql}` (threads {threads}, stdin {stdin})"
+            );
+        }
+    }
+}
