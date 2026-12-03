@@ -791,8 +791,9 @@ mod tests {
             .err()
             .unwrap()
         }
-        // A partial scanner batch must still surface its terminal read error
-        // before SUM; a complete batch can execute SUM before that read.
+        // The rows before a late CRC/read error are a batch of their own, so
+        // SUM reaches the first row's invalid input before the decoder's error
+        // at every batch fill level, as the row pipeline does.
         for rows in [
             1,
             crate::execution::batch::BATCH_SIZE - 1,
@@ -803,14 +804,7 @@ mod tests {
             let footer = bytes.len() - 8;
             bytes[footer] ^= 1;
             let expected = sequential_error(flate2::read::MultiGzDecoder::new(io::Cursor::new(bytes.clone())));
-            assert_eq!(
-                expected,
-                if rows < crate::execution::batch::BATCH_SIZE {
-                    StreamError::Reader
-                } else {
-                    StreamError::Aggregate(AggregateError::InvalidType)
-                }
-            );
+            assert_eq!(expected, StreamError::Aggregate(AggregateError::InvalidType));
             let actual = completes_with_released_memory(
                 flate2::read::MultiGzDecoder::new(io::Cursor::new(bytes)),
                 config(4, 64 * 1024),

@@ -1,5 +1,15 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — File and stdin input report the same errors (2026-12-05)
+
+A query reading a file now fails with the same error, after the same rows, as the same query
+reading the input from stdin, in the cases below that the first-failing-row work of
+2026-11-30 left open.
+
+### Fixed
+
+- A failed JSONL line — malformed JSON, invalid UTF-8, or a mid-stream read error — no longer discards or outranks the complete rows before it on the batch and parallel pipelines. Those rows are passed on as a batch of their own and the line's Reader Error is raised after them, so an expression error on an earlier row wins, the rows before the failed line are written, and queries read from stdin and from files report the same error: `{"x": 1}` / `{"x": "a"}` / `{"x": }` with `where x < 2` failed with `Type Mismatch` from stdin but `Reader Error` from a file, and wrote the first row only from stdin.
+
 ## Unreleased — Columnar parallel full ORDER BY, spill to disk, windowed reads and parallel output (2026-12-04)
 
 Measurements, method and the review of the proposal that prompted this work:

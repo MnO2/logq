@@ -464,6 +464,46 @@ fn rows_before_the_failing_row_are_written_on_every_pipeline() {
     }
 }
 
+/// `scanRows` reads and evaluates each row completely before the next line is parsed, so a
+/// malformed later line is never seen when an earlier row's expression already fails, and the
+/// rows before a malformed line are evaluated and written. The batch reader parsed the whole
+/// batch before evaluation, so a later line's Reader Error won over an earlier row's
+/// expression error and discarded the parsed rows; queries read from stdin and from files
+/// reported different errors.
+#[test]
+fn a_malformed_line_does_not_hide_an_earlier_rows_error() {
+    // Row 2 fails `x < 2` before line 3 is parsed.
+    let input = "{\"x\": 1}\n{\"x\": \"a\"}\n{\"x\": }\n";
+    for (threads, row, name) in PIPELINES {
+        let output = query(input, "select x from it where x < 2", threads, row);
+        assert!(!output.status.success(), "{name}: unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error: Type Mismatch"), "{name}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[{\"x\":1}", "{name}");
+    }
+    // A malformed line before the failing row keeps its Reader Error, after the rows before it.
+    for (input, sql, written) in [
+        (
+            "{\"x\": 1}\n{\"x\": }\n{\"x\": \"a\"}\n",
+            "select x from it where x < 2",
+            "[{\"x\":1}",
+        ),
+        ("{\"x\": 1}\n{\"x\": }\n", "select x from it", "[{\"x\":1}"),
+    ] {
+        for (threads, row, name) in PIPELINES {
+            let output = query(input, sql, threads, row);
+            assert!(!output.status.success(), "{name}: `{sql}` unexpectedly succeeded");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("error: Reader Error"), "{name}: `{sql}`: {stderr}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                written,
+                "{name}: `{sql}`"
+            );
+        }
+    }
+}
+
 /// `aggregate` evaluates all aggregate arguments of a row and then steps its accumulators,
 /// before it reads the next row. The planner computes the arguments in a projection below the
 /// grouping, and the batch and parallel pipelines ran that projection over a whole batch
