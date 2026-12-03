@@ -38,6 +38,15 @@ impl SelectionVector {
             SelectionVector::Bitmap(bm) => bm.is_set(idx),
         }
     }
+
+    /// The active rows before row `end`.
+    pub fn before(&self, end: usize, total: usize) -> SelectionVector {
+        let mut bitmap = self.to_bitmap(total);
+        for row in end..total {
+            bitmap.unset(row);
+        }
+        SelectionVector::Bitmap(bitmap)
+    }
 }
 
 #[cfg(test)]

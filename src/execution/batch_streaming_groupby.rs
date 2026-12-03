@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use crate::common::types::{Value, Variables};
-use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
+use crate::execution::batch::{
+    BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnType, DeferredError, TypedColumn,
+};
 use crate::execution::batch_groupby::BatchGroupByOperator;
 use crate::execution::memory::MemoryTracker;
 use crate::execution::types::{ExpressionError, NamedAggregate, StreamError, StreamResult};
@@ -41,6 +43,7 @@ impl BatchStreamingGroupByOperator {
             compiled: None,
             schema,
             variables: variables.clone(),
+            failed: DeferredError::default(),
         };
         Self {
             grouped: BatchGroupByOperator::new(
@@ -84,7 +87,8 @@ impl BatchStream for BatchStreamingGroupByOperator {
 
 /// Preserve the source columns for aggregate extraction, appending the computed
 /// bucket as the last column so an alias shadows an existing source name just
-/// as the row projection's map insertion does.
+/// as the row projection's map insertion does. A row whose bucket fails ends the
+/// batch: the rows before it are grouped first, then its error is raised.
 struct TimeBucketProjection {
     input: Box<dyn BatchStream>,
     timestamp_column: String,
@@ -93,6 +97,7 @@ struct TimeBucketProjection {
     compiled: Option<CompiledTimeBucket>,
     schema: BatchSchema,
     variables: Variables,
+    failed: DeferredError,
 }
 
 impl TimeBucketProjection {
@@ -115,6 +120,7 @@ impl TimeBucketProjection {
 
 impl BatchStream for TimeBucketProjection {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        self.failed.raise()?;
         let Some(mut batch) = self.input.next_batch()? else {
             return Ok(None);
         };
@@ -122,8 +128,9 @@ impl BatchStream for TimeBucketProjection {
         let mut data = Vec::with_capacity(batch.len);
         let mut null = Bitmap::all_set(batch.len);
         let mut missing = Bitmap::all_set(batch.len);
+        let mut failure = None;
         for row in 0..batch.len {
-            if !batch.selection.is_active(row, batch.len) {
+            if failure.is_some() || !batch.selection.is_active(row, batch.len) {
                 data.push(Value::Missing);
                 missing.unset(row);
                 continue;
@@ -136,7 +143,15 @@ impl BatchStream for TimeBucketProjection {
                     .cloned()
                     .unwrap_or(Value::Missing),
             };
-            let bucket = self.bucket(&value)?;
+            let bucket = match self.bucket(&value) {
+                Ok(bucket) => bucket,
+                Err(error) => {
+                    failure = Some((row, error));
+                    data.push(Value::Missing);
+                    missing.unset(row);
+                    continue;
+                }
+            };
             match bucket {
                 Value::Null => null.unset(row),
                 Value::Missing => missing.unset(row),
@@ -146,7 +161,13 @@ impl BatchStream for TimeBucketProjection {
         }
         batch.columns.push(TypedColumn::Mixed { data, null, missing });
         batch.names.push(self.alias.clone());
-        Ok(Some(batch))
+        match failure {
+            Some((row, error)) => {
+                batch.selection = batch.selection.before(row, batch.len);
+                self.failed.defer(batch, error)
+            }
+            None => Ok(Some(batch)),
+        }
     }
     fn schema(&self) -> &BatchSchema {
         &self.schema
@@ -408,6 +429,59 @@ mod tests {
             &self.schema
         }
         fn close(&self) {}
+    }
+
+    #[test]
+    fn rows_before_a_failing_bucket_are_grouped_before_its_error() {
+        use crate::execution::types::SumAggregate;
+        use crate::syntax::ast::{PathExpr, PathSegment};
+        let timestamp = Value::DateTime(chrono::DateTime::parse_from_rfc3339("2026-04-07T10:01:00Z").unwrap());
+        // Row 1 adds a Boolean to SUM; row 2's timestamp is a string, so its bucket fails.
+        let operator = |bytes: Vec<Value>| {
+            let schema = BatchSchema {
+                names: vec!["timestamp".into(), "bytes".into()],
+                types: vec![ColumnType::Mixed, ColumnType::Mixed],
+            };
+            let batch = ColumnBatch {
+                columns: vec![
+                    build_mixed_column(vec![timestamp.clone(), timestamp.clone(), Value::String("bad".into())]),
+                    build_mixed_column(bytes),
+                ],
+                names: schema.names.clone(),
+                selection: SelectionVector::All,
+                len: 3,
+            };
+            BatchStreamingGroupByOperator::new(
+                Box::new(MultiBatchStream {
+                    batches: VecDeque::from([batch]),
+                    schema,
+                }),
+                "timestamp".into(),
+                "5 minutes".into(),
+                "bucket".into(),
+                vec![NamedAggregate::new(
+                    Aggregate::Sum(
+                        SumAggregate::new(),
+                        Named::Expression(
+                            Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("bytes".into())])),
+                            None,
+                        ),
+                    ),
+                    Some("total".into()),
+                )],
+                LinkedHashMap::new(),
+                Arc::new(crate::functions::register_all().unwrap()),
+            )
+        };
+        let error = |bytes| operator(bytes).next_batch().err().unwrap().to_string();
+        assert_eq!(
+            error(vec![Value::Int(1), Value::Boolean(true), Value::Int(3)]),
+            "Invalid Type"
+        );
+        assert_eq!(
+            error(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+            "Invalid Arguments"
+        );
     }
 
     #[test]

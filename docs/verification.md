@@ -277,7 +277,9 @@ checks how the parser groups operators: `x + 1 is null`, `x between y - 1 and 2`
 **Comparison**: the same rows in the same order where SQL defines the order (scans in input
 order, any ORDER BY, which must be stable, and LIMIT after it) or logq does (DISTINCT keeps
 the first occurrence of each row in input order on every pipeline); the same multiset where
-neither does (GROUP BY without ORDER BY); and an error exactly when the model reports one.
+neither does (GROUP BY without ORDER BY); and, when the model reports an error, an error of the
+same kind on every pipeline (`error_kind` maps the CLI's message to the model's name). When
+several rows fail, that is the error of the first failing row in input order.
 JSON output cannot distinguish NULL from MISSING, renders NaN and infinities as `null`, and
 prints an integral float without a fraction, so values are compared accordingly (an integer
 exactly, a float by its f32 bit pattern).
@@ -286,8 +288,9 @@ exactly, a float by its f32 bit pattern).
 DISTINCT queries over mostly plain columns — the shape the parallel pipeline groups in its
 scan workers — and 4 `ORDER BY … LIMIT` queries, which also run at two and eight threads);
 CI and `scripts/verify.sh` run 400 tables. Larger runs found no divergence: 600 tables with
-the DISTINCT queries (21,600 pipeline runs) and 2,000 tables with the precedence-exercising
-generator (24,000 queries, 72,000 pipeline runs).
+the DISTINCT queries (21,600 pipeline runs), 2,000 tables with the precedence-exercising
+generator (24,000 queries, 72,000 pipeline runs), and 2,000 tables with error kinds compared
+(40,000 queries, 136,000 pipeline runs).
 
 **Does it detect bugs?** Each of the defects of section 6 that is visible in query results and
 deterministic was re-introduced on its own, and the differential test (200 tables) reported it:
@@ -300,9 +303,13 @@ deterministic was re-introduced on its own, and the differential test (200 table
 | Row-path `ORDER BY … LIMIT 0` reads the input | 40 |
 | `IS`, `LIKE`, `IN`, `BETWEEN` bind to the operand before them | 357 |
 | A doubled quote ends a string literal | 96 |
+| Batch and parallel stages raise a later row's error | 70 |
 
 Grouping the comparisons and IS, LIKE, IN and BETWEEN on one level instead, as
 partiql-lang-kotlin does, gives 9 divergences, so the test also pins the grouping logq keeps.
+Each half of finding 13's fix is needed: batch stages that drop the rows before the failing
+row give 55 divergences, and a WHERE that raises the bitmap evaluator's error without the rows
+before it gives 59.
 
 Finding 11 is not in the table: its hash order was random, so a single run reported it only
 by chance, and repeated runs found it.
@@ -369,8 +376,27 @@ that runs on all three pipelines and names the theorem it checks.
     in SQL and PartiQL, a quote inside a literal is now written twice (`'it''s'`, and
     `"say ""hi"""` in logq's double-quoted literals), and a backslash stays an ordinary
     character, so no query that parsed before changes meaning.
+13. **The batch and parallel pipelines reported the error of a later row.** The model and the
+    row pipeline take the rows in input order and fail with the first failing row's error
+    (`scanRows`, `aggregate`): WHERE, then the SELECT list or the aggregate arguments, then the
+    accumulator steps of that row. The batch and parallel pipelines ran each stage over a whole
+    batch before the next stage saw any of its rows: WHERE before the projection, and the
+    projection that computes the aggregate arguments before the accumulators. The bitmap WHERE
+    evaluator also evaluates one operand over the whole batch before the next; `evalB_spec`
+    proves that it fails exactly when some row fails, not which row's error it raises. So in
+    `select sum(x) as a0, sum(b) as a1 from it where not (x < 8)`, a type mismatch in WHERE on
+    a later row won over the SUM of a Boolean on an earlier one, and `p and q` reported `p`'s
+    error on row 2 instead of `q`'s on row 1. Comparing error kinds found 138 such runs in 400
+    tables, all on the batch and parallel pipelines. A failing batch stage (the WHERE operator,
+    the fixed-format scan's pushed-down WHERE, the projection, and the time-bucket keys of the
+    streaming GROUP BY) now finds its first failing row, re-evaluating a WHERE row by row on
+    that error path only. It passes on the rows before that row and raises the error on the
+    next pull, so later stages can still fail on those rows first, and a LIMIT they satisfy
+    never sees the error (`scanRows_prefix`). For example,
+    `select sent_bytes from it where sent_bytes * 100000 > 0 limit 1` over an ELB file used to
+    fail on its second row although the first one matches.
 
-Findings 4–12 came from the differential test: its first version worked around 10 and 12 with
+Findings 4–13 came from the differential test: its first version worked around 10 and 12 with
 parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
 from writing the model and its proofs. The proof work also confirmed several things the code
 does right, for example that the prefix sort's bit tricks are exact (`compare_encodeKey`), that
@@ -389,13 +415,6 @@ deliberate or need a product decision:
   conjuncts (`reorder_and_conjuncts`) that the planner does not use. Any reordering changes
   which errors a query reports (`filterConjOld_order_matters`), so enabling it needs either
   conjuncts that cannot fail or a decision that error reporting may depend on the plan.
-* **Which row's error batch and parallel report.** The row pipeline reports the first
-  failing row's error. The batch and parallel pipelines evaluate whole batches and tasks, so
-  they may surface the error of a different row of the input. The differential test therefore
-  requires the row pipeline to match the model's error kind exactly, and for batch and
-  parallel it also accepts a kind the model gives another row of the same table on its own;
-  it prints how many runs used that tolerance. Reporting the first failing row's error on
-  every pipeline is open.
 * **Equality distinguishes Int from Float** (`1 = 1.0` is false) while ordered comparisons are
   numeric. This is documented behaviour; `BETWEEN 1.0 AND 1.0` therefore accepts `1` although
   `= 1.0` does not.

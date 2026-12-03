@@ -178,6 +178,15 @@ on the rows the row evaluator would. Both fold constant comparisons first. The L
 model proves these evaluators equal, including which rows raise errors
 ([verification](verification.md)).
 
+When several rows fail, every pipeline reports the error of the first failing row in
+input order, as the row pipeline does by processing each row completely before the
+next. The bitmap evaluator alone does not determine that row, because it evaluates one
+operand over the whole batch before the next, so on its error path the batch WHERE is
+evaluated again row by row up to the first failing row. A batch stage that fails on a
+row (WHERE, a pushed-down WHERE, a computed projection, time-bucket keys) passes on the
+rows before it and raises the error on the next pull. Later stages can still fail on
+those rows first, and a LIMIT they satisfy never sees the error.
+
 ### Parallel Scanning and Aggregation
 
 `--threads 0` uses `available_parallelism`; `1` selects sequential execution.
