@@ -3177,6 +3177,218 @@ pub(crate) enum AccumulatorKind {
 
 /// Per-group accumulator state (one per aggregate in the SELECT).
 ///
+/// Comparable value families of `value_less_than` (matching `ValueFamily` in
+/// `lean/Logq/Value.lean`, extended with `DateTime` and non-comparable `Other`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValueFamily {
+    Number = 0,
+    String = 1,
+    Boolean = 2,
+    DateTime = 3,
+    Other = 4,
+}
+
+impl ValueFamily {
+    #[inline]
+    pub(crate) fn of(v: &Value) -> Self {
+        match v {
+            Value::Int(_) | Value::Float(_) => Self::Number,
+            Value::String(_) => Self::String,
+            Value::Boolean(_) => Self::Boolean,
+            Value::DateTime(_) => Self::DateTime,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FamilyExtremum {
+    first: ValueFamily,
+    slots: [Option<Value>; 5],
+}
+
+/// Family-partitioned partial state for parallel `MIN` / `MAX`
+/// (verified in `lean/Logq/Aggregate.lean`: `ExtremumState.merge_step`,
+/// `ExtremumState.finalize_fold_eq_seq`).
+///
+/// Homogeneous inputs remain inline in `Single(Value)` with zero heap allocation
+/// and keep `size_of::<AccumulatorState>() <= 40`. Only a group that observes values
+/// from multiple type families promotes to `Multi(Box<FamilyExtremum>)`.
+#[derive(Debug, Clone)]
+pub(crate) enum ExtremumState {
+    Empty,
+    Single(Value),
+    Multi(Box<FamilyExtremum>),
+}
+
+impl ExtremumState {
+    #[inline]
+    fn is_strictly_better(candidate: &Value, current: &Value, is_max: bool) -> bool {
+        if is_max {
+            value_less_than(current, candidate)
+        } else {
+            value_less_than(candidate, current)
+        }
+    }
+
+    #[inline]
+    fn update_slot(slot: &mut Option<Value>, val: &Value, is_max: bool) {
+        match slot {
+            None => *slot = Some(val.clone()),
+            Some(cur) => {
+                if Self::is_strictly_better(val, cur, is_max) {
+                    *cur = val.clone();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_slot_owned(earlier: &mut Option<Value>, later: Value, is_max: bool) {
+        match earlier {
+            None => *earlier = Some(later),
+            Some(cur) => {
+                if Self::is_strictly_better(&later, cur, is_max) {
+                    *cur = later;
+                }
+            }
+        }
+    }
+
+    /// Accumulate one non-absent (`val != Null && val != Missing`) value.
+    pub(crate) fn accumulate(&mut self, val: &Value, is_max: bool) {
+        match self {
+            Self::Empty => *self = Self::Single(val.clone()),
+            Self::Single(cur) => {
+                let cur_fam = ValueFamily::of(cur);
+                let val_fam = ValueFamily::of(val);
+                if cur_fam == val_fam {
+                    if Self::is_strictly_better(val, cur, is_max) {
+                        *cur = val.clone();
+                    }
+                } else {
+                    let prev = std::mem::replace(cur, Value::Missing);
+                    let mut slots: [Option<Value>; 5] = std::array::from_fn(|_| None);
+                    slots[cur_fam.idx()] = Some(prev);
+                    slots[val_fam.idx()] = Some(val.clone());
+                    *self = Self::Multi(Box::new(FamilyExtremum { first: cur_fam, slots }));
+                }
+            }
+            Self::Multi(multi) => {
+                let idx = ValueFamily::of(val).idx();
+                Self::update_slot(&mut multi.slots[idx], val, is_max);
+            }
+        }
+    }
+
+    /// Typed fast path for `Int32` columns.
+    #[inline]
+    pub(crate) fn accumulate_i32(&mut self, v: i32, is_max: bool) {
+        match self {
+            Self::Empty => *self = Self::Single(Value::Int(v)),
+            Self::Single(Value::Int(cur)) => {
+                if (is_max && *cur < v) || (!is_max && v < *cur) {
+                    *cur = v;
+                }
+            }
+            _ => self.accumulate(&Value::Int(v), is_max),
+        }
+    }
+
+    /// Typed fast path for `Float32` columns.
+    #[inline]
+    pub(crate) fn accumulate_f32(&mut self, v: f32, is_max: bool) {
+        let f = OrderedFloat(v);
+        match self {
+            Self::Empty => *self = Self::Single(Value::Float(f)),
+            Self::Single(Value::Float(cur)) => {
+                if (is_max && *cur < f) || (!is_max && f < *cur) {
+                    *cur = f;
+                }
+            }
+            _ => self.accumulate(&Value::Float(f), is_max),
+        }
+    }
+
+    /// Merge a later chunk's state (`other`) into this earlier chunk's state (`self`).
+    pub(crate) fn merge_from(&mut self, other: Self, is_max: bool) {
+        match other {
+            Self::Empty => {}
+            Self::Single(b) => match self {
+                Self::Empty => *self = Self::Single(b),
+                Self::Single(a) => {
+                    let fa = ValueFamily::of(a);
+                    let fb = ValueFamily::of(&b);
+                    if fa == fb {
+                        if Self::is_strictly_better(&b, a, is_max) {
+                            *a = b;
+                        }
+                    } else {
+                        let prev = std::mem::replace(a, Value::Missing);
+                        let mut slots: [Option<Value>; 5] = std::array::from_fn(|_| None);
+                        slots[fa.idx()] = Some(prev);
+                        slots[fb.idx()] = Some(b);
+                        *self = Self::Multi(Box::new(FamilyExtremum { first: fa, slots }));
+                    }
+                }
+                Self::Multi(ma) => {
+                    let idx = ValueFamily::of(&b).idx();
+                    Self::merge_slot_owned(&mut ma.slots[idx], b, is_max);
+                }
+            },
+            Self::Multi(mut mb) => match std::mem::replace(self, Self::Empty) {
+                Self::Empty => *self = Self::Multi(mb),
+                Self::Single(a) => {
+                    let fa = ValueFamily::of(&a);
+                    let slot = &mut mb.slots[fa.idx()];
+                    match slot {
+                        None => *slot = Some(a),
+                        Some(b) => {
+                            if !Self::is_strictly_better(b, &a, is_max) {
+                                *b = a;
+                            }
+                        }
+                    }
+                    mb.first = fa;
+                    *self = Self::Multi(mb);
+                }
+                Self::Multi(mut ma) => {
+                    for (slot_a, slot_b) in ma.slots.iter_mut().zip(mb.slots) {
+                        if let Some(b) = slot_b {
+                            Self::merge_slot_owned(slot_a, b, is_max);
+                        }
+                    }
+                    *self = Self::Multi(ma);
+                }
+            },
+        }
+    }
+
+    pub(crate) fn finalize(&self) -> Value {
+        match self {
+            Self::Empty => Value::Null,
+            Self::Single(v) => v.clone(),
+            Self::Multi(multi) => multi.slots[multi.first.idx()].clone().unwrap_or(Value::Null),
+        }
+    }
+
+    pub(crate) fn estimated_payload_bytes(&self) -> usize {
+        use crate::execution::memory::estimate_value;
+        match self {
+            Self::Empty => 0,
+            Self::Single(v) => estimate_value(v),
+            Self::Multi(multi) => {
+                std::mem::size_of::<FamilyExtremum>() + multi.slots.iter().flatten().map(estimate_value).sum::<usize>()
+            }
+        }
+    }
+}
+
 /// Derives `Debug` and `Clone` only.
 /// Does NOT derive `PartialEq` or `Eq` because:
 ///   - `HyperLogLog` (pdatastructs) does not implement `PartialEq`
@@ -3190,8 +3402,8 @@ pub(crate) enum AccumulatorState {
         sum: OrderedFloat<f64>,
         count: i64,
     },
-    Min(Option<Value>),
-    Max(Option<Value>),
+    Min(ExtremumState),
+    Max(ExtremumState),
     First(Option<Value>),
     Last(Option<Value>),
     GroupAs(Vec<Value>),
@@ -3225,8 +3437,8 @@ impl AccumulatorState {
                 sum: OrderedFloat(0.0),
                 count: 0,
             },
-            AccumulatorKind::Min => AccumulatorState::Min(None),
-            AccumulatorKind::Max => AccumulatorState::Max(None),
+            AccumulatorKind::Min => AccumulatorState::Min(ExtremumState::Empty),
+            AccumulatorKind::Max => AccumulatorState::Max(ExtremumState::Empty),
             AccumulatorKind::First => AccumulatorState::First(None),
             AccumulatorKind::Last => AccumulatorState::Last(None),
             AccumulatorKind::GroupAs => AccumulatorState::GroupAs(Vec::new()),
@@ -3297,26 +3509,12 @@ impl AccumulatorState {
                 *sum += fval;
                 *count += 1;
             }
-            AccumulatorState::Min(current) => match current {
-                None => {
-                    *current = Some(val.clone());
-                }
-                Some(cur) => {
-                    if value_less_than(val, cur) {
-                        *current = Some(val.clone());
-                    }
-                }
-            },
-            AccumulatorState::Max(current) => match current {
-                None => {
-                    *current = Some(val.clone());
-                }
-                Some(cur) => {
-                    if value_less_than(cur, val) {
-                        *current = Some(val.clone());
-                    }
-                }
-            },
+            AccumulatorState::Min(ext) => {
+                ext.accumulate(val, false);
+            }
+            AccumulatorState::Max(ext) => {
+                ext.accumulate(val, true);
+            }
             AccumulatorState::First(slot) => {
                 if slot.is_none() {
                     *slot = Some(val.clone());
@@ -3389,10 +3587,8 @@ impl AccumulatorState {
                 }
                 Ok(Value::Float(OrderedFloat((sum.into_inner() / *count as f64) as f32)))
             }
-            AccumulatorState::Min(v)
-            | AccumulatorState::Max(v)
-            | AccumulatorState::First(v)
-            | AccumulatorState::Last(v) => Ok(v.clone().unwrap_or(Value::Null)),
+            AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => Ok(ext.finalize()),
+            AccumulatorState::First(v) | AccumulatorState::Last(v) => Ok(v.clone().unwrap_or(Value::Null)),
             AccumulatorState::GroupAs(vals) => Ok(Value::Array(vals.clone())),
             AccumulatorState::ApproxCountDistinct(hll) => cardinality_value(hll.count()),
             AccumulatorState::PercentileDisc {
@@ -3469,25 +3665,15 @@ impl AccumulatorState {
                 *a_count += b_count;
             }
             (AccumulatorState::Min(a), AccumulatorState::Min(b)) => {
-                if let Some(b_val) = b {
-                    match a {
-                        Some(a_val) if value_less_than(b_val, a_val) => *a = Some(b_val.clone()),
-                        None => *a = Some(b_val.clone()),
-                        _ => {}
-                    }
-                }
+                a.merge_from(b.clone(), false);
             }
             (AccumulatorState::Max(a), AccumulatorState::Max(b)) => {
-                if let Some(b_val) = b {
-                    match a {
-                        Some(a_val) if value_less_than(a_val, b_val) => *a = Some(b_val.clone()),
-                        None => *a = Some(b_val.clone()),
-                        _ => {}
-                    }
-                }
+                a.merge_from(b.clone(), true);
             }
-            (AccumulatorState::First(_), AccumulatorState::First(_)) => {
-                // Keep self (earlier chunk) — no-op
+            (AccumulatorState::First(a), AccumulatorState::First(b)) => {
+                if a.is_none() {
+                    *a = b.clone();
+                }
             }
             (AccumulatorState::Last(a), AccumulatorState::Last(b)) => {
                 if b.is_some() {
@@ -5630,8 +5816,8 @@ mod accumulator_tests {
     fn test_accumulator_state_new_min_max() {
         let min = AccumulatorState::new(&AccumulatorKind::Min);
         let max = AccumulatorState::new(&AccumulatorKind::Max);
-        assert!(matches!(min, AccumulatorState::Min(None)));
-        assert!(matches!(max, AccumulatorState::Max(None)));
+        assert!(matches!(min, AccumulatorState::Min(ExtremumState::Empty)));
+        assert!(matches!(max, AccumulatorState::Max(ExtremumState::Empty)));
     }
 
     #[test]
@@ -5728,8 +5914,8 @@ mod accumulator_tests {
         state.accumulate(&Value::Int(2)).unwrap();
         state.accumulate(&Value::Int(8)).unwrap();
         match &state {
-            AccumulatorState::Min(Some(Value::Int(2))) => {}
-            _ => panic!("expected Min(Some(Int(2)))"),
+            AccumulatorState::Min(ExtremumState::Single(Value::Int(2))) => {}
+            _ => panic!("expected Min(Single(Int(2)))"),
         }
     }
 
@@ -5740,8 +5926,8 @@ mod accumulator_tests {
         state.accumulate(&Value::Int(8)).unwrap();
         state.accumulate(&Value::Int(2)).unwrap();
         match &state {
-            AccumulatorState::Max(Some(Value::Int(8))) => {}
-            _ => panic!("expected Max(Some(Int(8)))"),
+            AccumulatorState::Max(ExtremumState::Single(Value::Int(8))) => {}
+            _ => panic!("expected Max(Single(Int(8)))"),
         }
     }
 
@@ -6008,18 +6194,61 @@ mod accumulator_tests {
 
     #[test]
     fn test_accumulator_merge_min() {
-        let mut a = AccumulatorState::Min(Some(Value::Int(5)));
-        let b = AccumulatorState::Min(Some(Value::Int(3)));
+        let mut a = AccumulatorState::Min(ExtremumState::Single(Value::Int(5)));
+        let b = AccumulatorState::Min(ExtremumState::Single(Value::Int(3)));
         a.merge(&b);
         assert_eq!(a.finalize().unwrap(), Value::Int(3));
     }
 
     #[test]
     fn test_accumulator_merge_max() {
-        let mut a = AccumulatorState::Max(Some(Value::Int(5)));
-        let b = AccumulatorState::Max(Some(Value::Int(8)));
+        let mut a = AccumulatorState::Max(ExtremumState::Single(Value::Int(5)));
+        let b = AccumulatorState::Max(ExtremumState::Single(Value::Int(8)));
         a.merge(&b);
         assert_eq!(a.finalize().unwrap(), Value::Int(8));
+    }
+
+    #[test]
+    fn test_accumulator_merge_heterogeneous_min_max_and_size() {
+        // Guard high-cardinality GROUP BY memory footprint.
+        assert!(
+            std::mem::size_of::<AccumulatorState>() <= 40,
+            "AccumulatorState grew to {} bytes",
+            std::mem::size_of::<AccumulatorState>()
+        );
+        // Exact Lean counterexample `minMerge_not_sequential`: [3] ++ ["s", 1] -> 1.
+        let mut a = AccumulatorState::new(&AccumulatorKind::Min);
+        a.accumulate(&Value::Int(3)).unwrap();
+        let mut b = AccumulatorState::new(&AccumulatorKind::Min);
+        b.accumulate(&Value::String("s".into())).unwrap();
+        b.accumulate(&Value::Int(1)).unwrap();
+        a.merge(&b);
+        assert_eq!(a.finalize().unwrap(), Value::Int(1));
+
+        // Reverse family order: ["z", 5] ++ [1, "a"] -> "a".
+        let mut c = AccumulatorState::new(&AccumulatorKind::Min);
+        c.accumulate(&Value::String("z".into())).unwrap();
+        c.accumulate(&Value::Int(5)).unwrap();
+        let mut d = AccumulatorState::new(&AccumulatorKind::Min);
+        d.accumulate(&Value::Int(1)).unwrap();
+        d.accumulate(&Value::String("a".into())).unwrap();
+        c.merge(&d);
+        assert_eq!(c.finalize().unwrap(), Value::String("a".into()));
+
+        // Tie preservation across Int(1) vs Float(1.0): earlier chunk wins!
+        let mut t1 = AccumulatorState::new(&AccumulatorKind::Min);
+        t1.accumulate(&Value::Int(1)).unwrap();
+        let mut t2 = AccumulatorState::new(&AccumulatorKind::Min);
+        t2.accumulate(&Value::String("x".into())).unwrap();
+        t2.accumulate(&Value::Float(OrderedFloat(1.0))).unwrap();
+        t1.merge(&t2);
+        assert_eq!(t1.finalize().unwrap(), Value::Int(1));
+
+        // First with None left and Some right.
+        let mut f1 = AccumulatorState::new(&AccumulatorKind::First);
+        let f2 = AccumulatorState::First(Some(Value::Null));
+        f1.merge(&f2);
+        assert_eq!(f1.finalize().unwrap(), Value::Null);
     }
 
     #[test]

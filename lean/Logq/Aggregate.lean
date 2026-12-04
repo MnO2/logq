@@ -402,8 +402,9 @@ def addOpt (s : Option σ) (x : σ) : σ :=
   | some s => ops.add s x
 
 /-- `AccumulatorState::accumulate` (and `accumulate_row` for COUNT(*), whose argument is
-ignored): MISSING and NULL are skipped by COUNT, SUM, AVG, MIN, MAX, FIRST and LAST; SUM and
-AVG reject non-numbers; MIN and MAX track per-family extrema (`ExtremumState`). -/
+ignored): MISSING is skipped by COUNT, SUM, AVG, MIN, MAX, FIRST and LAST; NULL is skipped
+by COUNT, SUM, AVG, MIN and MAX, and retained by FIRST and LAST; SUM and AVG reject
+non-numbers; MIN and MAX track per-family extrema (`ExtremumState`). -/
 def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
   match a with
   | .countStar n => .ok (.countStar (n + 1))
@@ -420,8 +421,8 @@ def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
     | some x => .ok (.avg (ops.add s x) (n + 1))
   | .min st => .ok (.min (ExtremumState.step false st v))
   | .max st => .ok (.max (ExtremumState.step true st v))
-  | .first c => .ok (.first (if v.isAbsent then c else c.or (some v)))
-  | .last c => .ok (.last (if v.isAbsent then c else some v))
+  | .first c => .ok (.first (if v == .missing then c else c.or (some v)))
+  | .last c => .ok (.last (if v == .missing then c else some v))
 
 /-- Combine two optional partial sums (`merge_accumulator`, SUM arm). -/
 def combine (a b : Option σ) : Option σ :=
@@ -545,13 +546,13 @@ theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKin
     simp only [merge, step, ExtremumState.merge_step true hk.1 hk.2 v]
   · rename_i ca cb
     simp only [step] at hb; cases hb
-    by_cases hv : v.isAbsent = true
+    by_cases hv : v = .missing
     · simp [merge, step, hv]
-    · simp only [merge, step, hv, Bool.false_eq_true, ite_false]
+    · simp only [merge, step, beq_iff_eq, hv, ite_false]
       cases ca <;> cases cb <;> rfl
   · rename_i ca cb
     simp only [step] at hb; cases hb
-    by_cases hv : v.isAbsent = true
+    by_cases hv : v = .missing
     · simp [merge, step, hv]
     · simp [merge, step, hv]
 
@@ -641,12 +642,15 @@ theorem foldAcc_append (hl : ops.Lawful) (k : AggKind) (xs ys : List Value) :
     rw [merge_init ops hl a (init ops k) hk' ⟨k, rfl⟩] at this
     exact this
 
-/-- COUNT(e), SUM, AVG, MIN, MAX, FIRST and LAST ignore NULL and MISSING arguments. -/
+/-- COUNT(e), SUM, AVG, MIN and MAX ignore NULL and MISSING arguments. -/
 theorem step_absent (a : Acc σ) (v : Value) (hv : v.isAbsent = true)
-    (ha : ∀ n, a ≠ .countStar n) : step ops a v = .ok a := by
+    (ha : (∀ n, a ≠ .countStar n) ∧ (∀ c, a ≠ .first c) ∧ (∀ c, a ≠ .last c)) :
+    step ops a v = .ok a := by
   have hf : v.family = none := (family_eq_none_iff v).2 hv
   cases a with
-  | countStar n => exact absurd rfl (ha n)
+  | countStar n => exact absurd rfl (ha.1 n)
+  | first c => exact absurd rfl (ha.2.1 c)
+  | last c => exact absurd rfl (ha.2.2 c)
   | min st => simp [step, ExtremumState.step, hf]
   | max st => simp [step, ExtremumState.step, hf]
   | _ => simp [step, hv]
@@ -683,7 +687,7 @@ theorem foldAcc_sum_absent (vs : List Value) (h : ∀ v ∈ vs, v.isAbsent = tru
   | nil => rfl
   | cons v vs ih =>
     simp only [foldAcc, List.foldlM_cons] at ih ⊢
-    rw [step_absent ops _ v (h v (List.mem_cons_self ..)) (by intro n h; cases h)]
+    rw [step_absent ops _ v (h v (List.mem_cons_self ..)) (by simp)]
     exact ih (fun w hw => h w (List.mem_cons_of_mem _ hw))
 
 /-- Parallel MIN via `ExtremumState` produces the exact sequential MIN after finalization. -/

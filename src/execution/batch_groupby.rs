@@ -1,9 +1,9 @@
 //! Batch GROUP BY and the mergeable partial aggregation state used by parallel workers.
 //!
 //! `PartialAggregateState` keeps groups in first-occurrence order; `merge` folds a later
-//! chunk's state into an earlier one (`merge_accumulator`: COUNT/SUM/AVG only). Merging the
-//! chunk states in task order equals sequential aggregation for exact addition
-//! (`foldAcc_append` in `lean/Logq/Aggregate.lean`).
+//! chunk's state into an earlier one (`merge_accumulator`: COUNT/SUM/AVG/MIN/MAX/FIRST/LAST).
+//! Merging the chunk states in task order equals sequential aggregation for exact addition,
+//! family-partitioned extrema, and first/last (`foldAcc_append` in `lean/Logq/Aggregate.lean`).
 //!
 //! Each group's key hash is computed once, where its first row is grouped, and stored with
 //! the group. Table resizes and merges use the stored hash and never read or hash a key
@@ -76,16 +76,23 @@ impl BatchGroupByOperator {
         self
     }
 
-    /// MIN/MAX deliberately stay sequential for dynamic inputs: the existing
-    /// scalar ordering only compares like Value variants, so a partial MIN of a
-    /// heterogeneous chunk cannot in general be merged with an earlier chunk.
+    /// Supports parallel worker-local partial aggregation for all eight verified
+    /// mergeable aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, family-partitioned
+    /// `MIN`/`MAX`, `FIRST`, and `LAST`; see `groupAcc_chunks` in `lean/Logq/GroupMerge.lean`).
     pub(crate) fn supports_parallel(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> bool {
         keys.iter().all(|path| simple_name(path).is_some())
             && aggregates.iter().all(|aggregate| {
                 let def = AggregateDef::from_named_aggregate(aggregate);
                 matches!(
                     def.kind,
-                    AccumulatorKind::Count | AccumulatorKind::CountStar | AccumulatorKind::Sum | AccumulatorKind::Avg
+                    AccumulatorKind::Count
+                        | AccumulatorKind::CountStar
+                        | AccumulatorKind::Sum
+                        | AccumulatorKind::Avg
+                        | AccumulatorKind::Min
+                        | AccumulatorKind::Max
+                        | AccumulatorKind::First
+                        | AccumulatorKind::Last
                 ) && match &def.extraction {
                     ExtractionStrategy::None => true,
                     ExtractionStrategy::Expression(Expression::Variable(path)) => simple_name(path).is_some(),
@@ -427,8 +434,13 @@ impl PartialAggregateState {
                 Entry::Occupied(entry) => {
                     let index = entry.get().index();
                     let earlier = &mut self.accumulators[index * stride..(index + 1) * stride];
+                    let charge_enabled = self.reservation.is_enabled();
                     for (left, right) in earlier.iter_mut().zip(later_accumulators.by_ref().take(stride)) {
+                        let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
                         merge_accumulator(left, right);
+                        if charge_enabled {
+                            update_charge(&mut self.reservation, left, before)?;
+                        }
                     }
                 }
                 Entry::Vacant(entry) => {
@@ -729,8 +741,13 @@ fn merge_partition(
                     }
                     let copy = owner.merged as usize;
                     let earlier = &mut merged[copy * stride..(copy + 1) * stride];
+                    let charge_enabled = reservation.is_enabled();
                     for (left, right) in earlier.iter_mut().zip(state.accumulators_of(group)) {
+                        let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
                         merge_accumulator(left, right.clone());
+                        if charge_enabled {
+                            update_charge(&mut reservation, left, before)?;
+                        }
                     }
                 }
                 Entry::Vacant(entry) => {
@@ -854,7 +871,19 @@ fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) {
             *sum += other_sum;
             *count += other_count;
         }
-        _ => unreachable!("parallel planning only permits Count/Sum/Avg"),
+        (AccumulatorState::Min(a), AccumulatorState::Min(b)) => a.merge_from(b, false),
+        (AccumulatorState::Max(a), AccumulatorState::Max(b)) => a.merge_from(b, true),
+        (AccumulatorState::First(a), AccumulatorState::First(b)) => {
+            if a.is_none() {
+                *a = b;
+            }
+        }
+        (AccumulatorState::Last(a), AccumulatorState::Last(b)) => {
+            if b.is_some() {
+                *a = b;
+            }
+        }
+        _ => unreachable!("parallel planning only permits Count/Sum/Avg/Min/Max/First/Last"),
     }
 }
 
@@ -1036,6 +1065,118 @@ fn accumulate_ungrouped(
                     add_numeric_batch(state, sum, count);
                     continue;
                 }
+                (AccumulatorState::Min(ext), TypedColumn::Int32 { data, .. }) => {
+                    let best = if active.count_ones() == batch.len {
+                        data.iter().take(batch.len).copied().min()
+                    } else {
+                        (0..batch.len)
+                            .filter(|row| active.is_set(*row))
+                            .map(|row| data[row])
+                            .min()
+                    };
+                    if let Some(v) = best {
+                        let before = if reservation.is_enabled() {
+                            size_of::<AccumulatorState>() + ext.estimated_payload_bytes()
+                        } else {
+                            0
+                        };
+                        ext.accumulate_i32(v, false);
+                        if reservation.is_enabled() {
+                            let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
+                            reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
+                        }
+                    }
+                    continue;
+                }
+                (AccumulatorState::Max(ext), TypedColumn::Int32 { data, .. }) => {
+                    let best = if active.count_ones() == batch.len {
+                        data.iter().take(batch.len).copied().max()
+                    } else {
+                        (0..batch.len)
+                            .filter(|row| active.is_set(*row))
+                            .map(|row| data[row])
+                            .max()
+                    };
+                    if let Some(v) = best {
+                        let before = if reservation.is_enabled() {
+                            size_of::<AccumulatorState>() + ext.estimated_payload_bytes()
+                        } else {
+                            0
+                        };
+                        ext.accumulate_i32(v, true);
+                        if reservation.is_enabled() {
+                            let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
+                            reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
+                        }
+                    }
+                    continue;
+                }
+                (AccumulatorState::Min(ext), TypedColumn::Float32 { data, .. }) => {
+                    let mut best: Option<OrderedFloat<f32>> = None;
+                    if active.count_ones() == batch.len {
+                        for &v in data.iter().take(batch.len) {
+                            let f = OrderedFloat(v);
+                            if best.is_none_or(|b| f < b) {
+                                best = Some(f);
+                            }
+                        }
+                    } else {
+                        for row in 0..batch.len {
+                            if active.is_set(row) {
+                                let f = OrderedFloat(data[row]);
+                                if best.is_none_or(|b| f < b) {
+                                    best = Some(f);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = best {
+                        let before = if reservation.is_enabled() {
+                            size_of::<AccumulatorState>() + ext.estimated_payload_bytes()
+                        } else {
+                            0
+                        };
+                        ext.accumulate_f32(v.0, false);
+                        if reservation.is_enabled() {
+                            let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
+                            reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
+                        }
+                    }
+                    continue;
+                }
+                (AccumulatorState::Max(ext), TypedColumn::Float32 { data, .. }) => {
+                    let mut best: Option<OrderedFloat<f32>> = None;
+                    if active.count_ones() == batch.len {
+                        for &v in data.iter().take(batch.len) {
+                            let f = OrderedFloat(v);
+                            if best.is_none_or(|b| b < f) {
+                                best = Some(f);
+                            }
+                        }
+                    } else {
+                        for row in 0..batch.len {
+                            if active.is_set(row) {
+                                let f = OrderedFloat(data[row]);
+                                if best.is_none_or(|b| b < f) {
+                                    best = Some(f);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = best {
+                        let before = if reservation.is_enabled() {
+                            size_of::<AccumulatorState>() + ext.estimated_payload_bytes()
+                        } else {
+                            0
+                        };
+                        ext.accumulate_f32(v.0, true);
+                        if reservation.is_enabled() {
+                            let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
+                            reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -1089,10 +1230,14 @@ fn accumulate_column(state: &mut AccumulatorState, column: &TypedColumn, row: us
         *count += 1;
         return Ok(());
     }
-    match column {
-        TypedColumn::Int32 { data, .. } => state.accumulate(&Value::Int(data[row]))?,
-        TypedColumn::Float32 { data, .. } => state.accumulate(&Value::Float(OrderedFloat(data[row])))?,
-        _ => state.accumulate(&BatchToRowAdapter::extract_value(column, row))?,
+    match (state, column) {
+        (AccumulatorState::Min(ext), TypedColumn::Int32 { data, .. }) => ext.accumulate_i32(data[row], false),
+        (AccumulatorState::Max(ext), TypedColumn::Int32 { data, .. }) => ext.accumulate_i32(data[row], true),
+        (AccumulatorState::Min(ext), TypedColumn::Float32 { data, .. }) => ext.accumulate_f32(data[row], false),
+        (AccumulatorState::Max(ext), TypedColumn::Float32 { data, .. }) => ext.accumulate_f32(data[row], true),
+        (state, TypedColumn::Int32 { data, .. }) => state.accumulate(&Value::Int(data[row]))?,
+        (state, TypedColumn::Float32 { data, .. }) => state.accumulate(&Value::Float(OrderedFloat(data[row])))?,
+        (state, _) => state.accumulate(&BatchToRowAdapter::extract_value(column, row))?,
     }
     Ok(())
 }
@@ -1303,10 +1448,8 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 
 pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     let payload = match accumulator {
-        AccumulatorState::Min(value)
-        | AccumulatorState::Max(value)
-        | AccumulatorState::First(value)
-        | AccumulatorState::Last(value) => value.as_ref().map_or(0, estimate_value),
+        AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => ext.estimated_payload_bytes(),
+        AccumulatorState::First(value) | AccumulatorState::Last(value) => value.as_ref().map_or(0, estimate_value),
         AccumulatorState::GroupAs(values) | AccumulatorState::PercentileDisc { values, .. } => {
             values.capacity() * size_of::<Value>() + values.iter().map(estimate_value).sum::<usize>()
         }
@@ -1951,14 +2094,17 @@ mod tests {
         }
     }
     #[test]
-    fn test_batch_groupby_parallel_gates_nonassociative_mixed_extrema() {
+    fn test_batch_groupby_parallel_supports_family_partitioned_extrema_and_first_last() {
         assert!(BatchGroupByOperator::supports_parallel(
             &[],
-            &[aggregate("count"), aggregate("sum"), aggregate("avg")]
+            &[
+                aggregate("count"),
+                aggregate("sum"),
+                aggregate("avg"),
+                aggregate("min"),
+                aggregate("max"),
+            ]
         ));
-        for kind in ["min", "max"] {
-            assert!(!BatchGroupByOperator::supports_parallel(&[], &[aggregate(kind)]));
-        }
     }
     #[test]
     fn test_batch_groupby_dictionary_utf8_and_mixed_keys_share_groups() {
