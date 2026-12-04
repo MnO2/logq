@@ -5,14 +5,14 @@
 //!   or parallel partitioned merge and optional parallel top-N pruning.
 
 use crate::common::types::Variables;
-use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, PrecomputedBatchStream};
+use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope, PrecomputedBatchStream};
 use crate::execution::batch_groupby::{
     BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, output_names, run_parallel,
 };
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::parallel::TopNPruneSpec;
-use crate::execution::pipeline::operators::{WorkerOp, chain_schema, wrap_chain};
+use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::types::{NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -82,6 +82,7 @@ pub(crate) struct MorselStreamingStream {
     workers: RefCell<Vec<JoinHandle<()>>>,
     pending: RefCell<Option<PendingStreaming>>,
     schema: BatchSchema,
+    scopes: Vec<ColumnScope>,
     remaining: Option<usize>,
 }
 
@@ -94,7 +95,7 @@ impl MorselStreamingStream {
         row_limit: Option<usize>,
         memory: MemoryTracker,
     ) -> Self {
-        let schema = chain_schema(&source.schema(), &ops);
+        let (schema, scopes) = chain_schema_and_scopes(&source.schema(), &ops);
         let (workers, total_morsels, morsel_bytes) = if row_limit == Some(0) {
             (0, 0, 1)
         } else {
@@ -145,6 +146,7 @@ impl MorselStreamingStream {
             workers: RefCell::new(Vec::new()),
             pending: RefCell::new(pending),
             schema,
+            scopes,
             remaining: row_limit,
         }
     }
@@ -403,6 +405,10 @@ impl BatchStream for MorselStreamingStream {
         &self.schema
     }
 
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.scopes
+    }
+
     fn close(&self) {
         self.stop();
     }
@@ -484,7 +490,7 @@ impl MorselAggregateStream {
         threads: usize,
         top_n_prune: Option<TopNPruneSpec>,
     ) -> Self {
-        let input_schema = chain_schema(&source.schema(), &ops);
+        let (input_schema, _) = chain_schema_and_scopes(&source.schema(), &ops);
         let names = output_names(&keys, &aggregates);
         let schema = BatchSchema {
             types: vec![crate::execution::batch::ColumnType::Mixed; names.len()],

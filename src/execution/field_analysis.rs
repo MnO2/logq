@@ -387,6 +387,213 @@ pub(crate) fn extract_required_root_names(node: &Node) -> Option<Vec<String>> {
     extract_required_json_fields(node).map(|fields| fields.names)
 }
 
+/// Per-table projections extracted for a query whose leaf `DataSource`s carry table-alias
+/// bindings (e.g., `HashJoin` trees or aliased single-table queries).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopedProjections {
+    /// Required JSON (or fixed-schema root) fields per table alias, with the table alias stripped.
+    pub(crate) by_alias: HashMap<String, JsonProjection>,
+    /// Per table alias, root columns referenced via qualified `alias.col` paths.
+    pub(crate) qualified_cols: HashMap<String, HashSet<String>>,
+    /// Root columns referenced via bare (unqualified) paths.
+    pub(crate) bare_cols: HashSet<String>,
+}
+
+impl ScopedProjections {
+    /// Fixed-format field indices required for a given table `alias` against `schema`.
+    pub(crate) fn fixed_fields_for(&self, alias: &str, schema: &LogSchema) -> Vec<usize> {
+        let Some(proj) = self.by_alias.get(alias) else {
+            return Vec::new();
+        };
+        let names: HashSet<String> = proj.names().iter().cloned().collect();
+        resolve_field_names(&names, schema)
+    }
+
+    pub(crate) fn is_qualified(&self, alias: &str, col: &str) -> bool {
+        self.qualified_cols.get(alias).is_some_and(|set| set.contains(col))
+    }
+
+    pub(crate) fn is_bare(&self, col: &str) -> bool {
+        self.bare_cols.contains(col)
+    }
+}
+
+struct ScopedCollector<'a> {
+    /// `(alias, preserve_bare)` for every leaf table in the scoped subtree.
+    aliases: &'a [(String, bool)],
+    projections: ScopedProjections,
+    unsupported: bool,
+}
+
+impl FieldCollector for ScopedCollector<'_> {
+    fn path(&mut self, path: &PathExpr) {
+        if self.unsupported {
+            return;
+        }
+        if path
+            .path_segments
+            .iter()
+            .any(|seg| matches!(seg, PathSegment::Wildcard | PathSegment::WildcardAttr))
+        {
+            self.unsupported = true;
+            return;
+        }
+        let Some(first) = path.path_segments.first() else {
+            self.unsupported = true;
+            return;
+        };
+        // Qualified path: `alias.field...`
+        if let PathSegment::AttrName(alias) = first {
+            if self.aliases.iter().any(|(a, _)| a == alias) {
+                if path.path_segments.len() < 2 {
+                    // Whole-alias reference (e.g. `SELECT a FROM a JOIN b`) requires row Object.
+                    self.unsupported = true;
+                    return;
+                }
+                let stripped = PathExpr::new(path.path_segments[1..].to_vec());
+                let Some(PathSegment::AttrName(root) | PathSegment::ArrayIndex(root, _)) =
+                    stripped.path_segments.first()
+                else {
+                    self.unsupported = true;
+                    return;
+                };
+                self.projections
+                    .qualified_cols
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(root.clone());
+                let proj = self.projections.by_alias.entry(alias.clone()).or_default();
+                proj.path(&stripped);
+                if proj.all {
+                    self.unsupported = true;
+                }
+                return;
+            }
+        }
+        // Bare path: could come from any leaf table with `preserve_bare == true`.
+        let (PathSegment::AttrName(root) | PathSegment::ArrayIndex(root, _)) = first else {
+            self.unsupported = true;
+            return;
+        };
+        self.projections.bare_cols.insert(root.clone());
+        for (alias, preserve_bare) in self.aliases {
+            if *preserve_bare {
+                let proj = self.projections.by_alias.entry(alias.clone()).or_default();
+                proj.path(path);
+                if proj.all {
+                    self.unsupported = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn root(&mut self, name: &str) {
+        self.path(&PathExpr::new(vec![PathSegment::AttrName(name.to_owned())]));
+    }
+
+    fn all(&mut self) {
+        self.unsupported = true;
+    }
+}
+
+/// Extract per-table projections for a query containing aliased `DataSource`s (such as
+/// `HashJoin` trees). Returns `None` for unaliased single-table queries, `SELECT *`,
+/// whole-alias references, duplicate aliases, subqueries, or unsupported join types.
+pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjections> {
+    fn has_output_projection(node: &Node) -> bool {
+        match node {
+            Node::Map(..) | Node::GroupBy(..) => true,
+            Node::Filter(source, _) | Node::Limit(_, source) | Node::OrderBy(_, _, source) | Node::Distinct(source) => {
+                has_output_projection(source)
+            }
+            _ => false,
+        }
+    }
+    if !has_output_projection(node) {
+        return None;
+    }
+
+    // Walk down to the innermost scope boundary (the `Map` directly above the join/source,
+    // or a `GroupBy` if no `Map` sits below it).
+    fn find_scoped_root(node: &Node) -> Option<&Node> {
+        match node {
+            Node::Map(_, source) => {
+                if let Some(deeper) = find_scoped_root(source) {
+                    Some(deeper)
+                } else {
+                    Some(node)
+                }
+            }
+            Node::GroupBy(_, _, source) => {
+                if let Some(deeper) = find_scoped_root(source) {
+                    Some(deeper)
+                } else {
+                    Some(node)
+                }
+            }
+            Node::Filter(source, _) | Node::Limit(_, source) | Node::OrderBy(_, _, source) | Node::Distinct(source) => {
+                find_scoped_root(source)
+            }
+            _ => None,
+        }
+    }
+
+    // Collect `(alias, preserve_bare)` for all leaf `DataSource`s under the scoped root.
+    fn collect_aliases(node: &Node, out: &mut Vec<(String, bool)>) -> bool {
+        match node {
+            Node::DataSource(_, bindings) => {
+                if bindings.len() != 1 {
+                    return false;
+                }
+                let b = &bindings[0];
+                if !b.path_expr.path_segments.is_empty() || b.idx_name.is_some() {
+                    return false;
+                }
+                if out.iter().any(|(a, _)| a == &b.name) {
+                    // Duplicate aliases in the same join tree stay on row fallback.
+                    return false;
+                }
+                out.push((b.name.clone(), b.preserve_source));
+                true
+            }
+            Node::Filter(source, _)
+            | Node::Map(_, source)
+            | Node::GroupBy(_, _, source)
+            | Node::Limit(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::Distinct(source) => collect_aliases(source, out),
+            Node::HashJoin { left, right, .. } => collect_aliases(left, out) && collect_aliases(right, out),
+            Node::CrossJoin(..) | Node::LeftJoin(..) | Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
+                false
+            }
+        }
+    }
+
+    let scoped_root = find_scoped_root(node)?;
+    let mut aliases = Vec::new();
+    if !collect_aliases(scoped_root, &mut aliases) || aliases.is_empty() {
+        return None;
+    }
+
+    let mut collector = ScopedCollector {
+        aliases: &aliases,
+        projections: ScopedProjections::default(),
+        unsupported: false,
+    };
+    for (alias, _) in &aliases {
+        collector.projections.by_alias.entry(alias.clone()).or_default();
+    }
+    collect_node_fields(scoped_root, &mut collector);
+    if collector.unsupported {
+        return None;
+    }
+    for proj in collector.projections.by_alias.values_mut() {
+        proj.names.sort();
+    }
+    Some(collector.projections)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,12 +1,16 @@
 //! Composable worker-local pipeline operators executed on each morsel inside worker threads.
 
 use crate::common::types::Variables;
-use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
+use crate::execution::batch::{
+    BatchSchema, BatchStream, ColumnScope, ColumnType, ScopedBatchStream, resolve_column_path,
+};
 use crate::execution::batch_filter::BatchFilterOperator;
+use crate::execution::batch_hash_join::{BatchHashJoinOperator, HashJoinTable};
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::{BatchExpressionOperator, BatchProjectOperator};
+use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::memory::MemoryTracker;
-use crate::execution::types::{Formula, Named, Ordering};
+use crate::execution::types::{Formula, LogicalJoinType, Named, Ordering};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 use std::sync::Arc;
@@ -14,14 +18,26 @@ use std::sync::Arc;
 /// A single worker-local batch operator in a morsel pipeline.
 #[derive(Clone)]
 pub(crate) enum WorkerOp {
+    /// Attach table-alias scope metadata to a leaf scan stream (zero per-row cost).
+    AttachScope { alias: String, preserve_bare: bool },
+    /// Vectorized probe against an immutable shared `Arc<HashJoinTable>`.
+    HashJoinProbe {
+        table: Arc<HashJoinTable>,
+        left_key_fields: Vec<PathExpr>,
+        residual: Option<Formula>,
+        join_type: LogicalJoinType,
+        projections: Option<Arc<ScopedProjections>>,
+        scope: Variables,
+        registry: Arc<FunctionRegistry>,
+    },
     Filter {
         formula: Formula,
         scope: Variables,
         registry: Arc<FunctionRegistry>,
     },
     SimpleProject {
-        /// `(source_column, output_name)` pairs; overwritten output names move to last position.
-        projection: Vec<(String, String)>,
+        /// `(source_path, output_name)` pairs; overwritten output names move to last position.
+        projection: Vec<(PathExpr, String)>,
         scope: Variables,
     },
     ExpressionProject {
@@ -39,32 +55,55 @@ pub(crate) enum WorkerOp {
 }
 
 impl WorkerOp {
-    /// Compute the output schema produced by applying this operator to `input`.
-    pub(crate) fn output_schema(&self, input: &BatchSchema) -> BatchSchema {
+    /// Compute the output `(BatchSchema, Vec<ColumnScope>)` produced by applying this operator.
+    pub(crate) fn output_schema_and_scopes(
+        &self,
+        input: &BatchSchema,
+        input_scopes: &[ColumnScope],
+    ) -> (BatchSchema, Vec<ColumnScope>) {
         match self {
-            WorkerOp::Filter { .. } | WorkerOp::TopN { .. } => input.clone(),
+            WorkerOp::AttachScope { alias, preserve_bare } => {
+                let scope = if *preserve_bare {
+                    ColumnScope::Both {
+                        alias: alias.clone(),
+                        preserve_bare: true,
+                    }
+                } else {
+                    ColumnScope::QualifiedOnly { alias: alias.clone() }
+                };
+                (input.clone(), vec![scope; input.names.len()])
+            }
+            WorkerOp::HashJoinProbe {
+                table,
+                join_type,
+                projections,
+                ..
+            } => {
+                let plan = table.output_plan(input, input_scopes, *join_type, projections.as_deref());
+                (plan.schema, plan.scopes)
+            }
+            WorkerOp::Filter { .. } | WorkerOp::TopN { .. } => (input.clone(), input_scopes.to_vec()),
             WorkerOp::SimpleProject { projection, .. } => {
-                let mut unique: Vec<(&str, &str)> = Vec::new();
+                let mut unique: Vec<(&PathExpr, &str)> = Vec::new();
                 for (source, output) in projection {
                     if let Some(pos) = unique.iter().position(|(_, name)| *name == output.as_str()) {
                         unique.remove(pos);
                     }
-                    unique.push((source.as_str(), output.as_str()));
+                    unique.push((source, output.as_str()));
                 }
-                BatchSchema {
+                let schema = BatchSchema {
                     names: unique.iter().map(|(_, out)| (*out).to_string()).collect(),
                     types: unique
                         .iter()
                         .map(|(src, _)| {
-                            input
-                                .names
-                                .iter()
-                                .rposition(|n| n == src)
-                                .map(|i| input.types[i].clone())
+                            resolve_column_path(&input.names, input_scopes, src)
+                                .filter(|&(_, next)| next >= src.path_segments.len())
+                                .map(|(i, _)| input.types[i].clone())
                                 .unwrap_or(ColumnType::Mixed)
                         })
                         .collect(),
-                }
+                };
+                (schema, Vec::new())
             }
             WorkerOp::ExpressionProject { named_list, .. } => {
                 let mut names = Vec::new();
@@ -78,10 +117,11 @@ impl WorkerOp {
                     }
                     names.push(output);
                 }
-                BatchSchema {
+                let schema = BatchSchema {
                     types: vec![ColumnType::Mixed; names.len()],
                     names,
-                }
+                };
+                (schema, Vec::new())
             }
         }
     }
@@ -89,6 +129,27 @@ impl WorkerOp {
     /// Wrap a worker-local `BatchStream` with this operator.
     pub(crate) fn wrap(&self, child: Box<dyn BatchStream>) -> Box<dyn BatchStream> {
         match self {
+            WorkerOp::AttachScope { alias, preserve_bare } => {
+                Box::new(ScopedBatchStream::new(child, alias.clone(), *preserve_bare))
+            }
+            WorkerOp::HashJoinProbe {
+                table,
+                left_key_fields,
+                residual,
+                join_type,
+                projections,
+                scope,
+                registry,
+            } => Box::new(BatchHashJoinOperator::new(
+                child,
+                table.clone(),
+                left_key_fields.clone(),
+                residual.clone(),
+                *join_type,
+                projections.as_deref(),
+                scope.clone(),
+                registry.clone(),
+            )),
             WorkerOp::Filter {
                 formula,
                 scope,
@@ -99,9 +160,9 @@ impl WorkerOp {
                 scope.clone(),
                 registry.clone(),
             )),
-            WorkerOp::SimpleProject { projection, scope } => {
-                Box::new(BatchProjectOperator::with_projection(child, projection.clone()).with_scope(scope.clone()))
-            }
+            WorkerOp::SimpleProject { projection, scope } => Box::new(
+                BatchProjectOperator::with_path_projection(child, projection.clone()).with_scope(scope.clone()),
+            ),
             WorkerOp::ExpressionProject {
                 named_list,
                 scope,
@@ -124,13 +185,16 @@ impl WorkerOp {
     }
 }
 
-/// Compute the final output schema after applying a bottom-up chain of `WorkerOp`s.
-pub(crate) fn chain_schema(input: &BatchSchema, ops: &[WorkerOp]) -> BatchSchema {
+/// Compute the final output `(BatchSchema, Vec<ColumnScope>)` after applying a bottom-up chain.
+pub(crate) fn chain_schema_and_scopes(input: &BatchSchema, ops: &[WorkerOp]) -> (BatchSchema, Vec<ColumnScope>) {
     let mut schema = input.clone();
+    let mut scopes = Vec::new();
     for op in ops {
-        schema = op.output_schema(&schema);
+        let (next_schema, next_scopes) = op.output_schema_and_scopes(&schema, &scopes);
+        schema = next_schema;
+        scopes = next_scopes;
     }
-    schema
+    (schema, scopes)
 }
 
 /// Wrap a leaf `BatchStream` with a bottom-up chain of `WorkerOp`s.

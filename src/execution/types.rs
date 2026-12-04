@@ -714,7 +714,7 @@ struct TimeBucketGroupByParams<'a> {
     map_source: &'a Node,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalJoinType {
     Inner,
     Left,
@@ -796,6 +796,7 @@ fn projected_reader(format: &str, fields: Option<&JsonProjection>) -> ReaderBuil
 pub(crate) struct BatchOptions<'a> {
     pub(crate) threads: usize,
     pub(crate) json_fields: Option<&'a JsonProjection>,
+    pub(crate) scoped_projections: Option<&'a crate::execution::field_analysis::ScopedProjections>,
     pub(crate) memory: &'a crate::execution::memory::MemoryTracker,
 }
 
@@ -818,8 +819,10 @@ impl Node {
             });
         }
 
+        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
         match self.batch_support(
             crate::execution::field_analysis::extract_required_root_names(self).is_some(),
+            scoped.as_ref(),
             variables,
         ) {
             Ok(()) => ExecutionPipeline::Batch,
@@ -827,15 +830,32 @@ impl Node {
         }
     }
 
-    fn batch_support(&self, projected_json: bool, variables: &Variables) -> Result<(), BatchFallback> {
+    fn batch_support(
+        &self,
+        projected_json: bool,
+        scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        variables: &Variables,
+    ) -> Result<(), BatchFallback> {
         match self {
             Node::DataSource(data_source, bindings) => {
-                if !bindings.is_empty() {
-                    return Err(BatchFallback {
-                        node: "DataSource",
-                        reason: "table bindings require row projection".to_string(),
-                    });
-                }
+                let has_json_proj = match bindings.as_slice() {
+                    [] => projected_json,
+                    [b] if b.path_expr.path_segments.is_empty() && b.idx_name.is_none() => {
+                        let Some(sp) = scoped else {
+                            return Err(BatchFallback {
+                                node: "DataSource",
+                                reason: "table bindings require row projection".to_string(),
+                            });
+                        };
+                        sp.by_alias.contains_key(&b.name)
+                    }
+                    _ => {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: "table bindings require row projection".to_string(),
+                        });
+                    }
+                };
                 let format = match data_source {
                     DataSource::File(_, format, _) | DataSource::Files(_, format, _) => format,
                     DataSource::Stdin(_, _) => {
@@ -845,7 +865,7 @@ impl Node {
                         });
                     }
                 };
-                if crate::execution::datasource::is_dynamic_format(format) && !(format == "jsonl" && projected_json) {
+                if crate::execution::datasource::is_dynamic_format(format) && !(format == "jsonl" && has_json_proj) {
                     return Err(BatchFallback {
                         node: "DataSource",
                         reason: format!("dynamic format `{format}`"),
@@ -859,7 +879,7 @@ impl Node {
                 }
                 Ok(())
             }
-            Node::Filter(source, _) | Node::Distinct(source) => source.batch_support(projected_json, variables),
+            Node::Filter(source, _) | Node::Distinct(source) => source.batch_support(projected_json, scoped, variables),
             Node::Limit(_, source) => {
                 if source.prefix_requires_row_scan() {
                     return Err(BatchFallback {
@@ -867,7 +887,7 @@ impl Node {
                         reason: "prefix LIMIT keeps expression evaluation and JSON parsing demand-driven".into(),
                     });
                 }
-                source.batch_support(projected_json, variables)
+                source.batch_support(projected_json, scoped, variables)
             }
             Node::OrderBy(keys, _, source) => {
                 if keys.iter().any(|path| {
@@ -878,16 +898,10 @@ impl Node {
                         reason: "nested sort keys require row path evaluation".into(),
                     });
                 }
-                source.batch_support(projected_json, variables)
+                source.batch_support(projected_json, scoped, variables)
             }
             Node::Map(named_list, source) => {
-                let is_simple = named_list.iter().all(|named| match named {
-                    Named::Expression(Expression::Variable(path), _) => {
-                        path.path_segments.len() == 1 && matches!(path.path_segments[0], PathSegment::AttrName(_))
-                    }
-                    Named::Star => true,
-                    _ => false,
-                });
+                let is_simple = crate::execution::pipeline::planner::is_simple_projection(named_list, scoped);
                 if !is_simple && !BatchExpressionOperator::supports(named_list) {
                     return Err(BatchFallback {
                         node: "Map",
@@ -909,13 +923,13 @@ impl Node {
                         reason: "bare SELECT * avoids a column-to-row round trip".to_string(),
                     });
                 }
-                source.batch_support(projected_json, variables)
+                source.batch_support(projected_json, scoped, variables)
             }
             Node::GroupBy(keys, _, source) => {
                 if let Some(params) = Self::detect_time_bucket_groupby(keys, source, variables) {
-                    params.map_source.batch_support(projected_json, variables)
+                    params.map_source.batch_support(projected_json, scoped, variables)
                 } else {
-                    source.batch_support(projected_json, variables)
+                    source.batch_support(projected_json, scoped, variables)
                 }
             }
             Node::CrossJoin(..) => Err(BatchFallback {
@@ -926,17 +940,40 @@ impl Node {
                 node: "LeftJoin",
                 reason: "join execution is row-based".to_string(),
             }),
-            Node::HashJoin { .. } => Err(BatchFallback {
-                node: "HashJoin",
-                reason: "join execution is row-based".to_string(),
-            }),
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                ..
+            } => {
+                if equi_keys.is_empty() || scoped.is_none() {
+                    return Err(BatchFallback {
+                        node: "HashJoin",
+                        reason: "join requires explicit per-table projections".to_string(),
+                    });
+                }
+                if residual
+                    .as_ref()
+                    .is_some_and(|r| !crate::execution::batch_expression::BoundFormula::supports(r))
+                {
+                    return Err(BatchFallback {
+                        node: "HashJoin",
+                        reason: "unsupported join residual predicate".to_string(),
+                    });
+                }
+                left.batch_support(projected_json, scoped, variables)?;
+                right.batch_support(projected_json, scoped, variables)
+            }
             Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
                 // Each branch of a set operation is an independent query with its own
-                // required JSON projection.
+                // required JSON / scoped projections.
                 let left_proj = left.required_json_projection(variables);
-                left.batch_support(left_proj.is_some(), variables)?;
+                let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
+                left.batch_support(left_proj.is_some(), left_scoped.as_ref(), variables)?;
                 let right_proj = right.required_json_projection(variables);
-                right.batch_support(right_proj.is_some(), variables)
+                let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
+                right.batch_support(right_proj.is_some(), right_scoped.as_ref(), variables)
             }
         }
     }
@@ -958,13 +995,26 @@ impl Node {
         }
     }
 
-    fn has_batch_expression_source(&self) -> bool {
+    pub(crate) fn has_batch_expression_source(&self) -> bool {
         // Fixed-format row and batch readers still differ for quoted strings
         // and invalid numeric tokens. Expanding a Map onto those scans would
         // change existing values or turn parse errors into NULLs. Keep the new
         // general kernels on strict JSONL; dedicated existing operators remain.
-        self.find_datasource_format()
-            .is_some_and(|(format, _)| format == "jsonl")
+        match self {
+            Node::HashJoin { left, right, .. }
+            | Node::Union(left, right)
+            | Node::Intersect(left, right, _)
+            | Node::Except(left, right, _) => left.has_batch_expression_source() && right.has_batch_expression_source(),
+            Node::Filter(source, _)
+            | Node::Map(_, source)
+            | Node::Limit(_, source)
+            | Node::Distinct(source)
+            | Node::OrderBy(_, _, source)
+            | Node::GroupBy(_, _, source) => source.has_batch_expression_source(),
+            _ => self
+                .find_datasource_format()
+                .is_some_and(|(format, _)| format == "jsonl"),
+        }
     }
 
     fn prefix_requires_row_scan(&self) -> bool {
@@ -973,6 +1023,7 @@ impl Node {
             Node::Map(_, source) | Node::Filter(source, _) | Node::Distinct(source) | Node::Limit(_, source) => {
                 source.prefix_requires_row_scan()
             }
+            Node::HashJoin { left, .. } => left.prefix_requires_row_scan(),
             // These operators must consume all input before LIMIT can emit.
             Node::OrderBy(..) | Node::GroupBy(..) => false,
             // UNION ALL streams left then right lazily; preserve demand-driven prefix LIMIT.
@@ -1034,7 +1085,7 @@ impl Node {
 
     /// Compute the set of field indices needed by this plan tree.
     /// Returns an empty vec for JSONL or when the format is unknown.
-    fn compute_required_fields_for_batch(&self) -> Vec<usize> {
+    pub(crate) fn compute_required_fields_for_batch(&self) -> Vec<usize> {
         if let Some((format, _)) = self.find_datasource_format() {
             if !crate::execution::datasource::is_dynamic_format(&format) {
                 let schema = LogSchema::from_format(&format);
@@ -1371,6 +1422,7 @@ impl Node {
 
     /// Try to build a batch pipeline for this node subtree.
     /// Returns None if this node pattern isn't supported for batch execution.
+    #[allow(clippy::too_many_arguments)]
     fn try_get_batch(
         &self,
         variables: &Variables,
@@ -1378,6 +1430,7 @@ impl Node {
         required_fields: &[usize],
         threads: usize,
         json_fields: Option<&JsonProjection>,
+        scoped_projections: Option<&crate::execution::field_analysis::ScopedProjections>,
         memory: &crate::execution::memory::MemoryTracker,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         self.try_get_batch_limited(
@@ -1388,6 +1441,7 @@ impl Node {
             BatchOptions {
                 threads,
                 json_fields,
+                scoped_projections,
                 memory,
             },
         )
@@ -1396,7 +1450,7 @@ impl Node {
     /// Like `try_get_batch` but with an optional row limit hint.
     /// When a LIMIT is known, it's propagated to parallel scan operators
     /// so they can stop scanning early once enough rows have been found.
-    fn try_get_batch_limited(
+    pub(crate) fn try_get_batch_limited(
         &self,
         variables: &Variables,
         registry: &Arc<FunctionRegistry>,
@@ -1407,13 +1461,18 @@ impl Node {
         let BatchOptions {
             threads,
             json_fields,
+            scoped_projections,
             memory,
         } = options;
         match self {
             Node::DataSource(data_source, bindings) => {
-                if !bindings.is_empty() {
-                    return None; // bindings need row-based ProjectionStream
-                }
+                let single_alias: Option<(String, bool)> = match bindings.as_slice() {
+                    [] => None,
+                    [b] if b.path_expr.path_segments.is_empty() && b.idx_name.is_none() => {
+                        Some((b.name.clone(), b.preserve_source))
+                    }
+                    _ => return None, // complex bindings need row-based ProjectionStream
+                };
                 if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
                     self,
                     variables,
@@ -1424,19 +1483,33 @@ impl Node {
                 ) {
                     return Some(stream);
                 }
+                let effective_json = match &single_alias {
+                    Some((alias, _)) => scoped_projections.and_then(|sp| sp.by_alias.get(alias)),
+                    None => json_fields,
+                };
+                let wrap_scope = |stream: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
+                    match &single_alias {
+                        Some((alias, preserve_bare)) => Box::new(crate::execution::batch::ScopedBatchStream::new(
+                            stream,
+                            alias.clone(),
+                            *preserve_bare,
+                        )),
+                        None => stream,
+                    }
+                };
                 match data_source {
                     DataSource::File(path, file_format, _) => {
                         if file_format == "jsonl" {
-                            let fields = json_fields?.clone();
+                            let fields = effective_json?.clone();
                             return Some(
                                 crate::execution::datasource::open_path(path)
                                     .map(|reader| {
-                                        Box::new(
+                                        let scan =
                                             crate::execution::json_batch_scan::JsonBatchScanOperator::new_projected(
                                                 Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)),
                                                 fields,
-                                            ),
-                                        ) as Box<dyn BatchStream>
+                                            );
+                                        wrap_scope(Box::new(scan))
                                     })
                                     .map_err(|_| CreateStreamError::Io),
                             );
@@ -1445,16 +1518,21 @@ impl Node {
                             return None;
                         }
                         let schema = LogSchema::from_format(file_format);
-                        let fields = if required_fields.is_empty() {
-                            (0..schema.field_count()).collect()
-                        } else {
-                            required_fields.to_vec()
+                        let fields = match &single_alias {
+                            Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
+                            None => {
+                                if required_fields.is_empty() {
+                                    (0..schema.field_count()).collect()
+                                } else {
+                                    required_fields.to_vec()
+                                }
+                            }
                         };
                         match crate::execution::datasource::open_path(path) {
                             Ok(file) => {
                                 let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
                                 let scan = BatchScanOperator::new(reader, schema, fields, vec![], None);
-                                Some(Ok(Box::new(scan) as Box<dyn BatchStream>))
+                                Some(Ok(wrap_scope(Box::new(scan))))
                             }
                             Err(_) => Some(Err(CreateStreamError::Io)),
                         }
@@ -1462,24 +1540,29 @@ impl Node {
                     DataSource::Files(paths, file_format, table_name) => {
                         if paths.is_empty()
                             || (crate::execution::datasource::is_dynamic_format(file_format)
-                                && !(file_format == "jsonl" && json_fields.is_some()))
+                                && !(file_format == "jsonl" && effective_json.is_some()))
                         {
                             return None;
                         }
                         // Derive the schema without opening any file. The
                         // factory retains one owned query context, not one per path.
                         let batch_schema = if file_format == "jsonl" {
-                            let names = json_fields?.names().to_vec();
+                            let names = effective_json?.names().to_vec();
                             BatchSchema {
                                 types: vec![ColumnType::Mixed; names.len()],
                                 names,
                             }
                         } else {
                             let schema = LogSchema::from_format(file_format);
-                            let fields: Vec<_> = if required_fields.is_empty() {
-                                (0..schema.field_count()).collect()
-                            } else {
-                                required_fields.to_vec()
+                            let fields: Vec<_> = match &single_alias {
+                                Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
+                                None => {
+                                    if required_fields.is_empty() {
+                                        (0..schema.field_count()).collect()
+                                    } else {
+                                        required_fields.to_vec()
+                                    }
+                                }
                             };
                             BatchSchema {
                                 names: fields.iter().map(|&i| schema.field_name(i).to_string()).collect(),
@@ -1496,8 +1579,18 @@ impl Node {
                         let table_name = table_name.clone();
                         let variables = variables.clone();
                         let registry = registry.clone();
-                        let required_fields = required_fields.to_vec();
-                        let json_fields = json_fields.cloned();
+                        let required_fields = if let Some((alias, _)) = &single_alias {
+                            if file_format != "jsonl" && !crate::execution::datasource::is_dynamic_format(&file_format)
+                            {
+                                let schema = LogSchema::from_format(&file_format);
+                                scoped_projections?.fixed_fields_for(alias, &schema)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            required_fields.to_vec()
+                        };
+                        let shard_json = effective_json.cloned();
                         let memory = memory.clone();
                         let stream = crate::execution::batch::LazyConcatBatchStream::new(batch_schema, move || {
                             let Some(path) = paths.next() else {
@@ -1514,7 +1607,8 @@ impl Node {
                                 row_limit,
                                 BatchOptions {
                                     threads,
-                                    json_fields: json_fields.as_ref(),
+                                    json_fields: shard_json.as_ref(),
+                                    scoped_projections: None,
                                     memory: &memory,
                                 },
                             )
@@ -1526,7 +1620,7 @@ impl Node {
                             .map(Some)
                             .map_err(StreamError::from)
                         });
-                        Some(Ok(Box::new(stream)))
+                        Some(Ok(wrap_scope(Box::new(stream))))
                     }
                     _ => None,
                 }
@@ -1582,17 +1676,7 @@ impl Node {
                     }
                 }
                 // Fallback: wrap with BatchFilterOperator for non-DataSource children
-                match source.try_get_batch_limited(
-                    variables,
-                    registry,
-                    required_fields,
-                    None,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
-                ) {
+                match source.try_get_batch_limited(variables, registry, required_fields, None, options) {
                     Some(Ok(batch_stream)) => {
                         let filter = BatchFilterOperator::new(
                             batch_stream,
@@ -1613,17 +1697,7 @@ impl Node {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                match source.try_get_batch_limited(
-                    variables,
-                    registry,
-                    required_fields,
-                    effective_limit,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
-                ) {
+                match source.try_get_batch_limited(variables, registry, required_fields, effective_limit, options) {
                     Some(Ok(batch_stream)) => {
                         let limit = BatchLimitOperator::new(batch_stream, *count);
                         Some(Ok(Box::new(limit) as Box<dyn BatchStream>))
@@ -1633,14 +1707,8 @@ impl Node {
                 }
             }
             Node::Map(named_list, source) => {
-                // Only handle simple variable projections in batch path
-                let is_simple = named_list.iter().all(|named| match named {
-                    Named::Expression(Expression::Variable(path), _) => {
-                        path.path_segments.len() == 1 && matches!(path.path_segments[0], PathSegment::AttrName(_))
-                    }
-                    Named::Star => true,
-                    _ => false,
-                });
+                let is_simple =
+                    crate::execution::pipeline::planner::is_simple_projection(named_list, scoped_projections);
                 if !is_simple && !BatchExpressionOperator::supports(named_list) {
                     return None;
                 }
@@ -1662,17 +1730,7 @@ impl Node {
                 ) {
                     return Some(stream);
                 }
-                match source.try_get_batch_limited(
-                    variables,
-                    registry,
-                    required_fields,
-                    row_limit,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
-                ) {
+                match source.try_get_batch_limited(variables, registry, required_fields, row_limit, options) {
                     Some(Ok(batch_stream)) => {
                         if !is_simple {
                             // A row Map below LIMIT is evaluated only for the
@@ -1695,17 +1753,24 @@ impl Node {
                         let mut projection = Vec::new();
                         for (position, named) in named_list.iter().enumerate() {
                             match named {
-                                Named::Star => projection
-                                    .extend(batch_stream.schema().names.iter().map(|n| (n.clone(), n.clone()))),
+                                Named::Star => {
+                                    projection.extend(
+                                        batch_stream.schema().names.iter().map(|n| {
+                                            (PathExpr::new(vec![PathSegment::AttrName(n.clone())]), n.clone())
+                                        }),
+                                    )
+                                }
                                 Named::Expression(Expression::Variable(path), alias) => {
-                                    if let PathSegment::AttrName(name) = &path.path_segments[0] {
-                                        projection.push((name.clone(), alias.clone().unwrap_or_else(|| name.clone())));
-                                    }
+                                    let default_name = match path.path_segments.last() {
+                                        Some(PathSegment::AttrName(n)) => n.clone(),
+                                        _ => unreachable!("simple projection {position}"),
+                                    };
+                                    projection.push((path.clone(), alias.clone().unwrap_or(default_name)));
                                 }
                                 _ => unreachable!("simple projection {position}"),
                             }
                         }
-                        let project = BatchProjectOperator::with_projection(batch_stream, projection)
+                        let project = BatchProjectOperator::with_path_projection(batch_stream, projection)
                             .with_scope(variables.clone());
                         Some(Ok(Box::new(project) as Box<dyn BatchStream>))
                     }
@@ -1742,11 +1807,7 @@ impl Node {
                     variables,
                     registry,
                     required_fields,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
+                    options,
                 ) {
                     return Some(result);
                 }
@@ -1755,17 +1816,10 @@ impl Node {
                 if let Some(params) = Self::detect_time_bucket_groupby(keys, source, variables) {
                     // Bypass the Map node: get batch stream from the Map's child
                     let required = self.compute_required_fields_for_batch();
-                    match params.map_source.try_get_batch_limited(
-                        variables,
-                        registry,
-                        &required,
-                        None,
-                        BatchOptions {
-                            threads,
-                            json_fields,
-                            memory,
-                        },
-                    ) {
+                    match params
+                        .map_source
+                        .try_get_batch_limited(variables, registry, &required, None, options)
+                    {
                         Some(Ok(batch_stream)) => {
                             let op = crate::execution::batch_streaming_groupby::BatchStreamingGroupByOperator::new(
                                 batch_stream,
@@ -1784,17 +1838,7 @@ impl Node {
                     }
                 }
                 // Hash-based fallback
-                match source.try_get_batch_limited(
-                    variables,
-                    registry,
-                    required_fields,
-                    None,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
-                ) {
+                match source.try_get_batch_limited(variables, registry, required_fields, None, options) {
                     Some(Ok(batch_stream)) => {
                         let groupby = crate::execution::batch_groupby::BatchGroupByOperator::new(
                             batch_stream,
@@ -1823,17 +1867,7 @@ impl Node {
                 ) {
                     return Some(result);
                 }
-                match source.try_get_batch_limited(
-                    variables,
-                    registry,
-                    required_fields,
-                    None,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
-                ) {
+                match source.try_get_batch_limited(variables, registry, required_fields, None, options) {
                     Some(Ok(batch_stream)) => {
                         let op = if let Some(limit) = row_limit {
                             crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
@@ -1869,17 +1903,7 @@ impl Node {
                         return Some(result);
                     }
                 }
-                match source.try_get_batch_limited(
-                    variables,
-                    registry,
-                    required_fields,
-                    None,
-                    BatchOptions {
-                        threads,
-                        json_fields,
-                        memory,
-                    },
-                ) {
+                match source.try_get_batch_limited(variables, registry, required_fields, None, options) {
                     Some(Ok(batch_stream)) => {
                         let op = crate::execution::batch_distinct::BatchDistinctOperator::new(batch_stream)
                             .with_memory_tracker(memory.clone());
@@ -1889,11 +1913,80 @@ impl Node {
                     None => None,
                 }
             }
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                join_type,
+            } => {
+                if equi_keys.is_empty() || scoped_projections.is_none() {
+                    return None;
+                }
+                if residual
+                    .as_ref()
+                    .is_some_and(|r| !crate::execution::batch_expression::BoundFormula::supports(r))
+                {
+                    return None;
+                }
+                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
+                    self,
+                    variables,
+                    registry,
+                    required_fields,
+                    row_limit,
+                    options,
+                ) {
+                    return Some(stream);
+                }
+                // Build right hash table first (closing right before opening left to avoid
+                // overlapping thread pools).
+                let right_fields = right.compute_required_fields_for_batch();
+                let right_stream = match right.try_get_batch_limited(variables, registry, &right_fields, None, options)
+                {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
+                let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
+                let table = match crate::execution::batch_hash_join::HashJoinTable::build(
+                    right_stream,
+                    &right_keys,
+                    memory.clone(),
+                ) {
+                    Ok(t) => t,
+                    Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
+                };
+                let left_fields = left.compute_required_fields_for_batch();
+                let left_stream = match left.try_get_batch_limited(variables, registry, &left_fields, None, options) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let op = crate::execution::batch_hash_join::BatchHashJoinOperator::new(
+                    left_stream,
+                    table,
+                    left_keys,
+                    residual.as_deref().cloned(),
+                    *join_type,
+                    scoped_projections,
+                    variables.clone(),
+                    registry.clone(),
+                );
+                Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+            }
             Node::Union(left, right) => {
                 let left_json = left.required_json_projection(variables);
+                let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
                 let right_json = right.required_json_projection(variables);
-                if left.batch_support(left_json.is_some(), variables).is_err()
-                    || right.batch_support(right_json.is_some(), variables).is_err()
+                let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
+                if left
+                    .batch_support(left_json.is_some(), left_scoped.as_ref(), variables)
+                    .is_err()
+                    || right
+                        .batch_support(right_json.is_some(), right_scoped.as_ref(), variables)
+                        .is_err()
                 {
                     return None;
                 }
@@ -1906,6 +1999,7 @@ impl Node {
                     BatchOptions {
                         threads,
                         json_fields: left_json.as_ref(),
+                        scoped_projections: left_scoped.as_ref(),
                         memory,
                     },
                 ) {
@@ -1928,6 +2022,7 @@ impl Node {
                             BatchOptions {
                                 threads,
                                 json_fields: right_json.as_ref(),
+                                scoped_projections: right_scoped.as_ref(),
                                 memory: &right_memory,
                             },
                         )
@@ -1943,9 +2038,15 @@ impl Node {
             }
             Node::Intersect(left, right, all) => {
                 let left_json = left.required_json_projection(variables);
+                let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
                 let right_json = right.required_json_projection(variables);
-                if left.batch_support(left_json.is_some(), variables).is_err()
-                    || right.batch_support(right_json.is_some(), variables).is_err()
+                let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
+                if left
+                    .batch_support(left_json.is_some(), left_scoped.as_ref(), variables)
+                    .is_err()
+                    || right
+                        .batch_support(right_json.is_some(), right_scoped.as_ref(), variables)
+                        .is_err()
                 {
                     return None;
                 }
@@ -1958,6 +2059,7 @@ impl Node {
                     BatchOptions {
                         threads,
                         json_fields: right_json.as_ref(),
+                        scoped_projections: right_scoped.as_ref(),
                         memory,
                     },
                 ) {
@@ -1978,6 +2080,7 @@ impl Node {
                     BatchOptions {
                         threads,
                         json_fields: left_json.as_ref(),
+                        scoped_projections: left_scoped.as_ref(),
                         memory,
                     },
                 ) {
@@ -1990,9 +2093,15 @@ impl Node {
             }
             Node::Except(left, right, all) => {
                 let left_json = left.required_json_projection(variables);
+                let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
                 let right_json = right.required_json_projection(variables);
-                if left.batch_support(left_json.is_some(), variables).is_err()
-                    || right.batch_support(right_json.is_some(), variables).is_err()
+                let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
+                if left
+                    .batch_support(left_json.is_some(), left_scoped.as_ref(), variables)
+                    .is_err()
+                    || right
+                        .batch_support(right_json.is_some(), right_scoped.as_ref(), variables)
+                        .is_err()
                 {
                     return None;
                 }
@@ -2005,6 +2114,7 @@ impl Node {
                     BatchOptions {
                         threads,
                         json_fields: right_json.as_ref(),
+                        scoped_projections: right_scoped.as_ref(),
                         memory,
                     },
                 ) {
@@ -2025,6 +2135,7 @@ impl Node {
                     BatchOptions {
                         threads,
                         json_fields: left_json.as_ref(),
+                        scoped_projections: left_scoped.as_ref(),
                         memory,
                     },
                 ) {
@@ -2134,11 +2245,22 @@ impl Node {
         // Skip for bare DataSource — the columnar round-trip (parse to columns →
         // BatchToRowAdapter back to rows) is slower than direct row-based parsing
         // when there's no downstream operator (Filter, GroupBy) that benefits.
-        if !matches!(self, Node::DataSource(..)) && self.batch_support(required_roots.is_some(), &variables).is_ok() {
+        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        if !matches!(self, Node::DataSource(..))
+            && self
+                .batch_support(required_roots.is_some(), scoped.as_ref(), &variables)
+                .is_ok()
+        {
             let required = self.compute_required_fields_for_batch();
-            if let Some(batch_result) =
-                self.try_get_batch(&variables, &registry, &required, threads, required_roots, &memory)
-            {
+            if let Some(batch_result) = self.try_get_batch(
+                &variables,
+                &registry,
+                &required,
+                threads,
+                required_roots,
+                scoped.as_ref(),
+                &memory,
+            ) {
                 let batch_stream = batch_result?;
                 return Ok(ExecutionStream::Batches(batch_stream));
             }
@@ -2348,7 +2470,7 @@ impl Node {
                     left_key_fields,
                     right_key_fields,
                     residual.as_ref().map(|r| *r.clone()),
-                    join_type.clone(),
+                    *join_type,
                     hash_memory,
                     registry,
                 )))
@@ -3621,6 +3743,7 @@ mod tests {
                 BatchOptions {
                     threads: 4,
                     json_fields: Some(&fields),
+                    scoped_projections: None,
                     memory: &memory,
                 }
             )
@@ -3640,6 +3763,7 @@ mod tests {
                     BatchOptions {
                         threads,
                         json_fields: Some(&fields),
+                        scoped_projections: None,
                         memory,
                     }
                 )
@@ -3701,6 +3825,7 @@ mod tests {
                 BatchOptions {
                     threads: 4,
                     json_fields: Some(&JsonProjection::default()),
+                    scoped_projections: None,
                     memory: &crate::execution::memory::MemoryTracker::default()
                 },
             )
@@ -3985,6 +4110,7 @@ mod tests {
                     BatchOptions {
                         threads: 4,
                         json_fields: Some(&fields),
+                        scoped_projections: None,
                         memory,
                     },
                 )
@@ -4044,6 +4170,7 @@ mod tests {
         let options = |threads| BatchOptions {
             threads,
             json_fields: Some(&fields),
+            scoped_projections: None,
             memory: &memory,
         };
         let eligible = Node::Map(named.clone(), source.clone());
@@ -4078,6 +4205,7 @@ mod tests {
         let options = |threads| BatchOptions {
             threads,
             json_fields: Some(&fields),
+            scoped_projections: None,
             memory: &memory,
         };
         let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);

@@ -1,0 +1,439 @@
+//! Comprehensive parity and contract tests for vectorized and parallel Batch Hash Join:
+//! INNER, LEFT, RIGHT, multi-key, residual predicates, NULL/MISSING keys, scoped vs bare
+//! column resolution, empty tables, error propagation, 3-way joins, >16 MiB morsel-parallel
+//! fused pipelines, and `--max-memory` bounds.
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use tempfile::tempdir;
+
+fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+    cmd.args(args);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn logq");
+    if let Some(input) = stdin_bytes {
+        child.stdin.take().unwrap().write_all(input).unwrap();
+    }
+    child.wait_with_output().expect("wait for logq")
+}
+
+fn run_join_files(tables: &[(&str, &Path)], sql: &str, threads: usize, format: &str) -> Output {
+    let t = threads.to_string();
+    let table_args: Vec<String> = tables
+        .iter()
+        .map(|(name, path)| format!("{name}:jsonl={}", path.display()))
+        .collect();
+    let mut args = vec!["query", "--output", format, "--threads", &t];
+    for arg in &table_args {
+        args.push("--table");
+        args.push(arg);
+    }
+    args.push(sql);
+    run_cli(&args, None)
+}
+
+/// Force row-mode execution by piping the first table via `stdin` (valid for INNER/LEFT
+/// where `a` is the left probe side).
+fn run_join_row_oracle(
+    first_name: &str,
+    first_bytes: &[u8],
+    rest: &[(&str, &Path)],
+    sql: &str,
+    format: &str,
+) -> Output {
+    let first_arg = format!("{first_name}:jsonl=stdin");
+    let rest_args: Vec<String> = rest
+        .iter()
+        .map(|(name, path)| format!("{name}:jsonl={}", path.display()))
+        .collect();
+    let mut args = vec!["query", "--output", format, "--threads", "1", "--table", &first_arg];
+    for arg in &rest_args {
+        args.push("--table");
+        args.push(arg);
+    }
+    args.push(sql);
+    run_cli(&args, Some(first_bytes))
+}
+
+#[test]
+fn join_inner_left_right_match_row_oracle_across_threads_and_formats() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let c_path = dir.path().join("c.jsonl");
+
+    let a_bytes = concat!(
+        "{\"id\":1,\"k\":\"u\",\"score\":10,\"lat\":12.5,\"meta\":{\"env\":\"prod\"}}\n",
+        "{\"id\":1,\"k\":\"v\",\"score\":5,\"lat\":20.0,\"meta\":{\"env\":\"stage\"}}\n",
+        "{\"id\":1.0,\"k\":\"u\",\"score\":10,\"lat\":99.0,\"meta\":{\"env\":\"float\"}}\n",
+        "{\"id\":2,\"k\":\"u\",\"score\":3,\"lat\":7.5,\"meta\":{\"env\":\"dev\"}}\n",
+        "{\"id\":null,\"k\":\"u\",\"score\":9,\"lat\":1.0}\n",
+        "{\"k\":\"u\",\"score\":9,\"lat\":2.0}\n",
+        "{\"id\":3,\"k\":\"w\",\"score\":15,\"lat\":30.0,\"meta\":{\"env\":\"prod\"}}\n",
+        "{\"id\":-0.0,\"k\":\"z\",\"score\":1,\"lat\":4.0}\n",
+    )
+    .as_bytes();
+    let b_bytes = concat!(
+        "{\"id\":1,\"k\":\"u\",\"min_s\":6,\"tier\":\"ok\",\"cid\":100}\n",
+        "{\"id\":1,\"k\":\"u\",\"min_s\":8,\"tier\":\"ok2\",\"cid\":101}\n",
+        "{\"id\":1,\"k\":\"v\",\"min_s\":20,\"tier\":\"strict\",\"cid\":100}\n",
+        "{\"id\":3,\"k\":\"w\",\"min_s\":10,\"tier\":\"err\",\"cid\":101}\n",
+        "{\"id\":4,\"k\":\"u\",\"min_s\":1,\"tier\":\"only_b\",\"cid\":100}\n",
+        "{\"id\":null,\"k\":\"u\",\"min_s\":1,\"tier\":\"null_b\",\"cid\":100}\n",
+        "{\"id\":0.0,\"k\":\"z\",\"min_s\":0,\"tier\":\"zero\",\"cid\":100}\n",
+    )
+    .as_bytes();
+    let c_bytes = concat!(
+        "{\"cid\":100,\"label\":\"alpha\"}\n",
+        "{\"cid\":101,\"label\":\"beta\"}\n",
+    )
+    .as_bytes();
+
+    fs::write(&a_path, a_bytes).unwrap();
+    fs::write(&b_path, b_bytes).unwrap();
+    fs::write(&c_path, c_bytes).unwrap();
+
+    let queries = [
+        // Basic INNER & duplicate M*N matches in build order, NULL/MISSING & Int vs Float distinction.
+        "select a.id, a.score, b.tier from a inner join b on a.id = b.id",
+        // Comma join rewritten to HashJoin.
+        "select a.id, b.tier from a, b where a.id = b.id",
+        // Single Utf8 key join.
+        "select a.id, a.k, b.tier from a inner join b on a.k = b.k",
+        // Multi-key join.
+        "select a.id, a.k, b.tier from a inner join b on a.id = b.id and a.k = b.k",
+        // LEFT JOIN: scoped, bare, explicit AS aliases, duplicate bare column override.
+        "select a.id, a.score, b.tier from a left join b on a.id = b.id",
+        "select score, tier from a left join b on a.id = b.id",
+        "select id, tier from a left join b on a.id = b.id",
+        "select l.id, l.score, r.tier from a as l left join b as r on l.id = r.id",
+        // LEFT JOIN NULL vs MISSING semantics for qualified vs bare references.
+        "select a.id, b.tier from a left join b on a.id = b.id where b.tier is missing",
+        "select a.id, b.tier from a left join b on a.id = b.id where b.tier is null",
+        "select a.id, b.tier from a left join b on a.id = b.id where tier is null",
+        "select a.id, b.tier from a left join b on a.id = b.id where tier is missing",
+        // Residual predicates on INNER and LEFT (including fallback when all candidates fail residual).
+        "select a.id, a.score, b.tier from a inner join b on a.id = b.id and a.score > b.min_s",
+        "select a.id, a.score, b.tier from a left join b on a.id = b.id and a.k = b.k and a.score > b.min_s",
+        // Post-join WHERE, GROUP BY, ORDER BY, LIMIT, DISTINCT, computed expressions, nested fields.
+        "select b.tier, count(*) as cnt, avg(a.lat) as avg_lat from a inner join b on a.id = b.id group by b.tier order by cnt desc, b.tier asc",
+        "select distinct b.tier from a left join b on a.id = b.id",
+        "select a.meta.env as env, upper(b.tier) as utier, a.lat + 1.5 as lat2 from a inner join b on a.id = b.id where a.score >= 5",
+        "select a.id, b.tier from a inner join b on a.id = b.id order by a.lat desc limit 4",
+        // 3-way join.
+        "select a.id, b.tier, c.label from a inner join b on a.id = b.id inner join c on b.cid = c.cid",
+        "select a.id, b.tier, c.label from a left join b on a.id = b.id left join c on b.cid = c.cid",
+    ];
+
+    for sql in queries {
+        for fmt in ["csv", "ndjson"] {
+            let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b_path), ("c", &c_path)], sql, fmt);
+            assert!(
+                oracle.status.success(),
+                "oracle failed for `{sql}` ({fmt}): {}",
+                String::from_utf8_lossy(&oracle.stderr)
+            );
+            for threads in [1, 4] {
+                let actual = run_join_files(&[("a", &a_path), ("b", &b_path), ("c", &c_path)], sql, threads, fmt);
+                assert!(
+                    actual.status.success(),
+                    "batch failed for `{sql}` (threads={threads}, {fmt}): {}",
+                    String::from_utf8_lossy(&actual.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stdout),
+                    String::from_utf8_lossy(&oracle.stdout),
+                    "mismatch for `{sql}` (threads={threads}, {fmt})"
+                );
+            }
+        }
+    }
+
+    // Unsupported batch shapes (SELECT *, whole-alias) must fall back to row and match oracle in ndjson.
+    for sql in [
+        "select * from a inner join b on a.id = b.id",
+        "select a, b.tier from a inner join b on a.id = b.id",
+    ] {
+        let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b_path)], sql, "ndjson");
+        assert!(oracle.status.success());
+        let actual = run_join_files(&[("a", &a_path), ("b", &b_path)], sql, 4, "ndjson");
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, oracle.stdout, "fallback mismatch for `{sql}`");
+    }
+
+    // RIGHT JOIN (swapped internally to LEFT JOIN; pipe `a` as stdin to force row-mode oracle).
+    for sql in [
+        "select a.id as aid, b.id as bid, b.tier from a right join b on a.id = b.id",
+        "select score, tier from a right outer join b on a.id = b.id and a.score > b.min_s",
+    ] {
+        for fmt in ["csv", "ndjson"] {
+            let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b_path)], sql, fmt);
+            assert!(
+                oracle.status.success(),
+                "RIGHT oracle failed for `{sql}` ({fmt}): {}",
+                String::from_utf8_lossy(&oracle.stderr)
+            );
+            for threads in [1, 4] {
+                let actual = run_join_files(&[("a", &a_path), ("b", &b_path)], sql, threads, fmt);
+                assert!(actual.status.success());
+                assert_eq!(
+                    String::from_utf8_lossy(&actual.stdout),
+                    String::from_utf8_lossy(&oracle.stdout),
+                    "RIGHT mismatch for `{sql}` (threads={threads}, {fmt})"
+                );
+            }
+        }
+    }
+
+    // Heterogeneous ELB x JSONL join must execute in batch mode and match row oracle.
+    let elb_dim_path = dir.path().join("elb_dim.jsonl");
+    fs::write(
+        &elb_dim_path,
+        "{\"code\":\"200\",\"label\":\"ok\"}\n{\"code\":\"500\",\"label\":\"err\"}\n",
+    )
+    .unwrap();
+    let elb_sql = "select e.elb_status_code, d.label from e inner join d on e.elb_status_code = d.code";
+    let elb_bytes = fs::read("data/AWSELB.log").unwrap();
+    let d_arg = format!("d:jsonl={}", elb_dim_path.display());
+    let elb_oracle = run_cli(
+        &[
+            "query",
+            "--output",
+            "csv",
+            "--threads",
+            "1",
+            "--table",
+            "e:elb=stdin",
+            "--table",
+            &d_arg,
+            elb_sql,
+        ],
+        Some(&elb_bytes),
+    );
+    assert!(
+        elb_oracle.status.success(),
+        "ELB join oracle failed: {}",
+        String::from_utf8_lossy(&elb_oracle.stderr)
+    );
+    let elb_batch = run_cli(
+        &[
+            "query",
+            "--output",
+            "csv",
+            "--threads",
+            "4",
+            "--table",
+            "e:elb=data/AWSELB.log",
+            "--table",
+            &d_arg,
+            elb_sql,
+        ],
+        None,
+    );
+    assert!(elb_batch.status.success());
+    assert_eq!(elb_batch.stdout, elb_oracle.stdout);
+    let elb_explain = run_cli(
+        &[
+            "explain",
+            "--table",
+            "e:elb=data/AWSELB.log",
+            "--table",
+            &d_arg,
+            elb_sql,
+        ],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&elb_explain.stdout).contains("Execution pipeline: batch"),
+        "expected batch pipeline for ELB x JSONL join, got:\n{}",
+        String::from_utf8_lossy(&elb_explain.stdout)
+    );
+}
+
+#[test]
+fn join_empty_tables_and_error_ordering() {
+    let dir = tempdir().unwrap();
+    let empty_path = dir.path().join("empty.jsonl");
+    let data_path = dir.path().join("data.jsonl");
+    let bad_path = dir.path().join("bad.jsonl");
+    let cast_path = dir.path().join("cast.jsonl");
+
+    let data_bytes = b"{\"id\":1,\"x\":\"a\"}\n{\"id\":2,\"x\":\"b\"}\n";
+    let bad_bytes = b"{\"id\":1,\"x\":\"a\"}\nnot json\n";
+    let cast_bytes = b"{\"id\":1,\"tag\":\"10\"}\n{\"id\":1,\"tag\":\"bad\"}\n{\"id\":1,\"tag\":\"20\"}\n";
+
+    fs::write(&empty_path, b"").unwrap();
+    fs::write(&data_path, data_bytes).unwrap();
+    fs::write(&bad_path, bad_bytes).unwrap();
+    fs::write(&cast_path, cast_bytes).unwrap();
+
+    // Empty right on INNER and LEFT (including bare `id` preservation on empty right LEFT JOIN).
+    for sql in [
+        "select a.id, b.x as bx from a inner join b on a.id = b.id",
+        "select a.id, b.x as bx from a left join b on a.id = b.id",
+        "select id, x from a left join b on a.id = b.id",
+    ] {
+        let oracle = run_join_row_oracle("a", data_bytes, &[("b", &empty_path)], sql, "csv");
+        let actual = run_join_files(&[("a", &data_path), ("b", &empty_path)], sql, 1, "csv");
+        assert!(oracle.status.success());
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, oracle.stdout, "empty-right mismatch for `{sql}`");
+    }
+
+    // INNER JOIN with empty right MUST still drain left and surface malformed left JSON.
+    let bad_left = run_join_files(
+        &[("a", &bad_path), ("b", &empty_path)],
+        "select a.id, b.id as bid from a inner join b on a.id = b.id",
+        1,
+        "csv",
+    );
+    assert!(
+        !bad_left.status.success(),
+        "INNER JOIN with empty right must still validate left JSON"
+    );
+
+    // Empty left MUST still build right and surface malformed right JSON.
+    let bad_right = run_join_files(
+        &[("a", &empty_path), ("b", &bad_path)],
+        "select a.id, b.id as bid from a inner join b on a.id = b.id",
+        1,
+        "csv",
+    );
+    assert!(
+        !bad_right.status.success(),
+        "empty left must still surface malformed right JSON"
+    );
+
+    // Residual predicate evaluation error emits earlier rows and surfaces exact Type Mismatch.
+    let res_sql = "select a.id, a.tag, b.x from a inner join b on a.id = b.id and cast(a.tag as int) > 5";
+    let oracle = run_join_row_oracle("a", cast_bytes, &[("b", &data_path)], res_sql, "csv");
+    let actual = run_join_files(&[("a", &cast_path), ("b", &data_path)], res_sql, 1, "csv");
+    assert!(!oracle.status.success());
+    assert!(!actual.status.success());
+    assert_eq!(
+        actual.stdout, oracle.stdout,
+        "prefix rows before residual error must match"
+    );
+    assert!(
+        String::from_utf8_lossy(&actual.stderr).contains("Type Mismatch"),
+        "expected Type Mismatch, got: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+}
+
+#[test]
+fn join_large_parallel_morsel_pipeline_explain_and_max_memory() {
+    let dir = tempdir().unwrap();
+    let fact_path = dir.path().join("fact.jsonl");
+    let dim_path = dir.path().join("dim.jsonl");
+
+    // >16 MiB fact table crossing PARALLEL_THRESHOLD.
+    {
+        let file = File::create(&fact_path).unwrap();
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
+        let statuses = [200, 201, 400, 404, 500, 503, 999];
+        for i in 0..100_000 {
+            let status = statuses[i % statuses.len()];
+            let latency = ((i * 29) % 500) as f32 + 0.5;
+            writeln!(
+                w,
+                "{{\"request_id\":\"r-{i:07}\",\"status\":{status},\"latency_ms\":{latency},\"pad\":\"{}\"}}",
+                "x".repeat(140)
+            )
+            .unwrap();
+        }
+        w.flush().unwrap();
+    }
+    assert!(fs::metadata(&fact_path).unwrap().len() >= 16 * 1024 * 1024);
+
+    fs::write(
+        &dim_path,
+        concat!(
+            "{\"status\":200,\"tier\":\"ok\"}\n",
+            "{\"status\":201,\"tier\":\"ok\"}\n",
+            "{\"status\":400,\"tier\":\"client_err\"}\n",
+            "{\"status\":404,\"tier\":\"client_err\"}\n",
+            "{\"status\":500,\"tier\":\"server_err\"}\n",
+            "{\"status\":503,\"tier\":\"server_err\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let fact_arg = format!("it:jsonl={}", fact_path.display());
+    let dim_arg = format!("dim:jsonl={}", dim_path.display());
+
+    // Explain must report `Execution pipeline: batch` for batchable joins.
+    for sql in [
+        "select dim.tier, count(*) as cnt, avg(it.latency_ms) as avg_lat from it inner join dim on it.status = dim.status group by dim.tier order by cnt desc",
+        "select it.request_id, dim.tier from it left join dim on it.status = dim.status where it.latency_ms > 450",
+        "select it.request_id, dim.tier from it right join dim on it.status = dim.status",
+    ] {
+        let out = run_cli(&["explain", "--table", &fact_arg, "--table", &dim_arg, sql], None);
+        assert!(out.status.success(), "explain failed for `{sql}`");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Execution pipeline: batch"),
+            "expected batch pipeline for `{sql}`, got:\n{stdout}"
+        );
+    }
+
+    // Parallel morsel-fused JOIN + GROUP BY + ORDER BY and streaming JOIN + WHERE must match 1 thread.
+    for sql in [
+        "select dim.tier, count(*) as cnt, avg(it.latency_ms) as avg_lat from it inner join dim on it.status = dim.status group by dim.tier order by cnt desc, dim.tier asc",
+        "select it.request_id, dim.tier from it inner join dim on it.status = dim.status where it.latency_ms > 490",
+        "select it.request_id, dim.tier from it left join dim on it.status = dim.status where it.status = 999",
+        "select it.request_id, it.latency_ms, dim.tier from it inner join dim on it.status = dim.status order by it.latency_ms desc, it.request_id asc limit 20",
+    ] {
+        let single = run_join_files(&[("it", &fact_path), ("dim", &dim_path)], sql, 1, "csv");
+        assert!(
+            single.status.success(),
+            "single-thread failed for `{sql}`: {}",
+            String::from_utf8_lossy(&single.stderr)
+        );
+        for threads in [2, 4, 8] {
+            let par = run_join_files(&[("it", &fact_path), ("dim", &dim_path)], sql, threads, "csv");
+            assert!(
+                par.status.success(),
+                "parallel failed for `{sql}` (threads={threads}): {}",
+                String::from_utf8_lossy(&par.stderr)
+            );
+            assert_eq!(par.stdout, single.stdout, "mismatch for `{sql}` at threads={threads}");
+        }
+    }
+
+    // `--max-memory` must reject an oversized build table cleanly.
+    let big_dim_path = dir.path().join("big_dim.jsonl");
+    let mut buf = String::new();
+    for i in 0..500 {
+        buf.push_str(&format!("{{\"status\":{i},\"tier\":\"{}\"}}\n", "z".repeat(120)));
+    }
+    fs::write(&big_dim_path, buf.as_bytes()).unwrap();
+    let big_dim_arg = format!("dim:jsonl={}", big_dim_path.display());
+    let oom = run_cli(
+        &[
+            "query",
+            "--output",
+            "csv",
+            "--max-memory",
+            "1KiB",
+            "--table",
+            &fact_arg,
+            "--table",
+            &big_dim_arg,
+            "select dim.tier from it inner join dim on it.status = dim.status",
+        ],
+        None,
+    );
+    assert!(!oom.status.success(), "expected memory budget failure");
+    assert!(
+        String::from_utf8_lossy(&oom.stderr).contains("memory budget"),
+        "expected memory budget error, got: {}",
+        String::from_utf8_lossy(&oom.stderr)
+    );
+}

@@ -10,7 +10,9 @@
 //! `evaluate_batch_predicate_in_row_order`, which raises the first failing row's.
 
 use crate::common::types::{Value, Variables};
-use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, TypedColumn};
+use crate::execution::batch::{
+    BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnScope, TypedColumn, resolve_column_path,
+};
 use crate::execution::batch_expression::BoundFormula;
 use crate::execution::types::{Expression, Formula, Relation, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -39,20 +41,33 @@ impl PredicateTruth {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_batch_predicate(
     formula: &Formula,
     batch: &ColumnBatch,
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
 ) -> StreamResult<Bitmap> {
+    evaluate_batch_predicate_scoped(formula, batch, &[], variables, registry)
+}
+
+pub(crate) fn evaluate_batch_predicate_scoped(
+    formula: &Formula,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+) -> StreamResult<Bitmap> {
     let active = batch.selection.to_bitmap(batch.len);
-    Ok(evaluate_truth(formula, batch, variables, registry, &active)?.yes)
+    Ok(evaluate_truth(formula, batch, scopes, variables, registry, &active)?.yes)
 }
 
 /// A predicate that fails on an active row of a batch, as the row filter sees it.
 pub(crate) struct PredicateFailure {
     /// The rows before the first failing row for which the predicate is TRUE.
     pub(crate) passed: Bitmap,
+    /// Index of the first active row whose evaluation failed.
+    pub(crate) failed_row: usize,
     /// The error of the first failing row.
     pub(crate) error: StreamError,
 }
@@ -70,19 +85,40 @@ pub(crate) fn evaluate_batch_predicate_in_row_order(
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
 ) -> Result<Bitmap, PredicateFailure> {
-    evaluate_batch_predicate(formula, batch, variables, registry).map_err(|error| {
+    evaluate_batch_predicate_in_row_order_scoped(formula, batch, &[], variables, registry)
+}
+
+pub(crate) fn evaluate_batch_predicate_in_row_order_scoped(
+    formula: &Formula,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+) -> Result<Bitmap, PredicateFailure> {
+    evaluate_batch_predicate_scoped(formula, batch, scopes, variables, registry).map_err(|error| {
         let active = batch.selection.to_bitmap(batch.len);
         let mut passed = Bitmap::all_unset(batch.len);
-        let rows = row_truths(formula, batch, variables, registry, &active, |row, truth| {
+        let mut last_ok_row: Option<usize> = None;
+        let rows = row_truths(formula, batch, scopes, variables, registry, &active, |row, truth| {
+            last_ok_row = Some(row);
             if truth == Some(true) {
                 passed.set(row);
             }
         });
         match rows {
-            Err(error) => PredicateFailure { passed, error },
+            Err(error) => {
+                let start = last_ok_row.map_or(0, |r| r + 1);
+                let failed_row = (start..batch.len).find(|&r| active.is_set(r)).unwrap_or(start);
+                PredicateFailure {
+                    passed,
+                    failed_row,
+                    error,
+                }
+            }
             // The evaluators agree on which rows fail, so this is not reached; keep the error.
             Ok(()) => PredicateFailure {
                 passed: Bitmap::all_unset(batch.len),
+                failed_row: 0,
                 error,
             },
         }
@@ -92,6 +128,7 @@ pub(crate) fn evaluate_batch_predicate_in_row_order(
 fn evaluate_truth(
     formula: &Formula,
     batch: &ColumnBatch,
+    scopes: &[ColumnScope],
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     active: &Bitmap,
@@ -109,9 +146,9 @@ fn evaluate_truth(
             batch.len,
         )),
         Formula::And(left, right) => {
-            let left = evaluate_truth(left, batch, variables, registry, active)?;
+            let left = evaluate_truth(left, batch, scopes, variables, registry, active)?;
             let right_active = left.yes.or(&left.unknown);
-            let right = evaluate_truth(right, batch, variables, registry, &right_active)?;
+            let right = evaluate_truth(right, batch, scopes, variables, registry, &right_active)?;
             let unknown = left
                 .unknown
                 .and(&right.yes.or(&right.unknown))
@@ -122,9 +159,9 @@ fn evaluate_truth(
             })
         }
         Formula::Or(left, right) => {
-            let left = evaluate_truth(left, batch, variables, registry, active)?;
+            let left = evaluate_truth(left, batch, scopes, variables, registry, active)?;
             let right_active = active.and(&left.yes.not(batch.len));
-            let right = evaluate_truth(right, batch, variables, registry, &right_active)?;
+            let right = evaluate_truth(right, batch, scopes, variables, registry, &right_active)?;
             let unknown = left.unknown.and(&right.yes.not(batch.len)).or(&right.unknown);
             Ok(PredicateTruth {
                 yes: left.yes.or(&right.yes),
@@ -132,7 +169,7 @@ fn evaluate_truth(
             })
         }
         Formula::Not(inner) => {
-            let inner = evaluate_truth(inner, batch, variables, registry, active)?;
+            let inner = evaluate_truth(inner, batch, scopes, variables, registry, active)?;
             Ok(PredicateTruth {
                 yes: active.and(&inner.yes.or(&inner.unknown).not(batch.len)),
                 unknown: inner.unknown,
@@ -141,16 +178,16 @@ fn evaluate_truth(
         Formula::Predicate(relation, left, right) => {
             if let Expression::Variable(path) = left.as_ref() {
                 if let (Some(index), Some(value)) = (
-                    single_attr_name(path).and_then(|name| batch.names.iter().rposition(|n| n == name)),
-                    invariant_value(right, batch, variables),
+                    resolve_direct_column(&batch.names, scopes, path),
+                    invariant_value(right, batch, scopes, variables),
                 ) {
                     return evaluate_column_truth(&batch.columns[index], relation, value, batch.len, active);
                 }
             }
             if let Expression::Variable(path) = right.as_ref() {
                 if let (Some(index), Some(value)) = (
-                    single_attr_name(path).and_then(|name| batch.names.iter().rposition(|n| n == name)),
-                    invariant_value(left, batch, variables),
+                    resolve_direct_column(&batch.names, scopes, path),
+                    invariant_value(left, batch, scopes, variables),
                 ) {
                     return evaluate_column_truth(
                         &batch.columns[index],
@@ -161,11 +198,10 @@ fn evaluate_truth(
                     );
                 }
             }
-            evaluate_scalar_truth(formula, batch, variables, registry, active)
+            evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
         Formula::IsNull(expr) | Formula::IsNotNull(expr) | Formula::IsMissing(expr) | Formula::IsNotMissing(expr) => {
-            if let Some(index) = expr_to_column_name(expr).and_then(|name| batch.names.iter().rposition(|n| n == name))
-            {
+            if let Some(index) = expr_to_column_index(expr, &batch.names, scopes) {
                 let column = &batch.columns[index];
                 // Mixed columns can contain actual NULL/MISSING values even when
                 // older fixed-format producers mark their validity bits present.
@@ -181,7 +217,7 @@ fn evaluate_truth(
                     return Ok(PredicateTruth::known(yes.and(active), batch.len));
                 }
             }
-            evaluate_scalar_truth(formula, batch, variables, registry, active)
+            evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
         Formula::Like(expr, pattern) | Formula::NotLike(expr, pattern) => {
             if let Some(result) = try_dict_like_pushdown(
@@ -189,13 +225,14 @@ fn evaluate_truth(
                 pattern,
                 matches!(formula, Formula::NotLike(..)),
                 batch,
+                scopes,
                 variables,
                 registry,
                 active,
             )? {
                 return Ok(result);
             }
-            evaluate_scalar_truth(formula, batch, variables, registry, active)
+            evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
         Formula::In(expr, list) | Formula::NotIn(expr, list) => {
             // A column membership test against batch-invariant items is the OR of the
@@ -204,13 +241,10 @@ fn evaluate_truth(
             // row evaluator evaluates per row and only up to the first match, keep the
             // row fallback, so their errors surface for exactly the same rows.
             if let Expression::Variable(path) = expr.as_ref() {
-                if let (Some(index), false) = (
-                    single_attr_name(path).and_then(|name| batch.names.iter().rposition(|n| n == name)),
-                    list.is_empty(),
-                ) {
+                if let (Some(index), false) = (resolve_direct_column(&batch.names, scopes, path), list.is_empty()) {
                     if let Some(items) = list
                         .iter()
-                        .map(|item| invariant_value(item, batch, variables))
+                        .map(|item| invariant_value(item, batch, scopes, variables))
                         .collect::<Option<Vec<_>>>()
                     {
                         let truth = evaluate_column_in_truth(&batch.columns[index], &items, batch.len, active)?;
@@ -225,20 +259,26 @@ fn evaluate_truth(
                     }
                 }
             }
-            evaluate_scalar_truth(formula, batch, variables, registry, active)
+            evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
-        _ => evaluate_scalar_truth(formula, batch, variables, registry, active),
+        _ => evaluate_scalar_truth(formula, batch, scopes, variables, registry, active),
     }
 }
 
 // Borrow direct literals and external scope values once per batch, while
 // preserving row-column shadowing of scope names supplied by library callers.
-fn invariant_value<'a>(expression: &'a Expression, batch: &ColumnBatch, variables: &'a Variables) -> Option<&'a Value> {
+fn invariant_value<'a>(
+    expression: &'a Expression,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &'a Variables,
+) -> Option<&'a Value> {
     match expression {
         Expression::Constant(value) => Some(value),
         Expression::Variable(path) => {
             let name = single_attr_name(path)?;
-            if batch.names.iter().any(|column| column == name) {
+            if resolve_column_path(&batch.names, scopes, path).is_some() || scopes.iter().any(|s| s.matches_alias(name))
+            {
                 None
             } else {
                 Some(variables.get(name).unwrap_or(&Value::Missing))
@@ -539,16 +579,18 @@ fn evaluate_column_vs_constant(
 
 /// Match only active strings, caching compiled patterns across batches and
 /// evaluating each referenced dictionary entry at most once within a batch.
+#[allow(clippy::too_many_arguments)]
 fn try_dict_like_pushdown(
     expr: &Expression,
     pattern_expr: &Expression,
     is_not_like: bool,
     batch: &ColumnBatch,
+    scopes: &[ColumnScope],
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     active: &Bitmap,
 ) -> StreamResult<Option<PredicateTruth>> {
-    let Some(col_idx) = expr_to_column_name(expr).and_then(|name| batch.names.iter().rposition(|n| n == name)) else {
+    let Some(col_idx) = expr_to_column_index(expr, &batch.names, scopes) else {
         return Ok(None);
     };
     let col = &batch.columns[col_idx];
@@ -557,7 +599,7 @@ fn try_dict_like_pushdown(
     }
     let pattern = match pattern_expr {
         Expression::Constant(value) => value.clone(),
-        Expression::Variable(path) if matches!(path.path_segments.first(), Some(PathSegment::AttrName(name)) if !batch.names.contains(name)) => {
+        Expression::Variable(path) if matches!(path.path_segments.first(), Some(PathSegment::AttrName(name)) if resolve_column_path(&batch.names, scopes, path).is_none() && !scopes.iter().any(|s| s.matches_alias(name))) => {
             pattern_expr.expression_value_impl(variables, None, registry)?
         }
         _ => return Ok(None),
@@ -628,16 +670,25 @@ fn try_dict_like_pushdown(
 fn evaluate_scalar_truth(
     formula: &Formula,
     batch: &ColumnBatch,
+    scopes: &[ColumnScope],
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     active: &Bitmap,
 ) -> StreamResult<PredicateTruth> {
     let mut result = PredicateTruth::known(Bitmap::all_unset(batch.len), batch.len);
-    row_truths(formula, batch, variables, registry, active, |row, truth| match truth {
-        Some(true) => result.yes.set(row),
-        None => result.unknown.set(row),
-        Some(false) => {}
-    })?;
+    row_truths(
+        formula,
+        batch,
+        scopes,
+        variables,
+        registry,
+        active,
+        |row, truth| match truth {
+            Some(true) => result.yes.set(row),
+            None => result.unknown.set(row),
+            Some(false) => {}
+        },
+    )?;
     Ok(result)
 }
 
@@ -646,6 +697,7 @@ fn evaluate_scalar_truth(
 fn row_truths(
     formula: &Formula,
     batch: &ColumnBatch,
+    scopes: &[ColumnScope],
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     active: &Bitmap,
@@ -658,7 +710,7 @@ fn row_truths(
             names: batch.names.clone(),
             types: Vec::new(),
         };
-        let mut bound = BoundFormula::bind(formula, &schema, variables, registry);
+        let mut bound = BoundFormula::bind_scoped(formula, &schema, scopes, variables, registry);
         for row in 0..batch.len {
             if !active.is_set(row) {
                 continue;
@@ -696,9 +748,15 @@ fn single_attr_name(path: &PathExpr) -> Option<&str> {
     None
 }
 
-fn expr_to_column_name(expr: &Expression) -> Option<&str> {
+fn resolve_direct_column(names: &[String], scopes: &[ColumnScope], path: &PathExpr) -> Option<usize> {
+    resolve_column_path(names, scopes, path)
+        .filter(|&(_, next)| next >= path.path_segments.len())
+        .map(|(index, _)| index)
+}
+
+fn expr_to_column_index(expr: &Expression, names: &[String], scopes: &[ColumnScope]) -> Option<usize> {
     if let Expression::Variable(path) = expr {
-        single_attr_name(path)
+        resolve_direct_column(names, scopes, path)
     } else {
         None
     }

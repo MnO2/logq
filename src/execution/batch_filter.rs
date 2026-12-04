@@ -4,7 +4,7 @@
 
 use crate::common::types::Variables;
 use crate::execution::batch::*;
-use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order;
+use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order_scoped;
 use crate::execution::types::{Formula, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::simd::selection::SelectionVector;
@@ -16,6 +16,7 @@ pub(crate) struct BatchFilterOperator {
     variables: Variables,
     registry: Arc<FunctionRegistry>,
     schema: BatchSchema,
+    scopes: Vec<ColumnScope>,
     failed: DeferredError,
 }
 
@@ -30,6 +31,7 @@ impl BatchFilterOperator {
             names: child.schema().names.clone(),
             types: child.schema().types.clone(),
         };
+        let scopes = child.scopes().to_vec();
         // Fold constant sub-expressions before execution
         let formula = formula.fold_constants();
         Self {
@@ -38,6 +40,7 @@ impl BatchFilterOperator {
             variables,
             registry,
             schema,
+            scopes,
             failed: DeferredError::default(),
         }
     }
@@ -47,15 +50,20 @@ impl BatchStream for BatchFilterOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.failed.raise()?;
         while let Some(mut batch) = self.child.next_batch()? {
-            let result_bm =
-                match evaluate_batch_predicate_in_row_order(&self.formula, &batch, &self.variables, &self.registry) {
-                    Ok(bitmap) => bitmap,
-                    Err(failure) => {
-                        // Only active rows are evaluated, so `passed` is within the selection.
-                        batch.selection = SelectionVector::Bitmap(failure.passed);
-                        return self.failed.defer(batch, failure.error);
-                    }
-                };
+            let result_bm = match evaluate_batch_predicate_in_row_order_scoped(
+                &self.formula,
+                &batch,
+                &self.scopes,
+                &self.variables,
+                &self.registry,
+            ) {
+                Ok(bitmap) => bitmap,
+                Err(failure) => {
+                    // Only active rows are evaluated, so `passed` is within the selection.
+                    batch.selection = SelectionVector::Bitmap(failure.passed);
+                    return self.failed.defer(batch, failure.error);
+                }
+            };
 
             // Combine with existing selection
             let new_selection = match batch.selection {
@@ -75,6 +83,10 @@ impl BatchStream for BatchFilterOperator {
 
     fn schema(&self) -> &BatchSchema {
         &self.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.scopes
     }
 
     fn close(&self) {

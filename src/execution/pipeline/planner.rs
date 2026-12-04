@@ -1,22 +1,25 @@
 //! Unified morsel-driven parallel pipeline planner.
 //!
-//! Decomposes composable subtrees (`DataSource -> [Filter | Map]*`) into a
+//! Decomposes composable subtrees (`DataSource -> [HashJoin | Filter | Map]*`) into a
 //! [`PipelineSource`] and bottom-up [`WorkerOp`] chain, then attaches the requested
 //! parallel sink (streaming, aggregation, distinct, or top-N).
 
 use crate::common::types::{DataSource, Variables};
-use crate::execution::batch::BatchStream;
+use crate::execution::batch::{BatchStream, ColumnScope};
+use crate::execution::batch_expression::BoundFormula;
 use crate::execution::batch_groupby::BatchGroupByOperator;
+use crate::execution::batch_hash_join::HashJoinTable;
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
+use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel::{self, TopNPruneSpec};
-use crate::execution::pipeline::operators::{WorkerOp, chain_schema, wrap_chain};
+use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::types::{
-    BatchOptions, CreateStreamResult, Expression, Formula, Named, NamedAggregate, Node, Ordering,
-    PARALLEL_TOP_N_MAX_LIMIT,
+    BatchOptions, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType, Named, NamedAggregate,
+    Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -25,9 +28,33 @@ use std::sync::Arc;
 enum RawStage<'a> {
     Filter(&'a Formula),
     Map(&'a [Named]),
+    HashJoin {
+        right: &'a Node,
+        equi_keys: &'a [(PathExpr, PathExpr)],
+        residual: Option<&'a Formula>,
+        join_type: LogicalJoinType,
+    },
 }
 
-/// Peel off composable `Map` and `Filter` stages down to a parallelizable `DataSource`.
+/// Whether `named_list` consists exclusively of direct column moves (`x`, `alias.x`, or `*`).
+pub(crate) fn is_simple_projection(named_list: &[Named], scoped: Option<&ScopedProjections>) -> bool {
+    named_list.iter().all(|named| match named {
+        Named::Expression(Expression::Variable(path), _) => match path.path_segments.as_slice() {
+            [PathSegment::AttrName(_)] => true,
+            [PathSegment::AttrName(alias), PathSegment::AttrName(_)] => {
+                scoped.is_some_and(|sp| sp.by_alias.contains_key(alias))
+            }
+            _ => false,
+        },
+        Named::Star => true,
+        _ => false,
+    })
+}
+
+/// Peel off composable `Map`, `Filter`, and `HashJoin` stages down to a parallelizable `DataSource`.
+///
+/// Validates leaf parallelizability BEFORE building any join right-hand hash tables so
+/// small/sequential plans never execute build sides twice.
 #[allow(clippy::too_many_arguments)]
 fn extract_pipeline(
     node: &Node,
@@ -38,10 +65,11 @@ fn extract_pipeline(
     allow_gzip: bool,
     allow_multi_files: bool,
     allow_star: bool,
-) -> Option<(PipelineSource, Vec<WorkerOp>)> {
+) -> Option<CreateStreamResult<(PipelineSource, Vec<WorkerOp>)>> {
     let BatchOptions {
         threads,
         json_fields,
+        scoped_projections,
         memory,
     } = options;
     if threads <= 1 {
@@ -51,6 +79,7 @@ fn extract_pipeline(
     // Walk downward collecting stages top-down.
     let mut stages_top_down: Vec<RawStage<'_>> = Vec::new();
     let mut current = node;
+    let mut has_join = false;
     loop {
         match current {
             Node::Filter(child, formula) => {
@@ -67,6 +96,28 @@ fn extract_pipeline(
                 stages_top_down.push(RawStage::Map(named_list));
                 current = child.as_ref();
             }
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                join_type,
+            } => {
+                if equi_keys.is_empty() || scoped_projections.is_none() {
+                    return None;
+                }
+                if residual.as_ref().is_some_and(|r| !BoundFormula::supports(r)) {
+                    return None;
+                }
+                has_join = true;
+                stages_top_down.push(RawStage::HashJoin {
+                    right: right.as_ref(),
+                    equi_keys,
+                    residual: residual.as_deref(),
+                    join_type: *join_type,
+                });
+                current = left.as_ref();
+            }
             Node::DataSource(..) => break,
             _ => return None,
         }
@@ -75,9 +126,13 @@ fn extract_pipeline(
     let Node::DataSource(datasource, bindings) = current else {
         return None;
     };
-    if !bindings.is_empty() {
-        return None;
-    }
+    let single_alias: Option<(String, bool)> = match bindings.as_slice() {
+        [] => None,
+        [b] if b.path_expr.path_segments.is_empty() && b.idx_name.is_none() => {
+            Some((b.name.clone(), b.preserve_source))
+        }
+        _ => return None,
+    };
 
     // Reverse to bottom-up order (from leaf DataSource upward).
     stages_top_down.reverse();
@@ -86,14 +141,7 @@ fn extract_pipeline(
     let mut has_complex_map = false;
     for stage in &stages_top_down {
         if let RawStage::Map(named_list) = stage {
-            let is_simple = named_list.iter().all(|named| match named {
-                Named::Expression(Expression::Variable(path), _) => {
-                    path.path_segments.len() == 1 && matches!(path.path_segments[0], PathSegment::AttrName(_))
-                }
-                Named::Star => true,
-                _ => false,
-            });
-            if !is_simple {
+            if !is_simple_projection(named_list, scoped_projections) {
                 if !BatchExpressionOperator::supports(named_list) {
                     return None;
                 }
@@ -101,9 +149,18 @@ fn extract_pipeline(
             }
         }
     }
+    if has_complex_map && has_join && !node.has_batch_expression_source() {
+        return None;
+    }
 
-    // For fixed-format scans, a Filter directly above DataSource is pushed into BatchScanOperator
-    // so rejected rows skip parsing non-filter columns.
+    // Resolve JSON projection for the leaf source (scoped alias projection or unscoped query projection).
+    let leaf_json_proj = match &single_alias {
+        Some((alias, _)) => scoped_projections.and_then(|sp| sp.by_alias.get(alias)),
+        None => json_fields,
+    };
+
+    // For fixed-format scans without an alias binding, a Filter directly above DataSource is
+    // pushed into BatchScanOperator so rejected rows skip parsing non-filter columns.
     let mut pushed_fixed_filter: Option<&Formula> = None;
     let mut ops_start_idx = 0;
 
@@ -121,7 +178,7 @@ fn extract_pipeline(
             {
                 PipelineSource::GzipJson {
                     path: path.clone(),
-                    projection: json_fields?.clone(),
+                    projection: leaf_json_proj?.clone(),
                 }
             } else {
                 let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) else {
@@ -130,21 +187,26 @@ fn extract_pipeline(
                 if is_json {
                     PipelineSource::MmapJson {
                         mmap: Arc::new(mmap),
-                        projection: json_fields?.clone(),
+                        projection: leaf_json_proj?.clone(),
                     }
                 } else {
                     if crate::execution::datasource::is_dynamic_format(format) {
                         return None;
                     }
                     let schema = LogSchema::from_format(format);
-                    if let Some(RawStage::Filter(formula)) = stages_top_down.first() {
-                        pushed_fixed_filter = Some(formula);
-                        ops_start_idx = 1;
+                    if single_alias.is_none() {
+                        if let Some(RawStage::Filter(formula)) = stages_top_down.first() {
+                            pushed_fixed_filter = Some(formula);
+                            ops_start_idx = 1;
+                        }
                     }
                     let filter_fields = pushed_fixed_filter
                         .map(|formula| crate::execution::field_analysis::extract_fields_from_formula(formula, &schema))
                         .unwrap_or_default();
-                    let mut all_fields = required_fields.to_vec();
+                    let mut all_fields = match &single_alias {
+                        Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
+                        None => required_fields.to_vec(),
+                    };
                     for &fi in &filter_fields {
                         if !all_fields.contains(&fi) {
                             all_fields.push(fi);
@@ -152,7 +214,7 @@ fn extract_pipeline(
                     }
                     all_fields.sort();
                     all_fields.dedup();
-                    if all_fields.is_empty() {
+                    if all_fields.is_empty() && single_alias.is_none() {
                         all_fields = (0..schema.field_count()).collect();
                     }
                     let pushed_predicate =
@@ -181,12 +243,12 @@ fn extract_pipeline(
                 };
                 PipelineSource::MmapJson {
                     mmap: Arc::new(mmap),
-                    projection: json_fields?.clone(),
+                    projection: leaf_json_proj?.clone(),
                 }
             } else if allow_multi_files {
                 PipelineSource::JsonFiles {
                     paths: Arc::new(paths.clone()),
-                    projection: json_fields?.clone(),
+                    projection: leaf_json_proj?.clone(),
                 }
             } else {
                 return None;
@@ -195,35 +257,77 @@ fn extract_pipeline(
         _ => return None,
     };
 
-    // Compile remaining bottom-up stages into WorkerOps, tracking schema for Named::Star expansion.
+    // Compile bottom-up stages into WorkerOps, building any join hash tables now that the
+    // parallel leaf source is confirmed eligible.
     let mut current_schema = source.schema();
-    let mut ops = Vec::with_capacity(stages_top_down.len().saturating_sub(ops_start_idx));
+    let mut current_scopes: Vec<ColumnScope> = Vec::new();
+    let mut ops = Vec::with_capacity(stages_top_down.len() + usize::from(single_alias.is_some()));
+
+    if let Some((alias, preserve_bare)) = single_alias {
+        let op = WorkerOp::AttachScope { alias, preserve_bare };
+        let (next_schema, next_scopes) = op.output_schema_and_scopes(&current_schema, &current_scopes);
+        current_schema = next_schema;
+        current_scopes = next_scopes;
+        ops.push(op);
+    }
+
+    let shared_scoped: Option<Arc<ScopedProjections>> = scoped_projections.cloned().map(Arc::new);
+
     for stage in &stages_top_down[ops_start_idx..] {
         let op = match stage {
+            RawStage::HashJoin {
+                right,
+                equi_keys,
+                residual,
+                join_type,
+            } => {
+                let right_fields = right.compute_required_fields_for_batch();
+                let right_stream = match right.try_get_batch_limited(variables, registry, &right_fields, None, options)
+                {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(err)) => return Some(Err(err)),
+                    None => return None,
+                };
+                let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
+                let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
+                let table = match HashJoinTable::build(right_stream, &right_keys, memory.clone()) {
+                    Ok(t) => t,
+                    Err(err) => return Some(Err(CreateStreamError::Stream(Box::new(err)))),
+                };
+                WorkerOp::HashJoinProbe {
+                    table,
+                    left_key_fields: left_keys,
+                    residual: residual.cloned(),
+                    join_type: *join_type,
+                    projections: shared_scoped.clone(),
+                    scope: variables.clone(),
+                    registry: registry.clone(),
+                }
+            }
             RawStage::Filter(formula) => WorkerOp::Filter {
                 formula: (*formula).clone(),
                 scope: variables.clone(),
                 registry: registry.clone(),
             },
             RawStage::Map(named_list) => {
-                let is_simple = named_list.iter().all(|named| match named {
-                    Named::Expression(Expression::Variable(path), _) => {
-                        path.path_segments.len() == 1 && matches!(path.path_segments[0], PathSegment::AttrName(_))
-                    }
-                    Named::Star => true,
-                    _ => false,
-                });
-                if is_simple {
+                if is_simple_projection(named_list, scoped_projections) {
                     let mut projection = Vec::new();
                     for named in *named_list {
                         match named {
                             Named::Star => {
-                                projection.extend(current_schema.names.iter().map(|n| (n.clone(), n.clone())));
+                                projection.extend(
+                                    current_schema
+                                        .names
+                                        .iter()
+                                        .map(|n| (PathExpr::new(vec![PathSegment::AttrName(n.clone())]), n.clone())),
+                                );
                             }
                             Named::Expression(Expression::Variable(path), alias) => {
-                                if let PathSegment::AttrName(name) = &path.path_segments[0] {
-                                    projection.push((name.clone(), alias.clone().unwrap_or_else(|| name.clone())));
-                                }
+                                let default_name = match path.path_segments.last() {
+                                    Some(PathSegment::AttrName(n)) => n.clone(),
+                                    _ => unreachable!("simple projection path"),
+                                };
+                                projection.push((path.clone(), alias.clone().unwrap_or(default_name)));
                             }
                             _ => unreachable!("simple projection"),
                         }
@@ -242,15 +346,17 @@ fn extract_pipeline(
                 }
             }
         };
-        current_schema = op.output_schema(&current_schema);
+        let (next_schema, next_scopes) = op.output_schema_and_scopes(&current_schema, &current_scopes);
+        current_schema = next_schema;
+        current_scopes = next_scopes;
         ops.push(op);
     }
 
-    Some((source, ops))
+    Some(Ok((source, ops)))
 }
 
-/// Build a dynamic work-stealing parallel streaming pipeline for `DataSource`, `Filter`, or `Map`
-/// subtrees, pushing JSONL filtering and projection directly into worker threads.
+/// Build a dynamic work-stealing parallel streaming pipeline for `DataSource`, `HashJoin`,
+/// `Filter`, or `Map` subtrees, pushing probing, filtering, and projection into workers.
 pub(crate) fn try_build_parallel_streaming(
     node: &Node,
     variables: &Variables,
@@ -259,7 +365,11 @@ pub(crate) fn try_build_parallel_streaming(
     row_limit: Option<usize>,
     options: BatchOptions<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-    let (source, ops) = extract_pipeline(node, variables, registry, required_fields, options, false, false, true)?;
+    let (source, ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, false, true)?
+    {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
+    };
     // Preserve sequential prefix-LIMIT evaluation semantics above computed expressions.
     if row_limit.is_some() && ops.iter().any(|op| matches!(op, WorkerOp::ExpressionProject { .. })) {
         return None;
@@ -276,7 +386,7 @@ pub(crate) fn try_build_parallel_streaming(
 }
 
 /// Build worker-local partial aggregation (and optional parallel top-N pruning) directly
-/// above a parallel pipeline source and its filter/projection operators.
+/// above a parallel pipeline source and its join/filter/projection operators.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_build_parallel_aggregation(
     keys: &[PathExpr],
@@ -291,8 +401,7 @@ pub(crate) fn try_build_parallel_aggregation(
     if options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
         return None;
     }
-    // Preserve existing planner requirement that GROUP BY sits over a Map (or pipeline).
-    let (source, ops) = extract_pipeline(
+    let (source, ops) = match extract_pipeline(
         source_node,
         variables,
         registry,
@@ -301,7 +410,10 @@ pub(crate) fn try_build_parallel_aggregation(
         true,
         true,
         false,
-    )?;
+    )? {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
+    };
     let stream: Box<dyn BatchStream> = match source {
         PipelineSource::GzipJson { path, projection } => {
             let gzip_ops = ops;
@@ -346,7 +458,7 @@ pub(crate) fn try_build_parallel_distinct(
     if options.threads <= 1 {
         return None;
     }
-    let (source, ops) = extract_pipeline(
+    let (source, ops) = match extract_pipeline(
         source_node,
         variables,
         registry,
@@ -355,8 +467,11 @@ pub(crate) fn try_build_parallel_distinct(
         true,
         true,
         false,
-    )?;
-    let out_schema = chain_schema(&source.schema(), &ops);
+    )? {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
+    };
+    let (out_schema, _) = chain_schema_and_scopes(&source.schema(), &ops);
     // Without columns DISTINCT has no key; grouping by none would yield one row.
     if out_schema.names.is_empty() {
         return None;
@@ -434,7 +549,7 @@ pub(crate) fn try_build_parallel_top_n(
             )
         }
         source => {
-            let (pipeline_source, mut ops) = extract_pipeline(
+            let (pipeline_source, mut ops) = match extract_pipeline(
                 source,
                 variables,
                 registry,
@@ -443,7 +558,10 @@ pub(crate) fn try_build_parallel_top_n(
                 false,
                 true,
                 false,
-            )?;
+            )? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
+            };
             ops.push(WorkerOp::TopN {
                 sort_columns: sort_columns.to_vec(),
                 orderings: orderings.to_vec(),

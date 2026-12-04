@@ -5,6 +5,7 @@ pub(crate) mod batch_distinct;
 pub(crate) mod batch_expression;
 pub mod batch_filter;
 pub mod batch_groupby;
+pub(crate) mod batch_hash_join;
 pub mod batch_limit;
 pub(crate) mod batch_orderby;
 pub mod batch_predicate;

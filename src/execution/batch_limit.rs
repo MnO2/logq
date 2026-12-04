@@ -64,6 +64,10 @@ impl BatchStream for BatchLimitOperator {
         &self.schema
     }
 
+    fn scopes(&self) -> &[ColumnScope] {
+        self.child.scopes()
+    }
+
     fn close(&self) {
         self.child.close();
     }

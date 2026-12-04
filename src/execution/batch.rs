@@ -384,11 +384,143 @@ pub enum ColumnType {
     Mixed,
 }
 
+/// Table-scope visibility of a column in a [`BatchStream`].
+///
+/// Streams without table aliases return an empty slice from [`BatchStream::scopes`]
+/// (zero overhead on single-table queries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnScope {
+    /// Visible under `alias.col` and (when `preserve_bare`) also under bare `col`.
+    Both { alias: String, preserve_bare: bool },
+    /// Visible only under `alias.col` (used for explicit `AS` or LEFT JOIN right qualified refs).
+    QualifiedOnly { alias: String },
+    /// Visible only under bare `col` (used for LEFT JOIN right bare NULL-padded refs).
+    BareOnly,
+}
+
+impl ColumnScope {
+    #[inline]
+    pub(crate) fn matches_alias(&self, alias: &str) -> bool {
+        match self {
+            Self::Both { alias: a, .. } | Self::QualifiedOnly { alias: a } => a == alias,
+            Self::BareOnly => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn allows_bare(&self) -> bool {
+        match self {
+            Self::Both { preserve_bare, .. } => *preserve_bare,
+            Self::QualifiedOnly { .. } => false,
+            Self::BareOnly => true,
+        }
+    }
+}
+
+/// Resolve a `PathExpr` against column `names` and optional table `scopes`.
+///
+/// Returns `(column_index, next_segment_idx)`:
+/// - `next_segment_idx == path.path_segments.len()` means a direct column read with no nested traversal.
+/// - Otherwise `path.path_segments[next_segment_idx..]` are remaining nested/array segments
+///   (if `path.path_segments[next_segment_idx]` is `ArrayIndex`, the array index applies to the column value).
+pub(crate) fn resolve_column_path(
+    names: &[String],
+    scopes: &[ColumnScope],
+    path: &crate::syntax::ast::PathExpr,
+) -> Option<(usize, usize)> {
+    use crate::syntax::ast::PathSegment;
+    let first = path.path_segments.first()?;
+    if scopes.is_empty() {
+        return match first {
+            PathSegment::AttrName(name) => names.iter().rposition(|n| n == name).map(|i| (i, 1)),
+            PathSegment::ArrayIndex(name, _) => names.iter().rposition(|n| n == name).map(|i| (i, 0)),
+            _ => None,
+        };
+    }
+    debug_assert_eq!(names.len(), scopes.len());
+    if let PathSegment::AttrName(alias) = first {
+        if scopes.iter().any(|s| s.matches_alias(alias)) {
+            let second = path.path_segments.get(1)?;
+            return match second {
+                PathSegment::AttrName(col) => names
+                    .iter()
+                    .zip(scopes.iter())
+                    .rposition(|(n, s)| s.matches_alias(alias) && n == col)
+                    .map(|i| (i, 2)),
+                PathSegment::ArrayIndex(col, _) => names
+                    .iter()
+                    .zip(scopes.iter())
+                    .rposition(|(n, s)| s.matches_alias(alias) && n == col)
+                    .map(|i| (i, 1)),
+                _ => None,
+            };
+        }
+    }
+    match first {
+        PathSegment::AttrName(col) => names
+            .iter()
+            .zip(scopes.iter())
+            .rposition(|(n, s)| s.allows_bare() && n == col)
+            .map(|i| (i, 1)),
+        PathSegment::ArrayIndex(col, _) => names
+            .iter()
+            .zip(scopes.iter())
+            .rposition(|(n, s)| s.allows_bare() && n == col)
+            .map(|i| (i, 0)),
+        _ => None,
+    }
+}
+
 /// Batch-oriented stream trait. Replaces RecordStream for SIMD operators.
 pub trait BatchStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>>;
     fn schema(&self) -> &BatchSchema;
+    fn scopes(&self) -> &[ColumnScope] {
+        &[]
+    }
     fn close(&self);
+}
+
+/// Zero-overhead adapter attaching table-alias [`ColumnScope`] metadata to a leaf [`BatchStream`].
+pub(crate) struct ScopedBatchStream {
+    child: Box<dyn BatchStream>,
+    scopes: Vec<ColumnScope>,
+}
+
+impl ScopedBatchStream {
+    pub(crate) fn new(child: Box<dyn BatchStream>, alias: String, preserve_bare: bool) -> Self {
+        let len = child.schema().names.len();
+        let scope = if preserve_bare {
+            ColumnScope::Both {
+                alias,
+                preserve_bare: true,
+            }
+        } else {
+            ColumnScope::QualifiedOnly { alias }
+        };
+        Self {
+            child,
+            scopes: vec![scope; len],
+        }
+    }
+}
+
+impl BatchStream for ScopedBatchStream {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        self.child.next_batch()
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        self.child.schema()
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.scopes
+    }
+
+    fn close(&self) {
+        self.child.close();
+    }
 }
 
 /// The error of the first failing row of a batch, raised after the rows before it.

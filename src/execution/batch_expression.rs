@@ -4,7 +4,9 @@
 //! evaluated lazily per active row, including their three-valued conditions.
 
 use crate::common::types::{Value, Variables, apply_path_to_value, get_value_by_path_expr_scoped};
-use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, TypedColumn};
+use crate::execution::batch::{
+    BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnScope, TypedColumn, resolve_column_path,
+};
 use crate::execution::types::{
     EvaluateResult, Expression, ExpressionError, ExpressionResult, Formula, Named, Relation, cast_value,
     with_like_regex,
@@ -19,6 +21,7 @@ pub(crate) enum BoundExpression {
     Column {
         index: usize,
         path: PathExpr,
+        next_segment: usize,
     },
     Function {
         function: Option<ResolvedFunction>,
@@ -55,27 +58,33 @@ impl BoundExpression {
         }
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn bind(
         expression: &Expression,
         schema: &BatchSchema,
         scope: &Variables,
         registry: &FunctionRegistry,
     ) -> Self {
+        Self::bind_scoped(expression, schema, &[], scope, registry)
+    }
+
+    pub(crate) fn bind_scoped(
+        expression: &Expression,
+        schema: &BatchSchema,
+        scopes: &[ColumnScope],
+        scope: &Variables,
+        registry: &FunctionRegistry,
+    ) -> Self {
         match expression {
             Expression::Constant(value) => Self::Constant(value.clone()),
-            Expression::Variable(path) => {
-                let name = match path.path_segments.first() {
-                    Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) => name,
-                    _ => unreachable!("planner checks supported expression paths"),
-                };
-                match schema.names.iter().rposition(|column| column == name) {
-                    Some(index) => Self::Column {
-                        index,
-                        path: path.clone(),
-                    },
-                    None => Self::Constant(get_value_by_path_expr_scoped(path, 0, scope, None)),
-                }
-            }
+            Expression::Variable(path) => match resolve_column_path(&schema.names, scopes, path) {
+                Some((index, next_segment)) => Self::Column {
+                    index,
+                    path: path.clone(),
+                    next_segment,
+                },
+                None => Self::Constant(get_value_by_path_expr_scoped(path, 0, scope, None)),
+            },
             Expression::Function(name, arguments) => Self::Function {
                 // Missing functions remain lazy: unknown-function errors occur
                 // only when this occurrence executes, after its arguments.
@@ -83,29 +92,34 @@ impl BoundExpression {
                 arguments: arguments
                     .iter()
                     .map(|argument| match argument {
-                        Named::Expression(expression, _) => Self::bind(expression, schema, scope, registry),
+                        Named::Expression(expression, _) => {
+                            Self::bind_scoped(expression, schema, scopes, scope, registry)
+                        }
                         Named::Star => unreachable!("planner checks function arguments"),
                     })
                     .collect(),
                 values: Vec::with_capacity(arguments.len()),
             },
-            Expression::Cast(inner, kind) => {
-                Self::Cast(Box::new(Self::bind(inner, schema, scope, registry)), kind.clone())
-            }
-            Expression::Logic(formula) => Self::Logic(Box::new(BoundFormula::bind(formula, schema, scope, registry))),
+            Expression::Cast(inner, kind) => Self::Cast(
+                Box::new(Self::bind_scoped(inner, schema, scopes, scope, registry)),
+                kind.clone(),
+            ),
+            Expression::Logic(formula) => Self::Logic(Box::new(BoundFormula::bind_scoped(
+                formula, schema, scopes, scope, registry,
+            ))),
             Expression::Branch(branches, otherwise) => Self::Branch(
                 branches
                     .iter()
                     .map(|(condition, value)| {
                         (
-                            BoundFormula::bind(condition, schema, scope, registry),
-                            Self::bind(value, schema, scope, registry),
+                            BoundFormula::bind_scoped(condition, schema, scopes, scope, registry),
+                            Self::bind_scoped(value, schema, scopes, scope, registry),
                         )
                     })
                     .collect(),
                 otherwise
                     .as_ref()
-                    .map(|value| Box::new(Self::bind(value, schema, scope, registry))),
+                    .map(|value| Box::new(Self::bind_scoped(value, schema, scopes, scope, registry))),
             ),
             Expression::Subquery(_) => unreachable!("subqueries stay in row execution"),
         }
@@ -114,8 +128,12 @@ impl BoundExpression {
     pub(crate) fn evaluate(&mut self, batch: &ColumnBatch, row: usize) -> ExpressionResult<Value> {
         match self {
             Self::Constant(value) => Ok(value.clone()),
-            Self::Column { index, path } => {
-                if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]) {
+            Self::Column {
+                index,
+                path,
+                next_segment,
+            } => {
+                if *next_segment >= path.path_segments.len() {
                     return Ok(BatchToRowAdapter::extract_value(&batch.columns[*index], row));
                 }
                 // A nested lookup only owns its selected result. Borrow Mixed
@@ -136,16 +154,16 @@ impl BoundExpression {
                         &owned
                     }
                 };
-                if let PathSegment::ArrayIndex(_, index) = &path.path_segments[0] {
+                if let PathSegment::ArrayIndex(_, arr_idx) = &path.path_segments[*next_segment] {
                     return Ok(match value {
                         Value::Array(values) => values
-                            .get(*index)
-                            .map(|value| apply_path_to_value(path, 1, value))
+                            .get(*arr_idx)
+                            .map(|value| apply_path_to_value(path, *next_segment + 1, value))
                             .unwrap_or(Value::Missing),
                         _ => Value::Missing,
                     });
                 }
-                Ok(apply_path_to_value(path, 1, value))
+                Ok(apply_path_to_value(path, *next_segment, value))
             }
             Self::Function {
                 function,
@@ -185,9 +203,11 @@ impl BoundExpression {
     /// after all computed expressions have finished reading the input batch.
     pub(crate) fn direct_column(&self) -> Option<usize> {
         match self {
-            Self::Column { index, path } if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]) => {
-                Some(*index)
-            }
+            Self::Column {
+                index,
+                path,
+                next_segment,
+            } if *next_segment >= path.path_segments.len() => Some(*index),
             _ => None,
         }
     }
@@ -321,24 +341,25 @@ impl BoundFormula {
         }
     }
 
-    pub(crate) fn bind(
+    pub(crate) fn bind_scoped(
         formula: &Formula,
         schema: &BatchSchema,
+        scopes: &[ColumnScope],
         scope: &Variables,
         registry: &FunctionRegistry,
     ) -> Self {
-        let bind = |expression: &Expression| BoundExpression::bind(expression, schema, scope, registry);
+        let bind = |expression: &Expression| BoundExpression::bind_scoped(expression, schema, scopes, scope, registry);
         match formula {
             Formula::Constant(value) => Self::Constant(*value),
             Formula::And(left, right) => Self::And(
-                Box::new(Self::bind(left, schema, scope, registry)),
-                Box::new(Self::bind(right, schema, scope, registry)),
+                Box::new(Self::bind_scoped(left, schema, scopes, scope, registry)),
+                Box::new(Self::bind_scoped(right, schema, scopes, scope, registry)),
             ),
             Formula::Or(left, right) => Self::Or(
-                Box::new(Self::bind(left, schema, scope, registry)),
-                Box::new(Self::bind(right, schema, scope, registry)),
+                Box::new(Self::bind_scoped(left, schema, scopes, scope, registry)),
+                Box::new(Self::bind_scoped(right, schema, scopes, scope, registry)),
             ),
-            Formula::Not(inner) => Self::Not(Box::new(Self::bind(inner, schema, scope, registry))),
+            Formula::Not(inner) => Self::Not(Box::new(Self::bind_scoped(inner, schema, scopes, scope, registry))),
             Formula::Predicate(relation, left, right) => Self::Predicate(relation.clone(), bind(left), bind(right)),
             Formula::IsNull(value) => Self::IsNull(bind(value), false),
             Formula::IsNotNull(value) => Self::IsNull(bind(value), true),

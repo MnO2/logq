@@ -2,13 +2,16 @@
 //! expressions over the active rows for computed projections, row by row in SELECT-list order.
 //! When a row fails, the rows before it are passed on and then that row's error is raised.
 
-use crate::common::types::{Value, Variables};
+use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
 use crate::execution::batch::*;
 use crate::execution::batch_expression::BoundExpression;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::types::StreamResult;
 use crate::execution::types::{Expression, Named};
 use crate::functions::FunctionRegistry;
+use crate::syntax::ast::PathExpr;
+#[cfg(test)]
+use crate::syntax::ast::PathSegment;
 use std::sync::Arc;
 
 /// General projections retain batches while executing bound scalar kernels.
@@ -19,6 +22,7 @@ pub(crate) struct BatchExpressionOperator {
     bound: Vec<BoundExpression>,
     output_positions: Vec<usize>,
     input_schema: BatchSchema,
+    input_scopes: Vec<ColumnScope>,
     schema: BatchSchema,
     scope: Variables,
     registry: Arc<FunctionRegistry>,
@@ -61,9 +65,10 @@ impl BatchExpressionOperator {
             .map(|name| names.iter().position(|output| name == output).unwrap())
             .collect();
         let input_schema = child.schema().clone();
+        let input_scopes = child.scopes().to_vec();
         let bound = expressions
             .iter()
-            .map(|expression| BoundExpression::bind(expression, &input_schema, &scope, &registry))
+            .map(|expression| BoundExpression::bind_scoped(expression, &input_schema, &input_scopes, &scope, &registry))
             .collect();
         Self {
             child,
@@ -71,6 +76,7 @@ impl BatchExpressionOperator {
             bound,
             output_positions,
             input_schema,
+            input_scopes,
             schema: BatchSchema {
                 types: vec![ColumnType::Mixed; names.len()],
                 names,
@@ -100,7 +106,15 @@ impl BatchStream for BatchExpressionOperator {
             self.bound = self
                 .expressions
                 .iter()
-                .map(|expression| BoundExpression::bind(expression, &self.input_schema, &self.scope, &self.registry))
+                .map(|expression| {
+                    BoundExpression::bind_scoped(
+                        expression,
+                        &self.input_schema,
+                        &self.input_scopes,
+                        &self.scope,
+                        &self.registry,
+                    )
+                })
                 .collect();
         }
         let mut passthrough = vec![None; self.schema.names.len()];
@@ -199,7 +213,8 @@ impl BatchStream for BatchExpressionOperator {
 /// Projects (selects) a subset of columns from a ColumnBatch.
 pub(crate) struct BatchProjectOperator {
     child: Box<dyn BatchStream>,
-    projection: Vec<(String, String)>,
+    projection: Vec<(PathExpr, String)>,
+    input_scopes: Vec<ColumnScope>,
     schema: BatchSchema,
     scope: crate::common::types::Variables,
 }
@@ -213,26 +228,33 @@ impl BatchProjectOperator {
         )
     }
 
+    #[cfg(test)]
     pub fn with_projection(child: Box<dyn BatchStream>, projection: Vec<(String, String)>) -> Self {
+        let path_projection = projection
+            .into_iter()
+            .map(|(source, output)| (PathExpr::new(vec![PathSegment::AttrName(source)]), output))
+            .collect();
+        Self::with_path_projection(child, path_projection)
+    }
+
+    pub(crate) fn with_path_projection(child: Box<dyn BatchStream>, projection: Vec<(PathExpr, String)>) -> Self {
         // LinkedHashMap moves overwritten output names to their last position.
-        let mut unique: Vec<(String, String)> = Vec::new();
+        let mut unique: Vec<(PathExpr, String)> = Vec::new();
         for (source, output) in projection {
             if let Some(index) = unique.iter().position(|(_, name)| name == &output) {
                 unique.remove(index);
             }
             unique.push((source, output));
         }
+        let input_scopes = child.scopes().to_vec();
         let schema = BatchSchema {
             names: unique.iter().map(|(_, output)| output.clone()).collect(),
             types: unique
                 .iter()
                 .map(|(source, _)| {
-                    child
-                        .schema()
-                        .names
-                        .iter()
-                        .rposition(|n| n == source)
-                        .map(|i| child.schema().types[i].clone())
+                    resolve_column_path(&child.schema().names, &input_scopes, source)
+                        .filter(|&(_, next)| next >= source.path_segments.len())
+                        .map(|(i, _)| child.schema().types[i].clone())
                         .unwrap_or(ColumnType::Mixed)
                 })
                 .collect(),
@@ -240,6 +262,7 @@ impl BatchProjectOperator {
         Self {
             child,
             projection: unique,
+            input_scopes,
             schema,
             scope: crate::common::types::Variables::new(),
         }
@@ -262,21 +285,26 @@ impl BatchStream for BatchProjectOperator {
                     len,
                 } = batch;
                 let mut columns: Vec<Option<TypedColumn>> = columns.into_iter().map(Some).collect();
+                let resolved: Vec<Option<usize>> = self
+                    .projection
+                    .iter()
+                    .map(|(source, _)| {
+                        resolve_column_path(&names, &self.input_scopes, source)
+                            .filter(|&(_, next)| next >= source.path_segments.len())
+                            .map(|(i, _)| i)
+                    })
+                    .collect();
                 let mut new_columns = Vec::with_capacity(self.projection.len());
                 let mut new_names = Vec::with_capacity(self.projection.len());
                 for (index, (source, output)) in self.projection.iter().enumerate() {
-                    let column = if let Some(pos) = names.iter().rposition(|name| name == source) {
-                        if self.projection[index + 1..].iter().any(|(name, _)| name == source) {
+                    let column = if let Some(pos) = resolved[index] {
+                        if resolved[index + 1..].contains(&Some(pos)) {
                             columns[pos].as_ref().expect("column still needed").clone()
                         } else {
                             columns[pos].take().expect("last column use")
                         }
                     } else {
-                        let value = self
-                            .scope
-                            .get(source)
-                            .cloned()
-                            .unwrap_or(crate::common::types::Value::Missing);
+                        let value = get_value_by_path_expr_scoped(source, 0, &self.scope, None);
                         TypedColumn::Mixed {
                             null: if matches!(value, crate::common::types::Value::Null) {
                                 crate::simd::bitmap::Bitmap::all_unset(len)
