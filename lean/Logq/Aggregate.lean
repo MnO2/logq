@@ -3,10 +3,10 @@ import Logq.Value
 /-!
 # Aggregation and parallel merging
 
-A model of `AccumulatorState` (`src/execution/types.rs`) for COUNT(*), COUNT, SUM, AVG, MIN
-and MAX, of grouping by key, and of the merge that combines worker-local partial states
-(`PartialAggregateState::merge` and `merge_accumulator`, `src/execution/batch_groupby.rs`;
-`ParallelAggregateStream`, `src/execution/parallel.rs`).
+A model of `AccumulatorState` (`src/execution/types.rs`) for COUNT(*), COUNT, SUM, AVG, MIN,
+MAX, FIRST and LAST, of grouping by key, and of the merge that combines worker-local partial
+states (`PartialAggregateState::merge` and `merge_accumulator`, `src/execution/batch_groupby.rs`;
+`MorselAggregateStream`, `src/execution/pipeline/sinks.rs`).
 
 SUM and AVG accumulate in a number type `σ`: f64 (`Float`) when the model executes, as in
 Rust, and an arbitrary associative type with a zero in the theorems (in particular exact
@@ -14,19 +14,30 @@ Rust, and an arbitrary associative type with a zero in the theorems (in particul
 floats can differ from the sequential one in the last bits of the f64 accumulator; see
 `docs/verification.md`.
 
+## Family-partitioned MIN and MAX
+
+A naive single-value `Option Value` state cannot merge parallel MIN/MAX chunks over dynamic
+heterogeneous inputs (`minMerge_not_sequential`: `[3] ++ ["s", 1]` gives `1` sequentially,
+but naive merging gives `3`). Keeping the first seen `ValueFamily` together with one extremum
+slot per comparable family (`ExtremumState`, matching Rust's `ExtremumState` in
+`src/execution/types.rs`) forms an exact associative monoid whose finalization equals
+sequential MIN/MAX on every heterogeneous stream (`ExtremumState.finalize_fold_eq_seq`,
+`ExtremumState.merge_step`).
+
 ## Results
 
-* `foldAcc_append`: accumulating `xs ++ ys` equals merging the states of `xs` and of `ys`,
-  including the error (a type error in either part is the same error).
-* `groupAcc_append`, `groupAcc_chunks` (in `Logq.GroupMerge`): the same for grouping: the
-  groups of `xs ++ ys` are the merge of the groups of `xs` and of `ys`, with the same keys,
-  representative key values, accumulators and order of first occurrence; so merging the
-  chunk states of any split in task order gives the sequential result.
-* `minMerge_not_sequential`: MIN over values of incomparable types cannot be merged this way;
-  logq therefore plans parallel aggregation only for COUNT, SUM and AVG
-  (`merge_accumulator` rejects the others).
-* NULL/MISSING policies: COUNT skips both, SUM/AVG/MIN/MAX skip both, an empty SUM or AVG is
-  NULL, COUNT(*) counts rows.
+* `ExtremumState.merge_step`, `ExtremumState.finalize_fold_eq_seq`: family-partitioned partial
+  MIN/MAX commutes with chunk merging and finalizes to the exact sequential MIN/MAX on all
+  inputs (including mixed Int/Float ties, `-0.0`/`0.0`, NaN, and heterogeneous type families).
+* `foldAcc_append`: for ALL eight aggregates (COUNT(*), COUNT, SUM, AVG, MIN, MAX, FIRST,
+  LAST), accumulating `xs ++ ys` equals merging the states of `xs` and of `ys`, including the
+  exact error.
+* `groupAcc_append`, `groupAcc_chunks`, `groupAcc_chunks_partitioned` (in `Logq.GroupMerge`):
+  the same for whole grouping states, in task order or via partitioned parallel merge.
+* `minMerge_not_sequential`: naive single-slot MIN merging is unsound on heterogeneous inputs
+  (motivating `ExtremumState`).
+* NULL/MISSING policies: COUNT skips both, SUM/AVG/MIN/MAX/FIRST/LAST skip both, an empty
+  SUM/AVG/MIN/MAX/FIRST/LAST is NULL, COUNT(*) counts rows.
 -/
 
 namespace Logq
@@ -66,9 +77,289 @@ def intOps : SumOps Int where
 
 theorem intOps_lawful : intOps.Lawful := ⟨Int.add_assoc, Int.zero_add, Int.add_zero⟩
 
+/-! ## Family-partitioned MIN / MAX state -/
+
+/-- The MIN update: keep the current value unless the new one is strictly smaller
+(`value_less_than`); the first of incomparable or tied values wins. -/
+def minOpt (c : Option Value) (v : Value) : Value :=
+  match c with
+  | none => v
+  | some c => if lessThan v c then v else c
+
+/-- The MAX update. -/
+def maxOpt (c : Option Value) (v : Value) : Value :=
+  match c with
+  | none => v
+  | some c => if lessThan c v then v else c
+
+/-- Unified extremum update (`isMax = false` for MIN, `true` for MAX). -/
+def optExt (isMax : Bool) (c : Option Value) (v : Value) : Value :=
+  if isMax then maxOpt c v else minOpt c v
+
+/-- Merge two optional same-family extrema (earlier chunk `a`, later chunk `b`). -/
+def mergeOptExt (isMax : Bool) (a b : Option Value) : Option Value :=
+  match b with
+  | none => a
+  | some y => some (optExt isMax a y)
+
+/-- Sequential single-slot MIN/MAX step (`AccumulatorState::accumulate` specification). -/
+def seqExtStep (isMax : Bool) (c : Option Value) (v : Value) : Option Value :=
+  if v.isAbsent then c else some (optExt isMax c v)
+
+/-- Family-partitioned partial state for parallel MIN / MAX. -/
+structure ExtremumState where
+  first : Option ValueFamily
+  num : Option Value
+  str : Option Value
+  bool : Option Value
+  deriving Repr, DecidableEq, Inhabited
+
+namespace ExtremumState
+
+def empty : ExtremumState := ⟨none, none, none, none⟩
+
+def get (s : ExtremumState) : ValueFamily → Option Value
+  | .num => s.num
+  | .str => s.str
+  | .bool => s.bool
+
+/-- Well-formedness: every slot holds only values of its family, `first = some f` implies slot `f`
+is populated, and `first = none` implies all slots are empty. -/
+structure WF (s : ExtremumState) : Prop where
+  num_fam : ∀ v, s.num = some v → v.family = some .num
+  str_fam : ∀ v, s.str = some v → v.family = some .str
+  bool_fam : ∀ v, s.bool = some v → v.family = some .bool
+  first_some : ∀ f, s.first = some f → (s.get f).isSome = true
+  first_none : s.first = none → s.num = none ∧ s.str = none ∧ s.bool = none
+
+def step (isMax : Bool) (s : ExtremumState) (v : Value) : ExtremumState :=
+  match v.family with
+  | none => s
+  | some .num => { s with first := s.first.or (some .num), num := some (optExt isMax s.num v) }
+  | some .str => { s with first := s.first.or (some .str), str := some (optExt isMax s.str v) }
+  | some .bool => { s with first := s.first.or (some .bool), bool := some (optExt isMax s.bool v) }
+
+def merge (isMax : Bool) (a b : ExtremumState) : ExtremumState :=
+  { first := a.first.or b.first
+    num := mergeOptExt isMax a.num b.num
+    str := mergeOptExt isMax a.str b.str
+    bool := mergeOptExt isMax a.bool b.bool }
+
+def finalize (s : ExtremumState) : Option Value :=
+  match s.first with
+  | none => none
+  | some f => s.get f
+
+private theorem optExt_fam (isMax : Bool) {c : Option Value} {v : Value} {f : ValueFamily}
+    (hc : ∀ u, c = some u → u.family = some f) (hv : v.family = some f) :
+    (optExt isMax c v).family = some f := by
+  cases c with
+  | none => cases isMax <;> simpa [optExt, minOpt, maxOpt] using hv
+  | some u =>
+    have hu := hc u rfl
+    cases isMax <;> simp only [optExt, minOpt, maxOpt, ite_true, ite_false, Bool.false_eq_true] <;>
+      split <;> assumption
+
+private theorem mergeOptExt_fam (isMax : Bool) {a b : Option Value} {f : ValueFamily}
+    (ha : ∀ u, a = some u → u.family = some f) (hb : ∀ u, b = some u → u.family = some f)
+    {w : Value} (hw : mergeOptExt isMax a b = some w) : w.family = some f := by
+  cases b with
+  | none => exact ha w hw
+  | some y =>
+    simp only [mergeOptExt, Option.some.injEq] at hw
+    subst hw
+    exact optExt_fam isMax ha (hb y rfl)
+
+private theorem mergeOptExt_isSome_left (isMax : Bool) {a b : Option Value} (h : a.isSome = true) :
+    (mergeOptExt isMax a b).isSome = true := by
+  cases b <;> simp [mergeOptExt, h]
+
+private theorem mergeOptExt_isSome_right (isMax : Bool) {a b : Option Value} (h : b.isSome = true) :
+    (mergeOptExt isMax a b).isSome = true := by
+  cases b <;> simp [mergeOptExt] at h ⊢
+
+private theorem mergeOptExt_step (isMax : Bool) {a b : Option Value} {v : Value} {f : ValueFamily}
+    (ha : ∀ u, a = some u → u.family = some f)
+    (hb : ∀ u, b = some u → u.family = some f)
+    (hv : v.family = some f) :
+    some (optExt isMax (mergeOptExt isMax a b) v) = mergeOptExt isMax a (some (optExt isMax b v)) := by
+  cases a with
+  | none =>
+    cases b <;> cases isMax <;> rfl
+  | some x =>
+    cases b with
+    | none =>
+      cases isMax <;> rfl
+    | some y =>
+      have hx := ha x rfl
+      have hy := hb y rfl
+      cases isMax with
+      | false =>
+        simp only [mergeOptExt, optExt, Bool.false_eq_true, ite_false, minOpt, Option.some.injEq]
+        exact lessThan_min_assoc hx hy hv
+      | true =>
+        simp only [mergeOptExt, optExt, ite_true, maxOpt, Option.some.injEq]
+        exact lessThan_max_assoc hx hy hv
+
+theorem wf_empty : empty.WF where
+  num_fam _ h := by cases h
+  str_fam _ h := by cases h
+  bool_fam _ h := by cases h
+  first_some _ h := by cases h
+  first_none _ := ⟨rfl, rfl, rfl⟩
+
+theorem wf_step (isMax : Bool) {s : ExtremumState} (hs : s.WF) (v : Value) :
+    (step isMax s v).WF := by
+  unfold step
+  rcases hf : v.family with _ | f
+  · exact hs
+  · cases f with
+    | num =>
+      refine ⟨?_, hs.str_fam, hs.bool_fam, ?_, ?_⟩
+      · intro w hw; cases hw; exact optExt_fam isMax hs.num_fam hf
+      · intro f' hf'
+        cases hs1 : s.first with
+        | none =>
+          rw [hs1] at hf'; cases hf'; rfl
+        | some f0 =>
+          rw [hs1] at hf'; cases hf'
+          have h0 := hs.first_some f' hs1
+          cases f' <;> first | rfl | exact h0
+      · intro hnone; cases h : s.first <;> simp [h] at hnone
+    | str =>
+      refine ⟨hs.num_fam, ?_, hs.bool_fam, ?_, ?_⟩
+      · intro w hw; cases hw; exact optExt_fam isMax hs.str_fam hf
+      · intro f' hf'
+        cases hs1 : s.first with
+        | none =>
+          rw [hs1] at hf'; cases hf'; rfl
+        | some f0 =>
+          rw [hs1] at hf'; cases hf'
+          have h0 := hs.first_some f' hs1
+          cases f' <;> first | rfl | exact h0
+      · intro hnone; cases h : s.first <;> simp [h] at hnone
+    | bool =>
+      refine ⟨hs.num_fam, hs.str_fam, ?_, ?_, ?_⟩
+      · intro w hw; cases hw; exact optExt_fam isMax hs.bool_fam hf
+      · intro f' hf'
+        cases hs1 : s.first with
+        | none =>
+          rw [hs1] at hf'; cases hf'; rfl
+        | some f0 =>
+          rw [hs1] at hf'; cases hf'
+          have h0 := hs.first_some f' hs1
+          cases f' <;> first | rfl | exact h0
+      · intro hnone; cases h : s.first <;> simp [h] at hnone
+
+theorem wf_merge (isMax : Bool) {a b : ExtremumState} (ha : a.WF) (hb : b.WF) :
+    (merge isMax a b).WF where
+  num_fam _ hw := mergeOptExt_fam isMax ha.num_fam hb.num_fam hw
+  str_fam _ hw := mergeOptExt_fam isMax ha.str_fam hb.str_fam hw
+  bool_fam _ hw := mergeOptExt_fam isMax ha.bool_fam hb.bool_fam hw
+  first_some f hf := by
+    simp only [merge] at hf ⊢
+    cases ha1 : a.first with
+    | none =>
+      rw [ha1] at hf
+      have h0 := hb.first_some f hf
+      cases f <;> exact mergeOptExt_isSome_right isMax h0
+    | some f0 =>
+      rw [ha1] at hf; cases hf
+      have h0 := ha.first_some f ha1
+      cases f <;> exact mergeOptExt_isSome_left isMax h0
+  first_none hnone := by
+    simp only [merge] at hnone ⊢
+    cases ha1 : a.first <;> cases hb1 : b.first <;> rw [ha1, hb1] at hnone <;> try cases hnone
+    obtain ⟨an, as, ab⟩ := ha.first_none ha1
+    obtain ⟨bn, bs, bb⟩ := hb.first_none hb1
+    simp [an, as, ab, bn, bs, bb, mergeOptExt]
+
+theorem merge_empty (isMax : Bool) (a : ExtremumState) : merge isMax a empty = a := by
+  cases a with
+  | mk first num str bool =>
+    cases first <;> rfl
+
+/-- Stepping a merged `ExtremumState` equals stepping the later state and merging. -/
+theorem merge_step (isMax : Bool) {a b : ExtremumState} (ha : a.WF) (hb : b.WF) (v : Value) :
+    step isMax (merge isMax a b) v = merge isMax a (step isMax b v) := by
+  unfold step
+  rcases hf : v.family with _ | f
+  · rfl
+  · cases f with
+    | num =>
+      simp only [merge]
+      congr 1
+      · cases a.first <;> cases b.first <;> rfl
+      · exact mergeOptExt_step isMax ha.num_fam hb.num_fam hf
+    | str =>
+      simp only [merge]
+      congr 1
+      · cases a.first <;> cases b.first <;> rfl
+      · exact mergeOptExt_step isMax ha.str_fam hb.str_fam hf
+    | bool =>
+      simp only [merge]
+      congr 1
+      · cases a.first <;> cases b.first <;> rfl
+      · exact mergeOptExt_step isMax ha.bool_fam hb.bool_fam hf
+
+private theorem finalize_step (isMax : Bool) {s : ExtremumState} (hs : s.WF) (v : Value) :
+    (step isMax s v).finalize = seqExtStep isMax s.finalize v := by
+  unfold step seqExtStep
+  rcases hf : v.family with _ | f
+  · have ha : v.isAbsent = true := (family_eq_none_iff v).1 hf
+    simp [ha]
+  · have ha : v.isAbsent = false := by
+      cases h : v.isAbsent
+      · rfl
+      · have := (family_eq_none_iff v).2 h; rw [hf] at this; cases this
+    simp only [ha, Bool.false_eq_true, ite_false]
+    cases hs1 : s.first with
+    | none =>
+      obtain ⟨hn, hst, hb⟩ := hs.first_none hs1
+      cases f <;> simp [finalize, hs1, get, hn, hst, hb, optExt, minOpt, maxOpt]
+    | some f0 =>
+      have hpop := hs.first_some f0 hs1
+      rcases hslot : s.get f0 with _ | c
+      · rw [hslot] at hpop; cases hpop
+      · have hcf : c.family = some f0 := by
+          cases f0 with
+          | num => exact hs.num_fam c hslot
+          | str => exact hs.str_fam c hslot
+          | bool => exact hs.bool_fam c hslot
+        cases f <;> cases f0
+        all_goals simp only [finalize, hs1, get, Option.or_some]
+        all_goals simp only [get] at hslot
+        all_goals try (rw [hslot]; rfl)
+        -- Cross-family cases: `v` and `c` have distinct families, so `lessThan` is false both ways.
+        all_goals
+          have hne1 : v.family ≠ c.family := by rw [hf, hcf]; decide
+          have hne2 : c.family ≠ v.family := by rw [hf, hcf]; decide
+          have hl1 := lessThan_of_ne_family hne1
+          have hl2 := lessThan_of_ne_family hne2
+          rw [hslot]
+          cases isMax <;> simp [optExt, minOpt, maxOpt, hl1, hl2]
+
+/-- **Family-partitioned MIN/MAX equals sequential MIN/MAX on every input stream.** -/
+theorem finalize_fold_eq_seq (isMax : Bool) (vs : List Value) :
+    (vs.foldl (step isMax) empty).finalize = vs.foldl (seqExtStep isMax) none := by
+  suffices ∀ (s : ExtremumState) (xs : List Value), s.WF →
+      (xs.foldl (step isMax) s).finalize = xs.foldl (seqExtStep isMax) s.finalize from
+    this empty vs wf_empty
+  intro s xs
+  induction xs generalizing s with
+  | nil => intro _; rfl
+  | cons v vs ih =>
+    intro hs
+    simp only [List.foldl_cons]
+    rw [ih (step isMax s v) (wf_step isMax hs v), finalize_step isMax hs v]
+
+end ExtremumState
+
+/-! ## Accumulators -/
+
 /-- The aggregate functions of the reference fragment. -/
 inductive AggKind where
-  | countStar | count | sum | avg | min | max
+  | countStar | count | sum | avg | min | max | first | last
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccumulatorState` for the modelled aggregates. -/
@@ -77,8 +368,10 @@ inductive Acc (σ : Type) where
   | count (n : Nat)
   | sum (s : Option σ)
   | avg (s : σ) (n : Nat)
-  | min (v : Option Value)
-  | max (v : Option Value)
+  | min (st : ExtremumState)
+  | max (st : ExtremumState)
+  | first (v : Option Value)
+  | last (v : Option Value)
 
 namespace Acc
 
@@ -90,8 +383,10 @@ def init : AggKind → Acc σ
   | .count => .count 0
   | .sum => .sum none
   | .avg => .avg ops.zero 0
-  | .min => .min none
-  | .max => .max none
+  | .min => .min .empty
+  | .max => .max .empty
+  | .first => .first none
+  | .last => .last none
 
 /-- The f64 image of a numeric value; `none` for every other value (`InvalidType`). -/
 def numeric (v : Value) : Option σ :=
@@ -106,22 +401,9 @@ def addOpt (s : Option σ) (x : σ) : σ :=
   | none => x
   | some s => ops.add s x
 
-/-- The MIN update: keep the current value unless the new one is strictly smaller
-(`value_less_than`); the first of incomparable values wins. -/
-def minOpt (c : Option Value) (v : Value) : Value :=
-  match c with
-  | none => v
-  | some c => if lessThan v c then v else c
-
-/-- The MAX update. -/
-def maxOpt (c : Option Value) (v : Value) : Value :=
-  match c with
-  | none => v
-  | some c => if lessThan c v then v else c
-
 /-- `AccumulatorState::accumulate` (and `accumulate_row` for COUNT(*), whose argument is
-ignored): MISSING is always skipped; NULL is skipped by COUNT, SUM, AVG, MIN and MAX; SUM and
-AVG reject non-numbers; MIN and MAX keep the first of incomparable values. -/
+ignored): MISSING and NULL are skipped by COUNT, SUM, AVG, MIN, MAX, FIRST and LAST; SUM and
+AVG reject non-numbers; MIN and MAX track per-family extrema (`ExtremumState`). -/
 def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
   match a with
   | .countStar n => .ok (.countStar (n + 1))
@@ -136,8 +418,10 @@ def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
     match numeric ops v with
     | none => .error .invalidType
     | some x => .ok (.avg (ops.add s x) (n + 1))
-  | .min c => .ok (.min (if v.isAbsent then c else some (minOpt c v)))
-  | .max c => .ok (.max (if v.isAbsent then c else some (maxOpt c v)))
+  | .min st => .ok (.min (ExtremumState.step false st v))
+  | .max st => .ok (.max (ExtremumState.step true st v))
+  | .first c => .ok (.first (if v.isAbsent then c else c.or (some v)))
+  | .last c => .ok (.last (if v.isAbsent then c else some v))
 
 /-- Combine two optional partial sums (`merge_accumulator`, SUM arm). -/
 def combine (a b : Option σ) : Option σ :=
@@ -147,31 +431,35 @@ def combine (a b : Option σ) : Option σ :=
   | some x, some y => some (ops.add x y)
 
 /-- `merge_accumulator`: combines the state of an earlier chunk (`a`) with that of a later one
-(`b`). Only COUNT(*), COUNT, SUM and AVG are merged by the engine; MIN is included to show why
-(`minMerge_not_sequential`). -/
+(`b`), for all eight parallel aggregates. -/
 def merge : Acc σ → Acc σ → Acc σ
   | .countStar m, .countStar n => .countStar (m + n)
   | .count m, .count n => .count (m + n)
   | .sum a, .sum b => .sum (combine ops a b)
   | .avg s m, .avg t n => .avg (ops.add s t) (m + n)
-  | .min a, .min none => .min a
-  | .min a, .min (some y) => .min (some (minOpt a y))
-  | .max a, .max none => .max a
-  | .max a, .max (some y) => .max (some (maxOpt a y))
+  | .min a, .min b => .min (ExtremumState.merge false a b)
+  | .max a, .max b => .max (ExtremumState.merge true a b)
+  | .first a, .first b => .first (a.or b)
+  | .last a, .last b => .last (b.or a)
   | a, _ => a
 
 /-- `foldlM` of `step`. -/
 def foldAcc (a : Acc σ) (vs : List Value) : Except EvalError (Acc σ) := vs.foldlM (step ops) a
 
-/-- The aggregates whose partial states the engine merges. -/
+/-- Well-formed mergeable accumulator states (all eight aggregate kinds). -/
 def Mergeable : Acc σ → Prop
-  | .countStar _ | .count _ | .sum _ | .avg _ _ => True
-  | _ => False
+  | .min st | .max st => st.WF
+  | _ => True
 
-/-- Same-kind mergeable states. -/
+/-- Same-kind well-formed mergeable states. -/
 def SameKind : Acc σ → Acc σ → Prop
-  | .countStar _, .countStar _ | .count _, .count _ | .sum _, .sum _ | .avg _ _, .avg _ _ => True
+  | .countStar _, .countStar _ | .count _, .count _ | .sum _, .sum _ | .avg _ _, .avg _ _
+  | .first _, .first _ | .last _, .last _ => True
+  | .min a, .min b | .max a, .max b => a.WF ∧ b.WF
   | _, _ => False
+
+theorem init_mergeable (k : AggKind) : Mergeable (init ops k) := by
+  cases k <;> simp [init, Mergeable, ExtremumState.wf_empty]
 
 theorem step_sameKind {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') (hm : Mergeable a) :
     SameKind a a' := by
@@ -190,8 +478,14 @@ theorem step_sameKind {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') (h
     · simp only [hv, ite_true] at h; cases h; trivial
     · simp only [hv, Bool.false_eq_true, ite_false] at h
       cases hn : numeric ops v <;> rw [hn] at h <;> cases h; trivial
-  | min c => exact absurd hm id
-  | max c => exact absurd hm id
+  | min st =>
+    simp only [step] at h; cases h
+    exact ⟨hm, ExtremumState.wf_step false hm v⟩
+  | max st =>
+    simp only [step] at h; cases h
+    exact ⟨hm, ExtremumState.wf_step true hm v⟩
+  | first c => simp only [step] at h; cases h; trivial
+  | last c => simp only [step] at h; cases h; trivial
 
 theorem sameKind_refl {a : Acc σ} (h : Mergeable a) : SameKind a a := by
   cases a <;> simp_all [SameKind, Mergeable]
@@ -199,15 +493,23 @@ theorem sameKind_refl {a : Acc σ} (h : Mergeable a) : SameKind a a := by
 theorem sameKind_mergeable {a b : Acc σ} (h : SameKind a b) : Mergeable b := by
   cases a <;> cases b <;> simp_all [SameKind, Mergeable]
 
+theorem sameKind_mergeable_left {a b : Acc σ} (h : SameKind a b) : Mergeable a := by
+  cases a <;> cases b <;> simp_all [SameKind, Mergeable]
+
 theorem sameKind_trans {a b c : Acc σ} (h1 : SameKind a b) (h2 : SameKind b c) : SameKind a c := by
   cases a <;> cases b <;> cases c <;> simp_all [SameKind]
+
+theorem merge_mergeable {a b : Acc σ} (h : SameKind a b) : Mergeable (merge ops a b) := by
+  cases a <;> cases b <;> simp only [SameKind] at h <;> simp only [merge, Mergeable]
+  · exact ExtremumState.wf_merge false h.1 h.2
+  · exact ExtremumState.wf_merge true h.1 h.2
 
 theorem combine_addOpt (hl : ops.Lawful) (a b : Option σ) (x : σ) :
     some (addOpt ops (combine ops a b) x) = combine ops a (some (addOpt ops b x)) := by
   cases a <;> cases b <;> simp [combine, addOpt, hl.add_assoc]
 
 /-- Merging, then stepping the merged state, is stepping the later state, then merging: the
-accumulator update commutes with the merge. -/
+accumulator update commutes with the merge for all eight aggregate kinds. -/
 theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKind a b)
     (hb : step ops b v = .ok b') : step ops (merge ops a b) v = .ok (merge ops a b') := by
   cases a <;> cases b <;> simp only [SameKind] at hk
@@ -235,6 +537,23 @@ theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKin
       | some x =>
         rw [hn] at hb; cases hb
         simp only [merge, step, hv, Bool.false_eq_true, ite_false, hn, hl.add_assoc, Nat.add_assoc]
+  · rename_i sa sb
+    simp only [step] at hb; cases hb
+    simp only [merge, step, ExtremumState.merge_step false hk.1 hk.2 v]
+  · rename_i sa sb
+    simp only [step] at hb; cases hb
+    simp only [merge, step, ExtremumState.merge_step true hk.1 hk.2 v]
+  · rename_i ca cb
+    simp only [step] at hb; cases hb
+    by_cases hv : v.isAbsent = true
+    · simp [merge, step, hv]
+    · simp only [merge, step, hv, Bool.false_eq_true, ite_false]
+      cases ca <;> cases cb <;> rfl
+  · rename_i ca cb
+    simp only [step] at hb; cases hb
+    by_cases hv : v.isAbsent = true
+    · simp [merge, step, hv]
+    · simp [merge, step, hv]
 
 /-- A failing step fails the same way after a merge: the error depends only on the value. -/
 theorem merge_step_error (a b : Acc σ) (v : Value) (e : EvalError) (hk : SameKind a b)
@@ -254,14 +573,19 @@ theorem merge_step_error (a b : Acc σ) (v : Value) (e : EvalError) (hk : SameKi
     · simp [hv] at hb
     · simp only [hv, Bool.false_eq_true, ite_false] at hb ⊢
       cases hn : numeric ops v <;> rw [hn] at hb <;> simp_all
+  · simp [step] at hb
+  · simp [step] at hb
+  · simp [step] at hb
+  · simp [step] at hb
 
 /-- The initial state is a right identity of the merge. -/
 theorem merge_init (hl : ops.Lawful) (a b : Acc σ) (hk : SameKind a b)
     (hb : ∃ k, b = init ops k) : merge ops a b = a := by
   obtain ⟨k, rfl⟩ := hb
-  cases a <;> cases k <;> simp_all [SameKind, init, merge, combine, hl.add_zero]
+  cases a <;> cases k <;>
+    simp_all [SameKind, init, merge, combine, hl.add_zero, ExtremumState.merge_empty]
 
-/-- The kind is preserved along a fold. -/
+/-- The kind and well-formedness are preserved along a fold. -/
 theorem foldAcc_sameKind (zs : List Value) (c c' : Acc σ) (hc : Mergeable c)
     (h : foldAcc ops c zs = .ok c') : SameKind c c' := by
   induction zs generalizing c with
@@ -292,17 +616,16 @@ theorem foldAcc_from (hl : ops.Lawful) (ys : List Value) (a b : Acc σ) (hk : Sa
     · rw [merge_step ops hl a b b' v hk hs]
       exact ih b' (sameKind_trans hk (step_sameKind ops hs (sameKind_mergeable hk)))
 
-/-- **Accumulating a concatenation is merging the parts.** For COUNT(*), COUNT, SUM and AVG
-with lawful addition, accumulating `xs ++ ys` from the initial state gives the merge of the
-state after `xs` and the state after `ys`; if either part contains a value of the wrong type,
-both fail with the same error, the first one in input order. -/
-theorem foldAcc_append (hl : ops.Lawful) (k : AggKind) (hk : k ≠ .min ∧ k ≠ .max)
-    (xs ys : List Value) :
+/-- **Accumulating a concatenation is merging the parts.** For ALL eight modelled aggregates
+(COUNT(*), COUNT, SUM, AVG, MIN, MAX, FIRST, LAST) with lawful addition, accumulating
+`xs ++ ys` from the initial state gives the merge of the state after `xs` and the state after
+`ys`; if either part contains a value of the wrong type, both fail with the same error, the
+first one in input order. -/
+theorem foldAcc_append (hl : ops.Lawful) (k : AggKind) (xs ys : List Value) :
     foldAcc ops (init ops k) (xs ++ ys) =
       (foldAcc ops (init ops k) xs).bind fun a =>
         (foldAcc ops (init ops k) ys).map fun b => merge ops a b := by
-  have hm : Mergeable (init ops k : Acc σ) := by
-    cases k <;> simp [init, Mergeable] <;> first | exact hk.1 rfl | exact hk.2 rfl
+  have hm : Mergeable (init ops k : Acc σ) := init_mergeable ops k
   have hfold : foldAcc ops (init ops k) (xs ++ ys) =
       (foldAcc ops (init ops k) xs).bind fun a => foldAcc ops a ys := by
     simp only [foldAcc, List.foldlM_append]; rfl
@@ -311,17 +634,21 @@ theorem foldAcc_append (hl : ops.Lawful) (k : AggKind) (hk : k ≠ .min ∧ k �
   · rfl
   · simp only [Except.bind]
     have hka : SameKind (init ops k) a := foldAcc_sameKind ops xs _ a hm hx
+    have hma : Mergeable a := sameKind_mergeable hka
     have hk' : SameKind a (init ops k) := by
-      cases a <;> cases k <;> simp_all [SameKind, init]
+      cases a <;> cases k <;> simp_all [SameKind, Mergeable, init, ExtremumState.wf_empty]
     have := foldAcc_from ops hl ys a (init ops k) hk'
     rw [merge_init ops hl a (init ops k) hk' ⟨k, rfl⟩] at this
     exact this
 
-/-- COUNT(e), SUM, AVG, MIN and MAX ignore NULL and MISSING arguments. -/
+/-- COUNT(e), SUM, AVG, MIN, MAX, FIRST and LAST ignore NULL and MISSING arguments. -/
 theorem step_absent (a : Acc σ) (v : Value) (hv : v.isAbsent = true)
     (ha : ∀ n, a ≠ .countStar n) : step ops a v = .ok a := by
+  have hf : v.family = none := (family_eq_none_iff v).2 hv
   cases a with
   | countStar n => exact absurd rfl (ha n)
+  | min st => simp [step, ExtremumState.step, hf]
+  | max st => simp [step, ExtremumState.step, hf]
   | _ => simp [step, hv]
 
 /-- COUNT(*) counts every row, whatever its argument. -/
@@ -359,22 +686,51 @@ theorem foldAcc_sum_absent (vs : List Value) (h : ∀ v ∈ vs, v.isAbsent = tru
     rw [step_absent ops _ v (h v (List.mem_cons_self ..)) (by intro n h; cases h)]
     exact ih (fun w hw => h w (List.mem_cons_of_mem _ hw))
 
+/-- Parallel MIN via `ExtremumState` produces the exact sequential MIN after finalization. -/
+theorem foldAcc_min_finalize (vs : List Value) :
+    foldAcc ops (.min .empty) vs = .ok (.min (vs.foldl (ExtremumState.step false) .empty)) := by
+  suffices ∀ (st : ExtremumState) (xs : List Value),
+      foldAcc ops (.min st) xs = .ok (.min (xs.foldl (ExtremumState.step false) st)) from
+    this .empty vs
+  intro st xs
+  induction xs generalizing st with
+  | nil => rfl
+  | cons v xs ih => exact ih (ExtremumState.step false st v)
+
+/-- Parallel MAX via `ExtremumState` produces the exact sequential MAX after finalization. -/
+theorem foldAcc_max_finalize (vs : List Value) :
+    foldAcc ops (.max .empty) vs = .ok (.max (vs.foldl (ExtremumState.step true) .empty)) := by
+  suffices ∀ (st : ExtremumState) (xs : List Value),
+      foldAcc ops (.max st) xs = .ok (.max (xs.foldl (ExtremumState.step true) st)) from
+    this .empty vs
+  intro st xs
+  induction xs generalizing st with
+  | nil => rfl
+  | cons v xs ih => exact ih (ExtremumState.step true st v)
+
 end Acc
 
-/-! ## MIN and MAX are not merged -/
+/-! ## Why naive single-slot MIN merging fails (motivating `ExtremumState`) -/
 
-/-- With values of incomparable types, merging MIN states of two chunks differs from the
-sequential MIN: `[3] ++ ["s", 1]` gives `1` sequentially but `3` when merged, because `"s"`
-is neither below nor above `3` and `1`. The engine accordingly plans worker-local aggregation
-only for COUNT, SUM and AVG. -/
+/-- Naive single-slot MIN merge that retains only one `Option Value` per chunk. -/
+def naiveMinMerge : Option Value → Option Value → Option Value
+  | a, none => a
+  | a, some y => some (minOpt a y)
+
+/-- With values of incomparable types, naive single-slot MIN merging differs from sequential MIN:
+`[3] ++ ["s", 1]` gives `1` sequentially, whereas naive merging gives `3` because `"s"` hides `1`
+inside the second chunk. Family-partitioned `ExtremumState` resolves this (`ExtremumState.merge_step`,
+`ExtremumState.finalize_fold_eq_seq`). -/
 theorem minMerge_not_sequential :
     let xs : List Value := [.int 3]
     let ys : List Value := [.str "s", .int 1]
-    Acc.foldAcc intOps (Acc.init intOps .min) (xs ++ ys) = .ok (.min (some (.int 1))) ∧
-      ((Acc.foldAcc intOps (Acc.init intOps .min) xs).bind fun a =>
-        (Acc.foldAcc intOps (Acc.init intOps .min) ys).map fun b => Acc.merge intOps a b)
-        = .ok (.min (some (.int 3))) := by
-  constructor <;> rfl
+    (xs ++ ys).foldl (seqExtStep false) none = some (.int 1) ∧
+      naiveMinMerge (xs.foldl (seqExtStep false) none) (ys.foldl (seqExtStep false) none)
+        = some (.int 3) ∧
+      (ExtremumState.merge false
+        (xs.foldl (ExtremumState.step false) .empty)
+        (ys.foldl (ExtremumState.step false) .empty)).finalize = some (.int 1) := by
+  refine ⟨rfl, rfl, rfl⟩
 
 /-! ## Grouping -/
 

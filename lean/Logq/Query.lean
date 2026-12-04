@@ -375,6 +375,8 @@ inductive AggCall where
   | avg (e : Expr)
   | min (e : Expr)
   | max (e : Expr)
+  | first (e : Expr)
+  | last (e : Expr)
   deriving Inhabited
 
 /-- A query of the fragment. -/
@@ -450,10 +452,12 @@ def AggCall.kind : AggCall → AggKind
   | .avg _ => .avg
   | .min _ => .min
   | .max _ => .max
+  | .first _ => .first
+  | .last _ => .last
 
 def AggCall.arg : AggCall → Expr
   | .countStar => .lit (.bool true)
-  | .count e | .sum e | .avg e | .min e | .max e => e
+  | .count e | .sum e | .avg e | .min e | .max e | .first e | .last e => e
 
 /-- `AccumulatorState::finalize` with f64 accumulators. -/
 def finalize : Acc Float → Value
@@ -462,8 +466,8 @@ def finalize : Acc Float → Value
   | .sum (some s) => .float s.toFloat32.toBits
   | .avg _ 0 => .null
   | .avg s n => .float (s / n.toFloat).toFloat32.toBits
-  | .min none | .max none => .null
-  | .min (some v) | .max (some v) => v
+  | .min st | .max st => st.finalize.getD .null
+  | .first v | .last v => v.getD .null
 
 /-- Grouped (or global) aggregation over the rows that pass WHERE. -/
 def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)

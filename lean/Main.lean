@@ -223,6 +223,8 @@ def parseAgg : SExp → Except String (String × AggCall)
   | .list [.atom n, .atom "avg", e] => return (n, .avg (← parseExpr e))
   | .list [.atom n, .atom "min", e] => return (n, .min (← parseExpr e))
   | .list [.atom n, .atom "max", e] => return (n, .max (← parseExpr e))
+  | .list [.atom n, .atom "first", e] => return (n, .first (← parseExpr e))
+  | .list [.atom n, .atom "last", e] => return (n, .last (← parseExpr e))
   | _ => .error "malformed aggregate"
 
 def parseQuery : SExp → Except String Query

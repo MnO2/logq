@@ -227,6 +227,24 @@ def lessThan (a b : Value) : Bool :=
     | some x, some y => cmpKey x y == .lt
     | _, _ => false
 
+/-- Comparable value families of `lessThan` (absent values have no family). -/
+inductive ValueFamily where
+  | num | str | bool
+  deriving Repr, DecidableEq, Inhabited
+
+/-- The comparable family of a value; `none` for NULL and MISSING. -/
+def family : Value → Option ValueFamily
+  | .int _ | .float _ => some .num
+  | .str _ => some .str
+  | .bool _ => some .bool
+  | .null | .missing => none
+
+theorem family_eq_none_iff (v : Value) : v.family = none ↔ v.isAbsent = true := by
+  cases v <;> simp [family, isAbsent]
+
+theorem lessThan_of_ne_family {a b : Value} (h : a.family ≠ b.family) : lessThan a b = false := by
+  cases a <;> cases b <;> simp_all [family, lessThan, numKey]
+
 /-! ## Integer and float arithmetic -/
 
 /-- Round an integer to the nearest f32, ties to even (Rust's `i as f32`), as a bit pattern.
@@ -315,6 +333,264 @@ theorem cmpKey_lt_trans {a b c : Option Int} (h1 : cmpKey a b = .lt) (h2 : cmpKe
   rw [Int.compare_eq_lt] at h1 ⊢
   rw [Int.compare_eq_gt] at h2
   omega
+
+/-- Reversing the arguments of `lexCmp` swaps the ordering. -/
+theorem lexCmp_swap : ∀ (as bs : List Nat), lexCmp bs as = (lexCmp as bs).swap
+  | [], [] => rfl
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+  | a :: as, b :: bs => by
+    simp only [lexCmp]
+    have hs : compare b a = (compare a b).swap := (Nat.compare_swap a b).symm
+    rw [hs]
+    cases h : compare a b <;> simp [Ordering.swap, lexCmp_swap as bs]
+
+/-- `lexCmp` is transitive for `≤`. -/
+theorem lexCmp_le_trans : ∀ {as bs cs : List Nat},
+    lexCmp as bs ≠ .gt → lexCmp bs cs ≠ .gt → lexCmp as cs ≠ .gt
+  | [], _, _, _, _ => by cases ‹List Nat› <;> simp [lexCmp]
+  | _ :: _, [], _, h1, _ => by simp [lexCmp] at h1
+  | _ :: _, _ :: _, [], _, h2 => by simp [lexCmp] at h2
+  | a :: as, b :: bs, c :: cs, h1, h2 => by
+    simp only [lexCmp] at h1 h2 ⊢
+    rcases hab : compare a b with _ | _ | _ <;> rw [hab] at h1
+    · rcases hbc : compare b c with _ | _ | _ <;> rw [hbc] at h2
+      · have hac : compare a c = .lt := by
+          rw [Nat.compare_eq_lt] at hab hbc ⊢; omega
+        simp [hac]
+      · have hac : compare a c = .lt := by
+          rw [Nat.compare_eq_lt] at hab ⊢; rw [Nat.compare_eq_eq] at hbc; omega
+        simp [hac]
+      · exact absurd rfl h2
+    · rcases hbc : compare b c with _ | _ | _ <;> rw [hbc] at h2
+      · have hac : compare a c = .lt := by
+          rw [Nat.compare_eq_eq] at hab; rw [Nat.compare_eq_lt] at hbc ⊢; omega
+        simp [hac]
+      · have hac : compare a c = .eq := by
+          rw [Nat.compare_eq_eq] at hab hbc ⊢; omega
+        simp only [hac]
+        exact lexCmp_le_trans h1 h2
+      · exact absurd rfl h2
+    · exact absurd rfl h1
+
+/-- `lexCmp` is transitive for `<`. -/
+theorem lexCmp_lt_trans : ∀ {as bs cs : List Nat},
+    lexCmp as bs = .lt → lexCmp bs cs ≠ .gt → lexCmp as cs = .lt
+  | [], _, [], _, h2 => by
+    cases ‹List Nat› with
+    | nil => simp [lexCmp] at *
+    | cons _ _ => simp [lexCmp] at h2
+  | [], _, _ :: _, _, _ => rfl
+  | _ :: _, [], _, h1, _ => by simp [lexCmp] at h1
+  | _ :: _, _ :: _, [], _, h2 => by simp [lexCmp] at h2
+  | a :: as, b :: bs, c :: cs, h1, h2 => by
+    simp only [lexCmp] at h1 h2 ⊢
+    rcases hab : compare a b with _ | _ | _ <;> rw [hab] at h1
+    · rcases hbc : compare b c with _ | _ | _ <;> rw [hbc] at h2
+      · have hac : compare a c = .lt := by
+          rw [Nat.compare_eq_lt] at hab hbc ⊢; omega
+        simp [hac]
+      · have hac : compare a c = .lt := by
+          rw [Nat.compare_eq_lt] at hab ⊢; rw [Nat.compare_eq_eq] at hbc; omega
+        simp [hac]
+      · exact absurd rfl h2
+    · rcases hbc : compare b c with _ | _ | _ <;> rw [hbc] at h2
+      · have hac : compare a c = .lt := by
+          rw [Nat.compare_eq_eq] at hab; rw [Nat.compare_eq_lt] at hbc ⊢; omega
+        simp [hac]
+      · have hac : compare a c = .eq := by
+          rw [Nat.compare_eq_eq] at hab hbc ⊢; omega
+        simp only [hac]
+        exact lexCmp_lt_trans h1 h2
+      · exact absurd rfl h2
+    · cases h1
+
+theorem strCmp_swap (a b : String) : strCmp b a = (strCmp a b).swap :=
+  lexCmp_swap _ _
+
+theorem strCmp_le_trans {a b c : String} (h1 : strCmp a b ≠ .gt) (h2 : strCmp b c ≠ .gt) :
+    strCmp a c ≠ .gt :=
+  lexCmp_le_trans h1 h2
+
+theorem strCmp_lt_trans {a b c : String} (h1 : strCmp a b = .lt) (h2 : strCmp b c ≠ .gt) :
+    strCmp a c = .lt :=
+  lexCmp_lt_trans h1 h2
+
+private theorem pickMin_assoc {α : Type} (cmp : α → α → Ordering)
+    (hswap : ∀ x y, cmp y x = (cmp x y).swap)
+    (hle : ∀ {x y z}, cmp x y ≠ .gt → cmp y z ≠ .gt → cmp x z ≠ .gt)
+    (hlt : ∀ {x y z}, cmp x y = .lt → cmp y z ≠ .gt → cmp x z = .lt)
+    (x y z : α) :
+    (if cmp z (if cmp y x == .lt then y else x) == .lt then z
+      else if cmp y x == .lt then y else x) =
+    (if cmp (if cmp z y == .lt then z else y) x == .lt then
+      (if cmp z y == .lt then z else y) else x) := by
+  match hyx : cmp y x, hzy : cmp z y, hzx : cmp z x with
+  | .lt, .lt, .lt => simp [hzy, hzx]
+  | .lt, .lt, .eq =>
+    have := hlt hzy (by rw [hyx]; decide); rw [hzx] at this; cases this
+  | .lt, .lt, .gt =>
+    have := hlt hzy (by rw [hyx]; decide); rw [hzx] at this; cases this
+  | .lt, .eq, _ => simp [hyx, hzy]
+  | .lt, .gt, _ => simp [hyx, hzy]
+  | .eq, .lt, .lt => simp [hzx]
+  | .eq, .lt, .eq =>
+    have := hlt hzy (by rw [hyx]; decide); rw [hzx] at this; cases this
+  | .eq, .lt, .gt =>
+    have := hlt hzy (by rw [hyx]; decide); rw [hzx] at this; cases this
+  | .eq, .eq, .lt =>
+    have hxy : cmp x y = .eq := by rw [hswap, hyx]; rfl
+    have hyz : cmp y z = .eq := by rw [hswap, hzy]; rfl
+    have hxz : cmp x z ≠ .gt := hle (by rw [hxy]; decide) (by rw [hyz]; decide)
+    have : cmp x z = .gt := by rw [hswap, hzx]; rfl
+    exact absurd this hxz
+  | .eq, .eq, .eq | .eq, .eq, .gt => simp [hyx, hzx]
+  | .eq, .gt, .lt =>
+    have hxy : cmp x y = .eq := by rw [hswap, hyx]; rfl
+    have := hlt hzx (by rw [hxy]; decide); rw [hzy] at this; cases this
+  | .eq, .gt, .eq | .eq, .gt, .gt => simp [hyx, hzx]
+  | .gt, .lt, _ => simp [hzx]
+  | .gt, .eq, .lt =>
+    have hxy : cmp x y = .lt := by rw [hswap, hyx]; rfl
+    have := hlt hzx (by rw [hxy]; decide); rw [hzy] at this; cases this
+  | .gt, .eq, .eq | .gt, .eq, .gt => simp [hyx, hzx]
+  | .gt, .gt, .lt =>
+    have hxy : cmp x y = .lt := by rw [hswap, hyx]; rfl
+    have := hlt hzx (by rw [hxy]; decide); rw [hzy] at this; cases this
+  | .gt, .gt, .eq | .gt, .gt, .gt => simp [hyx, hzx]
+
+private theorem pickMax_assoc {α : Type} (cmp : α → α → Ordering)
+    (hswap : ∀ x y, cmp y x = (cmp x y).swap)
+    (hle : ∀ {x y z}, cmp x y ≠ .gt → cmp y z ≠ .gt → cmp x z ≠ .gt)
+    (hlt : ∀ {x y z}, cmp x y = .lt → cmp y z ≠ .gt → cmp x z = .lt)
+    (x y z : α) :
+    (if cmp (if cmp x y == .lt then y else x) z == .lt then z
+      else if cmp x y == .lt then y else x) =
+    (if cmp x (if cmp y z == .lt then z else y) == .lt then
+      (if cmp y z == .lt then z else y) else x) := by
+  match hxy : cmp x y, hyz : cmp y z, hxz : cmp x z with
+  | .lt, .lt, .lt => simp [hyz, hxz]
+  | .lt, .lt, .eq =>
+    have := hlt hxy (by rw [hyz]; decide); rw [hxz] at this; cases this
+  | .lt, .lt, .gt =>
+    have := hlt hxy (by rw [hyz]; decide); rw [hxz] at this; cases this
+  | .lt, .eq, _ => simp [hxy, hyz]
+  | .lt, .gt, _ => simp [hxy, hyz]
+  | .eq, .lt, .lt => simp [hxz]
+  | .eq, .lt, .eq =>
+    have hzy : cmp z y = .gt := by rw [hswap, hyz]; rfl
+    have hzx : cmp z x = .eq := by rw [hswap, hxz]; rfl
+    have := hle (by rw [hzx]; decide) (by rw [hxy]; decide)
+    exact absurd hzy this
+  | .eq, .lt, .gt =>
+    have hzx : cmp z x = .lt := by rw [hswap, hxz]; rfl
+    have hzy : cmp z y = .lt := hlt hzx (by rw [hxy]; decide)
+    have : cmp y z = .gt := by rw [hswap, hzy]; rfl
+    rw [hyz] at this; cases this
+  | .eq, .eq, .lt =>
+    have hyx : cmp y x = .eq := by rw [hswap, hxy]; rfl
+    have hzy : cmp z y = .eq := by rw [hswap, hyz]; rfl
+    have hzx : cmp z x ≠ .gt := hle (by rw [hzy]; decide) (by rw [hyx]; decide)
+    have : cmp z x = .gt := by rw [hswap, hxz]; rfl
+    exact absurd this hzx
+  | .eq, .eq, .eq | .eq, .eq, .gt => simp [hxy, hxz]
+  | .eq, .gt, .lt =>
+    have hyx : cmp y x = .eq := by rw [hswap, hxy]; rfl
+    have hzy : cmp z y = .lt := by rw [hswap, hyz]; rfl
+    have hzx : cmp z x = .lt := hlt hzy (by rw [hyx]; decide)
+    have : cmp x z = .gt := by rw [hswap, hzx]; rfl
+    rw [hxz] at this; cases this
+  | .eq, .gt, .eq | .eq, .gt, .gt => simp [hxy, hxz]
+  | .gt, .lt, _ => simp [hxz]
+  | .gt, .eq, .lt =>
+    have hzy : cmp z y = .eq := by rw [hswap, hyz]; rfl
+    have := hlt hxz (by rw [hzy]; decide); rw [hxy] at this; cases this
+  | .gt, .eq, .eq | .gt, .eq, .gt => simp [hxy, hxz]
+  | .gt, .gt, .lt =>
+    have hzy : cmp z y = .lt := by rw [hswap, hyz]; rfl
+    have := hlt hxz (by rw [hzy]; decide); rw [hxy] at this; cases this
+  | .gt, .gt, .eq | .gt, .gt, .gt => simp [hxy, hxz]
+
+/-- Comparator agreeing with `lessThan` on numeric values (`Int`/`Float`). -/
+private def numCmpVal (a b : Value) : Ordering :=
+  cmpKey ((numKey a).getD none) ((numKey b).getD none)
+
+private theorem lessThan_num_eq {a b : Value} (ha : a.family = some .num) (hb : b.family = some .num) :
+    lessThan a b = (numCmpVal a b == .lt) := by
+  cases a <;> cases b <;> simp_all [family, lessThan, numCmpVal, numKey]
+
+/-- Within any single comparable family, left-biased MIN is associative (even across mixed
+`Int`/`Float` ties, `-0.0`/`0.0`, and `NaN`). -/
+theorem lessThan_min_assoc {a b c : Value} {f : ValueFamily}
+    (ha : a.family = some f) (hb : b.family = some f) (hc : c.family = some f) :
+    (if lessThan c (if lessThan b a then b else a) then c else if lessThan b a then b else a) =
+      (if lessThan (if lessThan c b then c else b) a then if lessThan c b then c else b else a) := by
+  cases f with
+  | num =>
+    have hba := lessThan_num_eq hb ha
+    have hcb := lessThan_num_eq hc hb
+    have hfam1 : (if lessThan b a then b else a).family = some .num := by split <;> assumption
+    have hfam2 : (if lessThan c b then c else b).family = some .num := by split <;> assumption
+    rw [lessThan_num_eq hc hfam1, lessThan_num_eq hfam2 ha, hba, hcb]
+    exact pickMin_assoc numCmpVal (fun _ _ => cmpKey_swap _ _)
+      (fun h1 h2 => cmpKey_le_trans h1 h2) (fun h1 h2 => cmpKey_lt_trans h1 h2) a b c
+  | str =>
+    cases a <;> simp [family] at ha
+    cases b <;> simp [family] at hb
+    cases c <;> simp [family] at hc
+    rename_i sa sb sc
+    have hstr : ∀ x y : String, lessThan (.str x) (.str y) = (strCmp x y == .lt) := fun _ _ => rfl
+    have h1 : (if lessThan (.str sb) (.str sa) then Value.str sb else Value.str sa) =
+        Value.str (if strCmp sb sa == .lt then sb else sa) := by rw [hstr]; split <;> rfl
+    have h2 : (if lessThan (.str sc) (.str sb) then Value.str sc else Value.str sb) =
+        Value.str (if strCmp sc sb == .lt then sc else sb) := by rw [hstr]; split <;> rfl
+    rw [h1, h2, hstr, hstr]
+    have h' := pickMin_assoc strCmp strCmp_swap (fun h1 h2 => strCmp_le_trans h1 h2)
+      (fun h1 h2 => strCmp_lt_trans h1 h2) sa sb sc
+    have := congrArg Value.str h'
+    simpa only [apply_ite Value.str] using this
+  | bool =>
+    cases a <;> simp [family] at ha
+    cases b <;> simp [family] at hb
+    cases c <;> simp [family] at hc
+    rename_i ba bb bc
+    cases ba <;> cases bb <;> cases bc <;> rfl
+
+/-- Symmetric associativity of left-biased MAX within any single comparable family. -/
+theorem lessThan_max_assoc {a b c : Value} {f : ValueFamily}
+    (ha : a.family = some f) (hb : b.family = some f) (hc : c.family = some f) :
+    (if lessThan (if lessThan a b then b else a) c then c else if lessThan a b then b else a) =
+      (if lessThan a (if lessThan b c then c else b) then if lessThan b c then c else b else a) := by
+  cases f with
+  | num =>
+    have hab := lessThan_num_eq ha hb
+    have hbc := lessThan_num_eq hb hc
+    have hfam1 : (if lessThan a b then b else a).family = some .num := by split <;> assumption
+    have hfam2 : (if lessThan b c then c else b).family = some .num := by split <;> assumption
+    rw [lessThan_num_eq hfam1 hc, lessThan_num_eq ha hfam2, hab, hbc]
+    exact pickMax_assoc numCmpVal (fun _ _ => cmpKey_swap _ _)
+      (fun h1 h2 => cmpKey_le_trans h1 h2) (fun h1 h2 => cmpKey_lt_trans h1 h2) a b c
+  | str =>
+    cases a <;> simp [family] at ha
+    cases b <;> simp [family] at hb
+    cases c <;> simp [family] at hc
+    rename_i sa sb sc
+    have hstr : ∀ x y : String, lessThan (.str x) (.str y) = (strCmp x y == .lt) := fun _ _ => rfl
+    have h1 : (if lessThan (.str sa) (.str sb) then Value.str sb else Value.str sa) =
+        Value.str (if strCmp sa sb == .lt then sb else sa) := by rw [hstr]; split <;> rfl
+    have h2 : (if lessThan (.str sb) (.str sc) then Value.str sc else Value.str sb) =
+        Value.str (if strCmp sb sc == .lt then sc else sb) := by rw [hstr]; split <;> rfl
+    rw [h1, h2, hstr, hstr]
+    have h' := pickMax_assoc strCmp strCmp_swap (fun h1 h2 => strCmp_le_trans h1 h2)
+      (fun h1 h2 => strCmp_lt_trans h1 h2) sa sb sc
+    have := congrArg Value.str h'
+    simpa only [apply_ite Value.str] using this
+  | bool =>
+    cases a <;> simp [family] at ha
+    cases b <;> simp [family] at hb
+    cases c <;> simp [family] at hc
+    rename_i ba bb bc
+    cases ba <;> cases bb <;> cases bc <;> rfl
 
 /-- On numbers, the ORDER BY order is the exact order of the numeric keys. -/
 theorem sortCmp_num {x y : Value} {kx ky : Option Int} (hx : numKey x = some kx)

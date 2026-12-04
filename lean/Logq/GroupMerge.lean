@@ -1,44 +1,31 @@
 import Logq.Aggregate
+import Logq.Sort
 
 /-!
 # Parallel grouping equals sequential grouping
 
-A parallel COUNT(*)/COUNT/SUM/AVG query in logq groups each contiguous chunk of the input in a
-separate worker (`PartialAggregateState`, `src/execution/batch_groupby.rs`): an insertion-ordered
-list of groups, each with its key, the key values of its first row and its accumulators. The
-consumer (`ParallelAggregateStream`, `src/execution/parallel.rs`) takes the first worker's state
-and merges the others into it in task order (`PartialAggregateState::merge`): a group whose key
-already exists is merged accumulator by accumulator (`merge_accumulator`), a new group is appended.
-This file proves that the result is the sequential grouping of all rows (`Group.groupAcc`), with
-the same groups, the same order of first occurrence, the same representative key values, the
-same accumulators, and the same error.
+A parallel GROUP BY query in logq (COUNT(*), COUNT, SUM, AVG, MIN, MAX, FIRST, LAST) groups
+each contiguous chunk of the input in a separate worker (`PartialAggregateState`,
+`src/execution/batch_groupby.rs`): an insertion-ordered list of groups, each with its key,
+the key values of its first row and its accumulators. The consumer (`MorselAggregateStream`,
+`src/execution/pipeline/sinks.rs`) merges the chunk states in task order (serially or via
+parallel hash-partitioned merging), optionally fusing lazy per-segment top-N pruning directly
+into `finish_segment`. This file proves that every variant produces the exact sequential
+grouping (`Group.groupAcc`), with the same groups, first-occurrence order, representatives,
+accumulators, tie-breaking top-N order, and error.
 
 ## Results
 
-* `groupAcc_append`: grouping `xs ++ ys` equals merging the grouping of `ys` into that of `xs`.
-* `groupAcc_chunks`: for any split of the input into consecutive chunks, merging the chunk
-  states from left to right gives the sequential result; `groupAcc_chunks_cons` is the same
-  statement in the consumer's form (start from the first chunk's state).
+* `groupAcc_append`: grouping `xs ++ ys` equals merging the grouping of `ys` into that of `xs`,
+  for all eight modelled aggregates (including family-partitioned MIN/MAX, FIRST, and LAST).
+* `groupAcc_chunks`, `groupAcc_chunks_cons`: for any split of the input into consecutive chunks,
+  merging the chunk states in task order gives the sequential result.
+* `groupAcc_chunks_partitioned`: hash-partitioned parallel merge restores the sequential result.
+* `topN_partitioned_groupAcc`: fusing lazy per-segment bounded top-N (`Sort.topNLazy`) into each
+  task's restored owner segment (`restoreSegments`) and merging candidates with `Sort.topN` gives
+  the exact sequential `GROUP BY ... ORDER BY ... LIMIT k`, including duplicate-key tie order.
 * `Group.mergeGroups_nil_left`, `groupAcc_distinct`: merging a state that grouping produced into
   the empty state returns it unchanged.
-
-The hypotheses are those of `Acc.foldAcc_append`: lawful (associative, unital) SUM/AVG addition,
-which exact arithmetic satisfies and f64 addition only up to rounding, and no MIN or MAX
-(`minMerge_not_sequential`). Every row must also carry one argument per aggregate, as the
-interpreter's rows do (`aggregate` in `Logq/Query.lean` evaluates one argument per aggregate).
-
-## Proof outline
-
-1. `mergeGroups` merges by index into a list (`List.findIdx?`, `List.set`). On states with
-   distinct keys it equals `mergeSpec`: the earlier groups in order, each merged with the later
-   group of the same key if any, then the later groups with new keys in order
-   (`mergeGroups_eq_mergeSpec`).
-2. Grouping states have distinct keys and accumulators of the aggregates' kinds (`Inv`).
-3. Inserting a row commutes with merging (`insertRow_mergeSpec`). Whether the row's key lies in
-   the later state, only in the earlier one, or in neither, `Acc.merge_step`,
-   `Acc.merge_step_error` and `Acc.merge_init` show that both sides step the same accumulators
-   and fail with the same error.
-4. Induction over the rows of the later chunk (`foldlM_insertRow_mergeSpec`).
 -/
 
 namespace Logq
@@ -83,6 +70,8 @@ def kindOf : Acc σ → AggKind
   | .avg _ _ => .avg
   | .min _ => .min
   | .max _ => .max
+  | .first _ => .first
+  | .last _ => .last
 
 variable (ops : SumOps σ)
 
@@ -106,10 +95,12 @@ theorem kindOf_step {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') :
     · split at h <;> cases h; rfl
   | min c => simp only [step] at h; cases h; rfl
   | max c => simp only [step] at h; cases h; rfl
+  | first c => simp only [step] at h; cases h; rfl
+  | last c => simp only [step] at h; cases h; rfl
 
 theorem sameKind_of_kindOf {a b : Acc σ} (h : kindOf a = kindOf b)
-    (hm : kindOf a ≠ .min ∧ kindOf a ≠ .max) : SameKind a b := by
-  cases a <;> cases b <;> simp_all [kindOf, SameKind]
+    (ha : Mergeable a) (hb : Mergeable b) : SameKind a b := by
+  cases a <;> cases b <;> simp_all [kindOf, SameKind, Mergeable]
 
 end Acc
 
@@ -235,50 +226,74 @@ theorem stepAll_cons (a : Acc σ) (as : List (Acc σ)) (v : Value) (vs : List Va
 `Acc.merge_step_error`, position by position). -/
 theorem stepAll_mergeAccs (hl : ops.Lawful) :
     ∀ (as bs : List (Acc σ)) (args : List Value), as.map Acc.kindOf = bs.map Acc.kindOf →
-      (∀ a ∈ as, Acc.kindOf a ≠ .min ∧ Acc.kindOf a ≠ .max) →
+      (∀ a ∈ as, Acc.Mergeable a) → (∀ b ∈ bs, Acc.Mergeable b) →
       stepAll ops (mergeAccs ops as bs) args = (stepAll ops bs args).map (mergeAccs ops as)
-  | [], [], args, _, _ => by simp
-  | [], _ :: _, _, h, _ => by simp at h
-  | _ :: _, [], _, h, _ => by simp at h
-  | a :: as, b :: bs, [], _, _ => by simp
-  | a :: as, b :: bs, v :: vs, h, hm => by
+  | [], [], args, _, _, _ => by simp
+  | [], _ :: _, _, h, _, _ => by simp at h
+  | _ :: _, [], _, h, _, _ => by simp at h
+  | a :: as, b :: bs, [], _, _, _ => by simp
+  | a :: as, b :: bs, v :: vs, h, has, hbs => by
     simp only [List.map_cons, List.cons.injEq] at h
     rw [mergeAccs_cons, stepAll_cons, stepAll_cons]
-    have hsk : Acc.SameKind a b := Acc.sameKind_of_kindOf h.1 (hm a (by simp))
+    have hsk : Acc.SameKind a b :=
+      Acc.sameKind_of_kindOf h.1 (has a (by simp)) (hbs b (by simp))
     rcases hb : Acc.step ops b v with e | b'
     · rw [Acc.merge_step_error ops a b v e hsk hb]; rfl
     · rw [Acc.merge_step ops hl a b b' v hsk hb]
       simp only
-      rw [stepAll_mergeAccs hl as bs vs h.2 (fun x hx => hm x (by simp [hx]))]
+      rw [stepAll_mergeAccs hl as bs vs h.2
+        (fun x hx => has x (by simp [hx])) (fun y hy => hbs y (by simp [hy]))]
       cases stepAll ops bs vs <;> rfl
 
 /-- Merging the initial accumulators changes nothing (`Acc.merge_init`). -/
 theorem mergeAccs_init (hl : ops.Lawful) :
     ∀ (as : List (Acc σ)) (kinds : List AggKind), as.map Acc.kindOf = kinds →
-      (∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) →
+      (∀ a ∈ as, Acc.Mergeable a) →
       mergeAccs ops as (kinds.map (Acc.init ops)) = as
   | [], [], _, _ => rfl
   | [], _ :: _, h, _ => by simp at h
   | _ :: _, [], h, _ => by simp at h
-  | a :: as, k :: ks, h, hm => by
+  | a :: as, k :: ks, h, has => by
     simp only [List.map_cons, List.cons.injEq] at h
-    have hka : Acc.kindOf a ≠ .min ∧ Acc.kindOf a ≠ .max := h.1 ▸ hm k (by simp)
-    have hsk : Acc.SameKind a (Acc.init ops k) := Acc.sameKind_of_kindOf (by simp [h.1]) hka
+    have hsk : Acc.SameKind a (Acc.init ops k) :=
+      Acc.sameKind_of_kindOf (by simp [h.1]) (has a (by simp)) (Acc.init_mergeable ops k)
     simp only [List.map_cons, mergeAccs_cons]
     rw [Acc.merge_init ops hl a (Acc.init ops k) hsk ⟨k, rfl⟩,
-      mergeAccs_init hl as ks h.2 (fun k' hk' => hm k' (by simp [hk']))]
+      mergeAccs_init hl as ks h.2 (fun x hx => has x (by simp [hx]))]
 
 /-- Stepping an existing group's accumulators is stepping fresh ones and merging. -/
 theorem stepAll_eq_init (hl : ops.Lawful) (accs : List (Acc σ)) (kinds : List AggKind)
-    (h : accs.map Acc.kindOf = kinds) (hm : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
+    (h : accs.map Acc.kindOf = kinds) (has : ∀ a ∈ accs, Acc.Mergeable a)
     (args : List Value) :
     stepAll ops accs args =
       (stepAll ops (kinds.map (Acc.init ops)) args).map (mergeAccs ops accs) := by
-  conv => lhs; rw [← mergeAccs_init ops hl accs kinds h hm]
-  refine stepAll_mergeAccs ops hl accs _ args ?_ ?_
+  conv => lhs; rw [← mergeAccs_init ops hl accs kinds h has]
+  refine stepAll_mergeAccs ops hl accs _ args ?_ has ?_
   · rw [h, List.map_map]; simp [Function.comp_def]
-  · intro a ha
-    exact hm _ (h ▸ List.mem_map_of_mem ha)
+  · intro b hb
+    obtain ⟨k, _, rfl⟩ := List.mem_map.1 hb
+    exact Acc.init_mergeable ops k
+
+/-- Stepping preserves well-formedness (`Acc.Mergeable`) of every accumulator. -/
+theorem stepAll_mergeable : ∀ (as : List (Acc σ)) (args : List Value) (bs : List (Acc σ)),
+    as.length = args.length → (∀ a ∈ as, Acc.Mergeable a) →
+    stepAll ops as args = .ok bs → ∀ b ∈ bs, Acc.Mergeable b
+  | [], [], bs, _, _, h => by cases h; intro _ hb; cases hb
+  | [], _ :: _, _, h, _, _ => by simp at h
+  | _ :: _, [], _, h, _, _ => by simp at h
+  | a :: as, v :: vs, bs, hl, has, h => by
+    rw [stepAll_cons] at h
+    rcases ha : Acc.step ops a v with e | a'
+    · rw [ha] at h; cases h
+    · rw [ha] at h
+      rcases hs : stepAll ops as vs with e | cs
+      · rw [hs] at h; cases h
+      · rw [hs] at h; cases h
+        intro b hb
+        rcases List.mem_cons.1 hb with rfl | hb
+        · exact Acc.sameKind_mergeable (Acc.step_sameKind ops ha (has a (by simp)))
+        · exact stepAll_mergeable as vs cs (by simpa using hl)
+            (fun x hx => has x (by simp [hx])) hs b hb
 
 /-- Stepping preserves the kinds of the accumulators. -/
 theorem stepAll_kindOf : ∀ (as : List (Acc σ)) (args : List Value) (bs : List (Acc σ)),
@@ -478,36 +493,57 @@ theorem distinct_insertRow (kinds : List AggKind) (gs : List (Group σ))
 
 /-! ### The invariant of a grouping state -/
 
-/-- What every grouping state satisfies: distinct keys, and one accumulator per aggregate, of the
-aggregate's kind. -/
+/-- What every grouping state satisfies: distinct keys, one accumulator per aggregate of the
+aggregate's kind, and every accumulator well-formed (`Acc.Mergeable`). -/
 structure Inv (kinds : List AggKind) (gs : List (Group σ)) : Prop where
   distinct : Distinct gs
   kinds : ∀ g ∈ gs, g.accs.map Acc.kindOf = kinds
+  wf : ∀ g ∈ gs, ∀ a ∈ g.accs, Acc.Mergeable a
 
 theorem inv_nil (kinds : List AggKind) : Inv kinds ([] : List (Group σ)) :=
-  ⟨distinct_nil, fun _ h => by simp at h⟩
+  ⟨distinct_nil, fun _ h => by simp at h, fun _ h => by simp at h⟩
 
 theorem inv_insertRow (kinds : List AggKind) (gs : List (Group σ)) (row : List Value × List Value)
     (gs' : List (Group σ)) (hinv : Inv kinds gs) (hrow : row.2.length = kinds.length)
     (h : insertRow ops kinds gs row = .ok gs') : Inv kinds gs' := by
-  refine ⟨distinct_insertRow ops kinds gs row gs' hinv.distinct h, ?_⟩
-  rcases insertRow_ok_cases ops kinds gs row gs' hinv.distinct h with
-    ⟨g, accs, hl, hs, rfl⟩ | ⟨accs, hl, hs, rfl⟩
-  · intro g' hg'
-    obtain ⟨g'', hg'', rfl⟩ := List.mem_map.1 hg'
-    by_cases hk : g''.key = row.1.map gkey
-    · rw [setAccs_of_eq accs hk]
-      have hgk := hinv.kinds g (lookup_eq_some hl).1
-      rw [stepAll_kindOf ops g.accs row.2 accs (by rw [hrow, ← hgk, List.length_map]) hs, hgk]
-    · rw [setAccs_of_ne accs hk]
-      exact hinv.kinds g'' hg''
-  · intro g' hg'
-    rcases List.mem_append.1 hg' with hg' | hg'
-    · exact hinv.kinds g' hg'
-    · simp only [List.mem_singleton] at hg'
-      subst hg'
-      rw [stepAll_kindOf ops _ row.2 accs (by simp [hrow]) hs, List.map_map]
-      simp [Function.comp_def]
+  refine ⟨distinct_insertRow ops kinds gs row gs' hinv.distinct h, ?_, ?_⟩
+  · rcases insertRow_ok_cases ops kinds gs row gs' hinv.distinct h with
+      ⟨g, accs, hl, hs, rfl⟩ | ⟨accs, hl, hs, rfl⟩
+    · intro g' hg'
+      obtain ⟨g'', hg'', rfl⟩ := List.mem_map.1 hg'
+      by_cases hk : g''.key = row.1.map gkey
+      · rw [setAccs_of_eq accs hk]
+        have hgk := hinv.kinds g (lookup_eq_some hl).1
+        rw [stepAll_kindOf ops g.accs row.2 accs (by rw [hrow, ← hgk, List.length_map]) hs, hgk]
+      · rw [setAccs_of_ne accs hk]
+        exact hinv.kinds g'' hg''
+    · intro g' hg'
+      rcases List.mem_append.1 hg' with hg' | hg'
+      · exact hinv.kinds g' hg'
+      · simp only [List.mem_singleton] at hg'
+        subst hg'
+        rw [stepAll_kindOf ops _ row.2 accs (by simp [hrow]) hs, List.map_map]
+        simp [Function.comp_def]
+  · rcases insertRow_ok_cases ops kinds gs row gs' hinv.distinct h with
+      ⟨g, accs, hl, hs, rfl⟩ | ⟨accs, hl, hs, rfl⟩
+    · intro g' hg' a ha
+      obtain ⟨g'', hg'', rfl⟩ := List.mem_map.1 hg'
+      by_cases hk : g''.key = row.1.map gkey
+      · rw [setAccs_of_eq accs hk] at ha
+        have hgm := (lookup_eq_some hl).1
+        have hgk := hinv.kinds g hgm
+        exact stepAll_mergeable ops g.accs row.2 accs
+          (by rw [hrow, ← hgk, List.length_map]) (hinv.wf g hgm) hs a ha
+      · rw [setAccs_of_ne accs hk] at ha
+        exact hinv.wf g'' hg'' a ha
+    · intro g' hg' a ha
+      rcases List.mem_append.1 hg' with hg' | hg'
+      · exact hinv.wf g' hg' a ha
+      · simp only [List.mem_singleton] at hg'
+        subst hg'
+        exact stepAll_mergeable ops (kinds.map (Acc.init ops)) row.2 accs (by simp [hrow])
+          (fun b hb => by obtain ⟨k, _, rfl⟩ := List.mem_map.1 hb; exact Acc.init_mergeable ops k)
+          hs a ha
 
 theorem inv_foldlM (kinds : List AggKind) :
     ∀ (rows : List (List Value × List Value)) (gs gs' : List (Group σ)), Inv kinds gs →
@@ -745,14 +781,11 @@ merge into the earlier one equals stepping the earlier one: `Acc.merge_init`), o
 (both append the same new group). Errors agree because a failing step fails with an error that
 depends only on the aggregate kind and the value (`Acc.merge_step_error`). -/
 theorem insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
-    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) {gs hs : List (Group σ)}
+    {gs hs : List (Group σ)}
     (hgs : Inv kinds gs) (hhs : Inv kinds hs) (row : List Value × List Value) :
     insertRow ops kinds (mergeSpec ops gs hs) row =
       (insertRow ops kinds hs row).map (mergeSpec ops gs) := by
   have hdM := distinct_mergeSpec ops hgs.distinct hhs.distinct
-  have hmk : ∀ g ∈ gs, ∀ a ∈ g.accs, Acc.kindOf a ≠ .min ∧ Acc.kindOf a ≠ .max := by
-    intro g hg a ha
-    exact hk _ (hgs.kinds g hg ▸ List.mem_map_of_mem ha)
   rcases hg : lookup (row.1.map gkey) gs with _ | g
   · -- the key is not in the earlier state
     rcases hh : lookup (row.1.map gkey) hs with _ | h
@@ -797,7 +830,7 @@ theorem insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
     rcases hh : lookup (row.1.map gkey) hs with _ | h
     · -- but not in the later one, which starts a fresh group
       have hup : upd ops hs g = g := upd_of_lookup_none ops (hgk ▸ hh)
-      rw [hup, stepAll_eq_init ops hl g.accs kinds (hgs.kinds g hgm) hk,
+      rw [hup, stepAll_eq_init ops hl g.accs kinds (hgs.kinds g hgm) (hgs.wf g hgm),
         insertRow_of_lookup_none ops kinds hs row hh, except_map_map, except_map_map]
       apply except_map_congr
       intro accs
@@ -826,7 +859,7 @@ theorem insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
       have hup : upd ops hs g = absorb ops g h := upd_of_lookup_some ops (hgk ▸ hh)
       rw [hup, absorb_accs,
         stepAll_mergeAccs ops hl g.accs h.accs row.2
-          (by rw [hgs.kinds g hgm, hhs.kinds h hhm]) (hmk g hgm),
+          (by rw [hgs.kinds g hgm, hhs.kinds h hhm]) (hgs.wf g hgm) (hhs.wf h hhm),
         insertRow_of_lookup_some ops kinds hs row hhs.distinct hh, except_map_map, except_map_map]
       apply except_map_congr
       intro accs
@@ -849,17 +882,17 @@ theorem insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
 
 /-- Continuing a merged state with more rows is continuing the later state, then merging. -/
 theorem foldlM_insertRow_mergeSpec (hl : ops.Lawful) (kinds : List AggKind)
-    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) {gs : List (Group σ)} (hgs : Inv kinds gs) :
+    {gs : List (Group σ)} (hgs : Inv kinds gs) :
     ∀ (ys : List (List Value × List Value)) (hs : List (Group σ)), Inv kinds hs →
       (∀ r ∈ ys, r.2.length = kinds.length) →
       ys.foldlM (insertRow ops kinds) (mergeSpec ops gs hs) =
         (ys.foldlM (insertRow ops kinds) hs).map (mergeSpec ops gs)
   | [], _, _, _ => rfl
   | r :: ys, hs, hhs, hys => by
-    rw [List.foldlM_cons, List.foldlM_cons, insertRow_mergeSpec ops hl kinds hk hgs hhs r]
+    rw [List.foldlM_cons, List.foldlM_cons, insertRow_mergeSpec ops hl kinds hgs hhs r]
     rcases h : insertRow ops kinds hs r with e | hs'
     · rfl
-    · exact foldlM_insertRow_mergeSpec hl kinds hk hgs ys hs'
+    · exact foldlM_insertRow_mergeSpec hl kinds hgs ys hs'
         (inv_insertRow ops kinds hs r hs' hhs (hys r (by simp)) h)
         (fun r' hr' => hys r' (by simp [hr']))
 
@@ -868,17 +901,9 @@ end Group
 /-! ## Parallel grouping equals sequential grouping -/
 
 open Group in
-/-- **Merging two workers' groupings gives the sequential grouping.** Suppose logq's parallel
-aggregation hands the rows `xs` to one worker and the following rows `ys` to another, each worker
-groups its rows, and the consumer merges the second worker's state into the first one's
-(`PartialAggregateState::merge`). For COUNT(*), COUNT, SUM and AVG, with SUM/AVG addition that is
-associative and has zero as identity, the result is exactly that of grouping `xs ++ ys` in one
-pass: the same groups in the same order of first occurrence, each showing the key values of its
-first row, with the same accumulators. If a row has an argument that SUM or AVG rejects, both
-computations fail, with the same error. Each row must carry one argument per aggregate, as the
-rows that the engine evaluates always do. -/
+/-- **Merging two workers' groupings gives the sequential grouping.** Holds for ALL eight
+modelled aggregates (COUNT(*), COUNT, SUM, AVG, family-partitioned MIN/MAX, FIRST, and LAST). -/
 theorem groupAcc_append {σ : Type} (ops : SumOps σ) (hl : ops.Lawful) (kinds : List AggKind)
-    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
     (xs ys : List (List Value × List Value))
     (hargs : ∀ r ∈ xs ++ ys, r.2.length = kinds.length) :
     Group.groupAcc ops kinds (xs ++ ys) =
@@ -893,7 +918,7 @@ theorem groupAcc_append {σ : Type} (ops : SumOps σ) (hl : ops.Lawful) (kinds :
   rcases hxs : List.foldlM (insertRow ops kinds) [] xs with e | gs
   · rfl
   · have hgs : Inv kinds gs := inv_foldlM ops kinds xs [] gs (inv_nil kinds) hx hxs
-    have key := foldlM_insertRow_mergeSpec ops hl kinds hk hgs ys [] (inv_nil kinds) hy
+    have key := foldlM_insertRow_mergeSpec ops hl kinds hgs ys [] (inv_nil kinds) hy
     rw [mergeSpec_nil_right] at key
     show List.foldlM (insertRow ops kinds) gs ys = _
     rw [key]
@@ -907,7 +932,7 @@ open Group in
 /-- Grouping a prefix followed by consecutive chunks: the state of the prefix, with the chunk
 states merged into it one after another. -/
 theorem groupAcc_append_chunks {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
-    (kinds : List AggKind) (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) :
+    (kinds : List AggKind) :
     ∀ (chunks : List (List (List Value × List Value))) (pre : List (List Value × List Value)),
       (∀ r ∈ pre, r.2.length = kinds.length) →
       (∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) →
@@ -928,29 +953,21 @@ theorem groupAcc_append_chunks {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
       · exact hpre r hr
       · exact hc r hr
     rw [List.flatten_cons, ← List.append_assoc,
-      groupAcc_append_chunks ops hl kinds hk cs (pre ++ c) hpc hcs',
-      groupAcc_append ops hl kinds hk pre c hpc, List.mapM_cons]
+      groupAcc_append_chunks ops hl kinds cs (pre ++ c) hpc hcs',
+      groupAcc_append ops hl kinds pre c hpc, List.mapM_cons]
     cases groupAcc ops kinds pre <;> cases groupAcc ops kinds c <;>
       cases cs.mapM (groupAcc ops kinds) <;> rfl
 
 open Group in
-/-- **Parallel grouping over any number of workers gives the sequential grouping.** However the
-input rows are split into consecutive chunks, grouping each chunk separately and merging the
-chunk states from left to right, i.e. in task order as `ParallelAggregateStream` does, gives
-exactly the one-pass grouping of all rows: the same groups, in the same order of first
-occurrence, with the same representative key values and the same COUNT(*), COUNT, SUM and AVG
-accumulators; and if either computation fails, both fail with the same error. The hypotheses are
-those of `groupAcc_append`. The merge here starts from the empty state, which changes nothing
-(`Group.mergeGroups_nil_left`, `groupAcc_distinct`); `groupAcc_chunks_cons` is the consumer's
-form, which starts from the first chunk's state. -/
+/-- **Parallel grouping over any number of workers gives the sequential grouping.** Holds for ALL
+eight modelled aggregates (COUNT(*), COUNT, SUM, AVG, MIN, MAX, FIRST, LAST). -/
 theorem groupAcc_chunks {σ : Type} (ops : SumOps σ) (hl : ops.Lawful) (kinds : List AggKind)
-    (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
     (chunks : List (List (List Value × List Value)))
     (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
     Group.groupAcc ops kinds chunks.flatten =
       (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
         states.foldl (Group.mergeGroups ops) [] := by
-  have := groupAcc_append_chunks ops hl kinds hk chunks [] (by simp) hargs
+  have := groupAcc_append_chunks ops hl kinds chunks [] (by simp) hargs
   rw [List.nil_append] at this
   rw [this]
   rfl
@@ -959,7 +976,7 @@ open Group in
 /-- `groupAcc_chunks` in the consumer's form: the first chunk's state is the starting point,
 and the states of the later chunks are merged into it in task order. -/
 theorem groupAcc_chunks_cons {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
-    (kinds : List AggKind) (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max)
+    (kinds : List AggKind)
     (c : List (List Value × List Value)) (cs : List (List (List Value × List Value)))
     (hargs : ∀ c' ∈ c :: cs, ∀ r ∈ c', r.2.length = kinds.length) :
     Group.groupAcc ops kinds (c :: cs).flatten =
@@ -967,7 +984,7 @@ theorem groupAcc_chunks_cons {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
         (cs.mapM (Group.groupAcc ops kinds)).map fun states =>
           states.foldl (Group.mergeGroups ops) s := by
   rw [List.flatten_cons]
-  exact groupAcc_append_chunks ops hl kinds hk cs c (hargs c (by simp))
+  exact groupAcc_append_chunks ops hl kinds cs c (hargs c (by simp))
     (fun c' hc' => hargs c' (by simp [hc']))
 
 /-- Every state that `groupAcc` produces has distinct keys, so merging it into the empty state
@@ -1175,6 +1192,23 @@ theorem restore_partMerge (part : List GKey → Nat) (states : List (List (Group
   rw [hfind, restore_foldl ops states [] [] distinct_nil hs fun _ => rfl]
   rfl
 
+/-- Per-task restored owner segments (`PartialAggregateState::finish_segment`): task `i` emits
+its groups whose key occurs in no earlier chunk, each as `find` returns its merged group. -/
+def restoreSegments (find : List GKey → Option (Group σ)) (seen : List (Group σ)) :
+    List (List (Group σ)) → List (List (Group σ))
+  | [] => []
+  | s :: ss =>
+    ((s.filter fun h => (lookup h.key seen).isNone).filterMap (fun h => find h.key)) ::
+      restoreSegments find (seen ++ s) ss
+
+theorem restoreSegments_flatten (find : List GKey → Option (Group σ)) (seen : List (Group σ))
+    (ss : List (List (Group σ))) :
+    (restoreSegments find seen ss).flatten = restore find seen ss := by
+  induction ss generalizing seen with
+  | nil => rfl
+  | cons s ss ih =>
+    simp only [restoreSegments, restore, List.flatten_cons, ih]
+
 end Group
 
 theorem mapM_groupAcc_distinct {σ : Type} (ops : SumOps σ) (kinds : List AggKind) :
@@ -1197,25 +1231,51 @@ theorem mapM_groupAcc_distinct {σ : Type} (ops : SumOps σ) (kinds : List AggKi
         · exact mapM_groupAcc_distinct ops kinds cs ss hcs s' hs'
 
 open Group in
-/-- **Partitioned parallel grouping also gives the sequential grouping.** Split the input rows into
-consecutive chunks and group each chunk, as `groupAcc_chunks` does. Then, for any assignment `part`
-of keys to partitions, merge each partition's groups chunk by chunk, and walk the chunk states in
-task order, emitting every group whose key occurs in no earlier chunk, as its partition merged it.
-The result is the one-pass grouping of all rows: the same groups, in the same order of first
-occurrence, with the same representative key values and the same COUNT(*), COUNT, SUM and AVG
-accumulators; and if either computation fails, both fail with the same error. The hypotheses are
-those of `groupAcc_append`. -/
+/-- **Partitioned parallel grouping also gives the sequential grouping** for all eight modelled
+aggregates (COUNT(*), COUNT, SUM, AVG, family-partitioned MIN/MAX, FIRST, and LAST). -/
 theorem groupAcc_chunks_partitioned {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
-    (kinds : List AggKind) (hk : ∀ k ∈ kinds, k ≠ .min ∧ k ≠ .max) (part : List GKey → Nat)
+    (kinds : List AggKind) (part : List GKey → Nat)
     (chunks : List (List (List Value × List Value)))
     (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
     Group.groupAcc ops kinds chunks.flatten =
       (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
         restore (fun k => lookup k (partMerge ops part states (part k))) [] states := by
-  rw [groupAcc_chunks ops hl kinds hk chunks hargs]
+  rw [groupAcc_chunks ops hl kinds chunks hargs]
   rcases h : chunks.mapM (Group.groupAcc ops kinds) with e | states
   · rfl
   · exact congrArg Except.ok
       (restore_partMerge ops part states (mapM_groupAcc_distinct ops kinds chunks states h)).symm
+
+open Group in
+/-- **Fused partitioned grouping + lazy per-segment top-N.** Pruning each task's restored owner
+segment in `finish_segment` with a bounded lazy top-N heap (`Sort.topNLazy`, avoiding full
+segment materialization) and merging the per-segment candidates in task order with `Sort.topN`
+equals sequential grouping followed by `ORDER BY ... LIMIT k`, including exact duplicate-key
+tie-break order. -/
+theorem topN_partitioned_groupAcc {σ γ : Type} (ops : SumOps σ) (hl : ops.Lawful)
+    (kinds : List AggKind) (part : List GKey → Nat)
+    (emit : Group σ → γ) (cmp : γ → γ → Ordering) (hcmp : Sort.Lawful cmp) (k : Nat)
+    (chunks : List (List (List Value × List Value)))
+    (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
+    (Group.groupAcc ops kinds chunks.flatten).map (fun gs => Sort.topN cmp k (gs.map emit)) =
+      (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
+        let segs := restoreSegments (fun key => lookup key (partMerge ops part states (part key))) [] states
+        Sort.topN cmp k ((segs.map fun seg => Sort.topNLazy cmp k (seg.map emit)).flatten) := by
+  rw [groupAcc_chunks_partitioned ops hl kinds part chunks hargs]
+  rcases h : chunks.mapM (Group.groupAcc ops kinds) with e | states
+  · rfl
+  · simp only [Except.map]
+    congr 1
+    let find := fun key => lookup key (partMerge ops part states (part key))
+    have hlazy : ∀ seg : List (Group σ),
+        Sort.topNLazy cmp k (seg.map emit) = Sort.topN cmp k (seg.map emit) := fun seg => by
+      rw [Sort.topNLazy_eq_take hcmp, Sort.topN_eq_take hcmp]
+    have hsegs : ((restoreSegments find [] states).map fun seg => Sort.topNLazy cmp k (seg.map emit)) =
+        ((restoreSegments find [] states).map (List.map emit)).map (Sort.topN cmp k) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro seg _
+      exact hlazy seg
+    rw [hsegs, Sort.topN_flatten hcmp, ← List.map_flatten, restoreSegments_flatten]
 
 end Logq

@@ -384,6 +384,144 @@ theorem join_push_left_filter_pure
       | ok rest =>
         simp only [Except.map, List.filter_append, hf, pl', Bool.false_eq_true, ite_false, List.nil_append]
 
+/-- **Safe left-side filter pushdown across `LEFT JOIN`.** When a total left-only predicate `pred`
+agrees with `predOut` on both matched rows (`merge l r`) and unmatched NULL-padded rows
+(`nullPad l`), filtering `left` before `LEFT JOIN` equals filtering after `LEFT JOIN`. -/
+theorem join_push_left_filter_left_pure
+    (pred : α → Bool) (predOut : γ → Bool)
+    (hpredM : ∀ l r, predOut (merge l r) = pred l)
+    (hpredN : ∀ l, predOut (nullPad l) = pred l)
+    (resPure : α → β → Truth)
+    (left : List α) (right : List β) :
+    joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .left (left.filter pred) right =
+      (joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .left left right).map (List.filter predOut) := by
+  have hprobe : ∀ l cs,
+      ∃ rows matched,
+        probeCandidates merge (fun l r => (Except.ok (resPure l r) : Except ε Truth)) l cs = .ok (rows, matched) ∧
+        rows.filter predOut = if pred l then rows else [] := by
+    intro l cs
+    induction cs with
+    | nil => exact ⟨[], false, rfl, by cases pred l <;> rfl⟩
+    | cons r rs ih =>
+      obtain ⟨rows, matched, hp, hf⟩ := ih
+      simp only [probeCandidates, hp]
+      by_cases ht : passes (resPure l r) = true
+      · refine ⟨merge l r :: rows, true, by simp [ht], ?_⟩
+        simp only [List.filter_cons, hpredM l r, hf]
+        cases pred l <;> simp
+      · exact ⟨rows, matched, by simp [ht], hf⟩
+  unfold joinSpec
+  induction left with
+  | nil => rfl
+  | cons l ls ih =>
+    obtain ⟨rows, matched, hp, hf⟩ := hprobe l (right.filter fun r => keysMatch (leftKey l) (rightKey r))
+    have hrow : joinRowSpec leftKey rightKey merge nullPad
+        (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .left right l =
+        .ok (if matched then rows else [nullPad l]) := by
+      simp only [joinRowSpec, finishRow, hp]
+      cases matched <;> rfl
+    simp only [List.filter_cons]
+    by_cases pl : pred l = true
+    · simp only [pl, ite_true, joinRows, hrow, ih]
+      cases joinRows (joinRowSpec leftKey rightKey merge nullPad
+          (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .left right) ls with
+      | error e => rfl
+      | ok rest =>
+        simp only [Except.map, List.filter_append]
+        cases matched <;> simp [hf, pl, hpredN]
+    · have pl' : pred l = false := by cases h : pred l <;> simp_all
+      simp only [pl', Bool.false_eq_true, ite_false, joinRows, hrow, ih]
+      cases joinRows (joinRowSpec leftKey rightKey merge nullPad
+          (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .left right) ls with
+      | error e => rfl
+      | ok rest =>
+        simp only [Except.map, List.filter_append]
+        cases matched <;> simp [hf, pl', hpredN]
+
+/-- **Safe right-side filter pushdown across `INNER JOIN`.** If `pred : β → Bool` is a total
+predicate on right rows agreeing with `predOut` on merged rows, and `residual` is error-free,
+filtering `right` before `INNER JOIN` equals filtering after `INNER JOIN`
+(`push_filters_below_joins` in `src/logical/optimizer.rs`). -/
+theorem join_push_right_filter_pure
+    (pred : β → Bool) (predOut : γ → Bool)
+    (hpred : ∀ l r, predOut (merge l r) = pred r)
+    (resPure : α → β → Truth)
+    (left : List α) (right : List β) :
+    joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .inner left (right.filter pred) =
+      (joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .inner left right).map (List.filter predOut) := by
+  have hprobe : ∀ l cs,
+      ∃ rows1 m1 rows2 m2,
+        probeCandidates merge (fun l r => (Except.ok (resPure l r) : Except ε Truth)) l (cs.filter pred) =
+          .ok (rows1, m1) ∧
+        probeCandidates merge (fun l r => (Except.ok (resPure l r) : Except ε Truth)) l cs =
+          .ok (rows2, m2) ∧
+        rows1 = rows2.filter predOut := by
+    intro l cs
+    induction cs with
+    | nil => exact ⟨[], false, [], false, rfl, rfl, rfl⟩
+    | cons r rs ih =>
+      obtain ⟨r1, m1, r2, m2, hp1, hp2, heq⟩ := ih
+      simp only [List.filter_cons]
+      by_cases pr : pred r = true
+      · simp only [pr, ite_true, probeCandidates, hp1, hp2]
+        by_cases ht : passes (resPure l r) = true
+        · exact ⟨merge l r :: r1, true, merge l r :: r2, true, by simp [ht], by simp [ht],
+            by simp [hpred l r, pr, heq]⟩
+        · exact ⟨r1, m1, r2, m2, by simp [ht], by simp [ht], heq⟩
+      · have pr' : pred r = false := by cases h : pred r <;> simp_all
+        simp only [pr', Bool.false_eq_true, ite_false, probeCandidates, hp2]
+        by_cases ht : passes (resPure l r) = true
+        · exact ⟨r1, m1, merge l r :: r2, true, hp1, by simp [ht],
+            by simp [hpred l r, pr', heq]⟩
+        · exact ⟨r1, m1, r2, m2, hp1, by simp [ht], heq⟩
+  have hfilt : ∀ l,
+      (right.filter pred).filter (fun r => keysMatch (leftKey l) (rightKey r)) =
+        (right.filter (fun r => keysMatch (leftKey l) (rightKey r))).filter pred := by
+    intro l
+    rw [List.filter_filter, List.filter_filter]
+    apply List.filter_congr
+    intro r _
+    exact Bool.and_comm _ _
+  unfold joinSpec
+  induction left with
+  | nil => rfl
+  | cons l ls ih =>
+    obtain ⟨r1, m1, r2, m2, hp1, hp2, heq⟩ :=
+      hprobe l (right.filter fun r => keysMatch (leftKey l) (rightKey r))
+    have hrow1 : joinRowSpec leftKey rightKey merge nullPad
+        (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .inner (right.filter pred) l = .ok r1 := by
+      simp only [joinRowSpec, hfilt, finishRow, hp1]
+    have hrow2 : joinRowSpec leftKey rightKey merge nullPad
+        (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .inner right l = .ok r2 := by
+      simp [joinRowSpec, finishRow, hp2]
+    simp only [joinRows, hrow1, hrow2, ih]
+    cases joinRows (joinRowSpec leftKey rightKey merge nullPad
+        (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .inner right) ls with
+    | error e => rfl
+    | ok rest =>
+      simp only [Except.map, List.filter_append, heq]
+
+/-- **Counterexample: pushing a right-side filter below `LEFT JOIN` is unsound.**
+With `left = [1]`, `right = [(1, 0)]`, and `WHERE right.v > 0`, filtering after `LEFT JOIN`
+drops the matched row `(1, some 0)` yielding `[]`, whereas pushing the filter below `LEFT JOIN`
+empties `right` and invents a NULL-padded row `(1, none)`. `push_filters_below_joins` therefore
+never pushes right-only predicates below `LEFT JOIN`. -/
+theorem join_push_right_filter_left_unsound :
+    let left : List Value := [.int 1]
+    let right : List (Value × Int) := [(.int 1, 0)]
+    let pred : (Value × Int) → Bool := fun r => r.2 > 0
+    let predOut : (Value × Option Int) → Bool := fun o => match o.2 with | some v => v > 0 | none => false
+    let res : Value → (Value × Int) → Except Unit Truth := fun _ _ => .ok (some true)
+    joinSpec (fun l => [l]) (fun r => [r.1]) (fun l r => (l, some r.2)) (fun l => (l, none)) res
+        .left left (right.filter pred) = .ok [(.int 1, none)] ∧
+      (joinSpec (fun l => [l]) (fun r => [r.1]) (fun l r => (l, some r.2)) (fun l => (l, none)) res
+        .left left right).map (List.filter predOut) = .ok [] := by
+  constructor <;> rfl
+
 end HashJoin
 
 end Logq.Join

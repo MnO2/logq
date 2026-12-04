@@ -149,7 +149,7 @@ theorem dedup_chunks {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
         (fun states => (states.foldl (Group.mergeGroups ops) []).map (·.rep)) =
       .ok (dedup chunks.flatten) := by
   rw [← dedup_eq_groupAcc ops, List.map_flatten,
-    groupAcc_chunks ops hl [] (by simp) (chunks.map (·.map distinctRow))
+    groupAcc_chunks ops hl [] (chunks.map (·.map distinctRow))
       (by simp [distinctRow]),
     except_map_map', mapM_map']
   rfl

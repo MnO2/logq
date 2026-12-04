@@ -756,5 +756,19 @@ theorem eval_and_swap_of_errorFree (leaf : α → Except ε Truth) (a b : Form �
     · rcases Truth.cases3 x with rfl | rfl | rfl <;>
         rcases Truth.cases3 y with rfl | rfl | rfl <;> rfl
 
+/-- Splitting an error-free conjunction `a AND b` into sequential filter tests (`passes a && passes b`)
+produces the exact same boolean pass decision and never fails (`push_filters_below_joins`). -/
+theorem eval_and_split_of_errorFree (leaf : α → Except ε Truth) (a b : Form α)
+    (ha : ErrorFree leaf a) (hb : ErrorFree leaf b) :
+    ((Form.and a b).eval leaf).map passes =
+      (a.eval leaf).bind fun ta => (b.eval leaf).map fun tb => passes ta && passes tb := by
+  simp only [eval]
+  rcases ha' : a.eval leaf with e | x
+  · exact absurd ⟨e, ha'⟩ ha
+  · rcases hb' : b.eval leaf with e | y
+    · exact absurd ⟨e, hb'⟩ hb
+    · rcases Truth.cases3 x with rfl | rfl | rfl <;>
+        rcases Truth.cases3 y with rfl | rfl | rfl <;> rfl
+
 end Form
 end Logq
