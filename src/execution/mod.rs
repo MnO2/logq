@@ -25,6 +25,7 @@ pub(crate) mod json_tokenizer;
 pub mod log_schema;
 pub(crate) mod memory;
 pub(crate) mod parallel;
+pub(crate) mod pipeline;
 pub mod prefix_sort;
 pub(crate) mod regex_format;
 pub mod stream;

@@ -22,6 +22,7 @@ pub const BATCH_SIZE: usize = 1024;
 /// - `missing` bit 0: value is MISSING (`null` bit and data are don't-care)
 /// - `missing` bit 1, `null` bit 0: value is NULL
 /// - `missing` bit 1, `null` bit 1: value is present (read from `data`)
+#[derive(Clone)]
 pub enum TypedColumn {
     Int32 {
         data: PaddedVec<i32>,
@@ -135,6 +136,198 @@ impl TypedColumn {
         };
         null.count_ones() == len && missing.count_ones() == len
     }
+
+    /// Gather rows at `indices` into a new typed column preserving NULL/MISSING bitmaps.
+    pub(crate) fn gather(&self, indices: &[u32]) -> TypedColumn {
+        let n = indices.len();
+        let mut out_null = Bitmap::all_set(n);
+        let mut out_missing = Bitmap::all_set(n);
+        match self {
+            TypedColumn::Int32 { data, null, missing } => {
+                let mut out = PaddedVecBuilder::with_capacity(n);
+                for (dst, &src) in indices.iter().enumerate() {
+                    let src = src as usize;
+                    out.push(data[src]);
+                    if !null.is_set(src) {
+                        out_null.unset(dst);
+                    }
+                    if !missing.is_set(src) {
+                        out_missing.unset(dst);
+                    }
+                }
+                TypedColumn::Int32 {
+                    data: out.seal(),
+                    null: out_null,
+                    missing: out_missing,
+                }
+            }
+            TypedColumn::Float32 { data, null, missing } => {
+                let mut out = PaddedVecBuilder::with_capacity(n);
+                for (dst, &src) in indices.iter().enumerate() {
+                    let src = src as usize;
+                    out.push(data[src]);
+                    if !null.is_set(src) {
+                        out_null.unset(dst);
+                    }
+                    if !missing.is_set(src) {
+                        out_missing.unset(dst);
+                    }
+                }
+                TypedColumn::Float32 {
+                    data: out.seal(),
+                    null: out_null,
+                    missing: out_missing,
+                }
+            }
+            TypedColumn::DateTime { data, null, missing } => {
+                let mut out = PaddedVecBuilder::with_capacity(n);
+                for (dst, &src) in indices.iter().enumerate() {
+                    let src = src as usize;
+                    out.push(data[src]);
+                    if !null.is_set(src) {
+                        out_null.unset(dst);
+                    }
+                    if !missing.is_set(src) {
+                        out_missing.unset(dst);
+                    }
+                }
+                TypedColumn::DateTime {
+                    data: out.seal(),
+                    null: out_null,
+                    missing: out_missing,
+                }
+            }
+            TypedColumn::Boolean { data, null, missing } => {
+                let mut out = Bitmap::all_unset(n);
+                for (dst, &src) in indices.iter().enumerate() {
+                    let src = src as usize;
+                    if data.is_set(src) {
+                        out.set(dst);
+                    }
+                    if !null.is_set(src) {
+                        out_null.unset(dst);
+                    }
+                    if !missing.is_set(src) {
+                        out_missing.unset(dst);
+                    }
+                }
+                TypedColumn::Boolean {
+                    data: out,
+                    null: out_null,
+                    missing: out_missing,
+                }
+            }
+            TypedColumn::Utf8 {
+                data,
+                offsets,
+                null,
+                missing,
+            } => {
+                let mut out_data = PaddedVecBuilder::with_capacity(n * 8);
+                let mut out_offsets = PaddedVecBuilder::with_capacity(n + 1);
+                out_offsets.push(0u32);
+                for (dst, &src) in indices.iter().enumerate() {
+                    let src = src as usize;
+                    let is_missing = !missing.is_set(src);
+                    let is_null = !null.is_set(src);
+                    if is_missing {
+                        out_missing.unset(dst);
+                    }
+                    if is_null {
+                        out_null.unset(dst);
+                    }
+                    if !is_missing && !is_null {
+                        let start = offsets[src] as usize;
+                        let end = offsets[src + 1] as usize;
+                        out_data.extend_from_slice(&data[start..end]);
+                    }
+                    out_offsets.push(out_data.len() as u32);
+                }
+                TypedColumn::Utf8 {
+                    data: out_data.seal(),
+                    offsets: out_offsets.seal(),
+                    null: out_null,
+                    missing: out_missing,
+                }
+            }
+            TypedColumn::DictUtf8 {
+                dict_data,
+                dict_offsets,
+                codes,
+                null,
+                missing,
+            } => {
+                let dict_entries = dict_offsets.len().saturating_sub(1);
+                if n * 2 < dict_entries {
+                    // Compact sparse selections into Utf8 so unused dictionary strings are not retained.
+                    let mut out_data = PaddedVecBuilder::with_capacity(n * 8);
+                    let mut out_offsets = PaddedVecBuilder::with_capacity(n + 1);
+                    out_offsets.push(0u32);
+                    for (dst, &src) in indices.iter().enumerate() {
+                        let src = src as usize;
+                        let is_missing = !missing.is_set(src);
+                        let is_null = !null.is_set(src);
+                        if is_missing {
+                            out_missing.unset(dst);
+                        }
+                        if is_null {
+                            out_null.unset(dst);
+                        }
+                        if !is_missing && !is_null {
+                            let code = codes[src] as usize;
+                            let start = dict_offsets[code] as usize;
+                            let end = dict_offsets[code + 1] as usize;
+                            out_data.extend_from_slice(&dict_data[start..end]);
+                        }
+                        out_offsets.push(out_data.len() as u32);
+                    }
+                    TypedColumn::Utf8 {
+                        data: out_data.seal(),
+                        offsets: out_offsets.seal(),
+                        null: out_null,
+                        missing: out_missing,
+                    }
+                } else {
+                    let mut out_codes = PaddedVecBuilder::with_capacity(n);
+                    for (dst, &src) in indices.iter().enumerate() {
+                        let src = src as usize;
+                        out_codes.push(codes[src]);
+                        if !null.is_set(src) {
+                            out_null.unset(dst);
+                        }
+                        if !missing.is_set(src) {
+                            out_missing.unset(dst);
+                        }
+                    }
+                    TypedColumn::DictUtf8 {
+                        dict_data: dict_data.clone(),
+                        dict_offsets: dict_offsets.clone(),
+                        codes: out_codes.seal(),
+                        null: out_null,
+                        missing: out_missing,
+                    }
+                }
+            }
+            TypedColumn::Mixed { data, null, missing } => {
+                let mut out = Vec::with_capacity(n);
+                for (dst, &src) in indices.iter().enumerate() {
+                    let src = src as usize;
+                    out.push(data[src].clone());
+                    if !null.is_set(src) {
+                        out_null.unset(dst);
+                    }
+                    if !missing.is_set(src) {
+                        out_missing.unset(dst);
+                    }
+                }
+                TypedColumn::Mixed {
+                    data: out,
+                    null: out_null,
+                    missing: out_missing,
+                }
+            }
+        }
+    }
 }
 
 /// A batch of up to BATCH_SIZE rows in columnar layout.
@@ -143,6 +336,34 @@ pub struct ColumnBatch {
     pub names: Vec<String>,
     pub selection: SelectionVector,
     pub len: usize,
+}
+
+impl ColumnBatch {
+    /// When a selective filter leaves fewer than 25% of rows active, compact into a dense
+    /// batch so inactive string arenas and column storage are freed on the worker thread
+    /// rather than held in reorder queues or dropped on the single consumer thread.
+    pub(crate) fn compact_if_sparse(self) -> Self {
+        let SelectionVector::Bitmap(ref bitmap) = self.selection else {
+            return self;
+        };
+        let active = bitmap.count_ones();
+        if active == 0 || active * 4 >= self.len {
+            return self;
+        }
+        let mut indices = Vec::with_capacity(active);
+        for row in 0..self.len {
+            if bitmap.is_set(row) {
+                indices.push(row as u32);
+            }
+        }
+        let columns = self.columns.iter().map(|col| col.gather(&indices)).collect();
+        ColumnBatch {
+            columns,
+            names: self.names,
+            selection: SelectionVector::All,
+            len: indices.len(),
+        }
+    }
 }
 
 /// Schema information for a batch.
@@ -1055,5 +1276,70 @@ mod tests {
             );
         }
         assert!(row_stream.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn typed_column_gather_preserves_values_types_and_null_missing_across_all_variants() {
+        let mut null = Bitmap::all_set(4);
+        null.unset(1);
+        let mut missing = Bitmap::all_set(4);
+        missing.unset(2);
+
+        let mut bool_data = Bitmap::all_unset(4);
+        bool_data.set(0);
+        bool_data.set(3);
+
+        let columns = vec![
+            TypedColumn::Int32 {
+                data: PaddedVec::from_vec(vec![10, 0, 0, 40]),
+                null: null.clone(),
+                missing: missing.clone(),
+            },
+            TypedColumn::Float32 {
+                data: PaddedVec::from_vec(vec![1.5, 0.0, 0.0, -2.5]),
+                null: null.clone(),
+                missing: missing.clone(),
+            },
+            TypedColumn::DateTime {
+                data: PaddedVec::from_vec(vec![1_000_000, 0, 0, 2_000_000]),
+                null: null.clone(),
+                missing: missing.clone(),
+            },
+            TypedColumn::Boolean {
+                data: bool_data,
+                null: null.clone(),
+                missing: missing.clone(),
+            },
+            TypedColumn::Utf8 {
+                data: PaddedVec::from_vec(b"alphagamma".to_vec()),
+                offsets: PaddedVec::from_vec(vec![0, 5, 5, 5, 10]),
+                null: null.clone(),
+                missing: missing.clone(),
+            },
+            TypedColumn::DictUtf8 {
+                dict_data: PaddedVec::from_vec(b"redblue".to_vec()),
+                dict_offsets: PaddedVec::from_vec(vec![0, 3, 7]),
+                codes: PaddedVec::from_vec(vec![0, 0, 0, 1]),
+                null: null.clone(),
+                missing: missing.clone(),
+            },
+            TypedColumn::Mixed {
+                data: vec![Value::Int(7), Value::Null, Value::Missing, Value::String("ok".into())],
+                null,
+                missing,
+            },
+        ];
+
+        let indices = [3u32, 1, 2, 0, 3];
+        for col in &columns {
+            let gathered = col.gather(&indices);
+            for (dst, &src) in indices.iter().enumerate() {
+                assert_eq!(
+                    BatchToRowAdapter::extract_value(&gathered, dst),
+                    BatchToRowAdapter::extract_value(col, src as usize),
+                    "mismatch at dst={dst}, src={src}"
+                );
+            }
+        }
     }
 }

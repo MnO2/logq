@@ -14,12 +14,15 @@ use crate::execution::batch_groupby::{
     BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, output_names, run_parallel,
 };
 use crate::execution::batch_scan::BatchScanOperator;
+#[cfg(any(test, feature = "bench-internals"))]
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 #[cfg(test)]
+use crate::execution::types::CreateStreamError;
+#[cfg(test)]
 use crate::execution::types::{AvgAggregate, CountAggregate, MaxAggregate, MinAggregate, SumAggregate};
-use crate::execution::types::{CreateStreamError, Formula, NamedAggregate, StreamError, StreamResult};
+use crate::execution::types::{Formula, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 use memmap2::MmapOptions;
@@ -32,9 +35,13 @@ use std::cell::RefCell;
 use std::cmp;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+#[cfg(any(test, feature = "bench-internals"))]
+use std::io::BufReader;
+use std::io::{self, BufRead, Read};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -42,6 +49,7 @@ use std::thread::JoinHandle;
 
 pub(crate) const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024; // 16MB
 const PARALLEL_QUEUE_CAPACITY: usize = 2;
+#[cfg(any(test, feature = "bench-internals"))]
 const PARALLEL_TASK_BYTES: usize = 256 * 1024;
 const MMAP_READ_WINDOW: usize = 1024 * 1024;
 
@@ -271,6 +279,7 @@ impl BufRead for MmapRangeReader {
 
 /// File tasks open their input only when an active worker first pulls it. This
 /// bounds open files and independent gzip decoders by the worker count.
+#[cfg(test)]
 struct JsonFileScan {
     path: PathBuf,
     schema: BatchSchema,
@@ -279,11 +288,13 @@ struct JsonFileScan {
     stream: Option<crate::execution::json_batch_scan::JsonBatchScanOperator>,
 }
 
+#[cfg(test)]
 struct CancellableReader {
     reader: Box<dyn Read>,
     cancelled: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 impl Read for CancellableReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if self.cancelled.load(AtomicOrdering::Relaxed) {
@@ -293,6 +304,7 @@ impl Read for CancellableReader {
     }
 }
 
+#[cfg(test)]
 impl BatchStream for JsonFileScan {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.cancelled.load(AtomicOrdering::Relaxed) {
@@ -401,6 +413,7 @@ pub(crate) struct ParallelBatchStream {
 }
 
 impl ParallelBatchStream {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mmap: memmap2::Mmap,
@@ -442,6 +455,7 @@ impl ParallelBatchStream {
         Self::new_json_projected(mmap, num_threads, JsonProjection::from_roots(fields), row_limit)
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn new_json_projected(
         mmap: memmap2::Mmap,
         num_threads: usize,
@@ -468,6 +482,7 @@ impl ParallelBatchStream {
     /// Run complete JSON pipelines across files, including shards below the
     /// mmap threshold and independent gzip inputs. File order is task order;
     /// the existing bounded queues merge each file's partial state in that order.
+    #[cfg(test)]
     pub(crate) fn new_json_files_projected(
         paths: Vec<PathBuf>,
         num_threads: usize,
@@ -591,6 +606,7 @@ impl ParallelBatchStream {
         start..end
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     fn from_mmap<F>(
         mmap: memmap2::Mmap,
         num_threads: usize,
@@ -686,31 +702,14 @@ impl ParallelBatchStream {
         Ok(stream)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_memory_tracker(mut self, memory: MemoryTracker) -> Self {
         self.memory = memory;
         self
     }
 
-    /// Scan one contiguous range per worker (the aggregate split) instead of many small
-    /// tasks, so a worker-local operator — a bounded top-N heap — warms up once per worker
-    /// and not once per 256 KiB task: over gradually increasing sort keys, every small task
-    /// would otherwise re-admit most of its rows. Inputs whose tasks are their natural parts
-    /// (one per shard) are unchanged.
-    pub(crate) fn into_worker_ranges(mut self) -> Self {
-        assert!(
-            self.workers.borrow().is_empty(),
-            "the task split must be chosen before scanning"
-        );
-        if let Some(pending) = self.pending.get_mut() {
-            if let Some(factory) = pending.make_aggregate_stream.take() {
-                pending.make_stream = factory;
-                pending.tasks = pending.count;
-            }
-        }
-        self
-    }
-
     /// Install worker-local filter/projection operators before the first pull.
+    #[cfg(test)]
     pub(crate) fn map_workers<F>(mut self, output_schema: BatchSchema, wrapper: F) -> Self
     where
         F: Fn(Box<dyn BatchStream>) -> Box<dyn BatchStream> + Send + Sync + 'static,
@@ -1028,6 +1027,7 @@ impl ParallelAggregateStream {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_top_n_prune(mut self, spec: TopNPruneSpec) -> Self {
         self.top_n_prune = Some(spec);
         self

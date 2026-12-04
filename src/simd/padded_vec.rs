@@ -89,6 +89,12 @@ impl<T: Copy + Default> PaddedVec<T> {
     }
 }
 
+impl<T: Copy + Default> Clone for PaddedVec<T> {
+    fn clone(&self) -> Self {
+        Self::from_vec(self.inner[..self.logical_len].to_vec())
+    }
+}
+
 impl<T: Copy + Default> Deref for PaddedVec<T> {
     type Target = [T];
 

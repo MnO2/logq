@@ -793,29 +793,17 @@ fn projected_reader(format: &str, fields: Option<&JsonProjection>) -> ReaderBuil
 }
 
 #[derive(Clone, Copy)]
-struct BatchOptions<'a> {
-    threads: usize,
-    json_fields: Option<&'a JsonProjection>,
-    memory: &'a crate::execution::memory::MemoryTracker,
-}
-
-/// What the scan workers reduce their rows to before the consumer merges in task order.
-#[derive(Clone, Copy)]
-enum ParallelGrouping<'a> {
-    /// GROUP BY these keys with mergeable aggregates.
-    Aggregate(&'a [PathExpr], &'a [NamedAggregate]),
-    /// SELECT DISTINCT: every projected column is a key, and there are no aggregates.
-    Distinct,
-    /// `ORDER BY … LIMIT k` directly above the scan: each task keeps a bounded top-N heap
-    /// and sends at most `k` candidate rows, in the task's own stable order.
-    TopN(&'a [PathExpr], &'a [Ordering], usize),
+pub(crate) struct BatchOptions<'a> {
+    pub(crate) threads: usize,
+    pub(crate) json_fields: Option<&'a JsonProjection>,
+    pub(crate) memory: &'a crate::execution::memory::MemoryTracker,
 }
 
 /// `ORDER BY … LIMIT k` runs per-task bounded heaps only up to this `k`. Each in-flight task
 /// retains up to `k` rows (plus the queued candidate batches), so a huge LIMIT would multiply
 /// retained rows by the worker count where the single consumer heap retains `k` in all; above
 /// the cap the consumer-side heap alone runs, as before.
-const PARALLEL_TOP_N_MAX_LIMIT: usize = 16_384;
+pub(crate) const PARALLEL_TOP_N_MAX_LIMIT: usize = 16_384;
 
 impl Node {
     pub fn execution_pipeline(&self) -> ExecutionPipeline {
@@ -1071,7 +1059,7 @@ impl Node {
     /// the input expression a second time against a row that no longer contains
     /// its source fields. SQL literals are direct constants; resolving external
     /// scope bindings also supports plans constructed through the library API.
-    fn materialized_aggregate_inputs(
+    pub(crate) fn materialized_aggregate_inputs(
         aggregates: &[NamedAggregate],
         source: &Node,
         variables: &Variables,
@@ -1236,8 +1224,9 @@ impl Node {
         required_fields: &[usize],
         options: BatchOptions<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        Self::try_build_parallel_grouping(
-            ParallelGrouping::Aggregate(keys, aggregates),
+        crate::execution::pipeline::planner::try_build_parallel_aggregation(
+            keys,
+            aggregates,
             source,
             variables,
             registry,
@@ -1248,18 +1237,7 @@ impl Node {
     }
 
     /// `ORDER BY … LIMIT k`: keep a bounded heap of `k` candidates per parallel task instead
-    /// of sending every row to the consumer. Over an eligible scan, each task's heap runs in
-    /// the worker and sends at most `k` rows; over an eligible parallel GROUP BY, each merged
-    /// output batch is pruned to its local top `k` in parallel (the groups exist only after
-    /// the merge). Either way the consumer's own bounded heap merges the candidates in task
-    /// order, which returns exactly the sequential plan's rows at every `--threads` setting,
-    /// duplicate sort keys included (`topN_merge` and `topN_flatten` in
-    /// `lean/Logq/Sort.lean`): candidates leave each task in the task's stable order, tasks
-    /// arrive in input order, so the consumer's arrival ordinal breaks ties exactly like the
-    /// `(task index, row index in task)` pair — the input order. Errors surface as on the
-    /// sequential path: ORDER BY never pushes the limit into the scan, so every task still
-    /// reads its whole range, a heap rejects a row only after its keys were read, and a scan
-    /// or memory error cancels the query through the same task-ordered channels as today.
+    /// of sending every row to the consumer.
     #[allow(clippy::too_many_arguments)]
     fn try_build_parallel_top_n(
         sort_columns: &[PathExpr],
@@ -1271,55 +1249,19 @@ impl Node {
         required_fields: &[usize],
         options: BatchOptions<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        let limit = row_limit?;
-        if options.threads <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
-            return None;
-        }
-        let candidates = match source {
-            Node::GroupBy(keys, aggregates, group_source) if !keys.is_empty() => {
-                let materialized = Self::materialized_aggregate_inputs(aggregates, group_source, variables);
-                Self::try_build_parallel_grouping(
-                    ParallelGrouping::Aggregate(keys, &materialized),
-                    group_source,
-                    variables,
-                    registry,
-                    required_fields,
-                    options,
-                    Some(parallel::TopNPruneSpec {
-                        sort_columns: sort_columns.to_vec(),
-                        orderings: orderings.to_vec(),
-                        limit,
-                    }),
-                )
-            }
-            source => Self::try_build_parallel_grouping(
-                ParallelGrouping::TopN(sort_columns, orderings, limit),
-                source,
-                variables,
-                registry,
-                required_fields,
-                options,
-                None,
-            ),
-        }?;
-        let candidates = match candidates {
-            Ok(stream) => stream,
-            Err(error) => return Some(Err(error)),
-        };
-        let consumer = crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
-            candidates,
-            sort_columns.to_vec(),
-            orderings.to_vec(),
-            limit,
+        crate::execution::pipeline::planner::try_build_parallel_top_n(
+            sort_columns,
+            orderings,
+            row_limit,
+            source,
+            variables,
+            registry,
+            required_fields,
+            options,
         )
-        .with_memory_tracker(options.memory.clone());
-        Some(Ok(Box::new(consumer) as Box<dyn BatchStream>))
     }
 
-    /// `SELECT DISTINCT` as grouping by every projected column, with no aggregates (DuckDB
-    /// plans it as `HASH_GROUP_BY` too). The merge appends a later chunk's new groups in their
-    /// order, so the merged groups are the first occurrences in input order, as the streaming
-    /// operator emits them (`dedup_chunks` in `lean/Logq/Distinct.lean`).
+    /// `SELECT DISTINCT` as grouping by every projected column, with no aggregates.
     fn try_build_parallel_distinct(
         source: &Node,
         variables: &Variables,
@@ -1327,268 +1269,13 @@ impl Node {
         required_fields: &[usize],
         options: BatchOptions<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        Self::try_build_parallel_grouping(
-            ParallelGrouping::Distinct,
+        crate::execution::pipeline::planner::try_build_parallel_distinct(
             source,
             variables,
             registry,
             required_fields,
             options,
-            None,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_build_parallel_grouping(
-        grouping: ParallelGrouping<'_>,
-        source: &Node,
-        variables: &Variables,
-        registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
-        options: BatchOptions<'_>,
-        prune: Option<parallel::TopNPruneSpec>,
-    ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        let BatchOptions {
-            threads,
-            json_fields,
-            memory,
-        } = options;
-        use crate::execution::batch_groupby::BatchGroupByOperator;
-        if threads <= 1 {
-            return None;
-        }
-        if let ParallelGrouping::Aggregate(keys, aggregates) = grouping {
-            if !BatchGroupByOperator::supports_parallel(keys, aggregates) {
-                return None;
-            }
-        }
-        let (named_list, source) = match source {
-            Node::Map(named_list, source) => (named_list, source.as_ref()),
-            _ => return None,
-        };
-        // Without columns DISTINCT has no key; grouping by none would yield one row.
-        if !BatchExpressionOperator::supports(named_list)
-            || (named_list.is_empty() && matches!(grouping, ParallelGrouping::Distinct))
-        {
-            return None;
-        }
-        let mut projection = Vec::with_capacity(named_list.len());
-        let mut complex = false;
-        for named in named_list {
-            let Named::Expression(Expression::Variable(path), alias) = named else {
-                complex = true;
-                break;
-            };
-            if path.path_segments.len() != 1 {
-                complex = true;
-                break;
-            }
-            let PathSegment::AttrName(name) = &path.path_segments[0] else {
-                return None;
-            };
-            projection.push((name.clone(), alias.clone().unwrap_or_else(|| name.clone())));
-        }
-        let (source, predicate) = match source {
-            Node::Filter(source, predicate) => (source.as_ref(), Some(*predicate.clone())),
-            source => (source, None),
-        };
-        let Node::DataSource(datasource, bindings) = source else {
-            return None;
-        };
-        if !bindings.is_empty() {
-            return None;
-        }
-        let (format, files) = match datasource {
-            DataSource::File(_, format, _) => (format, None),
-            DataSource::Files(paths, format, _) if format == "jsonl" => (format, Some(paths)),
-            _ => return None,
-        };
-        if complex && format != "jsonl" {
-            return None;
-        }
-        enum ParallelInput {
-            Scan(Box<parallel::ParallelBatchStream>),
-            Gzip(std::path::PathBuf),
-        }
-        let is_json = format == "jsonl";
-        let scan = if let Some(paths) = files {
-            // Opening a pipe/device can block before the cancellable reader
-            // exists. Keep such inputs (and metadata failures) on the existing
-            // lazy serial route so an earlier file error never waits on them.
-            if !paths
-                .iter()
-                .all(|path| path.metadata().is_ok_and(|metadata| metadata.is_file()))
-            {
-                return None;
-            }
-            parallel::ParallelBatchStream::new_json_files_projected(paths.clone(), threads, json_fields?.clone())
-                .map(|scan| ParallelInput::Scan(Box::new(scan)))
-        } else {
-            let DataSource::File(path, _, _) = datasource else {
-                unreachable!("single file source")
-            };
-            if is_json
-                && path.metadata().is_ok_and(|metadata| metadata.is_file())
-                && crate::execution::datasource::path_is_gzip(path).unwrap_or(false)
-            {
-                // Owned decoded chunks add charges absent from sequential
-                // input. Retain budgeted queries' existing acceptance behavior.
-                if memory.limit().is_some() {
-                    return None;
-                }
-                // The gzip pipeline only merges aggregate states; a single gzip file's
-                // top-N keeps today's consumer-side heap.
-                if matches!(grouping, ParallelGrouping::TopN(..)) {
-                    return None;
-                }
-                Ok(ParallelInput::Gzip(path.clone()))
-            } else {
-                let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) else {
-                    return None;
-                };
-                if is_json {
-                    parallel::ParallelBatchStream::new_json_projected(mmap, threads, json_fields?.clone(), None)
-                        .map(|scan| ParallelInput::Scan(Box::new(scan)))
-                } else {
-                    if crate::execution::datasource::is_dynamic_format(format) {
-                        return None;
-                    }
-                    let schema = LogSchema::from_format(format);
-                    let filter_fields = predicate
-                        .as_ref()
-                        .map(|formula| crate::execution::field_analysis::extract_fields_from_formula(formula, &schema))
-                        .unwrap_or_default();
-                    let pushed = predicate
-                        .clone()
-                        .map(|formula| (formula, variables.clone(), registry.clone()));
-                    parallel::ParallelBatchStream::new(
-                        mmap,
-                        threads,
-                        schema,
-                        required_fields.to_vec(),
-                        filter_fields,
-                        pushed,
-                        None,
-                    )
-                    .map(|scan| ParallelInput::Scan(Box::new(scan)))
-                }
-            }
-        };
-        let scan = match scan {
-            Ok(scan) => scan,
-            Err(_) => return Some(Err(CreateStreamError::Io)),
-        };
-        let mut mapped_names = Vec::new();
-        for (index, named) in named_list.iter().enumerate() {
-            let name = if complex {
-                let Named::Expression(_, alias) = named else {
-                    unreachable!("expression projection");
-                };
-                alias.clone().unwrap_or_else(|| format!("_{index}"))
-            } else {
-                projection[index].1.clone()
-            };
-            if let Some(index) = mapped_names.iter().position(|existing| existing == &name) {
-                mapped_names.remove(index);
-            }
-            mapped_names.push(name);
-        }
-        let mapped_schema = BatchSchema {
-            types: vec![ColumnType::Mixed; mapped_names.len()],
-            names: mapped_names,
-        };
-        let named_list = named_list.clone();
-        let scope = variables.clone();
-        let functions = registry.clone();
-        let worker_memory = memory.clone();
-        let wrapper = move |mut child: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
-            if is_json {
-                if let Some(predicate) = &predicate {
-                    child = Box::new(BatchFilterOperator::new(
-                        child,
-                        predicate.clone(),
-                        scope.clone(),
-                        functions.clone(),
-                    ));
-                }
-            }
-            if complex {
-                Box::new(
-                    BatchExpressionOperator::new(child, &named_list, scope.clone(), functions.clone())
-                        .with_memory_tracker(worker_memory.clone()),
-                )
-            } else {
-                Box::new(BatchProjectOperator::with_projection(child, projection.clone()).with_scope(scope.clone()))
-            }
-        };
-        let stream: Box<dyn BatchStream> = match grouping {
-            ParallelGrouping::TopN(sort_columns, orderings, limit) => {
-                let ParallelInput::Scan(scan) = scan else {
-                    unreachable!("a gzip top-N scan returned above");
-                };
-                let sort_columns = sort_columns.to_vec();
-                let orderings = orderings.to_vec();
-                let task_memory = memory.clone();
-                let task_wrapper = move |child: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
-                    Box::new(
-                        crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
-                            wrapper(child),
-                            sort_columns.clone(),
-                            orderings.clone(),
-                            limit,
-                        )
-                        .with_memory_tracker(task_memory.clone()),
-                    )
-                };
-                Box::new(scan.into_worker_ranges().map_workers(mapped_schema, task_wrapper))
-            }
-            grouping => {
-                let (keys, aggregates) = match grouping {
-                    ParallelGrouping::Aggregate(keys, aggregates) => (keys.to_vec(), aggregates.to_vec()),
-                    // Every column of the worker projection, which keeps the last of repeated
-                    // output names as the streaming operator's input batches do.
-                    ParallelGrouping::Distinct => (
-                        mapped_schema
-                            .names
-                            .iter()
-                            .map(|name| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
-                            .collect(),
-                        Vec::new(),
-                    ),
-                    ParallelGrouping::TopN(..) => unreachable!("handled above"),
-                };
-                match scan {
-                    ParallelInput::Scan(scan) => {
-                        let stream = scan.map_workers(mapped_schema, wrapper).into_aggregate(
-                            keys,
-                            aggregates,
-                            variables.clone(),
-                            registry.clone(),
-                            memory.clone(),
-                        );
-                        let stream = match prune {
-                            Some(spec) => stream.with_top_n_prune(spec),
-                            None => stream,
-                        };
-                        Box::new(stream)
-                    }
-                    ParallelInput::Gzip(path) => Box::new(
-                        parallel::gzip_probe::GzipAggregateStream::new(
-                            path,
-                            threads - 1,
-                            json_fields?.clone(),
-                            keys,
-                            aggregates,
-                            variables.clone(),
-                            registry.clone(),
-                            memory.clone(),
-                        )
-                        .map_workers(wrapper),
-                    ),
-                }
-            }
-        };
-        Some(Ok(stream))
     }
 
     /// Detect a constant time-bucket projection that can use typed batches.
@@ -1727,23 +1414,20 @@ impl Node {
                 if !bindings.is_empty() {
                     return None; // bindings need row-based ProjectionStream
                 }
+                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
+                    self,
+                    variables,
+                    registry,
+                    required_fields,
+                    row_limit,
+                    options,
+                ) {
+                    return Some(stream);
+                }
                 match data_source {
                     DataSource::File(path, file_format, _) => {
                         if file_format == "jsonl" {
                             let fields = json_fields?.clone();
-                            if threads > 1 {
-                                if let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) {
-                                    return Some(
-                                        parallel::ParallelBatchStream::new_json_projected(
-                                            mmap, threads, fields, row_limit,
-                                        )
-                                        .map(|stream| {
-                                            Box::new(stream.with_memory_tracker(memory.clone())) as Box<dyn BatchStream>
-                                        })
-                                        .map_err(|_| CreateStreamError::Io),
-                                    );
-                                }
-                            }
                             return Some(
                                 crate::execution::datasource::open_path(path)
                                     .map(|reader| {
@@ -1766,27 +1450,6 @@ impl Node {
                         } else {
                             required_fields.to_vec()
                         };
-                        // Try parallel mmap path
-                        if threads > 1 {
-                            if let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) {
-                                return Some(
-                                    parallel::ParallelBatchStream::new(
-                                        mmap,
-                                        threads,
-                                        schema,
-                                        fields,
-                                        vec![],
-                                        None,
-                                        row_limit,
-                                    )
-                                    .map(|stream| {
-                                        Box::new(stream.with_memory_tracker(memory.clone())) as Box<dyn BatchStream>
-                                    })
-                                    .map_err(|_| CreateStreamError::Io),
-                                );
-                            }
-                        }
-                        // Sequential fallback
                         match crate::execution::datasource::open_path(path) {
                             Ok(file) => {
                                 let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
@@ -1869,7 +1532,17 @@ impl Node {
                 }
             }
             Node::Filter(source, formula) => {
-                // Try predicate pushdown into DataSource
+                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
+                    self,
+                    variables,
+                    registry,
+                    required_fields,
+                    row_limit,
+                    options,
+                ) {
+                    return Some(stream);
+                }
+                // Try sequential predicate pushdown into fixed-format DataSource
                 if let Node::DataSource(ds, bindings) = &**source {
                     if bindings.is_empty() {
                         if let DataSource::File(path, file_format, _) = ds {
@@ -1890,30 +1563,6 @@ impl Node {
                                     all_fields = (0..schema.field_count()).collect();
                                 }
 
-                                // Try parallel mmap path with pushed predicate
-                                if threads > 1 {
-                                    if let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) {
-                                        let pushed = Some((*formula.clone(), variables.clone(), registry.clone()));
-                                        return Some(
-                                            parallel::ParallelBatchStream::new(
-                                                mmap,
-                                                threads,
-                                                schema,
-                                                all_fields,
-                                                filter_fields,
-                                                pushed,
-                                                row_limit,
-                                            )
-                                            .map(|stream| {
-                                                Box::new(stream.with_memory_tracker(memory.clone()))
-                                                    as Box<dyn BatchStream>
-                                            })
-                                            .map_err(|_| CreateStreamError::Io),
-                                        );
-                                    }
-                                }
-
-                                // Sequential fallback
                                 match crate::execution::datasource::open_path(path) {
                                     Ok(file) => {
                                         let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
@@ -2002,6 +1651,16 @@ impl Node {
                 // columnar parse + BatchToRowAdapter is pure overhead.
                 if named_list.iter().any(|n| matches!(n, Named::Star)) && matches!(**source, Node::DataSource(..)) {
                     return None;
+                }
+                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
+                    self,
+                    variables,
+                    registry,
+                    required_fields,
+                    row_limit,
+                    options,
+                ) {
+                    return Some(stream);
                 }
                 match source.try_get_batch_limited(
                     variables,

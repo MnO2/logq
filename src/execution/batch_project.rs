@@ -267,24 +267,7 @@ impl BatchStream for BatchProjectOperator {
                 for (index, (source, output)) in self.projection.iter().enumerate() {
                     let column = if let Some(pos) = names.iter().rposition(|name| name == source) {
                         if self.projection[index + 1..].iter().any(|(name, _)| name == source) {
-                            let data: Vec<_> = (0..len)
-                                .map(|row| {
-                                    BatchToRowAdapter::extract_value(
-                                        columns[pos].as_ref().expect("column still needed"),
-                                        row,
-                                    )
-                                })
-                                .collect();
-                            let mut null = crate::simd::bitmap::Bitmap::all_set(len);
-                            let mut missing = crate::simd::bitmap::Bitmap::all_set(len);
-                            for (row, value) in data.iter().enumerate() {
-                                match value {
-                                    crate::common::types::Value::Null => null.unset(row),
-                                    crate::common::types::Value::Missing => missing.unset(row),
-                                    _ => {}
-                                }
-                            }
-                            TypedColumn::Mixed { data, null, missing }
+                            columns[pos].as_ref().expect("column still needed").clone()
                         } else {
                             columns[pos].take().expect("last column use")
                         }
@@ -892,5 +875,43 @@ mod tests {
         );
         let result = proj.next_batch().unwrap().unwrap();
         assert_eq!(result.selection.count_active(result.len), 2);
+    }
+
+    #[test]
+    fn repeated_source_projection_preserves_typed_columns() {
+        let mut null = Bitmap::all_set(3);
+        null.unset(1);
+        let mut missing = Bitmap::all_set(3);
+        missing.unset(2);
+        let batch = ColumnBatch {
+            columns: vec![TypedColumn::Float32 {
+                data: PaddedVec::from_vec(vec![1.5, 0.0, 0.0]),
+                null,
+                missing,
+            }],
+            names: vec!["lat".into()],
+            selection: SelectionVector::All,
+            len: 3,
+        };
+        let schema = BatchSchema {
+            names: vec!["lat".into()],
+            types: vec![ColumnType::Float32],
+        };
+        let mut proj = BatchProjectOperator::with_projection(
+            Box::new(ExpressionBatch {
+                batch: Some(batch),
+                schema,
+            }),
+            vec![("lat".into(), "lat_a".into()), ("lat".into(), "lat_b".into())],
+        );
+        let out = proj.next_batch().unwrap().unwrap();
+        assert_eq!(out.names, vec!["lat_a", "lat_b"]);
+        assert!(matches!(&out.columns[0], TypedColumn::Float32 { .. }));
+        assert!(matches!(&out.columns[1], TypedColumn::Float32 { .. }));
+        for col in &out.columns {
+            assert_eq!(BatchToRowAdapter::extract_value(col, 0), Value::Float(1.5.into()));
+            assert_eq!(BatchToRowAdapter::extract_value(col, 1), Value::Null);
+            assert_eq!(BatchToRowAdapter::extract_value(col, 2), Value::Missing);
+        }
     }
 }
