@@ -4,6 +4,8 @@ import Logq.Value
 import Logq.Aggregate
 import Logq.GroupMerge
 import Logq.Distinct
+import Logq.Join
+import Logq.SetOp
 import Logq.Like
 import Logq.Sort
 import Logq.IEEE

@@ -738,5 +738,23 @@ theorem evalB_yes (leaf : α → Nat → Except ε Truth) (leafB : α → (Nat �
   · simp [encode]
   · rcases cases5 (f.eval (leaf · i)) with ⟨e, he⟩ | he | he | he <;> rw [he] <;> rfl
 
+/-- A formula that cannot raise an evaluation error (e.g. `=`, `!=`, `IS NULL`, `IS MISSING`,
+and constant `IN` over column references; see `compareRel_eq_ok`). -/
+def ErrorFree (leaf : α → Except ε Truth) (f : Form α) : Prop :=
+  ¬ Failed (f.eval leaf)
+
+/-- Swapping two error-free AND conjuncts preserves the exact truth value (and never fails),
+justifying safe cost-based conjunct reordering and error-free predicate pushdown. -/
+theorem eval_and_swap_of_errorFree (leaf : α → Except ε Truth) (a b : Form α)
+    (ha : ErrorFree leaf a) (hb : ErrorFree leaf b) :
+    (Form.and a b).eval leaf = (Form.and b a).eval leaf := by
+  simp only [eval]
+  rcases ha' : a.eval leaf with e | x
+  · exact absurd ⟨e, ha'⟩ ha
+  · rcases hb' : b.eval leaf with e | y
+    · exact absurd ⟨e, hb'⟩ hb
+    · rcases Truth.cases3 x with rfl | rfl | rfl <;>
+        rcases Truth.cases3 y with rfl | rfl | rfl <;> rfl
+
 end Form
 end Logq

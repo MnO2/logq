@@ -5,6 +5,8 @@ import Logq.Value
 import Logq.Aggregate
 import Logq.GroupMerge
 import Logq.Distinct
+import Logq.Join
+import Logq.SetOp
 import Logq.Query
 import Logq.Like
 import Logq.Sort
@@ -43,10 +45,10 @@ assert_standard_axioms Truth.and3_comm Truth.and3_assoc Truth.or3_comm Truth.or3
   Truth.not3_not3 Truth.not3_and3 Truth.not3_or3 Truth.and3_or3 Truth.and3_or3_self
   Truth.passes_and3 Truth.or3_eq_false Truth.passes_not3
 
--- Predicate evaluation: row filter, constant folding, bitmaps.
+-- Predicate evaluation: row filter, constant folding, bitmaps, safe reordering.
 assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.filterConjOld_hides_error
   Form.filterConjOld_order_matters Form.fold_invariant Form.eval_fold_of_ok Form.eval_fold_ok
-  Form.fold_hides_error Form.evalB_spec Form.evalB_yes
+  Form.fold_hides_error Form.evalB_spec Form.evalB_yes Form.eval_and_swap_of_errorFree
 
 -- Values: exact comparison, the ORDER BY order, arithmetic.
 assert_standard_axioms cmpKey_swap cmpKey_le_trans cmpKey_lt_trans compareRel_lt_trans
@@ -64,6 +66,16 @@ assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons grou
 
 -- Parallel DISTINCT: grouping without aggregates, merged in task order, is DISTINCT.
 assert_standard_axioms dedup_eq_groupAcc dedup_chunks
+
+-- Hash join and morsel-parallel probing.
+assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
+  Join.hashJoin_eq_joinSpec Join.hashJoin_chunks Join.probeRow_absent_inner
+  Join.probeRow_absent_left Join.hashJoin_inner_empty_right Join.join_push_left_filter_pure
+
+-- Set operations: UNION, INTERSECT, EXCEPT (batch streaming and multiplicities).
+assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
+  SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count
+  SetOp.except_distinct_spec
 
 -- Partitioned parallel merging: per-partition merges restored to task order are the same merge.
 assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq
