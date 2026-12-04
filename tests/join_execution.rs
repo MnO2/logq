@@ -437,3 +437,65 @@ fn join_large_parallel_morsel_pipeline_explain_and_max_memory() {
         String::from_utf8_lossy(&oom.stderr)
     );
 }
+
+#[test]
+fn join_predicate_pushdown_and_groupby_projection_dedup() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let a_bytes = concat!(
+        "{\"status\":200,\"lat\":10.0}\n",
+        "{\"status\":500,\"lat\":50.0}\n",
+        "{\"status\":500,\"lat\":70.0}\n",
+        "{\"status\":404,\"lat\":20.0}\n",
+    )
+    .as_bytes();
+    let b_bytes = concat!(
+        "{\"status\":200,\"tier\":\"ok\"}\n",
+        "{\"status\":500,\"tier\":\"server_err\"}\n",
+        "{\"status\":404,\"tier\":\"client_err\"}\n",
+    )
+    .as_bytes();
+    fs::write(&a_path, a_bytes).unwrap();
+    fs::write(&b_path, b_bytes).unwrap();
+
+    let a_arg = format!("a:jsonl={}", a_path.display());
+    let b_arg = format!("b:jsonl={}", b_path.display());
+
+    // Error-free WHERE conjuncts push onto BOTH sides of INNER JOIN.
+    let inner_sql = "select b.tier, count(*) as n, avg(a.lat) as avg_l, min(a.lat) as min_l, max(a.lat) as max_l from a inner join b on a.status = b.status where a.status = 500 and b.tier = 'server_err' group by b.tier";
+    let explain = run_cli(&["explain", "--table", &a_arg, "--table", &b_arg, inner_sql], None);
+    assert!(explain.status.success());
+    let plan = String::from_utf8_lossy(&explain.stdout);
+    assert!(plan.contains("Execution pipeline: batch"), "{plan}");
+    assert!(
+        plan.contains("HashJoin { left: Filter(") && plan.contains("right: Filter("),
+        "expected error-free filters pushed to both sides of INNER JOIN:\n{plan}"
+    );
+    // Repeated pure projection of `a.lat` for avg/min/max must be deduplicated in Map.
+    let map_section = plan.split("Map([").nth(1).expect("expected Map in plan");
+    assert_eq!(
+        map_section.matches("Some(\"lat\")").count(),
+        1,
+        "expected deduplicated `lat` projection in Map:\n{plan}"
+    );
+
+    // LEFT JOIN pushes left-only filter but keeps right-only filter ABOVE the join.
+    let left_sql = "select a.status, b.tier from a left join b on a.status = b.status where a.status = 500 and b.tier = 'server_err'";
+    let explain_left = run_cli(&["explain", "--table", &a_arg, "--table", &b_arg, left_sql], None);
+    assert!(explain_left.status.success());
+    let left_plan = String::from_utf8_lossy(&explain_left.stdout);
+    assert!(
+        left_plan.contains("Filter(HashJoin { left: Filter(") && left_plan.contains("right: DataSource("),
+        "LEFT JOIN must push left predicate only and keep right predicate above join:\n{left_plan}"
+    );
+
+    // Parity against row oracle for both pushed plans.
+    for sql in [inner_sql, left_sql] {
+        let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b_path)], sql, "csv");
+        let actual = run_join_files(&[("a", &a_path), ("b", &b_path)], sql, 4, "csv");
+        assert!(oracle.status.success());
+        assert!(actual.status.success());
+        assert_eq!(actual.stdout, oracle.stdout, "mismatch for `{sql}`");
+    }
+}

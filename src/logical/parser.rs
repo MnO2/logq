@@ -1359,7 +1359,7 @@ pub(crate) fn parse_query(
         root = types::Node::Limit(limit_expr.row_count, Box::new(root));
     }
 
-    Ok(root)
+    Ok(super::optimizer::optimize_plan(root))
 }
 
 fn is_match_group_by_fields(variables: &[ast::PathExpr], named_list: &[types::Named], file_format: &str) -> bool {
