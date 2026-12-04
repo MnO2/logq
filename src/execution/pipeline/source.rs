@@ -15,9 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 /// Target byte size of a dynamic streaming morsel on memory-mapped inputs.
-/// 1 MiB gives ~1,000 morsels per GiB for smooth dynamic work-stealing and fast LIMIT
-/// cancellation while amortizing per-morsel scanner setup 4× better than 256 KiB tasks.
-pub(crate) const STREAMING_MORSEL_BYTES: usize = 1024 * 1024;
+/// 256 KiB yields ~1–2 batches per morsel on typical JSONL/log records so every
+/// morsel completes inside its reorder slot before reaching the head of the queue,
+/// preventing head-of-line single-worker stalls while keeping working sets L2/SLC-hot
+/// and enabling fast LIMIT cancellation.
+pub(crate) const STREAMING_MORSEL_BYTES: usize = 256 * 1024;
 
 const MMAP_READ_WINDOW: usize = 1024 * 1024;
 

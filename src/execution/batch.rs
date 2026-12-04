@@ -339,15 +339,15 @@ pub struct ColumnBatch {
 }
 
 impl ColumnBatch {
-    /// When a selective filter leaves fewer than 25% of rows active, compact into a dense
-    /// batch so inactive string arenas and column storage are freed on the worker thread
-    /// rather than held in reorder queues or dropped on the single consumer thread.
-    pub(crate) fn compact_if_sparse(self) -> Self {
+    /// When a selective filter leaves fewer than `1 / divisor` of rows active, compact into
+    /// a dense batch so inactive string arenas and column storage are freed on the worker
+    /// thread rather than held in reorder queues or dropped on the single consumer thread.
+    pub(crate) fn compact_if_sparse(self, divisor: usize) -> Self {
         let SelectionVector::Bitmap(ref bitmap) = self.selection else {
             return self;
         };
         let active = bitmap.count_ones();
-        if active == 0 || active * 4 >= self.len {
+        if active == 0 || active.saturating_mul(divisor) >= self.len {
             return self;
         }
         let mut indices = Vec::with_capacity(active);

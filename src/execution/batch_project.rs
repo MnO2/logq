@@ -217,6 +217,12 @@ pub(crate) struct BatchProjectOperator {
     input_scopes: Vec<ColumnScope>,
     schema: BatchSchema,
     scope: crate::common::types::Variables,
+    cached_input_names: Vec<String>,
+    /// Precomputed `(source_col_index, is_last_use)` aligned with `projection`.
+    cached_plan: Vec<(Option<usize>, bool)>,
+    /// True when the projection is an exact identity over the input columns and names.
+    cached_identity: bool,
+    cache_valid: bool,
 }
 
 impl BatchProjectOperator {
@@ -265,6 +271,10 @@ impl BatchProjectOperator {
             input_scopes,
             schema,
             scope: crate::common::types::Variables::new(),
+            cached_input_names: Vec::new(),
+            cached_plan: Vec::new(),
+            cached_identity: false,
+            cache_valid: false,
         }
     }
 
@@ -272,36 +282,58 @@ impl BatchProjectOperator {
         self.scope = scope;
         self
     }
+
+    fn refresh_plan(&mut self, names: &[String]) {
+        let resolved: Vec<Option<usize>> = self
+            .projection
+            .iter()
+            .map(|(source, _)| {
+                resolve_column_path(names, &self.input_scopes, source)
+                    .filter(|&(_, next)| next >= source.path_segments.len())
+                    .map(|(i, _)| i)
+            })
+            .collect();
+        self.cached_identity = resolved.len() == names.len()
+            && resolved.iter().enumerate().all(|(idx, &r)| r == Some(idx))
+            && names == self.schema.names.as_slice();
+        self.cached_plan = resolved
+            .iter()
+            .enumerate()
+            .map(|(index, &pos)| {
+                let is_last = pos.is_none_or(|p| !resolved[index + 1..].contains(&Some(p)));
+                (pos, is_last)
+            })
+            .collect();
+        self.cached_input_names.clear();
+        self.cached_input_names.extend_from_slice(names);
+        self.cache_valid = true;
+    }
 }
 
 impl BatchStream for BatchProjectOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         match self.child.next_batch()? {
             Some(batch) => {
+                if !self.cache_valid || batch.names != self.cached_input_names {
+                    self.refresh_plan(&batch.names);
+                }
+                if self.cached_identity {
+                    return Ok(Some(batch));
+                }
                 let ColumnBatch {
                     columns,
-                    names,
                     selection,
                     len,
+                    ..
                 } = batch;
                 let mut columns: Vec<Option<TypedColumn>> = columns.into_iter().map(Some).collect();
-                let resolved: Vec<Option<usize>> = self
-                    .projection
-                    .iter()
-                    .map(|(source, _)| {
-                        resolve_column_path(&names, &self.input_scopes, source)
-                            .filter(|&(_, next)| next >= source.path_segments.len())
-                            .map(|(i, _)| i)
-                    })
-                    .collect();
                 let mut new_columns = Vec::with_capacity(self.projection.len());
-                let mut new_names = Vec::with_capacity(self.projection.len());
-                for (index, (source, output)) in self.projection.iter().enumerate() {
-                    let column = if let Some(pos) = resolved[index] {
-                        if resolved[index + 1..].contains(&Some(pos)) {
-                            columns[pos].as_ref().expect("column still needed").clone()
-                        } else {
+                for ((source, _), &(pos, is_last)) in self.projection.iter().zip(&self.cached_plan) {
+                    let column = if let Some(pos) = pos {
+                        if is_last {
                             columns[pos].take().expect("last column use")
+                        } else {
+                            columns[pos].as_ref().expect("column still needed").clone()
                         }
                     } else {
                         let value = get_value_by_path_expr_scoped(source, 0, &self.scope, None);
@@ -320,12 +352,11 @@ impl BatchStream for BatchProjectOperator {
                         }
                     };
                     new_columns.push(column);
-                    new_names.push(output.clone());
                 }
 
                 Ok(Some(ColumnBatch {
                     columns: new_columns,
-                    names: new_names,
+                    names: self.schema.names.clone(),
                     selection,
                     len,
                 }))
@@ -941,5 +972,45 @@ mod tests {
             assert_eq!(BatchToRowAdapter::extract_value(col, 1), Value::Null);
             assert_eq!(BatchToRowAdapter::extract_value(col, 2), Value::Missing);
         }
+    }
+
+    #[test]
+    fn cached_plan_refreshes_on_schema_change_and_identity_fast_path() {
+        let make_col = |vals: Vec<i32>| TypedColumn::Int32 {
+            null: Bitmap::all_set(vals.len()),
+            missing: Bitmap::all_set(vals.len()),
+            data: PaddedVec::from_vec(vals),
+        };
+        let b1 = ColumnBatch {
+            columns: vec![make_col(vec![1]), make_col(vec![2])],
+            names: vec!["a".into(), "b".into()],
+            selection: SelectionVector::All,
+            len: 1,
+        };
+        let b2 = ColumnBatch {
+            columns: vec![make_col(vec![20]), make_col(vec![10])],
+            names: vec!["b".into(), "a".into()],
+            selection: SelectionVector::All,
+            len: 1,
+        };
+        let schema = BatchSchema {
+            names: vec!["a".into(), "b".into()],
+            types: vec![ColumnType::Int32, ColumnType::Int32],
+        };
+        let mut proj = BatchProjectOperator::new(
+            Box::new(PrecomputedBatchStream::new(vec![b1, b2], schema)),
+            vec!["a".into(), "b".into()],
+        );
+        let out1 = proj.next_batch().unwrap().unwrap();
+        assert!(proj.cached_identity);
+        assert_eq!(out1.names, vec!["a", "b"]);
+        assert_eq!(BatchToRowAdapter::extract_value(&out1.columns[0], 0), Value::Int(1));
+        assert_eq!(BatchToRowAdapter::extract_value(&out1.columns[1], 0), Value::Int(2));
+
+        let out2 = proj.next_batch().unwrap().unwrap();
+        assert!(!proj.cached_identity);
+        assert_eq!(out2.names, vec!["a", "b"]);
+        assert_eq!(BatchToRowAdapter::extract_value(&out2.columns[0], 0), Value::Int(10));
+        assert_eq!(BatchToRowAdapter::extract_value(&out2.columns[1], 0), Value::Int(20));
     }
 }
