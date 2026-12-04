@@ -86,8 +86,12 @@ pub(crate) struct BatchScanOperator {
     /// Optional scan-time aggregation. When set, the operator accumulates
     /// the aggregate during scanning and emits a single-row result.
     scan_aggregation: Option<ScanAggregation>,
-    /// A pushed-down predicate's error, raised after the rows before the failing row.
+    /// The first failing row's error — a pushed-down predicate's, or the Reader Error of a
+    /// line that does not read or parse — raised after the rows before that row.
     failed: DeferredError,
+    /// The line after the arena's lines failed to read (an I/O error or invalid UTF-8). The
+    /// row reader returns the rows before it first, so its Reader Error follows theirs.
+    read_failed: bool,
 }
 
 impl BatchScanOperator {
@@ -128,6 +132,7 @@ impl BatchScanOperator {
             arena: BatchLineArena::new(),
             scan_aggregation: None,
             failed: DeferredError::default(),
+            read_failed: false,
         }
     }
 
@@ -137,7 +142,9 @@ impl BatchScanOperator {
         self
     }
 
-    fn read_lines(&mut self) -> StreamResult<()> {
+    /// Read the next batch of lines into the arena. A line that fails to read ends the input
+    /// after the complete lines before it and sets `read_failed`.
+    fn read_lines(&mut self) {
         self.arena.clear();
         while self.arena.len() < BATCH_SIZE {
             self.buf.clear();
@@ -154,11 +161,11 @@ impl BatchScanOperator {
                 }
                 Err(_) => {
                     self.done = true;
-                    return Err(StreamError::Reader);
+                    self.read_failed = true;
+                    break;
                 }
             }
         }
-        Ok(())
     }
 
     /// Reuse one offsets arena for the whole batch, rather than allocating an
@@ -227,7 +234,7 @@ impl BatchScanOperator {
         } else {
             let mut count: i128 = 0;
             while !self.done {
-                self.read_lines()?;
+                self.read_lines();
                 if self.arena.len() == 0 {
                     break;
                 }
@@ -273,6 +280,10 @@ impl BatchScanOperator {
                 if parse_failed.is_some() {
                     return Err(StreamError::Reader);
                 }
+            }
+            // Every row before the line that failed to read was evaluated without error.
+            if self.read_failed {
+                return Err(StreamError::Reader);
             }
             count
         };
@@ -345,10 +356,17 @@ impl BatchStream for BatchScanOperator {
                 return Ok(None);
             }
 
-            self.read_lines()?;
+            self.read_lines();
             if self.arena.len() == 0 {
-                return Ok(None);
+                return if self.read_failed {
+                    Err(StreamError::Reader)
+                } else {
+                    Ok(None)
+                };
             }
+            // When the line after this batch's lines failed to read, its Reader Error follows
+            // their rows, unless one of them fails first.
+            let read_failed = self.read_failed;
 
             self.tokenize_lines();
             let lines = self.arena.to_slices();
@@ -393,10 +411,12 @@ impl BatchStream for BatchScanOperator {
                 };
 
                 // A failing row ends the scan: the rows before it that pass come first. A
-                // WHERE error is on a row before the unparseable one, so it wins.
+                // WHERE error is on a row before the unparseable or unreadable line, so it
+                // wins; when no row passes, that line's error is raised now, not skipped.
+                let line_failed = parse_failed.is_some() || read_failed;
                 let (bitmap, failed) =
                     match evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry) {
-                        Ok(bitmap) => (bitmap, parse_failed.map(|_| StreamError::Reader)),
+                        Ok(bitmap) => (bitmap, line_failed.then_some(StreamError::Reader)),
                         Err(failure) => {
                             self.done = true;
                             (failure.passed, Some(failure.error))
@@ -505,9 +525,10 @@ impl BatchStream for BatchScanOperator {
                     selection: SelectionVector::All,
                     len,
                 };
-                return match parse_failed {
-                    Some(_) => self.failed.defer(batch, StreamError::Reader),
-                    None => Ok(Some(batch)),
+                return if parse_failed.is_some() || read_failed {
+                    self.failed.defer(batch, StreamError::Reader)
+                } else {
+                    Ok(Some(batch))
                 };
             }
         }
@@ -606,15 +627,46 @@ mod tests {
         assert!(scan.field_offsets.is_empty());
     }
 
+    /// An I/O failure is raised, never swallowed, after the complete lines read before it,
+    /// as the row reader returns them first.
     #[test]
-    fn scan_propagates_io_failure_instead_of_returning_partial_batch() {
+    fn scan_propagates_io_failure_after_the_rows_before_it() {
         let reader = Box::new(FailingAfterData(Cursor::new(b"first row\n".to_vec())));
         let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![0], vec![], None);
+        let batch = scan.next_batch().unwrap().unwrap();
+        assert_eq!(batch.len, 1);
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[0], 0),
+            Value::String("first".into())
+        );
         assert!(matches!(
             scan.next_batch(),
             Err(crate::execution::types::StreamError::Reader)
         ));
         assert!(scan.next_batch().unwrap().is_none());
+        // With nothing read before it, the failure is the first pull's answer.
+        let reader = Box::new(FailingAfterData(Cursor::new(Vec::new())));
+        let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![0], vec![], None);
+        assert!(matches!(
+            scan.next_batch(),
+            Err(crate::execution::types::StreamError::Reader)
+        ));
+        // The COUNT(*) path fails the same way instead of counting the rows before it.
+        let mut scan = BatchScanOperator::new(
+            Box::new(FailingAfterData(Cursor::new(b"first row\n".to_vec()))),
+            LogSchema::from_format("squid"),
+            vec![],
+            vec![0],
+            Some((
+                Formula::Constant(true),
+                Variables::new(),
+                Arc::new(crate::functions::FunctionRegistry::new()),
+            )),
+        );
+        assert!(matches!(
+            scan.consume_count(),
+            Err(crate::execution::types::StreamError::Reader)
+        ));
     }
 
     #[test]

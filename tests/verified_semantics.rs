@@ -1050,3 +1050,118 @@ fn an_unparseable_fixed_format_field_fails_the_parallel_scan_at_its_row() {
         &pipelines,
     );
 }
+
+/// An ELB line whose bytes are not UTF-8, which no reader can read as a line.
+const ELB_INVALID_UTF8: &[u8] =
+    b"2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 5 \"\xff\" \"agent\" c t";
+
+fn write_lines(path: &std::path::Path, lines: &[&[u8]]) {
+    let mut bytes = Vec::new();
+    for line in lines {
+        bytes.extend_from_slice(line);
+        bytes.push(b'\n');
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A fixed-format line that fails to read (invalid UTF-8, or an I/O error) ends the row
+/// reader's input after the rows before it. The batch scan raised the error as soon as it
+/// met the line, dropping the complete lines already read into the same batch, so their rows
+/// were not written and the later line's Reader Error won over an earlier row's error, as
+/// for JSONL lines (`a_malformed_line_does_not_hide_an_earlier_rows_error`).
+#[test]
+fn a_fixed_format_line_that_fails_to_read_keeps_the_rows_before_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    let (good, big) = (ELB_GOOD.as_bytes(), ELB_BIG_BYTES.as_bytes());
+    let cases: [(&[&[u8]], &str, &str, &str); 7] = [
+        // The row before the unreadable line is written, with and without a pushed WHERE.
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select elbname from it",
+            "error: Reader Error",
+            "[{\"elbname\":\"elb1\"}",
+        ),
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select elbname from it where sent_bytes > 0",
+            "error: Reader Error",
+            "[{\"elbname\":\"elb1\"}",
+        ),
+        // No row before it matches, or none comes before it: the error is still raised.
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select elbname from it where sent_bytes > 100",
+            "error: Reader Error",
+            "[",
+        ),
+        (
+            &[ELB_INVALID_UTF8, good],
+            "select elbname from it",
+            "error: Reader Error",
+            "[",
+        ),
+        // An earlier row's WHERE error wins, on the scan and on its COUNT(*) path.
+        (
+            &[big, ELB_INVALID_UTF8],
+            "select elbname from it where sent_bytes * 1000000000000000 > 0",
+            "64-bit integer range",
+            "[",
+        ),
+        (
+            &[big, ELB_INVALID_UTF8],
+            "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
+            "64-bit integer range",
+            "[",
+        ),
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select count(*) as n from it where sent_bytes > 0",
+            "error: Reader Error",
+            "[",
+        ),
+    ];
+    for (lines, sql, failure, written) in cases {
+        write_lines(&path, lines);
+        assert_elb_pipelines_agree(
+            &path,
+            sql,
+            Some(failure),
+            written,
+            &[("1", true), ("1", false), ("4", false)],
+        );
+    }
+}
+
+/// The same on the parallel scan over a file of at least 16 MiB.
+#[test]
+fn a_fixed_format_line_that_fails_to_read_fails_the_parallel_scan_at_its_row() {
+    // Filler rows send 85 bytes and row 1,000 sends 777. 70% in, a row sending 42355, which
+    // overflows `sent_bytes * 1000000000000000`, comes right before a line that is not UTF-8.
+    let filler = ELB_GOOD.replace(" 5 ", " 85 ");
+    let rows = 17 * 1024 * 1024 / (filler.len() + 1) + 1;
+    let matching = ELB_GOOD.replace(" 5 ", " 777 ");
+    let mut lines = vec![filler.as_bytes(); rows];
+    lines[1_000] = matching.as_bytes();
+    lines[rows * 7 / 10 - 1] = ELB_BIG_BYTES.as_bytes();
+    lines[rows * 7 / 10] = ELB_INVALID_UTF8;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    write_lines(&path, &lines);
+    assert!(std::fs::metadata(&path).unwrap().len() >= 16 * 1024 * 1024);
+    let pipelines = [("1", true), ("1", false), ("4", false)];
+    assert_elb_pipelines_agree(
+        &path,
+        "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
+        Some("64-bit integer range"),
+        "[",
+        &pipelines,
+    );
+    assert_elb_pipelines_agree(
+        &path,
+        "select elbname from it where sent_bytes = 777",
+        Some("error: Reader Error"),
+        "[{\"elbname\":\"elb1\"}",
+        &pipelines,
+    );
+}

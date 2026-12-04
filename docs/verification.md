@@ -469,12 +469,12 @@ that runs on all three pipelines and names the theorem it checks.
     never sees the error (`scanRows_prefix`). For example,
     `select sent_bytes from it where sent_bytes * 100000 > 0 limit 1` over an ELB file used to
     fail on its second row although the first one matches. The batch readers follow the same
-    rule: a JSONL line that fails to read or parse, and a fixed-format line with an
-    unparseable value in a field the scan reads, end the scan after the complete rows before
-    them, so an earlier row's error comes first. The JSONL reader parsed a whole batch before
-    any of it was evaluated, so `{"x": 1}` / `{"x": "a"}` / `{"x": }` with `where x < 2`
-    reported the third line's Reader Error from a file and the second row's Type Mismatch from
-    stdin.
+    rule: a JSONL line that fails to read or parse, and a fixed-format line that fails to read
+    or has an unparseable value in a field the scan reads, end the scan after the complete
+    rows before them, so an earlier row's error comes first. The JSONL reader parsed a whole
+    batch before any of it was evaluated, so `{"x": 1}` / `{"x": "a"}` / `{"x": }` with
+    `where x < 2` reported the third line's Reader Error from a file and the second row's Type
+    Mismatch from stdin.
 
 14. **Qualified `INNER JOIN` columns leaked left values when the right cell was `MISSING`.**
     Found by the multi-table differential test (`MultiQuery.lean`): `BatchHashJoinOperator`
