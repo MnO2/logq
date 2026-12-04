@@ -30,6 +30,10 @@ const KEY_OVERHEAD: usize = 64;
 pub(crate) struct BatchDistinctOperator {
     child: Box<dyn BatchStream>,
     schema: BatchSchema,
+    /// Distinct column-name vectors seen across incoming batches (usually 1; >1 for
+    /// `UNION` branches with differing column aliases, preserving `Record::to_tuples()`
+    /// name-sensitive equality with zero per-row overhead when names are uniform).
+    seen_schemas: Vec<Vec<String>>,
     seen: HashMap<Vec<u8>, ()>,
     /// The current row's encoded key, reused from row to row.
     key: Vec<u8>,
@@ -45,6 +49,7 @@ impl BatchDistinctOperator {
         Self {
             child,
             schema,
+            seen_schemas: Vec::new(),
             seen: HashMap::new(),
             key: Vec::new(),
             memory: MemoryReservation::default(),
@@ -55,11 +60,22 @@ impl BatchDistinctOperator {
         self.memory = MemoryReservation::new(memory);
         self
     }
+
+    fn schema_id(&mut self, names: &[String]) -> u32 {
+        if let Some(idx) = self.seen_schemas.iter().position(|s| s.as_slice() == names) {
+            return idx as u32;
+        }
+        let idx = self.seen_schemas.len() as u32;
+        self.seen_schemas.push(names.to_vec());
+        idx
+    }
 }
 
 impl BatchStream for BatchDistinctOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         while let Some(batch) = self.child.next_batch()? {
+            let sid = self.schema_id(&batch.names);
+            let sid_bytes = sid.to_le_bytes();
             // Allocated at the batch's first new row; a batch of duplicates allocates nothing.
             let mut selected: Option<Bitmap> = None;
             for row in 0..batch.len {
@@ -67,6 +83,12 @@ impl BatchStream for BatchDistinctOperator {
                     continue;
                 }
                 self.key.clear();
+                if sid != 0 {
+                    // Only tag secondary schemas so the common single-schema case keeps the
+                    // exact original key bytes and memory footprint.
+                    self.key.push(0xFF);
+                    self.key.extend_from_slice(&sid_bytes);
+                }
                 for column in &batch.columns {
                     encode_column(column, row, &mut self.key);
                 }

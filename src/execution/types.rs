@@ -942,18 +942,14 @@ impl Node {
                 node: "HashJoin",
                 reason: "join execution is row-based".to_string(),
             }),
-            Node::Union(..) => Err(BatchFallback {
-                node: "Union",
-                reason: "set operation is row-based".to_string(),
-            }),
-            Node::Intersect(..) => Err(BatchFallback {
-                node: "Intersect",
-                reason: "set operation is row-based".to_string(),
-            }),
-            Node::Except(..) => Err(BatchFallback {
-                node: "Except",
-                reason: "set operation is row-based".to_string(),
-            }),
+            Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
+                // Each branch of a set operation is an independent query with its own
+                // required JSON projection.
+                let left_proj = left.required_json_projection(variables);
+                left.batch_support(left_proj.is_some(), variables)?;
+                let right_proj = right.required_json_projection(variables);
+                right.batch_support(right_proj.is_some(), variables)
+            }
         }
     }
 
@@ -991,6 +987,8 @@ impl Node {
             }
             // These operators must consume all input before LIMIT can emit.
             Node::OrderBy(..) | Node::GroupBy(..) => false,
+            // UNION ALL streams left then right lazily; preserve demand-driven prefix LIMIT.
+            Node::Union(left, right) => left.prefix_requires_row_scan() || right.prefix_requires_row_scan(),
             _ => false,
         }
     }
@@ -2232,6 +2230,152 @@ impl Node {
                     None => None,
                 }
             }
+            Node::Union(left, right) => {
+                let left_json = left.required_json_projection(variables);
+                let right_json = right.required_json_projection(variables);
+                if left.batch_support(left_json.is_some(), variables).is_err()
+                    || right.batch_support(right_json.is_some(), variables).is_err()
+                {
+                    return None;
+                }
+                let left_fields = left.compute_required_fields_for_batch();
+                let left_stream = match left.try_get_batch_limited(
+                    variables,
+                    registry,
+                    &left_fields,
+                    row_limit,
+                    BatchOptions {
+                        threads,
+                        json_fields: left_json.as_ref(),
+                        memory,
+                    },
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let right_node = (**right).clone();
+                let right_vars = variables.clone();
+                let right_registry = registry.clone();
+                let right_memory = memory.clone();
+                let right_fields = right.compute_required_fields_for_batch();
+                let make_right = Box::new(move || -> StreamResult<Box<dyn BatchStream>> {
+                    right_node
+                        .try_get_batch_limited(
+                            &right_vars,
+                            &right_registry,
+                            &right_fields,
+                            row_limit,
+                            BatchOptions {
+                                threads,
+                                json_fields: right_json.as_ref(),
+                                memory: &right_memory,
+                            },
+                        )
+                        .unwrap_or_else(|| {
+                            Err(CreateStreamError::Stream(Box::new(StreamError::General(
+                                "right branch of UNION cannot be executed in batch mode".into(),
+                            ))))
+                        })
+                        .map_err(StreamError::from)
+                });
+                let op = crate::execution::batch_setop::BatchUnionOperator::new_lazy(left_stream, make_right);
+                Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+            }
+            Node::Intersect(left, right, all) => {
+                let left_json = left.required_json_projection(variables);
+                let right_json = right.required_json_projection(variables);
+                if left.batch_support(left_json.is_some(), variables).is_err()
+                    || right.batch_support(right_json.is_some(), variables).is_err()
+                {
+                    return None;
+                }
+                let right_fields = right.compute_required_fields_for_batch();
+                let right_stream = match right.try_get_batch_limited(
+                    variables,
+                    registry,
+                    &right_fields,
+                    None,
+                    BatchOptions {
+                        threads,
+                        json_fields: right_json.as_ref(),
+                        memory,
+                    },
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let bag = match crate::execution::batch_setop::RightRowBag::build(right_stream, memory.clone()) {
+                    Ok(bag) => bag,
+                    Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
+                };
+                let left_fields = left.compute_required_fields_for_batch();
+                let left_stream = match left.try_get_batch_limited(
+                    variables,
+                    registry,
+                    &left_fields,
+                    None,
+                    BatchOptions {
+                        threads,
+                        json_fields: left_json.as_ref(),
+                        memory,
+                    },
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let op = crate::execution::batch_setop::BatchSetFilterOperator::new_intersect(left_stream, bag, *all);
+                Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+            }
+            Node::Except(left, right, all) => {
+                let left_json = left.required_json_projection(variables);
+                let right_json = right.required_json_projection(variables);
+                if left.batch_support(left_json.is_some(), variables).is_err()
+                    || right.batch_support(right_json.is_some(), variables).is_err()
+                {
+                    return None;
+                }
+                let right_fields = right.compute_required_fields_for_batch();
+                let right_stream = match right.try_get_batch_limited(
+                    variables,
+                    registry,
+                    &right_fields,
+                    None,
+                    BatchOptions {
+                        threads,
+                        json_fields: right_json.as_ref(),
+                        memory,
+                    },
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let bag = match crate::execution::batch_setop::RightRowBag::build(right_stream, memory.clone()) {
+                    Ok(bag) => bag,
+                    Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
+                };
+                let left_fields = left.compute_required_fields_for_batch();
+                let left_stream = match left.try_get_batch_limited(
+                    variables,
+                    registry,
+                    &left_fields,
+                    None,
+                    BatchOptions {
+                        threads,
+                        json_fields: left_json.as_ref(),
+                        memory,
+                    },
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                let op = crate::execution::batch_setop::BatchSetFilterOperator::new_except(left_stream, bag, *all);
+                Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+            }
             _ => None,
         }
     }
@@ -2551,26 +2695,31 @@ impl Node {
                 )))
             }
             Node::Union(left, right) => {
+                let left_roots = left.required_json_projection(&variables);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
                     threads,
                     memory.clone(),
-                    required_roots,
+                    left_roots.as_ref(),
                 )?;
-                let right_stream = right.get_with_context(variables, registry, threads, memory, required_roots)?;
+                let right_roots = right.required_json_projection(&variables);
+                let right_stream =
+                    right.get_with_context(variables, registry, threads, memory, right_roots.as_ref())?;
                 Ok(Box::new(UnionStream::new(left_stream, right_stream)))
             }
             Node::Intersect(left, right, all) => {
+                let left_roots = left.required_json_projection(&variables);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
                     threads,
                     memory.clone(),
-                    required_roots,
+                    left_roots.as_ref(),
                 )?;
+                let right_roots = right.required_json_projection(&variables);
                 let right_stream =
-                    right.get_with_context(variables, registry, threads, memory.clone(), required_roots)?;
+                    right.get_with_context(variables, registry, threads, memory.clone(), right_roots.as_ref())?;
                 Ok(Box::new(IntersectStream::new_with_memory_tracker(
                     left_stream,
                     right_stream,
@@ -2579,15 +2728,17 @@ impl Node {
                 )?))
             }
             Node::Except(left, right, all) => {
+                let left_roots = left.required_json_projection(&variables);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
                     threads,
                     memory.clone(),
-                    required_roots,
+                    left_roots.as_ref(),
                 )?;
+                let right_roots = right.required_json_projection(&variables);
                 let right_stream =
-                    right.get_with_context(variables, registry, threads, memory.clone(), required_roots)?;
+                    right.get_with_context(variables, registry, threads, memory.clone(), right_roots.as_ref())?;
                 Ok(Box::new(ExceptStream::new_with_memory_tracker(
                     left_stream,
                     right_stream,
