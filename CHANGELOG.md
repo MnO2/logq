@@ -1,5 +1,24 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Morsel-driven pipeline, parallel batch hash join, and batch set operations (2026-12-03)
+
+### Verification
+
+- Add Lean 4 formalizations and proofs for equi-joins and set operations in `lean/Logq/Join.lean` and `lean/Logq/SetOp.lean`, plus `Form.ErrorFree` and `Form.eval_and_swap_of_errorFree` in `lean/Logq/Formula.lean`. Prove hash-table build/probe equivalence with nested-loop specification (`Join.hashJoin_eq_joinSpec`), morsel-parallel probing order-equivalence (`Join.hashJoin_chunks`), NULL/MISSING and empty-right join semantics, pure left-filter pushdown (`Join.join_push_left_filter_pure`), and chunked batch execution and exact multiplicities for `UNION ALL`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` (`SetOp.unionAll_chunks`, `SetOp.intersect_batch_chunks`, `SetOp.except_batch_chunks`). `lean/Logq/Audit.lean` now verifies **188** headline theorems (up from 172) using only Lean's standard axioms.
+
+### Architecture & Performance
+
+- **Unified morsel-driven push pipeline (`src/execution/pipeline/`)**: replace ad-hoc parallel scan/aggregate/distinct/top-N wiring with a composable `PipelineSource` + `WorkerOp` planner (`planner.rs`, `source.rs`, `operators.rs`, `sinks.rs`). `MorselStreamingStream` schedules 256 KiB newline-aligned mmap morsels dynamically across workers with per-slot targeted condition variables (eliminating broadcast wakeups), bounded reorder buffers, sparse-batch compaction (`ColumnBatch::compact_if_sparse`), exact first-failing-row error cutoff, demand-driven `LIMIT` cancellation, and shared `--max-memory` tracking. Filters, simple/expression projections, and hash-join probing now execute inside worker threads rather than serializing intermediate batches onto the consumer thread.
+- **Vectorized morsel-parallel batch hash join (`src/execution/batch_hash_join.rs`)**: execute `INNER`, `LEFT`, and `RIGHT` equi-joins (with optional batch residual predicates) directly in the batch pipeline instead of falling back to row `HashJoinStream`. Add `BatchStream::scopes()` (`ColumnScope::Both`, `QualifiedOnly`, `BareOnly`) and per-alias `ScopedProjections` pushdown (`src/execution/field_analysis.rs`) so each side scans only its required fields while preserving exact `LEFT JOIN` qualified (`MISSING`) versus bare (`NULL`/left-fallback) semantics and zero overhead on single-table queries. `HashJoinTable` stores compact columnar build payloads behind specialized `Empty`, `DenseInt32` (single-array L1 lookup), `SparseInt32`, `SingleUtf8`, and `Generic` indices; `WorkerOp::HashJoinProbe` probes the shared `Arc<HashJoinTable>` lock-free in parallel workers and fuses directly into `MorselAggregateStream`.
+- **Batch set operations (`src/execution/batch_setop.rs`)**: execute `UNION [ALL]`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` in the batch pipeline (`BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator`, and multi-schema `BatchDistinctOperator`) with independent per-branch JSON/scoped projections, lazy right-branch opening on `UNION ALL`, and sequential branch worker lifetimes.
+- **Safe logical optimizer passes (`src/logical/optimizer.rs`)**: enable `optimize_plan` in logical planning with two semantic-preserving rewrites: (1) `push_filters_below_joins` pushes statically error-free single-side conjuncts below `INNER` (left/right) and `LEFT` (left only) joins when all conjuncts and join residuals are error-free (`is_error_free_formula`), and (2) `dedup_groupby_map_projections` collapses duplicate variable projections under `GroupBy` (e.g. `AVG(x), MIN(x), MAX(x)`).
+- **Projection fast paths (`src/execution/batch_project.rs`)**: preserve typed columns on repeated source references (cloning instead of degrading to `TypedColumn::Mixed`) and cache column-resolution plans with a zero-allocation identity passthrough path.
+- **Answer-checked 3-way benchmarks (hyperfine, default 12 threads, vs `fbf6d74` baseline and DuckDB 2.0.1)**:
+  - 100 MB JSONL × dim `INNER JOIN` + `GROUP BY`: 1,612 ms → 19.5 ms (**82.8× faster**, 0.28× DuckDB 70.3 ms).
+  - 1 GB JSONL × dim joins (`INNER`, `LEFT`, and pushed-filter `INNER`): 137–151 ms vs DuckDB 161–172 ms (**0.83–0.88× DuckDB**).
+  - 100 MB JSONL set operations (`UNION ALL`, `UNION`, `INTERSECT`, `EXCEPT`): 897–1,144 ms → 29–34 ms (**31–34× faster**, 0.29–0.33× DuckDB 99–115 ms).
+  - 1 GB JSONL multi-filter streaming (`x_multi_filter_1gb`, `s_filter_large_out_csv`): 1.03–1.08× faster than baseline and faster than DuckDB, with zero regressions across core `COUNT`, `GROUP BY`, `ORDER BY ... LIMIT`, and `DISTINCT` workloads.
+
 ## Unreleased — Lean verification and semantic fixes (2026-11-30)
 
 ### Verification

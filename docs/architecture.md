@@ -24,14 +24,15 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/app.rs` | Parse/plan orchestration, diagnostics, output, library entry points |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction and physical conversion |
+| `src/logical/` | Logical plan construction, safe optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types.rs` | Physical nodes, pipeline selection, expression and aggregate behavior |
 | `src/execution/stream.rs` | Row records and pull operators |
-| `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits |
+| `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join.rs`), set operations (`batch_setop.rs`) |
+| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
 | `src/execution/datasource.rs`, `regex_format.rs` | Readers, compression detection, built-in and custom formats |
-| `src/execution/field_analysis.rs` | Required-field analysis and scan projection |
-| `src/execution/parallel.rs`, `json_gzip.rs` | Bounded worker queues, file tasks, parallel aggregation, gzip pipeline |
+| `src/execution/field_analysis.rs` | Required-field analysis, JSON projection, and per-alias scoped join projections |
+| `src/execution/parallel.rs`, `json_gzip.rs` | Mmap strategy selection, parallel framing COUNT, gzip aggregate pipeline |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
 | `src/execution/prefix_sort.rs` | Sort-key encoding and bounded top-N heap |
 | `src/functions/` | Registered scalar functions and shared function handles |
@@ -89,22 +90,46 @@ DISTINCT/ORDER/LIMIT. Nested aggregate calls are rejected. HAVING-only aggregate
 require explicit GROUP BY when SELECT contains no aggregate, matching the current
 grouped-projection subset rather than silently discarding SELECT expressions.
 
-### 4. Pipeline Selection (`execution/types.rs`)
+`logical/optimizer.rs` runs two semantic-preserving logical passes (`optimize_plan`)
+after logical planning:
+1. **Error-free join predicate pushdown** (`push_filters_below_joins`): pushes
+   single-side conjuncts below `INNER` joins (left or right) and `LEFT` joins
+   (left side only) when every conjunct and any join residual predicate is statically
+   error-free (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`
+   and `join_push_left_filter_pure` in `lean/`). Error-raising conjuncts stay in
+   written order above the join.
+2. **GroupBy projection deduplication** (`dedup_groupby_map_projections`): collapses
+   identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
+   so each referenced column is materialized once.
+
+### 4. Pipeline Selection (`execution/types.rs` & `execution/pipeline/planner.rs`)
 
 `Node::get_with_memory_limit` creates one query-wide memory tracker, resolves
-`--threads 0`, determines required source fields, and constructs the execution
-tree. Eligible subtrees use columnar operators. Unsupported parents can still
-consume a batch child through `BatchToRowAdapter`.
+`--threads 0`, determines required source fields and per-alias `ScopedProjections`
+(for joins), and constructs the execution tree. Eligible subtrees use columnar
+operators. Unsupported parents can still consume a batch child through
+`BatchToRowAdapter`.
 
 Fixed-format files support typed batch scans. JSONL batching requires a known set
 of required root fields, which can be empty for `count(*)`. Required object paths
 prune unreferenced nested siblings while preserving full consumed-line validation.
 Whole-object references override narrower masks; array/index/wildcard and scoped
 shapes retain their safe full-value fallback. Nested selected values still use
-dynamic `Value` storage. Bare scans, stdin, table bindings, regex
-formats, joins, set operations, and some expression/path shapes use row
-operators. Prefix LIMIT paths preserve demand-driven parsing and expression
-evaluation so they need not read later invalid rows.
+dynamic `Value` storage.
+
+Equi-joins (`Node::HashJoin` for `INNER`, `LEFT`, and `RIGHT`) execute in the batch
+pipeline via `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`) whenever
+the join has at least one equality key, a batch-supported residual predicate, and
+per-alias scoped projections on its inputs. `BatchStream::scopes()` carries table-alias
+visibility (`ColumnScope::Both`, `QualifiedOnly`, `BareOnly`) without altering
+`ColumnBatch` or `BatchSchema` for single-table queries, preserving exact `LEFT JOIN`
+qualified (`MISSING`) versus bare (`NULL`/left-fallback) semantics. Set operations
+(`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`) also execute in the batch pipeline
+via `BatchUnionOperator`, `BatchSetFilterOperator`, and multi-schema `BatchDistinctOperator`,
+opening right-hand inputs lazily on `UNION ALL` and computing independent per-branch
+projections. Non-equi cross/outer joins, stdin, complex table bindings, regex formats,
+and unsupported expression shapes retain row operators. Prefix LIMIT paths preserve
+demand-driven parsing and expression evaluation so they need not read later invalid rows.
 
 `logq explain` reports the top-level batch/row capability and the first fallback
 reason, along with requested/resolved thread settings and an optional budget.
@@ -125,6 +150,7 @@ trait RecordStream {
 trait BatchStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>>;
     fn schema(&self) -> &BatchSchema;
+    fn scopes(&self) -> &[ColumnScope] { &[] }
     fn close(&self);
 }
 ```
@@ -187,14 +213,32 @@ row (WHERE, a pushed-down WHERE, a computed projection, time-bucket keys) passes
 rows before it and raises the error on the next pull. Later stages can still fail on
 those rows first, and a LIMIT they satisfy never sees the error.
 
-### Parallel Scanning and Aggregation
+### Parallel Morsel Pipeline and Aggregation (`execution/pipeline/`)
 
 `--threads 0` uses `available_parallelism`; `1` selects sequential execution.
-Eligible regular plain files of at least 16 MiB can use mmap and newline-aligned
-tasks. Worker queues are bounded, and results are consumed in task order.
-Independent JSONL shards can be scheduled at file granularity, including shards
-below the mmap threshold and gzip inputs. Query shape and source type determine
-which route is available.
+The unified morsel-driven pipeline planner (`src/execution/pipeline/planner.rs`)
+decomposes composable subtrees (`DataSource -> [AttachScope | HashJoinProbe | Filter | Map]*`)
+into a `PipelineSource` and a bottom-up chain of `WorkerOp` stages executed inside
+parallel workers:
+
+- **`MorselStreamingStream`** (`sinks.rs`): schedules 256 KiB newline-aligned mmap
+  morsels dynamically across workers with per-slot targeted condition variables,
+  bounded reorder queues, sparse-batch compaction (`compact_if_sparse`), exact
+  first-failing-row error cutoff, demand-driven `LIMIT` cancellation, and shared
+  `--max-memory` tracking. Filters, simple/expression projections, and hash-join
+  probing all execute inside workers without serializing intermediate batches onto
+  the consumer thread.
+- **Parallel Batch Hash Join** (`batch_hash_join.rs` + `WorkerOp::HashJoinProbe`):
+  builds a read-only `Arc<HashJoinTable>` once from the right-hand batch stream
+  (using specialized `Empty`, `DenseInt32` L1 array lookup, `SparseInt32`,
+  `SingleUtf8`, or `Generic` hash indices with compact columnar build storage),
+  then probes it lock-free across all left-side morsel workers — fusing scan,
+  probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)
+  into one parallel pipeline.
+- **`MorselAggregateStream`** (`sinks.rs`): schedules one contiguous mmap range
+  per worker (or lazy per-file JSONL shards, including gzip shards), runs the
+  worker operator chain directly into worker-local `PartialAggregateState`s, and
+  merges states in exact morsel order.
 
 Eligible COUNT/SUM/AVG plans accumulate groups locally in workers and merge
 partial states in task order. A state keeps its groups flat, in first-occurrence
