@@ -913,8 +913,17 @@ impl MorselAggregateStream {
             );
         }
 
-        let batches = PartialAggregateState::finish_merged(states, workers, PARALLEL_MERGE_MIN_GROUPS)?;
-        self.prune_top_n(workers, batches)
+        let (batches, top_n_fused) = PartialAggregateState::finish_merged_with_top_n(
+            states,
+            workers,
+            PARALLEL_MERGE_MIN_GROUPS,
+            self.top_n_prune.as_ref(),
+        )?;
+        if top_n_fused {
+            Ok(batches)
+        } else {
+            self.prune_top_n(workers, batches)
+        }
     }
 }
 

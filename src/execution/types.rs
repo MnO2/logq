@@ -3369,12 +3369,17 @@ impl ExtremumState {
         }
     }
 
-    pub(crate) fn finalize(&self) -> Value {
+    #[inline]
+    pub(crate) fn finalize_ref(&self) -> Option<&Value> {
         match self {
-            Self::Empty => Value::Null,
-            Self::Single(v) => v.clone(),
-            Self::Multi(multi) => multi.slots[multi.first.idx()].clone().unwrap_or(Value::Null),
+            Self::Empty => None,
+            Self::Single(v) => Some(v),
+            Self::Multi(multi) => multi.slots[multi.first.idx()].as_ref(),
         }
+    }
+
+    pub(crate) fn finalize(&self) -> Value {
+        self.finalize_ref().cloned().unwrap_or(Value::Null)
     }
 
     pub(crate) fn estimated_payload_bytes(&self) -> usize {
@@ -3635,6 +3640,95 @@ impl AccumulatorState {
                 let result = digest.estimate_quantile(f64_pct);
                 Ok(Value::Float(OrderedFloat(result as f32)))
             }
+        }
+    }
+
+    /// Whether this accumulator's finalized value can be validated, compared, and materialized
+    /// from `&self` with zero intermediate heap allocations.
+    #[inline]
+    pub(crate) fn supports_borrowed_compare(&self) -> bool {
+        matches!(
+            self,
+            AccumulatorState::Count(_)
+                | AccumulatorState::CountStar(_)
+                | AccumulatorState::Sum(_)
+                | AccumulatorState::Avg { .. }
+                | AccumulatorState::Min(_)
+                | AccumulatorState::Max(_)
+                | AccumulatorState::First(_)
+                | AccumulatorState::Last(_)
+        )
+    }
+
+    /// Validate that finalizing this accumulator cannot fail (e.g. `i32` cardinality overflow
+    /// on `COUNT`), so fused Top-N pruning preserves the exact error behavior of full output.
+    #[inline]
+    pub(crate) fn validate_finalize(&self) -> AggregateResult<()> {
+        match self {
+            AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c).map(|_| ()),
+            AccumulatorState::Sum(_)
+            | AccumulatorState::Avg { .. }
+            | AccumulatorState::Min(_)
+            | AccumulatorState::Max(_)
+            | AccumulatorState::First(_)
+            | AccumulatorState::Last(_) => Ok(()),
+            _ => Err(AggregateError::InvalidType),
+        }
+    }
+
+    /// Compare this accumulator's finalized value against `other` with zero heap allocations.
+    /// Caller must verify `self.supports_borrowed_compare()`.
+    #[inline]
+    pub(crate) fn compare_finalized(&self, other: &Value) -> AggregateResult<std::cmp::Ordering> {
+        use crate::execution::prefix_sort::compare_values;
+        match self {
+            AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => {
+                let val = cardinality_value(*c)?;
+                Ok(compare_values(&val, other))
+            }
+            AccumulatorState::Sum(opt_sum) => {
+                let val = opt_sum
+                    .map(|v| Value::Float(OrderedFloat(v.into_inner() as f32)))
+                    .unwrap_or(Value::Null);
+                Ok(compare_values(&val, other))
+            }
+            AccumulatorState::Avg { sum, count } => {
+                let val = if *count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(OrderedFloat((sum.into_inner() / *count as f64) as f32))
+                };
+                Ok(compare_values(&val, other))
+            }
+            AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => {
+                Ok(compare_values(ext.finalize_ref().unwrap_or(&Value::Null), other))
+            }
+            AccumulatorState::First(v) | AccumulatorState::Last(v) => {
+                Ok(compare_values(v.as_ref().unwrap_or(&Value::Null), other))
+            }
+            _ => unreachable!("compare_finalized requires supports_borrowed_compare()"),
+        }
+    }
+
+    /// Finalize an immutable mergeable accumulator without cloning its internal container.
+    /// Caller must verify `self.supports_borrowed_compare()`.
+    #[inline]
+    pub(crate) fn finalize_immutable(&self) -> AggregateResult<Value> {
+        match self {
+            AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c),
+            AccumulatorState::Sum(opt_sum) => Ok(opt_sum
+                .map(|v| Value::Float(OrderedFloat(v.into_inner() as f32)))
+                .unwrap_or(Value::Null)),
+            AccumulatorState::Avg { sum, count } => {
+                if *count == 0 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Float(OrderedFloat((sum.into_inner() / *count as f64) as f32)))
+                }
+            }
+            AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => Ok(ext.finalize()),
+            AccumulatorState::First(v) | AccumulatorState::Last(v) => Ok(v.clone().unwrap_or(Value::Null)),
+            _ => unreachable!("finalize_immutable requires supports_borrowed_compare()"),
         }
     }
 

@@ -185,6 +185,9 @@ pub(crate) struct BoundedTopN {
     peak_retained: usize,
     estimated_bytes: usize,
     memory: crate::execution::memory::MemoryTracker,
+    /// Cached sort-key values of `heap[0]` for zero-lookup lazy rejection.
+    /// Cleared whenever `heap` mutates.
+    worst_keys: Vec<Value>,
 }
 
 impl BoundedTopN {
@@ -222,6 +225,7 @@ impl BoundedTopN {
             peak_retained: 0,
             estimated_bytes: 0,
             memory,
+            worst_keys: Vec::new(),
         }
     }
 
@@ -249,6 +253,7 @@ impl BoundedTopN {
             self.heap.push(ranked);
             self.sift_up(self.heap.len() - 1);
             self.peak_retained = self.peak_retained.max(self.heap.len());
+            self.worst_keys.clear();
         } else if compare_ranked(&ranked, &self.heap[0], &self.sort_keys, &self.orderings).is_lt() {
             self.memory.replace(self.heap[0].estimated_bytes, estimated_bytes)?;
             self.estimated_bytes = self
@@ -257,6 +262,7 @@ impl BoundedTopN {
                 .saturating_add(estimated_bytes);
             self.heap[0] = ranked;
             self.sift_down(0);
+            self.worst_keys.clear();
         }
         Ok(())
     }
@@ -294,6 +300,44 @@ impl BoundedTopN {
             });
         if accepted {
             self.try_push(materialize())?;
+        } else {
+            self.next_ordinal += 1;
+        }
+        Ok(accepted)
+    }
+
+    /// Zero-allocation variant of `try_push_lazy`: compares each sort key on demand
+    /// against the cached sort-key values of `heap[0]` without constructing intermediate
+    /// `Value`s or probing the worst record's map on rejected rows.
+    ///
+    /// `compare_key(index, worst_value)` must return `compare_values(candidate[index], worst_value)`.
+    pub(crate) fn try_push_lazy_with(
+        &mut self,
+        mut compare_key: impl FnMut(usize, &Value) -> crate::execution::types::StreamResult<std::cmp::Ordering>,
+        materialize: impl FnOnce() -> crate::execution::types::StreamResult<Record>,
+    ) -> crate::execution::types::StreamResult<bool> {
+        let accepted = self.capacity > 0
+            && (self.heap.len() < self.capacity || {
+                if self.worst_keys.is_empty() && !self.sort_keys.is_empty() {
+                    let worst = &self.heap[0].record;
+                    self.worst_keys
+                        .extend(self.sort_keys.iter().map(|path| worst.get(path)));
+                }
+                let mut ordering = std::cmp::Ordering::Equal;
+                for (index, other) in self.worst_keys.iter().enumerate() {
+                    ordering = compare_key(index, other)?;
+                    if self.orderings.get(index) == Some(&Ordering::Desc) {
+                        ordering = ordering.reverse();
+                    }
+                    if !ordering.is_eq() {
+                        break;
+                    }
+                }
+                ordering.is_lt()
+            });
+        if accepted {
+            let record = materialize()?;
+            self.try_push(record)?;
         } else {
             self.next_ordinal += 1;
         }
@@ -1149,5 +1193,61 @@ mod tests {
         let prefix_vals: Vec<Value> = prefix_result.iter().map(|r| r.get(&path("x"))).collect();
 
         assert_eq!(direct_vals, prefix_vals);
+    }
+
+    #[test]
+    fn test_bounded_top_n_try_push_lazy_with_matches_eager() {
+        let fields = vec!["k".to_string(), "s".to_string(), "id".to_string()];
+        let rows: Vec<Vec<Value>> = vec![
+            vec![Value::Int(2), Value::String("b".into()), Value::Int(0)],
+            vec![
+                Value::Float(ordered_float::OrderedFloat(2.0)),
+                Value::String("a".into()),
+                Value::Int(1),
+            ],
+            vec![Value::Int(5), Value::String("z".into()), Value::Int(2)],
+            vec![Value::Null, Value::String("a".into()), Value::Int(3)],
+            vec![Value::Missing, Value::String("a".into()), Value::Int(4)],
+            vec![Value::Int(5), Value::String("a".into()), Value::Int(5)],
+            vec![Value::Int(5), Value::String("a".into()), Value::Int(6)],
+            vec![Value::Int(1), Value::String("c".into()), Value::Int(7)],
+            vec![Value::Int(5), Value::String("b".into()), Value::Int(8)],
+            vec![Value::Int(3), Value::String("a".into()), Value::Int(9)],
+        ];
+        let keys = vec![path("k"), path("s")];
+        let orderings = vec![Ordering::Desc, Ordering::Asc];
+
+        for capacity in [0usize, 1, 3, 5, 20] {
+            let mut eager = BoundedTopN::new(capacity, keys.clone(), orderings.clone());
+            let mut lazy = BoundedTopN::new(capacity, keys.clone(), orderings.clone());
+            let mut materialized = 0usize;
+            for row in &rows {
+                eager.try_push(make_record(&fields, row.clone())).unwrap();
+                lazy.try_push_lazy_with(
+                    |idx, other| Ok(compare_values(&row[idx], other)),
+                    || {
+                        materialized += 1;
+                        Ok(make_record(&fields, row.clone()))
+                    },
+                )
+                .unwrap();
+            }
+            let eager_out: Vec<Vec<Value>> = eager
+                .finish()
+                .into_iter()
+                .map(|r| vec![r.get(&path("k")), r.get(&path("s")), r.get(&path("id"))])
+                .collect();
+            let lazy_out: Vec<Vec<Value>> = lazy
+                .finish()
+                .into_iter()
+                .map(|r| vec![r.get(&path("k")), r.get(&path("s")), r.get(&path("id"))])
+                .collect();
+            assert_eq!(lazy_out, eager_out, "mismatch at capacity={capacity}");
+            if capacity == 0 {
+                assert_eq!(materialized, 0);
+            } else if capacity == 3 {
+                assert!(materialized < rows.len(), "lazy path should skip rejected rows");
+            }
+        }
     }
 }

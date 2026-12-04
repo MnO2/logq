@@ -15,6 +15,9 @@
 use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
 use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
+use crate::execution::parallel::TopNPruneSpec;
+use crate::execution::prefix_sort::{BoundedTopN, compare_values};
+use crate::execution::stream::Record;
 use crate::execution::types::{
     AccumulatorKind, AccumulatorState, AggregateDef, Expression, ExtractionStrategy, NamedAggregate, StreamError,
     StreamResult,
@@ -517,23 +520,140 @@ impl PartialAggregateState {
         threads: usize,
         min_groups: usize,
     ) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
+        Self::finish_merged_with_top_n(states, threads, min_groups, None).map(|(batches, _)| batches)
+    }
+
+    /// Merge chunk states in task order and finish them, optionally fusing zero-allocation
+    /// borrowed-key Top-N pruning directly into each segment (`topN_partitioned_groupAcc` in
+    /// `lean/Logq/GroupMerge.lean`).
+    ///
+    /// Returns `(batches, fused)` where `fused` is `true` when `top_n` was applied during
+    /// finalization (so the caller does not need a second post-finalization `prune_top_n` pass).
+    pub(crate) fn finish_merged_with_top_n(
+        states: Vec<Self>,
+        threads: usize,
+        min_groups: usize,
+        top_n: Option<&TopNPruneSpec>,
+    ) -> StreamResult<(Vec<(ColumnBatch, MemoryReservation)>, bool)> {
         let groups: usize = states.iter().map(Self::len).sum();
+        let fused_cols = top_n.and_then(|spec| {
+            states
+                .iter()
+                .find(|s| !s.accumulators.is_empty())
+                .or_else(|| states.first())
+                .and_then(|s| s.resolve_fused_top_n(spec))
+        });
         if threads > 1 && states.len() > 1 && groups >= min_groups {
-            return Self::finish_partitioned(states, threads);
+            let fused = top_n.zip(fused_cols.as_deref());
+            let batches = Self::finish_partitioned_with_top_n(states, threads, fused)?;
+            return Ok((batches, fused.is_some()));
         }
         let mut states = states.into_iter();
         let Some(mut merged) = states.next() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), top_n.is_some()));
         };
         for state in states {
             merged.merge(state)?;
         }
+        if let (Some(spec), Some(sort_cols)) = (top_n, fused_cols.as_deref()) {
+            if merged.len() > spec.limit {
+                return Ok((merged.finish_top_n(spec, sort_cols)?.into_iter().collect(), true));
+            }
+            let (batch, reservation) = merged.finish()?;
+            return Ok((
+                if batch.len == 0 {
+                    Vec::new()
+                } else {
+                    vec![(batch, reservation)]
+                },
+                true,
+            ));
+        }
         let (batch, reservation) = merged.finish()?;
-        Ok(if batch.len == 0 {
-            Vec::new()
-        } else {
-            vec![(batch, reservation)]
-        })
+        Ok((
+            if batch.len == 0 {
+                Vec::new()
+            } else {
+                vec![(batch, reservation)]
+            },
+            false,
+        ))
+    }
+
+    /// Resolve `spec` to output column indices when every sort key is a simple column name
+    /// and every accumulator supports zero-alloc borrowed comparison & immutable finalization.
+    fn resolve_fused_top_n(&self, spec: &TopNPruneSpec) -> Option<Vec<Option<usize>>> {
+        if !spec
+            .sort_columns
+            .iter()
+            .all(|path| matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]))
+        {
+            return None;
+        }
+        if !self.accumulators.is_empty()
+            && !self.accumulators[..self.stride]
+                .iter()
+                .all(AccumulatorState::supports_borrowed_compare)
+        {
+            return None;
+        }
+        Some(
+            spec.sort_columns
+                .iter()
+                .map(|path| match path.path_segments.first() {
+                    Some(PathSegment::AttrName(name)) => self.names.iter().rposition(|column| column == name),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Fused single-state finalization + zero-allocation lazy Top-N pruning.
+    fn finish_top_n(
+        mut self,
+        spec: &TopNPruneSpec,
+        sort_cols: &[Option<usize>],
+    ) -> StreamResult<Option<(ColumnBatch, MemoryReservation)>> {
+        let len = self.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        let stride = self.stride;
+        let key_columns = self.key_columns;
+        let tracker = self.reservation.tracker();
+        let mut top_n = BoundedTopN::new(spec.limit, spec.sort_columns.clone(), spec.orderings.clone());
+        let mut top_n_charge = MemoryReservation::new(tracker.clone());
+        let track_memory = top_n_charge.is_enabled();
+        let mut exact = std::mem::take(&mut self.exact_keys).into_iter().peekable();
+        let mut start = 0;
+        for (group, &end) in self.key_ends.iter().enumerate() {
+            let key = &self.keys[start..end];
+            start = end;
+            let exact_values = exact.next_if(|(index, _)| *index == group).map(|(_, values)| values);
+            let accumulators = &self.accumulators[group * stride..(group + 1) * stride];
+            for accumulator in accumulators {
+                accumulator.validate_finalize()?;
+            }
+            let exact_ref = exact_values.as_deref();
+            let admitted = top_n.try_push_lazy_with(
+                |sort_idx, other| {
+                    compare_group_sort_col(sort_cols[sort_idx], key_columns, key, exact_ref, accumulators, other)
+                },
+                || materialize_group_record(&self.names, key_columns, key, exact_ref, accumulators),
+            )?;
+            if track_memory && admitted {
+                top_n_charge.resize(top_n.estimated_bytes())?;
+            }
+        }
+        let Some(batch) = records_to_batch(&self.names, top_n.finish()) else {
+            return Ok(None);
+        };
+        let mut reservation = MemoryReservation::new(tracker);
+        if reservation.is_enabled() {
+            reservation.add(estimate_batch(&batch))?;
+        }
+        drop(top_n_charge);
+        Ok(Some((batch, reservation)))
     }
 
     /// The partitioned merge, as `groupAcc_chunks_partitioned` in `lean/Logq/GroupMerge.lean`
@@ -542,8 +662,13 @@ impl PartialAggregateState {
     /// group of a key becomes its owner and stays where it is, and only an owner whose key
     /// recurs gets a merged copy of its accumulators (`merge_partition`). Then each chunk
     /// state, in parallel, emits its owners in its own group order, which in task order is the
-    /// order of first occurrence (`finish_segment`).
-    fn finish_partitioned(states: Vec<Self>, threads: usize) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
+    /// order of first occurrence (`finish_segment`), optionally fused with per-segment Top-N
+    /// pruning (`topN_partitioned_groupAcc`).
+    fn finish_partitioned_with_top_n(
+        states: Vec<Self>,
+        threads: usize,
+        top_n: Option<(&TopNPruneSpec, &[Option<usize>])>,
+    ) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
         let tracker = states[0].reservation.tracker();
         let partitions = threads * 4;
         let mut index_charge = MemoryReservation::new(tracker.clone());
@@ -559,8 +684,82 @@ impl PartialAggregateState {
         })?;
         drop(indexes);
         drop(index_charge);
-        let segments = run_parallel(threads, states, |task, state| state.finish_segment(task, &merges))?;
+        let segments = run_parallel(threads, states, |task, state| match top_n {
+            Some((spec, sort_cols)) => state.finish_segment_top_n(task, &merges, spec, sort_cols),
+            None => state.finish_segment(task, &merges),
+        })?;
         Ok(segments.into_iter().flatten().collect())
+    }
+
+    /// Fused segment finalization + zero-allocation lazy Top-N pruning (`topN_partitioned_groupAcc`
+    /// in `lean/Logq/GroupMerge.lean`). Streams `self.keys` and `self.accumulators` sequentially
+    /// in group order, compares against the cached worst heap key with zero heap allocations on
+    /// rejected rows, and materializes only the few groups admitted into the bounded heap.
+    fn finish_segment_top_n(
+        mut self,
+        task: usize,
+        merges: &[PartitionMerge],
+        spec: &TopNPruneSpec,
+        sort_cols: &[Option<usize>],
+    ) -> StreamResult<Option<(ColumnBatch, MemoryReservation)>> {
+        let mut owners: Vec<_> = merges
+            .iter()
+            .map(|merge| merge.owners_of(task).iter().peekable())
+            .collect();
+        let len: usize = owners.iter().map(|owners| owners.len()).sum();
+        if len == 0 {
+            return Ok(None);
+        }
+        if len <= spec.limit {
+            drop(owners);
+            return self.finish_segment(task, merges);
+        }
+        let stride = self.stride;
+        let key_columns = self.key_columns;
+        let tracker = self.reservation.tracker();
+        let mut top_n = BoundedTopN::new(spec.limit, spec.sort_columns.clone(), spec.orderings.clone());
+        let mut top_n_charge = MemoryReservation::new(tracker.clone());
+        let track_memory = top_n_charge.is_enabled();
+        let mut exact = std::mem::take(&mut self.exact_keys).into_iter().peekable();
+        let mut start = 0;
+        for (group, (&hash, &end)) in self.hashes.iter().zip(&self.key_ends).enumerate() {
+            let key = &self.keys[start..end];
+            start = end;
+            let exact_values = exact.next_if(|(index, _)| *index == group).map(|(_, values)| values);
+            let partition = partition_of(hash, merges.len());
+            let Some(&owner) = owners[partition].next_if(|owner| owner.group as usize == group) else {
+                continue;
+            };
+            let accumulators: &[AccumulatorState] = if owner.merged == UNMERGED {
+                &self.accumulators[group * stride..(group + 1) * stride]
+            } else {
+                let merged = owner.merged as usize;
+                &merges[partition].merged[merged * stride..(merged + 1) * stride]
+            };
+            for accumulator in accumulators {
+                accumulator.validate_finalize()?;
+            }
+            let exact_ref = exact_values.as_deref();
+            let admitted = top_n.try_push_lazy_with(
+                |sort_idx, other| {
+                    compare_group_sort_col(sort_cols[sort_idx], key_columns, key, exact_ref, accumulators, other)
+                },
+                || materialize_group_record(&self.names, key_columns, key, exact_ref, accumulators),
+            )?;
+            if track_memory && admitted {
+                top_n_charge.resize(top_n.estimated_bytes())?;
+            }
+        }
+        debug_assert!(owners.iter_mut().all(|owners| owners.next().is_none()));
+        let Some(batch) = records_to_batch(&self.names, top_n.finish()) else {
+            return Ok(None);
+        };
+        let mut reservation = MemoryReservation::new(tracker);
+        if reservation.is_enabled() {
+            reservation.add(estimate_batch(&batch))?;
+        }
+        drop(top_n_charge);
+        Ok(Some((batch, reservation)))
     }
 
     /// This chunk state's share of the partitioned output: its groups that own their key, in
@@ -603,7 +802,12 @@ impl PartialAggregateState {
                 let merged = owner.merged as usize;
                 let accumulators = &merges[partition].merged[merged * stride..(merged + 1) * stride];
                 for (column, accumulator) in aggregate_columns.iter_mut().zip(accumulators) {
-                    column.push(accumulator.clone().finalize()?);
+                    let value = if accumulator.supports_borrowed_compare() {
+                        accumulator.finalize_immutable()?
+                    } else {
+                        accumulator.clone().finalize()?
+                    };
+                    column.push(value);
                 }
             }
         }
@@ -717,13 +921,16 @@ fn merge_partition(
         for &group in index.of(partition) {
             let group = group as usize;
             let hash = state.hashes[group];
-            let key = stored_key(&state.keys, &state.key_ends, group);
             let entry = table.entry(
                 table_hash(hash),
                 |slot: &GroupSlot| {
+                    if !slot.matches(hash) {
+                        return false;
+                    }
                     let owner = owners[slot.index()];
                     let first = &states[owner.task as usize];
-                    slot.matches(hash) && stored_key(&first.keys, &first.key_ends, owner.group as usize) == key
+                    stored_key(&first.keys, &first.key_ends, owner.group as usize)
+                        == stored_key(&state.keys, &state.key_ends, group)
                 },
                 slot_hash,
             );
@@ -1278,7 +1485,11 @@ fn encode_float(value: f32, out: &mut Vec<u8>) {
 }
 fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(3);
-    encode_bytes(String::from_utf8_lossy(bytes).as_bytes(), out);
+    if bytes.is_ascii() {
+        encode_bytes(bytes, out);
+    } else {
+        encode_bytes(String::from_utf8_lossy(bytes).as_bytes(), out);
+    }
 }
 /// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings exactly when the
 /// extracted `Value`s are equal. Inlined into both per-row loops, as it was into GROUP BY's alone.
@@ -1438,6 +1649,162 @@ fn decode_value(bytes: &mut &[u8]) -> Option<Value> {
         }
         8 => Value::Missing,
         _ => return None,
+    })
+}
+
+/// Skip one exact-encoded value inside a `PartialAggregateState` key buffer.
+#[inline]
+fn skip_encoded_value(bytes: &mut &[u8]) -> Option<()> {
+    let (&tag, rest) = bytes.split_first()?;
+    *bytes = rest;
+    match tag {
+        0 | 1 => {
+            take::<4>(bytes)?;
+            Some(())
+        }
+        2 => {
+            take::<1>(bytes)?;
+            Some(())
+        }
+        3 => {
+            let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+            let (_, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            Some(())
+        }
+        4 | 8 => Some(()),
+        5 => {
+            take::<12>(bytes)?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Compare one exact-encoded value directly against `other` with zero heap allocations.
+/// Produces the exact ordering of `compare_values(&decode_value(..), other)`.
+#[inline]
+fn compare_encoded_value(bytes: &mut &[u8], other: &Value) -> Option<std::cmp::Ordering> {
+    let (&tag, rest) = bytes.split_first()?;
+    *bytes = rest;
+    Some(match tag {
+        0 => compare_values(&Value::Int(i32::from_le_bytes(take(bytes)?)), other),
+        1 => compare_values(
+            &Value::Float(OrderedFloat(f32::from_bits(u32::from_le_bytes(take(bytes)?)))),
+            other,
+        ),
+        2 => compare_values(&Value::Boolean(take::<1>(bytes)?[0] != 0), other),
+        3 => {
+            let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+            let (text, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            let s = std::str::from_utf8(text).ok()?;
+            match other {
+                Value::String(os) => s.cmp(os.as_str()),
+                Value::Null | Value::Missing => std::cmp::Ordering::Less,
+                // Empty `CompactString` does not allocate; `compare_values` only inspects its type rank.
+                _ => compare_values(&Value::String(compact_str::CompactString::const_new("")), other),
+            }
+        }
+        4 => compare_values(&Value::Null, other),
+        5 => {
+            let seconds = i64::from_le_bytes(take(bytes)?);
+            let nanos = u32::from_le_bytes(take(bytes)?);
+            let dt = chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset();
+            compare_values(&Value::DateTime(dt), other)
+        }
+        8 => compare_values(&Value::Missing, other),
+        _ => return None,
+    })
+}
+
+#[inline]
+fn compare_encoded_key_at(
+    mut key: &[u8],
+    exact: Option<&[Value]>,
+    key_idx: usize,
+    other: &Value,
+) -> StreamResult<std::cmp::Ordering> {
+    if let Some(values) = exact {
+        return Ok(compare_values(&values[key_idx], other));
+    }
+    for _ in 0..key_idx {
+        skip_encoded_value(&mut key).ok_or_else(|| StreamError::General("corrupt encoded GROUP BY key".into()))?;
+    }
+    compare_encoded_value(&mut key, other).ok_or_else(|| StreamError::General("corrupt encoded GROUP BY key".into()))
+}
+
+#[inline]
+fn compare_group_sort_col(
+    col_idx: Option<usize>,
+    key_columns: usize,
+    key: &[u8],
+    exact: Option<&[Value]>,
+    accumulators: &[AccumulatorState],
+    other: &Value,
+) -> StreamResult<std::cmp::Ordering> {
+    let Some(col) = col_idx else {
+        return Ok(compare_values(&Value::Missing, other));
+    };
+    if col < key_columns {
+        compare_encoded_key_at(key, exact, col, other)
+    } else {
+        Ok(accumulators[col - key_columns].compare_finalized(other)?)
+    }
+}
+
+fn materialize_group_record(
+    names: &[String],
+    key_columns: usize,
+    mut key: &[u8],
+    exact: Option<&[Value]>,
+    accumulators: &[AccumulatorState],
+) -> StreamResult<Record> {
+    let mut values = Vec::with_capacity(names.len());
+    if let Some(exact_values) = exact {
+        values.extend_from_slice(exact_values);
+    } else {
+        for _ in 0..key_columns {
+            values.push(
+                decode_value(&mut key).ok_or_else(|| StreamError::General("corrupt encoded GROUP BY key".into()))?,
+            );
+        }
+    }
+    for accumulator in accumulators {
+        values.push(accumulator.finalize_immutable()?);
+    }
+    Ok(Record::new(names, values))
+}
+
+fn records_to_batch(names: &[String], records: std::collections::VecDeque<Record>) -> Option<ColumnBatch> {
+    let total_rows = records.len();
+    if total_rows == 0 {
+        return None;
+    }
+    let num_cols = names.len();
+    let mut columns = vec![Vec::with_capacity(total_rows); num_cols];
+    for record in records {
+        if record.to_variables().len() == num_cols {
+            for (index, (_, value)) in record.into_tuples().into_iter().enumerate() {
+                columns[index].push(value);
+            }
+        } else {
+            let mut values = record.into_variables();
+            for (index, name) in names.iter().enumerate() {
+                let value = if names[index + 1..].contains(name) {
+                    values.get(name).cloned().unwrap_or(Value::Missing)
+                } else {
+                    values.remove(name).unwrap_or(Value::Missing)
+                };
+                columns[index].push(value);
+            }
+        }
+    }
+    Some(ColumnBatch {
+        columns: columns.into_iter().map(mixed_column).collect(),
+        names: names.to_vec(),
+        selection: SelectionVector::All,
+        len: total_rows,
     })
 }
 fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
@@ -2983,5 +3350,218 @@ mod tests {
             vec![Value::DateTime(instant)],
         ];
         assert_rows(Some(&merged.finish().unwrap().0), &expected, "merged, new groups");
+    }
+
+    #[test]
+    fn test_batch_groupby_fused_top_n_multi_key_heterogeneous_and_memory() {
+        use crate::execution::batch::PrecomputedBatchStream;
+        use crate::execution::batch_orderby::BatchOrderByOperator;
+        use crate::execution::types::{
+            Aggregate, AvgAggregate, CountAggregate, FirstAggregate, LastAggregate, MaxAggregate, MinAggregate, Named,
+            Ordering, SumAggregate,
+        };
+        let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+        let make_agg = |agg: Aggregate, alias: &str| NamedAggregate::new(agg, Some(alias.into()));
+        let aggregates = vec![
+            make_agg(Aggregate::Count(CountAggregate::new(), Named::Star), "n"),
+            make_agg(
+                Aggregate::Sum(
+                    SumAggregate::new(),
+                    Named::Expression(Expression::Variable(path("v")), None),
+                ),
+                "s",
+            ),
+            make_agg(
+                Aggregate::Avg(
+                    AvgAggregate::new(),
+                    Named::Expression(Expression::Variable(path("v")), None),
+                ),
+                "a",
+            ),
+            make_agg(
+                Aggregate::Min(
+                    MinAggregate::new(),
+                    Named::Expression(Expression::Variable(path("m")), None),
+                ),
+                "mn",
+            ),
+            make_agg(
+                Aggregate::Max(
+                    MaxAggregate::new(),
+                    Named::Expression(Expression::Variable(path("m")), None),
+                ),
+                "mx",
+            ),
+            make_agg(
+                Aggregate::First(
+                    FirstAggregate::new(),
+                    Named::Expression(Expression::Variable(path("m")), None),
+                ),
+                "fst",
+            ),
+            make_agg(
+                Aggregate::Last(
+                    LastAggregate::new(),
+                    Named::Expression(Expression::Variable(path("m")), None),
+                ),
+                "lst",
+            ),
+        ];
+        let schema = BatchSchema {
+            names: vec!["k1".into(), "k2".into(), "v".into(), "m".into()],
+            types: vec![ColumnType::Mixed; 4],
+        };
+        let mut obj = linked_hash_map::LinkedHashMap::new();
+        obj.insert("z".into(), Value::Int(1));
+        let k1_pool = [
+            Value::String("alpha".into()),
+            Value::String("héllo".into()),
+            Value::Int(7),
+            Value::Float(OrderedFloat(-0.0)),
+            Value::Boolean(true),
+            Value::Null,
+            Value::Missing,
+            Value::Object(Box::new(obj)),
+        ];
+        let k2_pool = [
+            Value::String("b".into()),
+            Value::String("a".into()),
+            Value::Int(2),
+            Value::Float(OrderedFloat(2.0)),
+            Value::Null,
+            Value::Missing,
+        ];
+        let m_pool = [
+            Value::Int(10),
+            Value::Float(OrderedFloat(10.0)),
+            Value::String("s".into()),
+            Value::Int(2),
+            Value::Null,
+            Value::Missing,
+        ];
+        let mut chunks: Vec<[Vec<Value>; 4]> = Vec::new();
+        for chunk_idx in 0..4usize {
+            let mut k1 = Vec::new();
+            let mut k2 = Vec::new();
+            let mut v = Vec::new();
+            let mut m = Vec::new();
+            for row in 0..80usize {
+                let idx = chunk_idx * 80 + row;
+                k1.push(k1_pool[(idx * 5 + chunk_idx) % k1_pool.len()].clone());
+                k2.push(k2_pool[(idx * 3 + 1) % k2_pool.len()].clone());
+                v.push(if idx % 9 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int((idx % 7) as i32)
+                });
+                m.push(m_pool[(idx * 7 + chunk_idx) % m_pool.len()].clone());
+            }
+            chunks.push([k1, k2, v, m]);
+        }
+        let build_states = |tracker: &MemoryTracker| -> Vec<PartialAggregateState> {
+            chunks
+                .iter()
+                .map(|cols| {
+                    let batch = ColumnBatch {
+                        columns: cols.iter().cloned().map(mixed_column).collect(),
+                        names: schema.names.clone(),
+                        selection: SelectionVector::All,
+                        len: cols[0].len(),
+                    };
+                    BatchGroupByOperator::new(
+                        Box::new(PrecomputedBatchStream::new(vec![batch], schema.clone())),
+                        vec![path("k1"), path("k2")],
+                        aggregates.clone(),
+                        Variables::new(),
+                        Arc::new(FunctionRegistry::new()),
+                    )
+                    .with_memory_tracker(tracker.clone())
+                    .consume_partial()
+                    .unwrap()
+                })
+                .collect()
+        };
+        let out_schema = BatchSchema {
+            names: output_names(&[path("k1"), path("k2")], &aggregates),
+            types: vec![ColumnType::Mixed; 2 + aggregates.len()],
+        };
+        let collect_rows = |batches: Vec<(ColumnBatch, MemoryReservation)>, spec: &TopNPruneSpec| -> Vec<Vec<Value>> {
+            let raw: Vec<ColumnBatch> = batches.into_iter().map(|(b, _)| b).collect();
+            let mut op = BatchOrderByOperator::new_top_n(
+                Box::new(PrecomputedBatchStream::new(raw, out_schema.clone())),
+                spec.sort_columns.clone(),
+                spec.orderings.clone(),
+                spec.limit,
+            );
+            let mut rows = Vec::new();
+            while let Some(batch) = op.next_batch().unwrap() {
+                for row in 0..batch.len {
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|col| BatchToRowAdapter::extract_value(col, row))
+                            .collect(),
+                    );
+                }
+            }
+            rows
+        };
+
+        let specs = [
+            TopNPruneSpec {
+                sort_columns: vec![path("n"), path("k2"), path("k1")],
+                orderings: vec![Ordering::Desc, Ordering::Asc, Ordering::Desc],
+                limit: 5,
+            },
+            TopNPruneSpec {
+                sort_columns: vec![path("mn"), path("mx"), path("fst"), path("lst")],
+                orderings: vec![Ordering::Asc, Ordering::Desc, Ordering::Asc, Ordering::Desc],
+                limit: 7,
+            },
+            TopNPruneSpec {
+                sort_columns: vec![path("s"), path("a")],
+                orderings: vec![Ordering::Desc, Ordering::Asc],
+                limit: 0,
+            },
+        ];
+
+        for spec in &specs {
+            let unlimited = MemoryTracker::default();
+            let baseline_batches =
+                PartialAggregateState::finish_merged(build_states(&unlimited), 1, usize::MAX).unwrap();
+            let expected = collect_rows(baseline_batches, spec);
+
+            for min_groups in [0usize, usize::MAX] {
+                let memory = MemoryTracker::new(Some(64 * 1024 * 1024));
+                let (fused_batches, fused) =
+                    PartialAggregateState::finish_merged_with_top_n(build_states(&memory), 4, min_groups, Some(spec))
+                        .unwrap();
+                assert!(fused, "simple sort columns should fuse");
+                let actual = collect_rows(fused_batches, spec);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch at min_groups={min_groups} limit={}",
+                    spec.limit
+                );
+                assert_eq!(memory.used(), 0, "memory leak at min_groups={min_groups}");
+            }
+        }
+
+        // Nested sort paths must decline fusion cleanly and return `fused == false`.
+        let nested_spec = TopNPruneSpec {
+            sort_columns: vec![PathExpr::new(vec![
+                PathSegment::AttrName("k1".into()),
+                PathSegment::AttrName("z".into()),
+            ])],
+            orderings: vec![Ordering::Asc],
+            limit: 3,
+        };
+        let memory = MemoryTracker::new(Some(64 * 1024 * 1024));
+        let (batches, fused) =
+            PartialAggregateState::finish_merged_with_top_n(build_states(&memory), 4, 0, Some(&nested_spec)).unwrap();
+        assert!(!fused);
+        drop(batches);
+        assert_eq!(memory.used(), 0);
     }
 }

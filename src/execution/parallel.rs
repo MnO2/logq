@@ -1135,8 +1135,17 @@ impl ParallelAggregateStream {
                 .consume_partial()?,
             );
         }
-        let batches = PartialAggregateState::finish_merged(states, self.threads, self.parallel_merge_min_groups)?;
-        self.prune_top_n(batches)
+        let (batches, top_n_fused) = PartialAggregateState::finish_merged_with_top_n(
+            states,
+            self.threads,
+            self.parallel_merge_min_groups,
+            self.top_n_prune.as_ref(),
+        )?;
+        if top_n_fused {
+            Ok(batches)
+        } else {
+            self.prune_top_n(batches)
+        }
     }
 }
 

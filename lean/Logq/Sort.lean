@@ -1176,6 +1176,194 @@ theorem topN_flatten {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat)
       _ = topN cmp k (topN cmp k p ++ topN cmp k ps.flatten) := by rw [ih]
       _ = topN cmp k (p ++ ps.flatten) := topN_merge hc k p ps.flatten
 
+/-- Two permutations with distinct ordinals produce the exact same `rankedCmp`-sorted list. -/
+theorem stableSort_ranked_eq_of_perm {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {I₁ I₂ : List (α × Nat)} (hperm : I₁.Perm I₂) (hnd : (I₁.map Prod.snd).Nodup) :
+    stableSort (rankedCmp cmp) I₁ = stableSort (rankedCmp cmp) I₂ := by
+  have hr := hc.ranked
+  have hnd₁ := ((stableSort_perm (rankedCmp cmp) I₁).map Prod.snd).nodup_iff.mpr hnd
+  refine eq_of_perm_of_sorted hr ?_
+    ((stableSort_perm _ I₁).trans (hperm.trans (stableSort_perm _ I₂).symm))
+    (stableSort_sorted hr I₁) (stableSort_sorted hr I₂)
+  intro a ha b hb hab
+  have ha' : a ∈ stableSort (rankedCmp cmp) I₁ := ha
+  have hb' : b ∈ stableSort (rankedCmp cmp) I₁ :=
+    ((stableSort_perm _ I₁).trans (hperm.trans (stableSort_perm _ I₂).symm)).mem_iff.mpr hb
+  exact eq_of_mem_of_snd_eq hnd₁ ha' hb' (rankedCmp_eq_ordinal hab)
+
+/-- When a tagged list already has strictly increasing ordinals, stable-sorting by the payload
+alone equals sorting by `rankedCmp` (payload then ordinal). -/
+theorem stableSort_comap_fst_eq_ranked {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {b : List (α × Nat)} (hb : b.Pairwise (fun x y => x.2 < y.2)) :
+    stableSort (fun x y => cmp x.1 y.1) b = stableSort (rankedCmp cmp) b := by
+  have hcf : Lawful (fun x y : α × Nat => cmp x.1 y.1) := hc.comap Prod.fst
+  have hr := hc.ranked
+  have hnd : (b.map Prod.snd).Nodup := List.pairwise_map.mpr (hb.imp fun h => Nat.ne_of_lt h)
+  have hperm := (stableSort_perm (fun x y => cmp x.1 y.1) b).trans (stableSort_perm (rankedCmp cmp) b).symm
+  have hs : (stableSort (fun x y => cmp x.1 y.1) b).Pairwise (fun x y => rankedCmp cmp x y ≠ .gt) := by
+    have hs1 := stableSort_sorted hcf b
+    have htie : ∀ (x : α × Nat), ((stableSort (fun u v => cmp u.1 v.1) b).filter
+        (fun q => cmp q.1 x.1 == .eq)).Pairwise (fun u v => u.2 < v.2) := by
+      intro x
+      rw [stableSort_filter_tied hcf x b]
+      exact hb.sublist (List.filter_sublist)
+    rw [List.pairwise_iff_getElem] at hs1 ⊢
+    intro i j hi hj hij
+    have hle := hs1 i j hi hj hij
+    cases hcmp : cmp (stableSort (fun x y => cmp x.1 y.1) b)[i].1
+        (stableSort (fun x y => cmp x.1 y.1) b)[j].1 with
+    | lt => simp [rankedCmp, hcmp]
+    | gt => exact absurd hcmp hle
+    | eq =>
+      have hlt : (stableSort (fun x y => cmp x.1 y.1) b)[i].2 <
+          (stableSort (fun x y => cmp x.1 y.1) b)[j].2 := by
+        let L := stableSort (fun u v => cmp u.1 v.1) b
+        let x := L[i]
+        have hfx : (L.filter (fun q => cmp q.1 x.1 == .eq)).Pairwise (fun u v => u.2 < v.2) := htie x
+        have hdrop : L = L.take i ++ L[i] :: (L.drop (i + 1)) := by
+          simp [List.take_append_drop]
+        have hj' : j < L.length := hj
+        have hjmem : L[j] ∈ L.drop (i + 1) := by
+          have : j - (i + 1) < (L.drop (i + 1)).length := by simp; omega
+          have hget : (L.drop (i + 1))[j - (i + 1)] = L[j] := by
+            rw [List.getElem_drop]; congr 1; omega
+          rw [← hget]
+          exact List.getElem_mem this
+        rw [hdrop, List.filter_append, List.filter_cons] at hfx
+        have hxi : (cmp L[i].1 x.1 == .eq) = true := by simp [x, hc.refl]
+        simp only [hxi, ↓reduceIte] at hfx
+        have hcons := (List.pairwise_append.mp hfx).2.1
+        have hxj : L[j] ∈ (L.drop (i + 1)).filter (fun q => cmp q.1 x.1 == .eq) := by
+          refine List.mem_filter.mpr ⟨hjmem, ?_⟩
+          have hsym := hc.eq_symm hcmp
+          simpa [x] using hsym
+        exact (List.pairwise_cons.mp hcons).1 L[j] hxj
+      simp [rankedCmp, hcmp, Nat.compare_eq_lt.mpr hlt]
+  refine eq_of_perm_of_sorted hr ?_ hperm hs (stableSort_sorted hr b)
+  intro u hu v hv huv
+  exact eq_of_mem_of_snd_eq hnd
+    ((stableSort_perm _ b).mem_iff.mp hu)
+    ((stableSort_perm _ b).mem_iff.mp hv)
+    (rankedCmp_eq_ordinal huv)
+
+private theorem pruned_flatten_map_snd_nodup {cmp : α → α → Ordering} (k : Nat) :
+    ∀ (bs : List (List (α × Nat))),
+      (bs.flatten.map Prod.snd).Nodup →
+      ((bs.map fun b => (stableSort (rankedCmp cmp) b).take k).flatten.map Prod.snd).Nodup
+  | [], _ => by simp
+  | c :: cs, hnd => by
+    simp only [List.flatten_cons, List.map_append] at hnd
+    have ⟨hnd_c, hnd_cs, hdisj⟩ := List.nodup_append.mp hnd
+    simp only [List.map_cons, List.flatten_cons, List.map_append]
+    refine List.nodup_append.mpr ⟨?_, pruned_flatten_map_snd_nodup k cs hnd_cs, ?_⟩
+    · exact ((List.take_sublist k _).map Prod.snd).nodup
+        (((stableSort_perm _ c).map Prod.snd).nodup_iff.mpr hnd_c)
+    · intro a ha b hb
+      obtain ⟨e₁, he₁, rfl⟩ := List.mem_map.mp ha
+      obtain ⟨e₂, he₂, rfl⟩ := List.mem_map.mp hb
+      have hm₁ : e₁.2 ∈ c.map Prod.snd :=
+        List.mem_map.mpr ⟨e₁, (stableSort_perm _ c).mem_iff.mp (List.mem_of_mem_take he₁), rfl⟩
+      have hm₂ : e₂ ∈ cs.flatten := by
+        rw [List.mem_flatten] at he₂
+        obtain ⟨l, hl, hel⟩ := he₂
+        rw [List.mem_map] at hl
+        obtain ⟨d, hd, rfl⟩ := hl
+        exact List.mem_flatten.mpr ⟨d, hd, (stableSort_perm _ d).mem_iff.mp (List.mem_of_mem_take hel)⟩
+      exact hdisj e₁.2 hm₁ e₂.2 (List.mem_map.mpr ⟨e₂, hm₂, rfl⟩)
+
+/-- Pruning any list of ordinal-disjoint buckets to each bucket's top `k` under `rankedCmp`,
+flattening, and taking the top `k` equals taking the top `k` of the unpruned flattened buckets. -/
+theorem take_stableSort_ranked_prune_flatten {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat) :
+    ∀ (buckets : List (List (α × Nat))),
+      (buckets.flatten.map Prod.snd).Nodup →
+      (stableSort (rankedCmp cmp)
+          (buckets.map fun b => (stableSort (rankedCmp cmp) b).take k).flatten).take k =
+        (stableSort (rankedCmp cmp) buckets.flatten).take k
+  | [], _ => rfl
+  | b :: bs, hnd => by
+    have hr := hc.ranked
+    rw [List.flatten_cons, List.map_append] at hnd
+    have ⟨hnd_b, hnd_bs, hdisj⟩ := List.nodup_append.mp hnd
+    have ih := take_stableSort_ranked_prune_flatten hc k bs hnd_bs
+    let B := (stableSort (rankedCmp cmp) b).take k
+    let Bs := (bs.map fun c => (stableSort (rankedCmp cmp) c).take k).flatten
+    have hsub_Bs : ∀ x ∈ Bs, x ∈ bs.flatten := by
+      intro x hx
+      rw [List.mem_flatten] at hx
+      obtain ⟨l, hl, hxl⟩ := hx
+      rw [List.mem_map] at hl
+      obtain ⟨c, hc_mem, rfl⟩ := hl
+      exact List.mem_flatten.mpr ⟨c, hc_mem, (stableSort_perm _ c).mem_iff.mp (List.mem_of_mem_take hxl)⟩
+    have hnd_Bs : (Bs.map Prod.snd).Nodup := pruned_flatten_map_snd_nodup k bs hnd_bs
+    have hnd_BBs : ((B ++ Bs).map Prod.snd).Nodup := by
+      rw [List.map_append]
+      refine List.nodup_append.mpr ⟨?_, hnd_Bs, ?_⟩
+      · exact ((List.take_sublist k _).map Prod.snd).nodup
+          (((stableSort_perm _ b).map Prod.snd).nodup_iff.mpr hnd_b)
+      · intro x hx y hy
+        obtain ⟨e₁, he₁, rfl⟩ := List.mem_map.mp hx
+        obtain ⟨e₂, he₂, rfl⟩ := List.mem_map.mp hy
+        exact hdisj e₁.2
+          (List.mem_map.mpr ⟨e₁, (stableSort_perm _ b).mem_iff.mp (List.mem_of_mem_take he₁), rfl⟩)
+          e₂.2 (List.mem_map.mpr ⟨e₂, hsub_Bs e₂ he₂, rfl⟩)
+    have hB_idem : (stableSort (rankedCmp cmp) B).take k = B := by
+      have hsB : B.Pairwise (fun x y => rankedCmp cmp x y ≠ .gt) :=
+        (stableSort_sorted hr b).sublist (List.take_sublist k _)
+      rw [stableSort, List.mergeSort_of_pairwise (hsB.imp bne_gt_iff.mpr), List.take_take, Nat.min_self]
+    rw [List.map_cons, List.flatten_cons, List.flatten_cons]
+    calc (stableSort (rankedCmp cmp) (B ++ Bs)).take k
+        = (stableSort (rankedCmp cmp) ((stableSort (rankedCmp cmp) B).take k
+            ++ (stableSort (rankedCmp cmp) Bs).take k)).take k :=
+            (take_stableSort_ranked_prune hc hnd_BBs k).symm
+      _ = (stableSort (rankedCmp cmp) (B ++ (stableSort (rankedCmp cmp) bs.flatten).take k)).take k := by
+            rw [hB_idem, ih]
+      _ = (stableSort (rankedCmp cmp) (b ++ bs.flatten)).take k := by
+            rw [← List.map_append] at hnd
+            exact take_stableSort_ranked_prune hc hnd k
+
+/-- **Hash-partitioned per-partition top-N with ordinal restoration (`merge_partition_top_n`).**
+Splitting an indexed input into any disjoint order-preserving buckets (such as hash partitions
+in `merge_partition`), pruning each bucket independently to its top `k`, restoring the global
+ordinal order on the `≤ P · k` surviving candidates, and taking the final top `k` produces
+exactly `topN cmp k xs`, including exact tie-break order. -/
+theorem topN_partition_prune {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat)
+    (xs : List α) (buckets : List (List (α × Nat)))
+    (hperm : buckets.flatten.Perm (xs.zipIdx 0))
+    (hmono : ∀ b ∈ buckets, b.Pairwise (fun x y => x.2 < y.2)) :
+    let pruned := (buckets.map (topN (fun x y => cmp x.1 y.1) k)).flatten
+    let restored := stableSort (fun x y => compare x.2 y.2) pruned
+    topN cmp k (restored.map Prod.fst) = topN cmp k xs := by
+  have hcf : Lawful (fun x y : α × Nat => cmp x.1 y.1) := hc.comap Prod.fst
+  have hcn : Lawful (fun x y : α × Nat => compare x.2 y.2) := Lawful.nat.comap Prod.snd
+  have hnd_zip : ((xs.zipIdx 0).map Prod.snd).Nodup := nodup_zipIdx_snd xs 0
+  have hnd_flat : (buckets.flatten.map Prod.snd).Nodup :=
+    (hperm.map Prod.snd).nodup_iff.mpr hnd_zip
+  have hpruned_eq : (buckets.map (topN (fun x y => cmp x.1 y.1) k)).flatten =
+      (buckets.map fun b => (stableSort (rankedCmp cmp) b).take k).flatten := by
+    congr 1
+    apply List.map_congr_left
+    intro b hb
+    rw [topN_eq_take hcf, stableSort_comap_fst_eq_ranked hc (hmono b hb)]
+  dsimp only
+  rw [hpruned_eq]
+  let P := (buckets.map fun b => (stableSort (rankedCmp cmp) b).take k).flatten
+  let Q := stableSort (fun x y => compare x.2 y.2) P
+  have hnd_P : (P.map Prod.snd).Nodup := pruned_flatten_map_snd_nodup k buckets hnd_flat
+  have hperm_QP : Q.Perm P := stableSort_perm _ P
+  have hnd_Q : (Q.map Prod.snd).Nodup := (hperm_QP.map Prod.snd).nodup_iff.mpr hnd_P
+  have hmono_Q : Q.Pairwise (fun a b => cmp a.1 b.1 = .eq → a.2 < b.2) := by
+    have hsQ := stableSort_sorted hcn P
+    refine (hsQ.and (List.pairwise_map.mp hnd_Q)).imp ?_
+    rintro a b ⟨hle, hne⟩ _
+    exact Nat.lt_of_le_of_ne (Nat.compare_ne_gt.mp hle) hne
+  change topN cmp k (Q.map Prod.fst) = topN cmp k xs
+  rw [topN_eq_take hc, topN_eq_take hc]
+  rw [← map_fst_stableSort_of_tie_monotone hc hnd_Q hmono_Q, ← List.map_take]
+  rw [stableSort_ranked_eq_of_perm hc hperm_QP hnd_Q]
+  rw [take_stableSort_ranked_prune_flatten hc k buckets hnd_flat]
+  rw [stableSort_ranked_eq_of_perm hc hperm hnd_flat]
+  rw [List.map_take, ← stableSort_eq_map_ranked hc xs]
+
 end Merge
 
 /-! ## Lazy admission (`BoundedTopN::try_push_lazy`) -/

@@ -1278,4 +1278,142 @@ theorem topN_partitioned_groupAcc {σ γ : Type} (ops : SumOps σ) (hl : ops.Law
       exact hlazy seg
     rw [hsegs, Sort.topN_flatten hcmp, ← List.map_flatten, restoreSegments_flatten]
 
+private theorem filter_not_append_filter_perm {α : Type} (p : α → Bool) :
+    ∀ (l : List α), (l.filter (fun x => !p x) ++ l.filter p).Perm l
+  | [] => by simp
+  | a :: as => by
+    simp only [List.filter_cons]
+    cases hpa : p a with
+    | false =>
+      simp only [Bool.not_false, ↓reduceIte, Bool.false_eq_true, List.cons_append]
+      exact (filter_not_append_filter_perm p as).cons a
+    | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      exact List.perm_middle.trans ((filter_not_append_filter_perm p as).cons a)
+
+/-- Partitioning a list into `n` hash buckets (`0..n-1`) by any `f` bounded by `n` yields a
+permutation of the original list. -/
+private theorem range_filter_flatten_perm {α : Type} (f : α → Nat) :
+    ∀ (n : Nat) (l : List α), (∀ x ∈ l, f x < n) →
+      ((List.range n).map fun p => l.filter fun x => f x == p).flatten.Perm l
+  | 0, [], _ => by simp
+  | 0, x :: _, h => absurd (h x List.mem_cons_self) (Nat.not_lt_zero _)
+  | n + 1, l, h => by
+    rw [List.range_succ, List.map_append, List.map_singleton, List.flatten_append,
+      List.flatten_singleton]
+    have hlt : ∀ x ∈ l.filter (fun x => !(f x == n)), f x < n := by
+      intro x hx
+      obtain ⟨hxm, hne⟩ := List.mem_filter.mp hx
+      have hle := h x hxm
+      have hne' : f x ≠ n := by simpa using hne
+      omega
+    have hfilt : ∀ p ∈ List.range n,
+        (l.filter fun x => !(f x == n)).filter (fun x => f x == p) =
+          l.filter (fun x => f x == p) := by
+      intro p hp
+      rw [List.filter_filter]
+      apply List.filter_congr
+      intro x _
+      have hp' : p < n := List.mem_range.mp hp
+      cases hfp : (f x == p) with
+      | false => simp
+      | true =>
+        have : f x = p := by simpa using hfp
+        have hne : (f x == n) = false := by
+          simp [this]; omega
+        simp [hne]
+    have hmap : ((List.range n).map fun p => l.filter fun x => f x == p) =
+        ((List.range n).map fun p => (l.filter fun x => !(f x == n)).filter fun x => f x == p) := by
+      apply List.map_congr_left
+      intro p hp
+      exact (hfilt p hp).symm
+    rw [hmap]
+    have ih := range_filter_flatten_perm f n (l.filter fun x => !(f x == n)) hlt
+    exact (ih.append_right _).trans (filter_not_append_filter_perm (fun x => f x == n) l)
+
+open Group in
+/-- **Per-partition fused top-N inside `merge_partition` (`merge_partition_top_n`).**
+Instead of materializing all merged owners across tasks and running `finish_segment`, each
+hash partition `p < numParts` merges its keys in `(task, group)` order (`partMerge`),
+immediately runs a bounded lazy top-N heap (`Sort.topNLazy`) on its `≤ n / numParts` merged
+groups while retaining each group's global first-occurrence ordinal, and drops the hash table
+and owners. Restoring global first-occurrence order across the `≤ numParts · k` partition
+survivors and running the final `Sort.topN` yields the exact sequential `GROUP BY ... ORDER BY
+... LIMIT k` result, including tie-break order. -/
+theorem topN_mergePartition_groupAcc {σ γ : Type} (ops : SumOps σ) (hl : ops.Lawful)
+    (kinds : List AggKind) (numParts : Nat) (part : List GKey → Nat)
+    (hpart : ∀ k, part k < numParts)
+    (emit : Group σ → γ) (cmp : γ → γ → Ordering) (hcmp : Sort.Lawful cmp) (k : Nat)
+    (chunks : List (List (List Value × List Value)))
+    (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
+    (Group.groupAcc ops kinds chunks.flatten).map (fun gs => Sort.topN cmp k (gs.map emit)) =
+      (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
+        let full := states.foldl (mergeGroups ops) []
+        let buckets := (List.range numParts).map fun p =>
+          (full.zipIdx 0).filter fun e => part e.1.key == p
+        let pruned := (buckets.map fun b =>
+          Sort.topNLazy (fun x y => cmp x.1 y.1) k (b.map fun e => (emit e.1, e.2))).flatten
+        let restored := Sort.stableSort (fun x y => compare x.2 y.2) pruned
+        Sort.topN cmp k (restored.map Prod.fst) := by
+  rw [groupAcc_chunks ops hl kinds chunks hargs]
+  rcases h : chunks.mapM (Group.groupAcc ops kinds) with e | states
+  · rfl
+  · simp only [Except.map]
+    congr 1
+    let full := states.foldl (mergeGroups ops) []
+    let xs := full.map emit
+    let ebuckets : List (List (γ × Nat)) :=
+      (List.range numParts).map fun p =>
+        ((full.zipIdx 0).filter fun e => part e.1.key == p).map fun e => (emit e.1, e.2)
+    have hcf : Sort.Lawful (fun x y : γ × Nat => cmp x.1 y.1) := hcmp.comap Prod.fst
+    have hlazy : ∀ b : List (γ × Nat),
+        Sort.topNLazy (fun x y => cmp x.1 y.1) k b = Sort.topN (fun x y => cmp x.1 y.1) k b :=
+      fun b => by rw [Sort.topNLazy_eq_take hcf, Sort.topN_eq_take hcf]
+    have hpruned_eq :
+        (((List.range numParts).map fun p =>
+            (full.zipIdx 0).filter fun e => part e.1.key == p).map fun b =>
+          Sort.topNLazy (fun x y => cmp x.1 y.1) k (b.map fun e => (emit e.1, e.2))).flatten =
+        (ebuckets.map (Sort.topN (fun x y => cmp x.1 y.1) k)).flatten := by
+      congr 1
+      rw [List.map_map, List.map_map]
+      apply List.map_congr_left
+      intro p _
+      exact hlazy _
+    have hzip_map : (full.zipIdx 0).map (fun e => (emit e.1, e.2)) = xs.zipIdx 0 := by
+      have hgen : ∀ (l : List (Group σ)) (n : Nat),
+          (l.zipIdx n).map (fun e => (emit e.1, e.2)) = (l.map emit).zipIdx n := by
+        intro l
+        induction l with
+        | nil => intro _; rfl
+        | cons g gs ih =>
+          intro n
+          simp [List.zipIdx_cons, ih]
+      exact hgen full 0
+    have hperm : ebuckets.flatten.Perm (xs.zipIdx 0) := by
+      have hraw : (((List.range numParts).map fun p =>
+          (full.zipIdx 0).filter fun e => part e.1.key == p).flatten).Perm (full.zipIdx 0) :=
+        range_filter_flatten_perm (fun e => part e.1.key) numParts (full.zipIdx 0)
+          (fun e _ => hpart e.1.key)
+      have hmap_flat : ebuckets.flatten =
+          (((List.range numParts).map fun p =>
+            (full.zipIdx 0).filter fun e => part e.1.key == p).flatten).map
+            (fun e => (emit e.1, e.2)) := by
+        simp only [ebuckets, List.map_flatten, List.map_map]
+        rfl
+      rw [hmap_flat, ← hzip_map]
+      exact hraw.map _
+    have hmono : ∀ b ∈ ebuckets, b.Pairwise (fun x y => x.2 < y.2) := by
+      intro b hb
+      obtain ⟨p, _, rfl⟩ := List.mem_map.mp hb
+      have hsub := (Sort.zipIdx_pairwise_snd_lt full 0).sublist
+        (List.filter_sublist (p := fun e => part e.1.key == p))
+      exact List.pairwise_map.mpr hsub
+    change Sort.topN cmp k xs =
+      Sort.topN cmp k ((Sort.stableSort (fun x y => compare x.2 y.2)
+        (((List.range numParts).map fun p =>
+            (full.zipIdx 0).filter fun e => part e.1.key == p).map fun b =>
+          Sort.topNLazy (fun x y => cmp x.1 y.1) k (b.map fun e => (emit e.1, e.2))).flatten).map Prod.fst)
+    rw [hpruned_eq]
+    exact (Sort.topN_partition_prune hcmp k xs ebuckets hperm hmono).symm
+
 end Logq

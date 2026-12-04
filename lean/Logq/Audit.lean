@@ -83,9 +83,10 @@ assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count
   SetOp.except_distinct_spec
 
--- Partitioned parallel merging and fused per-segment lazy top-N pruning.
+-- Partitioned parallel merging and fused per-segment / per-partition lazy top-N pruning.
 assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq
   Group.filter_mergeSpec Group.restore_foldl Group.restoreSegments_flatten topN_partitioned_groupAcc
+  topN_mergePartition_groupAcc
 
 -- The interpreter's float order is OrderedFloat<f32> (bit fields as in the IEEE module).
 assert_standard_axioms f32Exp_eq f32Frac_eq f32Sign_eq f32IsNaN_eq f32Mag_eq cmpKey_f32Scaled
@@ -108,6 +109,7 @@ assert_standard_axioms Sort.Lawful.desc Sort.Lawful.then Sort.Lawful.lex Sort.La
   Sort.stableSort_sorted Sort.stableSort_filter_tied Sort.stableSort_eq_map_ranked
   Sort.eq_of_perm_of_sorted Sort.map_fst_eq_stableSort Sort.popMax_unique Sort.topN_eq_take
   Sort.map_fst_stableSort_of_tie_monotone Sort.topN_merge Sort.topN_idem Sort.topN_flatten
+  Sort.topN_partition_prune
   Sort.rankedCmp_lt_iff_of_lt Sort.topNAcceptsLazy_eq Sort.topNLazy_eq_take Sort.bytesCmp_complement
   Sort.PrefixKey.Sound.desc Sort.phase2Cmp_eq Sort.prefixSort_eq_stableSort
   Sort.prefixSort_eq_directSort Sort.strategies_agree
