@@ -239,16 +239,30 @@ impl BatchScanOperator {
                     .iter()
                     .map(|&(start, end)| &self.field_offsets[start..end])
                     .collect();
-                let mut filter_columns = Vec::with_capacity(self.filter_field_indices.len());
-                let mut filter_names = Vec::with_capacity(self.filter_field_indices.len());
-                for &field_idx in &self.filter_field_indices {
-                    let datatype = self.schema.field_type(field_idx);
-                    filter_columns.push(parse_field_column(&lines, &line_fields, field_idx, &datatype));
-                    filter_names.push(self.schema.field_name(field_idx).to_string());
-                }
+                // The WHERE sees only the rows before the first unparseable one; an error
+                // it raises there is on an earlier row, so it wins over the Reader Error.
+                let (mut filter_columns, parse_failed) =
+                    Self::parse_typed_columns(&self.schema, &self.filter_field_indices, &lines, &line_fields);
+                let len = match parse_failed {
+                    Some(bad) => {
+                        self.done = true;
+                        (filter_columns, _) = Self::parse_typed_columns(
+                            &self.schema,
+                            &self.filter_field_indices,
+                            &lines[..bad],
+                            &line_fields[..bad],
+                        );
+                        bad
+                    }
+                    None => len,
+                };
                 let filter_batch = ColumnBatch {
                     columns: filter_columns,
-                    names: filter_names,
+                    names: self
+                        .filter_field_indices
+                        .iter()
+                        .map(|&field_idx| self.schema.field_name(field_idx).to_string())
+                        .collect(),
                     selection: SelectionVector::All,
                     len,
                 };
@@ -256,6 +270,9 @@ impl BatchScanOperator {
                 count += evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry)
                     .map_err(|failure| failure.error)?
                     .count_ones() as i128;
+                if parse_failed.is_some() {
+                    return Err(StreamError::Reader);
+                }
             }
             count
         };
@@ -270,6 +287,29 @@ impl BatchScanOperator {
         }
         let count = self.consume_count()?;
         self.count_batch(count)
+    }
+
+    /// Parse `indices` into typed columns over the given rows. `first_bad_row` is the
+    /// first row whose value some column fails on, with the row reader's acceptance.
+    /// The caller re-parses the rows before it so that every column holds exactly the
+    /// batch's rows, which the predicate kernels require.
+    fn parse_typed_columns(
+        schema: &LogSchema,
+        indices: &[usize],
+        lines: &[&[u8]],
+        line_fields: &[&[(usize, usize)]],
+    ) -> (Vec<TypedColumn>, Option<usize>) {
+        let mut columns = Vec::with_capacity(indices.len());
+        let mut first_bad: Option<usize> = None;
+        for &field_idx in indices {
+            let datatype = schema.field_type(field_idx);
+            let parsed = parse_field_column(lines, line_fields, field_idx, &datatype);
+            if let Some(bad) = parsed.first_bad_row {
+                first_bad = Some(first_bad.map_or(bad, |first| first.min(bad)));
+            }
+            columns.push(parsed.column);
+        }
+        (columns, first_bad)
     }
 
     fn count_batch(&self, count: i128) -> StreamResult<Option<ColumnBatch>> {
@@ -322,27 +362,41 @@ impl BatchStream for BatchScanOperator {
             if let Some((ref formula, ref variables, ref registry)) = self.pushed_predicate {
                 // === Two-phase scan ===
 
-                // Phase 1: Parse only filter fields, evaluate predicate
-                let mut filter_columns = Vec::with_capacity(self.filter_field_indices.len());
-                let mut filter_names = Vec::with_capacity(self.filter_field_indices.len());
-                for &field_idx in &self.filter_field_indices {
-                    let datatype = self.schema.field_type(field_idx);
-                    let col = parse_field_column(&lines, &line_fields, field_idx, &datatype);
-                    filter_columns.push(col);
-                    filter_names.push(self.schema.field_name(field_idx).to_string());
-                }
+                // Phase 1: Parse only filter fields, evaluate predicate. An unparseable
+                // value ends the scan at its row, as the row reader fails that line; the
+                // rows before it are a batch of their own.
+                let (mut filter_columns, parse_failed) =
+                    Self::parse_typed_columns(&self.schema, &self.filter_field_indices, &lines, &line_fields);
+                let len = match parse_failed {
+                    Some(bad) => {
+                        self.done = true;
+                        (filter_columns, _) = Self::parse_typed_columns(
+                            &self.schema,
+                            &self.filter_field_indices,
+                            &lines[..bad],
+                            &line_fields[..bad],
+                        );
+                        bad
+                    }
+                    None => len,
+                };
 
                 let filter_batch = ColumnBatch {
                     columns: filter_columns,
-                    names: filter_names,
+                    names: self
+                        .filter_field_indices
+                        .iter()
+                        .map(|&field_idx| self.schema.field_name(field_idx).to_string())
+                        .collect(),
                     selection: SelectionVector::All,
                     len,
                 };
 
-                // A failing row ends the scan: the rows before it that pass come first.
+                // A failing row ends the scan: the rows before it that pass come first. A
+                // WHERE error is on a row before the unparseable one, so it wins.
                 let (bitmap, failed) =
                     match evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry) {
-                        Ok(bitmap) => (bitmap, None),
+                        Ok(bitmap) => (bitmap, parse_failed.map(|_| StreamError::Reader)),
                         Err(failure) => {
                             self.done = true;
                             (failure.passed, Some(failure.error))
@@ -358,7 +412,7 @@ impl BatchStream for BatchScanOperator {
                 }
 
                 // Phase 2: Parse remaining projected fields with selection
-                let selection = SelectionVector::Bitmap(bitmap);
+                let mut selection = SelectionVector::Bitmap(bitmap);
 
                 // Decompose the filter batch to reclaim its columns
                 let ColumnBatch {
@@ -370,20 +424,46 @@ impl BatchStream for BatchScanOperator {
 
                 let mut columns = Vec::with_capacity(self.projected_fields.len());
                 let mut names = Vec::with_capacity(self.projected_fields.len());
+                let mut phase2_failed: Option<usize> = None;
                 for &field_idx in &self.projected_fields {
                     // Check if this field was already parsed in Phase 1
                     let reuse_pos = self.filter_field_indices.iter().position(|&fi| fi == field_idx);
                     if let Some(pos) = reuse_pos {
-                        // Reuse the column from Phase 1
+                        // Reuse the column from Phase 1; its rows before `len` parsed.
                         columns.push(filter_col_map[pos].take().unwrap());
                     } else {
                         // Parse with selection (skip inactive rows)
                         let datatype = self.schema.field_type(field_idx);
-                        let col = parse_field_column_selected(&lines, &line_fields, field_idx, &datatype, &selection);
-                        columns.push(col);
+                        let parsed = parse_field_column_selected(
+                            &lines[..len],
+                            &line_fields[..len],
+                            field_idx,
+                            &datatype,
+                            &selection,
+                        );
+                        if let Some(bad) = parsed.first_bad_row {
+                            phase2_failed = Some(phase2_failed.map_or(bad, |first| first.min(bad)));
+                        }
+                        columns.push(parsed.column);
                     }
                     names.push(self.schema.field_name(field_idx).to_string());
                 }
+
+                // An unparseable projected value of a matching row is on a row before the
+                // failing one above (matching rows precede it), so its error comes first:
+                // the matching rows before it, then its line's Reader Error.
+                let failed = match phase2_failed {
+                    Some(bad) => {
+                        self.done = true;
+                        let mut active = selection.to_bitmap(len);
+                        for row in bad..len {
+                            active.unset(row);
+                        }
+                        selection = SelectionVector::Bitmap(active);
+                        Some(StreamError::Reader)
+                    }
+                    None => failed,
+                };
 
                 let batch = ColumnBatch {
                     columns,
@@ -397,21 +477,38 @@ impl BatchStream for BatchScanOperator {
                 };
             } else {
                 // === Single-phase scan (no predicate) ===
-                let mut columns = Vec::with_capacity(self.projected_fields.len());
-                let mut names = Vec::with_capacity(self.projected_fields.len());
-                for &field_idx in &self.projected_fields {
-                    let datatype = self.schema.field_type(field_idx);
-                    let col = parse_field_column(&lines, &line_fields, field_idx, &datatype);
-                    columns.push(col);
-                    names.push(self.schema.field_name(field_idx).to_string());
-                }
+                // The rows before the first unparseable value, as the row reader returns
+                // them before failing that line.
+                let (mut columns, parse_failed) =
+                    Self::parse_typed_columns(&self.schema, &self.projected_fields, &lines, &line_fields);
+                let len = match parse_failed {
+                    Some(bad) => {
+                        self.done = true;
+                        (columns, _) = Self::parse_typed_columns(
+                            &self.schema,
+                            &self.projected_fields,
+                            &lines[..bad],
+                            &line_fields[..bad],
+                        );
+                        bad
+                    }
+                    None => len,
+                };
 
-                return Ok(Some(ColumnBatch {
+                let batch = ColumnBatch {
                     columns,
-                    names,
+                    names: self
+                        .projected_fields
+                        .iter()
+                        .map(|&field_idx| self.schema.field_name(field_idx).to_string())
+                        .collect(),
                     selection: SelectionVector::All,
                     len,
-                }));
+                };
+                return match parse_failed {
+                    Some(_) => self.failed.defer(batch, StreamError::Reader),
+                    None => Ok(Some(batch)),
+                };
             }
         }
     }
