@@ -15,7 +15,7 @@ are connected. The short version:
   testing: the model is compiled into a reference interpreter, and on random tables and
   queries the row, batch and parallel pipelines of the logq CLI must all return the model's
   answer, including when the answer is an error.
-* Building the model and running the differential test found **twelve defects** in logq
+* Building the model and running the differential test found **fifteen defects** in logq
   (section 6). All are fixed, each with a regression test that names the theorem it checks
   where the defect is in modelled semantics.
 
@@ -68,17 +68,18 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Truth`](../lean/Logq/Truth.lean) | `Option<bool>` truth values, AND/OR/NOT | `Formula::evaluate_impl` (`src/execution/types.rs`) |
 | [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
 | [`Value`](../lean/Logq/Value.lean) | Int, Float (f32 bits), Bool, String, NULL, MISSING; equality; comparison; the ORDER BY order; arithmetic | `Value` (`src/common/types.rs`), `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
-| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators and their merge; grouping | `AccumulatorState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/batch_groupby.rs`) |
-| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition | `PartialAggregateState::merge`, `PartialAggregateState::finish_merged`, `ParallelAggregateStream` (`src/execution/parallel.rs`) |
+| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types.rs`, `src/execution/batch_groupby.rs`) |
+| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, and fused lazy top-N | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `MorselAggregateStream` |
 | [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
-| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure left-filter pushdown | `HashJoinTable`, `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
+| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample) | `HashJoinTable`, `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution and multiset multiplicities | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
-| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
+| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE decoding | `OrderedFloat<f32>` as used by `Value` equality and `compare_ref` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
-| [`Query`](../lean/Logq/Query.lean) | The reference interpreter | the planner and operators, for the fragment of section 5 |
+| [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter | the planner and operators, for the single-table fragment of section 5 |
+| [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (`INNER`/`LEFT`/`RIGHT` joins and set operations over `Logq.Join` and `Logq.SetOp`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator` |
 
 Floats are modelled by their bit patterns. Everything that decides a result through an
 *order* — comparisons, sorting, grouping, MIN/MAX — is defined in pure Lean on those bits and
@@ -90,7 +91,7 @@ Rust uses; the theorems never depend on the values of float arithmetic.
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 188 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 207 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -113,9 +114,10 @@ Statements are summarised; the exact forms are in the files named, and
   of `AND FALSE` or `OR TRUE` (`fold_hides_error`) — see section 7.
 * `evalCond_eq_eval`, `whereTruth_of_ok`: the reference interpreter's WHERE is literally
   folding followed by this row evaluator, so the theorems above apply to it.
-* `Form.eval_and_swap_of_errorFree`: when both conjuncts satisfy `Form.ErrorFree` (no
-  leaf can fail), `p AND q` and `q AND p` evaluate identically on every row, justifying
-  safe reordering and predicate pushdown for statically error-free predicates.
+* `Form.eval_and_swap_of_errorFree`, `Form.eval_and_split_of_errorFree`: when both conjuncts
+  satisfy `Form.ErrorFree` (no leaf can fail), `p AND q` and `q AND p` evaluate identically on
+  every row and `passes (eval (and p q))` splits cleanly into `passes (eval p) ∧ passes (eval q)`,
+  justifying safe reordering and predicate pushdown for statically error-free predicates.
 
 ### Values and comparison
 
@@ -191,29 +193,31 @@ lengths).
 
 ### Aggregation
 
-* `foldAcc_append`: for COUNT(*), COUNT, SUM and AVG over an associative addition with a zero,
-  accumulating `xs ++ ys` equals merging the state of `xs` with the state of `ys`, and fails
-  with the same error.
+* `foldAcc_append`: for all eight modelled aggregates — COUNT(*), COUNT, SUM, AVG (over an
+  associative addition with a zero), family-partitioned MIN/MAX, FIRST, and LAST — accumulating
+  `xs ++ ys` equals merging the state of `xs` with the state of `ys`, and fails with the same
+  error.
+* `ExtremumState.wf_step`, `wf_merge`, `merge_step`, `finalize_fold_eq_seq`: storing the first
+  observed `ValueFamily` alongside one extremum slot per comparable family (`lessThan_min_assoc`,
+  `lessThan_max_assoc`) makes parallel `MIN`/`MAX` exact on arbitrarily heterogeneous streams,
+  contrasting naive 1-slot merging (`minMerge_not_sequential`).
 * `groupAcc_append`, `groupAcc_chunks`, `groupAcc_chunks_cons`: the same for whole grouping
-  states. For any split of the input into consecutive chunks, merging the workers' states in
-  task order — starting from the first chunk's state, as `ParallelAggregateStream` does —
-  gives the sequential grouping: the same groups, representative key values, accumulators,
-  order of first occurrence and error. This is the correctness argument of parallel GROUP BY.
+  states across all eight aggregates. For any split of the input into consecutive chunks,
+  merging the workers' states in task order gives the sequential grouping: the same groups,
+  representative key values, accumulators, order of first occurrence and error.
 * `groupAcc_chunks_partitioned`: the same for the partitioned merge that the consumer uses for
-  many groups. Keys are assigned to partitions by any function of the key; each partition
-  merges its groups of every chunk state in task order (`partMerge_eq`: the task-order merge
-  restricted to the partition); then the chunk states are walked in task order, emitting each
-  group whose key occurs in no earlier chunk as its partition merged it (`restore_partMerge`).
+  many groups (`partMerge_eq`, `restore_partMerge`), plus `topN_partitioned_groupAcc` and
+  `topN_mergePartition_groupAcc` (via `Sort.topN_partition_prune`), proving that fusing lazy
+  bounded top-N directly into partitioned GROUP BY finalization returns the exact sequential
+  `GROUP BY … ORDER BY … LIMIT k` result including duplicate-key tie-break order.
 * NULL/MISSING policies: COUNT(*) counts rows (`foldAcc_countStar`); COUNT counts arguments that
   are neither NULL nor MISSING (`foldAcc_count`); SUM of only NULL/MISSING stays empty, i.e.
-  NULL (`foldAcc_sum_absent`); MIN, MAX, SUM, AVG ignore NULL and MISSING (`step_absent`).
+  NULL (`foldAcc_sum_absent`); MIN, MAX, SUM, AVG ignore NULL and MISSING (`step_absent`),
+  while FIRST and LAST skip only MISSING and retain NULL.
 * `dedup_eq_groupAcc`, `dedup_chunks`: DISTINCT (`dedup`, the first occurrence of every
   distinct row) is the representatives of grouping by the whole row with no aggregates, so
   merging the chunk groupings of any split in task order is DISTINCT of the whole input, with
-  the same rows in the same order. This is the correctness argument of parallel DISTINCT; the
-  hypotheses of `groupAcc_chunks` hold trivially without aggregates.
-* `minMerge_not_sequential`: MIN over values of incomparable types cannot be merged this way;
-  logq accordingly plans worker-local aggregation only for COUNT, SUM and AVG.
+  the same rows in the same order.
 * `gkey_eq_iff`: two values fall into the same group exactly when Rust's `Value` equality says
   they are equal (`OrderedFloat` for floats; an Int never equals a Float).
 
@@ -229,8 +233,11 @@ lengths).
 * `Join.probeRow_absent_inner`, `Join.probeRow_absent_left`, `Join.hashJoin_inner_empty_right`:
   NULL/MISSING join keys never match (`INNER` drops, `LEFT` emits right-padded row); an
   empty right input short-circuits `INNER` join to empty.
-* `Join.join_push_left_filter_pure`: pushing a pure left-only predicate below `INNER` or
-  `LEFT` join yields the exact same row sequence (`push_filters_below_joins`).
+* `Join.join_push_left_filter_pure`, `Join.join_push_left_filter_left_pure`,
+  `Join.join_push_right_filter_pure`, and `Join.join_push_right_filter_left_unsound`: pushing a
+  pure left-only predicate below `INNER` or `LEFT` join, or a pure right-only predicate below
+  `INNER` join, yields the exact same row sequence (`push_filters_below_joins`), whereas pushing
+  a right-only predicate below `LEFT` join is proved unsound by counterexample.
 * `SetOp.unionAll_chunks`, `SetOp.intersect_batch_chunks`, `SetOp.except_batch_chunks`:
   chunked batch execution of `UNION ALL`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` matches
   row-by-row semantics; `intersect_all_count` (`min`), `intersect_distinct_count` (0 or 1),
@@ -245,24 +252,24 @@ lengths).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 188 headline theorems depends on anything other than Lean's three standard
+build if any of the 207 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
 ```text
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- three-valued logic
-info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- predicate evaluation & safe reordering
-info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- values
-info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- aggregation
+info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- predicate evaluation & safe reordering
+info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- values & within-family extrema associativity
+info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- aggregation & family-partitioned MIN/MAX, FIRST/LAST
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
 info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
-info: Logq/Audit.lean:  8 theorems checked: standard axioms only    -- hash join & morsel probing
+info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- batch set operations
-info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- partitioned parallel merging
+info: Logq/Audit.lean:  8 theorems checked: standard axioms only    -- partitioned parallel merging & fused top-N
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- float order of the interpreter
 info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- interpreter
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
-info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- sorting and top-N
+info: Logq/Audit.lean: 29 theorems checked: standard axioms only    -- sorting, top-N & hash-partitioned top-N
 info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- IEEE-754
 ```
@@ -285,15 +292,22 @@ boundary integers (16777216, 16777217, `i32::MIN`, `i32::MAX`), dyadic and decim
 `-0.0`, strings with line breaks, `%`, `_`, quotes, backslashes, accents and CJK characters,
 Booleans, NULL, MISSING, and fields of the wrong type.
 
-**Queries** are scans (projection, WHERE, DISTINCT, ORDER BY, LIMIT) and aggregations (global
-or grouped by one or two keys, COUNT(*)/COUNT/SUM/AVG/MIN/MAX of columns or arithmetic,
-WHERE, ORDER BY, LIMIT). Expressions include arithmetic with overflow and division by zero,
-CASE, COALESCE, NULLIF, CAST; predicates include all six comparisons between any two types,
-AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, [NOT] BETWEEN, truthiness and
-constants. The operands of IS, LIKE, IN and BETWEEN, LIKE patterns, IN items and BETWEEN
-bounds may be arithmetic or other expressions, and a comparison's left operand may be another
-comparison or predicate. String literals are randomly single- or double-quoted, with that
-quote character written twice inside.
+**Queries** cover both single-table and multi-table SQL:
+* Single-table queries: scans (projection, WHERE, DISTINCT, ORDER BY, LIMIT) and aggregations
+  (global or grouped by one or two keys, COUNT(*)/COUNT/SUM/AVG/MIN/MAX/FIRST/LAST of columns or
+  arithmetic, WHERE, ORDER BY, LIMIT).
+* Multi-table queries (`logq_agrees_with_the_lean_model_on_joins_and_set_operations`, evaluated
+  by `Logq.MultiQuery`): `INNER`, `LEFT`, and `RIGHT` equi-joins (1–2 keys, optional `ON`
+  residual predicates, post-join `WHERE` mixing pure single-side pushable conjuncts and impure
+  cross-side predicates, scan/DISTINCT/GROUP BY with all 8 aggregates, ORDER BY, LIMIT) and all
+  six set operations (`UNION ALL`, `UNION`, `INTERSECT`, `INTERSECT ALL`, `EXCEPT`, `EXCEPT ALL`)
+  over pairs of randomly sharded heterogeneous tables.
+Expressions include arithmetic with overflow and division by zero, CASE, COALESCE, NULLIF, CAST;
+predicates include all six comparisons between any two types, AND/OR/NOT, IS [NOT] NULL/MISSING,
+[NOT] LIKE, [NOT] IN, [NOT] BETWEEN, truthiness and constants. The operands of IS, LIKE, IN and
+BETWEEN, LIKE patterns, IN items and BETWEEN bounds may be arithmetic or other expressions, and a
+comparison's left operand may be another comparison or predicate. String literals are randomly
+single- or double-quoted, with that quote character written twice inside.
 
 **Printing**: the model receives each query as an explicit tree, while the SQL text carries
 only the parentheses the grammar requires (plus an occasional redundant pair). So the test also
@@ -422,7 +436,21 @@ that runs on all three pipelines and names the theorem it checks.
     `select sent_bytes from it where sent_bytes * 100000 > 0 limit 1` over an ELB file used to
     fail on its second row although the first one matches.
 
-Findings 4–13 came from the differential test: its first version worked around 10 and 12 with
+14. **Qualified `INNER JOIN` columns leaked left values when the right cell was `MISSING`.**
+    Found by the multi-table differential test (`MultiQuery.lean`): `BatchHashJoinOperator`
+    attached `left_bare_fallback` directly to `ColumnScope::Both` slots on `INNER JOIN` and
+    residual schemas, so whenever a column existed on both tables and was `MISSING` on the right
+    side, qualified `right.col` silently returned `left.col`. Fixed by emitting a dedicated
+    `QualifiedOnly` slot without fallback alongside an optional `BareOnly` slot
+    (`inner_join_missing_right_column_does_not_leak_left_value`).
+15. **Row-pipeline `HashJoinStream` let a colliding right field overwrite the left table alias.**
+    Found by the multi-table differential test (`MultiQuery.lean`): in `a RIGHT JOIN b` (lowered
+    as `b LEFT JOIN a`) where table `a` had a bare JSON field named `"b"`, `left.merge(right)`
+    and `left.merge(&null_right)` replaced table `b`'s alias object with `a`'s field (or `NULL`),
+    turning every qualified `b.*` lookup into `MISSING`. Fixed by restoring left alias scope
+    objects after merging (`join_left_alias_survives_colliding_right_field_name`).
+
+Findings 4–15 came from the differential test: its first version worked around 10 and 12 with
 parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
 from writing the model and its proofs. The proof work also confirmed several things the code
 does right, for example that the prefix sort's bit tricks are exact (`compare_encodeKey`), that
@@ -482,12 +510,9 @@ deliberate or need a product decision:
   generated query is parsed by the real parser, and printed with minimal parentheses, so the
   grouping of operators is checked against the model's explicit trees) but not modelled;
   neither is planning.
-* **Language outside the differential fragment**: joins and set operations are modelled and
-  proved in `Join.lean` and `SetOp.lean` (and pinned by row-oracle integration tests in
-  `tests/join_execution.rs` and `tests/setop_execution.rs`), though not yet generated by
-  `tests/lean_differential.rs`; subqueries, GROUP AS, percentiles, approximate aggregates,
-  DateTime/Host/HttpRequest values, object and array paths, and the function library beyond
-  arithmetic and CAST remain outside the Lean model.
+* **Language outside the differential fragment**: subqueries, non-equi/cross joins, HAVING,
+  GROUP AS, percentiles, approximate aggregates, DateTime/Host/HttpRequest values, object and
+  array paths, and the function library beyond arithmetic and CAST remain outside the Lean model.
 * **Input formats**: JSON validation and selective parsing, ELB/ALB/S3/Squid/CLF/regex
   readers, gzip decoding.
 * **Resource behaviour**: the `--max-memory` accounting, worker queues, cancellation and

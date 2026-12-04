@@ -95,9 +95,10 @@ after logical planning:
 1. **Error-free join predicate pushdown** (`push_filters_below_joins`): pushes
    single-side conjuncts below `INNER` joins (left or right) and `LEFT` joins
    (left side only) when every conjunct and any join residual predicate is statically
-   error-free (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`
-   and `join_push_left_filter_pure` in `lean/`). Error-raising conjuncts stay in
-   written order above the join.
+   error-free (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`,
+   `join_push_left_filter_pure`, `join_push_left_filter_left_pure`,
+   `join_push_right_filter_pure`, and `join_push_right_filter_left_unsound` in `lean/`).
+   Error-raising conjuncts stay in written order above the join.
 2. **GroupBy projection deduplication** (`dedup_groupby_map_projections`): collapses
    identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
    so each referenced column is materialized once.

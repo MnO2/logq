@@ -1,5 +1,30 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Formal verification & performance in lockstep: parallel MIN/MAX/FIRST/LAST, fused Top-N GroupBy, and multi-table Lean differential testing (2026-12-04)
+
+### Verification
+
+- **Family-partitioned parallel `MIN`/`MAX`, `FIRST`/`LAST`, and fused Top-N proofs (`lean/Logq/Value.lean`, `Aggregate.lean`, `GroupMerge.lean`, `Sort.lean`, `Join.lean`, `Formula.lean`)**:
+  - Formalize `ValueFamily` (`num | str | bool`) and prove within-family left-biased associativity of `MIN`/`MAX` (`lessThan_min_assoc`, `lessThan_max_assoc`), including mixed `Int`/`Float` ties, `-0.0`/`0.0`, and `NaN`.
+  - Introduce `ExtremumState` (tracking the first observed family and per-family extrema) and prove `ExtremumState.wf_step`, `wf_merge`, `merge_step`, and `finalize_fold_eq_seq`: finalizing merged family-partitioned partial states equals sequential `MIN`/`MAX` on every heterogeneous stream (contrasting naive 1-slot merge `minMerge_not_sequential`).
+  - Add `AggKind.first`/`last` (skipping `MISSING` while retaining `NULL`, matching Rust `AccumulatorState`) and remove the `k ≠ .min ∧ k ≠ .max` restriction from `Acc.foldAcc_append`, `groupAcc_append`, `groupAcc_chunks`, `groupAcc_chunks_cons`, and `groupAcc_chunks_partitioned` — now proved for all 8 modelled aggregates.
+  - Prove fused partitioned GroupBy + lazy per-segment Top-N (`topN_partitioned_groupAcc`) and hash-partitioned per-partition Top-N with ordinal restoration (`Sort.topN_partition_prune`, `topN_mergePartition_groupAcc`) preserve exact `ORDER BY … LIMIT k` results including tie-break order.
+  - Prove `Form.eval_and_split_of_errorFree`, `Join.join_push_left_filter_left_pure`, `Join.join_push_right_filter_pure`, and counterexample `Join.join_push_right_filter_left_unsound` (right filter pushdown below `LEFT JOIN` is unsound).
+  - `lean/Logq/Audit.lean` now audits **207** headline theorems (up from 188) using only Lean's standard axioms.
+- **Multi-table reference interpreter & differential testing (`lean/Logq/MultiQuery.lean`, `lean/Main.lean`, `tests/lean_differential.rs`)**:
+  - Extend `logq-model` with named multi-table inputs (`(table NAME)`), `INNER`/`LEFT`/`RIGHT` joins over `Logq.Join`, and all 6 set operations (`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`) over `Logq.SetOp`, plus `FIRST`/`LAST` aggregates.
+  - Extend `tests/lean_differential.rs` with `FIRST`/`LAST` in single-table queries and a new `logq_agrees_with_the_lean_model_on_joins_and_set_operations` suite (400 table pairs × 12 join/setop queries × 3 pipelines = 14,400 multi-table runs alongside 400 × 20 single-table runs; **0 divergences**).
+
+### Performance
+
+- **Parallel family-partitioned `MIN`/`MAX` and `FIRST`/`LAST` (`src/execution/types.rs`, `src/execution/batch_groupby.rs`)**: replace `AccumulatorState::Min`/`Max`'s single `Option<Value>` with `ExtremumState` (`Empty | Single(Value) | Multi(Box<FamilyExtremum>)`), keeping `size_of::<AccumulatorState>() <= 40` inline with zero heap allocation on homogeneous inputs and enabling `Min`/`Max`/`First`/`Last` in `BatchGroupByOperator::supports_parallel` with typed `Int32`/`Float32` ungrouped fast paths and accurate `--max-memory` reservation accounting on merges. On 1 GB JSONL (`core_multi_agg_region`: `COUNT(*), SUM(bytes), AVG(latency), MIN(latency), MAX(latency) GROUP BY region`), median wall time drops from **247.2 ms → 140.0 ms** (**1.77× faster**, beating DuckDB 2.0.1's 162.9 ms at **0.86×**).
+- **Fused zero-allocation borrowed-key Top-N in partitioned GroupBy (`src/execution/prefix_sort.rs`, `src/execution/types.rs`, `src/execution/batch_groupby.rs`, `src/execution/pipeline/sinks.rs`, `src/execution/parallel.rs`)**: add `BoundedTopN::try_push_lazy_with` (caching `heap[0]` sort-key values) and fuse lazy Top-N directly into `PartialAggregateState::finish_segment_top_n` and `finish_top_n`, comparing borrowed encoded key slices and unfinalized accumulator states with zero heap allocations on rejected rows while still validating `COUNT` cardinality overflow on every group. Also defer `stored_key` lookup inside `merge_partition` until a 32-bit hash match (avoiding random `key_ends` cache misses on unique keys) and add an ASCII fast path in `encode_string`. On 1 GB JSONL (`core_unique_topn`: 4.68M unique `request_id` groups, `ORDER BY n DESC, request_id ASC LIMIT 5`), median wall time drops from **222.6 ms → 178.8 ms** (**1.24× faster**, beating DuckDB 2.0.1's 188.1 ms at **0.95×**).
+
+### Fixed
+
+- **Qualified `INNER JOIN` columns no longer inherit left values when right cells are `MISSING` (`src/execution/batch_hash_join.rs`)**: caught by the new multi-table Lean differential test. On `INNER JOIN` and residual evaluation schemas, when a right-side `ColumnScope::Both` column shared a name with a left-side column, `left_bare_fallback` was attached directly to the shared slot, causing qualified `right.col` to silently read `left.col` when absent in `right`. Now emits a separate `QualifiedOnly` slot without fallback and a `BareOnly` slot with fallback only when needed (regression test `inner_join_missing_right_column_does_not_leak_left_value` in `tests/verified_semantics.rs`).
+- **Row-pipeline `HashJoinStream` preserves left table alias scopes across colliding right-side field names (`src/execution/stream.rs`)**: caught by the new multi-table Lean differential test. When the right input (or its `LEFT JOIN` NULL-padded record) contained a bare JSON field matching the left table's alias (e.g. `a RIGHT JOIN b` where table `a` has field `"b"`), `left.merge(right)` overwrote the left table's alias object. Now restores left alias scope objects in `merge_records` and `residual_variables` (regression test `join_left_alias_survives_colliding_right_field_name` in `tests/verified_semantics.rs`).
+
 ## Unreleased — Morsel-driven pipeline, parallel batch hash join, and batch set operations (2026-12-03)
 
 ### Verification
