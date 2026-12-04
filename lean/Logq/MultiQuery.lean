@@ -119,7 +119,9 @@ def aggJoinList (probeOne : Row → Except EvalError (List Row))
       let kvals := keys.map r.get
       let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
       Group.insertRow f64Ops kinds gs' (kvals, args)
-  return groups.map fun g => g.rep ++ g.accs.map finalize
+  groups.mapM fun g => do
+    let vals ← g.accs.mapM finalize
+    return g.rep ++ vals
 
 /-- Execute a `JOIN` query using `Logq.Join.buildTable` and `Logq.Join.probeRow` / `hashJoin`.
 `RIGHT JOIN` is lowered by swapping probe and build sides as a `LEFT JOIN`, matching

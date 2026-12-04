@@ -520,7 +520,9 @@ theorem join_push_right_filter_left_unsound :
         .left left (right.filter pred) = .ok [(.int 1, none)] ∧
       (joinSpec (fun l => [l]) (fun r => [r.1]) (fun l r => (l, some r.2)) (fun l => (l, none)) res
         .left left right).map (List.filter predOut) = .ok [] := by
-  constructor <;> rfl
+  constructor <;>
+    simp [joinSpec, joinRows, joinRowSpec, finishRow, probeCandidates, keysMatch, hasAbsent,
+      joinKey, isAbsent, Truth.passes, List.filter, Except.map]
 
 end HashJoin
 

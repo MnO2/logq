@@ -87,7 +87,7 @@ theorem kindOf_step {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') :
     simp only [step] at h
     split at h
     · cases h; rfl
-    · split at h <;> cases h; rfl
+    · split at h <;> cases h <;> rfl
   | avg s n =>
     simp only [step] at h
     split at h

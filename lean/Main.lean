@@ -22,7 +22,7 @@ One table, then any number of queries, one per line:
 (query QUERY)
 ```
 
-Values: `(i N)` Int, `(f HEX8)` Float (f32 bit pattern), `(b 0|1)`, `(s HEX…)` String (UTF-8
+Values: `(i N)` Int64, `(f HEX16)` Float64 (f64 bit pattern), `(b 0|1)`, `(s HEX…)` String (UTF-8
 bytes in hex; `(s)` is the empty string), `null`, `missing`.
 
 Expressions: `(col NAME)`, `(lit VALUE)`, `(+ E E)`, `(- E E)`, `(* E E)`, `(/ E E)`,
@@ -138,8 +138,8 @@ def parseValue : SExp → Except String Value
   | .list [.atom "i", .atom n] => (.int ·) <$> parseInt n
   | .list [.atom "f", .atom h] => do
     let n ← parseHexNat h
-    unless n < 2 ^ 32 do throw s!"not an f32 bit pattern: '{h}'"
-    return .float (UInt32.ofNat n)
+    unless n < 2 ^ 64 do throw s!"not an f64 bit pattern: '{h}'"
+    return .float (UInt64.ofNat n)
   | .list [.atom "b", .atom b] => (.bool ·) <$> parseBool01 b
   | .list [.atom "s"] => .ok (.str "")
   | .list [.atom "s", .atom h] => do
@@ -291,13 +291,13 @@ def hexByte (b : UInt8) : String :=
   let digits := Nat.toDigits 16 b.toNat
   String.ofList (List.replicate (2 - digits.length) '0' ++ digits)
 
-def hex8 (x : UInt32) : String :=
+def hex16 (x : UInt64) : String :=
   let digits := Nat.toDigits 16 x.toNat
-  String.ofList (List.replicate (8 - digits.length) '0' ++ digits)
+  String.ofList (List.replicate (16 - digits.length) '0' ++ digits)
 
 def showValue : Value → String
   | .int i => s!"(i {i})"
-  | .float b => s!"(f {hex8 b})"
+  | .float b => s!"(f {hex16 b})"
   | .bool b => s!"(b {if b then 1 else 0})"
   | .str s => if s.isEmpty then "(s)" else s!"(s {String.join (s.toUTF8.toList.map hexByte)})"
   | .null => "null"

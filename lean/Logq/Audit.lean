@@ -51,16 +51,18 @@ assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.fil
   Form.fold_hides_error Form.evalB_spec Form.evalB_yes Form.eval_and_swap_of_errorFree
   Form.eval_and_split_of_errorFree
 
--- Values: exact comparison, the ORDER BY order, arithmetic, family-local extremum associativity.
-assert_standard_axioms cmpKey_swap cmpKey_le_trans cmpKey_lt_trans compareRel_lt_trans
-  compareRel_eq_sortCmp compareOld_not_transitive compareRel_absent compareRel_eq_ok
+-- Values: exact Int64/Float64 comparison, unified numeric equality, ORDER BY order, O(1) Rust helpers.
+assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNumKey_lt_trans
+  eqv_iff_sortCmp_eq compareRel_lt_trans compareRel_eq_sortCmp compareOld_not_transitive
+  compareRel_absent compareRel_eq_ok f64TruncToCheckedI64_inI64 f64ToExactI64_iff cmpI64F64_eq
   arith_missing arith_int_add arith_div_zero arith_div_overflow
-  strCmp_swap strCmp_le_trans strCmp_lt_trans lessThan_min_assoc lessThan_max_assoc
+  strCmp_swap strCmp_le_trans strCmp_lt_trans strCmp_eq_iff lessThan_min_assoc lessThan_max_assoc
 
--- Aggregation and merging of partial states (including family-partitioned MIN/MAX, FIRST/LAST).
-assert_standard_axioms intOps_lawful Acc.merge_step Acc.merge_step_error Acc.foldAcc_from
+-- Aggregation and merging of partial states (including exact integer-only SUM, family-partitioned MIN/MAX, FIRST/LAST).
+assert_standard_axioms intOps_lawful SumState.combine_empty SumState.combine_addInt
+  SumState.combine_addF64 Acc.merge_step Acc.merge_step_error Acc.foldAcc_from
   Acc.foldAcc_append Acc.step_absent Acc.foldAcc_countStar Acc.foldAcc_count Acc.foldAcc_sum_absent
-  Acc.foldAcc_min_finalize Acc.foldAcc_max_finalize
+  Acc.foldAcc_sum_intOnly_append Acc.foldAcc_min_finalize Acc.foldAcc_max_finalize
   ExtremumState.wf_step ExtremumState.wf_merge ExtremumState.merge_step
   ExtremumState.finalize_fold_eq_seq minMerge_not_sequential gkey_eq_iff
 
@@ -88,9 +90,11 @@ assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group
   Group.filter_mergeSpec Group.restore_foldl Group.restoreSegments_flatten topN_partitioned_groupAcc
   topN_mergePartition_groupAcc
 
--- The interpreter's float order is OrderedFloat<f32> (bit fields as in the IEEE module).
-assert_standard_axioms f32Exp_eq f32Frac_eq f32Sign_eq f32IsNaN_eq f32Mag_eq cmpKey_f32Scaled
-  eqv_float_iff
+-- The interpreter's float order is OrderedFloat<f64> and Int64/Float64 prefix-sort is sound.
+assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f64Mag_eq
+  toXVal_f64NumKey cmpNumKey_f64NumKey eqv_float_iff eqv_int_float_iff
+  f64InI64Range_iff_specCmp f64NumKey_intToF64 intToF64_exact
+  prefixKey64_monotone prefixKey64_exact_interior
 
 -- The reference interpreter.
 assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
@@ -123,8 +127,8 @@ assert_standard_axioms Bitmap.Bitmap.allSet_spec Bitmap.Bitmap.allUnset_spec Bit
   Bitmap.Bitmap.packFromBytes_lowbit_spec Bitmap.Bitmap.pack_unpack Bitmap.Bitmap.unpack_pack
   Bitmap.SelectionVector.anyActive_spec Bitmap.SelectionVector.countActive_spec
   Bitmap.SelectionVector.toBitmap_spec Bitmap.SelectionVector.isActive_spec
-  Bitmap.filterGeI32ToBitmap_spec Bitmap.filterEqI32ToBitmap_spec Bitmap.filterI32_spec
-  Bitmap.filterCmpF32_spec Bitmap.sumI32Selected_spec Bitmap.sumI32Selected_no_overflow
+  Bitmap.filterGeI64ToBitmap_spec Bitmap.filterEqI64ToBitmap_spec Bitmap.filterI64_spec
+  Bitmap.filterCmpF64_spec Bitmap.sumI64Selected_spec Bitmap.sumI64Selected_no_overflow
   Bitmap.countSelected_spec
 
 -- IEEE-754 order keys and exact conversions.

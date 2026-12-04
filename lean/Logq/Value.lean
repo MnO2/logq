@@ -1,47 +1,51 @@
 import Logq.Truth
 
 /-!
-# Runtime values, comparison and arithmetic
+# Runtime values, comparison and arithmetic (`Int64 / Float64`)
 
 A model of the scalar part of `common::types::Value` (`src/common/types.rs`) and of the
 operations on it that a query evaluates row by row:
 
-* equality, which is Rust's derived `PartialEq` (an `Int` never equals a `Float`; floats
-  compare as `OrderedFloat`, so NaN equals NaN and `-0.0` equals `0.0`);
+* unified numeric equality (`eqv`): `Int64(1) == Float64(1.0)` and `Int64(0) == Float64(0.0) ==
+  Float64(-0.0)` share one canonical numeric key (`GKey.num`); all NaNs form one equality class
+  sorting after `+∞`; `Int64` and `Float64` are compared by their exact mathematical values
+  without rounding the integer to `f64` (`9007199254740993 != 9007199254740992.0`,
+  `i64::MAX < 2^63`);
 * `Relation::compare_ref` (`src/execution/types.rs`), the six comparison operators of
-  WHERE/HAVING/CASE: NULL or MISSING on either side gives UNKNOWN, `=`/`!=` use equality,
-  ordered comparisons are defined on numbers and on strings and fail otherwise;
+  WHERE/HAVING/CASE: NULL or MISSING on either side gives UNKNOWN, `=`/`!=` use unified
+  equality, ordered comparisons are defined on numbers and on strings and fail otherwise;
 * `compare_values` (`src/execution/prefix_sort.rs`), the total order of ORDER BY, top-N,
   percentiles and MIN/MAX;
 * the arithmetic functions of `src/functions/arithmetic.rs` with the NULL/MISSING policy of
-  `FunctionDef::call` (`src/functions/registry.rs`).
+  `FunctionDef::call` (`src/functions/registry.rs`);
+* exact O(1) Rust numeric helpers (`f64ToExactI64`, `f64TruncToCheckedI64`, `cmpI64F64`),
+  proved equivalent to the exact mathematical `NumKey` model (`f64ToExactI64_iff`, `cmpI64F64_eq`).
 
-Floats are kept as their IEEE-754 binary32 bit patterns. Everything that decides a query's
-result through an order — comparisons, sorting, grouping, MIN/MAX — is defined here in pure
-Lean on those bits; only float *arithmetic* (`+ - * /` on Float32, the f64 accumulators of
-SUM/AVG) uses Lean's native IEEE operations, which are the same correctly rounded operations
-Rust uses.
+Floats are kept as their IEEE-754 binary64 bit patterns (`UInt64`). Everything that decides a
+query's result through an order or equality — comparisons, sorting, grouping, DISTINCT, joins,
+set operations, MIN/MAX — is defined here in pure Lean on those bits; only float *arithmetic*
+(`+ - * /` on Float64, and the f64 accumulators of float SUM/AVG) uses Lean's native IEEE
+binary64 operations (`Float`), which are the same correctly rounded operations Rust uses.
 
 ## Numbers are compared exactly
 
-A finite binary32 number is `±m · 2^-149` for a natural number `m` (`f32Scaled`), so an
-integer `i` is compared with a float through `i · 2^149`. This is the comparison that
-`compare_values` performs through exact conversions to f64, and the one PartiQL prescribes
-("comparisons between number values do not depend on precision or specific type").
-`compare_ref` used to round the integer to f32 first; `compareOld_not_transitive` shows that
-this made `<` non-transitive (16777216 < 16777217 and 16777217 ≤ 16777216.0, yet not
-16777216 < 16777216.0). `compare_ref` now compares exactly, and `compareRel_lt_trans`
-records that the fixed comparison is transitive.
+A finite binary64 number is `±m · 2^-1074` for a natural number `m` (`f64Mag`), so an integer
+`i` is compared with a float through `i · 2^1074` (`intNumKey`). Rounding an `i64` to `f64`
+first breaks transitivity at `2^53` (`compareOld_not_transitive`: `2^53 < 2^53 + 1` and
+`2^53 + 1 ≤ 2^53.0`, yet not `2^53 < 2^53.0`) and conflates `i64::MAX` with `2^63`. Both
+`compare_ref` and `compare_values` now compare exactly via `cmp_i64_f64` (`cmpI64F64_eq`),
+making `<` transitive (`compareRel_lt_trans`) and agreeing with unified equality on all
+non-absent values (`eqv_iff_sortCmp_eq`).
 -/
 
 namespace Logq
 
 /-- The scalar runtime values that the reference model covers (`common::types::Value`
-without DateTime, Host, HttpRequest, Object and Array). `int` holds an i32, `float` the bit
-pattern of an f32. -/
+without DateTime, Host, HttpRequest, Object and Array). `int` holds an i64, `float` the bit
+pattern of an f64. -/
 inductive Value where
   | int (i : Int)
-  | float (bits : UInt32)
+  | float (bits : UInt64)
   | bool (b : Bool)
   | str (s : String)
   | null
@@ -59,73 +63,137 @@ inductive EvalError where
 
 namespace Value
 
-/-- The i32 range. -/
-def I32Min : Int := -2147483648
-def I32Max : Int := 2147483647
+/-- The i64 range (`[-2^63, 2^63 - 1]`). -/
+def I64Min : Int := -9223372036854775808
+def I64Max : Int := 9223372036854775807
 
-/-- Whether an integer fits an i32. -/
-def inI32 (i : Int) : Bool := I32Min ≤ i && i ≤ I32Max
+/-- Whether an integer fits an i64. -/
+def inI64 (i : Int) : Bool := I64Min ≤ i && i ≤ I64Max
 
 /-- NULL or MISSING. -/
 def isAbsent : Value → Bool
   | .null | .missing => true
   | _ => false
 
-/-! ## Float32 bit patterns -/
+/-! ## Float64 bit patterns -/
 
-/-- The biased exponent field of an f32. -/
-def f32Exp (b : UInt32) : Nat := ((b >>> 23) &&& 0xFF).toNat
+/-- The biased exponent field of an f64 (11 bits, 0..2047). -/
+def f64Exp (b : UInt64) : Nat := ((b >>> 52) &&& 0x7FF).toNat
 
-/-- The fraction field of an f32. -/
-def f32Frac (b : UInt32) : Nat := (b &&& 0x7FFFFF).toNat
+/-- The fraction field of an f64 (52 bits). -/
+def f64Frac (b : UInt64) : Nat := (b &&& 0xFFFFFFFFFFFFF).toNat
 
-/-- The sign bit of an f32. -/
-def f32Sign (b : UInt32) : Bool := (b >>> 31) == 1
+/-- The sign bit of an f64. -/
+def f64Sign (b : UInt64) : Bool := (b >>> 63) == 1
 
-/-- `f32::is_nan`. -/
-def f32IsNaN (b : UInt32) : Bool := f32Exp b == 255 && f32Frac b != 0
+/-- `f64::is_nan`. -/
+def f64IsNaN (b : UInt64) : Bool := f64Exp b == 2047 && f64Frac b != 0
 
-/-- Whether an f32 is infinite. -/
-def f32IsInf (b : UInt32) : Bool := f32Exp b == 255 && f32Frac b == 0
+/-- Whether an f64 is infinite. -/
+def f64IsInf (b : UInt64) : Bool := f64Exp b == 2047 && f64Frac b == 0
 
-/-- The magnitude of a non-NaN f32 in units of `2^-149` (the smallest subnormal): every
-finite value is `±f32Mag b · 2^-149` exactly. Infinity, with exponent field 255, gets a
-magnitude larger than that of every finite value, so it orders correctly. -/
-def f32Mag (b : UInt32) : Nat :=
-  if f32Exp b = 0 then f32Frac b else (2 ^ 23 + f32Frac b) * 2 ^ (f32Exp b - 1)
+/-- The magnitude of a finite f64 in units of `2^-1074` (the smallest subnormal): every finite
+binary64 value is `±f64Mag b · 2^-1074` exactly. -/
+def f64Mag (b : UInt64) : Nat :=
+  if f64Exp b = 0 then f64Frac b else (2 ^ 52 + f64Frac b) * 2 ^ (f64Exp b - 1)
 
-/-- The exact value of a non-NaN f32 in units of `2^-149`; `none` for NaN. This is the key by
-which `OrderedFloat<f32>` orders floats: `-0.0` and `0.0` both get `0`, and all NaNs (which
-`OrderedFloat` treats as equal to each other and greater than everything) get `none`. -/
-def f32Scaled (b : UInt32) : Option Int :=
-  if f32IsNaN b then none
-  else if f32Sign b then some (-(f32Mag b : Int)) else some (f32Mag b)
+/-- `2^1074` as a `Nat`: an integer in the units of `f64Mag`. -/
+def scale1074Nat : Nat := 2 ^ 1074
 
-/-- `2^149`: an integer in the units of `f32Scaled`. -/
-def scale149 : Int := 2 ^ 149
+/-- `2^1074` as an `Int`. -/
+def scale1074 : Int := (scale1074Nat : Int)
 
-/-- Compare two order keys in which `none` (NaN) is greatest and equal to itself. -/
-def cmpKey : Option Int → Option Int → Ordering
-  | none, none => .eq
-  | none, some _ => .gt
-  | some _, none => .lt
-  | some x, some y => compare x y
+/-- Extended exact numeric key unifying `Int64` and `Float64`:
+`-∞ < fin z < +∞ < nan`, where `fin z` represents `z · 2^-1074`.
+`-0.0`, `0.0` and `Int(0)` all map to `.fin 0`; all NaNs map to `.nan`. -/
+inductive NumKey where
+  | negInf
+  | fin (scaled : Int)
+  | posInf
+  | nan
+  deriving DecidableEq, Repr, Inhabited
 
-/-- The exact numeric order key of a value: integers and floats on one scale; `none` inside
-`some` is NaN. Non-numbers have no key. -/
-def numKey : Value → Option (Option Int)
-  | .int i => some (some (i * scale149))
-  | .float b => some (f32Scaled b)
+/-- The exact numeric key of an f64 bit pattern. -/
+def f64NumKey (b : UInt64) : NumKey :=
+  if f64IsNaN b then .nan
+  else if f64IsInf b then (if f64Sign b then .negInf else .posInf)
+  else .fin (if f64Sign b then -(f64Mag b : Int) else f64Mag b)
+
+/-- The exact numeric key of an integer. -/
+def intNumKey (i : Int) : NumKey := .fin (i * scale1074)
+
+/-- Total order on extended numeric keys (`-∞ < finite < +∞ < NaN`, with all NaNs equal). -/
+def cmpNumKey : NumKey → NumKey → Ordering
+  | .nan, .nan => .eq
+  | .nan, _ => .gt
+  | _, .nan => .lt
+  | .negInf, .negInf => .eq
+  | .negInf, _ => .lt
+  | _, .negInf => .gt
+  | .posInf, .posInf => .eq
+  | .posInf, _ => .gt
+  | _, .posInf => .lt
+  | .fin x, .fin y => compare x y
+
+/-- The exact numeric order key of a value (`none` for non-numbers). -/
+def numKey : Value → Option NumKey
+  | .int i => some (intNumKey i)
+  | .float b => some (f64NumKey b)
   | _ => none
 
-/-! ## Equality -/
+/-! ## Exact O(1) Rust numeric helpers (modeled and verified against `NumKey`) -/
 
-/-- The canonical key of a value under Rust's derived `PartialEq`/`Hash` on `Value`: floats
-are `OrderedFloat` (all NaNs equal, `-0.0 = 0.0`), and an `Int` never equals a `Float`. Two
-values are equal, and fall into the same group, exactly when their keys are equal. -/
+/-- Whether a binary64 value is finite and lies in `[-2^63, 2^63)` — the exact domain of
+`f64` values whose truncation toward zero fits in `i64` (`MIN_I64_F64 <= f && f < MAX_I64_EXCL_F64`). -/
+def f64InI64Range (b : UInt64) : Bool :=
+  !f64IsNaN b && !f64IsInf b &&
+    cmpNumKey (f64NumKey b) (intNumKey I64Min) != .lt &&
+    cmpNumKey (f64NumKey b) (intNumKey (I64Max + 1)) == .lt
+
+/-- Exact integer part of a finite binary64 truncated toward zero (`f.trunc() as i64` on
+values in `[-2^63, 2^63)`). -/
+def f64Trunc (b : UInt64) : Int :=
+  let q : Int := (f64Mag b / scale1074Nat : Nat)
+  if f64Sign b then -q else q
+
+/-- Whether a finite binary64 has a non-zero fractional part (`f.trunc() != f`). -/
+def f64HasFrac (b : UInt64) : Bool :=
+  f64Mag b % scale1074Nat != 0
+
+/-- Model of Rust's `f64_to_exact_i64`: returns `some i` iff `b` is a finite integral f64
+inside `i64::MIN..=i64::MAX`. -/
+def f64ToExactI64 (b : UInt64) : Option Int :=
+  if f64InI64Range b && !f64HasFrac b then some (f64Trunc b) else none
+
+/-- Model of Rust's `f64_trunc_to_checked_i64` (`CAST(f64 AS INT)`): truncates toward zero
+and rejects non-finite or out-of-range values (never saturating). -/
+def f64TruncToCheckedI64 (b : UInt64) : Option Int :=
+  if f64InI64Range b then some (f64Trunc b) else none
+
+/-- Model of Rust's O(1) `cmp_i64_f64(i, f)`: compares an `i64` with any `f64` without
+rounding `i` to `f64`. -/
+def cmpI64F64 (i : Int) (b : UInt64) : Ordering :=
+  if f64IsNaN b then .lt
+  else if cmpNumKey (f64NumKey b) (intNumKey I64Min) == .lt then .gt
+  else if cmpNumKey (f64NumKey b) (intNumKey (I64Max + 1)) != .lt then .lt
+  else
+    let t := f64Trunc b
+    match compare i t with
+    | .lt => .lt
+    | .gt => .gt
+    | .eq =>
+      if !f64HasFrac b then .eq
+      else if f64Sign b then .gt else .lt
+
+/-! ## Unified Equality -/
+
+/-- The canonical key of a value under unified numeric equality (`PartialEq`/`Hash` on `Value`
+and canonical encoding in `batch_groupby`/`batch_distinct`/`batch_hash_join`/`batch_setop`):
+`Int64` and `Float64` share `.num (k : NumKey)`, so `Int64(1) == Float64(1.0)`,
+`Int64(0) == Float64(0.0) == Float64(-0.0)`, all NaNs collapse to `.num .nan`, and
+`Int64(2^53 + 1) != Float64(2^53.0)`. -/
 inductive GKey where
-  | int (i : Int)
-  | float (k : Option Int)
+  | num (k : NumKey)
   | bool (b : Bool)
   | str (s : String)
   | null
@@ -134,14 +202,14 @@ inductive GKey where
 
 /-- The canonical key of a value. -/
 def gkey : Value → GKey
-  | .int i => .int i
-  | .float b => .float (f32Scaled b)
+  | .int i => .num (intNumKey i)
+  | .float b => .num (f64NumKey b)
   | .bool b => .bool b
   | .str s => .str s
   | .null => .null
   | .missing => .missing
 
-/-- Rust's derived `PartialEq` on `Value`, restricted to the modelled variants. -/
+/-- Unified `PartialEq` on `Value`, restricted to the modelled variants. -/
 def eqv (a b : Value) : Bool := gkey a == gkey b
 
 /-! ## Strings -/
@@ -167,7 +235,7 @@ inductive Rel where
   | eq | ne | lt | le | gt | ge
   deriving Repr, DecidableEq, Inhabited
 
-/-- Whether an ordering satisfies an ordered relation. -/
+/-- Whether an ordering satisfies a relation. -/
 def Rel.holds : Rel → Ordering → Bool
   | .lt, o => o == .lt
   | .le, o => o != .gt
@@ -177,8 +245,8 @@ def Rel.holds : Rel → Ordering → Bool
   | .ne, o => o != .eq
 
 /-- `Relation::compare_ref`: NULL or MISSING on either side gives UNKNOWN; `=` and `!=` are
-equality (they never fail); `<`, `<=`, `>`, `>=` compare numbers exactly across Int and Float
-and strings by code points, and fail with a type mismatch for any other pair. -/
+unified equality (they never fail); `<`, `<=`, `>`, `>=` compare numbers exactly across Int64
+and Float64 and strings by code points, and fail with a type mismatch for any other pair. -/
 def compareRel (rel : Rel) (l r : Value) : Except EvalError Truth :=
   if l.isAbsent || r.isAbsent then .ok none else
   match rel with
@@ -189,7 +257,7 @@ def compareRel (rel : Rel) (l r : Value) : Except EvalError Truth :=
     | .str a, .str b => .ok (some (rel.holds (strCmp a b)))
     | _, _ =>
       match numKey l, numKey r with
-      | some a, some b => .ok (some (rel.holds (cmpKey a b)))
+      | some a, some b => .ok (some (rel.holds (cmpNumKey a b)))
       | _, _ => .error .typeMismatch
 
 /-! ## The total order of ORDER BY -/
@@ -201,7 +269,7 @@ def typeRank : Value → Nat
   | .str _ => 4
   | .null | .missing => 255
 
-/-- `compare_values` (ascending): numbers compare exactly across Int and Float with NaN
+/-- `compare_values` (ascending): numbers compare exactly across Int64 and Float64 with NaN
 greatest, strings by code points, `false < true`, NULL and MISSING are equal and sort after
 every other value, and different type families compare by `type_rank`. -/
 def sortCmp (a b : Value) : Ordering :=
@@ -213,7 +281,7 @@ def sortCmp (a b : Value) : Ordering :=
     else if a.isAbsent then .gt
     else if b.isAbsent then .lt
     else match numKey a, numKey b with
-      | some x, some y => cmpKey x y
+      | some x, some y => cmpNumKey x y
       | _, _ => compare (typeRank a) (typeRank b)
 
 /-- `value_less_than` (`src/execution/types.rs`), the order of the MIN and MAX accumulators:
@@ -224,7 +292,7 @@ def lessThan (a b : Value) : Bool :=
   | .bool x, .bool y => !x && y
   | _, _ =>
     match numKey a, numKey b with
-    | some x, some y => cmpKey x y == .lt
+    | some x, some y => cmpNumKey x y == .lt
     | _, _ => false
 
 /-- Comparable value families of `lessThan` (absent values have no family). -/
@@ -247,51 +315,52 @@ theorem lessThan_of_ne_family {a b : Value} (h : a.family ≠ b.family) : lessTh
 
 /-! ## Integer and float arithmetic -/
 
-/-- Round an integer to the nearest f32, ties to even (Rust's `i as f32`), as a bit pattern.
-Pure Lean, so that statements about it can be checked by evaluation. -/
-def intToF32 (i : Int) : UInt32 :=
-  let sign : UInt32 := if i < 0 then 0x80000000 else 0
+/-- Round an integer to the nearest binary64 float, ties to even (Rust's `i as f64`),
+as a 64-bit IEEE-754 bit pattern. Pure Lean, so that statements about it can be proved and
+checked by evaluation. -/
+def intToF64 (i : Int) : UInt64 :=
+  let s : Nat := if i < 0 then 1 else 0
   let n := i.natAbs
-  if n = 0 then sign else
+  if n = 0 then 0 else
   let k := Nat.log2 n
-  if k ≤ 23 then
-    -- exact: n = 2^k + frac · 2^(k-23)
-    sign ||| (UInt32.ofNat ((k + 127) * 2 ^ 23)) ||| UInt32.ofNat ((n - 2 ^ k) * 2 ^ (23 - k))
+  if k ≤ 52 then
+    -- exact: n = 2^k + frac · 2^(k-52)
+    UInt64.ofNat (s * 2 ^ 63 + (k + 1023) * 2 ^ 52 + (n - 2 ^ k) * 2 ^ (52 - k))
   else
-    let sh := k - 23
+    let sh := k - 52
     let q := n / 2 ^ sh
     let rem := n % 2 ^ sh
     let half := 2 ^ (sh - 1)
     let q' := if rem > half || (rem == half && q % 2 == 1) then q + 1 else q
-    -- q' ∈ [2^23, 2^24]; a carry to 2^24 moves to the next binade
-    let (q'', k') := if q' = 2 ^ 24 then (2 ^ 23, k + 1) else (q', k)
-    sign ||| UInt32.ofNat ((k' + 127) * 2 ^ 23) ||| UInt32.ofNat (q'' - 2 ^ 23)
+    -- q' ∈ [2^52, 2^53]; a carry to 2^53 moves to the next binade
+    let (q'', k') := if q' = 2 ^ 53 then (2 ^ 52, k + 1) else (q', k)
+    UInt64.ofNat (s * 2 ^ 63 + (k' + 1023) * 2 ^ 52 + (q'' - 2 ^ 52))
 
 /-- `ArithOp`: the four arithmetic functions `Plus`, `Minus`, `Times`, `Divide`. -/
 inductive ArithOp where
   | add | sub | mul | div
   deriving Repr, DecidableEq, Inhabited
 
-/-- Checked i32 arithmetic (`checked_add`, …); `None` is `NumericOverflow`. Integer division
+/-- Checked i64 arithmetic (`checked_add`, …); `None` is `NumericOverflow`. Integer division
 by zero is NULL (handled by the caller); `checked_div` truncates toward zero and overflows
-only for `i32::MIN / -1`. -/
+only for `i64::MIN / -1`. -/
 def intOp : ArithOp → Int → Int → Option Int
-  | .add, a, b => let r := a + b; if inI32 r then some r else none
-  | .sub, a, b => let r := a - b; if inI32 r then some r else none
-  | .mul, a, b => let r := a * b; if inI32 r then some r else none
-  | .div, a, b => let r := a.tdiv b; if inI32 r then some r else none
+  | .add, a, b => let r := a + b; if inI64 r then some r else none
+  | .sub, a, b => let r := a - b; if inI64 r then some r else none
+  | .mul, a, b => let r := a * b; if inI64 r then some r else none
+  | .div, a, b => let r := a.tdiv b; if inI64 r then some r else none
 
-/-- IEEE binary32 arithmetic, via Lean's native `Float32` (the same correctly rounded
-operations as Rust's `f32`). -/
-def floatOp : ArithOp → UInt32 → UInt32 → UInt32
-  | .add, a, b => (Float32.ofBits a + Float32.ofBits b).toBits
-  | .sub, a, b => (Float32.ofBits a - Float32.ofBits b).toBits
-  | .mul, a, b => (Float32.ofBits a * Float32.ofBits b).toBits
-  | .div, a, b => (Float32.ofBits a / Float32.ofBits b).toBits
+/-- IEEE binary64 arithmetic, via Lean's native `Float` (the same correctly rounded
+operations as Rust's `f64`). -/
+def floatOp : ArithOp → UInt64 → UInt64 → UInt64
+  | .add, a, b => (Float.ofBits a + Float.ofBits b).toBits
+  | .sub, a, b => (Float.ofBits a - Float.ofBits b).toBits
+  | .mul, a, b => (Float.ofBits a * Float.ofBits b).toBits
+  | .div, a, b => (Float.ofBits a / Float.ofBits b).toBits
 
 /-- `FunctionDef::call` with `NullHandling::Propagate` around the arithmetic functions: any
-MISSING argument gives MISSING, otherwise any NULL gives NULL. Mixed Int/Float arithmetic
-rounds the integer to f32 first (`*a as f32 + b`). -/
+MISSING argument gives MISSING, otherwise any NULL gives NULL. Mixed Int64/Float64 arithmetic
+rounds the integer to f64 first (`*a as f64 + b`). -/
 def arith (op : ArithOp) (a b : Value) : Except EvalError Value :=
   if a == .missing || b == .missing then .ok .missing
   else if a == .null || b == .null then .ok .null
@@ -302,8 +371,8 @@ def arith (op : ArithOp) (a b : Value) : Except EvalError Value :=
         | some r => .ok (.int r)
         | none => .error .numericOverflow
     | .float x, .float y => .ok (.float (floatOp op x y))
-    | .int x, .float y => .ok (.float (floatOp op (intToF32 x) y))
-    | .float x, .int y => .ok (.float (floatOp op x (intToF32 y)))
+    | .int x, .float y => .ok (.float (floatOp op (intToF64 x) y))
+    | .float x, .int y => .ok (.float (floatOp op x (intToF64 y)))
     | _, _ => .error .invalidArguments
 
 end Value
@@ -312,24 +381,28 @@ open Value
 
 /-! ## Properties -/
 
-/-- The key order is a total preorder: comparing in the other direction swaps the result. -/
-theorem cmpKey_swap (a b : Option Int) : cmpKey b a = (cmpKey a b).swap := by
-  rcases a with _ | a <;> rcases b with _ | b <;> simp only [cmpKey, Ordering.swap]
-  exact (Int.compare_swap a b).symm
+/-- `cmpNumKey` returns `.eq` iff the two numeric keys are equal. -/
+theorem cmpNumKey_eq_iff (a b : NumKey) : cmpNumKey a b = .eq ↔ a = b := by
+  cases a <;> cases b <;> simp [cmpNumKey]
 
-/-- The key order is transitive for `≤`. -/
-theorem cmpKey_le_trans {a b c : Option Int} (h1 : cmpKey a b ≠ .gt) (h2 : cmpKey b c ≠ .gt) :
-    cmpKey a c ≠ .gt := by
-  rcases a with _ | a <;> rcases b with _ | b <;> rcases c with _ | c <;>
-    simp only [cmpKey, ne_eq, reduceCtorEq, not_false_eq_true, not_true_eq_false] at h1 h2 ⊢
+/-- The numeric key order is a total order: comparing in the other direction swaps the result. -/
+theorem cmpNumKey_swap (a b : NumKey) : cmpNumKey b a = (cmpNumKey a b).swap := by
+  cases a <;> cases b <;> simp only [cmpNumKey, Ordering.swap]
+  exact (Int.compare_swap _ _).symm
+
+/-- The numeric key order is transitive for `≤`. -/
+theorem cmpNumKey_le_trans {a b c : NumKey} (h1 : cmpNumKey a b ≠ .gt) (h2 : cmpNumKey b c ≠ .gt) :
+    cmpNumKey a c ≠ .gt := by
+  cases a <;> cases b <;> cases c <;>
+    simp only [cmpNumKey, ne_eq, reduceCtorEq, not_false_eq_true, not_true_eq_false] at h1 h2 ⊢
   rw [Int.compare_eq_gt] at h1 h2 ⊢
   omega
 
-/-- The key order is transitive for `<`. -/
-theorem cmpKey_lt_trans {a b c : Option Int} (h1 : cmpKey a b = .lt) (h2 : cmpKey b c ≠ .gt) :
-    cmpKey a c = .lt := by
-  rcases a with _ | a <;> rcases b with _ | b <;> rcases c with _ | c <;>
-    simp only [cmpKey, ne_eq, reduceCtorEq, not_false_eq_true, not_true_eq_false] at h1 h2 ⊢
+/-- The numeric key order is transitive for `<`. -/
+theorem cmpNumKey_lt_trans {a b c : NumKey} (h1 : cmpNumKey a b = .lt) (h2 : cmpNumKey b c ≠ .gt) :
+    cmpNumKey a c = .lt := by
+  cases a <;> cases b <;> cases c <;>
+    simp only [cmpNumKey, ne_eq, reduceCtorEq, not_false_eq_true, not_true_eq_false] at h1 h2 ⊢
   rw [Int.compare_eq_lt] at h1 ⊢
   rw [Int.compare_eq_gt] at h2
   omega
@@ -405,6 +478,20 @@ theorem lexCmp_lt_trans : ∀ {as bs cs : List Nat},
       · exact absurd rfl h2
     · cases h1
 
+theorem lexCmp_eq_iff : ∀ (as bs : List Nat), lexCmp as bs = .eq ↔ as = bs
+  | [], [] => by simp [lexCmp]
+  | [], _ :: _ => by simp [lexCmp]
+  | _ :: _, [] => by simp [lexCmp]
+  | a :: as, b :: bs => by
+    simp only [lexCmp]
+    rcases h : compare a b with _ | _ | _
+    · have hne : a ≠ b := by rw [Nat.compare_eq_lt] at h; omega
+      simp [hne]
+    · rw [Nat.compare_eq_eq] at h; subst h
+      simp [lexCmp_eq_iff as bs]
+    · have hne : a ≠ b := by rw [Nat.compare_eq_gt] at h; omega
+      simp [hne]
+
 theorem strCmp_swap (a b : String) : strCmp b a = (strCmp a b).swap :=
   lexCmp_swap _ _
 
@@ -415,6 +502,22 @@ theorem strCmp_le_trans {a b c : String} (h1 : strCmp a b ≠ .gt) (h2 : strCmp 
 theorem strCmp_lt_trans {a b c : String} (h1 : strCmp a b = .lt) (h2 : strCmp b c ≠ .gt) :
     strCmp a c = .lt :=
   lexCmp_lt_trans h1 h2
+
+private theorem list_char_eq_of_map_toNat : ∀ {as bs : List Char},
+    as.map Char.toNat = bs.map Char.toNat → as = bs
+  | [], [], _ => rfl
+  | a :: as, b :: bs, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    have hab : a = b := Char.ext (UInt32.toNat_inj.mp h.1)
+    rw [hab, list_char_eq_of_map_toNat h.2]
+
+theorem strCmp_eq_iff (a b : String) : strCmp a b = .eq ↔ a = b := by
+  unfold strCmp
+  rw [lexCmp_eq_iff]
+  constructor
+  · intro h
+    exact String.ext (list_char_eq_of_map_toNat h)
+  · intro h; subst h; rfl
 
 private theorem pickMin_assoc {α : Type} (cmp : α → α → Ordering)
     (hswap : ∀ x y, cmp y x = (cmp x y).swap)
@@ -511,16 +614,16 @@ private theorem pickMax_assoc {α : Type} (cmp : α → α → Ordering)
     have := hlt hxz (by rw [hzy]; decide); rw [hxy] at this; cases this
   | .gt, .gt, .eq | .gt, .gt, .gt => simp [hxy, hxz]
 
-/-- Comparator agreeing with `lessThan` on numeric values (`Int`/`Float`). -/
+/-- Comparator agreeing with `lessThan` on numeric values (`Int64`/`Float64`). -/
 private def numCmpVal (a b : Value) : Ordering :=
-  cmpKey ((numKey a).getD none) ((numKey b).getD none)
+  cmpNumKey ((numKey a).getD .nan) ((numKey b).getD .nan)
 
 private theorem lessThan_num_eq {a b : Value} (ha : a.family = some .num) (hb : b.family = some .num) :
     lessThan a b = (numCmpVal a b == .lt) := by
   cases a <;> cases b <;> simp_all [family, lessThan, numCmpVal, numKey]
 
 /-- Within any single comparable family, left-biased MIN is associative (even across mixed
-`Int`/`Float` ties, `-0.0`/`0.0`, and `NaN`). -/
+`Int64`/`Float64` ties, `-0.0`/`0.0`, and `NaN`). -/
 theorem lessThan_min_assoc {a b c : Value} {f : ValueFamily}
     (ha : a.family = some f) (hb : b.family = some f) (hc : c.family = some f) :
     (if lessThan c (if lessThan b a then b else a) then c else if lessThan b a then b else a) =
@@ -532,8 +635,8 @@ theorem lessThan_min_assoc {a b c : Value} {f : ValueFamily}
     have hfam1 : (if lessThan b a then b else a).family = some .num := by split <;> assumption
     have hfam2 : (if lessThan c b then c else b).family = some .num := by split <;> assumption
     rw [lessThan_num_eq hc hfam1, lessThan_num_eq hfam2 ha, hba, hcb]
-    exact pickMin_assoc numCmpVal (fun _ _ => cmpKey_swap _ _)
-      (fun h1 h2 => cmpKey_le_trans h1 h2) (fun h1 h2 => cmpKey_lt_trans h1 h2) a b c
+    exact pickMin_assoc numCmpVal (fun _ _ => cmpNumKey_swap _ _)
+      (fun h1 h2 => cmpNumKey_le_trans h1 h2) (fun h1 h2 => cmpNumKey_lt_trans h1 h2) a b c
   | str =>
     cases a <;> simp [family] at ha
     cases b <;> simp [family] at hb
@@ -568,8 +671,8 @@ theorem lessThan_max_assoc {a b c : Value} {f : ValueFamily}
     have hfam1 : (if lessThan a b then b else a).family = some .num := by split <;> assumption
     have hfam2 : (if lessThan b c then c else b).family = some .num := by split <;> assumption
     rw [lessThan_num_eq hfam1 hc, lessThan_num_eq ha hfam2, hab, hbc]
-    exact pickMax_assoc numCmpVal (fun _ _ => cmpKey_swap _ _)
-      (fun h1 h2 => cmpKey_le_trans h1 h2) (fun h1 h2 => cmpKey_lt_trans h1 h2) a b c
+    exact pickMax_assoc numCmpVal (fun _ _ => cmpNumKey_swap _ _)
+      (fun h1 h2 => cmpNumKey_le_trans h1 h2) (fun h1 h2 => cmpNumKey_lt_trans h1 h2) a b c
   | str =>
     cases a <;> simp [family] at ha
     cases b <;> simp [family] at hb
@@ -592,55 +695,416 @@ theorem lessThan_max_assoc {a b c : Value} {f : ValueFamily}
     rename_i ba bb bc
     cases ba <;> cases bb <;> cases bc <;> rfl
 
+/-- **Unified equality agrees with `sortCmp == .eq` on all non-absent values.**
+With unified numeric keys (`Int64(1) == Float64(1.0)`), two non-absent values are equal under
+`=` / `GROUP BY` / `DISTINCT` / `JOIN` / set ops iff `ORDER BY` considers them tied. -/
+theorem eqv_iff_sortCmp_eq {a b : Value} (ha : a.isAbsent = false) (hb : b.isAbsent = false) :
+    eqv a b = true ↔ sortCmp a b = .eq := by
+  cases a <;> cases b <;> simp [isAbsent] at ha hb
+  all_goals simp only [eqv, gkey, sortCmp, isAbsent, Bool.false_eq_true, Bool.and_self,
+    ↓reduceIte, numKey, typeRank, beq_iff_eq, GKey.num.injEq, GKey.str.injEq, GKey.bool.injEq,
+    reduceCtorEq, cmpNumKey_eq_iff, strCmp_eq_iff]
+  all_goals try decide
+  · rename_i x y; cases x <;> cases y <;> decide
+
 /-- On numbers, the ORDER BY order is the exact order of the numeric keys. -/
-theorem sortCmp_num {x y : Value} {kx ky : Option Int} (hx : numKey x = some kx)
-    (hy : numKey y = some ky) : sortCmp x y = cmpKey kx ky := by
+theorem sortCmp_num {x y : Value} {kx ky : NumKey} (hx : numKey x = some kx)
+    (hy : numKey y = some ky) : sortCmp x y = cmpNumKey kx ky := by
   cases x <;> simp only [numKey, reduceCtorEq, Option.some.injEq] at hx <;> cases y <;>
     simp only [numKey, reduceCtorEq, Option.some.injEq] at hy <;> subst hx hy <;> rfl
 
-/-- On numbers, `compare_ref` and the ORDER BY order agree: an ordered comparison of two
-non-absent numbers holds exactly when `compare_values` orders them that way. -/
-theorem compareRel_eq_sortCmp (rel : Rel) (hrel : rel ≠ .eq ∧ rel ≠ .ne) (a b : Value)
-    {ka kb : Option Int} (ha : numKey a = some ka) (hb : numKey b = some kb) :
+/-- On numbers, `compare_ref` and the ORDER BY order agree across ALL six relations
+(`=`, `!=`, `<`, `<=`, `>`, `>=`), because numeric equality is unified with exact comparison. -/
+theorem compareRel_eq_sortCmp (rel : Rel) (a b : Value)
+    {ka kb : NumKey} (ha : numKey a = some ka) (hb : numKey b = some kb) :
     compareRel rel a b = .ok (some (rel.holds (sortCmp a b))) := by
-  obtain ⟨h1, h2⟩ := hrel
-  cases a <;> simp only [numKey, reduceCtorEq] at ha <;> cases b <;>
-    simp only [numKey, reduceCtorEq] at hb <;>
-    cases rel <;> first | exact absurd rfl h1 | exact absurd rfl h2 | rfl
+  have ha0 : a.isAbsent = false := by cases a <;> simp [numKey] at ha <;> rfl
+  have hb0 : b.isAbsent = false := by cases b <;> simp [numKey] at hb <;> rfl
+  cases rel with
+  | eq =>
+    simp only [compareRel, ha0, hb0, Bool.or_self, Bool.false_eq_true, ↓reduceIte, Rel.holds]
+    congr 2
+    exact Bool.eq_iff_iff.mpr (by rw [eqv_iff_sortCmp_eq ha0 hb0, beq_iff_eq])
+  | ne =>
+    simp only [compareRel, ha0, hb0, Bool.or_self, Bool.false_eq_true, ↓reduceIte, Rel.holds]
+    congr 2
+    have h := eqv_iff_sortCmp_eq ha0 hb0
+    cases heq : eqv a b <;> simp [heq] at h ⊢ <;> simp [h]
+  | lt | le | gt | ge =>
+    cases a <;> simp only [numKey, reduceCtorEq] at ha <;> cases b <;>
+      simp only [numKey, reduceCtorEq] at hb <;> rfl
 
-/-- Exact comparison makes `<` transitive across any mix of integers and floats:
+/-- Exact comparison makes `<` transitive across any mix of `Int64` and `Float64`:
 `a < b` and `b <= c` give `a < c`. -/
-theorem compareRel_lt_trans {a b c : Value} {ka kb kc : Option Int}
+theorem compareRel_lt_trans {a b c : Value} {ka kb kc : NumKey}
     (ha : numKey a = some ka) (hb : numKey b = some kb) (hc : numKey c = some kc)
     (hab : compareRel .lt a b = .ok (some true)) (hbc : compareRel .le b c = .ok (some true)) :
     compareRel .lt a c = .ok (some true) := by
-  rw [compareRel_eq_sortCmp .lt (by decide) a b ha hb, sortCmp_num ha hb] at hab
-  rw [compareRel_eq_sortCmp .le (by decide) b c hb hc, sortCmp_num hb hc] at hbc
-  rw [compareRel_eq_sortCmp .lt (by decide) a c ha hc, sortCmp_num ha hc]
+  rw [compareRel_eq_sortCmp .lt a b ha hb, sortCmp_num ha hb] at hab
+  rw [compareRel_eq_sortCmp .le b c hb hc, sortCmp_num hb hc] at hbc
+  rw [compareRel_eq_sortCmp .lt a c ha hc, sortCmp_num ha hc]
   simp only [Except.ok.injEq, Option.some.injEq, Rel.holds, beq_iff_eq, bne_iff_ne, ne_eq] at hab hbc ⊢
-  exact cmpKey_lt_trans hab hbc
+  exact cmpNumKey_lt_trans hab hbc
 
-/-- The comparison that `compare_ref` performed before it was made exact: a mixed
-Int/Float comparison rounded the integer to f32 first. -/
+/-! ## Correctness of the O(1) Rust `i64`/`f64` algorithms -/
+
+private theorem f64NumKey_fin_iff (b : UInt64) :
+    f64IsNaN b = false ∧ f64IsInf b = false ↔
+      f64NumKey b = .fin (if f64Sign b then -(f64Mag b : Int) else f64Mag b) := by
+  unfold f64NumKey
+  cases hN : f64IsNaN b <;> cases hI : f64IsInf b
+  · simp
+  · simp; cases f64Sign b <;> simp
+  · simp
+  · simp
+
+theorem scale1074Nat_pos : 0 < scale1074Nat := Nat.two_pow_pos 1074
+
+theorem scale1074_pos : (0 : Int) < scale1074 :=
+  Int.ofNat_lt.mpr scale1074Nat_pos
+
+private theorem f64Mag_decomp (b : UInt64) :
+    (f64Mag b : Int) = ((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 +
+      ((f64Mag b % scale1074Nat : Nat) : Int) ∧
+      0 ≤ ((f64Mag b % scale1074Nat : Nat) : Int) ∧
+      ((f64Mag b % scale1074Nat : Nat) : Int) < scale1074 := by
+  unfold scale1074
+  have h := Nat.div_add_mod (f64Mag b) scale1074Nat
+  have hlt : f64Mag b % scale1074Nat < scale1074Nat := Nat.mod_lt _ scale1074Nat_pos
+  refine ⟨?_, Int.natCast_nonneg _, Int.ofNat_lt.mpr hlt⟩
+  have h' : ((f64Mag b : Nat) : Int) =
+      ((scale1074Nat * (f64Mag b / scale1074Nat) + f64Mag b % scale1074Nat : Nat) : Int) :=
+    congrArg Int.ofNat h.symm
+  rw [Int.natCast_add, Int.natCast_mul, Int.mul_comm] at h'
+  exact h'
+
+/-- **Rust's `f64_trunc_to_checked_i64` always produces an `i64`.** -/
+theorem f64TruncToCheckedI64_inI64 (b : UInt64) (i : Int)
+    (h : f64TruncToCheckedI64 b = some i) : inI64 i = true := by
+  unfold f64TruncToCheckedI64 f64InI64Range at h
+  by_cases hr : (!f64IsNaN b && !f64IsInf b &&
+      cmpNumKey (f64NumKey b) (intNumKey I64Min) != .lt &&
+      cmpNumKey (f64NumKey b) (intNumKey (I64Max + 1)) == .lt) = true
+  · simp only [hr, ↓reduceIte, Option.some.injEq] at h
+    subst h
+    simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, ne_eq, beq_iff_eq] at hr
+    obtain ⟨⟨⟨hN, hI⟩, hlo⟩, hhi⟩ := hr
+    have hkey : f64NumKey b = .fin (if f64Sign b then -(f64Mag b : Int) else f64Mag b) :=
+      (f64NumKey_fin_iff b).1 ⟨hN, hI⟩
+    rw [hkey] at hlo hhi
+    simp only [intNumKey, cmpNumKey] at hlo hhi
+    rw [Int.compare_eq_lt] at hlo hhi
+    obtain ⟨hdec, hr0, hrlt⟩ := f64Mag_decomp b
+    have hS : (0 : Int) < scale1074 := scale1074_pos
+    unfold f64Trunc inI64
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    cases hs : f64Sign b
+    · simp only [hs, Bool.false_eq_true, ↓reduceIte] at hlo hhi ⊢
+      have hq0 : (0 : Int) ≤ ((f64Mag b / scale1074Nat : Nat) : Int) := Int.natCast_nonneg _
+      have h1 : I64Min ≤ ((f64Mag b / scale1074Nat : Nat) : Int) := by unfold I64Min; omega
+      have h2 : ((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 < (I64Max + 1) * scale1074 := by
+        omega
+      have h3 : ((f64Mag b / scale1074Nat : Nat) : Int) < I64Max + 1 := by
+        apply Classical.byContradiction
+        intro hge
+        have hmul : (I64Max + 1) * scale1074 ≤ ((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 :=
+          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+        omega
+      omega
+    · simp only [hs, ↓reduceIte] at hlo hhi ⊢
+      have hq0 : (0 : Int) ≤ ((f64Mag b / scale1074Nat : Nat) : Int) := Int.natCast_nonneg _
+      have h2 : -((f64Mag b / scale1074Nat : Nat) : Int) ≤ I64Max := by unfold I64Max; omega
+      have h1 : I64Min * scale1074 ≤ -((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 := by
+        have : -(((f64Mag b / scale1074Nat : Nat) : Int) * scale1074) =
+            -((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 := by rw [Int.neg_mul]
+        omega
+      have h3 : I64Min ≤ -((f64Mag b / scale1074Nat : Nat) : Int) := by
+        apply Classical.byContradiction
+        intro hlt'
+        have hmul : -((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 < I64Min * scale1074 :=
+          Int.mul_lt_mul_of_pos_right (show -((f64Mag b / scale1074Nat : Nat) : Int) < I64Min by omega) hS
+        omega
+      omega
+  · simp [hr] at h
+
+/-- **Rust's `f64_to_exact_i64` is exact:** for any `i64` value `i`, `f64ToExactI64 b = some i`
+holds iff `b` represents the exact same mathematical number as `i`. -/
+theorem f64ToExactI64_iff (i : Int) (b : UInt64) (hi : inI64 i = true) :
+    f64ToExactI64 b = some i ↔ f64NumKey b = intNumKey i := by
+  have hS : (0 : Int) < scale1074 := scale1074_pos
+  obtain ⟨hdec, hr0, hrlt⟩ := f64Mag_decomp b
+  simp only [inI64, Bool.and_eq_true, decide_eq_true_eq] at hi
+  constructor
+  · intro h
+    unfold f64ToExactI64 f64InI64Range f64HasFrac at h
+    by_cases hc : ((!f64IsNaN b && !f64IsInf b &&
+        cmpNumKey (f64NumKey b) (intNumKey I64Min) != .lt &&
+        cmpNumKey (f64NumKey b) (intNumKey (I64Max + 1)) == .lt) &&
+        !(f64Mag b % scale1074Nat != 0)) = true
+    · simp only [hc, ↓reduceIte, Option.some.injEq] at h
+      subst h
+      simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, ne_eq, beq_iff_eq,
+        bne_eq_false_iff_eq] at hc
+      obtain ⟨⟨⟨⟨hN, hI⟩, _⟩, _⟩, hmod⟩ := hc
+      have hkey : f64NumKey b = .fin (if f64Sign b then -(f64Mag b : Int) else f64Mag b) :=
+        (f64NumKey_fin_iff b).1 ⟨hN, hI⟩
+      rw [hkey, intNumKey, f64Trunc]
+      have hmod0 : ((f64Mag b % scale1074Nat : Nat) : Int) = 0 := by rw [hmod]; rfl
+      cases f64Sign b <;> simp only [↓reduceIte, Bool.false_eq_true, NumKey.fin.injEq]
+      · omega
+      · rw [Int.neg_mul]; omega
+    · simp [hc] at h
+  · intro heq
+    have hNI : f64IsNaN b = false ∧ f64IsInf b = false := by
+      unfold f64NumKey intNumKey at heq
+      cases hN : f64IsNaN b <;> cases hI : f64IsInf b
+      · exact ⟨rfl, rfl⟩
+      · simp only [hN, hI, Bool.false_eq_true, ↓reduceIte] at heq
+        cases hs : f64Sign b <;> simp [hs] at heq
+      · simp [hN] at heq
+      · simp [hN] at heq
+    have hkey := (f64NumKey_fin_iff b).1 hNI
+    have hval : (if f64Sign b then -(f64Mag b : Int) else (f64Mag b : Int)) = i * scale1074 := by
+      rw [hkey, intNumKey] at heq
+      exact NumKey.fin.inj heq
+    have hrange : f64InI64Range b = true := by
+      unfold f64InI64Range
+      rw [hNI.1, hNI.2, heq]
+      simp only [intNumKey, cmpNumKey, Bool.not_false, Bool.true_and, Bool.and_eq_true,
+        bne_iff_ne, ne_eq, beq_iff_eq, Int.compare_eq_lt]
+      constructor
+      · intro hlt
+        have := Int.mul_le_mul_of_nonneg_right hi.1 (Int.le_of_lt hS)
+        omega
+      · exact Int.mul_lt_mul_of_pos_right (show i < I64Max + 1 by omega) hS
+    have hmod0 : f64Mag b % scale1074Nat = 0 := by
+      have hrem : ((f64Mag b % scale1074Nat : Nat) : Int) = 0 := by
+        cases hs : f64Sign b
+        · simp only [hs, Bool.false_eq_true, ↓reduceIte] at hval
+          have hdiff : (i - ((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 =
+              ((f64Mag b % scale1074Nat : Nat) : Int) := by rw [Int.sub_mul]; omega
+          by_cases hd : i - ((f64Mag b / scale1074Nat : Nat) : Int) = 0
+          · rw [hd, Int.zero_mul] at hdiff; omega
+          · by_cases hpos : 0 < i - ((f64Mag b / scale1074Nat : Nat) : Int)
+            · have : 1 * scale1074 ≤ (i - ((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 :=
+                Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+              omega
+            · have : (i - ((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 ≤ (-1) * scale1074 :=
+                Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+              omega
+        · simp only [hs, ↓reduceIte] at hval
+          have hdiff : (-i - ((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 =
+              ((f64Mag b % scale1074Nat : Nat) : Int) := by rw [Int.sub_mul, Int.neg_mul]; omega
+          by_cases hd : -i - ((f64Mag b / scale1074Nat : Nat) : Int) = 0
+          · rw [hd, Int.zero_mul] at hdiff; omega
+          · by_cases hpos : 0 < -i - ((f64Mag b / scale1074Nat : Nat) : Int)
+            · have : 1 * scale1074 ≤ (-i - ((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 :=
+                Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+              omega
+            · have : (-i - ((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 ≤ (-1) * scale1074 :=
+                Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+              omega
+      exact_mod_cast hrem
+    have htrunc : f64Trunc b = i := by
+      unfold f64Trunc
+      have hmodI : ((f64Mag b % scale1074Nat : Nat) : Int) = 0 := by rw [hmod0]; rfl
+      cases hs : f64Sign b
+      · simp only [hs, Bool.false_eq_true, ↓reduceIte] at hval ⊢
+        have hmul : ((f64Mag b / scale1074Nat : Nat) : Int) * scale1074 = i * scale1074 := by omega
+        exact Int.eq_of_mul_eq_mul_right (by omega) hmul
+      · simp only [hs, ↓reduceIte] at hval ⊢
+        have hmul : (-((f64Mag b / scale1074Nat : Nat) : Int)) * scale1074 = i * scale1074 := by
+          rw [Int.neg_mul]; omega
+        exact Int.eq_of_mul_eq_mul_right (by omega) hmul
+    unfold f64ToExactI64 f64HasFrac
+    simp [hrange, hmod0, htrunc]
+
+/-- **Rust's O(1) `cmp_i64_f64` equals exact mathematical comparison** for every `i64` and every
+`f64` (including `±2^53 ± 1`, `i64::MAX` vs `2^63`, `i64::MIN`, `-0.0`, `±∞`, `NaN`). -/
+theorem cmpI64F64_eq (i : Int) (b : UInt64) (hi : inI64 i = true) :
+    cmpI64F64 i b = cmpNumKey (intNumKey i) (f64NumKey b) := by
+  have hS : (0 : Int) < scale1074 := scale1074_pos
+  simp only [inI64, Bool.and_eq_true, decide_eq_true_eq] at hi
+  unfold cmpI64F64
+  cases hN : f64IsNaN b
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    by_cases hlo : (cmpNumKey (f64NumKey b) (intNumKey I64Min) == .lt) = true
+    · simp only [hlo, ↓reduceIte]
+      rw [beq_iff_eq] at hlo
+      have hle : cmpNumKey (intNumKey I64Min) (intNumKey i) ≠ .gt := by
+        simp only [intNumKey, cmpNumKey, ne_eq, Int.compare_eq_gt]
+        have := Int.mul_le_mul_of_nonneg_right hi.1 (Int.le_of_lt hS)
+        omega
+      have hlt : cmpNumKey (f64NumKey b) (intNumKey i) = .lt := cmpNumKey_lt_trans hlo hle
+      rw [cmpNumKey_swap, hlt]; rfl
+    · simp only [hlo, Bool.false_eq_true, ↓reduceIte]
+      by_cases hhi : (cmpNumKey (f64NumKey b) (intNumKey (I64Max + 1)) != .lt) = true
+      · simp only [hhi, ↓reduceIte]
+        have hge : cmpNumKey (intNumKey (I64Max + 1)) (f64NumKey b) ≠ .gt := by
+          rw [cmpNumKey_swap]
+          simp only [bne_iff_ne, ne_eq] at hhi
+          cases h : cmpNumKey (f64NumKey b) (intNumKey (I64Max + 1)) <;> simp_all [Ordering.swap]
+        have hlt1 : cmpNumKey (intNumKey i) (intNumKey (I64Max + 1)) = .lt := by
+          simp only [intNumKey, cmpNumKey, Int.compare_eq_lt]
+          exact Int.mul_lt_mul_of_pos_right (show i < I64Max + 1 by omega) hS
+        exact (cmpNumKey_lt_trans hlt1 hge).symm
+      · simp only [hhi, Bool.false_eq_true, ↓reduceIte]
+        have hI : f64IsInf b = false := by
+          cases hInf : f64IsInf b
+          · rfl
+          · exfalso
+            have hk : f64NumKey b = if f64Sign b then .negInf else .posInf := by
+              unfold f64NumKey; simp [hN, hInf]
+            cases hs : f64Sign b <;> simp [hk, hs, intNumKey, cmpNumKey] at hlo hhi
+        have hkey := (f64NumKey_fin_iff b).1 ⟨hN, hI⟩
+        rw [hkey]
+        simp only [intNumKey, cmpNumKey]
+        obtain ⟨hdec, hr0, hrlt⟩ := f64Mag_decomp b
+        unfold f64Trunc f64HasFrac
+        let q : Int := ((f64Mag b / scale1074Nat : Nat) : Int)
+        let r : Int := ((f64Mag b % scale1074Nat : Nat) : Int)
+        have hdec' : (f64Mag b : Int) = q * scale1074 + r := hdec
+        have hr0' : 0 ≤ r := hr0
+        have hrlt' : r < scale1074 := hrlt
+        have hne_iff : (f64Mag b % scale1074Nat != 0) = true ↔ r ≠ 0 := by
+          simp only [bne_iff_ne, ne_eq, r]
+          constructor <;> intro h <;> exact_mod_cast h
+        cases hs : f64Sign b
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          change (match compare i q with
+            | .lt => .lt | .gt => .gt | .eq => if !(f64Mag b % scale1074Nat != 0) then .eq else .lt) =
+            compare (i * scale1074) (f64Mag b : Int)
+          rcases hcmp : compare i q with _ | _ | _
+          · rw [Int.compare_eq_lt] at hcmp
+            have hmul : i * scale1074 ≤ (q - 1) * scale1074 :=
+              Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+            rw [Int.sub_mul, Int.one_mul] at hmul
+            exact (Int.compare_eq_lt.mpr (by omega)).symm
+          · rw [Int.compare_eq_eq] at hcmp; subst hcmp
+            by_cases hr : r = 0
+            · have hbf : (f64Mag b % scale1074Nat != 0) = false := by
+                cases hb : (f64Mag b % scale1074Nat != 0)
+                · rfl
+                · exact absurd hr (hne_iff.1 hb)
+              simp only [hbf, Bool.not_false, ↓reduceIte]
+              exact (Int.compare_eq_eq.mpr (by omega)).symm
+            · have hbt : (f64Mag b % scale1074Nat != 0) = true := hne_iff.2 hr
+              simp only [hbt, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              exact (Int.compare_eq_lt.mpr (by omega)).symm
+          · rw [Int.compare_eq_gt] at hcmp
+            have hmul : (q + 1) * scale1074 ≤ i * scale1074 :=
+              Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+            rw [Int.add_mul, Int.one_mul] at hmul
+            exact (Int.compare_eq_gt.mpr (by omega)).symm
+        · simp only [↓reduceIte]
+          change (match compare i (-q) with
+            | .lt => .lt | .gt => .gt | .eq => if !(f64Mag b % scale1074Nat != 0) then .eq else .gt) =
+            compare (i * scale1074) (-(f64Mag b : Int))
+          rcases hcmp : compare i (-q) with _ | _ | _
+          · rw [Int.compare_eq_lt] at hcmp
+            have hmul : i * scale1074 ≤ (-q - 1) * scale1074 :=
+              Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+            rw [Int.sub_mul, Int.neg_mul, Int.one_mul] at hmul
+            exact (Int.compare_eq_lt.mpr (by omega)).symm
+          · rw [Int.compare_eq_eq] at hcmp; subst hcmp
+            rw [Int.neg_mul]
+            by_cases hr : r = 0
+            · have hbf : (f64Mag b % scale1074Nat != 0) = false := by
+                cases hb : (f64Mag b % scale1074Nat != 0)
+                · rfl
+                · exact absurd hr (hne_iff.1 hb)
+              simp only [hbf, Bool.not_false, ↓reduceIte]
+              exact (Int.compare_eq_eq.mpr (by omega)).symm
+            · have hbt : (f64Mag b % scale1074Nat != 0) = true := hne_iff.2 hr
+              simp only [hbt, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              exact (Int.compare_eq_gt.mpr (by omega)).symm
+          · rw [Int.compare_eq_gt] at hcmp
+            have hmul : (-q + 1) * scale1074 ≤ i * scale1074 :=
+              Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+            rw [Int.add_mul, Int.neg_mul, Int.one_mul] at hmul
+            exact (Int.compare_eq_gt.mpr (by omega)).symm
+  · have hkey : f64NumKey b = .nan := by unfold f64NumKey; simp [hN]
+    simp [hkey, intNumKey, cmpNumKey]
+
+/-! ## Counterexample at `2^53` and `2^63` boundaries -/
+
+/-- The unsound rounding comparison that rounds an `Int64` to `f64` first before comparing. -/
 def compareOld (rel : Rel) (l r : Value) : Except EvalError Truth :=
   match l, r with
-  | .int i, .float f => compareRel rel (.float (intToF32 i)) (.float f)
-  | .float f, .int i => compareRel rel (.float f) (.float (intToF32 i))
+  | .int i, .float f => compareRel rel (.float (intToF64 i)) (.float f)
+  | .float f, .int i => compareRel rel (.float f) (.float (intToF64 i))
   | _, _ => compareRel rel l r
 
-/-- `16777216.0` as an f32 bit pattern. -/
-def f2p24 : UInt32 := 0x4B800000
+/-- `9007199254740992.0` (`2^53`) as an f64 bit pattern. -/
+def f2p53 : UInt64 := 0x4340000000000000
 
-/-- The rounding comparison was not transitive: `16777216 < 16777217` and
-`16777217 <= 16777216.0`, but not `16777216 < 16777216.0`. (16777217 = 2^24 + 1 is the first
-integer an f32 cannot represent; it rounds to 2^24.) The exact comparison instead reports
-`16777217 > 16777216.0`. -/
+/-- `9223372036854775808.0` (`2^63`) as an f64 bit pattern. -/
+def f2p63 : UInt64 := 0x43E0000000000000
+
+private theorem f64NumKey_pow2 (b : UInt64) (e : Nat)
+    (hN : f64IsNaN b = false) (hI : f64IsInf b = false) (hs : f64Sign b = false)
+    (he : f64Exp b = e) (hf : f64Frac b = 0) (hne : e ≠ 0) (hge : 1023 ≤ e) :
+    f64NumKey b = intNumKey ((2 ^ (e - 1023) : Nat) : Int) := by
+  unfold f64NumKey f64Mag intNumKey scale1074 scale1074Nat
+  rw [hN, hI, hs, he, hf]
+  simp only [Bool.false_eq_true, ↓reduceIte, hne, Nat.add_zero, NumKey.fin.injEq]
+  have hnat : 2 ^ 52 * 2 ^ (e - 1) = 2 ^ (e - 1023) * 2 ^ 1074 := by
+    rw [← Nat.pow_add, ← Nat.pow_add]
+    exact congrArg (2 ^ ·) (by omega)
+  have h' : ((2 ^ 52 * 2 ^ (e - 1) : Nat) : Int) = ((2 ^ (e - 1023) * 2 ^ 1074 : Nat) : Int) :=
+    congrArg Int.ofNat hnat
+  rw [Int.natCast_mul] at h'
+  exact h'
+
+theorem f64NumKey_f2p53 : f64NumKey f2p53 = intNumKey 9007199254740992 := by
+  have := f64NumKey_pow2 f2p53 1076 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  exact this
+
+theorem f64NumKey_f2p63 : f64NumKey f2p63 = intNumKey (I64Max + 1) := by
+  have := f64NumKey_pow2 f2p63 1086 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  exact this
+
+private theorem compare_mul_scale_lt {a b : Int} (h : a < b) :
+    compare (a * scale1074) (b * scale1074) = .lt :=
+  Int.compare_eq_lt.mpr (Int.mul_lt_mul_of_pos_right h scale1074_pos)
+
+private theorem compare_mul_scale_gt {a b : Int} (h : b < a) :
+    compare (a * scale1074) (b * scale1074) = .gt :=
+  Int.compare_eq_gt.mpr (Int.mul_lt_mul_of_pos_right h scale1074_pos)
+
+private theorem intNumKey_ne_of_ne {a b : Int} (h : a ≠ b) :
+    intNumKey a ≠ intNumKey b := by
+  intro heq
+  simp only [intNumKey, NumKey.fin.injEq] at heq
+  exact h (Int.eq_of_mul_eq_mul_right (Int.ne_of_gt scale1074_pos) heq)
+
+/-- Rounding `i64` to `f64` breaks transitivity at `2^53` (`2^53 < 2^53 + 1` and
+`2^53 + 1 <= 2^53.0`, yet not `2^53 < 2^53.0`) and conflates `i64::MAX` with `2^63`.
+Exact comparison reports `2^53 + 1 > 2^53.0`, `2^53 + 1 != 2^53.0`, `2^53 == 2^53.0`,
+and `i64::MAX < 2^63`. -/
 theorem compareOld_not_transitive :
-    compareOld .lt (.int 16777216) (.int 16777217) = .ok (some true) ∧
-    compareOld .le (.int 16777217) (.float f2p24) = .ok (some true) ∧
-    compareOld .lt (.int 16777216) (.float f2p24) = .ok (some false) ∧
-    compareRel .gt (.int 16777217) (.float f2p24) = .ok (some true) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> rfl
+    compareOld .lt (.int 9007199254740992) (.int 9007199254740993) = .ok (some true) ∧
+    compareOld .le (.int 9007199254740993) (.float f2p53) = .ok (some true) ∧
+    compareOld .lt (.int 9007199254740992) (.float f2p53) = .ok (some false) ∧
+    compareRel .gt (.int 9007199254740993) (.float f2p53) = .ok (some true) ∧
+    compareRel .eq (.int 9007199254740993) (.float f2p53) = .ok (some false) ∧
+    compareRel .eq (.int 9007199254740992) (.float f2p53) = .ok (some true) ∧
+    compareRel .lt (.int I64Max) (.float f2p63) = .ok (some true) := by
+  have hr1 : intToF64 9007199254740993 = f2p53 := by decide
+  have hr2 : intToF64 9007199254740992 = f2p53 := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [compareOld, compareRel, isAbsent, numKey, intNumKey, cmpNumKey, Rel.holds,
+      compare_mul_scale_lt (by decide : (9007199254740992 : Int) < 9007199254740993)]
+  · simp [compareOld, hr1, compareRel, isAbsent, numKey, f64NumKey_f2p53, intNumKey, cmpNumKey, Rel.holds]
+  · simp [compareOld, hr2, compareRel, isAbsent, numKey, f64NumKey_f2p53, intNumKey, cmpNumKey, Rel.holds]
+  · simp [compareRel, isAbsent, numKey, f64NumKey_f2p53, intNumKey, cmpNumKey, Rel.holds,
+      compare_mul_scale_gt (by decide : (9007199254740992 : Int) < 9007199254740993)]
+  · have hne : intNumKey 9007199254740993 ≠ intNumKey 9007199254740992 :=
+      intNumKey_ne_of_ne (by decide)
+    simp [compareRel, isAbsent, eqv, gkey, f64NumKey_f2p53, beq_eq_false_iff_ne, hne]
+  · simp [compareRel, isAbsent, eqv, gkey, f64NumKey_f2p53]
+  · simp [compareRel, isAbsent, numKey, f64NumKey_f2p63, intNumKey, cmpNumKey, Rel.holds,
+      compare_mul_scale_lt (by decide : I64Max < I64Max + 1)]
 
 /-- NULL and MISSING make every comparison UNKNOWN, before any type check. -/
 theorem compareRel_absent (rel : Rel) (l r : Value) (h : l.isAbsent ∨ r.isAbsent) :
@@ -658,18 +1122,18 @@ theorem arith_missing (op : ArithOp) (v : Value) :
     arith op .missing v = .ok .missing ∧ arith op v .missing = .ok .missing := by
   constructor <;> simp [arith]
 
-/-- Checked arithmetic is exact when the result fits an i32, and overflows otherwise. -/
+/-- Checked arithmetic is exact when the result fits an i64, and overflows otherwise. -/
 theorem arith_int_add (x y : Int) :
-    arith .add (.int x) (.int y) = if inI32 (x + y) then .ok (.int (x + y)) else .error .numericOverflow := by
+    arith .add (.int x) (.int y) = if inI64 (x + y) then .ok (.int (x + y)) else .error .numericOverflow := by
   simp only [arith, intOp]
-  by_cases h : inI32 (x + y) <;> simp [h]
+  by_cases h : inI64 (x + y) <;> simp [h]
 
 /-- Integer division by zero is NULL, not an error. -/
 theorem arith_div_zero (x : Int) : arith .div (.int x) (.int 0) = .ok .null := by
   simp [arith]
 
-/-- `i32::MIN / -1` is the only overflowing integer division. -/
-theorem arith_div_overflow : arith .div (.int I32Min) (.int (-1)) = .error .numericOverflow := by
+/-- `i64::MIN / -1` is the only overflowing integer division. -/
+theorem arith_div_overflow : arith .div (.int I64Min) (.int (-1)) = .error .numericOverflow := by
   rfl
 
 end Logq

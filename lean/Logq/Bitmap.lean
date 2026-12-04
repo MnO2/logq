@@ -229,78 +229,78 @@ def filterBytes {α : Type} [Inhabited α] (p : α → Bool) (data : List α) (r
   (List.range data.length).foldl
     (fun result i => result.set i (boolToU8 (p (data.getD i default)))) result
 
-/-- Rust `kernels::filter_ge_i32(data, threshold, result)`. -/
-def filterGeI32 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
+/-- Rust `kernels::filter_ge_i64(data, threshold, result)`. -/
+def filterGeI64 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => decide (x ≥ threshold)) data result
 
-/-- Rust `kernels::filter_eq_i32(data, value, result)`. -/
-def filterEqI32 (data : List Int) (value : Int) (result : List UInt8) : List UInt8 :=
+/-- Rust `kernels::filter_eq_i64(data, value, result)`. -/
+def filterEqI64 (data : List Int) (value : Int) (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => decide (x = value)) data result
 
-/-- Rust `kernels::filter_gt_i32(data, threshold, result)`. -/
-def filterGtI32 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
+/-- Rust `kernels::filter_gt_i64(data, threshold, result)`. -/
+def filterGtI64 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => decide (x > threshold)) data result
 
-/-- Rust `kernels::filter_le_i32(data, threshold, result)`. -/
-def filterLeI32 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
+/-- Rust `kernels::filter_le_i64(data, threshold, result)`. -/
+def filterLeI64 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => decide (x ≤ threshold)) data result
 
-/-- Rust `kernels::filter_lt_i32(data, threshold, result)`. -/
-def filterLtI32 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
+/-- Rust `kernels::filter_lt_i64(data, threshold, result)`. -/
+def filterLtI64 (data : List Int) (threshold : Int) (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => decide (x < threshold)) data result
 
-/-- Rust `kernels::filter_ne_i32(data, value, result)`. -/
-def filterNeI32 (data : List Int) (value : Int) (result : List UInt8) : List UInt8 :=
+/-- Rust `kernels::filter_ne_i64(data, value, result)`. -/
+def filterNeI64 (data : List Int) (value : Int) (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => decide (x ≠ value)) data result
 
-/-- The Rust `kernels::filter_{ge,eq,gt,lt,le,ne}_f32` kernels, generic in the float type
-and the comparison `cmp` (`>=`, `==`, `>`, `<`, `<=`, `!=` on `f32`). -/
-def filterCmpF32 {F : Type} [Inhabited F] (cmp : F → F → Bool) (data : List F) (rhs : F)
+/-- The Rust `kernels::filter_{ge,eq,gt,lt,le,ne}_f64` kernels, generic in the float type
+and the comparison `cmp` (`>=`, `==`, `>`, `<`, `<=`, `!=` on `f64`). -/
+def filterCmpF64 {F : Type} [Inhabited F] (cmp : F → F → Bool) (data : List F) (rhs : F)
     (result : List UInt8) : List UInt8 :=
   filterBytes (fun x => cmp x rhs) data result
 
-/-- Rust `kernels::filter_ge_f32`. Lean's `Float32` comparisons follow IEEE 754 and cannot be
-unfolded in proofs, so only the generic `filterCmpF32_spec` applies. -/
-def filterGeF32 (data : List Float32) (threshold : Float32) (result : List UInt8) : List UInt8 :=
-  filterCmpF32 (fun x y => decide (x ≥ y)) data threshold result
+/-- Rust `kernels::filter_ge_f64`. Lean's `Float` comparisons follow IEEE 754 and cannot be
+unfolded in proofs, so only the generic `filterCmpF64_spec` applies. -/
+def filterGeF64 (data : List Float) (threshold : Float) (result : List UInt8) : List UInt8 :=
+  filterCmpF64 (fun x y => decide (x ≥ y)) data threshold result
 
-/-- Rust `kernels::filter_eq_f32`. -/
-def filterEqF32 (data : List Float32) (value : Float32) (result : List UInt8) : List UInt8 :=
-  filterCmpF32 (fun x y => x == y) data value result
+/-- Rust `kernels::filter_eq_f64`. -/
+def filterEqF64 (data : List Float) (value : Float) (result : List UInt8) : List UInt8 :=
+  filterCmpF64 (fun x y => x == y) data value result
 
-/-- Rust `kernels::filter_gt_f32`. -/
-def filterGtF32 (data : List Float32) (threshold : Float32) (result : List UInt8) : List UInt8 :=
-  filterCmpF32 (fun x y => decide (x > y)) data threshold result
+/-- Rust `kernels::filter_gt_f64`. -/
+def filterGtF64 (data : List Float) (threshold : Float) (result : List UInt8) : List UInt8 :=
+  filterCmpF64 (fun x y => decide (x > y)) data threshold result
 
-/-- Rust `kernels::filter_lt_f32`. -/
-def filterLtF32 (data : List Float32) (threshold : Float32) (result : List UInt8) : List UInt8 :=
-  filterCmpF32 (fun x y => decide (x < y)) data threshold result
+/-- Rust `kernels::filter_lt_f64`. -/
+def filterLtF64 (data : List Float) (threshold : Float) (result : List UInt8) : List UInt8 :=
+  filterCmpF64 (fun x y => decide (x < y)) data threshold result
 
-/-- Rust `kernels::filter_le_f32`. -/
-def filterLeF32 (data : List Float32) (threshold : Float32) (result : List UInt8) : List UInt8 :=
-  filterCmpF32 (fun x y => decide (x ≤ y)) data threshold result
+/-- Rust `kernels::filter_le_f64`. -/
+def filterLeF64 (data : List Float) (threshold : Float) (result : List UInt8) : List UInt8 :=
+  filterCmpF64 (fun x y => decide (x ≤ y)) data threshold result
 
-/-- Rust `kernels::filter_ne_f32`. -/
-def filterNeF32 (data : List Float32) (value : Float32) (result : List UInt8) : List UInt8 :=
-  filterCmpF32 (fun x y => x != y) data value result
+/-- Rust `kernels::filter_ne_f64`. -/
+def filterNeF64 (data : List Float) (value : Float) (result : List UInt8) : List UInt8 :=
+  filterCmpF64 (fun x y => x != y) data value result
 
-/-- Rust `kernels::filter_ge_i32_to_bitmap(data, threshold)`. -/
-def filterGeI32ToBitmap (data : List Int) (threshold : Int) : Bitmap :=
+/-- Rust `kernels::filter_ge_i64_to_bitmap(data, threshold)`. -/
+def filterGeI64ToBitmap (data : List Int) (threshold : Int) : Bitmap :=
   let bytes := List.replicate data.length (0 : UInt8)
-  let bytes := filterGeI32 data threshold bytes
+  let bytes := filterGeI64 data threshold bytes
   Bitmap.packFromBytes bytes
 
-/-- Rust `kernels::filter_eq_i32_to_bitmap(data, value)`. -/
-def filterEqI32ToBitmap (data : List Int) (value : Int) : Bitmap :=
+/-- Rust `kernels::filter_eq_i64_to_bitmap(data, value)`. -/
+def filterEqI64ToBitmap (data : List Int) (value : Int) : Bitmap :=
   let bytes := List.replicate data.length (0 : UInt8)
-  let bytes := filterEqI32 data value bytes
+  let bytes := filterEqI64 data value bytes
   Bitmap.packFromBytes bytes
 
-/-- Rust `kernels::sum_i32_selected(data, selection)`:
+/-- Rust `kernels::sum_i64_selected(data, selection)`:
 `mask = selection.unpack_to_bytes(data.len())`, then
-`total += (data[i] as i64) * (mask[i] as i64)` for each `i`. The accumulator is modelled
-in `Int`. `sumI32Selected_no_overflow` shows when this matches Rust's `i64`. -/
-def sumI32Selected (data : List Int) (selection : Bitmap) : Int :=
+`total += (data[i] as i128) * (mask[i] as i128)` for each `i`. The accumulator is modelled
+in `Int`. `sumI64Selected_no_overflow` shows when this matches Rust's `i128`. -/
+def sumI64Selected (data : List Int) (selection : Bitmap) : Int :=
   let mask := selection.unpackToBytes data.length
   (List.range data.length).foldl
     (fun total i => total + data.getD i 0 * ((mask.getD i 0).toNat : Int)) 0
@@ -1203,45 +1203,45 @@ theorem pack_filterBytes {α : Type} [Inhabited α] (p : α → Bool) (data : Li
   simp only [Function.comp_apply]
   cases p x <;> rfl
 
-/-- `filter_ge_i32_to_bitmap(data, t)` is a bitmap that is well formed at `data.len()` and
+/-- `filter_ge_i64_to_bitmap(data, t)` is a bitmap that is well formed at `data.len()` and
 reads `data[i] >= t` at entry `i`. -/
-theorem filterGeI32ToBitmap_spec (data : List Int) (threshold : Int) :
-    (filterGeI32ToBitmap data threshold).WF data.length ∧
-      (filterGeI32ToBitmap data threshold).denote data.length =
+theorem filterGeI64ToBitmap_spec (data : List Int) (threshold : Int) :
+    (filterGeI64ToBitmap data threshold).WF data.length ∧
+      (filterGeI64ToBitmap data threshold).denote data.length =
         data.map (fun x => decide (x ≥ threshold)) :=
   pack_filterBytes _ data
 
-/-- `filter_eq_i32_to_bitmap(data, v)` is a bitmap that is well formed at `data.len()` and
+/-- `filter_eq_i64_to_bitmap(data, v)` is a bitmap that is well formed at `data.len()` and
 reads `data[i] == v` at entry `i`. -/
-theorem filterEqI32ToBitmap_spec (data : List Int) (value : Int) :
-    (filterEqI32ToBitmap data value).WF data.length ∧
-      (filterEqI32ToBitmap data value).denote data.length =
+theorem filterEqI64ToBitmap_spec (data : List Int) (value : Int) :
+    (filterEqI64ToBitmap data value).WF data.length ∧
+      (filterEqI64ToBitmap data value).denote data.length =
         data.map (fun x => decide (x = value)) :=
   pack_filterBytes _ data
 
-/-- On a zeroed buffer of length `data.len()`, each `i32` filter kernel writes `1` exactly
+/-- On a zeroed buffer of length `data.len()`, each `i64` filter kernel writes `1` exactly
 where its comparison holds and `0` elsewhere. -/
-theorem filterI32_spec (data : List Int) (t : Int) :
+theorem filterI64_spec (data : List Int) (t : Int) :
     let zeros := List.replicate data.length (0 : UInt8)
-    filterGeI32 data t zeros = data.map (fun x => boolToU8 (decide (x ≥ t))) ∧
-    filterEqI32 data t zeros = data.map (fun x => boolToU8 (decide (x = t))) ∧
-    filterGtI32 data t zeros = data.map (fun x => boolToU8 (decide (x > t))) ∧
-    filterLeI32 data t zeros = data.map (fun x => boolToU8 (decide (x ≤ t))) ∧
-    filterLtI32 data t zeros = data.map (fun x => boolToU8 (decide (x < t))) ∧
-    filterNeI32 data t zeros = data.map (fun x => boolToU8 (decide (x ≠ t))) :=
+    filterGeI64 data t zeros = data.map (fun x => boolToU8 (decide (x ≥ t))) ∧
+    filterEqI64 data t zeros = data.map (fun x => boolToU8 (decide (x = t))) ∧
+    filterGtI64 data t zeros = data.map (fun x => boolToU8 (decide (x > t))) ∧
+    filterLeI64 data t zeros = data.map (fun x => boolToU8 (decide (x ≤ t))) ∧
+    filterLtI64 data t zeros = data.map (fun x => boolToU8 (decide (x < t))) ∧
+    filterNeI64 data t zeros = data.map (fun x => boolToU8 (decide (x ≠ t))) :=
   ⟨filterBytes_zeros _ _, filterBytes_zeros _ _, filterBytes_zeros _ _, filterBytes_zeros _ _,
     filterBytes_zeros _ _, filterBytes_zeros _ _⟩
 
-/-- For any comparison (so for each of the six `f32` kernels), the kernel on a zeroed buffer
+/-- For any comparison (so for each of the six `f64` kernels), the kernel on a zeroed buffer
 writes `cmp(data[i], rhs) as u8`. Packing those bytes gives a bitmap that is well formed at
 `data.len()` and reads `cmp(data[i], rhs)` at entry `i`. -/
-theorem filterCmpF32_spec {F : Type} [Inhabited F] (cmp : F → F → Bool) (data : List F)
+theorem filterCmpF64_spec {F : Type} [Inhabited F] (cmp : F → F → Bool) (data : List F)
     (rhs : F) :
-    filterCmpF32 cmp data rhs (List.replicate data.length 0) =
+    filterCmpF64 cmp data rhs (List.replicate data.length 0) =
         data.map (fun x => boolToU8 (cmp x rhs)) ∧
-      (Bitmap.packFromBytes (filterCmpF32 cmp data rhs (List.replicate data.length 0))).WF
+      (Bitmap.packFromBytes (filterCmpF64 cmp data rhs (List.replicate data.length 0))).WF
         data.length ∧
-      (Bitmap.packFromBytes (filterCmpF32 cmp data rhs (List.replicate data.length 0))).denote
+      (Bitmap.packFromBytes (filterCmpF64 cmp data rhs (List.replicate data.length 0))).denote
         data.length = data.map (fun x => cmp x rhs) :=
   ⟨filterBytes_zeros _ _, pack_filterBytes (fun x => cmp x rhs) data⟩
 
@@ -1266,11 +1266,11 @@ theorem sum_select (data : List Int) (g : Nat → Bool) :
     rw [this]
     cases g 0 <;> simp
 
-/-- `sum_i32_selected(data, sel)` is the sum of `data[i]` over the rows `i` that `sel`
+/-- `sum_i64_selected(data, sel)` is the sum of `data[i]` over the rows `i` that `sel`
 selects (entry `i` of its denotation at `data.len()`). This holds for any bitmap: only the
 first `data.len()` bits are read. -/
-theorem sumI32Selected_spec (data : List Int) (selection : Bitmap) :
-    sumI32Selected data selection =
+theorem sumI64Selected_spec (data : List Int) (selection : Bitmap) :
+    sumI64Selected data selection =
       (((data.zip (selection.denote data.length)).filter (·.2)).map (·.1)).sum := by
   have hmask : ∀ i, i < data.length →
       (((selection.unpackToBytes data.length).getD i 0).toNat : Int) =
@@ -1279,7 +1279,7 @@ theorem sumI32Selected_spec (data : List Int) (selection : Bitmap) :
     rw [Bitmap.unpackToBytes_eq, getD_of_lt (by simpa using hi), List.getElem_map,
       Bitmap.getElem_denote]
     cases selection.get i <;> rfl
-  unfold sumI32Selected
+  unfold sumI64Selected
   simp only []
   rw [foldl_add_range, Int.zero_add, Bitmap.denote, ← sum_select]
   congr 1
@@ -1288,18 +1288,18 @@ theorem sumI32Selected_spec (data : List Int) (selection : Bitmap) :
   rw [hmask i (List.mem_range.mp hi)]
   cases selection.get i <;> simp
 
-/-- Rust accumulates in `i64`. Suppose every `data[i]` is an `i32` and there are at most
-`2^32` rows. Then every intermediate `total` of the loop (after any `k ≤ data.len()` steps)
-lies in the `i64` range `[-2^63, 2^63)`, and so does each product `data[i] * mask[i]`
-(`mask[i]` is 0 or 1). So the Rust `i64` arithmetic never overflows and computes the same
+/-- Rust accumulates in `i128`. Suppose every `data[i]` is an `i64` and there are at most
+`2^64` rows. Then every intermediate `total` of the loop (after any `k ≤ data.len()` steps)
+lies in the `i128` range `[-2^127, 2^127)`, and so does each product `data[i] * mask[i]`
+(`mask[i]` is 0 or 1). So the Rust `i128` arithmetic never overflows and computes the same
 value as the `Int` model. -/
-theorem sumI32Selected_no_overflow (data : List Int) (selection : Bitmap)
-    (hdata : ∀ x ∈ data, -2 ^ 31 ≤ x ∧ x < 2 ^ 31) (hlen : data.length ≤ 2 ^ 32)
+theorem sumI64Selected_no_overflow (data : List Int) (selection : Bitmap)
+    (hdata : ∀ x ∈ data, -2 ^ 63 ≤ x ∧ x < 2 ^ 63) (hlen : data.length ≤ 2 ^ 64)
     (k : Nat) (hk : k ≤ data.length) :
-    -2 ^ 63 ≤ (List.range k).foldl (fun total i => total + data.getD i 0 *
+    -2 ^ 127 ≤ (List.range k).foldl (fun total i => total + data.getD i 0 *
         (((selection.unpackToBytes data.length).getD i 0).toNat : Int)) 0 ∧
       (List.range k).foldl (fun total i => total + data.getD i 0 *
-        (((selection.unpackToBytes data.length).getD i 0).toNat : Int)) 0 < 2 ^ 63 := by
+        (((selection.unpackToBytes data.length).getD i 0).toNat : Int)) 0 < 2 ^ 127 := by
   have hm : ∀ i, (((selection.unpackToBytes data.length).getD i 0).toNat : Int) = 0 ∨
       (((selection.unpackToBytes data.length).getD i 0).toNat : Int) = 1 := by
     intro i
@@ -1308,7 +1308,7 @@ theorem sumI32Selected_no_overflow (data : List Int) (selection : Bitmap)
       cases (selection.denote data.length)[i]'(by simpa using hi) <;> simp [boolToU8]
     · rw [getD_of_length_le (by simp [Bitmap.unpackToBytes]; omega)]
       simp
-  have hd : ∀ i, -2147483648 ≤ data.getD i 0 ∧ data.getD i 0 < 2147483648 := by
+  have hd : ∀ i, -9223372036854775808 ≤ data.getD i 0 ∧ data.getD i 0 < 9223372036854775808 := by
     intro i
     by_cases hi : i < data.length
     · rw [getD_of_lt hi]
@@ -1316,11 +1316,11 @@ theorem sumI32Selected_no_overflow (data : List Int) (selection : Bitmap)
       simpa using this
     · rw [getD_of_length_le (by omega)]
       simp
-  have inv : ∀ k : Nat, -((k : Int) * 2147483648) ≤ (List.range k).foldl (fun total i => total +
+  have inv : ∀ k : Nat, -((k : Int) * 9223372036854775808) ≤ (List.range k).foldl (fun total i => total +
         data.getD i 0 * (((selection.unpackToBytes data.length).getD i 0).toNat : Int)) 0 ∧
       (List.range k).foldl (fun total i => total + data.getD i 0 *
         (((selection.unpackToBytes data.length).getD i 0).toNat : Int)) 0 ≤
-        (k : Int) * 2147483647 := by
+        (k : Int) * 9223372036854775807 := by
     intro k
     induction k with
     | zero => simp
@@ -1330,7 +1330,7 @@ theorem sumI32Selected_no_overflow (data : List Int) (selection : Bitmap)
       rcases hm k with h | h <;> rw [h] <;> simp only [Int.mul_zero, Int.mul_one, Int.add_zero] <;>
         push_cast <;> omega
   have := inv k
-  have hk' : (k : Int) ≤ 4294967296 := by omega
+  have hk' : (k : Int) ≤ 18446744073709551616 := by omega
   constructor <;> omega
 
 /-- On a well-formed selection, `count_selected` is the number of selected rows. -/

@@ -44,38 +44,83 @@ namespace Logq
 
 open Value
 
-/-- The number type of SUM/AVG accumulators and how values enter it. -/
+/-- The number type of float SUM/AVG accumulators and how values enter it. -/
 structure SumOps (σ : Type) where
   zero : σ
   add : σ → σ → σ
   /-- `i as f64` -/
   ofInt : Int → σ
-  /-- `f as f64` -/
-  ofF32 : UInt32 → σ
+  /-- `f` (binary64 bit pattern) -/
+  ofF64 : UInt64 → σ
 
-/-- The laws under which partial sums may be merged. -/
+/-- The laws under which partial sums may be merged (associative monoid + integer homomorphism
+so promoting an exact integer subtotal to `σ` commutes with parallel merging). -/
 structure SumOps.Lawful {σ : Type} (ops : SumOps σ) : Prop where
   add_assoc : ∀ a b c, ops.add (ops.add a b) c = ops.add a (ops.add b c)
   zero_add : ∀ a, ops.add ops.zero a = a
   add_zero : ∀ a, ops.add a ops.zero = a
+  ofInt_add : ∀ a b, ops.ofInt (a + b) = ops.add (ops.ofInt a) (ops.ofInt b)
 
-/-- The f64 accumulator used by the executable model, as in Rust (`f64` sums of exactly
-converted `i32` and `f32` values). -/
+/-- The f64 accumulator used by the executable model, as in Rust (`f64` sums for mixed/float
+SUM and AVG; integer-only SUM stays in exact `Int`/`i128` via `SumState.intOnly`). -/
 def f64Ops : SumOps Float where
   zero := 0.0
   add := (· + ·)
   ofInt := Float.ofInt
-  ofF32 := fun b => (Float32.ofBits b).toFloat
+  ofF64 := Float.ofBits
 
-/-- Exact integer accumulation; lawful. (Floats are mapped to their integer part in units of
-`2^-149`, i.e. exactly scaled.) -/
+/-- Exact integer accumulation; lawful. (Finite floats are mapped to their exact value in units of
+`2^-1074`.) -/
 def intOps : SumOps Int where
   zero := 0
   add := (· + ·)
-  ofInt := fun i => i * scale149
-  ofF32 := fun b => (f32Scaled b).getD 0
+  ofInt := fun i => i * scale1074
+  ofF64 := fun b => match f64NumKey b with | .fin z => z | _ => 0
 
-theorem intOps_lawful : intOps.Lawful := ⟨Int.add_assoc, Int.zero_add, Int.add_zero⟩
+theorem intOps_lawful : intOps.Lawful :=
+  ⟨Int.add_assoc, Int.zero_add, Int.add_zero, fun a b => Int.add_mul a b scale1074⟩
+
+/-- Running state for `SUM`: exact integer subtotal while only `Int64` values have been seen
+(`i128` in Rust, checked `inI64` on finalize), promoting to `σ` (`f64`) on the first float. -/
+inductive SumState (σ : Type) where
+  | empty
+  | intOnly (s : Int)
+  | float (s : σ)
+
+namespace SumState
+
+variable {σ : Type} (ops : SumOps σ)
+
+def addInt : SumState σ → Int → SumState σ
+  | .empty, i => .intOnly i
+  | .intOnly s, i => .intOnly (s + i)
+  | .float s, i => .float (ops.add s (ops.ofInt i))
+
+def addF64 : SumState σ → UInt64 → SumState σ
+  | .empty, b => .float (ops.ofF64 b)
+  | .intOnly s, b => .float (ops.add (ops.ofInt s) (ops.ofF64 b))
+  | .float s, b => .float (ops.add s (ops.ofF64 b))
+
+def combine : SumState σ → SumState σ → SumState σ
+  | a, .empty => a
+  | .empty, b => b
+  | .intOnly a, .intOnly b => .intOnly (a + b)
+  | .intOnly a, .float b => .float (ops.add (ops.ofInt a) b)
+  | .float a, .intOnly b => .float (ops.add a (ops.ofInt b))
+  | .float a, .float b => .float (ops.add a b)
+
+theorem combine_empty (a : SumState σ) : combine ops a .empty = a := by
+  cases a <;> rfl
+
+theorem combine_addInt (hl : ops.Lawful) (a b : SumState σ) (i : Int) :
+    addInt ops (combine ops a b) i = combine ops a (addInt ops b i) := by
+  cases a <;> cases b <;> simp [combine, addInt, Int.add_assoc, hl.add_assoc, hl.ofInt_add]
+
+theorem combine_addF64 (hl : ops.Lawful) (a b : SumState σ) (f : UInt64) :
+    addF64 ops (combine ops a b) f = combine ops a (addF64 ops b f) := by
+  cases a <;> cases b <;> simp [combine, addF64, hl.add_assoc, hl.ofInt_add]
+
+end SumState
 
 /-! ## Family-partitioned MIN / MAX state -/
 
@@ -366,7 +411,7 @@ inductive AggKind where
 inductive Acc (σ : Type) where
   | countStar (n : Nat)
   | count (n : Nat)
-  | sum (s : Option σ)
+  | sum (s : SumState σ)
   | avg (s : σ) (n : Nat)
   | min (st : ExtremumState)
   | max (st : ExtremumState)
@@ -381,39 +426,35 @@ variable {σ : Type} (ops : SumOps σ)
 def init : AggKind → Acc σ
   | .countStar => .countStar 0
   | .count => .count 0
-  | .sum => .sum none
+  | .sum => .sum .empty
   | .avg => .avg ops.zero 0
   | .min => .min .empty
   | .max => .max .empty
   | .first => .first none
   | .last => .last none
 
-/-- The f64 image of a numeric value; `none` for every other value (`InvalidType`). -/
+/-- The `σ` image of a numeric value (for `AVG`); `none` for every other value (`InvalidType`). -/
 def numeric (v : Value) : Option σ :=
   match v with
   | .int i => some (ops.ofInt i)
-  | .float b => some (ops.ofF32 b)
+  | .float b => some (ops.ofF64 b)
   | _ => none
-
-/-- Add to an optional running sum (`Sum(None)` starts at the first value, not at zero). -/
-def addOpt (s : Option σ) (x : σ) : σ :=
-  match s with
-  | none => x
-  | some s => ops.add s x
 
 /-- `AccumulatorState::accumulate` (and `accumulate_row` for COUNT(*), whose argument is
 ignored): MISSING is skipped by COUNT, SUM, AVG, MIN, MAX, FIRST and LAST; NULL is skipped
 by COUNT, SUM, AVG, MIN and MAX, and retained by FIRST and LAST; SUM and AVG reject
-non-numbers; MIN and MAX track per-family extrema (`ExtremumState`). -/
+non-numbers; integer-only SUM stays in exact `SumState.intOnly` while float/mixed SUM
+promotes to `SumState.float`; MIN and MAX track per-family extrema (`ExtremumState`). -/
 def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
   match a with
   | .countStar n => .ok (.countStar (n + 1))
   | .count n => .ok (.count (if v.isAbsent then n else n + 1))
   | .sum s =>
     if v.isAbsent then .ok (.sum s) else
-    match numeric ops v with
-    | none => .error .invalidType
-    | some x => .ok (.sum (some (addOpt ops s x)))
+    match v with
+    | .int i => .ok (.sum (SumState.addInt ops s i))
+    | .float b => .ok (.sum (SumState.addF64 ops s b))
+    | _ => .error .invalidType
   | .avg s n =>
     if v.isAbsent then .ok (.avg s n) else
     match numeric ops v with
@@ -424,19 +465,12 @@ def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
   | .first c => .ok (.first (if v == .missing then c else c.or (some v)))
   | .last c => .ok (.last (if v == .missing then c else some v))
 
-/-- Combine two optional partial sums (`merge_accumulator`, SUM arm). -/
-def combine (a b : Option σ) : Option σ :=
-  match a, b with
-  | a, none => a
-  | none, some y => some y
-  | some x, some y => some (ops.add x y)
-
 /-- `merge_accumulator`: combines the state of an earlier chunk (`a`) with that of a later one
 (`b`), for all eight parallel aggregates. -/
 def merge : Acc σ → Acc σ → Acc σ
   | .countStar m, .countStar n => .countStar (m + n)
   | .count m, .count n => .count (m + n)
-  | .sum a, .sum b => .sum (combine ops a b)
+  | .sum a, .sum b => .sum (SumState.combine ops a b)
   | .avg s m, .avg t n => .avg (ops.add s t) (m + n)
   | .min a, .min b => .min (ExtremumState.merge false a b)
   | .max a, .max b => .max (ExtremumState.merge true a b)
@@ -472,7 +506,7 @@ theorem step_sameKind {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') (h
     by_cases hv : v.isAbsent = true
     · simp only [hv, ite_true] at h; cases h; trivial
     · simp only [hv, Bool.false_eq_true, ite_false] at h
-      cases hn : numeric ops v <;> rw [hn] at h <;> cases h; trivial
+      cases v <;> simp at h <;> cases h <;> trivial
   | avg s n =>
     simp only [step] at h
     by_cases hv : v.isAbsent = true
@@ -505,10 +539,6 @@ theorem merge_mergeable {a b : Acc σ} (h : SameKind a b) : Mergeable (merge ops
   · exact ExtremumState.wf_merge false h.1 h.2
   · exact ExtremumState.wf_merge true h.1 h.2
 
-theorem combine_addOpt (hl : ops.Lawful) (a b : Option σ) (x : σ) :
-    some (addOpt ops (combine ops a b) x) = combine ops a (some (addOpt ops b x)) := by
-  cases a <;> cases b <;> simp [combine, addOpt, hl.add_assoc]
-
 /-- Merging, then stepping the merged state, is stepping the later state, then merging: the
 accumulator update commutes with the merge for all eight aggregate kinds. -/
 theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKind a b)
@@ -522,12 +552,9 @@ theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKin
     by_cases hv : v.isAbsent = true
     · simp only [hv, ite_true] at hb; cases hb; simp [merge, step, hv]
     · simp only [hv, Bool.false_eq_true, ite_false] at hb
-      cases hn : numeric ops v with
-      | none => rw [hn] at hb; cases hb
-      | some x =>
-        rw [hn] at hb; cases hb
-        simp only [merge, step, hv, Bool.false_eq_true, ite_false, hn]
-        rw [combine_addOpt ops hl]
+      cases v <;> simp only [Except.ok.injEq, reduceCtorEq] at hb
+      · subst hb; simp [merge, step, hv, SumState.combine_addInt ops hl]
+      · subst hb; simp [merge, step, hv, SumState.combine_addF64 ops hl]
   · rename_i s m t n
     simp only [step] at hb
     by_cases hv : v.isAbsent = true
@@ -567,7 +594,7 @@ theorem merge_step_error (a b : Acc σ) (v : Value) (e : EvalError) (hk : SameKi
     by_cases hv : v.isAbsent = true
     · simp [hv] at hb
     · simp only [hv, Bool.false_eq_true, ite_false] at hb ⊢
-      cases hn : numeric ops v <;> rw [hn] at hb <;> simp_all
+      cases v <;> simp_all
   · simp only [step] at hb ⊢
     simp only [merge]
     by_cases hv : v.isAbsent = true
@@ -584,7 +611,7 @@ theorem merge_init (hl : ops.Lawful) (a b : Acc σ) (hk : SameKind a b)
     (hb : ∃ k, b = init ops k) : merge ops a b = a := by
   obtain ⟨k, rfl⟩ := hb
   cases a <;> cases k <;>
-    simp_all [SameKind, init, merge, combine, hl.add_zero, ExtremumState.merge_empty]
+    simp_all [SameKind, init, merge, SumState.combine_empty, hl.add_zero, ExtremumState.merge_empty]
 
 /-- The kind and well-formedness are preserved along a fold. -/
 theorem foldAcc_sameKind (zs : List Value) (c c' : Acc σ) (hc : Mergeable c)
@@ -682,13 +709,79 @@ theorem foldAcc_count (n : Nat) (vs : List Value) :
 
 /-- SUM over arguments that are all NULL or MISSING stays empty and finalises to NULL. -/
 theorem foldAcc_sum_absent (vs : List Value) (h : ∀ v ∈ vs, v.isAbsent = true) :
-    foldAcc ops (.sum none) vs = .ok (.sum none) := by
+    foldAcc ops (.sum .empty) vs = .ok (.sum .empty) := by
   induction vs with
   | nil => rfl
   | cons v vs ih =>
     simp only [foldAcc, List.foldlM_cons] at ih ⊢
     rw [step_absent ops _ v (h v (List.mem_cons_self ..)) (by simp)]
     exact ih (fun w hw => h w (List.mem_cons_of_mem _ hw))
+
+/-- **Unconditional exactness of integer-only `SUM` under ANY `SumOps` (including IEEE `f64Ops`):**
+when all non-absent values in `xs ++ ys` are integers, parallel `SUM` merging equals sequential
+`SUM` with exact arbitrary-precision integer (`i128` in Rust) arithmetic — no floating-point
+rounding or reassociation occurs. -/
+theorem foldAcc_sum_intOnly_append (xs ys : List Value)
+    (hxs : ∀ v ∈ xs, v.isAbsent = true ∨ ∃ i, v = .int i)
+    (hys : ∀ v ∈ ys, v.isAbsent = true ∨ ∃ i, v = .int i) :
+    foldAcc ops (.sum .empty) (xs ++ ys) =
+      (foldAcc ops (.sum .empty) xs).bind fun a =>
+        (foldAcc ops (.sum .empty) ys).map fun b => merge ops a b := by
+  have hstep_int : ∀ (s : SumState σ) (zs : List Value),
+      (s = .empty ∨ ∃ n, s = .intOnly n) →
+      (∀ v ∈ zs, v.isAbsent = true ∨ ∃ i, v = .int i) →
+      ∃ s', (s' = .empty ∨ ∃ n, s' = .intOnly n) ∧ foldAcc ops (.sum s) zs = .ok (.sum s') := by
+    intro s zs hs hzs
+    induction zs generalizing s with
+    | nil => exact ⟨s, hs, rfl⟩
+    | cons z zs ih =>
+      rcases hzs z (by simp) with habs | ⟨i, rfl⟩
+      · have h1 : step ops (.sum s) z = .ok (.sum s) := step_absent ops _ z habs (by simp)
+        simp only [foldAcc, List.foldlM_cons, h1]
+        exact ih s hs (fun w hw => hzs w (by simp [hw]))
+      · have h1 : step ops (.sum s) (.int i) = .ok (.sum (SumState.addInt ops s i)) := rfl
+        have hs' : SumState.addInt ops s i = .empty ∨ ∃ n, SumState.addInt ops s i = .intOnly n := by
+          rcases hs with rfl | ⟨n, rfl⟩
+          · exact Or.inr ⟨i, rfl⟩
+          · exact Or.inr ⟨n + i, rfl⟩
+        simp only [foldAcc, List.foldlM_cons, h1]
+        exact ih (SumState.addInt ops s i) hs' (fun w hw => hzs w (by simp [hw]))
+  have hfrom : ∀ (a b : SumState σ) (zs : List Value),
+      (a = .empty ∨ ∃ n, a = .intOnly n) →
+      (b = .empty ∨ ∃ n, b = .intOnly n) →
+      (∀ v ∈ zs, v.isAbsent = true ∨ ∃ i, v = .int i) →
+      foldAcc ops (.sum (SumState.combine ops a b)) zs =
+        (foldAcc ops (.sum b) zs).map (merge ops (.sum a)) := by
+    intro a b zs ha hb hzs
+    induction zs generalizing b with
+    | nil => rfl
+    | cons z zs ih =>
+      simp only [foldAcc, List.foldlM_cons]
+      rcases hzs z (by simp) with habs | ⟨i, rfl⟩
+      · rw [step_absent ops _ z habs (by simp), step_absent ops _ z habs (by simp)]
+        exact ih b hb (fun w hw => hzs w (by simp [hw]))
+      · have hcomb : SumState.addInt ops (SumState.combine ops a b) i =
+            SumState.combine ops a (SumState.addInt ops b i) := by
+          rcases ha with rfl | ⟨m, rfl⟩ <;> rcases hb with rfl | ⟨n, rfl⟩ <;>
+            simp [SumState.combine, SumState.addInt, Int.add_assoc]
+        have hb' : SumState.addInt ops b i = .empty ∨ ∃ n, SumState.addInt ops b i = .intOnly n := by
+          rcases hb with rfl | ⟨n, rfl⟩
+          · exact Or.inr ⟨i, rfl⟩
+          · exact Or.inr ⟨n + i, rfl⟩
+        change foldAcc ops (.sum (SumState.addInt ops (SumState.combine ops a b) i)) zs =
+          (foldAcc ops (.sum (SumState.addInt ops b i)) zs).map (merge ops (.sum a))
+        rw [hcomb]
+        exact ih (SumState.addInt ops b i) hb' (fun w hw => hzs w (by simp [hw]))
+  have hfold : foldAcc ops (.sum .empty) (xs ++ ys) =
+      (foldAcc ops (.sum .empty) xs).bind fun a => foldAcc ops a ys := by
+    simp only [foldAcc, List.foldlM_append]; rfl
+  rw [hfold]
+  obtain ⟨sa, hsa, hxa⟩ := hstep_int .empty xs (Or.inl rfl) hxs
+  rw [hxa]
+  simp only [Except.bind]
+  have := hfrom sa .empty ys hsa (Or.inl rfl) hys
+  rw [SumState.combine_empty] at this
+  exact this
 
 /-- Parallel MIN via `ExtremumState` produces the exact sequential MIN after finalization. -/
 theorem foldAcc_min_finalize (vs : List Value) :
@@ -734,7 +827,16 @@ theorem minMerge_not_sequential :
       (ExtremumState.merge false
         (xs.foldl (ExtremumState.step false) .empty)
         (ys.foldl (ExtremumState.step false) .empty)).finalize = some (.int 1) := by
-  refine ⟨rfl, rfl, rfl⟩
+  have h13 : lessThan (.int 1) (.int 3) = true := by
+    simp only [lessThan, numKey, intNumKey, cmpNumKey, beq_iff_eq, Int.compare_eq_lt]
+    exact Int.mul_lt_mul_of_pos_right (by decide : (1 : Int) < 3) scale1074_pos
+  have hs3 : lessThan (.str "s") (.int 3) = false := rfl
+  have h1s : lessThan (.int 1) (.str "s") = false := rfl
+  refine ⟨?_, ?_, ?_⟩
+  · simp [List.foldl, seqExtStep, isAbsent, optExt, minOpt, hs3, h13]
+  · simp [List.foldl, seqExtStep, isAbsent, optExt, minOpt, naiveMinMerge, h1s, hs3]
+  · simp [List.foldl, ExtremumState.step, ExtremumState.merge, ExtremumState.finalize,
+      ExtremumState.get, ExtremumState.empty, family, mergeOptExt, optExt, minOpt, h13]
 
 /-! ## Grouping -/
 

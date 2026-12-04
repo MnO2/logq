@@ -87,9 +87,9 @@ instance : Inhabited Cond := ⟨.const true⟩
 
 /-! ## Casts -/
 
-/-- `str::parse::<i32>`: an optional `+` or `-`, then at least one ASCII digit, nothing else,
-and the value must fit an i32. -/
-def parseI32 (s : String) : Option Int :=
+/-- `str::parse::<i64>`: an optional `+` or `-`, then at least one ASCII digit, nothing else,
+and the value must fit an i64. -/
+def parseI64 (s : String) : Option Int :=
   let cs := s.toList
   let (neg, digits) :=
     match cs with
@@ -99,30 +99,26 @@ def parseI32 (s : String) : Option Int :=
   if digits.isEmpty || !digits.all Char.isDigit then none else
   let n : Nat := digits.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0
   let v : Int := if neg then -(n : Int) else n
-  if inI32 v then some v else none
-
-/-- `f as i32` for an f32: truncation toward zero, saturating at the i32 bounds, NaN to 0. -/
-def f32ToI32 (b : UInt32) : Int :=
-  if f32IsNaN b then 0 else
-  let m : Int := (f32Mag b / 2 ^ 149 : Nat)
-  let v := if f32Sign b then -m else m
-  if v < I32Min then I32Min else if v > I32Max then I32Max else v
+  if inI64 v then some v else none
 
 /-- `cast_value` (`src/execution/types.rs`) for the casts the fragment uses. NULL and MISSING
-pass through. Float-to-string and string-to-float casts (which go through Rust's float
-formatting and parsing) are outside the fragment. -/
+pass through. `CAST(f64 AS INT)` truncates toward zero and errors (`numericOverflow`) when
+non-finite or outside `i64::MIN..=i64::MAX` (never saturating). Float-to-string and
+string-to-float casts are outside the differential fragment. -/
 def castValue (v : Value) (t : CastType) : Except EvalError Value :=
   match v, t with
   | .null, _ => .ok .null
   | .missing, _ => .ok .missing
   | .int i, .int => .ok (.int i)
-  | .float b, .int => .ok (.int (f32ToI32 b))
-  | .str s, .int => match parseI32 s with
+  | .float b, .int => match f64TruncToCheckedI64 b with
+    | some i => .ok (.int i)
+    | none => .error .numericOverflow
+  | .str s, .int => match parseI64 s with
     | some i => .ok (.int i)
     | none => .error .typeMismatch
   | .bool b, .int => .ok (.int (if b then 1 else 0))
   | .float b, .float => .ok (.float b)
-  | .int i, .float => .ok (.float (intToF32 i))
+  | .int i, .float => .ok (.float (intToF64 i))
   | .str s, .varchar => .ok (.str s)
   | .int i, .varchar => .ok (.str (toString i))
   | .bool b, .varchar => .ok (.str (if b then "true" else "false"))
@@ -459,15 +455,20 @@ def AggCall.arg : AggCall → Expr
   | .countStar => .lit (.bool true)
   | .count e | .sum e | .avg e | .min e | .max e | .first e | .last e => e
 
-/-- `AccumulatorState::finalize` with f64 accumulators. -/
-def finalize : Acc Float → Value
-  | .countStar n | .count n => .int n
-  | .sum none => .null
-  | .sum (some s) => .float s.toFloat32.toBits
-  | .avg _ 0 => .null
-  | .avg s n => .float (s / n.toFloat).toFloat32.toBits
-  | .min st | .max st => st.finalize.getD .null
-  | .first v | .last v => v.getD .null
+/-- `AccumulatorState::finalize`: integer-only `SUM` checks `i64` range at finalization;
+mixed/float `SUM` and `AVG` produce `Float64`; counts check `i64` range. -/
+def finalize : Acc Float → Except EvalError Value
+  | .countStar n | .count n =>
+    if inI64 n then .ok (.int n) else .error .numericOverflow
+  | .sum .empty => .ok .null
+  | .sum (.intOnly s) =>
+    if inI64 s then .ok (.int s) else .error .numericOverflow
+  | .sum (.float s) => .ok (.float s.toBits)
+  | .avg _ 0 => .ok .null
+  | .avg s n =>
+    if inI64 n then .ok (.float (s / n.toFloat).toBits) else .error .numericOverflow
+  | .min st | .max st => .ok (st.finalize.getD .null)
+  | .first v | .last v => .ok (v.getD .null)
 
 /-- Grouped (or global) aggregation over the rows that pass WHERE. -/
 def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
@@ -480,7 +481,9 @@ def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option
     let kvals := keys.map r.get
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
     Group.insertRow f64Ops kinds gs (kvals, args)
-  return groups.map fun g => g.rep ++ g.accs.map finalize
+  groups.mapM fun g => do
+    let vals ← g.accs.mapM finalize
+    return g.rep ++ vals
 
 /-- The output columns of a query. -/
 def Query.columns : Query → List String
