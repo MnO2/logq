@@ -593,3 +593,114 @@ fn limit_satisfied_before_a_failing_row_reports_no_error() {
         }
     }
 }
+
+/// Differential testing (`lean/Logq/MultiQuery.lean`) found that `BatchHashJoinOperator`
+/// attached `left_bare_fallback` to `ColumnScope::Both` slots on `INNER JOIN` and residual
+/// schemas, leaking `a.y` into qualified `b.y` whenever `y` was `MISSING` in `b`.
+#[test]
+fn inner_join_missing_right_column_does_not_leak_left_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let fa = dir.path().join("a.jsonl");
+    let fb = dir.path().join("b.jsonl");
+    std::fs::write(&fa, "{\"k\": 2, \"y\": 0.5}\n{\"k\": 1, \"y\": 1.0}\n").unwrap();
+    std::fs::write(&fb, "{\"k\": 2, \"x\": 7}\n{\"k\": 1, \"y\": 2.0}\n").unwrap();
+
+    let run = |sql: &str, mode: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args(["query", "--output", "json"]);
+        match mode {
+            "row" => {
+                cmd.args(["--threads", "1", "--table", "a:jsonl=stdin", "--table"]);
+                cmd.arg(format!("b:jsonl={}", fb.display()));
+                cmd.stdin(Stdio::from(std::fs::File::open(&fa).unwrap()));
+            }
+            "batch" => {
+                cmd.args(["--threads", "1", "--table"]);
+                cmd.arg(format!("a:jsonl={}", fa.display()));
+                cmd.args(["--table", &format!("b:jsonl={}", fb.display())]);
+                cmd.stdin(Stdio::null());
+            }
+            _ => {
+                cmd.args(["--threads", "4", "--table"]);
+                cmd.arg(format!("a:jsonl={}", fa.display()));
+                cmd.args(["--table", &format!("b:jsonl={}", fb.display())]);
+                cmd.stdin(Stdio::null());
+            }
+        }
+        cmd.arg(sql);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` ({mode}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    for (sql, expected) in [
+        (
+            "select a.k as ak, a.y as ay, b.y as by_val, b.y is missing as m from a inner join b on a.k = b.k order by ak asc",
+            "[{\"ak\":1,\"ay\":1,\"by_val\":2,\"m\":false},{\"ak\":2,\"ay\":0.5,\"by_val\":null,\"m\":true}]",
+        ),
+        (
+            "select b.k, max(b.y) as mx from a inner join b on a.k = b.k where not b.y < a.y group by b.k",
+            "[{\"k\":1,\"mx\":2}]",
+        ),
+        (
+            "select a.k as ak, b.y as by_val from a inner join b on a.k = b.k and not b.y < a.y",
+            "[{\"ak\":1,\"by_val\":2}]",
+        ),
+    ] {
+        for mode in ["row", "batch", "parallel"] {
+            assert_eq!(run(sql, mode), expected, "`{sql}` on {mode}");
+        }
+    }
+}
+
+/// Differential testing (`lean/Logq/MultiQuery.lean`) found that `HashJoinStream` let a bare
+/// JSON field on the right side (or its NULL-padded record) overwrite the left table's alias
+/// scope when they shared the same name (e.g., `a RIGHT JOIN b` where table `a` has field `"b"`).
+#[test]
+fn join_left_alias_survives_colliding_right_field_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let fa = dir.path().join("a.jsonl");
+    let fb = dir.path().join("b.jsonl");
+    std::fs::write(&fa, "{\"k\": 1, \"b\": false}\n").unwrap();
+    std::fs::write(
+        &fb,
+        "{\"k\": 1, \"x\": 10, \"b\": true}\n{\"k\": 2, \"x\": 20, \"b\": false}\n",
+    )
+    .unwrap();
+
+    for mode in ["row", "batch", "parallel"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args(["query", "--output", "json"]);
+        match mode {
+            "row" => {
+                cmd.args(["--threads", "1", "--table", "a:jsonl=stdin", "--table"]);
+                cmd.arg(format!("b:jsonl={}", fb.display()));
+                cmd.stdin(Stdio::from(std::fs::File::open(&fa).unwrap()));
+            }
+            "batch" => {
+                cmd.args(["--threads", "1", "--table"]);
+                cmd.arg(format!("a:jsonl={}", fa.display()));
+                cmd.args(["--table", &format!("b:jsonl={}", fb.display())]);
+                cmd.stdin(Stdio::null());
+            }
+            _ => {
+                cmd.args(["--threads", "4", "--table"]);
+                cmd.arg(format!("a:jsonl={}", fa.display()));
+                cmd.args(["--table", &format!("b:jsonl={}", fb.display())]);
+                cmd.stdin(Stdio::null());
+            }
+        }
+        cmd.arg("select a.k as ak, b.k as bk, b.x as bx, b.b as bb from a right join b on a.k = b.k order by bk asc");
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "[{\"ak\":1,\"bk\":1,\"bx\":10,\"bb\":true},{\"ak\":null,\"bk\":2,\"bx\":20,\"bb\":false}]",
+            "mode={mode}"
+        );
+    }
+}

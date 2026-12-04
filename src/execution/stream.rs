@@ -1161,8 +1161,15 @@ impl HashJoinStream {
         Record::new_with_variables(variables)
     }
 
+    fn merge_records(&self, left: &Record, right: &Record) -> Record {
+        let mut variables = left.merge(right).into_variables();
+        restore_left_scopes(&mut variables, left, &self.left_key_fields);
+        Record::new_with_variables(variables)
+    }
+
     fn residual_variables(&self, left: &Record, right: &Record) -> Variables {
         let mut variables = left.merge(right).into_variables();
+        restore_left_scopes(&mut variables, left, &self.left_key_fields);
         add_join_scopes(&mut variables, left, &self.left_key_fields);
         add_join_scopes(&mut variables, right, &self.right_key_fields);
         variables
@@ -1175,6 +1182,22 @@ fn join_value(record: &Record, path: &ast::PathExpr) -> Value {
         record.get(&ast::PathExpr::new(path.path_segments[1..].to_vec()))
     } else {
         value
+    }
+}
+
+/// Preserve the left table's alias scope object when a right-side bare field (or NULL-padded
+/// unmatched record) happens to share the same name as the left table's alias (e.g. `a RIGHT
+/// JOIN b` where table `a` has a JSON field named `"b"`).
+fn restore_left_scopes(variables: &mut Variables, left: &Record, key_fields: &[ast::PathExpr]) {
+    for path in key_fields {
+        let [PathSegment::AttrName(scope), ..] = path.path_segments.as_slice() else {
+            continue;
+        };
+        if path.path_segments.len() > 1 {
+            if let Some(val @ Value::Object(_)) = left.to_variables().get(scope) {
+                variables.insert(scope.clone(), val.clone());
+            }
+        }
     }
 }
 
@@ -1202,7 +1225,7 @@ impl RecordStream for HashJoinStream {
                     let right_idx = self.current_match_indices[self.match_index] as usize;
                     self.match_index += 1;
                     let right = &self.build_records[right_idx];
-                    let merged = left.merge(right);
+                    let merged = self.merge_records(left, right);
 
                     // Apply residual filter if present
                     if let Some(ref residual) = self.residual {
@@ -1224,7 +1247,7 @@ impl RecordStream for HashJoinStream {
                 if self.join_type == LogicalJoinType::Left {
                     let left = self.current_left.take().unwrap();
                     let null_right = self.null_padded_right_record();
-                    return Ok(Some(left.merge(&null_right)));
+                    return Ok(Some(self.merge_records(&left, &null_right)));
                 }
                 // INNER JOIN: just move on to next left row
             }
@@ -1242,7 +1265,7 @@ impl RecordStream for HashJoinStream {
                         // NULL keys never match
                         if self.join_type == LogicalJoinType::Left {
                             let null_right = self.null_padded_right_record();
-                            return Ok(Some(left_record.merge(&null_right)));
+                            return Ok(Some(self.merge_records(&left_record, &null_right)));
                         }
                         // INNER: skip this row entirely
                         continue;

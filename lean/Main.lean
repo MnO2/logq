@@ -1,4 +1,5 @@
 import Logq.Query
+import Logq.MultiQuery
 
 /-!
 # `logq-model`: run queries through the reference interpreter
@@ -240,11 +241,51 @@ def parseQuery : SExp → Except String Query
     return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l)
   | _ => .error "malformed query"
 
+def parseJoinKind : String → Except String JoinKind
+  | "inner" => .ok .inner
+  | "left" => .ok .left
+  | "right" => .ok .right
+  | s => .error s!"unknown join kind '{s}'"
+
+def parseSetOpKind : String → Except String SetOpKind
+  | "union-all" => .ok .unionAll
+  | "union" => .ok .union
+  | "intersect" => .ok .intersect
+  | "intersect-all" => .ok .intersectAll
+  | "except" => .ok .except
+  | "except-all" => .ok .exceptAll
+  | s => .error s!"unknown set op '{s}'"
+
+def parseResidual : SExp → Except String (Option Cond)
+  | .list [.atom "res"] => .ok none
+  | .list [.atom "res", c] => some <$> parseCond c
+  | _ => .error "malformed residual predicate"
+
+def parseMultiQuery : SExp → Except String MultiQuery
+  | .list [.atom "from", .atom tbl, q] => return .single tbl (← parseQuery q)
+  | .list [.atom "join", .atom k, .atom lt, .atom rt, .list (.atom "keys" :: ks), res, body] => do
+    let kind ← parseJoinKind k
+    let keys ← ks.mapM fun
+      | .list [.atom lk, .atom rk] => .ok (lk, rk)
+      | _ => .error "malformed join key pair"
+    return .join kind lt rt keys (← parseResidual res) (← parseQuery body)
+  | .list [.atom "setop", .atom op, .atom lt, lq, .atom rt, rq] => do
+    return .setOp (← parseSetOpKind op) lt (← parseQuery lq) rt (← parseQuery rq)
+  | other => return .single "it" (← parseQuery other)
+
 def parseRow : SExp → Except String Row
   | .list (.atom "row" :: fields) => fields.mapM fun
     | .list [.atom n, v] => return (n, ← parseValue v)
     | _ => throw "malformed field"
   | _ => .error "malformed row"
+
+def appendTableRow (tables : List (String × Array Row)) (tbl : String) (r : Row) :
+    List (String × Array Row) :=
+  match tables with
+  | [] => [(tbl, #[r])]
+  | (name, arr) :: rest =>
+    if name == tbl then (name, arr.push r) :: rest
+    else (name, arr) :: appendTableRow rest tbl r
 
 def hexByte (b : UInt8) : String :=
   let digits := Nat.toDigits 16 b.toNat
@@ -273,22 +314,26 @@ def main (args : List String) : IO UInt32 := do
     | IO.eprintln "usage: logq-model <casefile>"; return 2
   let text ← IO.FS.readFile path
   let stdout ← IO.getStdout
-  let mut rows : Array Row := #[]
+  let mut curTable : String := "it"
+  let mut tables : List (String × Array Row) := []
   let mut lineNo := 0
   for line in text.splitOn "\n" do
     lineNo := lineNo + 1
     if line.trimAscii.isEmpty then continue
     match parseLine line with
     | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
+    | .ok (.list [.atom "table", .atom name]) =>
+      curTable := name
     | .ok (.list (.atom "row" :: fields)) =>
       match parseRow (.list (.atom "row" :: fields)) with
-      | .ok r => rows := rows.push r
+      | .ok r => tables := appendTableRow tables curTable r
       | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
     | .ok (.list [.atom "query", q]) =>
-      match parseQuery q with
+      match parseMultiQuery q with
       | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
       | .ok query =>
-        match runQuery rows.toList query with
+        let env : TableEnv := tables.map fun (n, arr) => (n, arr.toList)
+        match runMultiQuery env query with
         | .error e => stdout.putStrLn s!"error {showError e}"
         | .ok res =>
           stdout.putStrLn "ok"
@@ -296,5 +341,5 @@ def main (args : List String) : IO UInt32 := do
           for row in res.rows do
             stdout.putStrLn (" ".intercalate ("row" :: row.map showValue))
         stdout.putStrLn "end"
-    | .ok _ => IO.eprintln s!"line {lineNo}: expected (row …) or (query …)"; return 1
+    | .ok _ => IO.eprintln s!"line {lineNo}: expected (table …), (row …), or (query …)"; return 1
   return 0

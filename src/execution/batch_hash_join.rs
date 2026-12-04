@@ -1310,16 +1310,54 @@ impl HashJoinTable {
             match join_type {
                 LogicalJoinType::Inner => {
                     let scope = rscope.unwrap_or(ColumnScope::BareOnly);
-                    let fallback = if scope.allows_bare() { left_bare_col } else { None };
-                    names.push(rname.clone());
-                    types.push(rtype);
-                    scopes.push(scope);
-                    right_specs.push(RightOutputCol {
-                        right_col: c,
-                        unmatched: UnmatchedFill::Missing,
-                        left_bare_fallback: fallback,
-                        unmatched_null: false,
-                    });
+                    if let (
+                        ColumnScope::Both {
+                            alias,
+                            preserve_bare: true,
+                        },
+                        Some(lcol),
+                    ) = (&scope, left_bare_col)
+                    {
+                        // A qualified reference (`alias.col`) must keep `MISSING` when the right
+                        // cell is absent, never falling back to the left table's bare column.
+                        // Emit a dedicated `QualifiedOnly` slot without fallback, and a `BareOnly`
+                        // slot with left fallback only when bare `col` is referenced.
+                        let want_qual = projections.is_none_or(|p| p.is_qualified(alias, rname));
+                        let want_bare = projections.is_none_or(|p| p.is_bare(rname));
+                        if want_qual || !want_bare {
+                            names.push(rname.clone());
+                            types.push(rtype.clone());
+                            scopes.push(ColumnScope::QualifiedOnly { alias: alias.clone() });
+                            right_specs.push(RightOutputCol {
+                                right_col: c,
+                                unmatched: UnmatchedFill::Missing,
+                                left_bare_fallback: None,
+                                unmatched_null: false,
+                            });
+                        }
+                        if want_bare {
+                            names.push(rname.clone());
+                            types.push(ColumnType::Mixed);
+                            scopes.push(ColumnScope::BareOnly);
+                            right_specs.push(RightOutputCol {
+                                right_col: c,
+                                unmatched: UnmatchedFill::Missing,
+                                left_bare_fallback: Some(lcol),
+                                unmatched_null: false,
+                            });
+                        }
+                    } else {
+                        let fallback = if scope.allows_bare() { left_bare_col } else { None };
+                        names.push(rname.clone());
+                        types.push(if fallback.is_some() { ColumnType::Mixed } else { rtype });
+                        scopes.push(scope);
+                        right_specs.push(RightOutputCol {
+                            right_col: c,
+                            unmatched: UnmatchedFill::Missing,
+                            left_bare_fallback: fallback,
+                            unmatched_null: false,
+                        });
+                    }
                 }
                 LogicalJoinType::Left | LogicalJoinType::Right => {
                     if !self.saw_any_row {
@@ -1404,14 +1442,40 @@ impl HashJoinTable {
             } else {
                 None
             };
-            residual_names.push(rname.clone());
-            residual_scopes.push(scope);
-            residual_right_specs.push(RightOutputCol {
-                right_col: c,
-                unmatched: UnmatchedFill::Missing,
-                left_bare_fallback: left_bare_col,
-                unmatched_null: false,
-            });
+            if let (
+                ColumnScope::Both {
+                    alias,
+                    preserve_bare: true,
+                },
+                Some(lcol),
+            ) = (&scope, left_bare_col)
+            {
+                residual_names.push(rname.clone());
+                residual_scopes.push(ColumnScope::QualifiedOnly { alias: alias.clone() });
+                residual_right_specs.push(RightOutputCol {
+                    right_col: c,
+                    unmatched: UnmatchedFill::Missing,
+                    left_bare_fallback: None,
+                    unmatched_null: false,
+                });
+                residual_names.push(rname.clone());
+                residual_scopes.push(ColumnScope::BareOnly);
+                residual_right_specs.push(RightOutputCol {
+                    right_col: c,
+                    unmatched: UnmatchedFill::Missing,
+                    left_bare_fallback: Some(lcol),
+                    unmatched_null: false,
+                });
+            } else {
+                residual_names.push(rname.clone());
+                residual_scopes.push(scope);
+                residual_right_specs.push(RightOutputCol {
+                    right_col: c,
+                    unmatched: UnmatchedFill::Missing,
+                    left_bare_fallback: left_bare_col,
+                    unmatched_null: false,
+                });
+            }
         }
 
         JoinOutputPlan {
