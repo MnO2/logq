@@ -2,9 +2,27 @@
 
 ## Unreleased — An INNER join builds its hash table on the smaller input (2026-12-05)
 
+Measurements, method, the threshold sweep and what remains:
+[`docs/performance/2026-12-05-join-build-side.md`](docs/performance/2026-12-05-join-build-side.md).
+1 GB JSONL (`it`, 4,680,190 rows), 12 workers, paired hyperfine medians with output
+discarded; answers byte-identical to master `702e18e` at default threads and on one thread,
+and equal to DuckDB's.
+
 ### Performance
 
 - **The build side of an `INNER` equi-join follows the sizes of its inputs, not its spelling (`src/execution/join_build.rs`, `batch_hash_join.rs`, `pipeline/`)**. The hash table was always built on the right input, on one thread, and probed by the left one, so `small JOIN large` hashed the large table and probed it with a handful of rows. When the left input's plain files hold at most half the bytes of the right input's, the table is now built on the left input. The inputs are not swapped — a join's rows follow its left input, and almost every consumer reads that order (below) — the order is restored instead: the right input is read once, in the morsel workers where it qualifies (`WorkerOp::JoinKeyTag`), keeping the rows whose key some left row has, each tagged with that key's bucket; the kept rows are chained per bucket in arrival order (`HashJoinTable::build_bucketed`); and the left rows are replayed in their order through the existing probe (`TableReplayStream`) — by the morsel workers, for which the join is a pipeline source cut into ranges of left rows (`PipelineSource::BucketJoin`), so the filters, projections, partial aggregation and top-N above the join run in the workers as they do over a file; a float `SUM` or `AVG` stays the sum of the rows in order, as when such a join was aggregated on one thread (`AVG` is taken on the consumer, and a `SUM` that met a float in some range is taken again in order). Rows, their order, column names, qualified and bare scopes, the evaluation order of a residual `ON` predicate and its first error are those of the right-side build on every pipeline and thread count. The choice reads the sizes of the plan's files only (two `stat` calls, the same on every run); stdin, gzip files and join subtrees have no known size and keep the right side, as do `LEFT`/`RIGHT` joins and the row operators. `logq explain` prints the side and the sizes compared (`Hash join build side: left (left input … bytes, right input … bytes)`).
+
+  | Query (`small JOIN it`) | Before | After | DuckDB 2.0.1 | `it JOIN small` |
+  | --- | ---: | ---: | ---: | ---: |
+  | 100,000 rows of `it` match: `count(*)` | 476 ms | 146 ms | 169 ms | 146 ms |
+  | … `group by dim.tier` with `count(*)`, `sum(it.bytes)` | 492 ms | 146 ms | 186 ms | 146 ms |
+  | … `order by latency desc, request_id asc limit 10` | 447 ms | 136 ms | 172 ms | 146 ms |
+  | every row of `it` matches: `count(*)` | 268 ms | 161 ms | 161 ms | 127 ms |
+  | … `group by it.method` with `count(*)`, `sum(paths.shard)` | 401 ms | 193 ms | 169 ms | 151 ms |
+  | … `order by latency desc, request_id asc limit 10` | 608 ms | 233 ms | 172 ms | 162 ms |
+
+  Peak memory footprint falls from 418 MiB to 20 MiB for the first row and from 287, 344 and 481 MiB to 182, 230 and 339 MiB for the last three. `dim JOIN it` under `--max-memory 64MiB` failed before and now runs. When every right row matches, the join is still 1.3–1.4× slower than its swapped spelling: the matching rows are stored on one thread and read back grouped by key, which is what emitting the left input's order costs.
+
 - **Memory**: built on the left input, a join retains the left rows and only the right rows that match, instead of every right row. Both tables are charged to the `--max-memory` budget (or to the 512 MiB build ceiling shared by the two when there is no budget). A left-side build that does not complete — an input fails, or the tables do not fit — is discarded with its reservations and the join runs with the right-side build, which reads the inputs again and reproduces the rows and the error the join had before; so the join's own tables never exceed a budget the right-side build fits. When every right row matches, the left table is charged in addition for the life of the join.
 
 ### Verification
