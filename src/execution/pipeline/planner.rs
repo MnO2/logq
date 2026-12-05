@@ -159,16 +159,7 @@ fn extract_pipeline(
         None => json_fields,
     };
 
-    // A regex-format scan reads the leaf's root names; an unaliased query that reads whole
-    // records (`SELECT *` above a filter) has no projection and reads every capture.
-    let regex_scan = |format: &str| -> Option<CreateStreamResult<RegexScan>> {
-        let names = match &single_alias {
-            Some(_) => Some(leaf_json_proj?.names()),
-            None => leaf_json_proj.map(|projection| projection.names()),
-        };
-        // The row reader fails a definition file it cannot use with `Reader Error`.
-        Some(RegexScan::new(format, names).map_err(|_| CreateStreamError::Reader))
-    };
+    let regex_scan = |format: &str| RegexScan::for_source(format, single_alias.is_some(), leaf_json_proj);
 
     // For fixed-format scans without an alias binding, a Filter directly above DataSource is
     // pushed into BatchScanOperator so rejected rows skip parsing non-filter columns.

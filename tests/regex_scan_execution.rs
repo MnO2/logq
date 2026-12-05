@@ -655,6 +655,32 @@ fn a_bad_line_fails_small_tables_at_its_row_like_the_row_reader() {
 }
 
 #[test]
+fn an_empty_table_has_no_rows_and_a_count_of_zero() {
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("empty.log");
+    let compressed = directory.path().join("empty.log.gz");
+    std::fs::write(&plain, b"").unwrap();
+    std::fs::write(&compressed, gzip(b"")).unwrap();
+    let both = format!("{},{}", plain.display(), compressed.display());
+    for sql in ERROR_QUERIES.into_iter().chain([DISTINCT]) {
+        let reference = logq(COMBINED, None, Some(&plain), sql, &[]);
+        succeeded(&reference, sql);
+        for table in [
+            plain.display().to_string(),
+            compressed.display().to_string(),
+            both.clone(),
+        ] {
+            for threads in ["1", "4"] {
+                let actual = logq(COMBINED, Some(&table), None, sql, &["--threads", threads]);
+                assert_same_output(&actual, &reference, &format!("{sql} ({table}, --threads {threads})"));
+            }
+        }
+    }
+    let counted = logq(COMBINED, Some(&both), None, ERROR_QUERIES[0], &[]);
+    assert_eq!(succeeded(&counted, "count"), ["{\"n\":0}"]);
+}
+
+#[test]
 fn a_bad_line_in_the_middle_of_a_large_file_fails_at_its_row_at_every_thread_count() {
     let lines = access_table(PARALLEL_BYTES, true, 13);
     let bad = bad_lines();

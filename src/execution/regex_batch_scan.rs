@@ -19,11 +19,12 @@ use crate::common::types::Value;
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
+use crate::execution::field_analysis::JsonProjection;
 use crate::execution::regex_format::{
     ACCESS_LOG_TIME_FORMAT, CaptureType, LineMatcher, RegexFormat, RegexFormatError, is_access_log_time,
     parse_access_log_time,
 };
-use crate::execution::types::{StreamError, StreamResult};
+use crate::execution::types::{CreateStreamError, CreateStreamResult, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
 use crate::simd::selection::SelectionVector;
@@ -82,6 +83,22 @@ impl RegexScan {
         let format = RegexFormat::shared(file_format)?;
         let fields = projected_fields(&format, names);
         Ok(Self { format, fields })
+    }
+
+    /// The scan of one source of a plan. `projection` is what the query reads of this source,
+    /// `None` when it reads whole records — every capture, as `SELECT *` above a filter does.
+    /// An aliased source is scanned only with a projection of its own (`None`: no batch scan).
+    /// A definition file that cannot be used is the row reader's `Reader Error`.
+    pub(crate) fn for_source(
+        file_format: &str,
+        aliased: bool,
+        projection: Option<&JsonProjection>,
+    ) -> Option<CreateStreamResult<Self>> {
+        if aliased && projection.is_none() {
+            return None;
+        }
+        let names = projection.map(JsonProjection::names);
+        Some(Self::new(file_format, names).map_err(|_| CreateStreamError::Reader))
     }
 
     pub(crate) fn schema(&self) -> BatchSchema {

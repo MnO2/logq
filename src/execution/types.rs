@@ -1709,17 +1709,11 @@ impl Node {
                     Some((alias, _)) => scoped_projections.and_then(|sp| sp.by_alias.get(alias)),
                     None => json_fields,
                 };
-                // A regex-format scan reads the source's root names; an unaliased query that
-                // reads whole records has no projection and reads every capture.
                 let regex_scan = |file_format: &str| {
-                    let names = match &single_alias {
-                        Some(_) => Some(effective_json?.names()),
-                        None => effective_json.map(|projection| projection.names()),
-                    };
-                    // The row reader fails a definition file it cannot use with `Reader Error`.
-                    Some(
-                        crate::execution::regex_batch_scan::RegexScan::new(file_format, names)
-                            .map_err(|_| CreateStreamError::Reader),
+                    crate::execution::regex_batch_scan::RegexScan::for_source(
+                        file_format,
+                        single_alias.is_some(),
+                        effective_json,
                     )
                 };
                 let wrap_scope = |stream: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
