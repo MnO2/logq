@@ -203,7 +203,9 @@ fn float_plus_chains_preserve_prefix_limit_and_overwritten_errors() {
 fn string_rows(rows: usize) -> String {
     let mut input = String::new();
     for row in 0..rows {
-        let method = ["GET", "post", "Put", "DELETE"][row % 4];
+        // "GET", "get" and "Get" become one string under `lower` and `upper`: the kernel's
+        // dictionary then holds equal entries under different codes.
+        let method = ["GET", "post", "get", "DELETE", "Get"][row % 5];
         match row % 11 {
             3 => input.push_str(&format!("{{\"method\":null,\"path\":\"/api/v1/resource/{row}\",\"keep\":true}}\n")),
             5 => input.push_str(&format!("{{\"path\":\"/a//{row}\",\"keep\":true}}\n")),
@@ -420,6 +422,61 @@ fn arithmetic_kernels_match_rows_with_checked_integers_and_error_order() {
             ] {
                 assert_row_parity(&input, sql);
             }
+        }
+    }
+}
+
+#[test]
+fn case_kernel_matches_rows_and_fails_only_where_a_branch_is_taken() {
+    let mut input = String::new();
+    for row in 0..2600i64 {
+        let status = [200, 200, 404, 500, 503, 301][(row % 6) as usize];
+        match row % 11 {
+            4 => input.push_str(&format!(
+                "{{\"status\":null,\"bytes\":{row},\"text\":\"n{row}\",\"method\":\"GET\"}}\n"
+            )),
+            9 => input.push_str(&format!("{{\"bytes\":{row},\"text\":\"{row}\"}}\n")),
+            _ => input.push_str(&format!(
+                "{{\"status\":{status},\"bytes\":{},\"text\":\"{}\",\"method\":\"{}\",\"ratio\":{}.5}}\n",
+                row * 7919 % 2_000_000,
+                // Parses as an integer exactly when the status is below 500.
+                if status >= 500 {
+                    format!("x{row}")
+                } else {
+                    row.to_string()
+                },
+                ["GET", "POST", "PUT"][(row % 3) as usize],
+                row % 7
+            )),
+        }
+    }
+    for sql in [
+        "select bytes * 8 / 1024 as kbit, case when status >= 500 then 'err' else 'ok' end as c from it",
+        "select case when status >= 500 then 'server' when status >= 400 then 'client' when status >= 300 then 'redirect' end as class from it",
+        "select case when status >= 500 then 0 else cast(text as int) end as n, case when status < 500 then bytes * 2 else bytes end as b from it",
+        "select case when status >= 500 then upper(method) when status is null then 'unknown' else lower(method) end as m, case when ratio > 3.0 then ratio * 2.0 else ratio end as r from it",
+        "select case when status >= 500 then status >= 503 else bytes > 1000000 end as flag, upper(case when bytes > 1000000 then method else 'small' end) as m from it",
+        "select distinct case when status >= 500 then 'err' else 'ok' end as c, case when bytes > 1000000 then method end as m from it order by c asc, m asc",
+        "select sum(case when status >= 500 then bytes else 0 end) as failed, count(case when status = 404 then 1 end) as not_found from it",
+        "select case when status >= 500 then 'err' else 'ok' end as c from it where bytes > 1500000 order by c desc limit 6",
+    ] {
+        assert_batch(sql);
+        assert_row_parity(&input, sql);
+    }
+    // The cast fails for a row that takes its branch — a 200 whose text does not parse — and
+    // for no other; a condition that compares an integer with a string fails where it is
+    // reached.
+    for bad_row in [1, 1022, 1024, 2400] {
+        let mut lines: Vec<&str> = input.lines().collect();
+        lines[bad_row] = "{\"status\":200,\"bytes\":1,\"text\":\"oops\",\"method\":7}";
+        let input = lines.join("\n");
+        for sql in [
+            "select case when status >= 500 then 0 else cast(text as int) end as n from it",
+            "select case when status >= 500 then cast(text as int) else 1 end as n from it",
+            "select case when status >= 500 then 'err' when method > 'A' then 'named' else 'ok' end as c from it",
+            "select bytes * 2 as b, case when status < 500 then cast(text as int) end as n, upper(method) as m from it",
+        ] {
+            assert_row_parity(&input, sql);
         }
     }
 }

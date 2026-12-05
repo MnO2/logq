@@ -301,6 +301,35 @@ impl BoundExpression {
                 let operand = inner.evaluate_column(input, active, frontier)?;
                 cast(operand, kind, len, active, frontier)
             }
+            // `CASE`: each condition is evaluated on the rows no earlier branch took, and each
+            // value on the rows its condition is TRUE for, so a condition or a value fails
+            // only for rows the row evaluator evaluates it on (`caseColumn_spec`).
+            Self::Branch(branches, otherwise) => {
+                let mut remaining = rows_before(active, frontier.limit());
+                let mut pieces = Vec::new();
+                for branch in branches.iter_mut() {
+                    if !remaining.any() {
+                        break;
+                    }
+                    let (yes, _) = truth(&mut branch.condition, &branch.formula, input, &remaining, frontier);
+                    // A condition that fails leaves its row and the rows after it dead.
+                    let taken = rows_before(&yes, frontier.limit());
+                    remaining = rows_before(&remaining.and(&taken.not(len)), frontier.limit());
+                    if taken.any() {
+                        let value = branch.value.evaluate_column(input, &taken, frontier)?;
+                        pieces.push((taken, value));
+                    }
+                }
+                let rest = rows_before(&remaining, frontier.limit());
+                if rest.any() {
+                    let value = match otherwise {
+                        Some(value) => value.evaluate_column(input, &rest, frontier)?,
+                        None => Operand::Scalar(Value::Null),
+                    };
+                    pieces.push((rest, value));
+                }
+                merge_branches(pieces, len)
+            }
             // A formula as a value: TRUE and FALSE are booleans, UNKNOWN is NULL.
             Self::Logic(bound, formula) => {
                 let (yes, unknown) = truth(bound, formula, input, active, frontier);
@@ -313,6 +342,202 @@ impl BoundExpression {
             _ => None,
         }
     }
+}
+
+/// The type of the cells of a `CASE` branch's value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Int,
+    Float,
+    Boolean,
+    String,
+}
+
+/// The column of a `CASE`: on the rows of each piece, that piece's operand. The pieces' row
+/// sets are disjoint. The result is typed when every branch that holds values holds values
+/// of one type; NULL and MISSING constants fit any type. Branches of different types, or of
+/// values without a typed column, are `None`: the row evaluator builds that dynamic column.
+fn merge_branches<'a>(mut pieces: Vec<(Bitmap, Operand<'a>)>, len: usize) -> Option<Operand<'a>> {
+    match pieces.len() {
+        // No row is evaluated: any column will do.
+        0 => return Some(Operand::Scalar(Value::Null)),
+        // Every evaluated row took the same branch.
+        1 => return pieces.pop().map(|(_, operand)| operand),
+        _ => {}
+    }
+    let mut kind = None;
+    for (_, operand) in &pieces {
+        let piece = match operand {
+            Operand::Scalar(Value::Null | Value::Missing) => continue,
+            Operand::Scalar(Value::Int(_)) => CellKind::Int,
+            Operand::Scalar(Value::Float(_)) => CellKind::Float,
+            Operand::Scalar(Value::Boolean(_)) => CellKind::Boolean,
+            Operand::Scalar(Value::String(_)) => CellKind::String,
+            Operand::Scalar(_) => return None,
+            Operand::Column(column) => match column.as_ref() {
+                TypedColumn::Int64 { .. } => CellKind::Int,
+                TypedColumn::Float64 { .. } => CellKind::Float,
+                TypedColumn::Boolean { .. } => CellKind::Boolean,
+                TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. } => CellKind::String,
+                TypedColumn::DateTime { .. } | TypedColumn::Mixed { .. } => return None,
+            },
+        };
+        if kind.is_some_and(|kind| kind != piece) {
+            return None;
+        }
+        kind = Some(piece);
+    }
+    let kind = kind?;
+
+    // A row is NULL or MISSING as its piece's cell is; rows of no piece are not evaluated.
+    let mut null = Bitmap::all_unset(len);
+    let mut missing = Bitmap::all_unset(len);
+    let or_masked = |into: &mut Bitmap, bits: Option<&Bitmap>, rows: &Bitmap| {
+        for (index, word) in into.words.iter_mut().enumerate() {
+            *word |= bits.map_or(u64::MAX, |bits| bits.words[index]) & rows.words[index];
+        }
+    };
+    for (rows, operand) in &pieces {
+        match operand {
+            Operand::Scalar(Value::Missing) => {}
+            Operand::Scalar(Value::Null) => or_masked(&mut missing, None, rows),
+            Operand::Scalar(_) => {
+                or_masked(&mut null, None, rows);
+                or_masked(&mut missing, None, rows);
+            }
+            Operand::Column(column) => {
+                let (piece_null, piece_missing) = validity(column);
+                or_masked(&mut null, Some(piece_null), rows);
+                or_masked(&mut missing, Some(piece_missing), rows);
+            }
+        }
+    }
+
+    let column = match kind {
+        CellKind::Int => {
+            let mut data = vec![0i64; len];
+            for (rows, operand) in &pieces {
+                match operand {
+                    Operand::Scalar(Value::Int(value)) => set_rows(rows).for_each(|row| data[row] = *value),
+                    Operand::Column(column) => {
+                        if let TypedColumn::Int64 { data: piece, .. } = column.as_ref() {
+                            set_rows(rows).for_each(|row| data[row] = piece[row]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(data),
+                null,
+                missing,
+            }
+        }
+        CellKind::Float => {
+            let mut data = vec![0f64; len];
+            for (rows, operand) in &pieces {
+                match operand {
+                    Operand::Scalar(Value::Float(value)) => {
+                        set_rows(rows).for_each(|row| data[row] = value.into_inner())
+                    }
+                    Operand::Column(column) => {
+                        if let TypedColumn::Float64 { data: piece, .. } = column.as_ref() {
+                            set_rows(rows).for_each(|row| data[row] = piece[row]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TypedColumn::Float64 {
+                data: PaddedVec::from_vec(data),
+                null,
+                missing,
+            }
+        }
+        CellKind::Boolean => {
+            let mut data = Bitmap::all_unset(len);
+            for (rows, operand) in &pieces {
+                match operand {
+                    Operand::Scalar(Value::Boolean(true)) => or_masked(&mut data, None, rows),
+                    Operand::Column(column) => {
+                        if let TypedColumn::Boolean { data: piece, .. } = column.as_ref() {
+                            or_masked(&mut data, Some(piece), rows);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TypedColumn::Boolean { data, null, missing }
+        }
+        CellKind::String if pieces.iter().all(|(_, operand)| matches!(operand, Operand::Scalar(_))) => {
+            // Constants only: a dictionary of the branches' strings, a code per row.
+            let mut dict_data = Vec::new();
+            let mut dict_offsets = vec![0u32];
+            let mut codes = vec![0u16; len];
+            for (rows, operand) in &pieces {
+                if let Operand::Scalar(Value::String(text)) = operand {
+                    let code = u16::try_from(dict_offsets.len() - 1).ok()?;
+                    dict_data.extend_from_slice(text.as_bytes());
+                    dict_offsets.push(u32::try_from(dict_data.len()).ok()?);
+                    set_rows(rows).for_each(|row| codes[row] = code);
+                }
+            }
+            TypedColumn::DictUtf8 {
+                dict_data: PaddedVec::from_vec(dict_data),
+                dict_offsets: PaddedVec::from_vec(dict_offsets),
+                codes: PaddedVec::from_vec(codes),
+                null,
+                missing,
+            }
+        }
+        CellKind::String => {
+            // Strings of several columns: copied in row order into one arena.
+            const NO_PIECE: u8 = u8::MAX;
+            if pieces.len() >= usize::from(NO_PIECE) {
+                return None;
+            }
+            let mut piece_of = vec![NO_PIECE; len];
+            for (index, (rows, _)) in pieces.iter().enumerate() {
+                set_rows(rows).for_each(|row| piece_of[row] = index as u8);
+            }
+            let mut data = Vec::new();
+            let mut offsets = Vec::with_capacity(len + 1);
+            offsets.push(0u32);
+            for (row, &piece) in piece_of.iter().enumerate() {
+                if piece != NO_PIECE && null.is_set(row) && missing.is_set(row) {
+                    match &pieces[usize::from(piece)].1 {
+                        Operand::Scalar(Value::String(text)) => data.extend_from_slice(text.as_bytes()),
+                        Operand::Scalar(_) => {}
+                        Operand::Column(column) => match column.as_ref() {
+                            TypedColumn::Utf8 {
+                                data: piece, offsets, ..
+                            } => data.extend_from_slice(&piece[offsets[row] as usize..offsets[row + 1] as usize]),
+                            TypedColumn::DictUtf8 {
+                                dict_data,
+                                dict_offsets,
+                                codes,
+                                ..
+                            } => {
+                                let code = codes[row] as usize;
+                                data.extend_from_slice(
+                                    &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize],
+                                );
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                offsets.push(u32::try_from(data.len()).ok()?);
+            }
+            TypedColumn::Utf8 {
+                data: PaddedVec::from_vec(data),
+                offsets: PaddedVec::from_vec(offsets),
+                null,
+                missing,
+            }
+        }
+    };
+    Some(Operand::Column(Cow::Owned(column)))
 }
 
 /// One operand of a binary kernel: a column's values, or the same value for every row.
@@ -1012,11 +1237,9 @@ pub(crate) mod tests {
             }
             let mut frontier = Frontier::new(len);
             let operand = bound.evaluate_column(&kernel_input(&batch, &registry), &active, &mut frontier);
-            assert!(
-                used_kernel.is_none_or(|used| used == operand.is_some()),
-                "kernel support must not depend on the selection: {expression:?}"
-            );
-            used_kernel = Some(operand.is_some());
+            // Reported for the full selection; a `CASE` may decline only when some row reaches
+            // a branch without a kernel.
+            used_kernel.get_or_insert(operand.is_some());
             let Some(operand) = operand else { continue };
             assert_eq!(
                 frontier.into_failure(),
@@ -1801,5 +2024,228 @@ pub(crate) mod tests {
                 assert!(kernel_matches(&expression, &columns, 3), "{expression:?}");
             }
         }
+    }
+
+    fn case(branches: Vec<(Formula, Expression)>, otherwise: Option<Expression>) -> Expression {
+        Expression::Branch(
+            branches
+                .into_iter()
+                .map(|(condition, value)| (Box::new(condition), Box::new(value)))
+                .collect(),
+            otherwise.map(Box::new),
+        )
+    }
+
+    /// 150 rows: integers with NULL and MISSING, strings that parse as integers or do not,
+    /// floats, and a low-cardinality string column.
+    fn case_columns(seed: u64) -> Vec<(&'static str, TypedColumn)> {
+        let numbers = random_ints(seed, 150, false);
+        let texts: Vec<Vec<u8>> = (0..150u64)
+            .map(|row| match (row * 7 + seed) % 5 {
+                0 => format!("1{row}").into_bytes(),
+                1 => format!("x{row}").into_bytes(),
+                2 => b"1x".to_vec(),
+                3 => format!("-{row}").into_bytes(),
+                _ => b"".to_vec(),
+            })
+            .collect();
+        let text_cells: Vec<Cell<&[u8]>> = texts
+            .iter()
+            .enumerate()
+            .map(|(row, text)| match (row as u64 + seed) % 13 {
+                0 => Null,
+                1 => Missing,
+                _ => Is(text.as_slice()),
+            })
+            .collect();
+        let labels: Vec<Cell<&[u8]>> = (0..150u64)
+            .map(|row| match (row + seed) % 6 {
+                0 => Is(&b"GET"[..]),
+                1 => Is(&b"post"[..]),
+                2 => Null,
+                3 => Is(&b"Put"[..]),
+                4 => Is(&b""[..]),
+                _ => Missing,
+            })
+            .collect();
+        let reals: Vec<Cell<f64>> = numbers
+            .iter()
+            .map(|cell| match cell {
+                Is(value) => Is(*value as f64 / 8.0),
+                Null => Missing,
+                Missing => Null,
+            })
+            .collect();
+        vec![
+            ("n", ints(&numbers)),
+            ("s", utf8(&text_cells)),
+            ("m", dict(&labels)),
+            ("f", floats(&reals)),
+            ("p", ints(&random_ints(seed + 77, 150, true))),
+        ]
+    }
+
+    #[test]
+    fn case_kernel_matches_rows_and_evaluates_each_branch_only_where_it_is_taken() {
+        let positive = || compare(Relation::MoreThan, field("n"), int(0));
+        let large = || compare(Relation::GreaterEqual, field("n"), int(500_000));
+        // Fails wherever `n` holds a value: an integer against a string.
+        let mismatch = || compare(Relation::LessThan, field("n"), text("a"));
+        let parse = || cast_to(field("s"), CastType::Int);
+        let expressions = vec![
+            // Constants: the `status >= 500 → 'err' / 'ok'` shape, with and without ELSE.
+            case(vec![(large(), text("err"))], Some(text("ok"))),
+            case(vec![(large(), text("err"))], None),
+            case(
+                vec![(large(), text("big")), (positive(), text("pos"))],
+                Some(Expression::Constant(Value::Null)),
+            ),
+            case(vec![(large(), int(1)), (positive(), int(2))], Some(int(3))),
+            case(
+                vec![
+                    (large(), float(1.5)),
+                    (positive(), Expression::Constant(Value::Missing)),
+                ],
+                None,
+            ),
+            case(
+                vec![(positive(), Expression::Constant(Value::Boolean(true)))],
+                Some(logic(large())),
+            ),
+            // Columns and computed values per branch.
+            case(
+                vec![(positive(), field("n"))],
+                Some(call("minus", vec![int(0), field("n")])),
+            ),
+            case(
+                vec![(positive(), field("f"))],
+                Some(call("times", vec![field("f"), float(-1.0)])),
+            ),
+            case(
+                vec![(large(), field("m")), (positive(), call("upper", vec![field("s")]))],
+                Some(text("-")),
+            ),
+            case(
+                vec![(like(field("m"), "%T"), call("lower", vec![field("m")]))],
+                Some(field("m")),
+            ),
+            // A value that fails only where its branch is taken: the unparsable strings of the
+            // other rows are never cast.
+            case(vec![(like(field("s"), "1%"), parse())], Some(int(0))),
+            case(vec![(like(field("s"), "x%"), int(-1))], Some(parse())),
+            case(
+                vec![(like(field("s"), "x%"), int(-1)), (like(field("s"), "%x"), int(-2))],
+                Some(parse()),
+            ),
+            // Overflow in one branch, guarded or not by the condition.
+            case(
+                vec![(
+                    compare(Relation::LessThan, field("p"), int(1 << 40)),
+                    call("times", vec![field("p"), int(1024)]),
+                )],
+                Some(field("p")),
+            ),
+            case(
+                vec![(
+                    compare(Relation::MoreThan, field("p"), int(1 << 40)),
+                    call("times", vec![field("p"), int(1024)]),
+                )],
+                Some(field("p")),
+            ),
+            // Conditions that fail, first or behind a guard.
+            case(vec![(mismatch(), int(1))], Some(int(2))),
+            case(vec![(positive(), int(1)), (mismatch(), int(2))], Some(int(3))),
+            case(
+                vec![(like(field("s"), "1%"), parse()), (mismatch(), int(2))],
+                Some(call("times", vec![field("p"), int(1 << 30)])),
+            ),
+            // Conditions over computed values, nested CASE, and CASE as an operand.
+            case(
+                vec![(
+                    compare(Relation::MoreThan, call("times", vec![field("n"), int(2)]), int(10)),
+                    int(1),
+                )],
+                Some(int(0)),
+            ),
+            case(
+                vec![(positive(), case(vec![(large(), text("big"))], Some(text("small"))))],
+                Some(text("negative")),
+            ),
+            call("plus", vec![case(vec![(positive(), field("n"))], Some(int(0))), int(1)]),
+            call("upper", vec![case(vec![(positive(), field("m"))], Some(text("none")))]),
+            cast_to(case(vec![(positive(), field("n"))], None), CastType::Varchar),
+            // Constant conditions: a branch no row takes is not evaluated at all.
+            case(
+                vec![(Formula::Constant(false), cast_to(text("bad"), CastType::Int))],
+                Some(int(3)),
+            ),
+            case(
+                vec![(Formula::Constant(true), cast_to(text("bad"), CastType::Int))],
+                Some(int(3)),
+            ),
+            case(
+                vec![(Formula::Constant(true), int(1))],
+                Some(cast_to(text("bad"), CastType::Int)),
+            ),
+        ];
+        for seed in 0..12 {
+            let columns = case_columns(seed);
+            for expression in &expressions {
+                assert!(kernel_matches_rows(expression, &columns), "seed {seed}: {expression:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn case_kernel_leaves_branches_of_different_types_to_the_row_evaluator() {
+        let columns = case_columns(3);
+        let positive = || compare(Relation::MoreThan, field("n"), int(0));
+        for expression in [
+            // Int and Float, Int and String, a column and a constant of another type.
+            case(vec![(positive(), int(1))], Some(float(2.0))),
+            case(vec![(positive(), field("n"))], Some(field("f"))),
+            case(vec![(positive(), field("n"))], Some(text("none"))),
+            case(vec![(positive(), field("m"))], Some(int(0))),
+            // A value without a kernel in a branch some row takes.
+            case(vec![(positive(), call("trim", vec![field("m")]))], Some(text("-"))),
+            // Only absent constants: nothing fixes a type.
+            case(
+                vec![(positive(), Expression::Constant(Value::Null))],
+                Some(Expression::Constant(Value::Missing)),
+            ),
+        ] {
+            assert!(!kernel_matches_rows(&expression, &columns), "{expression:?}");
+        }
+    }
+
+    #[test]
+    fn case_of_constants_is_a_dictionary_column() {
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let columns = case_columns(1);
+        let batch = ColumnBatch {
+            names: columns.iter().map(|(name, _)| (*name).to_string()).collect(),
+            columns: columns.into_iter().map(|(_, column)| column).collect(),
+            selection: SelectionVector::All,
+            len: 150,
+        };
+        let schema = BatchSchema {
+            names: batch.names.clone(),
+            types: vec![ColumnType::Mixed; batch.names.len()],
+        };
+        let expression = case(
+            vec![(compare(Relation::MoreThan, field("n"), int(0)), text("pos"))],
+            Some(text("other")),
+        );
+        let mut bound = BoundExpression::bind(&expression, &schema, &Variables::new(), &registry);
+        let mut frontier = Frontier::new(150);
+        let Some(Operand::Column(output)) =
+            bound.evaluate_column(&kernel_input(&batch, &registry), &Bitmap::all_set(150), &mut frontier)
+        else {
+            panic!("a CASE of constants has a kernel")
+        };
+        let TypedColumn::DictUtf8 { dict_data, .. } = output.as_ref() else {
+            panic!("constant branches make a dictionary")
+        };
+        assert_eq!(&dict_data[..], b"posother");
     }
 }

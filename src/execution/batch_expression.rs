@@ -31,7 +31,15 @@ pub(crate) enum BoundExpression {
     Cast(Box<Self>, CastType),
     /// A formula as a value, with the formula it was bound from for the column evaluator.
     Logic(Box<BoundFormula>, Box<Formula>),
-    Branch(Vec<(BoundFormula, Self)>, Option<Box<Self>>),
+    Branch(Vec<BoundBranch>, Option<Box<Self>>),
+}
+
+/// One `WHEN condition THEN value` of a `CASE`, with the formula the condition was bound
+/// from for the column evaluator.
+pub(crate) struct BoundBranch {
+    pub(crate) condition: BoundFormula,
+    pub(crate) formula: Formula,
+    pub(crate) value: BoundExpression,
 }
 
 impl BoundExpression {
@@ -112,11 +120,10 @@ impl BoundExpression {
             Expression::Branch(branches, otherwise) => Self::Branch(
                 branches
                     .iter()
-                    .map(|(condition, value)| {
-                        (
-                            BoundFormula::bind_scoped(condition, schema, scopes, scope, registry),
-                            Self::bind_scoped(value, schema, scopes, scope, registry),
-                        )
+                    .map(|(condition, value)| BoundBranch {
+                        condition: BoundFormula::bind_scoped(condition, schema, scopes, scope, registry),
+                        formula: (**condition).clone(),
+                        value: Self::bind_scoped(value, schema, scopes, scope, registry),
                     })
                     .collect(),
                 otherwise
@@ -189,9 +196,9 @@ impl BoundExpression {
             // A condition's error passes through unchanged, as in `Expression::expression_value_impl`.
             Self::Logic(formula, _) => Ok(formula.evaluate(batch, row)?.map_or(Value::Null, Value::Boolean)),
             Self::Branch(branches, otherwise) => {
-                for (condition, value) in branches {
-                    if condition.evaluate(batch, row)? == Some(true) {
-                        return value.evaluate(batch, row);
+                for branch in branches {
+                    if branch.condition.evaluate(batch, row)? == Some(true) {
+                        return branch.value.evaluate(batch, row);
                     }
                 }
                 otherwise
