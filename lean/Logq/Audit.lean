@@ -13,6 +13,7 @@ import Logq.Sort
 import Logq.Bitmap
 import Logq.IEEE
 import Logq.ValueIEEE
+import Logq.Kernel
 
 /-!
 # Axiom audit
@@ -146,3 +147,7 @@ assert_standard_axioms IEEE.magOf_lt_magOf IEEE.compare_encodeKey IEEE.specCmp_s
   IEEE.realValue_pack IEEE.realValue_ofInt32 IEEE.realValue_widen IEEE.compare_prefixKey
   IEEE.prefixKey_eq_iff IEEE.compareValues_self IEEE.compareValues_swap IEEE.compareValues_trans_lt
   IEEE.compareValues_trans_le IEEE.lexCmp_numericSlot
+
+-- Column kernels of computed projections: the error frontier, conditions, CASE, checked Int64 arithmetic.
+assert_standard_axioms Kernel.firstFail_spec Kernel.advance_advance Kernel.frontier_eq_rowMajor
+  Kernel.truthColumn_spec Kernel.caseColumn_spec Kernel.arith_cell Kernel.arithColumn_spec

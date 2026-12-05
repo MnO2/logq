@@ -11,6 +11,7 @@ import Logq.Sort
 import Logq.IEEE
 import Logq.ValueIEEE
 import Logq.Bitmap
+import Logq.Kernel
 import Logq.Query
 import Logq.MultiQuery
 import Logq.Audit
@@ -35,6 +36,8 @@ described in `docs/verification.md`.
 * `IEEE`      – IEEE-754 bit patterns: the order of sort keys and exact conversions
 * `ValueIEEE` – the interpreter's float order is `OrderedFloat<f32>::cmp`
 * `Bitmap`    – word-level bitmaps, selection vectors and byte kernels
+* `Kernel`    – column kernels of computed projections: the error frontier, conditions,
+                `CASE` on selection masks, checked `Int64` arithmetic
 * `Query`     – the reference interpreter used by `tests/lean_differential.rs`
 * `Audit`     – axiom audit of the headline theorems
 -/

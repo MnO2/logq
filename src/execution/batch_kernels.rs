@@ -17,7 +17,10 @@
 //! kernel that finds a failing row moves the frontier there. Whatever is evaluated afterwards
 //! only looks at earlier rows, so the frontier ends on the first row that fails, holding the
 //! error of the first subexpression that fails on that row: the pair the row evaluator stops
-//! at. `lean/Logq/Kernel.lean` proves this (`frontier_eq_rowMajor`).
+//! at. `lean/Logq/Kernel.lean` proves this (`frontier_eq_rowMajor`), and that the conditions
+//! (`truthColumn_spec`), `CASE` on selection masks (`caseColumn_spec`) and the checked `Int64`
+//! kernel (`arithColumn_spec`) keep it. The other kernels are tested against the bound row
+//! evaluator on every value kind (the tests of this module).
 
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{ColumnBatch, ColumnScope, TypedColumn};
@@ -159,7 +162,8 @@ fn set_rows(rows: &Bitmap) -> impl Iterator<Item = usize> + '_ {
 /// The bitmap evaluator of WHERE (`batch_predicate`, `evalB_spec` in `lean/Logq/Formula.lean`)
 /// gives the row evaluator's truth of every row whenever no row fails. When a row fails it does
 /// not say which is first, so the formula is evaluated again row by row up to the first row
-/// that fails, which moves the frontier there with that row's error.
+/// that fails, which moves the frontier there with that row's error (`truthColumn_spec` in
+/// `lean/Logq/Kernel.lean`).
 fn truth(
     bound: &mut BoundFormula,
     formula: &Formula,

@@ -78,6 +78,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
+| [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, the checked `Int64` arithmetic kernel | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic` (`src/execution/batch_kernels.rs`), the kernel pass of `BatchExpressionOperator` |
 | [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`) | the planner and operators, for the single-table fragment of section 5 |
 | [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (`INNER`/`LEFT`/`RIGHT` joins and set operations, sequential and chunked `runMultiQueryChunked`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator` |
 
@@ -91,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 237 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 244 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -212,6 +213,36 @@ well-formed bitmaps of the predicate; `sumI64Selected_no_overflow`: the i128 acc
 `not` does when the word count does not match the length (callers always pass matching
 lengths).
 
+### Column kernels of projections
+
+A computed projection is specified row by row: for each active row in order the SELECT-list
+expressions are evaluated left to right, each depth first, and the first evaluation that fails
+ends the batch after the rows before it. The kernels evaluate one expression — one
+subexpression — over the whole batch at a time, each over the rows before the first failure
+found so far (the frontier).
+
+* `frontier_eq_rowMajor` (with `advance_advance` for two evaluations and `firstFail_spec` for
+  the scan): for any list of evaluations, this ends at the first row on which any of them
+  fails, with the error of the first of them that fails on that row — exactly where row-by-row
+  evaluation stops. A row an evaluation is not reached on counts as not failing it.
+* `truthColumn_spec`: a condition evaluated by the bitmap evaluator when no row fails
+  (`evalB_spec`) and row by row up to the first failing row otherwise moves the frontier to the
+  first row on which the row evaluator fails and marks exactly the TRUE rows before it.
+* `caseColumn_spec`: `CASE` with each condition evaluated on the rows no earlier branch took and
+  each value on the rows its condition is TRUE for gives every row the row evaluator's value,
+  and fails on the row and with the error — of a condition it reaches or of the value it takes
+  — that the row evaluator fails with. A branch never fails on a row that does not take it.
+* `arithColumn_spec` (through `arith_cell`): the `Int64` kernel — wrapped results for every
+  row, a flag that some row overflowed, then a scan of the active rows present in both operands
+  — is `Value.arith` on every row: MISSING before NULL, NULL for division by zero, the exact
+  result otherwise, and `NumericOverflow` on the first active row whose result leaves `i64`.
+  Stale data in NULL, MISSING or inactive rows raises nothing, and skipping the scan when the
+  flag is clear loses nothing.
+
+The string, `CAST` and `Int64`/`Float64`-mix kernels and the merge of `CASE` branches into one
+typed column are not modelled; they are tested against the bound row evaluator on every value
+kind (`batch_kernels.rs` tests).
+
 ### Aggregation
 
 * `foldAcc_append`, `Acc.foldAcc_sum_intOnly_append`: for all eight modelled aggregates —
@@ -276,7 +307,7 @@ lengths).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 237 headline theorems depends on anything other than Lean's three standard
+build if any of the 244 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -296,6 +327,7 @@ info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
 info: Logq/Audit.lean: 29 theorems checked: standard axioms only    -- sorting, top-N & hash-partitioned top-N
 info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps & i64/f64 kernels
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- IEEE-754
+info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- column kernels of projections
 ```
 
 ## 5. Differential testing
