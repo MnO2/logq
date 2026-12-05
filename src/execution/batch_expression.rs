@@ -29,7 +29,8 @@ pub(crate) enum BoundExpression {
         values: Vec<Value>,
     },
     Cast(Box<Self>, CastType),
-    Logic(Box<BoundFormula>),
+    /// A formula as a value, with the formula it was bound from for the column evaluator.
+    Logic(Box<BoundFormula>, Box<Formula>),
     Branch(Vec<(BoundFormula, Self)>, Option<Box<Self>>),
 }
 
@@ -104,9 +105,10 @@ impl BoundExpression {
                 Box::new(Self::bind_scoped(inner, schema, scopes, scope, registry)),
                 kind.clone(),
             ),
-            Expression::Logic(formula) => Self::Logic(Box::new(BoundFormula::bind_scoped(
-                formula, schema, scopes, scope, registry,
-            ))),
+            Expression::Logic(formula) => Self::Logic(
+                Box::new(BoundFormula::bind_scoped(formula, schema, scopes, scope, registry)),
+                formula.clone(),
+            ),
             Expression::Branch(branches, otherwise) => Self::Branch(
                 branches
                     .iter()
@@ -185,7 +187,7 @@ impl BoundExpression {
             }
             Self::Cast(inner, kind) => cast_value(inner.evaluate(batch, row)?, kind),
             // A condition's error passes through unchanged, as in `Expression::expression_value_impl`.
-            Self::Logic(formula) => Ok(formula.evaluate(batch, row)?.map_or(Value::Null, Value::Boolean)),
+            Self::Logic(formula, _) => Ok(formula.evaluate(batch, row)?.map_or(Value::Null, Value::Boolean)),
             Self::Branch(branches, otherwise) => {
                 for (condition, value) in branches {
                     if condition.evaluate(batch, row)? == Some(true) {

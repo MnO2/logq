@@ -62,6 +62,21 @@ pub(crate) fn evaluate_batch_predicate_scoped(
     Ok(evaluate_truth(formula, batch, scopes, variables, registry, &active)?.yes)
 }
 
+/// The TRUE rows and the UNKNOWN rows of `formula` among the `active` rows of `batch`; every
+/// other active row is FALSE. Fails when the row evaluator fails on some active row (not
+/// necessarily with the first failing row's error).
+pub(crate) fn evaluate_batch_truth(
+    formula: &Formula,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    active: &Bitmap,
+) -> StreamResult<(Bitmap, Bitmap)> {
+    let truth = evaluate_truth(formula, batch, scopes, variables, registry, active)?;
+    Ok((truth.yes, truth.unknown))
+}
+
 /// A predicate that fails on an active row of a batch, as the row filter sees it.
 pub(crate) struct PredicateFailure {
     /// The rows before the first failing row for which the predicate is TRUE.

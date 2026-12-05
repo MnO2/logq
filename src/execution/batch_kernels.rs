@@ -19,19 +19,25 @@
 //! error of the first subexpression that fails on that row: the pair the row evaluator stops
 //! at. `lean/Logq/Kernel.lean` proves this (`frontier_eq_rowMajor`).
 
-use crate::common::types::Value;
-use crate::execution::batch::{ColumnBatch, TypedColumn};
-use crate::execution::batch_expression::BoundExpression;
-use crate::execution::types::ExpressionError;
+use crate::common::types::{Value, Variables};
+use crate::execution::batch::{ColumnBatch, ColumnScope, TypedColumn};
+use crate::execution::batch_expression::{BoundExpression, BoundFormula};
+use crate::execution::types::{ExpressionError, Formula};
+use crate::functions::FunctionRegistry;
 use crate::functions::registry::BuiltinKernel;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
 use compact_str::CompactString;
 use std::borrow::Cow;
+use std::sync::Arc;
 
-/// What a kernel reads: the input batch of the projection.
+/// What a kernel reads: the input batch of the projection and the context its formulas are
+/// evaluated in.
 pub(crate) struct KernelInput<'a> {
     pub(crate) batch: &'a ColumnBatch,
+    pub(crate) scopes: &'a [ColumnScope],
+    pub(crate) variables: &'a Variables,
+    pub(crate) registry: &'a Arc<FunctionRegistry>,
 }
 
 /// The first failure found so far while evaluating a batch: rows from `limit` on are dead,
@@ -118,6 +124,72 @@ fn first_set_below(rows: &Bitmap, limit: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// `rows` without the rows from `limit` on.
+fn rows_before(rows: &Bitmap, limit: usize) -> Bitmap {
+    let mut rows = rows.clone();
+    let word = limit / 64;
+    if word < rows.words.len() {
+        rows.words[word] &= (1u64 << (limit % 64)) - 1;
+        rows.words[word + 1..].fill(0);
+    }
+    rows
+}
+
+/// The rows set in `rows`, in ascending order.
+fn set_rows(rows: &Bitmap) -> impl Iterator<Item = usize> + '_ {
+    rows.words.iter().enumerate().flat_map(|(index, &word)| {
+        let mut word = word;
+        std::iter::from_fn(move || {
+            (word != 0).then(|| {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                index * 64 + bit
+            })
+        })
+    })
+}
+
+/// The TRUE rows and the UNKNOWN rows of a formula among the `active` rows before the
+/// frontier; the other such rows are FALSE.
+///
+/// The bitmap evaluator of WHERE (`batch_predicate`, `evalB_spec` in `lean/Logq/Formula.lean`)
+/// gives the row evaluator's truth of every row whenever no row fails. When a row fails it does
+/// not say which is first, so the formula is evaluated again row by row up to the first row
+/// that fails, which moves the frontier there with that row's error.
+fn truth(
+    bound: &mut BoundFormula,
+    formula: &Formula,
+    input: &KernelInput<'_>,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> (Bitmap, Bitmap) {
+    let rows = rows_before(active, frontier.limit());
+    if let Ok(truth) = crate::execution::batch_predicate::evaluate_batch_truth(
+        formula,
+        input.batch,
+        input.scopes,
+        input.variables,
+        input.registry,
+        &rows,
+    ) {
+        return truth;
+    }
+    let mut yes = Bitmap::all_unset(input.batch.len);
+    let mut unknown = Bitmap::all_unset(input.batch.len);
+    for row in set_rows(&rows) {
+        match bound.evaluate(input.batch, row) {
+            Ok(Some(true)) => yes.set(row),
+            Ok(Some(false)) => {}
+            Ok(None) => unknown.set(row),
+            Err(error) => {
+                frontier.fail(row, error.into());
+                break;
+            }
+        }
+    }
+    (yes, unknown)
 }
 
 impl BoundExpression {
@@ -220,6 +292,15 @@ impl BoundExpression {
                 };
                 Some(Operand::Column(Cow::Owned(column)))
             }
+            // A formula as a value: TRUE and FALSE are booleans, UNKNOWN is NULL.
+            Self::Logic(bound, formula) => {
+                let (yes, unknown) = truth(bound, formula, input, active, frontier);
+                Some(Operand::Column(Cow::Owned(TypedColumn::Boolean {
+                    data: yes,
+                    null: unknown.not(len),
+                    missing: Bitmap::all_set(len),
+                })))
+            }
             _ => None,
         }
     }
@@ -317,7 +398,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::common::types::Variables;
     use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnType};
-    use crate::execution::types::{Expression, Named};
+    use crate::execution::types::{Expression, Named, Relation};
     use crate::simd::selection::SelectionVector;
     use crate::syntax::ast::{PathExpr, PathSegment};
 
@@ -390,6 +471,16 @@ pub(crate) mod tests {
             codes: PaddedVec::from_vec(codes),
             null,
             missing,
+        }
+    }
+
+    pub(crate) fn kernel_input<'a>(batch: &'a ColumnBatch, registry: &'a Arc<FunctionRegistry>) -> KernelInput<'a> {
+        static NO_VARIABLES: std::sync::LazyLock<Variables> = std::sync::LazyLock::new(Variables::new);
+        KernelInput {
+            batch,
+            scopes: &[],
+            variables: &NO_VARIABLES,
+            registry,
         }
     }
 
@@ -480,7 +571,7 @@ pub(crate) mod tests {
                 }
             }
             let mut frontier = Frontier::new(len);
-            let operand = bound.evaluate_column(&KernelInput { batch: &batch }, &active, &mut frontier);
+            let operand = bound.evaluate_column(&kernel_input(&batch, &registry), &active, &mut frontier);
             assert!(
                 used_kernel.is_none_or(|used| used == operand.is_some()),
                 "kernel support must not depend on the selection: {expression:?}"
@@ -566,7 +657,7 @@ pub(crate) mod tests {
         let active = Bitmap::all_set(batch.len);
         let mut frontier = Frontier::new(batch.len);
         let Some(Operand::Column(output)) =
-            bound.evaluate_column(&KernelInput { batch: &batch }, &active, &mut frontier)
+            bound.evaluate_column(&kernel_input(&batch, &registry), &active, &mut frontier)
         else {
             panic!("upper has a kernel for a dictionary column")
         };
@@ -679,7 +770,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_function_registered_under_a_kernel_name_is_called_row_by_row() {
-        use crate::functions::{Arity, FunctionDef, FunctionRegistry, NullHandling};
+        use crate::functions::{Arity, FunctionDef, NullHandling};
         let mut registry = FunctionRegistry::new();
         for name in ["lower", "upper", "split_part", "plus", "minus", "times", "divide"] {
             registry
@@ -701,28 +792,124 @@ pub(crate) mod tests {
             names: batch.names.clone(),
             types: vec![ColumnType::Utf8],
         };
+        let registry = Arc::new(registry);
+        let empty = Arc::new(FunctionRegistry::new());
         for name in ["lower", "upper", "split_part", "plus", "minus", "times", "divide"] {
-            let mut bound = BoundExpression::bind(
-                &call(name, vec![field("s")]),
-                &schema,
-                &Variables::new(),
-                &std::sync::Arc::new(FunctionRegistry::new()),
-            );
+            let mut bound = BoundExpression::bind(&call(name, vec![field("s")]), &schema, &Variables::new(), &empty);
             let mut frontier = Frontier::new(1);
             assert!(
                 bound
-                    .evaluate_column(&KernelInput { batch: &batch }, &Bitmap::all_set(1), &mut frontier)
+                    .evaluate_column(&kernel_input(&batch, &empty), &Bitmap::all_set(1), &mut frontier)
                     .is_none(),
                 "an unknown function has no kernel"
             );
             let mut bound = BoundExpression::bind(&call(name, vec![field("s")]), &schema, &Variables::new(), &registry);
             assert!(
                 bound
-                    .evaluate_column(&KernelInput { batch: &batch }, &Bitmap::all_set(1), &mut frontier)
+                    .evaluate_column(&kernel_input(&batch, &registry), &Bitmap::all_set(1), &mut frontier)
                     .is_none(),
                 "{name} registered by a caller has no kernel"
             );
             assert_eq!(bound.evaluate(&batch, 0), Ok(Value::Int(7)));
+        }
+    }
+
+    pub(crate) fn ints(cells: &[Cell<i64>]) -> TypedColumn {
+        let (null, missing) = bitmaps(cells);
+        TypedColumn::Int64 {
+            data: PaddedVec::from_vec(
+                cells
+                    .iter()
+                    .map(|cell| if let Is(value) = cell { *value } else { 0 })
+                    .collect(),
+            ),
+            null,
+            missing,
+        }
+    }
+
+    fn logic(formula: Formula) -> Expression {
+        Expression::Logic(Box::new(formula))
+    }
+
+    fn compare(relation: Relation, left: Expression, right: Expression) -> Formula {
+        Formula::Predicate(relation, Box::new(left), Box::new(right))
+    }
+
+    fn like(value: Expression, pattern: &str) -> Formula {
+        Formula::Like(Box::new(value), Box::new(text(pattern)))
+    }
+
+    #[test]
+    fn formula_values_match_rows_for_like_comparisons_and_three_valued_logic() {
+        let numbers = ints(&[
+            Is(200),
+            Is(500),
+            Null,
+            Is(503),
+            Missing,
+            Is(-1),
+            Is(i64::MAX),
+            Is(i64::MIN),
+            Is(499),
+            Is(500),
+            Is(0),
+            Is(7),
+            Is(404),
+        ]);
+        for strings in [utf8(STRINGS), dict(STRINGS)] {
+            let columns = [("s", strings), ("n", numbers.clone())];
+            let server_error = || compare(Relation::GreaterEqual, field("n"), int(500));
+            // Fails on every row where both sides are present: an integer against a string.
+            let mismatch = || compare(Relation::LessThan, field("n"), text("a"));
+            for formula in [
+                like(field("s"), "%o%"),
+                like(field("s"), "H_llo%"),
+                like(field("s"), "%/%/%"),
+                like(field("s"), ""),
+                Formula::NotLike(Box::new(field("s")), Box::new(text("%World"))),
+                Formula::Like(Box::new(field("s")), Box::new(Expression::Constant(Value::Null))),
+                Formula::Like(Box::new(field("n")), Box::new(text("%"))),
+                Formula::Like(Box::new(call("upper", vec![field("s")])), Box::new(text("%WORLD"))),
+                server_error(),
+                compare(Relation::Equal, field("s"), text("Hello World")),
+                compare(Relation::NotEqual, field("n"), int(500)),
+                compare(Relation::MoreThan, int(0), field("n")),
+                compare(
+                    Relation::Equal,
+                    field("n"),
+                    Expression::Constant(Value::Float(500.0.into())),
+                ),
+                mismatch(),
+                Formula::And(Box::new(server_error()), Box::new(like(field("s"), "%e%"))),
+                Formula::Or(Box::new(server_error()), Box::new(like(field("s"), "%e%"))),
+                Formula::Not(Box::new(Formula::Or(
+                    Box::new(server_error()),
+                    Box::new(like(field("s"), "%e%")),
+                ))),
+                // The right side is evaluated, and fails, only where the left side lets it.
+                Formula::And(Box::new(server_error()), Box::new(mismatch())),
+                Formula::Or(Box::new(server_error()), Box::new(mismatch())),
+                Formula::And(Box::new(Formula::Constant(false)), Box::new(mismatch())),
+                Formula::Or(Box::new(Formula::Constant(true)), Box::new(mismatch())),
+                Formula::IsNull(Box::new(field("s"))),
+                Formula::IsNotNull(Box::new(field("n"))),
+                Formula::IsMissing(Box::new(field("s"))),
+                Formula::IsNotMissing(Box::new(field("n"))),
+                Formula::In(
+                    Box::new(field("n")),
+                    vec![int(500), int(7), Expression::Constant(Value::Null)],
+                ),
+                Formula::NotIn(Box::new(field("n")), vec![int(500), int(7)]),
+                Formula::ExpressionPredicate(Box::new(field("n"))),
+                Formula::Constant(true),
+            ] {
+                let expression = logic(formula);
+                assert!(kernel_matches_rows(&expression, &columns), "{expression:?}");
+                // As an operand: a boolean column is not a string.
+                let nested = call("lower", vec![expression]);
+                assert!(!kernel_matches_rows(&nested, &columns), "{nested:?}");
+            }
         }
     }
 }

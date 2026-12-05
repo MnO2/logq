@@ -271,6 +271,50 @@ fn string_kernels_match_rows_on_dictionary_and_plain_columns() {
 }
 
 #[test]
+fn formula_projections_match_rows_for_like_and_comparisons() {
+    let mut input = String::new();
+    for row in 0..2600 {
+        let agent = ["Mozilla/5.0 Firefox/126.0", "curl/8.7.1", "Googlebot/2.1"][row % 3];
+        match row % 13 {
+            4 => input.push_str(&format!(
+                "{{\"agent\":null,\"status\":{},\"path\":\"/p/{row}\"}}\n",
+                200 + row % 400
+            )),
+            8 => input.push_str(&format!("{{\"status\":null,\"path\":\"/q/{row}\"}}\n")),
+            11 => input.push_str(&format!("{{\"agent\":\"{agent}\",\"path\":\"/r/{row}\"}}\n")),
+            _ => input.push_str(&format!(
+                "{{\"agent\":\"{agent}\",\"status\":{},\"path\":\"/api/{row}\"}}\n",
+                200 + row % 400
+            )),
+        }
+    }
+    for sql in [
+        "select agent like '%Firefox%' as firefox, agent not like 'curl%' as other, path like '/api/%7' as seven from it",
+        "select status >= 500 as failed, status = 200 as ok, agent = 'curl/8.7.1' as curl from it",
+        "select status >= 500 and agent like '%bot%' as a, status < 300 or agent is null as b, not (status >= 500) as c from it",
+        "select status is null as n, status is missing as m, agent is not null as present, status in (200, 404, 503) as listed from it",
+        "select distinct agent like '%Firefox%' as firefox, status >= 500 as failed from it",
+        "select path, agent like '%Firefox%' as firefox from it where status >= 590 order by path asc limit 7",
+    ] {
+        assert_batch(sql);
+        assert_row_parity(&input, sql);
+    }
+    // A comparison of an integer with a string fails on the first row where both are present.
+    for bad_row in [0, 9, 1024, 2599] {
+        let mut lines: Vec<&str> = input.lines().collect();
+        lines[bad_row] = "{\"agent\":17,\"status\":\"up\",\"path\":\"/bad\"}";
+        let input = lines.join("\n");
+        for sql in [
+            "select status >= 500 as failed from it",
+            "select agent like '%Firefox%' as firefox from it",
+            "select path like '/api/%' as api, status >= 500 and agent like '%bot%' as a from it",
+        ] {
+            assert_row_parity(&input, sql);
+        }
+    }
+}
+
+#[test]
 fn case_and_coalesce_only_evaluate_selected_branches() {
     let input = "{\"x\":4,\"keep\":true}\n{\"x\":9,\"keep\":false}\n{\"x\":null}\n";
     for sql in [

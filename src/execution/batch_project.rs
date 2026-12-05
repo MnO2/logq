@@ -154,7 +154,12 @@ impl BatchStream for BatchExpressionOperator {
             // Column kernels, in SELECT-list order. Each sees the rows before the first
             // failure found so far: an earlier expression fails first on that row itself.
             let active = batch.selection.to_bitmap(batch.len);
-            let input = KernelInput { batch: &batch };
+            let input = KernelInput {
+                batch: &batch,
+                scopes: &self.input_scopes,
+                variables: &self.scope,
+                registry: &self.registry,
+            };
             for (position, expression) in self.bound.iter_mut().enumerate() {
                 let output = self.output_positions[position];
                 let is_final = final_expressions[output] == Some(position);
