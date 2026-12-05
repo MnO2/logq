@@ -1,5 +1,33 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — `SELECT *` over JSONL in batches with late materialization (2026-12-05)
+
+Measurements, method and a re-measured table of the remaining gaps against DuckDB:
+[`docs/performance/2026-12-05-select-star-late-materialization.md`](docs/performance/2026-12-05-select-star-late-materialization.md).
+1 GB JSONL, 4,680,190 rows, 12 workers, hyperfine medians with output discarded; answers
+byte-identical to the previous binary.
+
+### Performance
+
+- **`SELECT *` over JSONL files runs on the batch pipeline (`src/execution/star_scan.rs`, `json_batch_scan.rs`, `types.rs`, `src/app/batch_output.rs`)**: it used the row reader — one thread, a record of every field per line before the WHERE had looked at it. The scan now decodes only the fields the WHERE and the ORDER BY read and keeps each row's line, as `read_line` frames it, in a last string column (`JsonProjection::with_line`); filter, full sort (spilling under `--max-memory`) and bounded top-N are the batch operators on those columns; and the record is decoded from its line, with the row reader's decoder, only for a row that is written — on the formatting threads for NDJSON and JSON, through `StarRecordStream` for CSV, the table and the row API. A LIMIT without ORDER BY, stdin, table bindings, nested sort keys and predicates that may read any field keep the row reader; `explain` reports the pipeline taken.
+
+  | Query | Before | After | DuckDB 2.0.1 |
+  | --- | ---: | ---: | ---: |
+  | `select * … where latency > 4.99` (9,265 rows) | 5,037 ms | 140 ms | 297 ms |
+  | `select * … where user_agent like '%curl%' and status_code = 503` | 5,380 ms | 151 ms | 228 ms |
+  | `select * … order by latency desc limit 10` | 5,188 ms | 155 ms | 252 ms |
+  | `select * … where status_code >= 500 order by bytes desc limit 100` | 5,240 ms | 144 ms | 231 ms |
+  | `select * … where status_code >= 500` (1,276,415 rows) | 5,460 ms | 430 ms | 332 ms |
+  | `select * from it` | 6,013 ms | 1,276 ms | 694 ms |
+  | `select * … order by timestamp desc` | 13,523 ms | 1,664 ms | 598 ms |
+
+  The full sort's peak footprint falls from 6,497 MiB to 1,609 MiB (DuckDB: 2,278 MiB) and it completes in 2.13 s under `--max-memory 256MiB`. On one thread the selective filter goes from 4.95 s to 0.90 s. Rows returned in bulk are still decoded into records and serialized again, which is the remaining distance to DuckDB on the last two rows.
+
+### Verification
+
+- **Late materialization proved equal to decoding first (`lean/Logq/Sort.lean`)**: `lateFilter`, `lateSort`, `lateTopN`, `lateFilterSort` and `lateFilterTopN` — filtering, stably sorting or taking the top k of the scanned rows and decoding the result gives the rows, in the order, of decoding every line first, given that the batch predicate and comparator decide on the scanned columns as the row pipeline's decide on the record. `lean/Logq/Audit.lean` now checks **249** theorems (up from 244).
+- **`tests/star_execution.rs`**: bytes, row order, exit status and error against the stdin row pipeline on every layout and thread count — lines whose records differ from their text (spacing, CRLF, escapes, float spellings, duplicate keys), NDJSON, JSON and CSV, sorts within a budget, four kinds of bad line, and the prefix LIMIT that must stay demand-driven. A scanner test pins the kept lines to `read_line` framing on every framing path.
+
 ## Unreleased — File and stdin input report the same errors (2026-12-05)
 
 A query reading a file now fails with the same error, after the same rows, as the same query

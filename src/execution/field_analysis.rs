@@ -4,6 +4,7 @@
 
 use hashbrown::HashSet;
 
+use crate::common::types::Variables;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::types::{Aggregate, Expression, Formula, Named, NamedAggregate, Node};
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -41,11 +42,17 @@ impl JsonFieldProjection {
     }
 }
 
+/// The name of the column that holds each row's line (see [`JsonProjection::with_line`]). It
+/// begins with NUL, which no identifier in a query can contain, and it is never looked up among
+/// the JSON keys of a row.
+pub(crate) const LINE_COLUMN: &str = "\u{0}line";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JsonProjection {
     names: Vec<String>,
     fields: HashMap<String, JsonFieldProjection>,
     all: bool,
+    line: bool,
 }
 
 impl JsonProjection {
@@ -57,8 +64,30 @@ impl JsonProjection {
         projection
     }
 
+    /// The JSON root fields a scan decodes, in column order.
     pub(crate) fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// A scan with this projection also keeps every row's line, exactly as `read_line` frames
+    /// it, in a last column named [`LINE_COLUMN`] — so a `SELECT *` can filter and sort on the
+    /// decoded columns and rebuild the full record only for the rows it returns.
+    pub(crate) fn with_line(mut self) -> Self {
+        self.line = true;
+        self
+    }
+
+    pub(crate) fn keeps_line(&self) -> bool {
+        self.line
+    }
+
+    /// The columns of a scan's batches: the decoded fields, then the line if it is kept.
+    pub(crate) fn column_names(&self) -> Vec<String> {
+        let mut names = self.names.clone();
+        if self.line {
+            names.push(LINE_COLUMN.to_string());
+        }
+        names
     }
 
     pub(crate) fn fields(&self) -> &HashMap<String, JsonFieldProjection> {
@@ -380,6 +409,31 @@ pub(crate) fn extract_required_json_fields(node: &Node) -> Option<JsonProjection
     }
     fields.names.sort();
     Some(fields)
+}
+
+/// The scan projection of a `SELECT *`: the fields its WHERE and its sort keys read, and each
+/// row's line. `None` when the predicate may read any field (a wildcard path or a subquery).
+pub(crate) fn star_scan_projection(
+    filter: Option<&Formula>,
+    sort_keys: &[PathExpr],
+    variables: &Variables,
+) -> Option<JsonProjection> {
+    let mut fields = JsonProjection::default();
+    if let Some(formula) = filter {
+        collect_formula_fields(formula, &mut fields);
+    }
+    for key in sort_keys {
+        // A sort key is compared as the whole value of its root field.
+        if let Some(PathSegment::AttrName(name)) = key.path_segments.first() {
+            fields.root(name);
+        }
+    }
+    if fields.all {
+        return None;
+    }
+    fields.retain_roots(|name| !variables.contains_key(name));
+    fields.names.sort();
+    Some(fields.with_line())
 }
 
 /// Root-only view for pipeline eligibility and fixed-schema diagnostics.

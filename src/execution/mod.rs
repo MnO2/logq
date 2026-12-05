@@ -33,5 +33,6 @@ pub(crate) mod pipeline;
 pub mod prefix_sort;
 pub(crate) mod regex_format;
 pub(crate) mod sort_spill;
+pub(crate) mod star_scan;
 pub mod stream;
 pub mod types;

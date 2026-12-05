@@ -27,6 +27,7 @@ identities it was measured with; a later report does not rewrite an earlier one.
 | 2026-12-01 | [IN-list predicate](performance/2026-12-01-in-list-predicate.md): IN over a column evaluated as bitmap columns instead of a per-row loop — profile, fix and paired measurements |
 | 2026-12-04 | [Full ORDER BY, spill, windowed reads and parallel output](performance/2026-12-04-full-sort-spill-output.md): a columnar parallel sort that spills under `--max-memory`, scans without a mapping, and batch-native CSV/NDJSON — a proposal's claims checked, the changes, and measurements against the previous binary and DuckDB |
 | 2026-12-04 | [Typed projection kernels and fixed-format computed projections](performance/2026-12-04-typed-projection-kernels.md): column kernels for string functions, `LIKE`, `CAST`, checked `Int64` arithmetic and `CASE`, and computed projections over ELB/ALB/S3/Squid on the batch pipeline — a roadmap's claims checked, the changes, a defect found in the previous binary, and measurements against it and DuckDB |
+| 2026-12-05 | [`SELECT *` with late materialization](performance/2026-12-05-select-star-late-materialization.md): `SELECT *` over JSONL filtered, sorted and limited in batches of lines, records decoded only for returned rows — with a second review's table of remaining gaps re-measured |
 
 ## Proposals
 

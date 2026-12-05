@@ -551,6 +551,14 @@ fn write_json_stream_threaded<W: Write>(
             };
             batch_output::write_batches(&mut writer, batches, format, threads, query)?;
         }
+        execution::types::ExecutionStream::StarLines(batches) => {
+            let format = if array {
+                batch_output::BatchFormat::StarJsonArray
+            } else {
+                batch_output::BatchFormat::StarNdjson
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
+        }
     }
     if array {
         writer.write_all(b"]\n")?;
@@ -568,16 +576,19 @@ fn write_csv_stream<W: Write>(
     threads: usize,
 ) -> AppResult<()> {
     match stream {
-        execution::types::ExecutionStream::Rows(mut rows) => {
+        execution::types::ExecutionStream::Batches(batches) => {
+            let mut writer = std::io::BufWriter::new(writer);
+            batch_output::write_batches(&mut writer, batches, batch_output::BatchFormat::Csv, threads, query)?;
+            writer.flush()?;
+        }
+        // Records, also those of a `SELECT *`: one writer checks that every record has as many
+        // fields as the first.
+        rows => {
+            let mut rows = rows.into_rows();
             let mut writer = Writer::from_writer(writer);
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
                 writer.write_record(record.to_csv_record())?;
             }
-            writer.flush()?;
-        }
-        execution::types::ExecutionStream::Batches(batches) => {
-            let mut writer = std::io::BufWriter::new(writer);
-            batch_output::write_batches(&mut writer, batches, batch_output::BatchFormat::Csv, threads, query)?;
             writer.flush()?;
         }
     }

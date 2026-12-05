@@ -125,6 +125,10 @@ assert_standard_axioms Sort.stableSort_cons_min Sort.stableSort_flatten_map_stab
   Sort.kWayMerge_pass Sort.kWayMerge_multiPass Sort.kWayMerge_passes Sort.sortedRun_eq_stableSort
   Sort.externalSort_eq_stableSort Sort.externalSort_passes Sort.kWayMerge_heap_unique
 
+-- Late materialization: filtering, sorting and top-N before decoding the records of SELECT *.
+assert_standard_axioms Sort.lateFilter Sort.lateSort Sort.lateTopN Sort.lateFilterSort
+  Sort.lateFilterTopN
+
 -- Bitmaps, selection vectors and byte kernels.
 assert_standard_axioms Bitmap.Bitmap.allSet_spec Bitmap.Bitmap.allUnset_spec Bitmap.Bitmap.allSet_zero
   Bitmap.Bitmap.allSet_mul64 Bitmap.Bitmap.isSet_spec Bitmap.Bitmap.set_spec Bitmap.Bitmap.unset_spec

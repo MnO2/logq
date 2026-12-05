@@ -17,6 +17,8 @@ computed projections over ELB files were measured the same day:
 see [the typed projection kernels report](performance/2026-12-04-typed-projection-kernels.md).
 The peak-RSS figures of 108–114 MiB "with default threads" quoted below predate it: the
 input is no longer memory-mapped.
+`SELECT *` queries were measured on 2026-12-05: see
+[the late-materialization report](performance/2026-12-05-select-star-late-materialization.md).
 The first section below is the current measurement and the two sections after it are the
 previous measurement rounds; the remaining sections are the historical 0.2.0 development
 baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not

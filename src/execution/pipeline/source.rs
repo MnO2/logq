@@ -361,8 +361,8 @@ impl PipelineSource {
             PipelineSource::FileJson { projection, .. }
             | PipelineSource::JsonFiles { projection, .. }
             | PipelineSource::GzipJson { projection, .. } => BatchSchema {
-                names: projection.names().to_vec(),
-                types: vec![ColumnType::Mixed; projection.names().len()],
+                types: vec![ColumnType::Mixed; projection.column_names().len()],
+                names: projection.column_names(),
             },
             PipelineSource::FileFixed {
                 schema,

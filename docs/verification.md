@@ -74,7 +74,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample) | `HashJoinTable`, `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution and multiset multiplicities | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
-| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort, external k-way merge sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
+| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort, external k-way merge sort, late materialization | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 244 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 249 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -188,6 +188,11 @@ f64):
   `externalSort_eq_stableSort`: the same with any correct, possibly unstable, run sorter over
   `(row, sequence)` entries. `kWayMerge_heap_unique`: the `(head row, run index)` minimum is
   unique, so the binary heap of `Merger` pops the row the list model selects.
+* `lateFilter`, `lateSort`, `lateTopN`, `lateFilterSort`, `lateFilterTopN`: late materialization
+  of `SELECT *`. If the batch predicate and comparator decide on a scanned row (the columns
+  the WHERE and ORDER BY read, plus the line) as the row pipeline's decide on the record
+  decoded from it, then filtering, sorting or taking the top `k` scanned rows and decoding the
+  result gives exactly the rows — and the order, ties included — of decoding every line first.
 
 ### LIKE
 
@@ -307,7 +312,7 @@ kind (`batch_kernels.rs` tests).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 244 headline theorems depends on anything other than Lean's three standard
+build if any of the 249 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -630,6 +635,11 @@ deliberate or need a product decision:
   hypotheses are modelled; a randomized test compares the store with `slice::sort_by` over
   every column encoding), the run file's value codec (round-trip tests over every value
   kind), when a run is cut, and I/O errors. The model's runs are lists of rows.
+* **The hypotheses of late materialization**: that the columns a `SELECT *` scan decodes agree
+  with the fields of the record decoded from the same line, and that both pipelines report the
+  same error for a bad line, are tested (`json_batch_scan.rs` against the row reader,
+  `tests/star_execution.rs` on whole queries), not proved; `SELECT *` is not in the
+  differential test's query language.
 * **Output formatting**: that the batch writers produce the bytes of the row writers, and the
   ordered hand-over of formatted batches, are tested (`app.rs`, `tests/orderby_execution.rs`),
   not proved.
@@ -659,6 +669,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `HashJoinTable`, `BatchHashJoinOperator`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.join_push_left_filter_pure` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort`, `prefixKey64_exact_interior` |
+| `Node::try_star_stream`, `JsonProjection::with_line`, `star_scan::decode_row` | `Sort.lateFilter`, `Sort.lateSort`, `Sort.lateTopN`, `Sort.lateFilterSort`, `Sort.lateFilterTopN` |
 | `RowStore::sorted_order`, `BatchOrderByOperator::spill`, `sort_records`, `SpilledRuns::into_merge`, `Merger` | `Sort.sortedRun_eq_stableSort`, `Sort.kWayMerge`, `Sort.MergePasses`, `Sort.externalSort`, `Sort.selectMin` |
 | `encode_number`, `encode_value` | `IEEE.encodeNumber64`, `IEEE.numericSlot` |
 | `Bitmap`, `SelectionVector`, `kernels.rs` | `Bitmap.Bitmap`, `Bitmap.SelectionVector`, `Bitmap.filter*`, `Bitmap.sumI64Selected` |

@@ -62,6 +62,7 @@ regression test to `tests/verified_semantics.rs` for every defect the model expo
 - Input files must not change during a query. Plain files are read at offsets through per-worker windows (`FileRangeReader`), never memory-mapped; a range reader must yield exactly the bytes of `aligned_range`. Parallel queues and cancellation must remain bounded and must not hide earlier errors.
 - `--max-memory` estimates retained execution state, not process RSS or output buffers. New materializing operators must share the query tracker. A full `ORDER BY` spills sorted runs past the budget (`sort_spill.rs`) and must return exactly the in-memory stable sort on both pipelines; other operators still fail at the limit.
 - Batch output (`app/batch_output.rs`) must write the bytes of the row writers, in batch order, and every batch returned before a stream error.
+- `SELECT *` over JSONL files runs on the batch pipeline with late materialization (`star_scan.rs`): the scan keeps each row's line as `read_line` frames it and the record is decoded from it with the row reader's decoder. Its records, bytes, row order and errors must be the row reader's; a LIMIT without ORDER BY stays on the row reader.
 - Validate benchmark answers before accepting timings. Preserve historical measurements with their original source/data/query identities; use a new result directory for a new run.
 
 ## Progress
