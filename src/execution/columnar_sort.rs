@@ -696,7 +696,46 @@ impl RowStore {
     pub(crate) fn gather(&mut self, positions: &[u64], names: &[String]) -> ColumnBatch {
         let len = positions.len();
         let columns = (0..self.kinds.len())
-            .map(|column| self.gather_column(column, positions))
+            .map(|column| match self.gather_typed(column, positions) {
+                Some(typed) => typed,
+                // NULL and MISSING live in the values, as the row adapter reports them.
+                None => TypedColumn::Mixed {
+                    data: positions
+                        .iter()
+                        .map(|&position| self.take_value(column, position))
+                        .collect(),
+                    null: Bitmap::all_set(len),
+                    missing: Bitmap::all_set(len),
+                },
+            })
+            .collect();
+        ColumnBatch {
+            columns,
+            names: names.to_vec(),
+            selection: SelectionVector::All,
+            len,
+        }
+    }
+
+    /// [`RowStore::gather`] for a store shared between threads: dynamic values are cloned
+    /// instead of moved, so positions may be gathered concurrently.
+    pub(crate) fn gather_shared(&self, positions: &[u64], names: &[String]) -> ColumnBatch {
+        let len = positions.len();
+        let columns = (0..self.kinds.len())
+            .map(|column| match self.gather_typed(column, positions) {
+                Some(typed) => typed,
+                None => TypedColumn::Mixed {
+                    data: positions
+                        .iter()
+                        .map(|&position| {
+                            let (batch, row) = unpack_position(position);
+                            BatchToRowAdapter::extract_value(&self.batches[batch].columns[column], row)
+                        })
+                        .collect(),
+                    null: Bitmap::all_set(len),
+                    missing: Bitmap::all_set(len),
+                },
+            })
             .collect();
         ColumnBatch {
             columns,
@@ -723,21 +762,15 @@ impl RowStore {
         }
     }
 
-    fn gather_column(&mut self, column: usize, positions: &[u64]) -> TypedColumn {
+    /// The column at `positions` in its typed encoding, or `None` for a column that is dynamic
+    /// or arrived in more than one encoding.
+    fn gather_typed(&self, column: usize, positions: &[u64]) -> Option<TypedColumn> {
         let len = positions.len();
         if !matches!(
             self.kinds[column],
             KIND_INT | KIND_FLOAT | KIND_DATETIME | KIND_BOOL | KIND_STRING
         ) {
-            // NULL and MISSING live in the values, as the row adapter reports them.
-            return TypedColumn::Mixed {
-                data: positions
-                    .iter()
-                    .map(|&position| self.take_value(column, position))
-                    .collect(),
-                null: Bitmap::all_set(len),
-                missing: Bitmap::all_set(len),
-            };
+            return None;
         }
         let mut out_null = Bitmap::all_set(len);
         let mut out_missing = Bitmap::all_set(len);
@@ -755,7 +788,7 @@ impl RowStore {
             let (batch, row) = unpack_position(position);
             (&self.batches[batch].columns[column], row)
         };
-        match self.kinds[column] {
+        Some(match self.kinds[column] {
             KIND_INT => {
                 let mut out = PaddedVecBuilder::with_capacity(len);
                 for (index, &position) in positions.iter().enumerate() {
@@ -868,7 +901,7 @@ impl RowStore {
                 }
             }
             _ => unreachable!("dynamic columns returned above"),
-        }
+        })
     }
 }
 

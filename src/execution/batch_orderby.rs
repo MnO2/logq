@@ -8,6 +8,7 @@ use crate::execution::batch::*;
 use crate::execution::columnar_sort::{RowStore, SortKey};
 use crate::execution::json_batch_scan::typed_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
+use crate::execution::ordered_parallel::OrderedParallel;
 use crate::execution::prefix_sort::{BoundedTopN, compare_values};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpilledRuns};
 use crate::execution::stream::Record;
@@ -15,12 +16,24 @@ use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
+use std::sync::Arc;
+
+/// A full sort gathers its output batches on worker threads from this many batches on.
+const PARALLEL_GATHER_MIN_BATCHES: usize = 64;
 
 /// The retained rows of a full sort and the order to emit them in.
-struct SortedRows {
-    store: RowStore,
-    order: Vec<u64>,
-    next: usize,
+enum SortedRows {
+    /// Batches are gathered on the consumer thread as they are asked for.
+    Serial {
+        store: RowStore,
+        order: Vec<u64>,
+        next: usize,
+    },
+    /// Worker threads gather batches a bounded number ahead of the consumer, in order.
+    Parallel {
+        batches: OrderedParallel<ColumnBatch>,
+        _lookahead: MemoryReservation,
+    },
 }
 
 /// Batch-native ORDER BY operator. Consumes all batches, then emits sorted batches: the whole
@@ -179,7 +192,7 @@ impl BatchOrderByOperator {
         let Some(runs) = runs else {
             if !store.is_empty() {
                 let order = store.sorted_order(self.threads);
-                self.sorted = Some(SortedRows { store, order, next: 0 });
+                self.sorted = Some(self.sorted_rows(store, order)?);
             }
             return Ok(());
         };
@@ -205,6 +218,42 @@ impl BatchOrderByOperator {
                 .into_merge(&self.memory.tracker(), Box::new(compare))?,
         );
         Ok(())
+    }
+
+    /// How the sorted rows are emitted: gathered ahead on worker threads when there are enough
+    /// batches and threads, and the budget has room for the batches waiting to be taken.
+    fn sorted_rows(&self, store: RowStore, order: Vec<u64>) -> StreamResult<SortedRows> {
+        let batches = order.len().div_ceil(BATCH_SIZE);
+        if self.threads < 2 || batches < PARALLEL_GATHER_MIN_BATCHES {
+            return Ok(SortedRows::Serial { store, order, next: 0 });
+        }
+        let window = 2 * self.threads;
+        let mut lookahead = MemoryReservation::new(self.memory.tracker());
+        let batch_bytes = store.retained_bytes() / batches;
+        if lookahead.add(batch_bytes.saturating_mul(window)).is_err() {
+            return Ok(SortedRows::Serial { store, order, next: 0 });
+        }
+        let store = Arc::new(store);
+        let order = Arc::new(order);
+        let names = self.schema.names.clone();
+        let (shared_store, shared_order) = (store.clone(), order.clone());
+        let spawned = OrderedParallel::spawn(self.threads, batches, window, move |batch| {
+            let start = batch * BATCH_SIZE;
+            let end = (start + BATCH_SIZE).min(shared_order.len());
+            shared_store.gather_shared(&shared_order[start..end], &names)
+        });
+        match spawned {
+            Ok(batches) => Ok(SortedRows::Parallel {
+                batches,
+                _lookahead: lookahead,
+            }),
+            // No thread could be started: the workers that were are gone again, and with them
+            // the other references to the rows.
+            Err(_) => match (Arc::try_unwrap(store), Arc::try_unwrap(order)) {
+                (Ok(store), Ok(order)) => Ok(SortedRows::Serial { store, order, next: 0 }),
+                _ => Err(StreamError::General("sort output workers could not be started".into())),
+            },
+        }
     }
 
     /// Writes the retained rows as one sorted run.
@@ -409,14 +458,24 @@ impl BatchStream for BatchOrderByOperator {
         if self.merged.is_some() {
             return self.next_merged();
         }
-        if let Some(sorted) = &mut self.sorted {
-            if sorted.next == sorted.order.len() {
-                return Ok(None);
+        match &mut self.sorted {
+            Some(SortedRows::Serial { store, order, next }) => {
+                if *next == order.len() {
+                    return Ok(None);
+                }
+                let end = (*next + BATCH_SIZE).min(order.len());
+                let batch = store.gather(&order[*next..end], &self.schema.names);
+                *next = end;
+                return Ok(Some(batch));
             }
-            let end = (sorted.next + BATCH_SIZE).min(sorted.order.len());
-            let batch = sorted.store.gather(&sorted.order[sorted.next..end], &self.schema.names);
-            sorted.next = end;
-            return Ok(Some(batch));
+            Some(SortedRows::Parallel { batches, .. }) => {
+                return match batches.next() {
+                    Some(Ok(batch)) => Ok(Some(batch)),
+                    Some(Err(_)) => Err(StreamError::General("a sort output worker panicked".into())),
+                    None => Ok(None),
+                };
+            }
+            None => {}
         }
         if self.emit_idx < self.result_batches.len() {
             let idx = self.emit_idx;
@@ -707,6 +766,35 @@ mod tests {
                 assert_eq!(op.merged.is_some(), run_rows < 5000);
             }
         }
+    }
+
+    /// With several threads and enough batches the output is gathered ahead by workers: same
+    /// rows, same order, also when the consumer stops early.
+    #[test]
+    fn parallel_gather_emits_the_serial_output_in_order() {
+        use crate::execution::memory::MemoryTracker;
+        let rows = PARALLEL_GATHER_MIN_BATCHES * BATCH_SIZE + 37;
+        let (source, _) = keyed_source(rows, 900, 30);
+        let serial = drain_ids(&mut order_by_k(source, Ordering::Desc)).unwrap();
+        assert_eq!(serial.len(), rows);
+
+        let tracker = MemoryTracker::new(Some(1 << 30));
+        let (source, _) = keyed_source(rows, 900, 30);
+        let mut op = order_by_k(source, Ordering::Desc)
+            .with_threads(4)
+            .with_memory_tracker(tracker.clone());
+        assert_eq!(drain_ids(&mut op).unwrap(), serial);
+        assert!(matches!(op.sorted, Some(SortedRows::Parallel { .. })));
+        assert!(op.next_batch().unwrap().is_none());
+        drop(op);
+        assert_eq!(tracker.used(), 0);
+
+        // Stopping after one batch leaves workers mid-flight; dropping the operator ends them.
+        let (source, _) = keyed_source(rows, 900, 30);
+        let mut op = order_by_k(source, Ordering::Desc).with_threads(4);
+        let first = op.next_batch().unwrap().unwrap();
+        assert_eq!(first.len, BATCH_SIZE);
+        drop(op);
     }
 
     /// A budget far below the retained rows spills instead of failing, charges only the merge

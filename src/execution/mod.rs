@@ -26,6 +26,7 @@ pub(crate) mod json_reader;
 pub(crate) mod json_tokenizer;
 pub mod log_schema;
 pub(crate) mod memory;
+pub(crate) mod ordered_parallel;
 pub(crate) mod parallel;
 pub(crate) mod pipeline;
 pub mod prefix_sort;
