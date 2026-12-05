@@ -1,4 +1,9 @@
-//! Parallel morsel sources: newline-aligned mmap ranges and lazy multi-file JSONL shards.
+//! Parallel morsel sources: newline-aligned ranges of one input file and lazy multi-file JSONL
+//! shards.
+//!
+//! A plain file is read with positional reads into one window per worker, never mapped: only
+//! the windows in use are resident, a file that shrinks under the query ends its ranges early
+//! instead of faulting, and peak RSS does not grow with the input.
 
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType};
@@ -8,25 +13,32 @@ use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
+use std::cell::RefCell;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-/// Target byte size of a dynamic streaming morsel on memory-mapped inputs.
+/// Target byte size of a dynamic streaming morsel on plain file inputs.
 /// 256 KiB yields ~1–2 batches per morsel on typical JSONL/log records so every
 /// morsel completes inside its reorder slot before reaching the head of the queue,
 /// preventing head-of-line single-worker stalls while keeping working sets L2/SLC-hot
 /// and enabling fast LIMIT cancellation.
 pub(crate) const STREAMING_MORSEL_BYTES: usize = 256 * 1024;
 
-const MMAP_READ_WINDOW: usize = 1024 * 1024;
+/// Bytes read past a cell's end in the same read, to reach the newline that ends its last line.
+const TAIL_BYTES: usize = 4 * 1024;
+/// One read window: a streaming morsel, the byte before it and its tail, in a single read.
+const WINDOW_BYTES: usize = STREAMING_MORSEL_BYTES + 2 * TAIL_BYTES;
 
 /// Newline-aligned byte range for a grid cell `[start, end)` inside `data`.
 ///
 /// A line belongs to the cell containing its first byte. Cells completely inside a
 /// long line return an empty range (`end..end`) without rescanning the file suffix.
+/// [`FileRangeReader`] yields exactly these bytes of its file; this is its specification.
+#[cfg(test)]
 pub(crate) fn aligned_range(data: &[u8], start: usize, end: usize) -> Range<usize> {
     let start = start.min(data.len());
     let end = end.min(data.len());
@@ -48,20 +60,184 @@ pub(crate) fn aligned_range(data: &[u8], start: usize, end: usize) -> Range<usiz
     start..end
 }
 
-/// Cancellable `BufRead` over one newline-aligned slice of a shared memory mapping.
-pub(crate) struct MmapRangeReader {
-    mmap: Arc<memmap2::Mmap>,
-    range: Range<usize>,
-    cancelled: Arc<AtomicBool>,
+/// One regular input file shared by the scan workers, read at explicit offsets.
+pub(crate) struct FileInput {
+    file: File,
+    len: u64,
 }
 
-impl MmapRangeReader {
-    pub(crate) fn new(mmap: Arc<memmap2::Mmap>, range: Range<usize>, cancelled: Arc<AtomicBool>) -> Self {
-        Self { mmap, range, cancelled }
+impl FileInput {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+
+    /// An anonymous temporary file holding `data`.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(data: &[u8]) -> io::Result<Self> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(data)?;
+        Ok(Self {
+            file,
+            len: data.len() as u64,
+        })
+    }
+
+    /// The size the file had when it was opened.
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(unix)]
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset)
+    }
+
+    #[cfg(windows)]
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        std::os::windows::fs::FileExt::seek_read(&self.file, buffer, offset)
+    }
+
+    /// Fills `buffer` from `offset`; fewer bytes only at the end of the file.
+    fn read_full_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match self.read_at(&mut buffer[filled..], offset + filled as u64) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(filled)
     }
 }
 
-impl Read for MmapRangeReader {
+thread_local! {
+    /// Read windows of finished morsels, reused by the worker's next morsel.
+    static WINDOWS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Cancellable `BufRead` over the lines of one grid cell `[start, end)` of a file: the lines
+/// whose first byte lies in the cell, i.e. the bytes of [`aligned_range`]. The reader finds
+/// both boundaries itself while reading — it starts one byte before the cell to see whether a
+/// line begins exactly at `start`, and reads past `end` to the newline ending the last line.
+pub(crate) struct FileRangeReader {
+    input: Arc<FileInput>,
+    /// Next file offset to read.
+    position: u64,
+    cell_end: u64,
+    len: u64,
+    /// Still inside the line that began before the cell.
+    skipping: bool,
+    finished: bool,
+    buffer: Vec<u8>,
+    at: usize,
+    filled: usize,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl FileRangeReader {
+    pub(crate) fn new(input: Arc<FileInput>, cell: Range<usize>, cancelled: Arc<AtomicBool>) -> Self {
+        let buffer = WINDOWS
+            .try_with(|windows| windows.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![0; WINDOW_BYTES]);
+        Self::with_window(input, cell, cancelled, buffer)
+    }
+
+    fn with_window(input: Arc<FileInput>, cell: Range<usize>, cancelled: Arc<AtomicBool>, buffer: Vec<u8>) -> Self {
+        let len = input.len;
+        let start = (cell.start as u64).min(len);
+        let end = (cell.end as u64).min(len);
+        Self {
+            input,
+            position: start.saturating_sub(1),
+            cell_end: end,
+            len,
+            skipping: start != 0,
+            finished: start >= end,
+            buffer,
+            at: 0,
+            filled: 0,
+            cancelled,
+        }
+    }
+
+    fn refill(&mut self) -> io::Result<()> {
+        // The rest of the cell and a tail in one read; past the cell, tail-sized reads until
+        // the last line ends.
+        let ahead = self.cell_end.saturating_sub(self.position) as usize;
+        let want = ahead.saturating_add(TAIL_BYTES).min(self.buffer.len());
+        let chunk_start = self.position;
+        let count = self.input.read_full_at(&mut self.buffer[..want], chunk_start)?;
+        self.position += count as u64;
+        self.at = 0;
+        self.filled = count;
+        // A short read is the end of the file, also when it shrank since it was opened.
+        let at_end = count < want || self.position >= self.len;
+
+        // Offset `cell_end - 1` as an index into this chunk, if the chunk reaches it.
+        let last_byte = (self.cell_end - 1).saturating_sub(chunk_start);
+        let last_byte = (last_byte < count as u64).then_some(last_byte as usize);
+
+        if self.skipping {
+            // The first line of the cell starts after the first newline at or after
+            // `start - 1` — if that newline comes before `end - 1`; otherwise no line starts here.
+            let searched = last_byte.unwrap_or(count);
+            match memchr::memchr(b'\n', &self.buffer[..searched]) {
+                Some(newline) => {
+                    self.at = newline + 1;
+                    self.skipping = false;
+                }
+                None => {
+                    self.at = count;
+                    self.finished = last_byte.is_some() || at_end;
+                    return Ok(());
+                }
+            }
+        }
+        if self.cell_end < self.len {
+            // The cell ends inside the file: stop after the first newline at or beyond `end - 1`.
+            let from = match last_byte {
+                Some(index) => index,
+                None if chunk_start >= self.cell_end => 0,
+                None => count,
+            };
+            if let Some(newline) = memchr::memchr(b'\n', &self.buffer[from..count]) {
+                self.filled = from + newline + 1;
+                self.finished = true;
+            }
+        }
+        if at_end {
+            self.finished = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileRangeReader {
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.buffer);
+        if buffer.len() == WINDOW_BYTES {
+            let _ = WINDOWS.try_with(|windows| {
+                let mut windows = windows.borrow_mut();
+                if windows.len() < 2 {
+                    windows.push(buffer);
+                }
+            });
+        }
+    }
+}
+
+impl Read for FileRangeReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         let input = self.fill_buf()?;
         let len = output.len().min(input.len());
@@ -71,17 +247,19 @@ impl Read for MmapRangeReader {
     }
 }
 
-impl BufRead for MmapRangeReader {
+impl BufRead for FileRangeReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.cancelled.load(AtomicOrdering::Relaxed) {
             return Ok(&[]);
         }
-        let end = self.range.start.saturating_add(MMAP_READ_WINDOW).min(self.range.end);
-        Ok(&self.mmap[self.range.start..end])
+        while self.at == self.filled && !self.finished {
+            self.refill()?;
+        }
+        Ok(&self.buffer[self.at..self.filled])
     }
 
     fn consume(&mut self, amount: usize) {
-        self.range.start += amount.min(self.range.len());
+        self.at = (self.at + amount).min(self.filled);
     }
 }
 
@@ -145,12 +323,12 @@ impl BatchStream for JsonFileScan {
 /// Parallelizable leaf input of a morsel-driven pipeline.
 #[derive(Clone)]
 pub(crate) enum PipelineSource {
-    MmapJson {
-        mmap: Arc<memmap2::Mmap>,
+    FileJson {
+        input: Arc<FileInput>,
         projection: JsonProjection,
     },
-    MmapFixed {
-        mmap: Arc<memmap2::Mmap>,
+    FileFixed {
+        input: Arc<FileInput>,
         schema: LogSchema,
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
@@ -179,13 +357,13 @@ pub(crate) enum MorselSplit {
 impl PipelineSource {
     pub(crate) fn schema(&self) -> BatchSchema {
         match self {
-            PipelineSource::MmapJson { projection, .. }
+            PipelineSource::FileJson { projection, .. }
             | PipelineSource::JsonFiles { projection, .. }
             | PipelineSource::GzipJson { projection, .. } => BatchSchema {
                 names: projection.names().to_vec(),
                 types: vec![ColumnType::Mixed; projection.names().len()],
             },
-            PipelineSource::MmapFixed {
+            PipelineSource::FileFixed {
                 schema,
                 projected_fields,
                 ..
@@ -210,15 +388,15 @@ impl PipelineSource {
             threads
         };
         match self {
-            PipelineSource::MmapJson { mmap, .. } | PipelineSource::MmapFixed { mmap, .. } => {
-                if mmap.is_empty() {
+            PipelineSource::FileJson { input, .. } | PipelineSource::FileFixed { input, .. } => {
+                if input.is_empty() {
                     return (0, 0, 1);
                 }
-                let workers = threads.min(mmap.len()).max(1);
+                let workers = threads.min(input.len()).max(1);
                 match split {
                     MorselSplit::DynamicStreaming => {
-                        let morsel_bytes = mmap.len().div_ceil(workers).clamp(1, STREAMING_MORSEL_BYTES);
-                        let total = mmap.len().div_ceil(morsel_bytes);
+                        let morsel_bytes = input.len().div_ceil(workers).clamp(1, STREAMING_MORSEL_BYTES);
+                        let total = input.len().div_ceil(morsel_bytes);
                         (workers.min(total), total, morsel_bytes)
                     }
                     MorselSplit::WorkerRanges => (workers, workers, 0),
@@ -244,23 +422,23 @@ impl PipelineSource {
         cancelled: Arc<AtomicBool>,
     ) -> Box<dyn BatchStream> {
         match self {
-            PipelineSource::MmapJson { mmap, projection } => {
-                let range = Self::mmap_range(mmap, morsel_id, total_morsels, morsel_bytes, split);
-                let reader = MmapRangeReader::new(mmap.clone(), range, cancelled);
+            PipelineSource::FileJson { input, projection } => {
+                let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
+                let reader = FileRangeReader::new(input.clone(), cell, cancelled);
                 Box::new(JsonBatchScanOperator::new_projected(
                     Box::new(reader),
                     projection.clone(),
                 ))
             }
-            PipelineSource::MmapFixed {
-                mmap,
+            PipelineSource::FileFixed {
+                input,
                 schema,
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
             } => {
-                let range = Self::mmap_range(mmap, morsel_id, total_morsels, morsel_bytes, split);
-                let reader = MmapRangeReader::new(mmap.clone(), range, cancelled);
+                let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
+                let reader = FileRangeReader::new(input.clone(), cell, cancelled);
                 Box::new(BatchScanOperator::new(
                     Box::new(reader),
                     schema.clone(),
@@ -282,23 +460,111 @@ impl PipelineSource {
         }
     }
 
-    fn mmap_range(
-        mmap: &[u8],
+    /// The grid cell of a morsel; its reader aligns it to line boundaries.
+    fn cell(
+        len: usize,
         morsel_id: usize,
         total_morsels: usize,
         morsel_bytes: usize,
         split: MorselSplit,
     ) -> Range<usize> {
         match split {
-            MorselSplit::DynamicStreaming => aligned_range(
-                mmap,
-                morsel_id.saturating_mul(morsel_bytes),
-                (morsel_id + 1).saturating_mul(morsel_bytes),
-            ),
+            MorselSplit::DynamicStreaming => {
+                morsel_id.saturating_mul(morsel_bytes)..(morsel_id + 1).saturating_mul(morsel_bytes)
+            }
             MorselSplit::WorkerRanges => {
-                let point = |idx: usize| mmap.len() / total_morsels * idx + idx.min(mmap.len() % total_morsels);
-                aligned_range(mmap, point(morsel_id), point(morsel_id + 1))
+                let point = |idx: usize| len / total_morsels * idx + idx.min(len % total_morsels);
+                point(morsel_id)..point(morsel_id + 1)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_cell(input: &Arc<FileInput>, cell: Range<usize>, window: usize, step: usize) -> Vec<u8> {
+        let mut reader =
+            FileRangeReader::with_window(input.clone(), cell, Arc::new(AtomicBool::new(false)), vec![0; window]);
+        let mut out = Vec::new();
+        loop {
+            let available = reader.fill_buf().unwrap();
+            if available.is_empty() {
+                break;
+            }
+            let count = available.len().min(step);
+            out.extend_from_slice(&available[..count]);
+            reader.consume(count);
+        }
+        out
+    }
+
+    /// For every grid, window size and consumption step, a cell's reader yields exactly the
+    /// bytes of `aligned_range`, and the cells of a grid together yield the file once.
+    #[test]
+    fn range_readers_yield_the_aligned_ranges_of_every_grid() {
+        let mut state = 7u64;
+        let mut next = move |below: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % below
+        };
+        for round in 0..200 {
+            // Lines of very different lengths, with empty lines, CRLF, and sometimes no final newline.
+            let mut data = Vec::new();
+            for _ in 0..next(12) {
+                let len = [0, 1, 2, 5, 17, 40, 150][next(7) as usize];
+                data.extend((0..len).map(|_| b'a' + next(26) as u8));
+                if next(8) == 0 {
+                    data.push(b'\r');
+                }
+                data.push(b'\n');
+            }
+            if next(3) == 0 {
+                data.extend((0..next(30)).map(|_| b'z'));
+            }
+            let input = Arc::new(FileInput::from_bytes(&data).unwrap());
+            for cell_bytes in [1, 2, 3, 7, 16, 64, 1000] {
+                let cells = data.len().div_ceil(cell_bytes).max(1);
+                for (window, step) in [(TAIL_BYTES + 1, usize::MAX), (1, 1), (3, 2), (8, 5), (64, usize::MAX)] {
+                    let mut whole = Vec::new();
+                    for cell in 0..cells {
+                        let (start, end) = (cell * cell_bytes, (cell + 1) * cell_bytes);
+                        let expected = &data[aligned_range(&data, start, end)];
+                        let actual = read_cell(&input, start..end, window, step);
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "round {round}: cell {start}..{end} of {} bytes, window {window}, step {step}",
+                            data.len()
+                        );
+                        whole.extend(actual);
+                    }
+                    assert_eq!(
+                        whole, data,
+                        "round {round}: cells of {cell_bytes} bytes cover the file once"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_reader_and_a_shrunken_file_end_cleanly() {
+        let data = b"first\nsecond\nthird\n";
+        let input = Arc::new(FileInput::from_bytes(data).unwrap());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut reader = FileRangeReader::with_window(input, 0..data.len(), cancelled.clone(), vec![0; 4]);
+        assert_eq!(reader.fill_buf().unwrap(), b"firs");
+        cancelled.store(true, AtomicOrdering::Relaxed);
+        assert!(reader.fill_buf().unwrap().is_empty());
+
+        // The file is shorter than it was when its size was taken: reads end, they do not fail.
+        let mut input = FileInput::from_bytes(b"first\nsec").unwrap();
+        input.len = 100;
+        let rest = read_cell(&Arc::new(input), 0..100, 64, usize::MAX);
+        assert_eq!(rest, b"first\nsec");
     }
 }

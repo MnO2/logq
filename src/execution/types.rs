@@ -1230,10 +1230,10 @@ impl Node {
         };
 
         if threads > 1 {
-            if let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) {
+            if let Some(input) = parallel::open_parallel_input(path) {
                 return Some(
                     parallel::ParallelBatchStream::new_count(
-                        mmap,
+                        input,
                         threads,
                         schema,
                         filter_fields,

@@ -181,12 +181,10 @@ fn extract_pipeline(
                     projection: leaf_json_proj?.clone(),
                 }
             } else {
-                let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(path) else {
-                    return None;
-                };
+                let input = parallel::open_parallel_input(path)?;
                 if is_json {
-                    PipelineSource::MmapJson {
-                        mmap: Arc::new(mmap),
+                    PipelineSource::FileJson {
+                        input,
                         projection: leaf_json_proj?.clone(),
                     }
                 } else {
@@ -219,8 +217,8 @@ fn extract_pipeline(
                     }
                     let pushed_predicate =
                         pushed_fixed_filter.map(|formula| (formula.clone(), variables.clone(), registry.clone()));
-                    PipelineSource::MmapFixed {
-                        mmap: Arc::new(mmap),
+                    PipelineSource::FileFixed {
+                        input,
                         schema,
                         projected_fields: all_fields,
                         filter_fields,
@@ -238,11 +236,8 @@ fn extract_pipeline(
                 return None;
             }
             if paths.len() == 1 && !allow_gzip {
-                let parallel::ScanStrategy::Mmap(mmap) = parallel::choose_strategy(&paths[0]) else {
-                    return None;
-                };
-                PipelineSource::MmapJson {
-                    mmap: Arc::new(mmap),
+                PipelineSource::FileJson {
+                    input: parallel::open_parallel_input(&paths[0])?,
                     projection: leaf_json_proj?.clone(),
                 }
             } else if allow_multi_files {

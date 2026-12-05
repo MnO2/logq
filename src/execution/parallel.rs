@@ -1,6 +1,6 @@
 //! Parallel scans and aggregation.
 //!
-//! Plain files of at least 16 MiB are memory-mapped and split into newline-aligned tasks;
+//! Plain files of at least 16 MiB are split into newline-aligned tasks read at file offsets;
 //! independent JSONL shards are scheduled per file. Workers send batches or partial aggregate
 //! states over bounded queues, which the consumer drains in task order, so output order and
 //! the first error are those of a sequential scan. Partial COUNT/SUM/AVG states are merged in
@@ -18,6 +18,7 @@ use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
+use crate::execution::pipeline::source::{FileInput, FileRangeReader};
 #[cfg(test)]
 use crate::execution::types::CreateStreamError;
 #[cfg(test)]
@@ -25,7 +26,6 @@ use crate::execution::types::{AvgAggregate, CountAggregate, MaxAggregate, MinAgg
 use crate::execution::types::{Formula, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
-use memmap2::MmapOptions;
 #[cfg(test)]
 use ordered_float::OrderedFloat;
 #[cfg(test)]
@@ -34,10 +34,14 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::cmp;
 use std::collections::VecDeque;
+#[cfg(feature = "bench-internals")]
 use std::fs::File;
+use std::io;
 #[cfg(any(test, feature = "bench-internals"))]
 use std::io::BufReader;
-use std::io::{self, BufRead, Read};
+#[cfg(test)]
+use std::io::{BufRead, Read};
+#[cfg(test)]
 use std::ops::Range;
 use std::path::Path;
 #[cfg(test)]
@@ -51,7 +55,6 @@ pub(crate) const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024; // 16MB
 const PARALLEL_QUEUE_CAPACITY: usize = 2;
 #[cfg(any(test, feature = "bench-internals"))]
 const PARALLEL_TASK_BYTES: usize = 256 * 1024;
-const MMAP_READ_WINDOW: usize = 1024 * 1024;
 
 #[path = "json_gzip.rs"]
 pub mod gzip_probe;
@@ -102,11 +105,10 @@ pub mod probe {
         }
         let file = File::open(path)?;
         let empty = file.metadata()?.len() == 0;
-        // Diagnostic inputs must remain immutable until this function returns.
-        let mmap = if config.buffered || empty {
+        let input = if config.buffered || empty {
             None
         } else {
-            Some(unsafe { MmapOptions::new().map(&file)? })
+            Some(Arc::new(FileInput::open(path)?))
         };
         let start = std::time::Instant::now();
         let fields: Vec<_> = config.sum_field.iter().cloned().collect();
@@ -129,10 +131,9 @@ pub mod probe {
         let mut timings = None;
         let mut workers_used = 0;
         let mut tasks_scheduled = 0;
-        let mut grouped: Box<dyn BatchStream> = if let Some(mmap) = mmap {
+        let mut grouped: Box<dyn BatchStream> = if let Some(input) = input {
             let mut scan = if let Some(task_bytes) = config.task_bytes {
-                let mmap = Arc::new(mmap);
-                let tasks = mmap.len().div_ceil(task_bytes);
+                let tasks = input.len().div_ceil(task_bytes);
                 let threads = if config.threads == 0 {
                     std::thread::available_parallelism().map_or(1, usize::from)
                 } else {
@@ -143,22 +144,14 @@ pub mod probe {
                     types: vec![ColumnType::Mixed; fields.len()],
                 };
                 ParallelBatchStream::spawn_tasks(threads.min(tasks), tasks, schema, None, move |task, cancelled| {
-                    let range = ParallelBatchStream::aligned_range(
-                        &mmap,
-                        task.saturating_mul(task_bytes),
-                        (task + 1).saturating_mul(task_bytes),
-                    );
+                    let cell = task.saturating_mul(task_bytes)..(task + 1).saturating_mul(task_bytes);
                     Box::new(crate::execution::json_batch_scan::JsonBatchScanOperator::new(
-                        Box::new(MmapRangeReader {
-                            mmap: mmap.clone(),
-                            range,
-                            cancelled,
-                        }),
+                        Box::new(FileRangeReader::new(input.clone(), cell, cancelled)),
                         fields.clone(),
                     ))
                 })?
             } else {
-                ParallelBatchStream::new_json(mmap, config.threads, fields, None)?
+                ParallelBatchStream::new_json(input, config.threads, fields, None)?
             };
             if config.instrument_workers {
                 let count = scan.pending.borrow().as_ref().map_or(0, |pending| pending.count);
@@ -243,38 +236,6 @@ pub mod probe {
             tasks_scheduled,
             workers,
         })
-    }
-}
-
-/// A reader over one newline-aligned range of a shared mapping. Cancellation is
-/// checked while reading, including when a selective filter emits no batches.
-struct MmapRangeReader {
-    mmap: Arc<memmap2::Mmap>,
-    range: Range<usize>,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl Read for MmapRangeReader {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let input = self.fill_buf()?;
-        let len = output.len().min(input.len());
-        output[..len].copy_from_slice(&input[..len]);
-        self.consume(len);
-        Ok(len)
-    }
-}
-
-impl BufRead for MmapRangeReader {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if self.cancelled.load(AtomicOrdering::Relaxed) {
-            return Ok(&[]);
-        }
-        let end = self.range.start.saturating_add(MMAP_READ_WINDOW).min(self.range.end);
-        Ok(&self.mmap[self.range.start..end])
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.range.start += amount.min(self.range.len());
     }
 }
 
@@ -417,7 +378,7 @@ impl ParallelBatchStream {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        mmap: memmap2::Mmap,
+        input: Arc<FileInput>,
         num_threads: usize,
         schema: LogSchema,
         projected_fields: Vec<usize>,
@@ -435,7 +396,7 @@ impl ParallelBatchStream {
                 .map(|&index| crate::execution::batch_scan::datatype_to_column_type(&schema.field_type(index)))
                 .collect(),
         };
-        Self::from_mmap(mmap, num_threads, batch_schema, row_limit, move |reader| {
+        Self::from_input(input, num_threads, batch_schema, row_limit, move |reader| {
             Box::new(BatchScanOperator::new(
                 Box::new(reader),
                 schema.clone(),
@@ -448,17 +409,17 @@ impl ParallelBatchStream {
 
     #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn new_json(
-        mmap: memmap2::Mmap,
+        input: Arc<FileInput>,
         num_threads: usize,
         fields: Vec<String>,
         row_limit: Option<usize>,
     ) -> io::Result<Self> {
-        Self::new_json_projected(mmap, num_threads, JsonProjection::from_roots(fields), row_limit)
+        Self::new_json_projected(input, num_threads, JsonProjection::from_roots(fields), row_limit)
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn new_json_projected(
-        mmap: memmap2::Mmap,
+        input: Arc<FileInput>,
         num_threads: usize,
         projection: JsonProjection,
         row_limit: Option<usize>,
@@ -467,7 +428,7 @@ impl ParallelBatchStream {
             names: projection.names().to_vec(),
             types: vec![ColumnType::Mixed; projection.names().len()],
         };
-        Self::from_mmap(mmap, num_threads, batch_schema, row_limit, move |reader| {
+        Self::from_input(input, num_threads, batch_schema, row_limit, move |reader| {
             Box::new(crate::execution::json_batch_scan::JsonBatchScanOperator::new_projected(
                 Box::new(reader),
                 projection.clone(),
@@ -519,7 +480,7 @@ impl ParallelBatchStream {
     /// A pushed predicate still parses its required fields in each worker.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_count(
-        mmap: memmap2::Mmap,
+        input: Arc<FileInput>,
         num_threads: usize,
         schema: LogSchema,
         filter_field_indices: Vec<usize>,
@@ -528,13 +489,12 @@ impl ParallelBatchStream {
         registry: Arc<FunctionRegistry>,
         memory: MemoryTracker,
     ) -> io::Result<ParallelAggregateStream> {
-        let mmap = Arc::new(mmap);
         let threads = if num_threads == 0 {
             std::thread::available_parallelism().map_or(1, usize::from)
         } else {
             num_threads
         };
-        let workers = threads.min(mmap.len());
+        let workers = threads.min(input.len());
         let mut stream = Self::spawn_tasks(
             workers,
             workers,
@@ -549,13 +509,8 @@ impl ParallelBatchStream {
             pending.count_rows = Some((
                 output_name.clone(),
                 Arc::new(move |worker, cancelled| {
-                    let point = |index: usize| mmap.len() / workers * index + index.min(mmap.len() % workers);
-                    let range = Self::aligned_range(&mmap, point(worker), point(worker + 1));
-                    let reader = MmapRangeReader {
-                        mmap: mmap.clone(),
-                        range,
-                        cancelled,
-                    };
+                    let point = |index: usize| input.len() / workers * index + index.min(input.len() % workers);
+                    let reader = FileRangeReader::new(input.clone(), point(worker)..point(worker + 1), cancelled);
                     BatchScanOperator::new(
                         Box::new(reader),
                         schema.clone(),
@@ -583,6 +538,8 @@ impl ParallelBatchStream {
     /// Byte-grid tasks find their own adjacent newline boundaries lazily. No
     /// whole-file line index or queue of all tasks is retained. A line crossing
     /// several grid cells belongs to its first cell; later cells are empty.
+    /// `FileRangeReader` reads exactly these ranges; the tests below hold the rule itself.
+    #[cfg(test)]
     fn aligned_range(data: &[u8], start: usize, end: usize) -> Range<usize> {
         let start = start.min(data.len());
         let end = end.min(data.len());
@@ -608,48 +565,45 @@ impl ParallelBatchStream {
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
-    fn from_mmap<F>(
-        mmap: memmap2::Mmap,
+    fn from_input<F>(
+        input: Arc<FileInput>,
         num_threads: usize,
         schema: BatchSchema,
         row_limit: Option<usize>,
         make_scanner: F,
     ) -> io::Result<Self>
     where
-        F: Fn(MmapRangeReader) -> Box<dyn BatchStream> + Send + Sync + 'static,
+        F: Fn(FileRangeReader) -> Box<dyn BatchStream> + Send + Sync + 'static,
     {
-        let mmap = Arc::new(mmap);
         let threads = if num_threads == 0 {
             std::thread::available_parallelism().map_or(1, usize::from)
         } else {
             num_threads
         };
-        let workers = threads.min(mmap.len()).max(1);
-        let task_bytes = mmap.len().div_ceil(workers).clamp(1, PARALLEL_TASK_BYTES);
-        let tasks = mmap.len().div_ceil(task_bytes);
+        let workers = threads.min(input.len()).max(1);
+        let task_bytes = input.len().div_ceil(workers).clamp(1, PARALLEL_TASK_BYTES);
+        let tasks = input.len().div_ceil(task_bytes);
         let workers = workers.min(tasks);
         let make_scanner = Arc::new(make_scanner);
-        let scan_mmap = mmap.clone();
+        let scan_input = input.clone();
         let scan_factory = make_scanner.clone();
         let mut stream = Self::spawn_tasks(workers, tasks, schema, row_limit, move |task, cancelled| {
-            let range = Self::aligned_range(&scan_mmap, task * task_bytes, (task + 1) * task_bytes);
-            scan_factory(MmapRangeReader {
-                mmap: scan_mmap.clone(),
-                range,
+            scan_factory(FileRangeReader::new(
+                scan_input.clone(),
+                task * task_bytes..(task + 1) * task_bytes,
                 cancelled,
-            })
+            ))
         })?;
         if let Some(pending) = stream.pending.get_mut() {
             // An aggregate drains a whole range without sending row batches,
             // so its workers can retain one state each and run concurrently.
             pending.make_aggregate_stream = Some(Arc::new(move |worker, cancelled| {
-                let point = |index: usize| mmap.len() / workers * index + index.min(mmap.len() % workers);
-                let range = Self::aligned_range(&mmap, point(worker), point(worker + 1));
-                make_scanner(MmapRangeReader {
-                    mmap: mmap.clone(),
-                    range,
+                let point = |index: usize| input.len() / workers * index + index.min(input.len() % workers);
+                make_scanner(FileRangeReader::new(
+                    input.clone(),
+                    point(worker)..point(worker + 1),
                     cancelled,
-                })
+                ))
             }));
         }
         Ok(stream)
@@ -1182,29 +1136,14 @@ impl BatchStream for ParallelAggregateStream {
     }
 }
 
-pub(crate) enum ScanStrategy {
-    Mmap(memmap2::Mmap),
-    Sequential,
-}
-
-pub(crate) fn choose_strategy(path: &Path) -> ScanStrategy {
+/// The file as a parallel scan input: a plain (not gzip) regular file of at least
+/// [`PARALLEL_THRESHOLD`] bytes. Anything else is scanned sequentially.
+pub(crate) fn open_parallel_input(path: &Path) -> Option<Arc<FileInput>> {
     if crate::execution::datasource::path_is_gzip(path).unwrap_or(true) {
-        return ScanStrategy::Sequential;
+        return None;
     }
-    let file_size = path.metadata().map(|m| m.len()).unwrap_or(0);
-
-    if file_size < PARALLEL_THRESHOLD || file_size == 0 {
-        return ScanStrategy::Sequential;
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    {
-        if let Ok(mmap) = File::open(path).and_then(|f| unsafe { MmapOptions::new().map(&f) }) {
-            return ScanStrategy::Mmap(mmap);
-        }
-    }
-
-    ScanStrategy::Sequential
+    let input = FileInput::open(path).ok()?;
+    ((input.len() as u64) >= PARALLEL_THRESHOLD).then(|| Arc::new(input))
 }
 
 /// Split a byte slice into chunks along newline boundaries.
@@ -1728,15 +1667,13 @@ mod streaming_tests {
         assert_eq!(reader.read(&mut bytes).unwrap(), 0);
     }
 
-    fn mmap_input(data: &[u8]) -> memmap2::Mmap {
-        let mut mmap = memmap2::MmapMut::map_anon(data.len()).unwrap();
-        mmap.copy_from_slice(data);
-        mmap.make_read_only().unwrap()
+    fn file_input(data: &[u8]) -> Arc<FileInput> {
+        Arc::new(FileInput::from_bytes(data).unwrap())
     }
 
     fn scan_input(data: &[u8], workers: usize, limit: Option<usize>) -> ParallelBatchStream {
         ParallelBatchStream::new(
-            mmap_input(data),
+            file_input(data),
             workers,
             LogSchema::from_format("squid"),
             vec![1],
@@ -1836,7 +1773,7 @@ mod streaming_tests {
             Box::new(Expression::Constant(Value::String(format!("{first_match:08}").into()))),
         );
         let mut stream = ParallelBatchStream::new(
-            mmap_input(&squid_lines(BATCH_SIZE * 8)),
+            file_input(&squid_lines(BATCH_SIZE * 8)),
             4,
             LogSchema::from_format("squid"),
             vec![1],
@@ -1852,13 +1789,9 @@ mod streaming_tests {
     }
 
     #[test]
-    fn mmap_reader_observes_cancellation_before_another_batch_is_emitted() {
+    fn range_reader_observes_cancellation_before_another_batch_is_emitted() {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut reader = MmapRangeReader {
-            mmap: Arc::new(mmap_input(b"first\nsecond")),
-            range: 0..12,
-            cancelled: cancelled.clone(),
-        };
+        let mut reader = FileRangeReader::new(file_input(b"first\nsecond"), 0..12, cancelled.clone());
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, "first\n");
@@ -2143,7 +2076,7 @@ mod streaming_tests {
         encoder.finish().unwrap();
         let streams = [
             (
-                ParallelBatchStream::new_json_projected(mmap_input(data.as_bytes()), 4, fields.clone(), None).unwrap(),
+                ParallelBatchStream::new_json_projected(file_input(data.as_bytes()), 4, fields.clone(), None).unwrap(),
                 BATCH_SIZE * 3 + 1,
             ),
             (
@@ -2176,7 +2109,7 @@ mod streaming_tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut stream = ParallelBatchStream::new_json(
-            mmap_input(data.as_bytes()),
+            file_input(data.as_bytes()),
             4,
             vec!["i".into(), "payload".into(), "i".into(), "absent".into()],
             None,
@@ -2223,7 +2156,7 @@ mod streaming_tests {
         for threads in [1, 4] {
             let memory = MemoryTracker::new(Some(128 * 1024));
             let mut stream = ParallelBatchStream::new_count(
-                mmap_input(input.as_bytes()),
+                file_input(input.as_bytes()),
                 threads,
                 LogSchema::from_format("elb"),
                 vec![],
@@ -2254,7 +2187,7 @@ mod streaming_tests {
             }
             let memory = MemoryTracker::new(Some(if invalid_utf8 { 128 * 1024 } else { 1 }));
             let mut stream = ParallelBatchStream::new_count(
-                mmap_input(&input),
+                file_input(&input),
                 4,
                 LogSchema::from_format("elb"),
                 vec![],
@@ -2289,7 +2222,7 @@ mod streaming_tests {
             Box::new(Expression::Constant(Value::String(format!("{first_match:08}").into()))),
         );
         let mut stream = ParallelBatchStream::new_count(
-            mmap_input(&squid_lines(rows)),
+            file_input(&squid_lines(rows)),
             4,
             LogSchema::from_format("squid"),
             vec![1],
@@ -2332,7 +2265,7 @@ mod streaming_tests {
             .collect::<String>();
         let memory = MemoryTracker::new(Some(128 * 1024));
         let scan =
-            ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, vec!["g".into(), "x".into()], None).unwrap();
+            ParallelBatchStream::new_json(file_input(data.as_bytes()), 4, vec!["g".into(), "x".into()], None).unwrap();
         let mut grouped = scan.into_aggregate(
             vec![path("g")],
             aggregates,
@@ -2406,7 +2339,7 @@ mod streaming_tests {
             rows
         };
         let fields = vec!["g".to_string(), "x".to_string()];
-        let sequential = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 1, fields.clone(), None).unwrap();
+        let sequential = ParallelBatchStream::new_json(file_input(data.as_bytes()), 1, fields.clone(), None).unwrap();
         let mut sequential = BatchGroupByOperator::new(
             Box::new(sequential),
             vec![path("g")],
@@ -2417,7 +2350,7 @@ mod streaming_tests {
         let expected = rows(&mut sequential);
         assert!(expected.len() > 10_000);
         let memory = MemoryTracker::new(Some(256 * 1024 * 1024));
-        let scan = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, fields, None).unwrap();
+        let scan = ParallelBatchStream::new_json(file_input(data.as_bytes()), 4, fields, None).unwrap();
         let mut grouped = scan
             .into_aggregate(
                 vec![path("g")],
@@ -2483,7 +2416,7 @@ mod streaming_tests {
             rows
         };
         let fields = vec!["g".to_string(), "x".to_string()];
-        let sequential = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 1, fields.clone(), None).unwrap();
+        let sequential = ParallelBatchStream::new_json(file_input(data.as_bytes()), 1, fields.clone(), None).unwrap();
         let sequential = BatchGroupByOperator::new(
             Box::new(sequential),
             vec![path("g")],
@@ -2495,7 +2428,7 @@ mod streaming_tests {
         let expected = rows(&mut top(Box::new(sequential), &no_budget));
         assert_eq!(expected.len(), 9);
         let memory = MemoryTracker::new(Some(256 * 1024 * 1024));
-        let scan = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, fields, None).unwrap();
+        let scan = ParallelBatchStream::new_json(file_input(data.as_bytes()), 4, fields, None).unwrap();
         let pruned = scan
             .into_aggregate(
                 vec![path("g")],
@@ -2520,7 +2453,7 @@ mod streaming_tests {
     fn parallel_partial_budget_error_cancels_all_workers() {
         use crate::execution::types::{Aggregate, Named, NamedAggregate};
         let memory = MemoryTracker::new(Some(1));
-        let scan = ParallelBatchStream::new_json(mmap_input(b"{\"x\":1}\n{\"x\":2}\n"), 2, vec![], None).unwrap();
+        let scan = ParallelBatchStream::new_json(file_input(b"{\"x\":1}\n{\"x\":2}\n"), 2, vec![], None).unwrap();
         let mut grouped = scan.into_aggregate(
             vec![],
             vec![NamedAggregate::new(
@@ -2541,12 +2474,12 @@ mod streaming_tests {
         let mut data = "{\"i\":1}\n".repeat(BATCH_SIZE * 8);
         data.push_str("malformed");
         let mut limited =
-            ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, vec!["i".into()], Some(3)).unwrap();
+            ParallelBatchStream::new_json(file_input(data.as_bytes()), 4, vec!["i".into()], Some(3)).unwrap();
         let batch = limited.next_batch().unwrap().unwrap();
         assert_eq!(batch.selection.count_active(batch.len), 3);
         assert!(limited.next_batch().unwrap().is_none());
 
-        let mut all = ParallelBatchStream::new_json(mmap_input(data.as_bytes()), 4, vec!["i".into()], None).unwrap();
+        let mut all = ParallelBatchStream::new_json(file_input(data.as_bytes()), 4, vec!["i".into()], None).unwrap();
         loop {
             match all.next_batch() {
                 Ok(Some(_)) => {}
@@ -2626,14 +2559,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("small.log");
         std::fs::write(&file_path, "hello world\n").unwrap();
-        let strategy = choose_strategy(&file_path);
-        assert!(matches!(strategy, ScanStrategy::Sequential));
+        assert!(open_parallel_input(&file_path).is_none());
     }
 
     #[test]
     fn test_scan_strategy_nonexistent() {
-        let strategy = choose_strategy(std::path::Path::new("/tmp/nonexistent_logq_test_file.log"));
-        assert!(matches!(strategy, ScanStrategy::Sequential));
+        assert!(open_parallel_input(std::path::Path::new("/tmp/nonexistent_logq_test_file.log")).is_none());
     }
 
     #[test]
