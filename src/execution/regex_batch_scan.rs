@@ -25,7 +25,7 @@ use crate::execution::regex_format::{
 };
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
-use crate::simd::padded_vec::{PaddedVec, PaddedVecBuilder};
+use crate::simd::padded_vec::PaddedVec;
 use crate::simd::selection::SelectionVector;
 use std::io::BufRead;
 use std::sync::Arc;
@@ -167,11 +167,11 @@ impl ColumnBuilder {
     }
 
     #[inline]
-    fn push_text(&mut self, value: &str) {
+    fn push_text(&mut self, value: &[u8]) {
         let ColumnData::Utf8 { data, offsets } = &mut self.data else {
             unreachable!("a string capture has a string column");
         };
-        data.extend_from_slice(value.as_bytes());
+        data.extend_from_slice(value);
         offsets.push(data.len() as u32);
     }
 
@@ -223,17 +223,12 @@ impl ColumnBuilder {
         }
         let missing = Bitmap::all_set(len);
         match self.data {
-            ColumnData::Utf8 { data, offsets } => {
-                // Sealed storage carries the padding the string kernels read past the end.
-                let mut bytes = PaddedVecBuilder::with_capacity(data.len());
-                bytes.extend_from_slice(&data);
-                TypedColumn::Utf8 {
-                    data: bytes.seal(),
-                    offsets: PaddedVec::from_vec(offsets),
-                    null,
-                    missing,
-                }
-            }
+            ColumnData::Utf8 { data, offsets } => TypedColumn::Utf8 {
+                data: PaddedVec::from_vec(data),
+                offsets: PaddedVec::from_vec(offsets),
+                null,
+                missing,
+            },
             ColumnData::Int64(data) => TypedColumn::Int64 {
                 data: PaddedVec::from_vec(data),
                 null,
@@ -247,6 +242,13 @@ impl ColumnBuilder {
             ColumnData::DateTime(data) => TypedColumn::Mixed { data, null, missing },
         }
     }
+}
+
+/// A capture as the text the row reader converts. A matched line is UTF-8 and its captures
+/// end at characters, so this is always text.
+#[inline]
+fn capture_text(value: &[u8]) -> Option<&str> {
+    std::str::from_utf8(value).ok()
 }
 
 /// Matches lines and appends their rows to the batch being built.
@@ -318,9 +320,6 @@ impl LineDecoder {
 
     #[inline]
     fn decode(&mut self, line: &[u8]) -> bool {
-        let Ok(line) = std::str::from_utf8(line) else {
-            return false;
-        };
         let Some(text) = self.matcher.matches(&self.format, line, !self.plans.is_empty()) else {
             return false;
         };
@@ -340,7 +339,7 @@ impl LineDecoder {
                 column.expect("an unread string capture has no plan").push_text(value);
                 continue;
             }
-            if value == "-" {
+            if value == b"-" {
                 if let Some(column) = column {
                     column.push_null();
                 }
@@ -349,7 +348,7 @@ impl LineDecoder {
             match &plan.conversion {
                 Conversion::Text => unreachable!("handled above"),
                 Conversion::Integer => {
-                    let Ok(parsed) = value.parse::<i64>() else {
+                    let Some(parsed) = capture_text(value).and_then(|value| value.parse::<i64>().ok()) else {
                         return false;
                     };
                     if let Some(column) = column {
@@ -357,7 +356,10 @@ impl LineDecoder {
                     }
                 }
                 Conversion::Float => {
-                    let Some(parsed) = value.parse::<f64>().ok().filter(|parsed| parsed.is_finite()) else {
+                    let Some(parsed) = capture_text(value)
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|parsed| parsed.is_finite())
+                    else {
                         return false;
                     };
                     if let Some(column) = column {
@@ -366,25 +368,27 @@ impl LineDecoder {
                 }
                 Conversion::AccessLogTime => match column {
                     Some(column) => {
-                        let parsed = match parse_access_log_time(value) {
-                            Some(parsed) => parsed,
-                            None => match chrono::DateTime::parse_from_str(value, ACCESS_LOG_TIME_FORMAT) {
-                                Ok(parsed) => parsed,
-                                Err(_) => return false,
-                            },
+                        let Some(parsed) = parse_access_log_time(value).or_else(|| {
+                            chrono::DateTime::parse_from_str(capture_text(value)?, ACCESS_LOG_TIME_FORMAT).ok()
+                        }) else {
+                            return false;
                         };
                         column.push_datetime(parsed);
                     }
                     None => {
-                        if !is_access_log_time(value)
-                            && chrono::DateTime::parse_from_str(value, ACCESS_LOG_TIME_FORMAT).is_err()
-                        {
+                        let accepted = is_access_log_time(value)
+                            || capture_text(value).is_some_and(|value| {
+                                chrono::DateTime::parse_from_str(value, ACCESS_LOG_TIME_FORMAT).is_ok()
+                            });
+                        if !accepted {
                             return false;
                         }
                     }
                 },
                 Conversion::DateTime(pattern) => {
-                    let Ok(parsed) = chrono::DateTime::parse_from_str(value, pattern) else {
+                    let Some(parsed) =
+                        capture_text(value).and_then(|value| chrono::DateTime::parse_from_str(value, pattern).ok())
+                    else {
                         return false;
                     };
                     if let Some(column) = column {
@@ -701,12 +705,13 @@ mod tests {
         items[rng.below(if odd { items.len() } else { usual })]
     }
 
-    fn access_line(rng: &mut Rng, combined: bool) -> Vec<u8> {
-        if rng.below(60) == 0 {
+    /// A line of an access log. A `clean` line is one the row reader accepts; otherwise one
+    /// line in a dozen has something odd in it and one in sixty is not an access-log line.
+    fn access_line(rng: &mut Rng, combined: bool, clean: bool) -> Vec<u8> {
+        if !clean && rng.below(60) == 0 {
             return [&b"\n"[..], b"   \n", b"garbage\n", b"\xff\xfe\n", b"\r\n"][rng.below(5)].to_vec();
         }
-        // Mostly lines the row reader accepts, so that scans reach deep into an input.
-        let odd = rng.below(12) == 0;
+        let odd = !clean && rng.below(12) == 0;
         let mut line = format!(
             "{}{}-{}{} [{}] \"{}\" {} {}",
             piece(rng, odd, 3, &ADDRESSES),
@@ -757,9 +762,11 @@ mod tests {
             let mut successes = 0;
             for round in 0..400 {
                 let lines = [1, 3, 40, 1500, 2600][round % 5];
+                // Some inputs fail only deep inside, past full batches, or not at all.
+                let clean = if round % 2 == 0 { rng.below(lines + 1) } else { 0 };
                 let mut input = Vec::new();
-                for _ in 0..lines {
-                    input.extend(access_line(&mut rng, name == "combined"));
+                for line in 0..lines {
+                    input.extend(access_line(&mut rng, name == "combined", line < clean));
                 }
                 if round % 7 == 0 {
                     // No newline at the end of the input.
@@ -780,7 +787,7 @@ mod tests {
                 }
             }
             assert!(
-                failures > 100 && successes > 20,
+                failures > 100 && successes > 40,
                 "{name}: {failures} failed, {successes} read through"
             );
         }
