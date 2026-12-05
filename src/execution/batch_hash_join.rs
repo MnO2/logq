@@ -2479,8 +2479,16 @@ pub(crate) struct TableReplayStream {
     schema: BatchSchema,
     next_row: usize,
     end_row: usize,
+    /// Candidate pairs before each row (one entry more than rows), when the batches are cut
+    /// by the join's output rather than by rows ([`Self::with_pair_counts`]).
+    pairs_before: Option<Arc<Vec<u64>>>,
     indices: Vec<u32>,
 }
+
+/// Candidate pairs after which [`TableReplayStream`] ends a batch of left rows. The probe
+/// materializes the whole output of a left batch before returning its first rows, so a batch
+/// of rows with many matches each would hold that many rows per worker at once.
+const REPLAY_BATCH_PAIRS: u64 = 4 * BATCH_SIZE as u64;
 
 impl TableReplayStream {
     pub(crate) fn new(table: Arc<HashJoinTable>) -> Self {
@@ -2499,8 +2507,18 @@ impl TableReplayStream {
             schema,
             next_row: rows.start,
             end_row: rows.end,
+            pairs_before: None,
             indices: Vec::with_capacity(BATCH_SIZE),
         }
+    }
+
+    /// End each batch once its rows have [`REPLAY_BATCH_PAIRS`] candidate pairs
+    /// (`pairs_before[i]` is the number of pairs of the rows before row `i`), and after
+    /// [`BATCH_SIZE`] rows at the latest. A batch always holds at least one row, so one row's
+    /// matches are never split.
+    fn with_pair_counts(mut self, pairs_before: Arc<Vec<u64>>) -> Self {
+        self.pairs_before = Some(pairs_before);
+        self
     }
 }
 
@@ -2509,7 +2527,12 @@ impl BatchStream for TableReplayStream {
         if self.next_row >= self.end_row {
             return Ok(None);
         }
-        let end = (self.next_row + BATCH_SIZE).min(self.end_row);
+        let mut end = (self.next_row + BATCH_SIZE).min(self.end_row);
+        if let Some(pairs_before) = &self.pairs_before {
+            let limit = pairs_before[self.next_row].saturating_add(REPLAY_BATCH_PAIRS);
+            let rows = pairs_before[self.next_row + 1..=end].partition_point(|&before| before < limit);
+            end = (self.next_row + rows + 1).min(end);
+        }
         self.indices.clear();
         self.indices.extend(self.next_row as u32..end as u32);
         self.next_row = end;
@@ -2573,7 +2596,7 @@ pub(crate) struct BucketJoinSource {
     registry: Arc<FunctionRegistry>,
     /// `pairs_before[i]`: candidate pairs of the left rows before row `i`; one entry more
     /// than there are rows.
-    pairs_before: Vec<u64>,
+    pairs_before: Arc<Vec<u64>>,
     plan: JoinOutputPlan,
 }
 
@@ -2611,7 +2634,7 @@ impl BucketJoinSource {
             projections: projections.cloned().map(Arc::new),
             variables,
             registry,
-            pairs_before,
+            pairs_before: Arc::new(pairs_before),
             plan,
         }
     }
@@ -2670,7 +2693,7 @@ impl BucketJoinSource {
         let base = rows.start;
         Box::new(
             BatchHashJoinOperator::new(
-                Box::new(TableReplayStream::range(self.left.clone(), rows)),
+                Box::new(TableReplayStream::range(self.left.clone(), rows).with_pair_counts(self.pairs_before.clone())),
                 self.right.clone(),
                 self.left_keys.clone(),
                 self.residual.clone(),
