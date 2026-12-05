@@ -118,6 +118,12 @@ assert_standard_axioms Sort.Lawful.desc Sort.Lawful.then Sort.Lawful.lex Sort.La
   Sort.PrefixKey.Sound.desc Sort.phase2Cmp_eq Sort.prefixSort_eq_stableSort
   Sort.prefixSort_eq_directSort Sort.strategies_agree
 
+-- External merge sort: k-way merge of sorted runs is the stable sort.
+assert_standard_axioms Sort.stableSort_cons_min Sort.stableSort_flatten_map_stableSort
+  Sort.selectMin_spec Sort.kWayMerge_eq_stableSort_of_sorted Sort.kWayMerge_eq_stableSort
+  Sort.kWayMerge_pass Sort.kWayMerge_multiPass Sort.kWayMerge_passes Sort.sortedRun_eq_stableSort
+  Sort.externalSort_eq_stableSort Sort.externalSort_passes Sort.kWayMerge_heap_unique
+
 -- Bitmaps, selection vectors and byte kernels.
 assert_standard_axioms Bitmap.Bitmap.allSet_spec Bitmap.Bitmap.allUnset_spec Bitmap.Bitmap.allSet_zero
   Bitmap.Bitmap.allSet_mul64 Bitmap.Bitmap.isSet_spec Bitmap.Bitmap.set_spec Bitmap.Bitmap.unset_spec

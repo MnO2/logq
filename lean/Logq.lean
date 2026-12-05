@@ -30,7 +30,8 @@ described in `docs/verification.md`.
 * `Aggregate` – COUNT/SUM/AVG/MIN/MAX accumulators, merging of worker-local partial states
 * `GroupMerge` – parallel GROUP BY: merging chunk states in task order is sequential grouping
 * `Like`      – SQL LIKE, an O(|s|·|p|) matcher, and the regex translation
-* `Sort`      – lawful comparators, stable sort, bounded top-N, and the prefix sort
+* `Sort`      – lawful comparators, stable sort, bounded top-N, the prefix sort, and the
+                external merge sort
 * `IEEE`      – IEEE-754 bit patterns: the order of sort keys and exact conversions
 * `ValueIEEE` – the interpreter's float order is `OrderedFloat<f32>::cmp`
 * `Bitmap`    – word-level bitmaps, selection vectors and byte kernels

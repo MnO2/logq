@@ -1,5 +1,5 @@
 /-!
-# Sorting, bounded top-N and prefix sort (`src/execution/prefix_sort.rs`)
+# Sorting, bounded top-N, prefix sort (`src/execution/prefix_sort.rs`) and external merge sort
 
 This module models the ordering machinery of `logq`'s `ORDER BY` execution and proves that its
 three strategies agree:
@@ -10,6 +10,11 @@ three strategies agree:
 * `PrefixSortEncoder::sort` — byte-encoded key prefixes, sorted with `sort_unstable_by` and a
   comparator that falls back to `compare_records` on prefix collisions and finally to the row
   index.
+
+It also models the external (spill-to-disk) merge sort of a full `ORDER BY` whose input exceeds
+the memory budget — consecutive input chunks sorted into runs by `(key, sequence number)`, the
+runs merged k ways with the lowest run index winning ties, in one or several passes — and proves
+that it returns the same stable sort.
 
 The value comparator `compare_values` is a hypothesis here (any `Lawful` comparator); its
 lawfulness is proved in another module. Records are an arbitrary type `α`; a sort key is a
@@ -40,10 +45,24 @@ Headline results:
   `bytesCmp_complement` / `PrefixKey.Sound.desc`: the `DESC` byte flip preserves (H1)/(H2) on
   fixed-width slots.
 * `strategies_agree`: prefix sort, `direct_sort`, eager and lazy bounded top-N all agree.
+* `kWayMerge_eq_stableSort_of_sorted`, `kWayMerge_eq_stableSort`: the k-way merge of sorted runs
+  with the lowest-run-index tie-break is the stable sort of the runs' concatenation, so sorting
+  consecutive input chunks into runs and merging them is the stable sort of the whole input, for
+  every chunking.
+* `kWayMerge_pass`, `kWayMerge_multiPass`, `kWayMerge_passes`: first merging consecutive groups
+  of runs into longer runs — once, or in any number of passes with any grouping (merge fan-in) —
+  does not change the output.
+* `sortedRun_eq_stableSort`, `externalSort_eq_stableSort`, `externalSort_passes`: the whole
+  external sort, with every correct (even unstable) run sorter over `(row, sequence number)`
+  entries, returns the stable sort.
+* `kWayMerge_heap_unique`: the list-based selection `selectMin` pops the unique minimum of the
+  `(head key, run index)` heap entries, the root of any correct min-heap.
 
-Not modelled: the binary-heap sift procedures (abstracted by `popMax`), memory accounting and
-its errors, the concrete byte encodings (only (H1)/(H2) are assumed), and the 32-bit row index of
-phase 3 (exact here; it would wrap beyond `2^32` rows).
+Not modelled: the binary-heap sift procedures (abstracted by `popMax` and `selectMin`), memory
+accounting and its errors, the concrete byte encodings (only (H1)/(H2) are assumed), and the
+32-bit row index of phase 3 (exact here; it would wrap beyond `2^32` rows). For the external
+sort, a run is the list of rows written and read back: the on-disk value codec, memory
+accounting (when a chunk is cut) and I/O errors are not modelled.
 -/
 
 namespace Logq.Sort
@@ -1751,6 +1770,505 @@ theorem strategies_agree
 
 end Prefix
 
+/-! ## External merge sort (spill-to-disk `ORDER BY`)
+
+A full `ORDER BY` whose input exceeds the memory budget buffers consecutive input rows until the
+budget is hit, sorts the buffered *chunk* into a *run* and writes it to disk, and finally merges
+the runs k ways. The chunks are consecutive segments of the input, so `chunks.flatten` is the
+whole input and run `i` holds the rows of chunk `i`.
+
+* A run is produced by `sort_unstable_by` over `(row, sequence number)` entries under the total
+  order "compare the keys, then the sequence numbers" (`rankedCmp`); for any correct sorting
+  algorithm (`SortSpec`) it is the stable sort of its chunk (`sortedRun_eq_stableSort`).
+* The merge repeatedly emits the least head among the non-empty runs, the lowest run index
+  winning ties, and advances that run (`selectMin`, `kWayMerge`). The Rust binary heap keyed by
+  `(head key, run index)` is abstracted by the list of runs: its entries are `runHeads`, and by
+  `kWayMerge_heap_unique` the root of any correct min-heap is the entry `selectMin` returns.
+* With more runs than the merge fan-in, consecutive groups of runs are first merged into one
+  longer run each, group order preserved, and the pass repeats until one final merge emits the
+  output (`kWayMerge_pass`, `kWayMerge_multiPass`, `MergePasses`).
+
+`externalSort_eq_stableSort` and `externalSort_passes` conclude that the output is exactly the
+stable sort of the whole input. A run is modelled as the list of rows written and read back:
+the on-disk value codec, memory accounting and I/O errors are not modelled.
+-/
+
+section ExternalSort
+
+variable {α : Type u}
+
+/-- **Emitting the least row first.** If `x` compares strictly below every row before it and not
+above any row after it, the stable sort emits `x` first and sorts the remaining rows as if `x`
+were absent. One step of the k-way merge has this shape: `x` is the head of the selected run,
+`pre` the rows of the lower-indexed runs, `post` the rest. -/
+theorem stableSort_cons_min {cmp : α → α → Ordering} (hc : Lawful cmp) {x : α}
+    {pre post : List α} (hpre : ∀ a ∈ pre, cmp x a = .lt) (hpost : ∀ a ∈ post, cmp x a ≠ .gt) :
+    stableSort cmp (pre ++ x :: post) = x :: stableSort cmp (pre ++ post) := by
+  have hle : ∀ a ∈ pre ++ post, cmp x a ≠ .gt := by
+    intro a ha
+    rcases List.mem_append.mp ha with h | h
+    · rw [hpre a h]; decide
+    · exact hpost a h
+  refine eq_of_perm_of_sorted_of_filter_tied hc ?_ (stableSort_sorted hc _) ?_ ?_
+  · exact (stableSort_perm cmp _).trans
+      (List.perm_middle.trans ((stableSort_perm cmp _).symm.cons x))
+  · exact List.pairwise_cons.mpr
+      ⟨fun b hb => hle b ((stableSort_perm cmp _).mem_iff.mp hb), stableSort_sorted hc _⟩
+  · intro y
+    rw [stableSort_filter_tied hc y, List.filter_cons, stableSort_filter_tied hc y]
+    simp only [List.filter_append, List.filter_cons]
+    by_cases hxy : (cmp x y == .eq) = true
+    · have hnil : pre.filter (fun z => cmp z y == .eq) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro a ha hay
+        have hxa := hc.eq_trans (by simpa using hxy) (hc.eq_symm (by simpa using hay))
+        rw [hpre a ha] at hxa
+        cases hxa
+      simp only [hxy, ↓reduceIte, hnil, List.nil_append]
+    · simp only [hxy, Bool.false_eq_true, ↓reduceIte]
+
+/-- Stable-sorting consecutive segments of the input first does not change the stable sort of
+the whole: every class of tied rows keeps its input order inside each segment, and the segments
+stay in order. So the sorted runs of the chunks carry everything the final order needs. -/
+theorem stableSort_flatten_map_stableSort {cmp : α → α → Ordering} (hc : Lawful cmp)
+    (chunks : List (List α)) :
+    stableSort cmp (chunks.map (stableSort cmp)).flatten = stableSort cmp chunks.flatten := by
+  have hperm : ∀ cs : List (List α), ((cs.map (stableSort cmp)).flatten).Perm cs.flatten := by
+    intro cs
+    induction cs with
+    | nil => exact List.Perm.refl _
+    | cons c cs ih =>
+      simp only [List.map_cons, List.flatten_cons]
+      exact (stableSort_perm cmp c).append ih
+  have hfilter : ∀ (y : α) (cs : List (List α)),
+      (cs.map (stableSort cmp)).flatten.filter (fun z => cmp z y == .eq)
+        = cs.flatten.filter (fun z => cmp z y == .eq) := by
+    intro y cs
+    induction cs with
+    | nil => rfl
+    | cons c cs ih =>
+      simp only [List.map_cons, List.flatten_cons, List.filter_append]
+      rw [stableSort_filter_tied hc y c, ih]
+  refine eq_of_perm_of_sorted_of_filter_tied hc ?_ (stableSort_sorted hc _)
+    (stableSort_sorted hc _) ?_
+  · exact (stableSort_perm cmp _).trans ((hperm chunks).trans (stableSort_perm cmp _).symm)
+  · intro y
+    rw [stableSort_filter_tied hc y, stableSort_filter_tied hc y, hfilter y chunks]
+
+/-- The root of the merge heap, computed on the list of runs: the head of the run to read next,
+paired with that run's index. Among the non-empty runs it is the one whose head is least under
+`cmp`; a run is displaced only by a strictly smaller head (`cmp x m = Greater`), so the lowest
+run index wins every tie. `none` when every run is exhausted. -/
+def selectMin (cmp : α → α → Ordering) : List (List α) → Option (α × Nat)
+  | [] => none
+  | [] :: rs => (selectMin cmp rs).map fun m => (m.1, m.2 + 1)
+  | (x :: _) :: rs =>
+    match selectMin cmp rs with
+    | none => some (x, 0)
+    | some m => if cmp x m.1 = .gt then some (m.1, m.2 + 1) else some (x, 0)
+
+/-- The k-way merge loop with an explicit step bound: pop the selected head, emit it, advance
+its run in place (`modify i tail`, so every run keeps its index), and repeat until no run has a
+row left. -/
+def kWayMergeFuel (cmp : α → α → Ordering) : Nat → List (List α) → List α
+  | 0, _ => []
+  | fuel + 1, runs =>
+    match selectMin cmp runs with
+    | none => []
+    | some (x, i) => x :: kWayMergeFuel cmp fuel (runs.modify i List.tail)
+
+/-- The k-way merge of the external `ORDER BY`: repeatedly emit the least head among the
+non-empty runs, lowest run index on ties, until every run is exhausted. Every step emits one
+row, so the total number of rows bounds the number of steps. -/
+def kWayMerge (cmp : α → α → Ordering) (runs : List (List α)) : List α :=
+  kWayMergeFuel cmp runs.flatten.length runs
+
+/-- No run is selected exactly when every run is exhausted. -/
+theorem selectMin_eq_none {cmp : α → α → Ordering} :
+    ∀ {runs : List (List α)}, selectMin cmp runs = none ↔ ∀ r ∈ runs, r = []
+  | [] => by simp [selectMin]
+  | [] :: rs => by
+    simp only [selectMin, Option.map_eq_none_iff, List.mem_cons, forall_eq_or_imp, true_and]
+    exact selectMin_eq_none
+  | (x :: t) :: rs => by
+    simp only [selectMin]
+    split
+    · simp
+    · split <;> simp
+
+/-- **What `selectMin` selects.** Run `i` starts with the selected head `x`, which is strictly
+below the head of every earlier run and not above the head of any later run. -/
+theorem selectMin_spec {cmp : α → α → Ordering} (hc : Lawful cmp) :
+    ∀ {runs : List (List α)} {x : α} {i : Nat}, selectMin cmp runs = some (x, i) →
+      ∃ pre t post, runs = pre ++ (x :: t) :: post ∧ pre.length = i ∧
+        (∀ r ∈ pre, ∀ a ∈ r.head?, cmp x a = .lt) ∧ (∀ r ∈ post, ∀ a ∈ r.head?, cmp x a ≠ .gt)
+  | [], _, _, h => by simp [selectMin] at h
+  | [] :: rs, x, i, h => by
+    simp only [selectMin, Option.map_eq_some_iff] at h
+    obtain ⟨⟨y, j⟩, hm, heq⟩ := h
+    simp only [Prod.mk.injEq] at heq
+    obtain ⟨rfl, rfl⟩ := heq
+    obtain ⟨pre, t, post, rfl, rfl, hpre, hpost⟩ := selectMin_spec hc hm
+    refine ⟨[] :: pre, t, post, rfl, rfl, ?_, hpost⟩
+    intro r hr a ha
+    rcases List.mem_cons.mp hr with rfl | hr
+    · simp at ha
+    · exact hpre r hr a ha
+  | (y :: t) :: rs, x, i, h => by
+    simp only [selectMin] at h
+    split at h
+    · rename_i hnone
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      refine ⟨[], t, rs, rfl, rfl, by simp, ?_⟩
+      intro r hr a ha
+      rw [selectMin_eq_none.mp hnone r hr] at ha
+      simp at ha
+    · rename_i m hm
+      obtain ⟨z, j⟩ := m
+      obtain ⟨pre, t', post, hrs, hlen, hpre, hpost⟩ := selectMin_spec hc hm
+      split at h
+      · rename_i hgt
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        refine ⟨(y :: t) :: pre, t', post, by rw [hrs]; rfl, by simp [hlen], ?_, hpost⟩
+        intro r hr a ha
+        rcases List.mem_cons.mp hr with rfl | hr
+        · simp only [List.head?_cons, Option.mem_def, Option.some.injEq] at ha
+          subst ha
+          exact hc.gt_iff_lt.mp hgt
+        · exact hpre r hr a ha
+      · rename_i hngt
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        refine ⟨[], t, rs, rfl, rfl, by simp, ?_⟩
+        intro r hr a ha
+        rw [hrs] at hr
+        rcases List.mem_append.mp hr with hr | hr
+        · exact hc.le_trans _ _ _ hngt (by rw [hpre r hr a ha]; decide)
+        · rcases List.mem_cons.mp hr with rfl | hr
+          · simp only [List.head?_cons, Option.mem_def, Option.some.injEq] at ha
+            subst ha
+            exact hngt
+          · exact hc.le_trans _ _ _ hngt (hpost r hr a ha)
+
+/-- Advancing the selected run drops its head and leaves every other run in place. -/
+theorem modify_tail_append (pre : List (List α)) (x : α) (t : List α) (post : List (List α)) :
+    (pre ++ (x :: t) :: post).modify pre.length List.tail = pre ++ t :: post := by
+  induction pre with
+  | nil => rfl
+  | cons p pre ih =>
+    rw [List.cons_append, List.length_cons, List.modify_succ_cons, ih]
+    rfl
+
+/-- Every row of a sorted run is at or above the run's head. -/
+theorem head_le_of_mem_sorted {cmp : α → α → Ordering} (hc : Lawful cmp) {r : List α}
+    (hs : r.Pairwise (fun a b => cmp a b ≠ .gt)) {a : α} (ha : a ∈ r) :
+    ∃ b, b ∈ r.head? ∧ cmp b a ≠ .gt := by
+  cases r with
+  | nil => exact absurd ha List.not_mem_nil
+  | cons b t =>
+    refine ⟨b, rfl, ?_⟩
+    rcases List.mem_cons.mp ha with rfl | ha
+    · rw [hc.refl]; decide
+    · exact (List.pairwise_cons.mp hs).1 a ha
+
+/-- The merge loop over sorted runs, given at least one step per row, is the stable sort of the
+runs' concatenation: the step bound never cuts the merge short. -/
+theorem kWayMergeFuel_eq_stableSort {cmp : α → α → Ordering} (hc : Lawful cmp) :
+    ∀ (fuel : Nat) (runs : List (List α)), runs.flatten.length ≤ fuel →
+      (∀ r ∈ runs, r.Pairwise (fun a b => cmp a b ≠ .gt)) →
+      kWayMergeFuel cmp fuel runs = stableSort cmp runs.flatten
+  | 0, runs, hlen, _ => by
+    rw [List.eq_nil_of_length_eq_zero (Nat.le_zero.mp hlen)]
+    exact List.mergeSort_nil.symm
+  | fuel + 1, runs, hlen, hs => by
+    rw [kWayMergeFuel]
+    cases hsel : selectMin cmp runs with
+    | none =>
+      rw [List.flatten_eq_nil_iff.mpr (selectMin_eq_none.mp hsel)]
+      exact List.mergeSort_nil.symm
+    | some w =>
+      obtain ⟨x, i⟩ := w
+      obtain ⟨pre, t, post, rfl, rfl, hpre, hpost⟩ := selectMin_spec hc hsel
+      have hrun : (x :: t).Pairwise (fun a b => cmp a b ≠ .gt) := hs _ (by simp)
+      have hs' : ∀ r ∈ pre ++ t :: post, r.Pairwise (fun a b => cmp a b ≠ .gt) := by
+        intro r hr
+        rcases List.mem_append.mp hr with h | h
+        · exact hs r (List.mem_append_left _ h)
+        · rcases List.mem_cons.mp h with rfl | h
+          · exact (List.pairwise_cons.mp hrun).2
+          · exact hs r (List.mem_append_right _ (List.mem_cons_of_mem _ h))
+      have hlen' : (pre ++ t :: post).flatten.length ≤ fuel := by
+        simp only [List.flatten_append, List.flatten_cons, List.length_append,
+          List.length_cons] at hlen ⊢
+        omega
+      have e₁ : (pre ++ (x :: t) :: post).flatten = pre.flatten ++ x :: (t ++ post.flatten) := by
+        simp
+      have e₂ : (pre ++ t :: post).flatten = pre.flatten ++ (t ++ post.flatten) := by simp
+      simp only
+      rw [modify_tail_append, kWayMergeFuel_eq_stableSort hc fuel _ hlen' hs', e₁, e₂]
+      symm
+      apply stableSort_cons_min hc
+      · intro a ha
+        obtain ⟨r, hr, har⟩ := List.mem_flatten.mp ha
+        obtain ⟨b, hb, hba⟩ := head_le_of_mem_sorted hc (hs r (List.mem_append_left _ hr)) har
+        exact hc.lt_of_lt_of_le x b a (hpre r hr b hb) hba
+      · intro a ha
+        rcases List.mem_append.mp ha with ha | ha
+        · exact (List.pairwise_cons.mp hrun).1 a ha
+        · obtain ⟨r, hr, har⟩ := List.mem_flatten.mp ha
+          obtain ⟨b, hb, hba⟩ := head_le_of_mem_sorted hc
+            (hs r (List.mem_append_right _ (List.mem_cons_of_mem _ hr))) har
+          exact hc.le_trans x b a (hpost r hr b hb) hba
+
+/-- **Workhorse: merging sorted runs is the stable sort.** For a lawful comparator and runs that
+are each sorted, the k-way merge with the lowest-run-index tie-break returns the stable sort of
+the runs' concatenation: a sorted permutation in which every class of tied rows keeps the order
+of `runs.flatten` — run order first, then position inside the run. -/
+theorem kWayMerge_eq_stableSort_of_sorted {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {runs : List (List α)} (hs : ∀ r ∈ runs, r.Pairwise (fun a b => cmp a b ≠ .gt)) :
+    kWayMerge cmp runs = stableSort cmp runs.flatten :=
+  kWayMergeFuel_eq_stableSort hc _ runs (Nat.le_refl _) hs
+
+/-- The merge of sorted runs is sorted, so a merged run can feed a later merge pass. -/
+theorem kWayMerge_sorted {cmp : α → α → Ordering} (hc : Lawful cmp) {runs : List (List α)}
+    (hs : ∀ r ∈ runs, r.Pairwise (fun a b => cmp a b ≠ .gt)) :
+    (kWayMerge cmp runs).Pairwise (fun a b => cmp a b ≠ .gt) := by
+  rw [kWayMerge_eq_stableSort_of_sorted hc hs]
+  exact stableSort_sorted hc _
+
+/-- A single sorted run merges to itself: carrying a lone run over to the next pass unmerged is
+the same as merging a group of one. -/
+theorem kWayMerge_singleton {cmp : α → α → Ordering} (hc : Lawful cmp) {r : List α}
+    (hs : r.Pairwise (fun a b => cmp a b ≠ .gt)) : kWayMerge cmp [r] = r := by
+  rw [kWayMerge_eq_stableSort_of_sorted hc (by simpa using hs), List.flatten_singleton,
+    stableSort, List.mergeSort_of_pairwise (hs.imp bne_gt_iff.mpr)]
+
+/-- **External merge sort is the stable sort.** Cut the input into consecutive chunks, sort
+every chunk into a run with ties in input order, and k-way merge the runs with the
+lowest-run-index tie-break: the output is exactly the stable sort of the whole input, for every
+chunking (every memory budget) and any number of runs. -/
+theorem kWayMerge_eq_stableSort {cmp : α → α → Ordering} (hc : Lawful cmp)
+    (chunks : List (List α)) :
+    kWayMerge cmp (chunks.map (stableSort cmp)) = stableSort cmp chunks.flatten := by
+  rw [kWayMerge_eq_stableSort_of_sorted hc, stableSort_flatten_map_stableSort hc]
+  intro r hr
+  obtain ⟨c, _, rfl⟩ := List.mem_map.mp hr
+  exact stableSort_sorted hc c
+
+/-- **One intermediate merge pass changes nothing.** Splitting sorted runs into consecutive
+groups (of any sizes — the merge fan-in), merging each group into one longer run and merging
+those runs in group order gives the same output as merging all the runs at once. -/
+theorem kWayMerge_pass {cmp : α → α → Ordering} (hc : Lawful cmp)
+    {groups : List (List (List α))}
+    (hs : ∀ g ∈ groups, ∀ r ∈ g, r.Pairwise (fun a b => cmp a b ≠ .gt)) :
+    kWayMerge cmp (groups.map (kWayMerge cmp)) = kWayMerge cmp groups.flatten := by
+  have hmap : groups.map (kWayMerge cmp) = (groups.map List.flatten).map (stableSort cmp) := by
+    rw [List.map_map]
+    exact List.map_congr_left fun g hg => kWayMerge_eq_stableSort_of_sorted hc (hs g hg)
+  rw [hmap, kWayMerge_eq_stableSort hc, ← List.flatten_flatten,
+    kWayMerge_eq_stableSort_of_sorted hc]
+  intro r hr
+  obtain ⟨g, hg, hrg⟩ := List.mem_flatten.mp hr
+  exact hs g hg r hrg
+
+/-- **Multi-pass merging is the stable sort.** With more runs than the merge fan-in, consecutive
+groups of runs are merged into one run each and the merged runs are merged again; the output is
+still the stable sort of the whole input, for every grouping of the chunks. -/
+theorem kWayMerge_multiPass {cmp : α → α → Ordering} (hc : Lawful cmp)
+    (groups : List (List (List α))) :
+    kWayMerge cmp (groups.map fun g => kWayMerge cmp (g.map (stableSort cmp)))
+      = stableSort cmp groups.flatten.flatten := by
+  have hmap : (groups.map fun g => kWayMerge cmp (g.map (stableSort cmp)))
+      = (groups.map List.flatten).map (stableSort cmp) := by
+    rw [List.map_map]
+    exact List.map_congr_left fun g _ => kWayMerge_eq_stableSort hc g
+  rw [hmap, kWayMerge_eq_stableSort hc, List.flatten_flatten]
+
+/-- Any number of intermediate merge passes: `MergePasses cmp runs final` holds when `final` is
+reached from `runs` by repeatedly splitting the current runs into consecutive groups (of any
+sizes) and replacing every group by its merge, group order preserved. `final` is what the last
+merge reads. -/
+inductive MergePasses (cmp : α → α → Ordering) : List (List α) → List (List α) → Prop where
+  | done (runs : List (List α)) : MergePasses cmp runs runs
+  | pass (groups : List (List (List α))) {final : List (List α)} :
+      MergePasses cmp (groups.map (kWayMerge cmp)) final → MergePasses cmp groups.flatten final
+
+/-- **Any number of merge passes is the stable sort.** However many intermediate passes reduce
+the sorted runs, and however each pass groups them, the final merge emits the stable sort of
+the runs' concatenation. -/
+theorem kWayMerge_passes {cmp : α → α → Ordering} (hc : Lawful cmp) {runs final : List (List α)}
+    (hp : MergePasses cmp runs final)
+    (hs : ∀ r ∈ runs, r.Pairwise (fun a b => cmp a b ≠ .gt)) :
+    kWayMerge cmp final = stableSort cmp runs.flatten := by
+  induction hp with
+  | done runs => exact kWayMerge_eq_stableSort_of_sorted hc hs
+  | pass groups _ ih =>
+    have hg : ∀ g ∈ groups, ∀ r ∈ g, r.Pairwise (fun a b => cmp a b ≠ .gt) :=
+      fun g hg r hr => hs r (List.mem_flatten.mpr ⟨g, hg, hr⟩)
+    have hs' : ∀ r ∈ groups.map (kWayMerge cmp), r.Pairwise (fun a b => cmp a b ≠ .gt) := by
+      intro r hr
+      obtain ⟨g, hgm, rfl⟩ := List.mem_map.mp hr
+      exact kWayMerge_sorted hc (hg g hgm)
+    rw [ih hs', ← kWayMerge_eq_stableSort_of_sorted hc hs', kWayMerge_pass hc hg,
+      kWayMerge_eq_stableSort_of_sorted hc hs]
+
+/-- **A run sorted by `(key, sequence number)` is the stable sort of its chunk.** Any correct —
+possibly unstable — sorting algorithm (`sort_unstable_by`) applied to a chunk's
+`(row, sequence number)` entries under "compare the keys, then the sequence numbers" yields,
+once the sequence numbers are dropped, the stable sort of the chunk — whatever number `k` the
+chunk's first row carries (numbering per chunk or across the whole input). -/
+theorem sortedRun_eq_stableSort
+    {sortU : ((α × Nat) → (α × Nat) → Ordering) → List (α × Nat) → List (α × Nat)}
+    (hU : SortSpec sortU) {cmp : α → α → Ordering} (hc : Lawful cmp) (c : List α) (k : Nat) :
+    (sortU (rankedCmp cmp) (c.zipIdx k)).map Prod.fst = stableSort cmp c := by
+  have hr := hc.ranked
+  have heq : sortU (rankedCmp cmp) (c.zipIdx k) = stableSort (rankedCmp cmp) (c.zipIdx k) := by
+    refine eq_of_perm_of_sorted hr ?_ ((hU.perm _ _).trans (stableSort_perm _ _).symm)
+      (hU.sorted _ _ hr) (stableSort_sorted hr _)
+    intro a ha b hb hab
+    exact zipIdx_ext ((hU.perm _ _).mem_iff.mp ha) ((stableSort_perm _ _).mem_iff.mp hb)
+      (rankedCmp_eq_ordinal hab)
+  have hmono : (c.zipIdx k).Pairwise (fun a b : α × Nat => cmp a.1 b.1 = .eq → a.2 < b.2) :=
+    (zipIdx_pairwise_snd_lt c k).imp fun {a b} h (_ : cmp a.1 b.1 = .eq) => h
+  rw [heq, map_fst_stableSort_of_tie_monotone hc (nodup_zipIdx_snd c k) hmono,
+    List.zipIdx_map_fst]
+
+/-- The external `ORDER BY` end to end: every chunk's rows are tagged with their sequence
+numbers, sorted with the run sorter `sortU` (`sort_unstable_by`) under "compare the keys, then
+the sequence numbers" and written as a run without the tags; the runs are then k-way merged in
+chunk order. -/
+def externalSort (cmp : α → α → Ordering)
+    (sortU : ((α × Nat) → (α × Nat) → Ordering) → List (α × Nat) → List (α × Nat))
+    (chunks : List (List α)) : List α :=
+  kWayMerge cmp (chunks.map fun c => (sortU (rankedCmp cmp) c.zipIdx).map Prod.fst)
+
+/-- The runs written by `externalSort` are the stable sorts of the chunks. -/
+theorem externalSort_runs
+    {sortU : ((α × Nat) → (α × Nat) → Ordering) → List (α × Nat) → List (α × Nat)}
+    (hU : SortSpec sortU) {cmp : α → α → Ordering} (hc : Lawful cmp) (chunks : List (List α)) :
+    (chunks.map fun c => (sortU (rankedCmp cmp) c.zipIdx).map Prod.fst)
+      = chunks.map (stableSort cmp) :=
+  List.map_congr_left fun c _ => sortedRun_eq_stableSort hU hc c 0
+
+/-- **The external sort is the stable sort.** For a lawful comparator, every correct — possibly
+unstable — run sorter and every chunking of the input (every memory budget), sorting the chunks
+into runs and k-way merging the runs returns exactly the stable sort of the whole input: what
+`direct_sort` returns when everything fits in memory. -/
+theorem externalSort_eq_stableSort
+    {sortU : ((α × Nat) → (α × Nat) → Ordering) → List (α × Nat) → List (α × Nat)}
+    (hU : SortSpec sortU) {cmp : α → α → Ordering} (hc : Lawful cmp) (chunks : List (List α)) :
+    externalSort cmp sortU chunks = stableSort cmp chunks.flatten := by
+  rw [externalSort, externalSort_runs hU hc, kWayMerge_eq_stableSort hc]
+
+/-- **The external sort with any number of merge passes is the stable sort.** Whatever
+intermediate passes (`MergePasses`) reduce the runs of `externalSort` before the final merge,
+the output is the stable sort of the whole input. -/
+theorem externalSort_passes
+    {sortU : ((α × Nat) → (α × Nat) → Ordering) → List (α × Nat) → List (α × Nat)}
+    (hU : SortSpec sortU) {cmp : α → α → Ordering} (hc : Lawful cmp) {chunks : List (List α)}
+    {final : List (List α)}
+    (hp : MergePasses cmp
+      (chunks.map fun c => (sortU (rankedCmp cmp) c.zipIdx).map Prod.fst) final) :
+    kWayMerge cmp final = stableSort cmp chunks.flatten := by
+  rw [externalSort_runs hU hc] at hp
+  rw [kWayMerge_passes hc hp, stableSort_flatten_map_stableSort hc]
+  intro r hr
+  obtain ⟨c, _, rfl⟩ := List.mem_map.mp hr
+  exact stableSort_sorted hc c
+
+/-- The entries of the merge heap: the head of every non-empty run, tagged with its run
+index. -/
+def runHeads : List (List α) → List (α × Nat)
+  | [] => []
+  | [] :: rs => (runHeads rs).map fun e => (e.1, e.2 + 1)
+  | (x :: _) :: rs => (x, 0) :: (runHeads rs).map fun e => (e.1, e.2 + 1)
+
+/-- `(x, i)` is a heap entry exactly when run `i` is non-empty with head `x`. -/
+theorem mem_runHeads : ∀ {runs : List (List α)} {x : α} {i : Nat},
+    (x, i) ∈ runHeads runs ↔ ∃ t, runs[i]? = some (x :: t)
+  | [], x, i => by simp [runHeads]
+  | [] :: rs, x, 0 => by simp [runHeads]
+  | [] :: rs, x, i + 1 => by
+    simp [runHeads, mem_runHeads (runs := rs) (x := x) (i := i)]
+  | (y :: t) :: rs, x, 0 => by simp [runHeads, eq_comm]
+  | (y :: t) :: rs, x, i + 1 => by
+    simp [runHeads, mem_runHeads (runs := rs) (x := x) (i := i)]
+
+/-- Heap entries carry strictly increasing run indices. -/
+theorem runHeads_pairwise_snd_lt : ∀ runs : List (List α),
+    (runHeads runs).Pairwise (fun a b => a.2 < b.2)
+  | [] => List.Pairwise.nil
+  | [] :: rs => by
+    rw [runHeads, List.pairwise_map]
+    exact (runHeads_pairwise_snd_lt rs).imp fun h => Nat.succ_lt_succ h
+  | (x :: _) :: rs => by
+    rw [runHeads, List.pairwise_cons, List.pairwise_map]
+    refine ⟨?_, (runHeads_pairwise_snd_lt rs).imp fun h => Nat.succ_lt_succ h⟩
+    intro b hb
+    obtain ⟨e, _, rfl⟩ := List.mem_map.mp hb
+    exact Nat.succ_pos _
+
+/-- The run indices of the heap entries are distinct: each run has at most one entry. -/
+theorem runHeads_nodup (runs : List (List α)) : ((runHeads runs).map Prod.snd).Nodup :=
+  List.pairwise_map.mpr ((runHeads_pairwise_snd_lt runs).imp fun h => Nat.ne_of_lt h)
+
+/-- The selected `(head, run index)` pair is a heap entry. -/
+theorem selectMin_mem {cmp : α → α → Ordering} (hc : Lawful cmp) {runs : List (List α)}
+    {w : α × Nat} (h : selectMin cmp runs = some w) : w ∈ runHeads runs := by
+  obtain ⟨x, i⟩ := w
+  obtain ⟨pre, t, post, rfl, rfl, -, -⟩ := selectMin_spec hc h
+  exact mem_runHeads.mpr ⟨t, by simp⟩
+
+/-- The selected pair is a minimum of the heap entries under the heap's order — head key, then
+run index (`rankedCmp`). -/
+theorem selectMin_min {cmp : α → α → Ordering} (hc : Lawful cmp) {runs : List (List α)}
+    {w : α × Nat} (h : selectMin cmp runs = some w) :
+    ∀ y ∈ runHeads runs, rankedCmp cmp w y ≠ .gt := by
+  obtain ⟨x, i⟩ := w
+  obtain ⟨pre, t, post, rfl, rfl, hpre, hpost⟩ := selectMin_spec hc h
+  rintro ⟨a, j⟩ hy
+  obtain ⟨t', ht'⟩ := mem_runHeads.mp hy
+  rw [rankedCmp, Lawful.then_ne_gt]
+  rcases Nat.lt_trichotomy j pre.length with hj | hj | hj
+  · rw [List.getElem?_append_left hj] at ht'
+    exact .inl (hpre _ (List.mem_of_getElem? ht') a rfl)
+  · subst hj
+    simp only [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero,
+      Option.some.injEq, List.cons.injEq] at ht'
+    obtain ⟨rfl, -⟩ := ht'
+    exact .inr ⟨hc.refl _, by rw [Nat.compare_eq_eq.mpr rfl]; decide⟩
+  · rw [List.getElem?_append_right (Nat.le_of_lt hj)] at ht'
+    obtain ⟨n, hn⟩ : ∃ n, j - pre.length = n + 1 := ⟨j - pre.length - 1, by omega⟩
+    rw [hn, List.getElem?_cons_succ] at ht'
+    have hle := hpost _ (List.mem_of_getElem? ht') a rfl
+    have hij : compare pre.length j ≠ .gt := by rw [Nat.compare_ne_gt]; omega
+    cases hxa : cmp x a with
+    | lt => exact .inl rfl
+    | eq => exact .inr ⟨rfl, hij⟩
+    | gt => exact absurd hxa hle
+
+/-- **The merge heap is faithful.** Run indices are distinct, so the heap entries have a unique
+minimum under "head key, then run index" (`rankedCmp`): any entry that no other entry is below —
+such as the root of a correct binary min-heap keyed by `(head key, run index)` — is exactly the
+`(head, run)` pair that the list-based selection `selectMin` pops. -/
+theorem kWayMerge_heap_unique {cmp : α → α → Ordering} (hc : Lawful cmp) {runs : List (List α)}
+    {m : α × Nat} (hm : m ∈ runHeads runs)
+    (hmin : ∀ y ∈ runHeads runs, rankedCmp cmp m y ≠ .gt) : selectMin cmp runs = some m := by
+  cases hsel : selectMin cmp runs with
+  | none =>
+    exfalso
+    obtain ⟨x, i⟩ := m
+    obtain ⟨t, ht⟩ := mem_runHeads.mp hm
+    exact absurd (selectMin_eq_none.mp hsel _ (List.mem_of_getElem? ht)) (by simp)
+  | some w =>
+    have hw := selectMin_mem hc hsel
+    have heq := hc.ranked.eq_of_le_of_le (hmin w hw) (selectMin_min hc hsel m hm)
+    rw [eq_of_mem_of_snd_eq (runHeads_nodup runs) hm hw (rankedCmp_eq_ordinal heq)]
+
+end ExternalSort
+
 /-! ## Examples -/
 
 namespace Examples
@@ -1818,6 +2336,33 @@ def strRows : List (Nat × String) :=
 #eval (prefixSort stableSort 0 [smallNatKey Prod.fst, (strKey 2 Prod.snd).desc] rows,
   prefixSort stableSort 0 [smallNatKey Prod.fst, (strKey 2 Prod.snd).desc] rows ==
     stableSort (lexCmp [(smallNatKey Prod.fst).full, (strKey 2 Prod.snd).desc.full]) rows)
+
+/-- `rows` cut into three chunks of two rows, as a memory budget of two rows would cut them. -/
+def spillChunks : List (List (Nat × String)) :=
+  [[(2, "a"), (1, "b")], [(2, "c"), (1, "d")], [(0, "e"), (2, "f")]]
+
+example : spillChunks.flatten = rows := by decide
+
+-- Two runs whose heads tie on key `1`: the heap root is the head of the lower run index, so
+-- the merge keeps the tied rows in run order, as the stable sort requires.
+example : selectMin byKey [[(1, "a"), (2, "b")], [(1, "c")]] = some ((1, "a"), 0) := by decide
+
+example : kWayMerge byKey [[(1, "a"), (2, "b")], [(1, "c")]] = [(1, "a"), (1, "c"), (2, "b")] := by
+  decide
+
+-- Fan-in 2 over the three sorted runs of `spillChunks`: runs 0 and 1 are merged first, the lone
+-- run 2 is carried over, and the final merge emits the stable sort of `rows`.
+example :
+    kWayMerge byKey [kWayMerge byKey [[(1, "b"), (2, "a")], [(1, "d"), (2, "c")]],
+      kWayMerge byKey [[(0, "e"), (2, "f")]]]
+      = [(0, "e"), (1, "b"), (1, "d"), (2, "a"), (2, "c"), (2, "f")] := by
+  decide
+
+-- The whole pipeline with an unstable run sorter (sorting the reversed chunk): the sequence
+-- numbers restore input order inside every run and the run index restores it across runs.
+-- ([(0, "e"), (1, "b"), (1, "d"), (2, "a"), (2, "c"), (2, "f")], true)
+#eval (externalSort byKey (fun r l => stableSort r l.reverse) spillChunks,
+  externalSort byKey (fun r l => stableSort r l.reverse) spillChunks == stableSort byKey rows)
 
 end Examples
 
