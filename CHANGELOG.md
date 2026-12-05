@@ -19,9 +19,9 @@ and equal to DuckDB's.
   | … `order by latency desc, request_id asc limit 10` | 447 ms | 136 ms | 172 ms | 146 ms |
   | every row of `it` matches: `count(*)` | 268 ms | 161 ms | 161 ms | 127 ms |
   | … `group by it.method` with `count(*)`, `sum(paths.shard)` | 401 ms | 193 ms | 169 ms | 151 ms |
-  | … `order by latency desc, request_id asc limit 10` | 608 ms | 233 ms | 172 ms | 162 ms |
+  | … `order by latency desc, request_id asc limit 10` | 608 ms | 233 ms | 172 ms | 166 ms |
 
-  Peak memory footprint falls from 418 MiB to 20 MiB for the first row and from 287, 344 and 481 MiB to 182, 230 and 339 MiB for the last three. `dim JOIN it` under `--max-memory 64MiB` failed before and now runs. When every right row matches, the join is still 1.3–1.4× slower than its swapped spelling: the matching rows are stored on one thread and read back grouped by key, which is what emitting the left input's order costs.
+  Peak memory footprint falls from 418 MiB to 20 MiB for the first row and from 287, 344 and 481 MiB to 182, 230 and 339 MiB for the last three. `dim JOIN it` under `--max-memory 64MiB` failed before and now runs. When every right row matches, the join is still 1.3–1.4× slower than its swapped spelling: the matching rows are stored on one thread and read back grouped by key, which is what emitting the left input's order costs. Joins that keep the right-side build measure about 2% slower than before (0–4%), from the probe's key lookup now shared with the tag operator; on one thread the difference is 1.5% of CPU time.
 
 - **Memory**: built on the left input, a join retains the left rows and only the right rows that match, instead of every right row. Both tables are charged to the `--max-memory` budget (or to the 512 MiB build ceiling shared by the two when there is no budget). A left-side build that does not complete — an input fails, or the tables do not fit — is discarded with its reservations and the join runs with the right-side build, which reads the inputs again and reproduces the rows and the error the join had before; so the join's own tables never exceed a budget the right-side build fits. When every right row matches, the left table is charged in addition for the life of the join.
 

@@ -1715,6 +1715,8 @@ impl HashJoinTable {
     /// The first stored row whose key equals the key of `row` in `batch` (`NO_ROW` when there
     /// is none, or the row's key is `NULL`/`MISSING`); the rest follow in [`Self::chain_next`].
     /// `key_fields` are the probing side's key paths, `resolved` their columns in `batch`.
+    /// Inlined into its two loops, the probe's and the tag operator's.
+    #[inline(always)]
     fn probe_head(
         &self,
         key_fields: &[PathExpr],
@@ -1941,6 +1943,7 @@ impl BatchHashJoinOperator {
     /// Collect hash-table matches for a single active probe row `row`.
     /// Appends matched `(row, right_idx)` pairs into `left_out`/`right_out` and returns
     /// the number of matches appended.
+    #[inline(always)]
     fn probe_row(
         &mut self,
         batch: &ColumnBatch,

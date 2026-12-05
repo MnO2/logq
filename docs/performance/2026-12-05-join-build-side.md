@@ -20,7 +20,7 @@ thread count.
 | **`paths JOIN it`: every row of `it` matches** | | | | |
 | `select count(*) …` | 268 ms | 161 ms | 161 ms | 127 ms |
 | `select it.method, count(*), sum(paths.shard) … group by it.method` | 401 ms | 193 ms | 169 ms | 151 ms |
-| `select … order by latency desc, request_id asc limit 10` | 608 ms | 233 ms | 172 ms | see below |
+| `select … order by latency desc, request_id asc limit 10` | 608 ms | 233 ms | 172 ms | 166 ms |
 
 A join that few right rows match takes about 3.3× less time than before (3.25–3.37×), as
 little as the same join written the other way round, and 13–21% less than DuckDB. A join
@@ -193,19 +193,23 @@ All twelve queries, medians in ms:
 | `paths JOIN it` aggregate | 401.1 | 192.9 | 169.2 |
 | `it JOIN paths` aggregate | 148.1 | 151.1 | 176.7 |
 | `paths JOIN it` top-10 | 608.1 | 233.0 | 171.7 |
-| `it JOIN paths` top-10 ² | 158.8 | 161.8 | 172.7 |
+| `it JOIN paths` top-10 ² | 158.9 | 165.8 | 168.4 |
 
-The swapped spellings (`it JOIN …`) take the right-side build as before; their columns are
-the same code on both binaries and differ by noise.
+The swapped spellings (`it JOIN …`) take the right-side build as before. On them the new
+binary measures between 1% faster and 4% slower than master, slower in five of the six
+cells (2.3% at the median). The difference is real and small: the scan is unchanged (a
+filter-only `count(*)` uses 1,234 ms of CPU against master's 1,239 ms), and the probe's key
+lookup became a function shared with the tag operator. On one thread `it JOIN dim`
+`count(*)` used 860 ms of CPU against master's 826–835 ms; with the lookup and the probe-row
+function inlined into their loops again (the commit after `c086a99`) it uses 848 ms, about
+1.5% more than master. The tables here were measured with `c086a99`.
 
 ¹ DuckDB's two rounds differed by 6.6% (161.8 and 172.5 ms); two other runs of this query
 gave 127.7 / 127.5 / 161.9 and 124.5 / 125.7 / 160.9.
 
-² Measured with the previous commit's binary, `db6f28a`, whose two rounds agreed within 3%.
-The host was under interactive load (load average 19) when the final binary's runs of this
-query were taken and none of four attempts passed the 6% check; the one with the quietest
-master column gave 160.2 / 180.0 / 174.9. `c086a99` changes only the batches a left-built
-join replays, which this query does not use.
+² Taken in a later, quieter window, its rounds within 1.2%. Four earlier attempts at this
+query, made while the host was under interactive load (load average 19), failed the 6%
+check and were discarded.
 
 On one thread (single runs) `dim JOIN it` `count(*)` takes 0.91 s against master's 1.19 s,
 and `paths JOIN it` `count(*)` 1.01 s against 1.00 s: without workers the gain is only the
