@@ -2,7 +2,9 @@
 //! every consumed line in full.
 
 use crate::common::types::Value;
-use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};
+use crate::execution::batch::{
+    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
+};
 use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::json_reader::{KeyResolver, parse_projected_columns_framed, parse_projected_columns_window};
@@ -22,6 +24,8 @@ pub(crate) struct JsonBatchScanOperator {
     field_projections: Vec<JsonFieldProjection>,
     /// Assembles a line that crosses reader windows for the framing fallback.
     spill: Vec<u8>,
+    /// A failed line's error, raised after the batch of the complete lines before it.
+    failed: DeferredError,
     done: bool,
     dictionary: bool,
 }
@@ -52,6 +56,7 @@ impl JsonBatchScanOperator {
             },
             field_projections,
             spill: Vec::new(),
+            failed: DeferredError::default(),
             done: false,
             dictionary: false,
         }
@@ -155,6 +160,7 @@ fn scan_line(
 
 impl BatchStream for JsonBatchScanOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        self.failed.raise()?;
         if self.done {
             return Ok(None);
         }
@@ -167,11 +173,34 @@ impl BatchStream for JsonBatchScanOperator {
                 &mut self.keys,
                 &mut columns,
                 &self.field_projections,
-            )? {
-                Some(()) => len += 1,
-                None => {
+            ) {
+                Ok(Some(())) => len += 1,
+                Ok(None) => {
                     self.done = true;
                     break;
+                }
+                Err(error) => {
+                    // The model reads and evaluates each row before the next line is parsed
+                    // (`scanRows`), so the complete lines before a failed one are a batch of
+                    // their own: downstream stages evaluate them, and an expression error
+                    // there outranks this line's error. The failed line's writes are dropped.
+                    self.done = true;
+                    if len == 0 {
+                        return Err(error);
+                    }
+                    for column in &mut columns {
+                        column.rollback_to(len);
+                    }
+                    let batch = ColumnBatch {
+                        columns: columns
+                            .into_iter()
+                            .map(|column| column.finish(self.dictionary))
+                            .collect(),
+                        names: self.schema.names.clone(),
+                        selection: SelectionVector::All,
+                        len,
+                    };
+                    return self.failed.defer(batch, error);
                 }
             }
         }
@@ -633,8 +662,8 @@ mod tests {
     }
 
     /// Every row of the stream, extracted column by column, or the point where
-    /// the scan fails. Rows of a batch that errors are discarded, as the
-    /// operator discards them.
+    /// the scan fails. The complete rows before a failed line or read are
+    /// kept, as the operator returns them in a batch before the error.
     type ScanOutcome = Result<Vec<Vec<Value>>, Vec<Vec<Value>>>;
 
     fn collect_scan(mut scan: JsonBatchScanOperator, field_count: usize) -> ScanOutcome {
@@ -675,6 +704,7 @@ mod tests {
             let mut columns: Vec<_> = (0..names.len()).map(|_| JsonColumnBuilder::new()).collect();
             let mut len = 0;
             let mut done = false;
+            let mut failed = false;
             while len < BATCH_SIZE {
                 line.clear();
                 match reader.read_line(&mut line) {
@@ -683,13 +713,19 @@ mod tests {
                         break;
                     }
                     Ok(_) => {}
-                    Err(_) => return Err(rows),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
                 if parse_projected_columns(&line, &mut keys, &mut columns, Some(&field_projections)).is_err() {
-                    return Err(rows);
+                    failed = true;
+                    break;
                 }
                 len += 1;
             }
+            // A failed line's begun row stays behind in the builders at index
+            // `len`; only the complete rows before it are extracted.
             let columns: Vec<_> = columns.into_iter().map(|column| column.finish(false)).collect();
             for row in 0..len {
                 rows.push(
@@ -697,6 +733,9 @@ mod tests {
                         .map(|column| BatchToRowAdapter::extract_value(&columns[column], row))
                         .collect(),
                 );
+            }
+            if failed {
+                return Err(rows);
             }
             if done {
                 return Ok(rows);
@@ -889,13 +928,14 @@ mod tests {
     }
 
     /// An I/O error surfaces as a scan error wherever it strikes: before any
-    /// line, between lines, or in the middle of an unterminated line.
+    /// line, between lines, or in the middle of an unterminated line. The
+    /// complete lines before it are returned first, as `read_line` yields them.
     #[test]
     fn framing_propagates_read_errors_mid_stream() {
-        for (name, data) in [
-            ("fails immediately", &b""[..]),
-            ("fails between lines", &b"{\"a\":1}\n{\"a\":2}\n"[..]),
-            ("fails mid-line", &b"{\"a\":1}\n{\"a\":2"[..]),
+        for (name, data, complete) in [
+            ("fails immediately", &b""[..], 0),
+            ("fails between lines", &b"{\"a\":1}\n{\"a\":2}\n"[..], 2),
+            ("fails mid-line", &b"{\"a\":1}\n{\"a\":2"[..], 1),
         ] {
             let scan = JsonBatchScanOperator::new(
                 Box::new(FailingReader {
@@ -908,7 +948,10 @@ mod tests {
             let outcome = collect_scan(scan, 1);
             assert!(outcome.is_err(), "{name}: the scan must fail");
             let rows = outcome.unwrap_err();
-            assert!(rows.is_empty(), "{name}: no partial batch may be emitted");
+            assert_eq!(rows.len(), complete, "{name}: the complete rows come first");
+            for (row, values) in rows.iter().enumerate() {
+                assert_eq!(values[0], Value::Int(row as i64 + 1), "{name}");
+            }
         }
     }
 

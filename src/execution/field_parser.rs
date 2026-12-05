@@ -1,5 +1,10 @@
 //! Parses tokenized fields of the fixed log formats directly into typed columns (Int64,
 //! Float64, UTF-8, DateTime), with optional dictionary encoding of repetitive strings.
+//!
+//! Each typed field parses with the exact acceptance of the row reader
+//! (`datasource::Reader::read_record`), and a value the row reader would fail on is
+//! reported as the column's first bad row instead of becoming NULL, so a query answers
+//! the same whether its plan reads this scan or the row reader.
 
 use crate::common::types::Value;
 use crate::execution::batch::TypedColumn;
@@ -50,178 +55,43 @@ fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+/// A parsed column and the first row whose value the row reader fails on.
+///
+/// The scan ends its batch before `first_bad_row` and raises a Reader Error there, as the
+/// row reader does when it reads that line; the rows at and after it hold placeholders.
+pub(crate) struct ParsedFieldColumn {
+    pub(crate) column: TypedColumn,
+    pub(crate) first_bad_row: Option<usize>,
+}
+
 /// Parse a single field column from all rows in the batch.
 pub(crate) fn parse_field_column<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
     lines: &[L],
     fields: &[F],
     field_idx: usize,
     datatype: &DataType,
-) -> TypedColumn {
-    let len = lines.len();
-    match datatype {
-        DataType::String => {
-            let mut data_builder = PaddedVecBuilder::<u8>::new();
-            let mut offsets_builder = PaddedVecBuilder::<u32>::with_capacity(len + 1);
-            offsets_builder.push(0);
-            let mut null_bm = Bitmap::all_set(len);
-            let missing_bm = Bitmap::all_set(len);
-            for row in 0..len {
-                if field_idx < fields[row].as_ref().len() {
-                    let (start, end) = fields[row].as_ref()[field_idx];
-                    let raw = &lines[row].as_ref()[start..end];
-                    let bytes = strip_quotes(raw);
-                    data_builder.extend_from_slice(bytes);
-                } else {
-                    null_bm.unset(row);
-                }
-                offsets_builder.push(data_builder.len() as u32);
-            }
-            try_dict_encode(TypedColumn::Utf8 {
-                data: data_builder.seal(),
-                offsets: offsets_builder.seal(),
-                null: null_bm,
-                missing: missing_bm,
-            })
-        }
-        DataType::Integral => {
-            let mut data = Vec::with_capacity(len);
-            let mut null_bm = Bitmap::all_set(len);
-            let missing_bm = Bitmap::all_set(len);
-            for row in 0..len {
-                if field_idx < fields[row].as_ref().len() {
-                    let (start, end) = fields[row].as_ref()[field_idx];
-                    let bytes = &lines[row].as_ref()[start..end];
-                    match parse_i64_fast(bytes) {
-                        Some(v) => data.push(v),
-                        None => {
-                            data.push(0);
-                            null_bm.unset(row);
-                        }
-                    }
-                } else {
-                    data.push(0);
-                    null_bm.unset(row);
-                }
-            }
-            TypedColumn::Int64 {
-                data: PaddedVec::from_vec(data),
-                null: null_bm,
-                missing: missing_bm,
-            }
-        }
-        DataType::Float => {
-            let mut data = Vec::with_capacity(len);
-            let mut null_bm = Bitmap::all_set(len);
-            let missing_bm = Bitmap::all_set(len);
-            for row in 0..len {
-                if field_idx < fields[row].as_ref().len() {
-                    let (start, end) = fields[row].as_ref()[field_idx];
-                    let bytes = &lines[row].as_ref()[start..end];
-                    match parse_f64_fast(bytes) {
-                        Some(v) => data.push(v),
-                        None => {
-                            data.push(0.0);
-                            null_bm.unset(row);
-                        }
-                    }
-                } else {
-                    data.push(0.0);
-                    null_bm.unset(row);
-                }
-            }
-            TypedColumn::Float64 {
-                data: PaddedVec::from_vec(data),
-                null: null_bm,
-                missing: missing_bm,
-            }
-        }
-        DataType::DateTime => {
-            // Store as Mixed -- DateTime parsing is complex and varied
-            let mut data = Vec::with_capacity(len);
-            let null_bm = Bitmap::all_set(len);
-            let missing_bm = Bitmap::all_set(len);
-            for row in 0..len {
-                if field_idx < fields[row].as_ref().len() {
-                    let (start, end) = fields[row].as_ref()[field_idx];
-                    let raw = &lines[row].as_ref()[start..end];
-                    let s = std::str::from_utf8(strip_quotes(raw)).unwrap_or("");
-                    match crate::execution::datasource::parse_utc_timestamp(s) {
-                        Ok(dt) => data.push(Value::DateTime(dt)),
-                        Err(_) => data.push(Value::Null),
-                    }
-                } else {
-                    data.push(Value::Null);
-                }
-            }
-            TypedColumn::Mixed {
-                data,
-                null: null_bm,
-                missing: missing_bm,
-            }
-        }
-        DataType::Host => {
-            let mut data = Vec::with_capacity(len);
-            let null_bm = Bitmap::all_set(len);
-            let missing_bm = Bitmap::all_set(len);
-            for row in 0..len {
-                if field_idx < fields[row].as_ref().len() {
-                    let (start, end) = fields[row].as_ref()[field_idx];
-                    let s = std::str::from_utf8(&lines[row].as_ref()[start..end]).unwrap_or("-");
-                    if s == "-" {
-                        data.push(Value::Null);
-                    } else {
-                        match crate::common::types::parse_host(s) {
-                            Ok(host) => data.push(Value::Host(Box::new(host))),
-                            Err(_) => data.push(Value::Null),
-                        }
-                    }
-                } else {
-                    data.push(Value::Null);
-                }
-            }
-            TypedColumn::Mixed {
-                data,
-                null: null_bm,
-                missing: missing_bm,
-            }
-        }
-        DataType::HttpRequest => {
-            let mut data = Vec::with_capacity(len);
-            let null_bm = Bitmap::all_set(len);
-            let missing_bm = Bitmap::all_set(len);
-            for row in 0..len {
-                if field_idx < fields[row].as_ref().len() {
-                    let (start, end) = fields[row].as_ref()[field_idx];
-                    let raw = &lines[row].as_ref()[start..end];
-                    let s = std::str::from_utf8(strip_quotes(raw)).unwrap_or("");
-                    match crate::common::types::parse_http_request(s) {
-                        Ok(req) => data.push(Value::HttpRequest(Box::new(req))),
-                        Err(_) => data.push(Value::Null),
-                    }
-                } else {
-                    data.push(Value::Null);
-                }
-            }
-            TypedColumn::Mixed {
-                data,
-                null: null_bm,
-                missing: missing_bm,
-            }
-        }
-    }
+) -> ParsedFieldColumn {
+    parse_field_column_selected(lines, fields, field_idx, datatype, &SelectionVector::All)
 }
 
 /// Parse a field column only for active rows in the selection vector.
 /// Inactive rows get zero-length entries (strings) or zero values (numbers).
+///
+/// An active row whose value does not parse is the column's `first_bad_row`; it and the
+/// rows after it hold placeholders. Each arm accepts exactly what the row reader's
+/// `read_record` arm for the same `DataType` accepts, token for token, so the scan and
+/// the row pipeline fail on the same lines. A row with fewer fields than the schema is
+/// NULL in both, and never bad.
 pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
     lines: &[L],
     fields: &[F],
     field_idx: usize,
     datatype: &DataType,
     selection: &SelectionVector,
-) -> TypedColumn {
+) -> ParsedFieldColumn {
     let len = lines.len();
-    match datatype {
+    let mut first_bad_row: Option<usize> = None;
+    let column = match datatype {
         DataType::String => {
             let mut data_builder = PaddedVecBuilder::<u8>::new();
             let mut offsets_builder = PaddedVecBuilder::<u32>::with_capacity(len + 1);
@@ -261,6 +131,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     match parse_i64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
+                            first_bad_row.get_or_insert(row);
                             data.push(0);
                             null_bm.unset(row);
                         }
@@ -292,6 +163,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     match parse_f64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
+                            first_bad_row.get_or_insert(row);
                             data.push(0.0);
                             null_bm.unset(row);
                         }
@@ -308,6 +180,8 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
             }
         }
         DataType::DateTime => {
+            // The row reader parses the raw token, so a quoted timestamp is bad, not
+            // unquoted first.
             let mut data = Vec::with_capacity(len);
             let null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
@@ -319,10 +193,15 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let raw = &lines[row].as_ref()[start..end];
-                    let s = std::str::from_utf8(strip_quotes(raw)).unwrap_or("");
-                    match crate::execution::datasource::parse_utc_timestamp(s) {
-                        Ok(dt) => data.push(Value::DateTime(dt)),
-                        Err(_) => data.push(Value::Null),
+                    match std::str::from_utf8(raw)
+                        .ok()
+                        .and_then(|s| crate::execution::datasource::parse_utc_timestamp(s).ok())
+                    {
+                        Some(dt) => data.push(Value::DateTime(dt)),
+                        None => {
+                            first_bad_row.get_or_insert(row);
+                            data.push(Value::Null);
+                        }
                     }
                 } else {
                     data.push(Value::Null);
@@ -345,13 +224,18 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 }
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
-                    let s = std::str::from_utf8(&lines[row].as_ref()[start..end]).unwrap_or("-");
-                    if s == "-" {
-                        data.push(Value::Null);
-                    } else {
-                        match crate::common::types::parse_host(s) {
+                    match std::str::from_utf8(&lines[row].as_ref()[start..end]).ok() {
+                        Some("-") => data.push(Value::Null),
+                        Some(s) => match crate::common::types::parse_host(s) {
                             Ok(host) => data.push(Value::Host(Box::new(host))),
-                            Err(_) => data.push(Value::Null),
+                            Err(_) => {
+                                first_bad_row.get_or_insert(row);
+                                data.push(Value::Null);
+                            }
+                        },
+                        None => {
+                            first_bad_row.get_or_insert(row);
+                            data.push(Value::Null);
                         }
                     }
                 } else {
@@ -365,6 +249,8 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
             }
         }
         DataType::HttpRequest => {
+            // The row reader trims every leading and trailing quote
+            // (`str::trim_matches`), not one symmetric pair.
             let mut data = Vec::with_capacity(len);
             let null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
@@ -376,10 +262,15 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let raw = &lines[row].as_ref()[start..end];
-                    let s = std::str::from_utf8(strip_quotes(raw)).unwrap_or("");
-                    match crate::common::types::parse_http_request(s) {
-                        Ok(req) => data.push(Value::HttpRequest(Box::new(req))),
-                        Err(_) => data.push(Value::Null),
+                    match std::str::from_utf8(raw)
+                        .ok()
+                        .and_then(|s| crate::common::types::parse_http_request(s.trim_matches('"')).ok())
+                    {
+                        Some(req) => data.push(Value::HttpRequest(Box::new(req))),
+                        None => {
+                            first_bad_row.get_or_insert(row);
+                            data.push(Value::Null);
+                        }
                     }
                 } else {
                     data.push(Value::Null);
@@ -391,7 +282,8 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 missing: missing_bm,
             }
         }
-    }
+    };
+    ParsedFieldColumn { column, first_bad_row }
 }
 
 /// Attempt to dictionary-encode a Utf8 column.
@@ -514,7 +406,7 @@ mod tests {
         let lines: [&[u8]; 2] = [b"10 first", b"20 second"];
         let flat = [(0, 2), (3, 8), (0, 2), (3, 9)];
         let fields = [&flat[..2], &flat[2..]];
-        let all = parse_field_column(&lines, &fields, 0, &DataType::Integral);
+        let all = parse_field_column(&lines, &fields, 0, &DataType::Integral).column;
         assert_eq!(
             crate::execution::batch::BatchToRowAdapter::extract_value(&all, 1),
             Value::Int(20)
@@ -527,7 +419,8 @@ mod tests {
             1,
             &DataType::String,
             &SelectionVector::Bitmap(selected),
-        );
+        )
+        .column;
         assert_eq!(
             crate::execution::batch::BatchToRowAdapter::extract_value(&active, 1),
             Value::String("second".into())
@@ -552,7 +445,7 @@ mod tests {
     fn test_parse_string_field() {
         let lines: Vec<Vec<u8>> = vec![b"hello world foo".to_vec(), b"bar baz qux".to_vec()];
         let fields = vec![vec![(0, 5), (6, 11), (12, 15)], vec![(0, 3), (4, 7), (8, 11)]];
-        let col = parse_field_column(&lines, &fields, 0, &DataType::String);
+        let col = parse_field_column(&lines, &fields, 0, &DataType::String).column;
         match col {
             TypedColumn::Utf8 { offsets, .. } => {
                 assert_eq!(offsets[0], 0);
@@ -567,7 +460,7 @@ mod tests {
     fn test_parse_int_field() {
         let lines: Vec<Vec<u8>> = vec![b"100 hello".to_vec(), b"200 world".to_vec()];
         let fields = vec![vec![(0, 3), (4, 9)], vec![(0, 3), (4, 9)]];
-        let col = parse_field_column(&lines, &fields, 0, &DataType::Integral);
+        let col = parse_field_column(&lines, &fields, 0, &DataType::Integral).column;
         match col {
             TypedColumn::Int64 { data, .. } => {
                 assert_eq!(data[0], 100);
@@ -585,7 +478,7 @@ mod tests {
         sel_bm.set(0);
         sel_bm.set(2);
         let sel = SelectionVector::Bitmap(sel_bm);
-        let col = parse_field_column_selected(&lines, &fields, 0, &DataType::String, &sel);
+        let col = parse_field_column_selected(&lines, &fields, 0, &DataType::String, &sel).column;
         match col {
             TypedColumn::Utf8 { data, offsets, .. } => {
                 assert_eq!(offsets.len(), 4); // 3 rows + 1
@@ -607,7 +500,7 @@ mod tests {
         sel_bm.set(0);
         sel_bm.set(2);
         let sel = SelectionVector::Bitmap(sel_bm);
-        let col = parse_field_column_selected(&lines, &fields, 0, &DataType::Integral, &sel);
+        let col = parse_field_column_selected(&lines, &fields, 0, &DataType::Integral, &sel).column;
         match col {
             TypedColumn::Int64 { data, null, .. } => {
                 assert_eq!(data[0], 100);
@@ -628,7 +521,7 @@ mod tests {
         let mut sel_bm = Bitmap::all_unset(3);
         sel_bm.set(0);
         let sel = SelectionVector::Bitmap(sel_bm);
-        let col = parse_field_column_selected(&lines, &fields, 0, &DataType::Float, &sel);
+        let col = parse_field_column_selected(&lines, &fields, 0, &DataType::Float, &sel).column;
         match col {
             TypedColumn::Float64 { data, null, .. } => {
                 assert_eq!(data[0], 1.5);
@@ -656,7 +549,7 @@ mod tests {
     fn test_parse_string_field_with_slices() {
         let lines: Vec<&[u8]> = vec![b"hello world foo" as &[u8], b"bar baz qux" as &[u8]];
         let fields = vec![vec![(0, 5), (6, 11), (12, 15)], vec![(0, 3), (4, 7), (8, 11)]];
-        let col = parse_field_column(&lines, &fields, 0, &DataType::String);
+        let col = parse_field_column(&lines, &fields, 0, &DataType::String).column;
         match col {
             TypedColumn::Utf8 { offsets, .. } => {
                 assert_eq!(offsets[0], 0);
@@ -681,7 +574,7 @@ mod tests {
             b"200".to_vec(),
         ];
         let fields: Vec<Vec<(usize, usize)>> = lines.iter().map(|l| vec![(0, l.len())]).collect();
-        let col = parse_field_column(&lines, &fields, 0, &DataType::String);
+        let col = parse_field_column(&lines, &fields, 0, &DataType::String).column;
         match &col {
             TypedColumn::DictUtf8 {
                 dict_data,
@@ -726,7 +619,7 @@ mod tests {
         // All unique values → cardinality = 100% → should NOT dict-encode
         let lines: Vec<Vec<u8>> = (0..10).map(|i| format!("val_{i}").into_bytes()).collect();
         let fields: Vec<Vec<(usize, usize)>> = lines.iter().map(|l| vec![(0, l.len())]).collect();
-        let col = parse_field_column(&lines, &fields, 0, &DataType::String);
+        let col = parse_field_column(&lines, &fields, 0, &DataType::String).column;
         assert!(
             matches!(col, TypedColumn::Utf8 { .. }),
             "high cardinality should stay Utf8"

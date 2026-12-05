@@ -464,6 +464,46 @@ fn rows_before_the_failing_row_are_written_on_every_pipeline() {
     }
 }
 
+/// `scanRows` reads and evaluates each row completely before the next line is parsed, so a
+/// malformed later line is never seen when an earlier row's expression already fails, and the
+/// rows before a malformed line are evaluated and written. The batch reader parsed the whole
+/// batch before evaluation, so a later line's Reader Error won over an earlier row's
+/// expression error and discarded the parsed rows; queries read from stdin and from files
+/// reported different errors.
+#[test]
+fn a_malformed_line_does_not_hide_an_earlier_rows_error() {
+    // Row 2 fails `x < 2` before line 3 is parsed.
+    let input = "{\"x\": 1}\n{\"x\": \"a\"}\n{\"x\": }\n";
+    for (threads, row, name) in PIPELINES {
+        let output = query(input, "select x from it where x < 2", threads, row);
+        assert!(!output.status.success(), "{name}: unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error: Type Mismatch"), "{name}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[{\"x\":1}", "{name}");
+    }
+    // A malformed line before the failing row keeps its Reader Error, after the rows before it.
+    for (input, sql, written) in [
+        (
+            "{\"x\": 1}\n{\"x\": }\n{\"x\": \"a\"}\n",
+            "select x from it where x < 2",
+            "[{\"x\":1}",
+        ),
+        ("{\"x\": 1}\n{\"x\": }\n", "select x from it", "[{\"x\":1}"),
+    ] {
+        for (threads, row, name) in PIPELINES {
+            let output = query(input, sql, threads, row);
+            assert!(!output.status.success(), "{name}: `{sql}` unexpectedly succeeded");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("error: Reader Error"), "{name}: `{sql}`: {stderr}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                written,
+                "{name}: `{sql}`"
+            );
+        }
+    }
+}
+
 /// `aggregate` evaluates all aggregate arguments of a row and then steps its accumulators,
 /// before it reads the next row. The planner computes the arguments in a projection below the
 /// grouping, and the batch and parallel pipelines ran that projection over a whole batch
@@ -705,4 +745,423 @@ fn join_left_alias_survives_colliding_right_field_name() {
             "mode={mode}"
         );
     }
+}
+
+/// `eval_fold_of_ok`, `fold_hides_error`: both pipelines fold constants before evaluation, so
+/// `AND FALSE` rejects every row and `OR TRUE` accepts every row without evaluating the other
+/// operand or its error. The fixed-format scan's pushed-down WHERE did not fold, so queries
+/// read from an ELB file failed with the operand's error where stdin returned no rows.
+#[test]
+fn the_pushed_down_where_folds_constants_like_the_row_filter() {
+    // `sent_bytes` is 42355, then 85, and 42355 * 1000000000000000 overflows Int64.
+    let lines: Vec<&str> = include_str!("../data/AWSELB.log").lines().take(2).collect();
+    let input = format!("{}\n{}\n", lines[0], lines[1]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    std::fs::write(&path, &input).unwrap();
+    let run = |sql: &str, threads: &str, stdin: bool| {
+        let table = if stdin {
+            "it:elb=stdin".to_string()
+        } else {
+            format!("it:elb={}", path.display())
+        };
+        Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &table,
+                sql,
+            ])
+            .stdin(if stdin {
+                Stdio::from(std::fs::File::open(&path).unwrap())
+            } else {
+                Stdio::null()
+            })
+            .output()
+            .unwrap()
+    };
+    for (sql, expected) in [
+        (
+            "select sent_bytes from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+            "[]",
+        ),
+        (
+            "select count(*) as n from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+            "[{\"n\":0}]",
+        ),
+        (
+            "select sent_bytes from it where 2 > 1 or sent_bytes * 1000000000000000 > 0",
+            "[{\"sent_bytes\":42355},{\"sent_bytes\":85}]",
+        ),
+    ] {
+        for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
+            let output = run(sql, threads, stdin);
+            assert!(
+                output.status.success(),
+                "`{sql}` (threads {threads}, stdin {stdin}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "`{sql}` (threads {threads}, stdin {stdin})"
+            );
+        }
+    }
+}
+
+/// One fixed-format line per field-value shape, for the tests below.
+const ELB_GOOD: &str = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 5 \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+const ELB_BAD_TIMESTAMP: &str =
+    "BADTS elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 7 \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+const ELB_BAD_BYTES: &str = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 bad \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+const ELB_BIG_BYTES: &str = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 42355 \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+const ELB_PLUS_BYTES: &str = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 +7 \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+const ELB_HUGE_BYTES: &str = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 9223372036854775808 \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+const ELB_INF_TIME: &str = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 inf 0 0 200 200 0 7 \"GET https://example.com/ HTTP/1.1\" \"agent\" c t";
+
+/// Run `sql` over the ELB file at `path`, read from stdin (the row reader) or as a file.
+fn query_elb(path: &std::path::Path, sql: &str, threads: &str, stdin: bool) -> Output {
+    let table = if stdin {
+        "it:elb=stdin".to_string()
+    } else {
+        format!("it:elb={}", path.display())
+    };
+    Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            threads,
+            "--table",
+            &table,
+            sql,
+        ])
+        .stdin(if stdin {
+            Stdio::from(std::fs::File::open(path).unwrap())
+        } else {
+            Stdio::null()
+        })
+        .output()
+        .unwrap()
+}
+
+/// `failure` is the error every pipeline must fail with, or `None` for success; `written` is
+/// the output before the error, or the whole answer.
+fn assert_elb_pipelines_agree(
+    path: &std::path::Path,
+    sql: &str,
+    failure: Option<&str>,
+    written: &str,
+    pipelines: &[(&str, bool)],
+) {
+    for &(threads, stdin) in pipelines {
+        let output = query_elb(path, sql, threads, stdin);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match failure {
+            Some(message) => {
+                assert!(
+                    !output.status.success(),
+                    "`{sql}` (threads {threads}, stdin {stdin}) unexpectedly succeeded"
+                );
+                assert!(
+                    stderr.contains(message),
+                    "`{sql}` (threads {threads}, stdin {stdin}): {stderr}"
+                );
+            }
+            None => assert!(
+                output.status.success(),
+                "`{sql}` (threads {threads}, stdin {stdin}): {stderr}"
+            ),
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            written,
+            "`{sql}` (threads {threads}, stdin {stdin})"
+        );
+    }
+}
+
+/// The row reader fails a line whose typed field value does not parse, before any later line
+/// is read, so the rows before it are written and a WHERE error on an earlier row wins. The
+/// fixed-format batch scan read such values as NULL instead, so the same file answered
+/// differently from a file and from stdin, and differently again depending on whether the
+/// plan took the batch or the row pipeline. The scan now reports a `Reader Error` at the
+/// first bad row of the fields it reads — the pushed-down WHERE's fields of every row and
+/// the projected fields of the rows that pass it — parsing each token with the row reader's
+/// rule for its type. A field the query never reads is still not parsed (the two-phase
+/// scan's pruning), which `docs/verification.md` section 7 records.
+#[test]
+fn an_unparseable_fixed_format_field_is_a_reader_error_on_every_pipeline() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    const STAMP: &str = "{\"timestamp\":\"2019-06-07 18:45:31 +00:00\"";
+    let cases: [(&[&str], &str, Option<&str>, String); 11] = [
+        // A projected unparseable timestamp fails at its row, after the row before it.
+        (
+            &[ELB_GOOD, ELB_BAD_TIMESTAMP],
+            "select timestamp, sent_bytes from it",
+            Some("error: Reader Error"),
+            format!("[{STAMP},\"sent_bytes\":5}}"),
+        ),
+        // A LIMIT satisfied before the bad row never reads it.
+        (
+            &[ELB_GOOD, ELB_BAD_TIMESTAMP],
+            "select timestamp, sent_bytes from it limit 1",
+            None,
+            format!("[{STAMP},\"sent_bytes\":5}}]"),
+        ),
+        // An unparseable value in a pushed-down WHERE's field fails at its row.
+        (
+            &[ELB_GOOD, ELB_BAD_BYTES],
+            "select elbname from it where sent_bytes > 0",
+            Some("error: Reader Error"),
+            "[{\"elbname\":\"elb1\"}".into(),
+        ),
+        // A WHERE error on an earlier row wins over a later row's parse error.
+        (
+            &[ELB_BIG_BYTES, ELB_BAD_BYTES],
+            "select elbname from it where sent_bytes * 1000000000000000 > 0",
+            Some("64-bit integer range"),
+            "[".into(),
+        ),
+        // A parse error on the first row is reported before any evaluation.
+        (
+            &[ELB_BAD_BYTES, ELB_GOOD],
+            "select elbname from it where sent_bytes > 0",
+            Some("error: Reader Error"),
+            "[".into(),
+        ),
+        // A projected field of a row that passes the pushed-down WHERE fails at its row.
+        (
+            &[ELB_GOOD, ELB_BAD_TIMESTAMP],
+            "select timestamp from it where sent_bytes > 0",
+            Some("error: Reader Error"),
+            format!("[{STAMP}}}"),
+        ),
+        // That row comes before the row whose WHERE overflows, so its error wins.
+        (
+            &[ELB_GOOD, ELB_BAD_TIMESTAMP, ELB_BIG_BYTES],
+            "select timestamp from it where sent_bytes * 1000000000000000 > 0",
+            Some("error: Reader Error"),
+            format!("[{STAMP}}}"),
+        ),
+        // The COUNT(*) scan path reports the same error instead of a count.
+        (
+            &[ELB_GOOD, ELB_BAD_BYTES],
+            "select count(*) as n from it where sent_bytes > 0",
+            Some("error: Reader Error"),
+            "[".into(),
+        ),
+        // The scan accepts exactly what the row reader accepts: `+7` is 7.
+        (
+            &[ELB_GOOD, ELB_PLUS_BYTES],
+            "select sent_bytes from it",
+            None,
+            "[{\"sent_bytes\":5},{\"sent_bytes\":7}]".into(),
+        ),
+        // A byte count outside Int64 and a non-finite processing time are range errors, as
+        // the numeric contract requires of every reader.
+        (
+            &[ELB_GOOD, ELB_HUGE_BYTES],
+            "select sent_bytes from it",
+            Some("error: Reader Error"),
+            "[{\"sent_bytes\":5}".into(),
+        ),
+        (
+            &[ELB_GOOD, ELB_INF_TIME],
+            "select request_processing_time from it",
+            Some("error: Reader Error"),
+            "[{\"request_processing_time\":0.0}".into(),
+        ),
+    ];
+    for (lines, sql, failure, written) in cases {
+        std::fs::write(&path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        assert_elb_pipelines_agree(
+            &path,
+            sql,
+            failure,
+            &written,
+            &[("1", true), ("1", false), ("4", false)],
+        );
+    }
+}
+
+/// The same on the parallel scan, which reads plain files of at least 16 MiB through
+/// per-worker windows: each
+/// task's scan raises its first bad row's error after the rows before it, and the consumer
+/// takes tasks in input order, so an earlier task's rows and errors come first and a LIMIT
+/// they satisfy never sees a later task's error.
+#[test]
+fn an_unparseable_fixed_format_field_fails_the_parallel_scan_at_its_row() {
+    // Filler rows send 85 bytes. Row 1,000 sends 777; row 2,000 sends 42355, which
+    // overflows `sent_bytes * 1000000000000000`; 60% in, a row sending 777 has an unparseable
+    // timestamp; 80% in, a row has an unparseable byte count.
+    let filler = ELB_GOOD.replace(" 5 ", " 85 ");
+    let rows = 17 * 1024 * 1024 / (filler.len() + 1) + 1;
+    let mut lines = vec![filler.as_str(); rows];
+    let matching = ELB_GOOD.replace(" 5 ", " 777 ");
+    let bad_matching = ELB_BAD_TIMESTAMP.replace(" 7 ", " 777 ");
+    lines[1_000] = &matching;
+    lines[2_000] = ELB_BIG_BYTES;
+    lines[rows * 6 / 10] = &bad_matching;
+    lines[rows * 8 / 10] = ELB_BAD_BYTES;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    std::fs::write(&path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() >= 16 * 1024 * 1024);
+    let pipelines = [("1", true), ("1", false), ("4", false)];
+    const STAMP: &str = "{\"timestamp\":\"2019-06-07 18:45:31 +00:00\"}";
+    // The row reader fails on the bad timestamp; the scan, which does not read `timestamp`
+    // here, on the bad byte count. Both are Reader Errors with no rows written.
+    assert_elb_pipelines_agree(
+        &path,
+        "select count(*) as n from it where sent_bytes > 0",
+        Some("error: Reader Error"),
+        "[",
+        &pipelines,
+    );
+    // Row 2,000's overflow comes before either bad row.
+    assert_elb_pipelines_agree(
+        &path,
+        "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
+        Some("64-bit integer range"),
+        "[",
+        &pipelines,
+    );
+    // Row 1,000 is written; the projected timestamp of the next matching row fails.
+    assert_elb_pipelines_agree(
+        &path,
+        "select timestamp from it where sent_bytes = 777",
+        Some("error: Reader Error"),
+        &format!("[{STAMP}"),
+        &pipelines,
+    );
+    assert_elb_pipelines_agree(
+        &path,
+        "select timestamp from it where sent_bytes = 777 limit 1",
+        None,
+        &format!("[{STAMP}]"),
+        &pipelines,
+    );
+}
+
+/// An ELB line whose bytes are not UTF-8, which no reader can read as a line.
+const ELB_INVALID_UTF8: &[u8] =
+    b"2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 5 \"\xff\" \"agent\" c t";
+
+fn write_lines(path: &std::path::Path, lines: &[&[u8]]) {
+    let mut bytes = Vec::new();
+    for line in lines {
+        bytes.extend_from_slice(line);
+        bytes.push(b'\n');
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A fixed-format line that fails to read (invalid UTF-8, or an I/O error) ends the row
+/// reader's input after the rows before it. The batch scan raised the error as soon as it
+/// met the line, dropping the complete lines already read into the same batch, so their rows
+/// were not written and the later line's Reader Error won over an earlier row's error, as
+/// for JSONL lines (`a_malformed_line_does_not_hide_an_earlier_rows_error`).
+#[test]
+fn a_fixed_format_line_that_fails_to_read_keeps_the_rows_before_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    let (good, big) = (ELB_GOOD.as_bytes(), ELB_BIG_BYTES.as_bytes());
+    let cases: [(&[&[u8]], &str, &str, &str); 7] = [
+        // The row before the unreadable line is written, with and without a pushed WHERE.
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select elbname from it",
+            "error: Reader Error",
+            "[{\"elbname\":\"elb1\"}",
+        ),
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select elbname from it where sent_bytes > 0",
+            "error: Reader Error",
+            "[{\"elbname\":\"elb1\"}",
+        ),
+        // No row before it matches, or none comes before it: the error is still raised.
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select elbname from it where sent_bytes > 100",
+            "error: Reader Error",
+            "[",
+        ),
+        (
+            &[ELB_INVALID_UTF8, good],
+            "select elbname from it",
+            "error: Reader Error",
+            "[",
+        ),
+        // An earlier row's WHERE error wins, on the scan and on its COUNT(*) path.
+        (
+            &[big, ELB_INVALID_UTF8],
+            "select elbname from it where sent_bytes * 1000000000000000 > 0",
+            "64-bit integer range",
+            "[",
+        ),
+        (
+            &[big, ELB_INVALID_UTF8],
+            "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
+            "64-bit integer range",
+            "[",
+        ),
+        (
+            &[good, ELB_INVALID_UTF8],
+            "select count(*) as n from it where sent_bytes > 0",
+            "error: Reader Error",
+            "[",
+        ),
+    ];
+    for (lines, sql, failure, written) in cases {
+        write_lines(&path, lines);
+        assert_elb_pipelines_agree(
+            &path,
+            sql,
+            Some(failure),
+            written,
+            &[("1", true), ("1", false), ("4", false)],
+        );
+    }
+}
+
+/// The same on the parallel scan over a file of at least 16 MiB.
+#[test]
+fn a_fixed_format_line_that_fails_to_read_fails_the_parallel_scan_at_its_row() {
+    // Filler rows send 85 bytes and row 1,000 sends 777. 70% in, a row sending 42355, which
+    // overflows `sent_bytes * 1000000000000000`, comes right before a line that is not UTF-8.
+    let filler = ELB_GOOD.replace(" 5 ", " 85 ");
+    let rows = 17 * 1024 * 1024 / (filler.len() + 1) + 1;
+    let matching = ELB_GOOD.replace(" 5 ", " 777 ");
+    let mut lines = vec![filler.as_bytes(); rows];
+    lines[1_000] = matching.as_bytes();
+    lines[rows * 7 / 10 - 1] = ELB_BIG_BYTES.as_bytes();
+    lines[rows * 7 / 10] = ELB_INVALID_UTF8;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input.log");
+    write_lines(&path, &lines);
+    assert!(std::fs::metadata(&path).unwrap().len() >= 16 * 1024 * 1024);
+    let pipelines = [("1", true), ("1", false), ("4", false)];
+    assert_elb_pipelines_agree(
+        &path,
+        "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
+        Some("64-bit integer range"),
+        "[",
+        &pipelines,
+    );
+    assert_elb_pipelines_agree(
+        &path,
+        "select elbname from it where sent_bytes = 777",
+        Some("error: Reader Error"),
+        "[{\"elbname\":\"elb1\"}",
+        &pipelines,
+    );
 }
