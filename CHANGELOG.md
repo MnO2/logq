@@ -42,6 +42,7 @@
 - A predicate used as a value (a SELECT item, a CASE condition, a function argument) reports its own error, as it does in WHERE: `select x < true as r from it` fails with `Type Mismatch` instead of `Key Not Found` and the hint to check the column name.
 - Aggregate errors keep their kind and message on every pipeline: `sum(s)` over a string fails with `Invalid Type`, pointing at the aggregate call, instead of `Aggregate Error`. `StreamError::Aggregate` now carries the `AggregateError`, including cardinality and percentile errors, which were `StreamError::General` before.
 - `scripts/bench_e2e/benchmark.py` passes `-noheader` to DuckDB: DuckDB 2.0.1 prints a CSV header row in `-csv` mode, which the harness's answer validation reads as data.
+- `scripts/bench_e2e/format_results.py` renders results from a single measured run (`--runs 1`). hyperfine exports no standard deviation for one run, and the report step crashed on it after the answers had been validated and the raw results written.
 
 ### Documentation
 

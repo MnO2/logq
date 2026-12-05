@@ -17,7 +17,10 @@ TOOL_LABELS = {
 }
 
 
-def milliseconds(value: float, deviation: float) -> str:
+def milliseconds(value: float, deviation: float | None) -> str:
+    # hyperfine exports no standard deviation for a single measured run.
+    if deviation is None:
+        return f"{value * 1000:.1f} ms"
     return f"{value * 1000:.1f} ± {deviation * 1000:.1f} ms"
 
 
