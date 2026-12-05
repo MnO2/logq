@@ -1,5 +1,38 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Full `Int64 / Float64` numeric migration with synchronized Lean 4 proofs (2026-12-04)
+
+### Breaking / Numeric Contract (`docs/proposals/numeric-migration.md`)
+
+- **Runtime widened from `Int32 / Float32` to signed `Int64` and IEEE 754 binary64 `Float64`**:
+  - Migrated `Value::Int(i64)`, `Value::Float(OrderedFloat<f64>)`, `TypedColumn::{Int64, Float64}`, SIMD/bitmap kernels (`src/simd/kernels.rs`), SQL/AST literals (`src/syntax/`), logical planning/folding (`src/logical/`), all scalar and aggregate functions (`src/functions/`), all log readers (`json_tokenizer`, `json_reader`, `json_column_builder`, `field_parser`, `datasource`, `regex_format`), row/batch/parallel execution engines, and output formatters.
+  - Updated the runtime numeric invariant in `CLAUDE.md` and marked `docs/proposals/numeric-migration.md` implemented.
+- **Unified cross-type numeric equality, hashing, canonical keys, and ordering**:
+  - `Int64(n) == Float64(n as f64)` holds consistently across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, hash joins (`JoinKey::SingleInt(i64)` and `DenseInt64`/`SparseInt64` via `f64_to_exact_i64`), `ORDER BY`, `array_sort`, and extrema.
+  - `Int64(0) == Float64(0.0) == Float64(-0.0)` share one canonical key and hash while preserving the first-occurrence representative and original projected float sign bit.
+  - Exact `cmp_i64_f64` compares `Int64` and `Float64` by mathematical value without rounding `i64` through `f64` (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`). All NaN payloads form one equality/key class sorting after `+inf`.
+  - Guarded `(H2)` interior check in `PrefixSortEncoder` keeps 8-byte numeric prefix slots while falling back to exact `compare_records` only on collisions outside `|x| < 2^53`.
+- **Exact checked `i128` integer `SUM` and `Float64` `AVG`/mixed `SUM`**:
+  - Integer-only `SUM` accumulates in a checked 2-limb `i128` `SumState` (keeping `size_of::<AccumulatorState>() <= 40` bytes) and finalizes to checked `Int64`, making integer `SUM` strictly order-independent across every partition layout (`[i64::MAX, 1, -1] = i64::MAX`, `[i64::MAX, 1]` errors at finalization). Mixed/float `SUM` and `AVG` return `Float64` and retain parallel `f64` partial-sum merging.
+- **Strict JSON/input range validation & exact binary64 round-tripping**:
+  - JSON/input integers outside `i64::MIN..=i64::MAX` (including `u64 > i64::MAX` such as `9223372036854775808` and `18446744073709551615`) and non-finite floats (`1e309`) return explicit numeric-range errors, including inside pruned/ignored/nested fields; `-0` parses as `Float64(-0.0)`.
+  - Enabled `serde_json`'s `float_roundtrip` feature so fallback paths and JSON serialization preserve shortest exact binary64 round-tripping (`1.0` stays distinct from `1`, `-0.0` retains its sign bit); aligned `MAX_FAST_DEPTH = 127` in `json_tokenizer.rs` with `serde_json`.
+
+### Verification
+
+- **Synchronized Lean 4 proofs (`lean/Logq/{Value,ValueIEEE,Aggregate,Bitmap,Query,MultiQuery,Audit}.lean`, `lean/Main.lean`)**:
+  - Proved exact `Int64`/`Float64` comparison & unified numeric equality (`cmpNumKey_*`, `eqv_iff_sortCmp_eq`, `eqv_int_float_iff`, `f64InI64Range_iff_specCmp`), O(1) Rust helpers (`cmpI64F64_eq`, `f64ToExactI64_iff`, `f64TruncToCheckedI64_inI64`), guarded `(H2)` prefix-sort soundness (`prefixKey64_monotone`, `prefixKey64_exact_interior`), exact checked `i128` integer-only `SUM` associativity (`SumState.combine_*`, `Acc.foldAcc_sum_intOnly_append`), and `i64/f64` SIMD filter/sum kernels (`Bitmap.filter*`, `sumI64Selected_no_overflow`).
+  - `lean/Logq/Audit.lean` now verifies **225** headline theorems (up from 207) using only Lean's standard axioms (zero `sorry`, zero `native_decide`).
+  - Added chunked parallel reference evaluation (`runQueryChunked` / `query-chunks` and `runMultiQueryChunked` / `query-multi-chunks`) and expanded `tests/lean_differential.rs` to 64-bit boundaries (`±2^53 ± 1`, `±2^63`, `i64::MIN/MAX`) with **0-ULP bit-exact** checking across 400 single-table (8,000 queries) and 400 multi-table (4,800 queries) scenarios (**0 divergences**).
+  - Replaced the deferred-width test in `tests/execution_matrix.rs` with `int64_float64_adoption_gates_hold_across_all_pipelines_and_layouts` covering every gate across `stdin`, `plain (1t/4t)`, concatenated `gzip`, and mixed shards.
+
+### Performance
+
+- **Answer-checked 16-query 3-way benchmark (hyperfine, default threads, pre-migration `cc5c644 i32/f32` vs `i64/f64` vs DuckDB 2.0.1)**:
+  - `i64/f64` matches DuckDB 2.0.1 with **exact integer equality** on `SUM(bytes)` (eliminating `f32` truncation loss present in `cc5c644`) and `<= 1e-9` relative tolerance on `f64` floats across all 16 queries.
+  - Beats DuckDB 2.0.1 on **all 16/16 queries** (`0.30×–0.98×` DuckDB; geometric mean **0.647×** DuckDB, i.e. 1.55× faster).
+  - Geometric mean widening overhead vs `cc5c644 (i32/f32)` is only **+2.0%** (`1.020×`), with virtually unchanged peak RSS (1 GB queries ~1,033 MiB vs ~1,033 MiB; 4.68M-group `core_unique_topn` 1,580.2 MiB vs 1,581.0 MiB).
+
 ## Unreleased — Formal verification & performance in lockstep: parallel MIN/MAX/FIRST/LAST, fused Top-N GroupBy, and multi-table Lean differential testing (2026-12-04)
 
 ### Verification

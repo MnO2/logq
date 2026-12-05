@@ -865,8 +865,64 @@ mod tests {
         }
     }
 
-    /// Decodes every key and value in full, independently of logq's visitors.
+    /// Decodes every key and value in full with logq's Int64/Float64 range
+    /// contract, independently of logq's production visitors.
     struct FullObject;
+    struct StrictFullValue;
+
+    impl<'de> serde::Deserialize<'de> for StrictFullValue {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(StrictFullValue)
+        }
+    }
+
+    impl<'de> Visitor<'de> for StrictFullValue {
+        type Value = StrictFullValue;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(StrictFullValue)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(StrictFullValue)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            i64::try_from(value).map_err(|_| E::custom("number out of range"))?;
+            Ok(StrictFullValue)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            if !value.is_finite() {
+                return Err(E::custom("number out of range"));
+            }
+            Ok(StrictFullValue)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(StrictFullValue)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(StrictFullValue)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<StrictFullValue>()?.is_some() {}
+            Ok(StrictFullValue)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_key::<String>()?.is_some() {
+                map.next_value::<StrictFullValue>()?;
+            }
+            Ok(StrictFullValue)
+        }
+    }
 
     impl<'de> Visitor<'de> for FullObject {
         type Value = ();
@@ -877,7 +933,7 @@ mod tests {
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while map.next_key::<String>()?.is_some() {
-                map.next_value::<serde_json::Value>()?;
+                map.next_value::<StrictFullValue>()?;
             }
             Ok(())
         }
@@ -892,6 +948,7 @@ mod tests {
             valid,
             r#"{"drop":2,"a":1}"#,
             r#"{"a":1,"drop":1e9999}"#,
+            r#"{"a":{"a":{"a":9224000000000000000}},"a":[[1E310]]}"#,
             r#"{"drop":"\uD800","a":1}"#,
             r#"{"a":1,"\uD800":0}"#,
             r#"{"a":1,"drop":"\x"}"#,

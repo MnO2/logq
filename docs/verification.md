@@ -67,8 +67,8 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | --- | --- | --- |
 | [`Truth`](../lean/Logq/Truth.lean) | `Option<bool>` truth values, AND/OR/NOT | `Formula::evaluate_impl` (`src/execution/types.rs`) |
 | [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
-| [`Value`](../lean/Logq/Value.lean) | Int, Float (f32 bits), Bool, String, NULL, MISSING; equality; comparison; the ORDER BY order; arithmetic | `Value` (`src/common/types.rs`), `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
-| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types.rs`, `src/execution/batch_groupby.rs`) |
+| [`Value`](../lean/Logq/Value.lean) | Int (i64), Float (f64 bits), Bool, String, NULL, MISSING; unified numeric equality; exact comparison; ORDER BY order; arithmetic; O(1) Rust helpers | `Value` (`src/common/types.rs`), `cmp_i64_f64`, `f64_to_exact_i64`, `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
+| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types.rs`, `src/execution/batch_groupby.rs`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, and fused lazy top-N | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `MorselAggregateStream` |
 | [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample) | `HashJoinTable`, `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
@@ -76,22 +76,22 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
 | [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
-| [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE decoding | `OrderedFloat<f32>` as used by `Value` equality and `compare_ref` |
-| [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
-| [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter | the planner and operators, for the single-table fragment of section 5 |
-| [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (`INNER`/`LEFT`/`RIGHT` joins and set operations over `Logq.Join` and `Logq.SetOp`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator` |
+| [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
+| [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
+| [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`) | the planner and operators, for the single-table fragment of section 5 |
+| [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (`INNER`/`LEFT`/`RIGHT` joins and set operations, sequential and chunked `runMultiQueryChunked`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator` |
 
-Floats are modelled by their bit patterns. Everything that decides a result through an
-*order* — comparisons, sorting, grouping, MIN/MAX — is defined in pure Lean on those bits and
-is therefore provable; `cmpKey_f32Scaled` proves the interpreter's float order equal to the
-IEEE-754 order `OrderedFloat<f32>::cmp` of the `IEEE` module. Float *arithmetic* (`+ - * /` on f32, the f64 accumulators of SUM and
-AVG) uses Lean's native IEEE-754 operations, which are the same correctly rounded operations
-Rust uses; the theorems never depend on the values of float arithmetic.
+Floats are modelled by their IEEE-754 binary64 (`UInt64`) bit patterns. Everything that decides a result through an
+*order* — comparisons, unified numeric equality, sorting, grouping, MIN/MAX — is defined in pure Lean on those bits and
+is therefore provable; `cmpNumKey_f64NumKey` and `eqv_int_float_iff` prove the interpreter's numeric order and equality
+equal to exact real-value comparison and `OrderedFloat<f64>::cmp` of the `IEEE` module. Float *arithmetic* (`+ - * /` on f64,
+and the f64 partial accumulators of mixed/float SUM and AVG) uses Lean's native IEEE-754 operations, which are the same
+correctly rounded operations Rust uses; the theorems never depend on the values of float arithmetic.
 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 207 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 225 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -121,15 +121,20 @@ Statements are summarised; the exact forms are in the files named, and
 
 ### Values and comparison
 
-* `compareRel_eq_sortCmp`: on numbers, `<`, `<=`, `>`, `>=` agree with the ORDER BY order
-  `compare_values`; `compareRel_lt_trans`: comparisons are transitive across any mix of
-  integers and floats. `compareOld_not_transitive`: the previous comparison, which rounded the
-  integer to f32 first, was not (section 6).
+* `compareRel_eq_sortCmp`, `eqv_iff_sortCmp_eq`: on numbers, `=`, `!=`, `<`, `<=`, `>`, `>=`
+  agree with the ORDER BY order `compare_values`, unifying `Int64` and `Float64` by exact
+  mathematical value (`1 = 1.0`, `0 = 0.0 = -0.0`, `9007199254740993 > 9007199254740992.0`,
+  `i64::MAX < 2^63`). `compareRel_lt_trans`: comparisons are transitive across any mix of
+  integers and floats. `compareOld_not_transitive`: rounding the integer to float first is not.
+* `cmpI64F64_eq`, `f64ToExactI64_iff`, `f64TruncToCheckedI64_inI64`: the O(1) Rust helpers
+  comparing `i64` against `f64`, converting exact integral `f64` keys to `i64` (used by
+  canonical key encoding and hash join indices), and truncating `f64` for `CAST(... AS INT)`
+  match the exact real-number specification on all 64-bit inputs.
 * `compareRel_absent`: NULL or MISSING makes every comparison UNKNOWN before any type check;
   `compareRel_eq_ok`: equality never fails.
-* Arithmetic: MISSING takes precedence over NULL (`arith_missing`); checked Int32 arithmetic is
+* Arithmetic: MISSING takes precedence over NULL (`arith_missing`); checked Int64 arithmetic is
   exact or an overflow error (`arith_int_add`); integer division by zero is NULL
-  (`arith_div_zero`); `i32::MIN / -1` is the only overflowing division (`arith_div_overflow`).
+  (`arith_div_zero`); `i64::MIN / -1` is the only overflowing division (`arith_div_overflow`).
 
 ### IEEE-754 sort keys and conversions
 
@@ -141,15 +146,18 @@ f64):
   at the ends, finite values by value). `orderedCmp_eq_specCmp` checks this order against a
   literal transcription of ordered-float 5.3.0's `cmp`. `realValue_pack` relates the decoded
   values to the textbook IEEE formula for normal and subnormal numbers.
-* `decode_ofInt32`, `decode_widen`: `i as f64` and `f32 as f64` are exact, so
-  `specCmp64_ofInt32_widen_real`: comparing an `i32` with an `f32` through f64 is the exact
-  comparison of the integer with the real value of the float.
-* `cmpKey_f32Scaled`, `eqv_float_iff`: the reference interpreter's float keys order floats
-  exactly as `OrderedFloat<f32>`, and its float equality is `OrderedFloat` equality.
-* `compare_prefixKey`, `lexCmp_numericSlot`: end to end, comparing whole numeric sort slots
-  bytewise (null byte, type tag, big-endian key, zero padding) is exactly the numeric part of
-  `compare_values`, and equal slots mean equal values — which justifies the prefix sort's
-  `continue` on equal numeric slots.
+* `cmpNumKey_f64NumKey`, `eqv_float_iff`, `eqv_int_float_iff`, `f64InI64Range_iff_specCmp`:
+  the reference interpreter's numeric keys order floats exactly as `OrderedFloat<f64>`, unify
+  equal `Int64`/`Float64` values without rounding `i64` through `f64`, and prove exact range
+  classification for `f64` against `i64::MIN..=i64::MAX`.
+* `prefixKey64_monotone`, `prefixKey64_exact_interior`: encoding `Int64` as `(i as f64)` in an
+  8-byte big-endian IEEE-754 sort slot is monotone over all `Int64`/`Float64` pairs and
+  injective on the interior `|x| < 2^53` (raw key `0x3CBF_FFFF_FFFF_FFFF < raw < 0xC340_0000_0000_0000`,
+  guarded `(H2)` in `PrefixSortEncoder`). Equal prefix slots outside that interior fall back to
+  exact `compare_records`, preserving exact ordering for integers with `|i| >= 2^53` without
+  widening sort slots.
+* `compare_prefixKey`, `lexCmp_numericSlot`: comparing whole numeric sort slots bytewise matches
+  the numeric order on exact slots.
 
 ### Sorting and top-N
 
@@ -185,18 +193,20 @@ f64):
 Under the tail-bit invariant `WF n` (bits at positions ≥ n are 0, `(n + 63) / 64` words):
 `all_set`, `all_unset`, `set`, `unset`, `and`, `and_inplace`, `or`, `not`, `count_ones`,
 `any`, `pack_from_bytes`, `unpack_to_bytes` and the selection-vector queries denote the
-expected Boolean-list operations and preserve `WF`; the i32/f32 filter kernels produce
-well-formed bitmaps of the predicate; `sumI32Selected_no_overflow`: the i64 accumulator of
-`sum_i32_selected` cannot overflow for up to 2^32 rows. `not_oversized` states exactly what
+expected Boolean-list operations and preserve `WF`; the i64/f64 filter kernels produce
+well-formed bitmaps of the predicate; `sumI64Selected_no_overflow`: the i128 accumulator of
+`sum_i64_selected` cannot overflow for up to 2^63 rows. `not_oversized` states exactly what
 `not` does when the word count does not match the length (callers always pass matching
 lengths).
 
 ### Aggregation
 
-* `foldAcc_append`: for all eight modelled aggregates — COUNT(*), COUNT, SUM, AVG (over an
-  associative addition with a zero), family-partitioned MIN/MAX, FIRST, and LAST — accumulating
-  `xs ++ ys` equals merging the state of `xs` with the state of `ys`, and fails with the same
-  error.
+* `foldAcc_append`, `Acc.foldAcc_sum_intOnly_append`: for all eight modelled aggregates —
+  COUNT(*), COUNT, integer-only `i128` SUM (strictly associative across every partition layout,
+  including `[i64::MAX, 1, -1] = i64::MAX` and final overflow on `[i64::MAX, 1]`), SUM/AVG (over
+  an associative addition with a zero), family-partitioned MIN/MAX, FIRST, and LAST —
+  accumulating `xs ++ ys` equals merging the state of `xs` with the state of `ys`, and fails
+  with the same error.
 * `ExtremumState.wf_step`, `wf_merge`, `merge_step`, `finalize_fold_eq_seq`: storing the first
   observed `ValueFamily` alongside one extremum slot per comparable family (`lessThan_min_assoc`,
   `lessThan_max_assoc`) makes parallel `MIN`/`MAX` exact on arbitrarily heterogeneous streams,
@@ -218,8 +228,9 @@ lengths).
   distinct row) is the representatives of grouping by the whole row with no aggregates, so
   merging the chunk groupings of any split in task order is DISTINCT of the whole input, with
   the same rows in the same order.
-* `gkey_eq_iff`: two values fall into the same group exactly when Rust's `Value` equality says
-  they are equal (`OrderedFloat` for floats; an Int never equals a Float).
+* `gkey_eq_iff`: two values fall into the same group exactly when Rust's unified `Value`
+  equality says they are equal (`OrderedFloat<f64>` for floats, and `Int64(n) == Float64(n as f64)`
+  with `Int64(0) == Float64(0.0) == Float64(-0.0)`).
 
 ### Joins and set operations
 
@@ -252,25 +263,25 @@ lengths).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 207 headline theorems depends on anything other than Lean's three standard
+build if any of the 225 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
 ```text
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- three-valued logic
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- predicate evaluation & safe reordering
-info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- values & within-family extrema associativity
-info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- aggregation & family-partitioned MIN/MAX, FIRST/LAST
+info: Logq/Audit.lean: 23 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison & O(1) helpers
+info: Logq/Audit.lean: 21 theorems checked: standard axioms only    -- aggregation, exact i128 SUM & family-partitioned MIN/MAX
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
 info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- batch set operations
 info: Logq/Audit.lean:  8 theorems checked: standard axioms only    -- partitioned parallel merging & fused top-N
-info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- float order of the interpreter
+info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
 info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- interpreter
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
 info: Logq/Audit.lean: 29 theorems checked: standard axioms only    -- sorting, top-N & hash-partitioned top-N
-info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps
+info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps & i64/f64 kernels
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- IEEE-754
 ```
 
@@ -288,9 +299,10 @@ three pipelines:
 | parallel | three shards, `--threads 4` | worker-local scans and partial aggregation merged in task order |
 
 **Tables** have up to 40 rows over five fields with deliberately awkward values: small and
-boundary integers (16777216, 16777217, `i32::MIN`, `i32::MAX`), dyadic and decimal floats,
-`-0.0`, strings with line breaks, `%`, `_`, quotes, backslashes, accents and CJK characters,
-Booleans, NULL, MISSING, and fields of the wrong type.
+boundary 64-bit integers (`2^31`, `2^53 - 1`, `2^53`, `2^53 + 1`, `i64::MIN`, `i64::MAX`),
+dyadic and boundary binary64 floats (`±2^53`, `±2^63`, `-0.0`), strings with line breaks, `%`,
+`_`, quotes, backslashes, accents and CJK characters, Booleans, NULL, MISSING, and fields of
+the wrong type.
 
 **Queries** cover both single-table and multi-table SQL:
 * Single-table queries: scans (projection, WHERE, DISTINCT, ORDER BY, LIMIT) and aggregations
@@ -320,9 +332,12 @@ the first occurrence of each row in input order on every pipeline); the same mul
 neither does (GROUP BY without ORDER BY); and, when the model reports an error, an error of the
 same kind on every pipeline (`error_kind` maps the CLI's message to the model's name). When
 several rows fail, that is the error of the first failing row in input order.
-JSON output cannot distinguish NULL from MISSING, renders NaN and infinities as `null`, and
-prints an integral float without a fraction, so values are compared accordingly (an integer
-exactly, a float by its f32 bit pattern).
+JSON output cannot distinguish NULL from MISSING and renders NaN and infinities as `null`,
+while integers and floats are distinguished in JSON (`1` vs `1.0`) and checked **0-ULP
+bit-for-bit** (exact `i64` integer equality and exact `f64::to_bits()` binary64 bit equality,
+including `-0.0` sign bits). Parallel multi-shard pipelines are checked against the chunked
+reference entrypoints (`query-chunks` / `query-multi-chunks`) matching the exact shard cuts so
+even parallel `f64` partial-sum reassociation is verified with zero ULP tolerance.
 
 **Depth**: `cargo test` runs 48 tables × 20 queries × 3 pipelines (12 general queries, 4
 DISTINCT queries over mostly plain columns — the shape the parallel pipeline groups in its
@@ -470,9 +485,9 @@ deliberate or need a product decision:
   query reports (`filterConjOld_order_matters`). By contrast, `push_filters_below_joins` pushes
   only statically error-free conjuncts (`is_error_free_formula`, justified by
   `eval_and_swap_of_errorFree` and `join_push_left_filter_pure`).
-* **Equality distinguishes Int from Float** (`1 = 1.0` is false) while ordered comparisons are
-  numeric. This is documented behaviour; `BETWEEN 1.0 AND 1.0` therefore accepts `1` although
-  `= 1.0` does not.
+* **Numeric equality unifies `Int64` and `Float64`** (`1 = 1.0` and `0 = 0.0 = -0.0` are true)
+  consistently across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, joins, and `ORDER BY`
+  without rounding `i64` through `f64` (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`).
 * **ORDER BY differs from the PartiQL order in two places**: NaN sorts after every number
   (PartiQL: before `-inf`), and strings sort before timestamps (PartiQL: timestamps first).
 * **Double-quoted text is a string literal**, where PartiQL reads `"…"` as a quoted
@@ -491,10 +506,11 @@ deliberate or need a product decision:
 * **LIKE** has no `ESCAPE` clause, and patterns with more than about ten thousand wildcards
   exceed the regex size limit and fail.
 * **Parallel float sums** add f64 partial sums in a different association than a sequential
-  scan. Integer inputs are summed exactly (the accumulator is exact below 2^53), and so are
-  floats whose partial sums are exactly representable; in general the last bits of a float
-  SUM or AVG can depend on the thread setting. `foldAcc_append` is stated for associative
-  addition for this reason.
+  scan. Integer-only `SUM` inputs are summed in exact checked `i128` across every partition
+  layout (`Acc.foldAcc_sum_intOnly_append`), so integer `SUM` is strictly order-independent on
+  all `Int64` values; in general the last bits of a mixed/float `SUM` or `AVG` can depend on
+  the thread/shard layout (verified 0-ULP bit-for-bit against `runQueryChunked` /
+  `runMultiQueryChunked`). `foldAcc_append` is stated for associative addition for this reason.
 * **Preconditions checked only by `debug_assert`**: bitmap operands of equal length, bytes 0/1
   for `pack_from_bytes`, a key per sort column for `try_push_lazy`. The model states what
   happens outside them (`not_oversized`, `packFromBytes_lowbit_spec`); all call sites satisfy
@@ -532,19 +548,19 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `FilterStream::next` | `Form.filterConj` |
 | `Formula::fold_constants`, `evaluate_constant_comparison` | `Form.fold`, `constVal` |
 | `evaluate_truth` (`batch_predicate.rs`) | `Form.evalB` |
-| `Relation::compare_ref`, `ordered_cmp` | `Value.compareRel` |
+| `Relation::compare_ref`, `cmp_i64_f64`, `f64_to_exact_i64` | `Value.compareRel`, `cmpI64F64`, `f64ToExactI64` |
 | `compare_values`, `type_rank` | `Value.sortCmp`, `Value.typeRank` |
 | `value_less_than` | `Value.lessThan` |
 | `src/functions/arithmetic.rs`, `FunctionDef::call` | `Value.arith` |
-| `cast_value` | `castValue` |
+| `cast_value` | `castValue`, `f64TruncToCheckedI64` |
 | `like_pattern_to_regex` | `Like.likePatternToRegex`, `Like.tokenize` |
-| `AccumulatorState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `finalize` |
+| `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |
 | `HashJoinTable`, `BatchHashJoinOperator`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.join_push_left_filter_pure` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
-| `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort` |
+| `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort`, `prefixKey64_exact_interior` |
 | `encode_number`, `encode_value` | `IEEE.encodeNumber64`, `IEEE.numericSlot` |
-| `Bitmap`, `SelectionVector`, `kernels.rs` | `Bitmap.Bitmap`, `Bitmap.SelectionVector`, `Bitmap.filter*` |
+| `Bitmap`, `SelectionVector`, `kernels.rs` | `Bitmap.Bitmap`, `Bitmap.SelectionVector`, `Bitmap.filter*`, `Bitmap.sumI64Selected` |
 
 A change of semantics that the differential test exercises makes it fail until the model is
 updated; a change of an optimized algorithm should come with the corresponding equivalence

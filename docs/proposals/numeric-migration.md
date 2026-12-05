@@ -1,17 +1,29 @@
-# Int64 / Float64 migration proposal
+# Int64 / Float64 migration specification
 
-Status: proposed contract, **not the current runtime**. The 2026-09-06 milestones
-retain `Value::Int(i32)`, `Value::Float(OrderedFloat<f32>)`, Int32 / Float32
-columns, and their current output behavior. The boundary regression in
-[`tests/execution_matrix.rs`](../../tests/execution_matrix.rs) deliberately records
-today's precision loss outside the i32 range. It is not an endorsement of that
-behavior for a future wider runtime.
+Status: **implemented** (with synchronized Lean 4 formal proofs in [`lean/`](../../lean),
+full adoption-gate matrix `int64_float64_adoption_gates_hold_across_all_pipelines_and_layouts`
+in [`tests/execution_matrix.rs`](../../tests/execution_matrix.rs), and 0-ULP bit-exact
+differential verification in [`tests/lean_differential.rs`](../../tests/lean_differential.rs)).
+Runtime numbers are now `Value::Int(i64)`, `Value::Float(OrderedFloat<f64>)`, and
+`TypedColumn::Int64` / `TypedColumn::Float64`, and the invariant in
+[`CLAUDE.md`](../../CLAUDE.md) has been updated accordingly.
 
-This proposal makes the gates in the
-[earlier numeric contract](../performance/2026-09-05-expansion.md#numeric-migration-contract)
-concrete. It requires an explicit compatibility release and a corresponding
-change to the invariant in [`CLAUDE.md`](../../CLAUDE.md). Increasing the widths in a
-reader or a fast kernel alone is not an acceptable migration.
+Implementation decisions finalized during adoption:
+- **Unified cross-type numeric equality and canonical keys** (as specified below):
+  `Int64(n) == Float64(n as f64)` for every integral finite binary64 inside `i64::MIN..=i64::MAX`,
+  `Int64(0) == Float64(0.0) == Float64(-0.0)`, exact `cmp_i64_f64` without rounding `i64` through
+  `f64`, and guarded `(H2)` interior prefix-sort encoding.
+- **Aggregate `SUM` / `AVG`**: integer-only `SUM` accumulates in exact checked 2-limb `i128`
+  state (keeping `AccumulatorState <= 40` bytes) with checked `Int64` finalization across every
+  partition layout. Mixed/float `SUM` and `AVG` return `Float64` and retain parallel `f64`
+  partial-sum merging (matching DuckDB), verified 0-ULP bit-for-bit against the chunked Lean
+  reference interpreter (`runQueryChunked` / `runMultiQueryChunked`).
+- **Strict JSON / input parsing**: integers outside `i64::MIN..=i64::MAX` (including `u64 > i64::MAX`)
+  and non-finite floats (`1e309`) return explicit numeric-range errors even inside pruned/ignored
+  fields; `-0` becomes `Float64(-0.0)`; `serde_json`'s `float_roundtrip` feature is enabled for
+  exact single-rounding binary64 parsing and serialization.
+- **Bitwise left shift**: requires shift count in `0..64` and uses two's-complement 64-bit shift
+  (`wrapping_shl`, matching pre-migration `checked_shl` semantics so `1 << 63 == i64::MIN`).
 
 ## Input and representation
 
@@ -168,15 +180,12 @@ or explicitly reject unsupported values before writing any reusable result.
 
 ## Adoption gates and executable checks
 
-First keep the current-width test passing on the current runtime:
+All migration assertions below are enforced on the current Int64 / Float64 runtime by:
 
 ```sh
-cargo test --test execution_matrix current_numeric_width_contract_is_explicit_across_row_and_batch
+cargo test --test execution_matrix int64_float64_adoption_gates_hold_across_all_pipelines_and_layouts
+LOGQ_REQUIRE_LEAN_MODEL=1 LOGQ_DIFF_SCENARIOS=400 cargo test --test lean_differential
 ```
-
-The following are proposed migration assertions, not claims that current logq
-passes them. Convert them into focused Rust value/key tests and CLI fixtures
-before changing production widths.
 
 | Case | Required assertion |
 | --- | --- |
@@ -205,10 +214,6 @@ empty input, masked rows, schema/type changes between batches, duplicate aliases
 malformed tails and prefix LIMIT. COUNT overflow can be tested using constructed
 partial states rather than generating billions of rows.
 
-Only after all consumers and fixtures agree should benchmarks assess the extra
-column bandwidth, bytes per group/key, retained-memory estimates, output size
-and end-to-end latency. An isolated faster kernel cannot justify incomplete
-numeric migration. The current adoption decision is therefore **defer runtime
-widening**, keep the executable current contract, and require the complete
-compatibility migration above before enabling Int64 / Float64 or publishing a
-prepared-data format that depends on it.
+All consumers, fixtures, adoption gates, Lean 4 proofs (225 audited theorems), and
+400-scenario single- and multi-table 0-ULP differential suites pass on the Int64 / Float64
+runtime. The adoption decision is therefore **implemented and active on `master`**.

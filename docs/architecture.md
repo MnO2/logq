@@ -169,9 +169,9 @@ share pipeline selection, LIMIT guards and the query memory tracker. Duplicate
 output names use the last occurrence consistently in projection, predicates,
 sorting and serialization.
 
-Trusted Float32 arithmetic can produce a typed output column directly for a
-left-associated chain of addition by constants/root Float32 columns and
-multiplication by Float32 constants. Every operation retains f32 rounding;
+Trusted Float64 arithmetic can produce a typed output column directly for a
+left-associated chain of addition by constants/root Float64 columns and
+multiplication by Float64 constants. Every operation retains f64 rounding;
 custom functions, integer overflow-aware arithmetic and unsupported trees use
 the original evaluation path.
 
@@ -231,8 +231,9 @@ parallel workers:
   the consumer thread.
 - **Parallel Batch Hash Join** (`batch_hash_join.rs` + `WorkerOp::HashJoinProbe`):
   builds a read-only `Arc<HashJoinTable>` once from the right-hand batch stream
-  (using specialized `Empty`, `DenseInt32` L1 array lookup, `SparseInt32`,
-  `SingleUtf8`, or `Generic` hash indices with compact columnar build storage),
+  (using specialized `Empty`, `DenseInt64` L1 array lookup, `SparseInt64`,
+  `SingleUtf8`, or `Generic` hash indices with compact columnar build storage
+  and cross-type `f64_to_exact_i64` float probing),
   then probes it lock-free across all left-side morsel workers — fusing scan,
   probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)
   into one parallel pipeline.
@@ -241,8 +242,8 @@ parallel workers:
   worker operator chain directly into worker-local `PartialAggregateState`s, and
   merges states in exact morsel order.
 
-Eligible COUNT/SUM/AVG plans accumulate groups locally in workers and merge
-partial states in task order. A state keeps its groups flat, in first-occurrence
+Eligible COUNT/SUM/AVG/MIN/MAX/FIRST/LAST plans accumulate groups locally in workers and merge
+partial states in task order (integer-only `SUM` uses checked 2-limb `i128` accumulation with checked `Int64` finalization; `MIN`/`MAX` use family-partitioned `ExtremumState`). A state keeps its groups flat, in first-occurrence
 order: one byte arena of canonical key encodings, the accumulators with a fixed
 stride per group, and each group's key hash, computed once by the worker that
 groups the key's first row. Merging and table resizes reuse the stored hashes.
@@ -300,8 +301,8 @@ The runtime `Value` in `common/types.rs` includes:
 
 ```rust
 enum Value {
-    Int(i32),
-    Float(OrderedFloat<f32>),
+    Int(i64),
+    Float(OrderedFloat<f64>),
     Boolean(bool),
     String(CompactString),
     Null,
@@ -315,24 +316,26 @@ enum Value {
 ```
 
 `Record` wraps an insertion-ordered `Variables` map. Object and array paths resolve
-nested JSON values. Integers are signed 32-bit; floats and numeric aggregate
-SUM/AVG results use Float32 precision. JSON integers outside the Int32 range become
-floats and may lose precision. Large identifiers should be stored as strings.
-Integer arithmetic uses checked operations so overflow is an error in both
-debug and release builds.
+nested JSON values. Integers are signed 64-bit (`i64`); floats are IEEE 754 binary64
+(`f64`). Integer-only `SUM` accumulates in exact checked `i128` state and finalizes
+to checked `Int64`; mixed/float `SUM` and `AVG` return `Float64`. JSON integers outside
+`i64::MIN..=i64::MAX` (including `u64 > i64::MAX`) and non-finite floats (`1e309`)
+return explicit numeric-range errors, including inside pruned/ignored fields; `-0`
+parses as `Float64(-0.0)`. Integer arithmetic uses checked operations so overflow is
+an error in both debug and release builds.
 
-Equality distinguishes Int32 from Float32, while ordered comparisons compare
-across numeric types exactly (both convert to f64 without rounding, as in ORDER BY). For example, SUM returns a float and `SUM(x) = 5.0`
-differs from `SUM(x) = 5`. The [numeric migration proposal](proposals/numeric-migration.md)
-specifies the compatibility work required for a future Int64/Float64 runtime;
-it does not change the current representation.
+Equality, hashing, grouping, joins, and ordered comparisons unify `Int64` and `Float64`
+without rounding `i64` through `f64` (`1 = 1.0` is true, `0 = 0.0 = -0.0` share one
+canonical key and hash, `9007199254740993 > 9007199254740992.0`, and `i64::MAX < 2^63`).
+See [the numeric migration specification](proposals/numeric-migration.md) for the
+implemented contract.
 
 NULL means an unknown value; MISSING means an absent field. Both participate in
 three-valued arithmetic/comparison logic, and `IS NULL`/`IS MISSING` distinguish
 them. Boolean logic includes rules such as `NULL AND FALSE = FALSE` and
 `NULL OR TRUE = TRUE`.
 
-Typed columns represent Int32, Float32, Boolean, UTF-8, dictionary UTF-8,
+Typed columns represent Int64, Float64, Boolean, UTF-8, dictionary UTF-8,
 DateTime, or Mixed values. Their `missing` bitmap marks field presence, and their
 `null` bitmap marks non-NULL values. A value is readable only when both bits are
 set. Dictionary strings and typed kernels must preserve the same results as
@@ -378,7 +381,7 @@ unclosed JSON array. Consumers must check completion status.
 
 - Correlated subqueries, window functions, PIVOT, Ion literals, and bag literals
   are excluded; consult the conformance fixture skips for tested boundaries.
-- Numeric precision is Int32/Float32, without an exact decimal type.
+- Numeric precision is Int64/Float64, without an exact decimal type.
 - Grouping and set results have no promised order without `ORDER BY`.
 - Non-equality joins can require nested loops; stateful operators can exceed
   available RAM unless a suitable soft budget stops them first.
