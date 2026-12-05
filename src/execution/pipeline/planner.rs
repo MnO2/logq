@@ -11,6 +11,7 @@ use crate::execution::batch_groupby::BatchGroupByOperator;
 use crate::execution::batch_hash_join::HashJoinTable;
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
+use crate::execution::batch_scan::FixedScanMode;
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel::{self, TopNPruneSpec};
@@ -33,6 +34,8 @@ enum RawStage<'a> {
         equi_keys: &'a [(PathExpr, PathExpr)],
         residual: Option<&'a Formula>,
         join_type: LogicalJoinType,
+        /// The reader of the fixed-format sources below the join.
+        fixed_scan: FixedScanMode,
     },
 }
 
@@ -55,6 +58,8 @@ pub(crate) fn is_simple_projection(named_list: &[Named], scoped: Option<&ScopedP
 ///
 /// Validates leaf parallelizability BEFORE building any join right-hand hash tables so
 /// small/sequential plans never execute build sides twice.
+///
+/// `options` are those of `node`'s parent (see `BatchOptions::below`).
 #[allow(clippy::too_many_arguments)]
 fn extract_pipeline(
     node: &Node,
@@ -71,6 +76,7 @@ fn extract_pipeline(
         json_fields,
         scoped_projections,
         memory,
+        fixed_scan,
     } = options;
     if threads <= 1 {
         return None;
@@ -79,8 +85,9 @@ fn extract_pipeline(
     // Walk downward collecting stages top-down.
     let mut stages_top_down: Vec<RawStage<'_>> = Vec::new();
     let mut current = node;
-    let mut has_join = false;
+    let mut fixed_scan = fixed_scan;
     loop {
+        fixed_scan = current.fixed_scan_below(fixed_scan, json_fields.is_some(), variables);
         match current {
             Node::Filter(child, formula) => {
                 stages_top_down.push(RawStage::Filter(formula));
@@ -109,12 +116,12 @@ fn extract_pipeline(
                 if residual.as_ref().is_some_and(|r| !BoundFormula::supports(r)) {
                     return None;
                 }
-                has_join = true;
                 stages_top_down.push(RawStage::HashJoin {
                     right: right.as_ref(),
                     equi_keys,
                     residual: residual.as_deref(),
                     join_type: *join_type,
+                    fixed_scan,
                 });
                 current = left.as_ref();
             }
@@ -137,20 +144,12 @@ fn extract_pipeline(
     // Reverse to bottom-up order (from leaf DataSource upward).
     stages_top_down.reverse();
 
-    // Check whether any Map stage needs general expression evaluation (JSONL only).
-    let mut has_complex_map = false;
     for stage in &stages_top_down {
         if let RawStage::Map(named_list) = stage {
-            if !is_simple_projection(named_list, scoped_projections) {
-                if !BatchExpressionOperator::supports(named_list) {
-                    return None;
-                }
-                has_complex_map = true;
+            if !is_simple_projection(named_list, scoped_projections) && !BatchExpressionOperator::supports(named_list) {
+                return None;
             }
         }
-    }
-    if has_complex_map && has_join && !node.has_batch_expression_source() {
-        return None;
     }
 
     // Resolve JSON projection for the leaf source (scoped alias projection or unscoped query projection).
@@ -167,9 +166,6 @@ fn extract_pipeline(
     let source = match datasource {
         DataSource::File(path, format, _) => {
             let is_json = format == "jsonl";
-            if has_complex_map && !is_json {
-                return None;
-            }
             if is_json
                 && allow_gzip
                 && memory.limit().is_none()
@@ -223,6 +219,7 @@ fn extract_pipeline(
                         projected_fields: all_fields,
                         filter_fields,
                         pushed_predicate,
+                        mode: fixed_scan,
                     }
                 }
             }
@@ -275,14 +272,19 @@ fn extract_pipeline(
                 equi_keys,
                 residual,
                 join_type,
+                fixed_scan,
             } => {
                 let right_fields = right.compute_required_fields_for_batch();
-                let right_stream = match right.try_get_batch_limited(variables, registry, &right_fields, None, options)
-                {
-                    Some(Ok(stream)) => stream,
-                    Some(Err(err)) => return Some(Err(err)),
-                    None => return None,
+                let join_options = BatchOptions {
+                    fixed_scan: *fixed_scan,
+                    ..options
                 };
+                let right_stream =
+                    match right.try_get_batch_limited(variables, registry, &right_fields, None, join_options) {
+                        Some(Ok(stream)) => stream,
+                        Some(Err(err)) => return Some(Err(err)),
+                        None => return None,
+                    };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
                 let table = match HashJoinTable::build(right_stream, &right_keys, memory.clone()) {
@@ -394,6 +396,11 @@ pub(crate) fn try_build_parallel_aggregation(
     top_n_prune: Option<TopNPruneSpec>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
     if options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
+        return None;
+    }
+    // Grouping by a time bucket of a fixed-format timestamp has its own operator, which reads
+    // the lenient scan and never evaluates the bucket's `Map`; it keeps that plan.
+    if Node::is_time_bucket_groupby(keys, source_node, variables) {
         return None;
     }
     let (source, ops) = match extract_pipeline(
@@ -535,7 +542,7 @@ pub(crate) fn try_build_parallel_top_n(
                 variables,
                 registry,
                 required_fields,
-                options,
+                options.below(source_node, variables),
                 Some(TopNPruneSpec {
                     sort_columns: sort_columns.to_vec(),
                     orderings: orderings.to_vec(),

@@ -209,17 +209,23 @@ impl fmt::Display for Host {
     }
 }
 
+/// The host name and port of a `host:port` field, borrowed from it.
+fn host_parts(s: &str) -> ParseHostResult<(&str, u16)> {
+    let (hostname, port) = s.rsplit_once(':').ok_or(ParseHostError::ParseHost)?;
+    Ok((hostname, port.parse::<u16>()?))
+}
+
 pub(crate) fn parse_host(s: &str) -> ParseHostResult<Host> {
-    if let Some((hostname_str, port_str)) = s.rsplit_once(':') {
-        let port: u16 = port_str.parse::<u16>()?;
-        let host = Host {
-            hostname: hostname_str.to_string(),
-            port,
-        };
-        Ok(host)
-    } else {
-        Err(ParseHostError::ParseHost)
-    }
+    let (hostname, port) = host_parts(s)?;
+    Ok(Host {
+        hostname: hostname.to_string(),
+        port,
+    })
+}
+
+/// Whether [`parse_host`] accepts `s`, without building the host.
+pub(crate) fn is_host(s: &str) -> bool {
+    host_parts(s).is_ok()
 }
 
 pub(crate) type ParseHttpRequestResult<T> = result::Result<T, ParseHttpRequestError>;
@@ -285,7 +291,8 @@ pub(crate) fn parse_http_version(s: &str) -> ParseHttpRequestResult<HttpVersion>
     }
 }
 
-pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest> {
+/// The method, raw URL and version of a `METHOD URL VERSION` field; the URL is borrowed.
+fn http_request_parts(s: &str) -> ParseHttpRequestResult<(HttpMethod, &str, HttpVersion)> {
     let mut parts = s.splitn(3, ' ');
 
     let method_str = parts.next().ok_or(ParseHttpRequestError::MissingField)?;
@@ -294,12 +301,21 @@ pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest>
 
     let http_method = parse_http_method(method_str)?;
     let http_version = parse_http_version(version_str)?;
+    Ok((http_method, url_raw, http_version))
+}
 
+pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest> {
+    let (http_method, url_raw, http_version) = http_request_parts(s)?;
     Ok(HttpRequest {
         http_method,
         url_raw: url_raw.to_string(),
         http_version,
     })
+}
+
+/// Whether [`parse_http_request`] accepts `s`, without building the request.
+pub(crate) fn is_http_request(s: &str) -> bool {
+    http_request_parts(s).is_ok()
 }
 
 pub(crate) type ParseTimeIntervalResult<T> = result::Result<T, ParseTimeIntervalError>;

@@ -324,33 +324,378 @@ fn limit_masks_projection_errors_after_the_last_requested_active_row() {
     }
 }
 
-#[test]
-fn fixed_format_expressions_preserve_quoted_strings_and_row_parse_errors() {
-    let sql = "select date_part(\"minute\", timestamp) as minute, time_bucket(\"5m\", timestamp) as bucket, upper(user_agent) as agent from it";
+/// Runs `sql` over `input` in `format`: from stdin (always the row pipeline) or from a file.
+fn run_bytes(input: &[u8], sql: &str, threads: usize, row: bool, format: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.log");
+    std::fs::write(&path, input).unwrap();
+    let (source, stdin) = if row {
+        ("stdin".to_string(), Stdio::from(std::fs::File::open(&path).unwrap()))
+    } else {
+        (path.display().to_string(), Stdio::null())
+    };
+    Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            &threads.to_string(),
+            "--table",
+        ])
+        .arg(format!("it:{format}={source}"))
+        .arg(sql)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+fn explain_format(sql: &str, format: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_logq"))
-        .args(["explain", "--table", "it:elb=data/AWSELB.log", sql])
+        .args(["explain", "--table", &format!("it:{format}=input.log"), sql])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let explain = String::from_utf8(output.stdout).unwrap();
-    assert!(explain.contains("Execution pipeline: row"), "{explain}");
-    assert!(explain.contains("fixed-format row values are preserved"), "{explain}");
-    let input = std::fs::read_to_string("data/AWSELB.log").unwrap();
-    let expected = values(run_format(&input, sql, 1, true, "elb"));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A computed projection that reads a fixed-format file directly runs on the batch pipeline and
+/// gives exactly what the row reader gives for the same bytes: the same rows before a failing
+/// line, the same error after them, and the same exit status, sequentially and in parallel.
+fn assert_fixed_row_parity(format: &str, input: &[u8], sql: &str) {
+    let plan = explain_format(sql, format);
+    assert!(plan.contains("Execution pipeline: batch"), "{format}: {sql}: {plan}");
+    let expected = run_bytes(input, sql, 1, true, format);
     for threads in [1, 4] {
-        let actual = values(run_format(&input, sql, threads, false, "elb"));
-        assert_eq!(actual.len(), expected.len());
-        for (row, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(actual, expected, "row {row}");
+        let actual = run_bytes(input, sql, threads, false, format);
+        assert_eq!(
+            (
+                actual.status.code(),
+                String::from_utf8_lossy(&actual.stdout),
+                String::from_utf8_lossy(&actual.stderr)
+            ),
+            (
+                expected.status.code(),
+                String::from_utf8_lossy(&expected.stdout),
+                String::from_utf8_lossy(&expected.stderr)
+            ),
+            "{format}, threads={threads}: {sql}"
+        );
+    }
+}
+
+const ELB_OK: &str = "2019-06-07T18:45:31.000001Z elb1 1.1.1.1:1 2.2.2.2:2 0.5 0.25 0.125 200 200 7 12 \"GET https://example.com:443/a?b=1 HTTP/1.1\" \"Mozilla/5.0 (X11) Agent\" cipher TLSv1.2\n";
+
+#[test]
+fn fixed_format_computed_projections_run_in_batches_with_row_reader_values() {
+    let sql = "select date_part(\"minute\", timestamp) as minute, time_bucket(\"5m\", timestamp) as bucket, upper(user_agent) as agent from it";
+    let elb = std::fs::read("data/AWSELB.log").unwrap();
+    assert_fixed_row_parity("elb", &elb, sql);
+    // Quoted strings keep their quotes, as the row reader keeps them.
+    let first = values(run_bytes(
+        ELB_OK.as_bytes(),
+        "select upper(user_agent) as agent from it",
+        4,
+        false,
+        "elb",
+    ));
+    assert_eq!(first, vec![json!({"agent":"\"MOZILLA/5.0 (X11) AGENT\""})]);
+    for sql in [
+        "select sent_bytes * 8 / 1024 as kbit, received_bytes + sent_bytes as total from it",
+        "select elb_status_code, backend_processing_time * 1000.0 + 0.5 as ms, lower(ssl_protocol) as tls from it",
+        "select case when sent_bytes >= 1000 then 'big' else 'small' end as size, cast(elb_status_code as int) + 1 as next from it",
+        "select sent_bytes + 1 as n, user_agent, request, client_and_port, backend_and_port, timestamp from it",
+        "select t.sent_bytes + 1 as n, upper(t.user_agent) as agent from it as t where t.elb_status_code = '200'",
+        "select sum(sent_bytes * 8) as bits, count(*) as n, min(backend_processing_time + 1.0) as low from it",
+        "select elb_status_code, sum(sent_bytes + 1) as n, count(*) as c from it group by elb_status_code order by elb_status_code asc",
+        "select distinct lower(elb_status_code) as code from it order by code asc",
+        "select sent_bytes + 1 as n, elbname from it order by n desc limit 7",
+        "select sent_bytes + received_bytes as n from it limit 3",
+        "select url_path(request) as path, host_name(client_and_port) as host, sent_bytes / 2 as half from it",
+    ] {
+        assert_fixed_row_parity("elb", &elb, sql);
+    }
+    let alb = std::fs::read("data/AWSALB.log").unwrap();
+    for sql in [
+        "select type, sent_bytes * 2 as doubled, upper(elb) as elb, target_processing_time + 1.0 as t from it",
+        "select lower(trace_id) as trace, cast(matched_rule_priority as int) + 1 as priority from it",
+    ] {
+        assert_fixed_row_parity("alb", &alb, sql);
+    }
+    let s3 = std::fs::read("data/S3.log").unwrap();
+    for sql in [
+        "select upper(operation) as operation, time, request_uri, cast(http_status as int) + 1 as status from it",
+        "select lower(bucket) as bucket, split_part(time, ':', 2) as hour, user_agent from it",
+    ] {
+        assert_fixed_row_parity("s3", &s3, sql);
+    }
+    let squid = std::fs::read("data/Squid.log").unwrap();
+    for sql in [
+        "select cast(bytes as int) * 2 as doubled, upper(method) as method, remote_host from it",
+        "select split_part(code_and_status, '/', 2) as status, cast(elapsed as int) + 1 as elapsed from it",
+    ] {
+        assert_fixed_row_parity("squid", &squid, sql);
+    }
+}
+
+#[test]
+fn fixed_format_batches_fail_like_the_row_reader_on_every_kind_of_bad_line() {
+    let ok = ELB_OK;
+    // Each case is three good lines around one line the row reader handles in its own way.
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("bad integer", ok.replace(" 7 12 ", " 7 bad ").into_bytes()),
+        (
+            "integer out of range",
+            ok.replace(" 7 12 ", " 99999999999999999999 12 ").into_bytes(),
+        ),
+        ("signed integers", ok.replace(" 7 12 ", " +7 -12 ").into_bytes()),
+        ("bad float", ok.replace(" 0.5 ", " x.5 ").into_bytes()),
+        ("non-finite float", ok.replace(" 0.25 ", " inf ").into_bytes()),
+        ("nan float", ok.replace(" 0.125 ", " NaN ").into_bytes()),
+        ("bad timestamp", ok.replace("2019-06-07T", "2019-13-07T").into_bytes()),
+        (
+            "timestamp with offset",
+            ok.replace("31.000001Z", "31+02:00").into_bytes(),
+        ),
+        ("bad host", ok.replace("1.1.1.1:1", "1.1.1.1").into_bytes()),
+        ("bad port", ok.replace("2.2.2.2:2", "2.2.2.2:99999").into_bytes()),
+        ("absent host", ok.replace("2.2.2.2:2", "-").into_bytes()),
+        (
+            "bad request",
+            ok.replace("\"GET https://example.com:443/a?b=1 HTTP/1.1\"", "\"- - -\"")
+                .into_bytes(),
+        ),
+        (
+            "unquoted request",
+            ok.replace("\"GET https://example.com:443/a?b=1 HTTP/1.1\"", "GET")
+                .into_bytes(),
+        ),
+        ("short line", b"2019-06-07T18:45:31Z elb1 1.1.1.1:1\n".to_vec()),
+        ("blank line", b"\n".to_vec()),
+        ("whitespace line", b" \t \r\n".to_vec()),
+        ("form feed", ok.replace(" elb1 ", " \x0c elb\x0c1 ").into_bytes()),
+        ("inner quote", ok.replace("(X11) Agent", "(X11) \" Agent").into_bytes()),
+        (
+            "apostrophes",
+            ok.replace("elb1", "'elb 1'").replace("cipher", "ci'pher").into_bytes(),
+        ),
+        (
+            "brackets",
+            ok.replace("elb1", "[elb 1]").replace("cipher", "ci[ph]er").into_bytes(),
+        ),
+        ("stray closing bracket", ok.replace("cipher", "ci]pher").into_bytes()),
+        (
+            "unterminated quote",
+            ok.replace("Agent\" cipher", "Agent cipher").into_bytes(),
+        ),
+        (
+            "carriage return",
+            ok.replace('\n', "\r\n").replace(" elb1 ", " elb\r1 ").into_bytes(),
+        ),
+        ("extra fields", ok.replace('\n', " a b c d e f\n").into_bytes()),
+        (
+            "invalid utf-8",
+            [&ok.as_bytes()[..30], &[0xff, 0xfe], &ok.as_bytes()[30..]].concat(),
+        ),
+    ];
+    let queries = [
+        "select sent_bytes + 1 as n from it",
+        "select sent_bytes + 1 as n, received_bytes, elbname, user_agent, ssl_cipher, ssl_protocol, request, backend_and_port, timestamp, backend_processing_time * 2.0 as t from it",
+        "select upper(t.elbname) as name from it as t where t.sent_bytes > 0",
+        "select count(*) as c, sum(sent_bytes + 1) as n from it",
+        "select elbname, count(*) as c, sum(received_bytes * 2) as n from it group by elbname order by elbname asc",
+        "select lower(ssl_cipher) as c from it limit 2",
+        "select sent_bytes + 1 as n from it order by n asc limit 2",
+    ];
+    for (name, bad) in &cases {
+        for position in 0..3 {
+            let mut input = Vec::new();
+            for line in 0..3 {
+                input.extend_from_slice(if line == position { bad } else { ok.as_bytes() });
+            }
+            // Also without a final newline.
+            let trimmed = input.strip_suffix(b"\n").unwrap_or(&input).to_vec();
+            for input in [input, trimmed] {
+                for sql in queries {
+                    let plan = explain_format(sql, "elb");
+                    assert!(plan.contains("Execution pipeline: batch"), "{sql}: {plan}");
+                    let expected = run_bytes(&input, sql, 1, true, "elb");
+                    let actual = run_bytes(&input, sql, 1, false, "elb");
+                    assert_eq!(
+                        (
+                            actual.status.code(),
+                            String::from_utf8_lossy(&actual.stdout),
+                            String::from_utf8_lossy(&actual.stderr)
+                        ),
+                        (
+                            expected.status.code(),
+                            String::from_utf8_lossy(&expected.stdout),
+                            String::from_utf8_lossy(&expected.stderr)
+                        ),
+                        "{name} at line {position}: {sql}"
+                    );
+                }
+            }
         }
     }
-    let malformed = "2019-06-07T18:45:31Z elb1 1.1.1.1:1 2.2.2.2:2 0 0 0 200 200 0 bad \"GET https://example.com/ HTTP/1.1\" \"agent\" c t\n";
-    for row in [true, false] {
-        assert!(
-            !run_format(malformed, "select sent_bytes + 1 as n from it", 4, row, "elb")
-                .status
-                .success()
+}
+
+#[test]
+fn fixed_format_parallel_batches_keep_row_order_errors_and_prefix_limits() {
+    // Above the parallel-scan threshold (16 MiB): the workers read newline-aligned morsels.
+    let line_count = 17 * 1024 * 1024 / ELB_OK.len() + 1;
+    let mut input = String::with_capacity(line_count * (ELB_OK.len() + 8));
+    for row in 0..line_count {
+        input.push_str(&ELB_OK.replace(" 7 12 ", &format!(" {} {} ", row % 13, row)));
+    }
+    let good = input.clone().into_bytes();
+    for sql in [
+        "select sum(sent_bytes * 2) as n, count(*) as c, max(received_bytes + sent_bytes) as m from it",
+        "select received_bytes, count(*) as c, sum(sent_bytes + 1) as n from it group by received_bytes order by received_bytes asc",
+        "select sent_bytes + 1 as n, upper(elbname) as name from it order by n desc limit 5",
+        "select t.sent_bytes * 2 as n from it as t where t.sent_bytes > 100 and t.received_bytes = 12",
+        "select distinct received_bytes + 1 as n from it order by n asc",
+    ] {
+        assert_fixed_row_parity("elb", &good, sql);
+    }
+    // A bad token late in the file, and an expression error (overflow) before or after it:
+    // the error of the first failing row in input order is the one raised, after the rows
+    // before it, and a prefix LIMIT that is satisfied earlier never sees either.
+    let bad_token = line_count * 3 / 4;
+    for overflow_at in [bad_token - 5000, bad_token + 5000] {
+        let mut lines: Vec<String> = input.lines().map(str::to_string).collect();
+        lines[bad_token] = lines[bad_token].replace(" 0.5 ", " half ");
+        lines[overflow_at] = ELB_OK.trim_end().replace(" 7 12 ", &format!(" 1 {} ", i64::MAX));
+        let mut bad = lines.join("\n").into_bytes();
+        bad.push(b'\n');
+        for sql in [
+            "select t.sent_bytes + 1 as n from it as t where t.received_bytes = 1",
+            "select sum(sent_bytes + 1) as n from it",
+            "select received_bytes, max(sent_bytes + 1) as n from it group by received_bytes",
+            "select t.sent_bytes + 1 as n from it as t where t.received_bytes = 1 limit 5",
+            "select sent_bytes + 1 as n from it limit 5",
+            "select sent_bytes + 1 as n from it order by n desc limit 5",
+        ] {
+            assert_fixed_row_parity("elb", &bad, sql);
+        }
+        // Over a filter the source keeps the lenient scan (see the next test): the bad token
+        // is NULL, and only the overflow fails, after the rows before it.
+        let sql = "select sent_bytes + 1 as n from it where received_bytes = 1";
+        let plain = values(run_bytes(
+            &bad,
+            "select sent_bytes from it where received_bytes = 1 and sent_bytes < 9000000000000000000",
+            1,
+            false,
+            "elb",
+        ));
+        let expected: String = plain
+            .iter()
+            .map(|row| row["sent_bytes"].as_i64().unwrap())
+            .take_while(|&sent| (sent as usize) < overflow_at)
+            .map(|sent| format!("{{\"n\":{}}}\n", sent + 1))
+            .collect();
+        for threads in [1, 4] {
+            let actual = run_bytes(&bad, sql, threads, false, "elb");
+            assert!(!actual.status.success());
+            let error = String::from_utf8_lossy(&actual.stderr);
+            assert!(error.contains("exceeds the 64-bit integer range"), "{error}");
+            assert_eq!(String::from_utf8_lossy(&actual.stdout), expected, "threads={threads}");
+        }
+    }
+}
+
+#[test]
+fn fixed_format_projections_over_a_filter_keep_the_lenient_scan_and_see_every_column() {
+    // A computed projection over a filter never read the row reader's records: the filter
+    // ran on the lenient batch scan, and the projection on its rows. It still does — quotes
+    // stripped, a bad token NULL, blank lines skipped — and now sees the columns the filter
+    // does not read as well (they were absent, so every expression over them was NULL).
+    let input = format!(
+        "{ELB_OK}\n{}{}",
+        ELB_OK.replace(" 7 12 ", " 7 bad "),
+        ELB_OK.replace(" 200 200 ", " 404 404 ")
+    );
+    for threads in [1, 4] {
+        for (sql, expected) in [
+            (
+                "select upper(user_agent) as agent, sent_bytes + 1 as n, received_bytes * 2 as r from it where elb_status_code = '200'",
+                vec![
+                    json!({"agent":"MOZILLA/5.0 (X11) AGENT","n":13,"r":14}),
+                    json!({"agent":"MOZILLA/5.0 (X11) AGENT","n":null,"r":14}),
+                ],
+            ),
+            (
+                "select lower(ssl_protocol) as tls, elb_status_code from it where user_agent = 'Mozilla/5.0 (X11) Agent' and sent_bytes > 0",
+                vec![
+                    json!({"tls":"tlsv1.2","elb_status_code":"200"}),
+                    json!({"tls":"tlsv1.2","elb_status_code":"404"}),
+                ],
+            ),
+            (
+                "select elb_status_code, sum(sent_bytes * 2) as n, count(*) as c from it where received_bytes = 7 group by elb_status_code order by elb_status_code asc",
+                vec![
+                    json!({"elb_status_code":"200","n":24,"c":2}),
+                    json!({"elb_status_code":"404","n":24,"c":1}),
+                ],
+            ),
+        ] {
+            let plan = explain_format(sql, "elb");
+            assert!(plan.contains("Execution pipeline: batch"), "{sql}: {plan}");
+            let rows = values(run_bytes(input.as_bytes(), sql, threads, false, "elb"));
+            assert_eq!(rows, expected, "threads={threads}: {sql}");
+        }
+        // A join under a computed projection ran on rows, each side read by the row reader:
+        // the line with the bad token fails it, and without that line the strings are quoted.
+        let sql = "select a.sent_bytes + b.sent_bytes as n, upper(a.user_agent) as agent from it as a join it as b on a.elb_status_code = b.elb_status_code where a.elb_status_code = '404'";
+        assert!(explain_format(sql, "elb").contains("Execution pipeline: batch"));
+        let failed = run_bytes(input.as_bytes(), sql, threads, false, "elb");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
+        let clean = format!("{ELB_OK}{}", ELB_OK.replace(" 200 200 ", " 404 404 "));
+        let rows = values(run_bytes(clean.as_bytes(), sql, threads, false, "elb"));
+        assert_eq!(rows, vec![json!({"n":24,"agent":"\"MOZILLA/5.0 (X11) AGENT\""})]);
+    }
+}
+
+#[test]
+fn fixed_format_plain_projections_keep_the_lenient_scan() {
+    // Queries that ran on the batch pipeline before keep their answers: quotes stripped,
+    // unparseable tokens NULL, blank lines skipped.
+    let input = format!("{ELB_OK}\n{}", ELB_OK.replace(" 7 12 ", " 7 bad "));
+    for threads in [1, 4] {
+        let rows = values(run_bytes(
+            input.as_bytes(),
+            "select sent_bytes, user_agent from it",
+            threads,
+            false,
+            "elb",
+        ));
+        assert_eq!(
+            rows,
+            vec![
+                json!({"sent_bytes":12,"user_agent":"Mozilla/5.0 (X11) Agent"}),
+                json!({"sent_bytes":null,"user_agent":"Mozilla/5.0 (X11) Agent"}),
+            ]
         );
+        let rows = values(run_bytes(
+            input.as_bytes(),
+            "select time_bucket(\"5m\", timestamp) as t, count(*) as c from it group by t",
+            threads,
+            false,
+            "elb",
+        ));
+        // The blank line is not a record, and the line with the bad token still is.
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["c"], json!(2));
+        let rows = values(run_bytes(
+            input.as_bytes(),
+            "select count(*) as c from it",
+            threads,
+            false,
+            "elb",
+        ));
+        assert_eq!(rows, vec![json!({"c":2})]);
     }
 }
 

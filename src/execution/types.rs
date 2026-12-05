@@ -799,6 +799,19 @@ pub(crate) struct BatchOptions<'a> {
     pub(crate) json_fields: Option<&'a JsonProjection>,
     pub(crate) scoped_projections: Option<&'a crate::execution::field_analysis::ScopedProjections>,
     pub(crate) memory: &'a crate::execution::memory::MemoryTracker,
+    /// The reader of the fixed-format sources at and below the node whose children are being
+    /// built ([`Node::fixed_scan_below`]).
+    pub(crate) fixed_scan: crate::execution::batch_scan::FixedScanMode,
+}
+
+impl BatchOptions<'_> {
+    /// The options for building the children of `node`, given those of its parent.
+    pub(crate) fn below(self, node: &Node, variables: &Variables) -> Self {
+        Self {
+            fixed_scan: node.fixed_scan_below(self.fixed_scan, self.json_fields.is_some(), variables),
+            ..self
+        }
+    }
 }
 
 /// `ORDER BY … LIMIT k` runs per-task bounded heaps only up to this `k`. Each in-flight task
@@ -836,6 +849,19 @@ impl Node {
         projected_json: bool,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
         variables: &Variables,
+    ) -> Result<(), BatchFallback> {
+        self.batch_support_with(projected_json, scoped, variables, true)
+    }
+
+    /// `batch_support`, or with `fixed_projections` off the rule it had while computed
+    /// projections over fixed-format sources still ran on the row pipeline; that rule decides
+    /// which reader a fixed-format source keeps ([`Node::fixed_scan_below`]).
+    fn batch_support_with(
+        &self,
+        projected_json: bool,
+        scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        variables: &Variables,
+        fixed_projections: bool,
     ) -> Result<(), BatchFallback> {
         match self {
             Node::DataSource(data_source, bindings) => {
@@ -880,7 +906,9 @@ impl Node {
                 }
                 Ok(())
             }
-            Node::Filter(source, _) | Node::Distinct(source) => source.batch_support(projected_json, scoped, variables),
+            Node::Filter(source, _) | Node::Distinct(source) => {
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+            }
             Node::Limit(_, source) => {
                 if source.prefix_requires_row_scan() {
                     return Err(BatchFallback {
@@ -888,7 +916,7 @@ impl Node {
                         reason: "prefix LIMIT keeps expression evaluation and JSON parsing demand-driven".into(),
                     });
                 }
-                source.batch_support(projected_json, scoped, variables)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
             }
             Node::OrderBy(keys, _, source) => {
                 if keys.iter().any(|path| {
@@ -899,7 +927,7 @@ impl Node {
                         reason: "nested sort keys require row path evaluation".into(),
                     });
                 }
-                source.batch_support(projected_json, scoped, variables)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
             }
             Node::Map(named_list, source) => {
                 let is_simple = crate::execution::pipeline::planner::is_simple_projection(named_list, scoped);
@@ -909,11 +937,10 @@ impl Node {
                         reason: "unsupported projection expression (subquery or wildcard scope)".to_string(),
                     });
                 }
-                if !is_simple && !source.has_batch_expression_source() {
+                if !fixed_projections && !is_simple && !source.reads_only_jsonl() {
                     return Err(BatchFallback {
                         node: "Map",
-                        reason: "general batch expressions require JSONL input; fixed-format row values are preserved"
-                            .into(),
+                        reason: "computed projections over fixed formats ran on rows".into(),
                     });
                 }
                 if named_list.iter().any(|named| matches!(named, Named::Star))
@@ -924,13 +951,15 @@ impl Node {
                         reason: "bare SELECT * avoids a column-to-row round trip".to_string(),
                     });
                 }
-                source.batch_support(projected_json, scoped, variables)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
             }
             Node::GroupBy(keys, _, source) => {
                 if let Some(params) = Self::detect_time_bucket_groupby(keys, source, variables) {
-                    params.map_source.batch_support(projected_json, scoped, variables)
+                    params
+                        .map_source
+                        .batch_support_with(projected_json, scoped, variables, fixed_projections)
                 } else {
-                    source.batch_support(projected_json, scoped, variables)
+                    source.batch_support_with(projected_json, scoped, variables, fixed_projections)
                 }
             }
             Node::CrossJoin(..) => Err(BatchFallback {
@@ -963,18 +992,23 @@ impl Node {
                         reason: "unsupported join residual predicate".to_string(),
                     });
                 }
-                left.batch_support(projected_json, scoped, variables)?;
-                right.batch_support(projected_json, scoped, variables)
+                left.batch_support_with(projected_json, scoped, variables, fixed_projections)?;
+                right.batch_support_with(projected_json, scoped, variables, fixed_projections)
             }
             Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
                 // Each branch of a set operation is an independent query with its own
                 // required JSON / scoped projections.
                 let left_proj = left.required_json_projection(variables);
                 let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
-                left.batch_support(left_proj.is_some(), left_scoped.as_ref(), variables)?;
+                left.batch_support_with(left_proj.is_some(), left_scoped.as_ref(), variables, fixed_projections)?;
                 let right_proj = right.required_json_projection(variables);
                 let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
-                right.batch_support(right_proj.is_some(), right_scoped.as_ref(), variables)
+                right.batch_support_with(
+                    right_proj.is_some(),
+                    right_scoped.as_ref(),
+                    variables,
+                    fixed_projections,
+                )
             }
         }
     }
@@ -996,25 +1030,52 @@ impl Node {
         }
     }
 
-    pub(crate) fn has_batch_expression_source(&self) -> bool {
-        // Fixed-format row and batch readers still differ for quoted strings
-        // and invalid numeric tokens. Expanding a Map onto those scans would
-        // change existing values or turn parse errors into NULLs. Keep the new
-        // general kernels on strict JSONL; dedicated existing operators remain.
+    /// Whether every source below this node is JSONL, whose batch scan has the row reader's
+    /// values and errors.
+    fn reads_only_jsonl(&self) -> bool {
         match self {
             Node::HashJoin { left, right, .. }
             | Node::Union(left, right)
             | Node::Intersect(left, right, _)
-            | Node::Except(left, right, _) => left.has_batch_expression_source() && right.has_batch_expression_source(),
+            | Node::Except(left, right, _) => left.reads_only_jsonl() && right.reads_only_jsonl(),
             Node::Filter(source, _)
             | Node::Map(_, source)
             | Node::Limit(_, source)
             | Node::Distinct(source)
             | Node::OrderBy(_, _, source)
-            | Node::GroupBy(_, _, source) => source.has_batch_expression_source(),
+            | Node::GroupBy(_, _, source) => source.reads_only_jsonl(),
             _ => self
                 .find_datasource_format()
                 .is_some_and(|(format, _)| format == "jsonl"),
+        }
+    }
+
+    /// The reader of the fixed-format sources (ELB, ALB, S3, Squid) at and below this node,
+    /// given the one of its parent (`RowCompatible` above the root).
+    ///
+    /// The lenient batch scan and the row reader disagree: the scan strips the quotes of a
+    /// string, turns a token that does not parse into NULL, skips blank lines and looks only
+    /// at the fields the query reads; the row reader keeps the quotes, fails on such a token
+    /// in any field, and returns a record of NULLs for a blank line. Which of the two a
+    /// source had was decided by where batch execution began: a plan with a computed
+    /// projection over a fixed-format source ran on rows from the root down to the first
+    /// subtree that could run in batches without one (lenient from there on), and a source
+    /// reached on rows was read by the row reader. Now that such projections run in batches,
+    /// every source keeps the reader it had: this is that descent.
+    pub(crate) fn fixed_scan_below(
+        &self,
+        parent: crate::execution::batch_scan::FixedScanMode,
+        projected_json: bool,
+        variables: &Variables,
+    ) -> crate::execution::batch_scan::FixedScanMode {
+        use crate::execution::batch_scan::FixedScanMode;
+        if parent == FixedScanMode::Lenient || matches!(self, Node::DataSource(..)) {
+            return parent;
+        }
+        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        match self.batch_support_with(projected_json, scoped.as_ref(), variables, false) {
+            Ok(()) => FixedScanMode::Lenient,
+            Err(_) => FixedScanMode::RowCompatible,
         }
     }
 
@@ -1409,6 +1470,12 @@ impl Node {
         None
     }
 
+    /// Whether grouping `source` by `keys` is the time-bucket grouping of a fixed-format
+    /// timestamp, which `BatchStreamingGroupByOperator` computes over the source's lenient scan.
+    pub(crate) fn is_time_bucket_groupby(keys: &[PathExpr], source: &Node, variables: &Variables) -> bool {
+        Self::detect_time_bucket_groupby(keys, source, variables).is_some()
+    }
+
     /// Check if the source exposes a known timestamp type for bucket projection.
     fn supports_time_bucket_source(node: &Node) -> bool {
         match node {
@@ -1444,6 +1511,8 @@ impl Node {
                 json_fields,
                 scoped_projections,
                 memory,
+                // Above the root nothing ran in batches.
+                fixed_scan: crate::execution::batch_scan::FixedScanMode::RowCompatible,
             },
         )
     }
@@ -1451,6 +1520,8 @@ impl Node {
     /// Like `try_get_batch` but with an optional row limit hint.
     /// When a LIMIT is known, it's propagated to parallel scan operators
     /// so they can stop scanning early once enough rows have been found.
+    ///
+    /// `options` are those of this node's parent (see [`BatchOptions::below`]).
     pub(crate) fn try_get_batch_limited(
         &self,
         variables: &Variables,
@@ -1464,7 +1535,12 @@ impl Node {
             json_fields,
             scoped_projections,
             memory,
+            ..
         } = options;
+        // Builders that take this node itself get the parent's options; its children get its own.
+        let parent_options = options;
+        let options = options.below(self, variables);
+        let fixed_scan = options.fixed_scan;
         match self {
             Node::DataSource(data_source, bindings) => {
                 let single_alias: Option<(String, bool)> = match bindings.as_slice() {
@@ -1480,7 +1556,7 @@ impl Node {
                     registry,
                     required_fields,
                     row_limit,
-                    options,
+                    parent_options,
                 ) {
                     return Some(stream);
                 }
@@ -1532,7 +1608,8 @@ impl Node {
                         match crate::execution::datasource::open_path(path) {
                             Ok(file) => {
                                 let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
-                                let scan = BatchScanOperator::new(reader, schema, fields, vec![], None);
+                                let scan =
+                                    BatchScanOperator::new(reader, schema, fields, vec![], None).with_mode(fixed_scan);
                                 Some(Ok(wrap_scope(Box::new(scan))))
                             }
                             Err(_) => Some(Err(CreateStreamError::Io)),
@@ -1611,6 +1688,7 @@ impl Node {
                                     json_fields: shard_json.as_ref(),
                                     scoped_projections: None,
                                     memory: &memory,
+                                    fixed_scan,
                                 },
                             )
                             .unwrap_or_else(|| {
@@ -1633,7 +1711,7 @@ impl Node {
                     registry,
                     required_fields,
                     row_limit,
-                    options,
+                    parent_options,
                 ) {
                     return Some(stream);
                 }
@@ -1667,7 +1745,8 @@ impl Node {
                                             all_fields,
                                             filter_fields,
                                             Some((*formula.clone(), variables.clone(), registry.clone())),
-                                        );
+                                        )
+                                        .with_mode(fixed_scan);
                                         return Some(Ok(Box::new(scan) as Box<dyn BatchStream>));
                                     }
                                     Err(_) => return Some(Err(CreateStreamError::Io)),
@@ -1713,9 +1792,7 @@ impl Node {
                 if !is_simple && !BatchExpressionOperator::supports(named_list) {
                     return None;
                 }
-                if !is_simple && !source.has_batch_expression_source() {
-                    return None;
-                }
+
                 // SELECT * over a bare DataSource gains nothing from batch —
                 // columnar parse + BatchToRowAdapter is pure overhead.
                 if named_list.iter().any(|n| matches!(n, Named::Star)) && matches!(**source, Node::DataSource(..)) {
@@ -1727,7 +1804,7 @@ impl Node {
                     registry,
                     required_fields,
                     row_limit,
-                    options,
+                    parent_options,
                 ) {
                     return Some(stream);
                 }
@@ -1785,7 +1862,11 @@ impl Node {
                 // Scan-time aggregation pushdown: for ungrouped single-aggregate
                 // queries (e.g. SELECT COUNT(*) FROM t WHERE ...), push the
                 // aggregation into the scan operator to avoid constructing columns.
-                if keys.is_empty() && aggregates.len() == 1 {
+                // The counting scan evaluates no projection and checks no field: it stays with
+                // plans whose projection is a plain column list, the ones it had.
+                let computed = matches!(&**source, Node::Map(named_list, _)
+                    if !crate::execution::pipeline::planner::is_simple_projection(named_list, scoped_projections));
+                if keys.is_empty() && aggregates.len() == 1 && !computed {
                     if let Some(scan_agg) = Self::detect_scan_aggregation(&aggregates[0]) {
                         if let Some(scan_result) = Self::try_build_scan_with_aggregation(
                             source,
@@ -1937,7 +2018,7 @@ impl Node {
                     registry,
                     required_fields,
                     row_limit,
-                    options,
+                    parent_options,
                 ) {
                     return Some(stream);
                 }
@@ -2003,6 +2084,7 @@ impl Node {
                         json_fields: left_json.as_ref(),
                         scoped_projections: left_scoped.as_ref(),
                         memory,
+                        fixed_scan,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2026,6 +2108,7 @@ impl Node {
                                 json_fields: right_json.as_ref(),
                                 scoped_projections: right_scoped.as_ref(),
                                 memory: &right_memory,
+                                fixed_scan,
                             },
                         )
                         .unwrap_or_else(|| {
@@ -2063,6 +2146,7 @@ impl Node {
                         json_fields: right_json.as_ref(),
                         scoped_projections: right_scoped.as_ref(),
                         memory,
+                        fixed_scan,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2084,6 +2168,7 @@ impl Node {
                         json_fields: left_json.as_ref(),
                         scoped_projections: left_scoped.as_ref(),
                         memory,
+                        fixed_scan,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2118,6 +2203,7 @@ impl Node {
                         json_fields: right_json.as_ref(),
                         scoped_projections: right_scoped.as_ref(),
                         memory,
+                        fixed_scan,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2139,6 +2225,7 @@ impl Node {
                         json_fields: left_json.as_ref(),
                         scoped_projections: left_scoped.as_ref(),
                         memory,
+                        fixed_scan,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -4128,6 +4215,7 @@ mod tests {
                     json_fields: Some(&fields),
                     scoped_projections: None,
                     memory: &memory,
+                    fixed_scan: Default::default(),
                 }
             )
             .is_some(),
@@ -4148,6 +4236,7 @@ mod tests {
                         json_fields: Some(&fields),
                         scoped_projections: None,
                         memory,
+                        fixed_scan: Default::default(),
                     }
                 )
                 .is_none(),
@@ -4209,7 +4298,8 @@ mod tests {
                     threads: 4,
                     json_fields: Some(&JsonProjection::default()),
                     scoped_projections: None,
-                    memory: &crate::execution::memory::MemoryTracker::default()
+                    memory: &crate::execution::memory::MemoryTracker::default(),
+                    fixed_scan: Default::default(),
                 },
             )
             .is_none(),
@@ -4495,6 +4585,7 @@ mod tests {
                         json_fields: Some(&fields),
                         scoped_projections: None,
                         memory,
+                        fixed_scan: Default::default(),
                     },
                 )
                 .unwrap()
@@ -4555,6 +4646,7 @@ mod tests {
             json_fields: Some(&fields),
             scoped_projections: None,
             memory: &memory,
+            fixed_scan: Default::default(),
         };
         let eligible = Node::Map(named.clone(), source.clone());
         assert!(Node::try_build_parallel_distinct(&eligible, &Variables::new(), &registry, &[], options(4)).is_some());
@@ -4590,6 +4682,7 @@ mod tests {
             json_fields: Some(&fields),
             scoped_projections: None,
             memory: &memory,
+            fixed_scan: Default::default(),
         };
         let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
         let keys = vec![path("g"), path("x")];

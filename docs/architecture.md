@@ -113,7 +113,17 @@ after logical planning:
 operators. Unsupported parents can still consume a batch child through
 `BatchToRowAdapter`.
 
-Fixed-format files support typed batch scans. JSONL batching requires a known set
+Fixed-format files support typed batch scans, with two readers of a line
+(`FixedScanMode` in `batch_scan.rs`). The lenient one strips the quotes of a string,
+turns a token that does not parse into NULL, skips blank lines and looks only at the
+fields the query reads. The row-compatible one is the row reader exactly: every line
+is a record, strings keep their quotes, and a token the row reader rejects in any
+field of the line ends the scan with `Reader Error` after the rows before it.
+Computed projections over fixed formats run in batches on either; which one a source
+gets is the reader it had while such projections still ran on rows
+(`Node::fixed_scan_below`): row-compatible where the row pipeline reached the source
+itself, lenient below the first subtree that could run in batches without the
+projection (a filter, a plain projection). JSONL batching requires a known set
 of required root fields, which can be empty for `count(*)`. Required object paths
 prune unreferenced nested siblings while preserving full consumed-line validation.
 Whole-object references override narrower masks; array/index/wildcard and scoped

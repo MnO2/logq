@@ -7,7 +7,7 @@
 
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType};
-use crate::execution::batch_scan::BatchScanOperator;
+use crate::execution::batch_scan::{BatchScanOperator, FixedScanMode};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -333,6 +333,7 @@ pub(crate) enum PipelineSource {
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
         pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+        mode: FixedScanMode,
     },
     JsonFiles {
         paths: Arc<Vec<PathBuf>>,
@@ -436,16 +437,20 @@ impl PipelineSource {
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
+                mode,
             } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
-                Box::new(BatchScanOperator::new(
-                    Box::new(reader),
-                    schema.clone(),
-                    projected_fields.clone(),
-                    filter_fields.clone(),
-                    pushed_predicate.clone(),
-                ))
+                Box::new(
+                    BatchScanOperator::new(
+                        Box::new(reader),
+                        schema.clone(),
+                        projected_fields.clone(),
+                        filter_fields.clone(),
+                        pushed_predicate.clone(),
+                    )
+                    .with_mode(*mode),
+                )
             }
             PipelineSource::JsonFiles { paths, projection } => Box::new(JsonFileScan {
                 path: paths[morsel_id].clone(),

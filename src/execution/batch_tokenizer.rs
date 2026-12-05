@@ -127,6 +127,44 @@ pub(crate) fn tokenize_line_into(line: &[u8], fields: &mut Vec<(usize, usize)>) 
     }
 }
 
+/// Tokenize a line exactly as the row reader's `LogTokenizer` does, up to `max_fields`
+/// tokens: quoted, apostrophe-quoted and bracketed tokens keep their delimiters, and a plain
+/// token ends at a space, tab, CR, LF, quote, apostrophe or either bracket. A plain token
+/// that starts at `]` is empty and does not advance, so every later token of the line is
+/// empty as well; `max_fields` bounds that, as the reader's field count does.
+pub(crate) fn tokenize_line_row_compatible_into(line: &[u8], max_fields: usize, fields: &mut Vec<(usize, usize)>) {
+    fields.clear();
+    let mut pos = 0;
+    let len = line.len();
+    while fields.len() < max_fields {
+        while pos < len && line[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let start = pos;
+        let closing = match line[pos] {
+            b'"' => Some(b'"'),
+            b'\'' => Some(b'\''),
+            b'[' => Some(b']'),
+            _ => None,
+        };
+        match closing {
+            Some(closing) => {
+                pos += 1;
+                pos = memchr::memchr(closing, &line[pos..]).map_or(len, |offset| pos + offset + 1);
+            }
+            None => {
+                while pos < len && !matches!(line[pos], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'[' | b']') {
+                    pos += 1;
+                }
+            }
+        }
+        fields.push((start, pos));
+    }
+}
+
 /// Tokenize a batch of lines, returning field byte ranges for each line.
 #[cfg(test)]
 pub(crate) fn tokenize_batch_lines(lines: &[Vec<u8>]) -> Vec<Vec<(usize, usize)>> {
@@ -185,6 +223,33 @@ mod tests {
         let fields = tokenize_line(line);
         assert_eq!(fields.len(), 1);
         assert_eq!(&line[fields[0].0..fields[0].1], b"'single quoted'");
+    }
+
+    /// Every line over an alphabet of the bytes the tokenizers treat specially, up to six
+    /// bytes long, splits into the same tokens as the row reader's tokenizer.
+    #[test]
+    fn row_compatible_tokens_equal_the_row_tokenizer_on_all_short_lines() {
+        let alphabet = b"a \t\r\n\x0c\"'[]";
+        let mut scratch = Vec::new();
+        let mut line = Vec::new();
+        for len in 0..=6u32 {
+            for mut code in 0..alphabet.len().pow(len) {
+                line.clear();
+                for _ in 0..len {
+                    line.push(alphabet[code % alphabet.len()]);
+                    code /= alphabet.len();
+                }
+                let text = std::str::from_utf8(&line).unwrap();
+                for max_fields in [0, 1, 3, 10] {
+                    let expected: Vec<&str> = crate::execution::datasource::row_tokens(text)
+                        .take(max_fields)
+                        .collect();
+                    tokenize_line_row_compatible_into(&line, max_fields, &mut scratch);
+                    let actual: Vec<&str> = scratch.iter().map(|&(start, end)| &text[start..end]).collect();
+                    assert_eq!(actual, expected, "{text:?}, max_fields={max_fields}");
+                }
+            }
+        }
     }
 
     #[test]

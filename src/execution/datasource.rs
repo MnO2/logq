@@ -196,6 +196,12 @@ impl<'a> Iterator for LogTokenizer<'a> {
     }
 }
 
+/// The row reader's tokens of one line, for tests of the batch tokenizer that mirrors it.
+#[cfg(test)]
+pub(crate) fn row_tokens(line: &str) -> impl Iterator<Item = &str> {
+    LogTokenizer::new(line)
+}
+
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub enum DataType {
     DateTime,
