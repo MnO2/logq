@@ -29,6 +29,14 @@ impl MemoryTracker {
         self.state.as_ref().map(|state| state.lock().unwrap().limit)
     }
 
+    /// Bytes the budget still has room for; `None` without a budget.
+    pub(crate) fn available(&self) -> Option<usize> {
+        self.state.as_ref().map(|state| {
+            let state = state.lock().unwrap();
+            state.limit.saturating_sub(state.used)
+        })
+    }
+
     pub(crate) fn add(&self, bytes: usize) -> StreamResult<()> {
         let Some(state) = &self.state else {
             return Ok(());

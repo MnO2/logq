@@ -22,6 +22,7 @@ use crate::execution::prefix_sort::{
     TYPE_TAG_HTTP_REQUEST, TYPE_TAG_INT, TYPE_TAG_OBJECT, TYPE_TAG_STRING, compare_value_with_str, compare_values,
     number_prefix_key,
 };
+use crate::execution::sort_spill::{encode_value, put_len, put_string};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::simd::selection::SelectionVector;
@@ -101,7 +102,7 @@ impl KeyStats {
                         }
                         Value::DateTime(_) => self.seen |= SEEN_DATETIME,
                         Value::Host(_) | Value::HttpRequest(_) => {
-                            // Compared by their text; the prefix is never trusted (see `encode_value`).
+                            // Compared by their text; the prefix is never trusted (see `value_key`).
                             self.seen |= SEEN_OTHER | SEEN_STRING;
                             self.max_len = self.max_len.max(MAX_STRING_WORDS * 8);
                         }
@@ -277,7 +278,7 @@ fn column_string_payload(bytes: &[u8], words: usize, exact: &mut bool) -> [u64; 
     }
 }
 
-fn encode_value(value: &Value, key: &KeyLayout, exact: &mut bool) -> (u8, [u64; MAX_STRING_WORDS]) {
+fn value_key(value: &Value, key: &KeyLayout, exact: &mut bool) -> (u8, [u64; MAX_STRING_WORDS]) {
     match value {
         Value::Null | Value::Missing => (TAG_NULLISH, [0; MAX_STRING_WORDS]),
         Value::Boolean(value) => (TYPE_TAG_BOOL, one(*value as u64)),
@@ -415,7 +416,7 @@ fn encode_column<const N: usize>(entries: &mut [[u64; N]], column: &TypedColumn,
                 if !missing.is_set(row) || !null.is_set(row) {
                     put(entry, key, TAG_NULLISH, &NULLISH);
                 } else {
-                    let (tag, payload) = encode_value(&data[row], key, &mut exact);
+                    let (tag, payload) = value_key(&data[row], key, &mut exact);
                     put(entry, key, tag, &payload);
                 }
             }
@@ -487,6 +488,42 @@ impl RowStore {
         self.rows == 0
     }
 
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The first `rows` rows of a dense batch, and the rest if any.
+    pub(crate) fn split(batch: ColumnBatch, rows: usize) -> (ColumnBatch, Option<ColumnBatch>) {
+        if rows >= batch.len {
+            return (batch, None);
+        }
+        let part = |range: std::ops::Range<usize>| {
+            let indices: Vec<u32> = range.map(|row| row as u32).collect();
+            ColumnBatch {
+                columns: batch.columns.iter().map(|column| column.gather(&indices)).collect(),
+                names: batch.names.clone(),
+                selection: SelectionVector::All,
+                len: indices.len(),
+            }
+        };
+        (part(0..rows), Some(part(rows..batch.len)))
+    }
+
+    /// Appends the row at `position` to `out` as a spilled `Vec<Value>` row
+    /// (`SpillRow for Vec<Value>`), without building the values of typed cells.
+    pub(crate) fn encode_row(&self, position: u64, out: &mut Vec<u8>) {
+        let (batch, row) = unpack_position(position);
+        let columns = &self.batches[batch].columns;
+        put_len(out, columns.len());
+        for column in columns {
+            match column.value_ref(row) {
+                ColumnValueRef::Utf8(text) => put_string(out, &text),
+                ColumnValueRef::Owned(value) => encode_value(&value, out),
+                ColumnValueRef::Borrowed(value) => encode_value(value, out),
+            }
+        }
+    }
+
     /// Drops inactive rows so that positions index retained rows only.
     pub(crate) fn compact(batch: ColumnBatch) -> ColumnBatch {
         let SelectionVector::Bitmap(bitmap) = &batch.selection else {
@@ -520,11 +557,11 @@ impl RowStore {
         (plan_layout(&self.keys, &self.stats).words + 1) * std::mem::size_of::<u64>()
     }
 
-    /// Retains a dense batch (see [`RowStore::compact`]).
-    pub(crate) fn push(&mut self, batch: ColumnBatch) {
+    /// Retains a dense batch (see [`RowStore::compact`]) and returns its estimated bytes.
+    pub(crate) fn push(&mut self, batch: ColumnBatch) -> usize {
         debug_assert!(matches!(batch.selection, SelectionVector::All));
         if batch.len == 0 {
-            return;
+            return 0;
         }
         for (key, stats) in self.keys.iter().zip(&mut self.stats) {
             if let Some(column) = key.column {
@@ -534,9 +571,11 @@ impl RowStore {
         for (kind, column) in self.kinds.iter_mut().zip(&batch.columns) {
             *kind |= column_kind(column);
         }
+        let bytes = estimate_batch(&batch);
         self.rows += batch.len;
-        self.batch_bytes = self.batch_bytes.saturating_add(estimate_batch(&batch));
+        self.batch_bytes = self.batch_bytes.saturating_add(bytes);
         self.batches.push(batch);
+        bytes
     }
 
     /// Positions of all retained rows in `ORDER BY` order, ties in arrival order.
@@ -1106,7 +1145,7 @@ mod tests {
                     len,
                 }));
             }
-            assert_eq!(store.rows, rows.len());
+            assert_eq!(store.rows(), rows.len());
 
             let mut expected = rows.clone();
             expected.sort_by(|left, right| compare_rows(left, right, &keys));

@@ -39,13 +39,20 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 
 /// Run a query; `table` is the source after `it:jsonl=`, or `None` for stdin.
 fn logq(table: Option<&str>, stdin: Option<&Path>, sql: &str, args: &[&str]) -> Output {
+    logq_with_env(table, stdin, sql, args, &[])
+}
+
+fn logq_with_env(table: Option<&str>, stdin: Option<&Path>, sql: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
     let source = table.unwrap_or("stdin");
     let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
     command
         .args(["query", "--output", "ndjson", "--table"])
         .arg(format!("it:jsonl={source}"))
         .args(args)
-        .arg(sql);
+        .arg(sql)
+        .env_remove("LOGQ_SORT_RUN_ROWS")
+        .env_remove("LOGQ_SORT_FAN_IN")
+        .envs(env.iter().copied());
     match stdin {
         Some(path) => command.stdin(Stdio::from(std::fs::File::open(path).unwrap())),
         None => command.stdin(Stdio::null()),
@@ -340,4 +347,161 @@ fn full_sort_orders_mixed_values_exactly() {
         "row pipeline",
     ));
     assert_eq!(row, ascending, "the row pipeline agrees");
+}
+
+fn assert_rows_eq(actual: &[String], reference: &[String], context: &str) {
+    assert_eq!(actual.len(), reference.len(), "{context}");
+    if let Some(position) = actual.iter().zip(reference).position(|(a, b)| a != b) {
+        panic!(
+            "{context} differs from the reference at row {position}:\n  actual   {}\n  expected {}",
+            actual[position], reference[position]
+        );
+    }
+}
+
+/// A budget far below the retained rows no longer fails the sort: sorted runs go to a
+/// temporary file and are merged, with the answer of the in-memory sort, on the batch
+/// pipeline at every thread count and layout and on the row pipeline.
+#[test]
+fn full_sort_spills_under_a_memory_budget_and_returns_the_same_rows() {
+    let lines = sort_table();
+    let layouts = layouts(&lines, 5);
+    let plain = layouts.plain.display().to_string();
+    let compressed = layouts.compressed.display().to_string();
+
+    for sql in [
+        "select id, s, t, pad from it order by s asc, t desc",
+        "select id, n, f, t, pad from it order by n desc, f asc",
+        "select id, t, m, pad from it where k >= 2 order by t asc, m desc",
+    ] {
+        let reference = rows(&logq(None, Some(&layouts.plain), sql, &[]), sql);
+        assert!(reference.len() > 50_000, "{sql} sorts most of the table");
+        // Explicit thread counts: the scan above the sort charges the batches its workers
+        // hold ready to the same budget, a few per worker.
+        for (name, table, threads) in [
+            ("plain", plain.as_str(), "1"),
+            ("plain", plain.as_str(), "4"),
+            ("gzip", compressed.as_str(), "4"),
+            ("shards", layouts.shards.as_str(), "1"),
+            ("shards", layouts.shards.as_str(), "4"),
+        ] {
+            let actual = rows(
+                &logq(Some(table), None, sql, &["--threads", threads, "--max-memory", "8MiB"]),
+                &format!("{sql} ({name}, {threads} threads, 8MiB)"),
+            );
+            assert_rows_eq(
+                &actual,
+                &reference,
+                &format!("{sql}: {name} --threads {threads} under 8MiB"),
+            );
+        }
+        let row = rows(
+            &logq(None, Some(&layouts.plain), sql, &["--max-memory", "8MiB"]),
+            &format!("{sql} (row pipeline, 8MiB)"),
+        );
+        assert_rows_eq(&row, &reference, &format!("{sql}: row pipeline under 8MiB"));
+    }
+
+    // A budget that cannot hold even a two-way merge still fails, on every pipeline alike.
+    let sql = "select id, s, t, pad from it order by s asc";
+    for (table, stdin, threads) in [
+        (Some(plain.as_str()), None, "1"),
+        (Some(plain.as_str()), None, "4"),
+        (None, Some(layouts.plain.as_path()), "1"),
+    ] {
+        let output = logq(table, stdin, sql, &["--threads", threads, "--max-memory", "8KiB"]);
+        assert!(!output.status.success(), "{sql}: an 8KiB budget must fail");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("query exceeded memory budget (--max-memory)"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// The test hook cuts a run every few rows whatever the budget, and caps the merge fan-in so
+/// that runs are merged in several passes: every query of the main test returns the same rows.
+#[test]
+fn forced_runs_and_merge_passes_return_the_stable_sort() {
+    let lines = sort_table();
+    let layouts = layouts(&lines, 5);
+    let plain = layouts.plain.display().to_string();
+
+    for sql in FULL_SORT_QUERIES {
+        let reference = rows(&logq(None, Some(&layouts.plain), sql, &[]), sql);
+        for (run_rows, fan_in) in [("50000", "2"), ("7001", "3")] {
+            let env = [("LOGQ_SORT_RUN_ROWS", run_rows), ("LOGQ_SORT_FAN_IN", fan_in)];
+            for threads in ["1", "4"] {
+                let actual = rows(
+                    &logq_with_env(Some(&plain), None, sql, &["--threads", threads], &env),
+                    &format!("{sql} (runs of {run_rows}, fan-in {fan_in}, {threads} threads)"),
+                );
+                assert_rows_eq(
+                    &actual,
+                    &reference,
+                    &format!("{sql}: runs of {run_rows} rows, fan-in {fan_in}, --threads {threads}"),
+                );
+            }
+            let row = rows(
+                &logq_with_env(None, Some(&layouts.plain), sql, &[], &env),
+                &format!("{sql} (row pipeline, runs of {run_rows}, fan-in {fan_in})"),
+            );
+            assert_rows_eq(
+                &row,
+                &reference,
+                &format!("{sql}: row pipeline, runs of {run_rows} rows, fan-in {fan_in}"),
+            );
+        }
+    }
+}
+
+/// Runs of one to three rows over the small mixed table: every value kind crosses the run
+/// file, and ties are spread over many runs.
+#[test]
+fn tiny_runs_keep_every_value_kind_and_tie_order() {
+    let table = [
+        r#"{"id":0,"v":"b","w":{"a":[1,{"b":null}],"z":-0.0}}"#,
+        r#"{"id":1,"v":9007199254740993,"w":[1.5,"x",true,null]}"#,
+        r#"{"id":2,"v":null,"w":"line\nbreak"}"#,
+        r#"{"id":3,"v":9007199254740992.0}"#,
+        r#"{"id":4,"v":true,"w":-0.0}"#,
+        r#"{"id":5}"#,
+        r#"{"id":6,"v":9007199254740992,"w":1e300}"#,
+        r#"{"id":7,"v":"a\u0000","w":"\u0000"}"#,
+        r#"{"id":8,"v":-0.0,"w":0.1}"#,
+        r#"{"id":9,"v":"a","w":""}"#,
+        r#"{"id":10,"v":0,"w":-9223372036854775808}"#,
+        r#"{"id":11,"v":[1],"w":[]}"#,
+        r#"{"id":12,"v":{"x":1},"w":{}}"#,
+        r#"{"id":13,"v":false,"w":"β"}"#,
+        r#"{"id":14,"v":9223372036854775807,"w":4.9e-324}"#,
+        r#"{"id":15,"v":9.223372036854775808e18,"w":null}"#,
+        r#"{"id":16,"v":0.0,"w":1}"#,
+        r#"{"id":17,"v":[0],"w":1.0}"#,
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("table.jsonl");
+    std::fs::write(&plain, table.join("\n") + "\n").unwrap();
+    let path = plain.display().to_string();
+
+    for sql in [
+        "select id, v, w from it order by v asc",
+        "select id, v, w from it order by v desc",
+        "select id, w, v from it order by w asc, v desc",
+    ] {
+        let reference = rows(&logq(Some(&path), None, sql, &["--threads", "1"]), sql);
+        assert_eq!(reference.len(), table.len());
+        for run_rows in ["1", "2", "3", "5"] {
+            for fan_in in ["2", "64"] {
+                let env = [("LOGQ_SORT_RUN_ROWS", run_rows), ("LOGQ_SORT_FAN_IN", fan_in)];
+                let batch = rows(&logq_with_env(Some(&path), None, sql, &["--threads", "1"], &env), sql);
+                assert_eq!(batch, reference, "{sql}: batch, runs of {run_rows}, fan-in {fan_in}");
+                let row = rows(&logq_with_env(None, Some(&plain), sql, &[], &env), sql);
+                assert_eq!(
+                    row, reference,
+                    "{sql}: row pipeline, runs of {run_rows}, fan-in {fan_in}"
+                );
+            }
+        }
+    }
 }

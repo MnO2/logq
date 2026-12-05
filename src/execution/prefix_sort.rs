@@ -148,7 +148,12 @@ pub(crate) fn compare_value_with_str(value: &Value, text: &str) -> std::cmp::Ord
     }
 }
 
-fn compare_records(a: &Record, b: &Record, sort_keys: &[PathExpr], orderings: &[Ordering]) -> std::cmp::Ordering {
+pub(crate) fn compare_records(
+    a: &Record,
+    b: &Record,
+    sort_keys: &[PathExpr],
+    orderings: &[Ordering],
+) -> std::cmp::Ordering {
     for (idx, key) in sort_keys.iter().enumerate() {
         let a_owned;
         let b_owned;

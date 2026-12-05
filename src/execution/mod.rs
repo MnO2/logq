@@ -30,5 +30,6 @@ pub(crate) mod parallel;
 pub(crate) mod pipeline;
 pub mod prefix_sort;
 pub(crate) mod regex_format;
+pub(crate) mod sort_spill;
 pub mod stream;
 pub mod types;

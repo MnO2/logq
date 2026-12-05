@@ -2373,20 +2373,14 @@ impl Node {
                 Ok(Box::new(stream))
             }
             Node::OrderBy(column_names, orderings, source) => {
-                let mut record_stream =
+                let record_stream =
                     source.get_with_context(variables.clone(), registry, threads, memory.clone(), required_roots)?;
-                let mut records = Vec::new();
-
-                while let Some(record) = record_stream.next()? {
-                    memory.add(crate::execution::memory::estimate_record(&record))?;
-                    records.push(record);
-                }
-
-                let encoder = super::prefix_sort::PrefixSortEncoder::default();
-                let sorted = encoder.sort(records, column_names, orderings);
-
-                let stream = InMemoryStream::new(sorted);
-                Ok(Box::new(stream))
+                Ok(super::sort_spill::sort_records(
+                    record_stream,
+                    column_names,
+                    orderings,
+                    &memory,
+                )?)
             }
             Node::Distinct(source) => {
                 let record_stream =

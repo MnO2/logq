@@ -1,14 +1,17 @@
 //! Batch ORDER BY. Without LIMIT it retains the input batches as columns, sorts normalized key
-//! entries in parallel and gathers sorted batches on demand (`columnar_sort`); with LIMIT it
-//! keeps a bounded top-N and materializes only accepted rows (`try_push_lazy`).
+//! entries in parallel and gathers sorted batches on demand (`columnar_sort`); when the retained
+//! rows outgrow `--max-memory` it spills sorted runs and merges them (`sort_spill`). With LIMIT
+//! it keeps a bounded top-N and materializes only accepted rows (`try_push_lazy`).
 
 use crate::common::types::Value;
 use crate::execution::batch::*;
 use crate::execution::columnar_sort::{RowStore, SortKey};
+use crate::execution::json_batch_scan::typed_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
-use crate::execution::prefix_sort::BoundedTopN;
+use crate::execution::prefix_sort::{BoundedTopN, compare_values};
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpilledRuns};
 use crate::execution::stream::Record;
-use crate::execution::types::{Ordering, StreamResult};
+use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -31,8 +34,12 @@ pub(crate) struct BatchOrderByOperator {
     /// Output of the bounded top-N.
     result_batches: Vec<ColumnBatch>,
     emit_idx: usize,
-    /// Output of the full sort.
+    /// Output of the full sort held in memory.
     sorted: Option<SortedRows>,
+    /// Output of the full sort that spilled: the merge of its runs.
+    merged: Option<RunMerge<Vec<Value>>>,
+    /// `None` reads the test hook from the environment when a full sort starts.
+    spill_hook: Option<SpillHook>,
     limit: Option<usize>,
     threads: usize,
     memory: MemoryReservation,
@@ -73,6 +80,8 @@ impl BatchOrderByOperator {
             result_batches: Vec::new(),
             emit_idx: 0,
             sorted: None,
+            merged: None,
+            spill_hook: None,
             limit,
             threads: 1,
             memory: MemoryReservation::default(),
@@ -89,6 +98,12 @@ impl BatchOrderByOperator {
     /// Threads the full sort may use for key encoding and sorting.
     pub(crate) fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_spill_hook(mut self, hook: SpillHook) -> Self {
+        self.spill_hook = Some(hook);
         self
     }
 
@@ -113,21 +128,134 @@ impl BatchOrderByOperator {
             return self.consume_top_n(limit);
         }
 
-        let mut store = RowStore::new(self.sort_keys(), self.schema.names.len());
+        let keys = self.sort_keys();
+        let columns = self.schema.names.len();
+        let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
+        let mut store = RowStore::new(keys.clone(), columns);
+        let mut runs: Option<SpilledRuns> = None;
         let track_memory = self.memory.is_enabled();
+        let tracker = self.memory.tracker();
+        let limit = tracker.limit().unwrap_or(usize::MAX);
+        let mut largest_batch = 0;
         while let Some(batch) = self.child.next_batch()? {
-            store.push(RowStore::compact(batch));
-            if track_memory {
+            if columns == 0 {
+                continue;
+            }
+            let mut pending = Some(RowStore::compact(batch));
+            while let Some(batch) = pending.take() {
+                let batch = match hook.run_rows {
+                    Some(limit) => {
+                        let (head, tail) = RowStore::split(batch, limit.saturating_sub(store.rows()).max(1));
+                        pending = tail;
+                        head
+                    }
+                    None => batch,
+                };
+                largest_batch = largest_batch.max(store.push(batch));
                 // The retained columns plus the sort's entry and order words for their rows.
-                self.memory.resize(store.retained_bytes())?;
+                let over_budget = track_memory
+                    && match self.memory.resize(store.retained_bytes()) {
+                        Ok(()) => {
+                            // The input above shares the budget: a parallel scan charges the
+                            // batches its workers hold ready, a few per thread, and fails when
+                            // it cannot. Spill while that much room is left rather than fill
+                            // the budget and starve it.
+                            let headroom = (limit / 2).min(largest_batch.saturating_mul(4 * self.threads));
+                            store.retained_bytes() >= headroom
+                                && tracker.available().is_some_and(|available| available < headroom)
+                        }
+                        Err(StreamError::MemoryBudgetExceeded) => true,
+                        Err(error) => return Err(error),
+                    };
+                if over_budget || hook.run_rows.is_some_and(|limit| store.rows() >= limit) {
+                    // The rows no longer fit: they leave as one sorted run and collection
+                    // starts over. The batch that crossed the budget goes with them.
+                    self.spill(&mut store, &mut runs, hook)?;
+                    store = RowStore::new(keys.clone(), columns);
+                    self.memory.resize(0)?;
+                }
             }
         }
-        if store.is_empty() || self.schema.names.is_empty() {
+        let Some(runs) = runs else {
+            if !store.is_empty() {
+                let order = store.sorted_order(self.threads);
+                self.sorted = Some(SortedRows { store, order, next: 0 });
+            }
+            return Ok(());
+        };
+
+        let mut runs = Some(runs);
+        self.spill(&mut store, &mut runs, hook)?;
+        drop(store);
+        self.memory.resize(0)?;
+        let compare = move |left: &Vec<Value>, right: &Vec<Value>| {
+            for key in &keys {
+                let Some(column) = key.column else { continue };
+                let order = compare_values(&left[column], &right[column]);
+                let order = if key.descending { order.reverse() } else { order };
+                if order.is_ne() {
+                    return order;
+                }
+            }
+            std::cmp::Ordering::Equal
+        };
+        self.merged = Some(
+            runs.take()
+                .expect("runs were spilled")
+                .into_merge(&self.memory.tracker(), Box::new(compare))?,
+        );
+        Ok(())
+    }
+
+    /// Writes the retained rows as one sorted run.
+    fn spill(&self, store: &mut RowStore, runs: &mut Option<SpilledRuns>, hook: SpillHook) -> StreamResult<()> {
+        if store.is_empty() {
             return Ok(());
         }
         let order = store.sorted_order(self.threads);
-        self.sorted = Some(SortedRows { store, order, next: 0 });
-        Ok(())
+        let runs = match runs {
+            Some(runs) => runs,
+            None => runs.insert(SpilledRuns::create(hook)?),
+        };
+        let mut writer = runs.begin_run();
+        for &position in &order {
+            store.encode_row(position, writer.row());
+            writer.end_row()?;
+        }
+        writer.finish()
+    }
+
+    /// The next batch of merged rows; a column of one scalar type is rebuilt typed.
+    fn next_merged(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        let merge = self.merged.as_mut().expect("a spilled sort is being emitted");
+        let mut columns: Vec<Vec<Value>> = self
+            .schema
+            .names
+            .iter()
+            .map(|_| Vec::with_capacity(BATCH_SIZE))
+            .collect();
+        let mut len = 0;
+        while len < BATCH_SIZE {
+            let Some(row) = merge.next()? else { break };
+            if row.len() != columns.len() {
+                return Err(StreamError::General(
+                    "temporary sort file: a row has the wrong number of columns".to_string(),
+                ));
+            }
+            for (column, value) in columns.iter_mut().zip(row) {
+                column.push(value);
+            }
+            len += 1;
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ColumnBatch {
+            columns: columns.into_iter().map(typed_column).collect(),
+            names: self.schema.names.clone(),
+            selection: SelectionVector::All,
+            len,
+        }))
     }
 
     fn consume_top_n(&mut self, limit: usize) -> StreamResult<()> {
@@ -277,6 +405,9 @@ impl BatchStream for BatchOrderByOperator {
         if !self.consumed {
             self.consumed = true;
             self.consume_and_sort()?;
+        }
+        if self.merged.is_some() {
+            return self.next_merged();
         }
         if let Some(sorted) = &mut self.sorted {
             if sorted.next == sorted.order.len() {
@@ -467,6 +598,150 @@ mod tests {
             drop(other);
             assert_eq!(tracker.used(), 0);
         }
+    }
+
+    /// Batches of `(key, ordinal)` rows whose keys repeat, so ties cross batch and run borders.
+    struct Batches {
+        batches: std::collections::VecDeque<ColumnBatch>,
+        schema: BatchSchema,
+    }
+
+    impl BatchStream for Batches {
+        fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+            Ok(self.batches.pop_front())
+        }
+        fn schema(&self) -> &BatchSchema {
+            &self.schema
+        }
+        fn close(&self) {}
+    }
+
+    fn keyed_source(rows: usize, per_batch: usize, payload: usize) -> (Box<dyn BatchStream>, Vec<(Value, i64)>) {
+        let key = |row: usize| match row % 7 {
+            0 => Value::Null,
+            1 => Value::Missing,
+            2 => Value::Float(OrderedFloat((row % 3) as f64)),
+            3 => Value::String(format!("{}{}", "p".repeat(payload), row % 4).into()),
+            _ => Value::Int((row % 5) as i64),
+        };
+        let all: Vec<(Value, i64)> = (0..rows).map(|row| (key(row), row as i64)).collect();
+        let names = vec!["k".to_string(), "id".to_string()];
+        let batches = all
+            .chunks(per_batch)
+            .map(|chunk| ColumnBatch {
+                columns: vec![
+                    TypedColumn::Mixed {
+                        data: chunk.iter().map(|(key, _)| key.clone()).collect(),
+                        null: Bitmap::all_set(chunk.len()),
+                        missing: Bitmap::all_set(chunk.len()),
+                    },
+                    TypedColumn::Int64 {
+                        data: PaddedVec::from_vec(chunk.iter().map(|(_, id)| *id).collect()),
+                        null: Bitmap::all_set(chunk.len()),
+                        missing: Bitmap::all_set(chunk.len()),
+                    },
+                ],
+                names: names.clone(),
+                selection: SelectionVector::All,
+                len: chunk.len(),
+            })
+            .collect();
+        let schema = BatchSchema {
+            names,
+            types: vec![ColumnType::Mixed, ColumnType::Int64],
+        };
+        (Box::new(Batches { batches, schema }), all)
+    }
+
+    fn drain_ids(op: &mut BatchOrderByOperator) -> StreamResult<Vec<i64>> {
+        let mut ids = Vec::new();
+        while let Some(batch) = op.next_batch()? {
+            assert!(batch.len <= BATCH_SIZE);
+            for row in 0..batch.len {
+                let Value::Int(id) = BatchToRowAdapter::extract_value(&batch.columns[1], row) else {
+                    panic!("the ordinal column holds integers")
+                };
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn order_by_k(source: Box<dyn BatchStream>, ordering: Ordering) -> BatchOrderByOperator {
+        BatchOrderByOperator::new(
+            source,
+            vec![PathExpr::new(vec![PathSegment::AttrName("k".into())])],
+            vec![ordering],
+        )
+    }
+
+    /// Spilling a run every few rows and merging — with one merge or with the extra passes a
+    /// small fan-in needs — returns exactly the in-memory stable sort.
+    #[test]
+    fn spilled_runs_merge_to_the_in_memory_stable_sort() {
+        for ordering in [Ordering::Asc, Ordering::Desc] {
+            let (source, rows) = keyed_source(5000, 700, 2);
+            let mut expected: Vec<&(Value, i64)> = rows.iter().collect();
+            expected.sort_by(|left, right| {
+                let order = compare_values(&left.0, &right.0);
+                if ordering == Ordering::Desc {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+            let expected: Vec<i64> = expected.into_iter().map(|(_, id)| *id).collect();
+            assert_eq!(drain_ids(&mut order_by_k(source, ordering)).unwrap(), expected);
+
+            for (run_rows, fan_in) in [(1, None), (3, Some(2)), (64, Some(3)), (999, None), (10_000, None)] {
+                let (source, _) = keyed_source(5000, 700, 2);
+                let mut op = order_by_k(source, ordering).with_spill_hook(SpillHook {
+                    run_rows: Some(run_rows),
+                    fan_in,
+                });
+                assert_eq!(
+                    drain_ids(&mut op).unwrap(),
+                    expected,
+                    "runs of {run_rows} rows, fan-in {fan_in:?}"
+                );
+                assert_eq!(op.merged.is_some(), run_rows < 5000);
+            }
+        }
+    }
+
+    /// A budget far below the retained rows spills instead of failing, charges only the merge
+    /// buffers while emitting, and releases everything when dropped.
+    #[test]
+    fn a_budget_below_the_input_spills_and_stays_within_the_tracker() {
+        use crate::execution::memory::MemoryTracker;
+        let (source, rows) = keyed_source(20_000, 1000, 40);
+        let mut expected: Vec<&(Value, i64)> = rows.iter().collect();
+        expected.sort_by(|left, right| compare_values(&left.0, &right.0));
+        let expected: Vec<i64> = expected.into_iter().map(|(_, id)| *id).collect();
+
+        let limit = 256 * 1024;
+        let tracker = MemoryTracker::new(Some(limit));
+        let mut op = order_by_k(source, Ordering::Asc).with_memory_tracker(tracker.clone());
+        let first = op.next_batch().unwrap().unwrap();
+        assert!(op.merged.is_some(), "the rows did not fit and were spilled");
+        assert!(tracker.used() > 0 && tracker.used() <= limit);
+        let mut ids: Vec<i64> = (0..first.len)
+            .map(|row| match BatchToRowAdapter::extract_value(&first.columns[1], row) {
+                Value::Int(id) => id,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        ids.extend(drain_ids(&mut op).unwrap());
+        assert_eq!(ids, expected);
+        drop(op);
+        assert_eq!(tracker.used(), 0);
+
+        // The same rows fit a generous budget and are sorted in memory.
+        let (source, _) = keyed_source(20_000, 1000, 40);
+        let tracker = MemoryTracker::new(Some(64 * 1024 * 1024));
+        let mut op = order_by_k(source, Ordering::Asc).with_memory_tracker(tracker.clone());
+        assert_eq!(drain_ids(&mut op).unwrap(), expected);
+        assert!(op.merged.is_none());
     }
 
     #[test]
