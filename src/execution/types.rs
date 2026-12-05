@@ -763,15 +763,28 @@ pub enum ExecutionPipeline {
 pub(crate) enum ExecutionStream {
     Rows(Box<dyn RecordStream>),
     Batches(Box<dyn BatchStream>),
+    /// The rows of a `SELECT *` as batches whose last column is each row's line; the record
+    /// is decoded from it where the row is written (`star_scan`).
+    StarLines(Box<dyn BatchStream>),
 }
 
 impl ExecutionStream {
-    fn into_rows(self) -> Box<dyn RecordStream> {
+    pub(crate) fn into_rows(self) -> Box<dyn RecordStream> {
         match self {
             Self::Rows(rows) => rows,
             Self::Batches(batches) => Box::new(BatchToRowAdapter::new(batches)),
+            Self::StarLines(batches) => Box::new(crate::execution::star_scan::StarRecordStream::new(batches)),
         }
     }
+}
+
+/// A `SELECT *` the batch pipeline can run with late materialization (`star_scan`).
+struct StarPlan<'a> {
+    /// The scan below the projection: the data source, or a filter over it.
+    source: &'a Node,
+    filter: Option<&'a Formula>,
+    order: Option<(&'a [PathExpr], &'a [Ordering])>,
+    limit: Option<usize>,
 }
 
 /// Normalize auto once at the query boundary; worker queues remain bounded.
@@ -812,7 +825,122 @@ impl Node {
         self.execution_pipeline_with_variables(&Variables::new())
     }
 
+    /// `SELECT * FROM <JSONL files> [WHERE p] [ORDER BY k, … [LIMIT n]]`, where the sort keys
+    /// are fields of the records. A LIMIT without ORDER BY is excluded (it must stay
+    /// demand-driven on the row reader), and so is LIMIT 0, which reads nothing.
+    fn star_plan(&self) -> Option<StarPlan<'_>> {
+        let (order, limit, map) = match self {
+            Node::Limit(count, inner) => match inner.as_ref() {
+                Node::OrderBy(keys, orderings, map) if *count > 0 => (
+                    Some((keys.as_slice(), orderings.as_slice())),
+                    Some(*count as usize),
+                    map.as_ref(),
+                ),
+                _ => return None,
+            },
+            Node::OrderBy(keys, orderings, map) => (Some((keys.as_slice(), orderings.as_slice())), None, map.as_ref()),
+            map @ Node::Map(..) => (None, None, map),
+            _ => return None,
+        };
+        let Node::Map(named, source) = map else {
+            return None;
+        };
+        if !matches!(named.as_slice(), [Named::Star]) {
+            return None;
+        }
+        let (filter, scan) = match source.as_ref() {
+            Node::Filter(scan, formula) => (Some(formula.as_ref()), scan.as_ref()),
+            scan => (None, scan),
+        };
+        let Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), bindings) = scan else {
+            return None;
+        };
+        if format != "jsonl" || !bindings.is_empty() {
+            return None;
+        }
+        if let Some((keys, _)) = order {
+            let single_name = |path: &PathExpr| matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
+            if !keys.iter().all(single_name) {
+                return None;
+            }
+        }
+        Some(StarPlan {
+            source: source.as_ref(),
+            filter,
+            order,
+            limit,
+        })
+    }
+
+    /// The scan of a star plan as an ordinary batch plan — the sort keys and the line column
+    /// projected from the filtered source — with the JSON projection it reads. `None` when the
+    /// batch pipeline does not support the filter.
+    fn star_scan(plan: &StarPlan<'_>, variables: &Variables) -> Option<(Node, JsonProjection)> {
+        use crate::execution::field_analysis::{LINE_COLUMN, star_scan_projection};
+        let keys = plan.order.map_or(&[][..], |(keys, _)| keys);
+        let projection = star_scan_projection(plan.filter, keys, variables)?;
+        let mut columns: Vec<&PathExpr> = Vec::new();
+        for key in keys {
+            // A name that is a query variable is not a field, and a repeated key is one column.
+            let is_field =
+                matches!(key.path_segments.as_slice(), [PathSegment::AttrName(name)] if !variables.contains_key(name));
+            if is_field && !columns.contains(&key) {
+                columns.push(key);
+            }
+        }
+        let line = PathExpr::new(vec![PathSegment::AttrName(LINE_COLUMN.to_string())]);
+        columns.push(&line);
+        let named = columns
+            .into_iter()
+            .map(|path| Named::Expression(Expression::Variable(path.clone()), None))
+            .collect();
+        let scan = Node::Map(named, Box::new(plan.source.clone()));
+        scan.batch_support(true, None, variables).ok()?;
+        Some((scan, projection))
+    }
+
+    /// Runs a star plan: scan, filter and sort in batches, records decoded at the output.
+    fn try_star_stream(
+        &self,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        threads: usize,
+        memory: &crate::execution::memory::MemoryTracker,
+    ) -> Option<CreateStreamResult<ExecutionStream>> {
+        let plan = self.star_plan()?;
+        let (scan, projection) = Self::star_scan(&plan, variables)?;
+        let stream = match scan.try_get_batch(variables, registry, &[], threads, Some(&projection), None, memory)? {
+            Ok(stream) => stream,
+            Err(error) => return Some(Err(error)),
+        };
+        let stream: Box<dyn BatchStream> = match (plan.order, plan.limit) {
+            (Some((keys, orderings)), Some(limit)) => Box::new(
+                crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
+                    stream,
+                    keys.to_vec(),
+                    orderings.to_vec(),
+                    limit,
+                )
+                .with_memory_tracker(memory.clone())
+                .with_threads(threads),
+            ),
+            (Some((keys, orderings)), None) => Box::new(
+                crate::execution::batch_orderby::BatchOrderByOperator::new(stream, keys.to_vec(), orderings.to_vec())
+                    .with_memory_tracker(memory.clone())
+                    .with_threads(threads),
+            ),
+            (None, _) => stream,
+        };
+        Some(Ok(ExecutionStream::StarLines(stream)))
+    }
+
     pub fn execution_pipeline_with_variables(&self, variables: &Variables) -> ExecutionPipeline {
+        if self
+            .star_plan()
+            .is_some_and(|plan| Self::star_scan(&plan, variables).is_some())
+        {
+            return ExecutionPipeline::Batch;
+        }
         if matches!(self, Node::DataSource(..)) {
             return ExecutionPipeline::Row(BatchFallback {
                 node: "DataSource",
@@ -2242,6 +2370,11 @@ impl Node {
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
             }
+        }
+        // `SELECT *` over JSONL files: filter and sort on the columns those read, and decode
+        // the full records only for the rows that are returned.
+        if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory) {
+            return stream;
         }
         // Try batch pipeline first for supported node patterns.
         // Skip for bare DataSource — the columnar round-trip (parse to columns →

@@ -4,6 +4,8 @@
 //!
 //! The bytes are those of the row writers: JSON through the same `JsonBatchRecord`
 //! serialization, CSV through the `csv` writer with the cell text of `Record::to_csv_record`.
+//! The batches of a `SELECT *` carry each row's line instead of its fields; their records are
+//! decoded here, on the formatting threads (`star_scan`).
 //! Batches are pulled on the calling thread a bounded number ahead of the one being written.
 //! When the stream fails, every batch it returned before the failure is still written, in
 //! order, before the error is reported — as when each batch is written before the next is
@@ -12,6 +14,8 @@
 use super::{AppError, AppResult, JsonBatchRecord, json_output_columns, render_runtime_error};
 use crate::common::types::Value;
 use crate::execution::batch::{BatchStream, ColumnBatch, ColumnValueRef};
+use crate::execution::star_scan;
+use crate::execution::types::StreamError;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -32,20 +36,34 @@ pub(super) enum BatchFormat {
     /// JSON objects separated by commas; the caller writes the brackets.
     JsonArray,
     Csv,
+    /// [`BatchFormat::Ndjson`] for the batches of a `SELECT *`: each row's record is decoded
+    /// from its line, the batch's last column, and written as the row writer writes it.
+    StarNdjson,
+    /// [`BatchFormat::JsonArray`] for the batches of a `SELECT *`.
+    StarJsonArray,
+}
+
+impl BatchFormat {
+    fn is_array(self) -> bool {
+        matches!(self, BatchFormat::JsonArray | BatchFormat::StarJsonArray)
+    }
 }
 
 /// A formatting failure, kept as the error type of the writer it came from.
 enum FormatError {
     Json(serde_json::Error),
     Csv(csv::Error),
+    /// A `SELECT *` row whose record could not be decoded from its line.
+    Stream(StreamError),
     Panicked,
 }
 
-impl From<FormatError> for AppError {
-    fn from(error: FormatError) -> Self {
-        match error {
+impl FormatError {
+    fn into_app(self, query: &str) -> AppError {
+        match self {
             FormatError::Json(error) => AppError::WriteJson(error),
             FormatError::Csv(error) => AppError::WriteCsv(error),
+            FormatError::Stream(error) => render_runtime_error(query, error),
             FormatError::Panicked => AppError::Runtime("an output formatting worker panicked".to_string()),
         }
     }
@@ -82,11 +100,29 @@ impl BatchFormat {
         if batch.len == 0 || !batch.selection.any_active(batch.len) {
             return Ok(());
         }
-        // A name used by several columns is written once, as its last column (`Record`).
-        let columns = json_output_columns(batch);
         match self {
+            BatchFormat::StarNdjson | BatchFormat::StarJsonArray => {
+                let mut decoder = star_scan::record_decoder();
+                let mut first = true;
+                for row in 0..batch.len {
+                    if !batch.selection.is_active(row, batch.len) {
+                        continue;
+                    }
+                    if self.is_array() && !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    let record = star_scan::decode_row(&mut decoder, batch, row).map_err(FormatError::Stream)?;
+                    super::write_json_record(&mut *out, &record).map_err(FormatError::Json)?;
+                    if !self.is_array() {
+                        out.push(b'\n');
+                    }
+                }
+            }
             BatchFormat::Ndjson | BatchFormat::JsonArray => {
-                let array = self == BatchFormat::JsonArray;
+                // A name used by several columns is written once, as its last column (`Record`).
+                let columns = json_output_columns(batch);
+                let array = self.is_array();
                 let mut first = true;
                 for row in 0..batch.len {
                     if !batch.selection.is_active(row, batch.len) {
@@ -108,6 +144,7 @@ impl BatchFormat {
                 }
             }
             BatchFormat::Csv => {
+                let columns = json_output_columns(batch);
                 let mut scratch = String::new();
                 let mut writer = csv::WriterBuilder::new()
                     .buffer_capacity(64 * 1024)
@@ -284,7 +321,7 @@ fn write_chunk<W: Write>(writer: &mut W, format: BatchFormat, chunk: &[u8], firs
     if chunk.is_empty() {
         return Ok(());
     }
-    if format == BatchFormat::JsonArray && !*first {
+    if format.is_array() && !*first {
         writer.write_all(b",")?;
     }
     *first = false;
@@ -316,7 +353,9 @@ pub(super) fn write_batches<W: Write>(
         match batches.next_batch() {
             Ok(Some(batch)) => {
                 buffer.clear();
-                format.format(&batch, &mut buffer)?;
+                format
+                    .format(&batch, &mut buffer)
+                    .map_err(|error| error.into_app(query))?;
                 write_chunk(writer, format, &buffer, &mut first)?;
                 inline += 1;
             }
@@ -340,7 +379,7 @@ pub(super) fn write_batches<W: Write>(
                 }
             }
             while let Some(result) = pool.take(false) {
-                let chunk = result?;
+                let chunk = result.map_err(|error| error.into_app(query))?;
                 write_chunk(writer, format, &chunk, &mut first)?;
                 pool.recycle(chunk);
             }
@@ -349,7 +388,10 @@ pub(super) fn write_batches<W: Write>(
         if pool.pending() == 0 {
             break;
         }
-        let chunk = pool.take(true).expect("a pending batch has a result")?;
+        let chunk = pool
+            .take(true)
+            .expect("a pending batch has a result")
+            .map_err(|error| error.into_app(query))?;
         write_chunk(writer, format, &chunk, &mut first)?;
         pool.recycle(chunk);
     }

@@ -28,6 +28,45 @@ pub(crate) struct JsonBatchScanOperator {
     failed: DeferredError,
     done: bool,
     dictionary: bool,
+    /// Keep every row's line in a last column (`JsonProjection::with_line`).
+    keep_lines: bool,
+}
+
+/// A batch that keeps lines ends early once they reach this many bytes, so that its string
+/// offsets stay far from `u32::MAX` and a batch of long lines stays bounded.
+const LINE_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// The lines of a batch's rows, as `read_line` frames them (line ending included).
+#[derive(Default)]
+struct Lines {
+    data: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+impl Lines {
+    fn push(&mut self, line: &[u8]) -> StreamResult<()> {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.data.extend_from_slice(line);
+        let end = u32::try_from(self.data.len())
+            .map_err(|_| StreamError::General("a line is too long for one batch (over 4 GiB)".to_string()))?;
+        self.offsets.push(end);
+        Ok(())
+    }
+
+    fn finish(mut self, len: usize) -> TypedColumn {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        debug_assert_eq!(self.offsets.len(), len + 1);
+        TypedColumn::Utf8 {
+            data: crate::simd::padded_vec::PaddedVec::from_vec(self.data),
+            offsets: crate::simd::padded_vec::PaddedVec::from_vec(self.offsets),
+            null: Bitmap::all_set(len),
+            missing: Bitmap::all_set(len),
+        }
+    }
 }
 
 impl JsonBatchScanOperator {
@@ -50,15 +89,22 @@ impl JsonBatchScanOperator {
         Self {
             reader,
             keys: KeyResolver::new(&names),
-            schema: BatchSchema {
-                types: vec![ColumnType::Mixed; names.len()],
-                names,
+            schema: {
+                // The line column is not a JSON field: it follows the decoded ones.
+                if projection.keeps_line() {
+                    names.push(crate::execution::field_analysis::LINE_COLUMN.to_string());
+                }
+                BatchSchema {
+                    types: vec![ColumnType::Mixed; names.len()],
+                    names,
+                }
             },
             field_projections,
             spill: Vec::new(),
             failed: DeferredError::default(),
             done: false,
             dictionary: false,
+            keep_lines: projection.keeps_line(),
         }
     }
 
@@ -97,6 +143,7 @@ fn scan_line(
     keys: &mut KeyResolver,
     columns: &mut [JsonColumnBuilder],
     projection: &[JsonFieldProjection],
+    mut lines: Option<&mut Lines>,
 ) -> StreamResult<Option<()>> {
     await_data(reader)?;
     let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
@@ -104,8 +151,13 @@ fn scan_line(
         return Ok(None);
     }
     if let Ok(consumed) = parse_projected_columns_window(window, keys, columns, Some(projection)) {
+        // The bytes the window scan took are the line `read_line` would frame here.
+        let kept = match lines.as_deref_mut() {
+            Some(lines) => lines.push(&window[..consumed]),
+            None => Ok(()),
+        };
         reader.consume(consumed);
-        return Ok(Some(()));
+        return kept.map(Some);
     }
     // The window scan refused the line: frame it as read_line would and let
     // the line parsers decide.
@@ -115,9 +167,13 @@ fn scan_line(
         let parsed = std::str::from_utf8(&window[..=end])
             .ok()
             .map(|line| parse_projected_columns_framed(line, keys, columns, Some(projection)).is_ok());
+        let kept = match (parsed, lines.as_deref_mut()) {
+            (Some(true), Some(lines)) => lines.push(&window[..=end]),
+            _ => Ok(()),
+        };
         reader.consume(end + 1);
         return match parsed {
-            Some(true) => Ok(Some(())),
+            Some(true) => kept.map(Some),
             _ => Err(StreamError::Reader),
         };
     }
@@ -153,7 +209,10 @@ fn scan_line(
         .ok()
         .map(|line| parse_projected_columns_framed(line, keys, columns, Some(projection)).is_ok());
     match parsed {
-        Some(true) => Ok(Some(())),
+        Some(true) => match lines {
+            Some(lines) => lines.push(spill).map(Some),
+            None => Ok(Some(())),
+        },
         _ => Err(StreamError::Reader),
     }
 }
@@ -164,15 +223,27 @@ impl BatchStream for JsonBatchScanOperator {
         if self.done {
             return Ok(None);
         }
-        let mut columns: Vec<_> = (0..self.schema.names.len()).map(|_| JsonColumnBuilder::new()).collect();
+        let mut columns: Vec<_> = (0..self.field_projections.len())
+            .map(|_| JsonColumnBuilder::new())
+            .collect();
+        let mut lines = self.keep_lines.then(Lines::default);
+        let dictionary = self.dictionary;
+        // The decoded columns, then the lines of the first `len` rows: a failed line has
+        // written nothing to `lines`.
+        let finish = |columns: Vec<JsonColumnBuilder>, lines: Option<Lines>, len: usize| -> Vec<TypedColumn> {
+            let mut finished: Vec<TypedColumn> = columns.into_iter().map(|column| column.finish(dictionary)).collect();
+            finished.extend(lines.map(|lines| lines.finish(len)));
+            finished
+        };
         let mut len = 0;
-        while len < BATCH_SIZE {
+        while len < BATCH_SIZE && lines.as_ref().is_none_or(|lines| lines.data.len() < LINE_BATCH_BYTES) {
             match scan_line(
                 &mut *self.reader,
                 &mut self.spill,
                 &mut self.keys,
                 &mut columns,
                 &self.field_projections,
+                lines.as_mut(),
             ) {
                 Ok(Some(())) => len += 1,
                 Ok(None) => {
@@ -192,10 +263,7 @@ impl BatchStream for JsonBatchScanOperator {
                         column.rollback_to(len);
                     }
                     let batch = ColumnBatch {
-                        columns: columns
-                            .into_iter()
-                            .map(|column| column.finish(self.dictionary))
-                            .collect(),
+                        columns: finish(columns, lines, len),
                         names: self.schema.names.clone(),
                         selection: SelectionVector::All,
                         len,
@@ -208,10 +276,7 @@ impl BatchStream for JsonBatchScanOperator {
             return Ok(None);
         }
         Ok(Some(ColumnBatch {
-            columns: columns
-                .into_iter()
-                .map(|column| column.finish(self.dictionary))
-                .collect(),
+            columns: finish(columns, lines, len),
             names: self.schema.names.clone(),
             selection: SelectionVector::All,
             len,
@@ -925,6 +990,73 @@ mod tests {
             let actual = collect_scan(scan, 2);
             assert_outcome_eq(&actual, &expected, &format!("long line, window {window}"));
         }
+    }
+
+    /// With `with_line`, the last column holds every accepted row's line exactly as
+    /// `read_line` frames it — for lines taken straight from the window, lines the window
+    /// scan refuses, and lines assembled across windows — and nothing for a failed line.
+    #[test]
+    fn kept_lines_are_the_lines_read_line_frames_on_every_framing_path() {
+        use crate::execution::field_analysis::LINE_COLUMN;
+        use std::io::BufRead as _;
+        let long = "é".repeat(3000);
+        let input = format!(
+            "{{\"a\":1,\"s\":\"x\"}}\n  {{ \"a\" : 2 }}  \r\n{{\"s\":\"{long}\",\"a\":3}}\n\
+             {{\"a\":4,\"u\":\"\\u00e9\",\"n\":1.50}}\n{{\"a\":5,\"a\":6}}\n{{\"a\":7}}"
+        )
+        .into_bytes();
+        let mut expected = Vec::new();
+        let mut reader = Cursor::new(input.clone());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            expected.push(line);
+        }
+        assert_eq!(expected.len(), 6);
+        for window in [1, 7, 64, 1024, 1 << 20] {
+            let mut scan = JsonBatchScanOperator::new_projected(
+                Box::new(WindowedReader::new(input.clone(), window)),
+                JsonProjection::from_roots(vec!["a".into()]).with_line(),
+            );
+            assert_eq!(scan.schema().names, ["a", LINE_COLUMN]);
+            let batch = scan.next_batch().unwrap().unwrap();
+            assert_eq!(batch.names, ["a", LINE_COLUMN]);
+            assert_eq!(batch.len, expected.len());
+            let lines: Vec<String> = (0..batch.len)
+                .map(|row| match BatchToRowAdapter::extract_value(&batch.columns[1], row) {
+                    Value::String(line) => line.to_string(),
+                    other => panic!("line column holds {other:?}"),
+                })
+                .collect();
+            assert_eq!(lines, expected, "window {window}");
+            let values: Vec<Value> = (0..batch.len)
+                .map(|row| BatchToRowAdapter::extract_value(&batch.columns[0], row))
+                .collect();
+            assert_eq!(values, [1, 2, 3, 4, 6, 7].map(Value::Int).to_vec(), "window {window}");
+            assert!(scan.next_batch().unwrap().is_none());
+        }
+
+        // A failed line keeps nothing: the complete lines before it are a batch of their own.
+        let input = b"{\"a\":1}\n{\"a\":2}\n{\"a\":\n{\"a\":4}\n".to_vec();
+        for window in [3, 1 << 20] {
+            let mut scan = JsonBatchScanOperator::new_projected(
+                Box::new(WindowedReader::new(input.clone(), window)),
+                JsonProjection::default().with_line(),
+            );
+            let batch = scan.next_batch().unwrap().unwrap();
+            assert_eq!((batch.len, batch.columns.len()), (2, 1));
+            assert_eq!(
+                BatchToRowAdapter::extract_value(&batch.columns[0], 1),
+                Value::String("{\"a\":2}\n".into())
+            );
+            assert!(scan.next_batch().is_err());
+        }
+
+        // Without `with_line` nothing changes.
+        let mut scan = scanner(b"{\"a\":1}\n".to_vec(), &["a"]);
+        assert_eq!(scan.next_batch().unwrap().unwrap().columns.len(), 1);
     }
 
     /// An I/O error surfaces as a scan error wherever it strikes: before any
