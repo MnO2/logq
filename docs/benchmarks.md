@@ -9,6 +9,11 @@ See [the 2026-09-05 implementation and measurements](performance/2026-09-05-resu
 for later results, thread controls and memory tradeoffs. Additional September 5
 reports cover [expanded workloads](performance/2026-09-05-expansion.md) and
 [operator/file-pipeline controls](performance/2026-09-05-next-milestones.md).
+Full `ORDER BY`, sorting under `--max-memory`, peak RSS of scans and large CSV/NDJSON
+output were measured on the 1 GB corpus on 2026-12-04, against the previous binary and
+DuckDB 2.0.1: see [the full-sort, spill and output report](performance/2026-12-04-full-sort-spill-output.md).
+The peak-RSS figures of 108–114 MiB "with default threads" quoted below predate it: the
+input is no longer memory-mapped.
 The first section below is the current measurement and the section after it is the
 previous measurement round; the remaining sections are the historical 0.2.0 development
 baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not

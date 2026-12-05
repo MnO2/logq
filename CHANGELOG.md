@@ -1,5 +1,39 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Columnar parallel full ORDER BY, spill to disk, windowed reads and parallel output (2026-12-04)
+
+Measurements, method and the review of the proposal that prompted this work:
+[`docs/performance/2026-12-04-full-sort-spill-output.md`](docs/performance/2026-12-04-full-sort-spill-output.md).
+1 GB JSONL, 4,680,190 rows, 12 workers, hyperfine medians with output discarded; answers
+byte-identical to the previous binary and in DuckDB's row order.
+
+### Changed
+
+- **A full `ORDER BY` no longer fails at `--max-memory`: it spills (`src/execution/sort_spill.rs`)**. When the rows retained for a sort without LIMIT outgrow the budget, they are written as a sorted run to an unnamed temporary file in the system temporary directory (`TMPDIR`), removed by the operating system however the query ends, and the result is the k-way merge of the runs — in several passes when the budget cannot buffer every run. Rows cross the file in a lossless encoding of `Value` (MISSING and NULL distinct, float bits, timestamp nanoseconds and offset, object key order). Both pipelines spill, so `SELECT *` and nested-key sorts are bounded too. Merge read buffers are charged to the query tracker; a budget too small for a two-way merge still fails with `MemoryBudgetExceeded`, and GROUP BY, DISTINCT, set operations and joins still stop at the budget. The 2-column sort that needed 468 MiB completes in 0.83 s under 64 MiB (109 MiB footprint) and in 0.81 s under 16 MiB (42 MiB).
+- **Plain files are read, never memory-mapped (`src/execution/pipeline/source.rs`)**. `FileRangeReader` reads each newline-aligned range with positional reads into one 264 KiB window per worker and finds its own line boundaries; `aligned_range` remains as its tested specification. A file that shrinks under a query ends its ranges early instead of faulting, and logq no longer has an `unsafe` mapping. `memmap2` moves to dev-dependencies (one diagnostic example); `tempfile` becomes a dependency.
+
+### Performance
+
+- **Columnar parallel full sort (`src/execution/columnar_sort.rs`, `batch_orderby.rs`)**: the batch `ORDER BY` without LIMIT kept one boxed `Value` per cell, sorted a permutation on one thread and scattered into a second set of vectors. It now retains the input batches as typed columns, sorts one fixed-width entry of `u64` words per row in parallel — per key an optional type-tag word and an exact `i64`/binary64 key or a big-endian string prefix sized to the column, then the row position, which makes the unstable sort stable — and compares through the columns only where a prefix cannot decide. Output batches are gathered ahead by worker threads in order (`src/execution/ordered_parallel.rs`). Sorting 4.68M rows by `latency DESC, request_id ASC` takes about 35 ms of the query.
+- **Batch-native parallel output (`src/app/batch_output.rs`)**: NDJSON, JSON and CSV are formatted a batch at a time into one buffer per batch; after 16 batches up to eight threads format while the calling thread pulls and writes in batch order. CSV no longer goes through `BatchToRowAdapter`. Rows returned before a stream error are still written before the error.
+- **Results**:
+
+  | Query | Format | Before | After | DuckDB 2.0.1 |
+  | --- | --- | ---: | ---: | ---: |
+  | Full ORDER BY, 2 columns | NDJSON / CSV | 1,484 / 2,479 ms | 229 / 232 ms | 328 / 324 ms |
+  | Full ORDER BY, 9 columns | NDJSON / CSV | 2,867 / 6,188 ms | 377 / 382 ms | 567 / 490 ms |
+  | 9 columns, no sort | NDJSON / CSV | 1,305 / 5,174 ms | 259 / 248 ms | 482 / 411 ms |
+  | `where status_code >= 500`, 4 columns | NDJSON / CSV | 189 / 711 ms | 132 / 139 ms | 207 / 203 ms |
+  | `count(*)`, group-by, top-10 | NDJSON | 104 / 124 / 148 ms | 99 / 118 / 142 ms | 146 / 174 / 180 ms |
+
+  Peak RSS of scans falls from 1,032 MiB (the mapped file) to 11–13 MiB (DuckDB: 270 MiB). The full sort's peak footprint falls from 928 MiB to 468 MiB on two columns and from 4,071 MiB to 1,534 MiB on nine (DuckDB: 972 and 2,680 MiB).
+
+### Verification
+
+- **External merge sort proved equal to the stable sort (`lean/Logq/Sort.lean`)**: `kWayMerge_eq_stableSort` (merging the stably sorted consecutive chunks of the input, least head first and lowest run index on ties, is the stable sort of the input), `kWayMerge_multiPass` and `kWayMerge_passes` (any number of intermediate passes over consecutive groups of runs), `externalSort_eq_stableSort` (with any correct, possibly unstable, run sorter over `(row, sequence)` entries) and `kWayMerge_heap_unique` (the heap's root is the row the model selects). `lean/Logq/Audit.lean` now checks **237** theorems (up from 225), standard axioms only.
+- **Forced-spill pipelines in the differential test (`tests/lean_differential.rs`)**: every query that sorts its whole output also runs on `row-spill`, `batch-spill` and `parallel-spill`, where the test hook `LOGQ_SORT_RUN_ROWS` cuts a run every one to three rows and `LOGQ_SORT_FAN_IN=2` forces several merge passes. 400 tables: 7,758 forced-spill runs, 0 divergences.
+- **`tests/orderby_execution.rs`**: full sorts against the stdin row pipeline on every layout and thread count; exact order of mixed values; budgets that spill and budgets that must still fail; forced runs and merge passes on both pipelines; every value kind through runs of one to five rows; and CSV, JSON and NDJSON bytes of large results against the row pipeline.
+
 ## Unreleased — Full `Int64 / Float64` numeric migration with synchronized Lean 4 proofs (2026-12-04)
 
 ### Breaking / Numeric Contract (`docs/proposals/numeric-migration.md`)

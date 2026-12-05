@@ -125,7 +125,7 @@ thread_local! {
 }
 
 /// Cancellable `BufRead` over the lines of one grid cell `[start, end)` of a file: the lines
-/// whose first byte lies in the cell, i.e. the bytes of [`aligned_range`]. The reader finds
+/// whose first byte lies in the cell, i.e. the bytes of `aligned_range`. The reader finds
 /// both boundaries itself while reading — it starts one byte before the cell to see whether a
 /// line begins exactly at `start`, and reads past `end` to the newline ending the last line.
 pub(crate) struct FileRangeReader {

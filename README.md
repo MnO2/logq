@@ -101,7 +101,7 @@ Gzip files are supported for every input format. logq recognizes gzip magic byte
 compressed file does not need a `.gz` suffix. Eligible JSONL aggregate queries can
 overlap gzip decoding with parallel parsing, and independent JSONL shards can be
 processed concurrently. Other compressed queries use a sequential decoder.
-Plain files can use mmap-based parallel scanning when eligible.
+Plain files of 16 MiB or more are scanned in parallel when eligible, through small per-thread read windows.
 Concatenated gzip members are read as one input, and corruption or truncation in
 any consumed member is reported as an error.
 Files ending in `.gz` are always treated as compressed. Stdin accepts decoded
@@ -123,8 +123,9 @@ logq query 'select * from it limit 20' \
 
 An unmatched glob is reported as an error that includes the original pattern.
 
-Use completed, immutable log files for queries. Parallel scans may memory-map
-plain files; replacing, modifying, or truncating a file during a query is unsupported.
+Use completed log files for queries: replacing, modifying, or truncating a file during a
+query gives unspecified rows. Files are read, never memory-mapped, so a file that shrinks
+ends the scan early rather than crashing it.
 
 ### Thread controls
 
@@ -448,13 +449,18 @@ logq query 'select request_id, count(*) from it group by request_id' \
 The ceiling covers sorting (including top-N candidates), grouping, deduplication, set operations,
 and materialized join inputs through one query-wide tracker. logq stops with
 `query exceeded memory budget (--max-memory)` when the combined conservative estimate crosses the
-limit. The budget works with both row and batch execution; it does not force all
+limit — except for `ORDER BY` without `LIMIT`, which spills: once its rows outgrow the budget it
+writes sorted runs to an unnamed temporary file in the system temporary directory (`TMPDIR`) and
+merges them, returning the same rows in the same order. The file needs about the size of the
+sorted rows, more when a small budget forces several merge passes, and disappears when the query
+ends. The budget works with both row and batch execution; it does not force all
 queries onto a sequential row path. A budgeted single-file gzip aggregate uses
 the sequential decoder rather than the extra decoded-chunk pipeline.
 
 This is a retained-execution-state estimate, not a hard operating-system allocation
-cap. Input buffers, resident mmap pages, output formatting, and allocator overhead
-can make RSS larger than the limit. There is no disk spill. Prefer `--output ndjson`
+cap. Input buffers, output formatting, and allocator overhead
+can make RSS larger than the limit. Only `ORDER BY` spills to disk; grouping, `DISTINCT`, set
+operations and joins stop at the limit. Prefer `--output ndjson`
 or `csv` for large results: the default table output buffers every displayed row
 outside this estimate. Omitting `--max-memory` leaves execution state unbounded.
 

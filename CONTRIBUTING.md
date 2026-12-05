@@ -34,8 +34,8 @@ docs/                   guides, performance reports, proposals, design history (
   the row, batch and parallel pipelines (see `tests/verified_semantics.rs` for the helper).
 * Keep the execution invariants in [CLAUDE.md](CLAUDE.md): NULL/MISSING, field presence,
   numeric types and output order are the same on every pipeline and thread setting; runtime
-  numbers are Int32/Float32; LIMIT stays demand-driven; input files are immutable while
-  mapped; `--max-memory` covers every materializing operator.
+  numbers are Int64/Float64; LIMIT stays demand-driven; input files do not change during
+  a query; `--max-memory` covers every materializing operator.
 * When a change touches semantics that the Lean model covers, update the model (each Lean
   definition names the Rust item it models; see section 9 of
   [docs/verification.md](docs/verification.md)) and run `./scripts/verify.sh`.

@@ -1770,23 +1770,26 @@ theorem strategies_agree
 
 end Prefix
 
-/-! ## External merge sort (spill-to-disk `ORDER BY`)
+/-! ## External merge sort (spill-to-disk `ORDER BY`, `src/execution/sort_spill.rs`)
 
-A full `ORDER BY` whose input exceeds the memory budget buffers consecutive input rows until the
-budget is hit, sorts the buffered *chunk* into a *run* and writes it to disk, and finally merges
-the runs k ways. The chunks are consecutive segments of the input, so `chunks.flatten` is the
+A full `ORDER BY` whose input exceeds the memory budget (`BatchOrderByOperator::consume_and_sort`
+on the batch pipeline, `sort_records` on the row pipeline) buffers consecutive input rows until
+the budget is hit, sorts the buffered *chunk* into a *run* and writes it to disk, and finally
+merges the runs k ways. The chunks are consecutive segments of the input, so `chunks.flatten` is the
 whole input and run `i` holds the rows of chunk `i`.
 
-* A run is produced by `sort_unstable_by` over `(row, sequence number)` entries under the total
-  order "compare the keys, then the sequence numbers" (`rankedCmp`); for any correct sorting
+* A run is produced by an unstable sort (`RowStore::sorted_order` in `columnar_sort.rs`, or
+  `PrefixSortEncoder::sort`) over `(row, sequence number)` entries under the total order
+  "compare the keys, then the sequence numbers" (`rankedCmp`); for any correct sorting
   algorithm (`SortSpec`) it is the stable sort of its chunk (`sortedRun_eq_stableSort`).
 * The merge repeatedly emits the least head among the non-empty runs, the lowest run index
-  winning ties, and advances that run (`selectMin`, `kWayMerge`). The Rust binary heap keyed by
-  `(head key, run index)` is abstracted by the list of runs: its entries are `runHeads`, and by
+  winning ties, and advances that run (`selectMin`, `kWayMerge`). The binary heap of `Merger`,
+  ordered by `(head row, run index)` (`Merger::before`), is abstracted by the list of runs: its entries are `runHeads`, and by
   `kWayMerge_heap_unique` the root of any correct min-heap is the entry `selectMin` returns.
 * With more runs than the merge fan-in, consecutive groups of runs are first merged into one
   longer run each, group order preserved, and the pass repeats until one final merge emits the
-  output (`kWayMerge_pass`, `kWayMerge_multiPass`, `MergePasses`).
+  output (the loop of `SpilledRuns::into_merge`; `kWayMerge_pass`, `kWayMerge_multiPass`,
+  `MergePasses`).
 
 `externalSort_eq_stableSort` and `externalSort_passes` conclude that the output is exactly the
 stable sort of the whole input. A run is modelled as the list of rows written and read back:

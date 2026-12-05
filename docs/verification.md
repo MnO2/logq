@@ -74,7 +74,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample) | `HashJoinTable`, `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution and multiset multiplicities | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
-| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort` |
+| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort, external k-way merge sort | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
@@ -91,7 +91,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 225 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 237 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -174,6 +174,19 @@ f64):
   timestamp, host and request tags — returns the stable sort, given sound slot encodings
   (`PrefixKey.Sound`; proved for numbers by `lexCmp_numericSlot`, and preserved by DESC byte
   inversion, `PrefixKey.Sound.desc`, `bytesCmp_complement`).
+* `map_fst_eq_stableSort` is also what the batch pipeline's full sort rests on: `RowStore`
+  sorts `(key words, row position)` entries with an unstable parallel sort, and any sorted
+  permutation of the position-tagged rows is the stable sort. Its key words follow the same
+  two hypotheses as the prefix sort — monotone, and compared through the columns wherever
+  equal words do not prove equal values.
+* `kWayMerge_eq_stableSort`: the external merge sort. Cutting the input into consecutive
+  chunks, sorting each stably, and merging the runs — least head first, lowest run index on
+  ties — is the stable sort of the whole input (`kWayMerge_eq_stableSort_of_sorted` for any
+  sorted runs). `kWayMerge_multiPass` and `kWayMerge_passes`: merging consecutive groups of
+  runs first, in any number of passes with any group sizes, gives the same result.
+  `externalSort_eq_stableSort`: the same with any correct, possibly unstable, run sorter over
+  `(row, sequence)` entries. `kWayMerge_heap_unique`: the `(head row, run index)` minimum is
+  unique, so the binary heap of `Merger` pops the row the list model selects.
 
 ### LIKE
 
@@ -263,7 +276,7 @@ lengths).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 225 headline theorems depends on anything other than Lean's three standard
+build if any of the 237 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -297,6 +310,11 @@ three pipelines:
 | row | piped through stdin | the row reader, `FilterStream`, row operators, `BoundedTopN`, `PrefixSortEncoder` |
 | batch | one file, `--threads 1` | typed batch scans, bitmap predicates, batch projection, grouping, sorting |
 | parallel | three shards, `--threads 4` | worker-local scans and partial aggregation merged in task order |
+| row-spill, batch-spill, parallel-spill | as above, for queries that sort their whole output | the external merge sort, forced: `LOGQ_SORT_RUN_ROWS` cuts a sorted run every one to three rows and `LOGQ_SORT_FAN_IN=2` makes the merge take several passes |
+
+`LOGQ_SORT_RUN_ROWS` and `LOGQ_SORT_FAN_IN` are a test hook read by the two full-sort
+operators, not a tuning interface: without them a sort spills only when it outgrows
+`--max-memory`, which a forty-row table never does.
 
 **Tables** have up to 40 rows over five fields with deliberately awkward values: small and
 boundary 64-bit integers (`2^31`, `2^53 - 1`, `2^53`, `2^53 + 1`, `i64::MIN`, `i64::MAX`),
@@ -342,7 +360,8 @@ even parallel `f64` partial-sum reassociation is verified with zero ULP toleranc
 **Depth**: `cargo test` runs 48 tables × 20 queries × 3 pipelines (12 general queries, 4
 DISTINCT queries over mostly plain columns — the shape the parallel pipeline groups in its
 scan workers — and 4 `ORDER BY … LIMIT` queries, which also run at two and eight threads);
-CI and `scripts/verify.sh` run 400 tables. Larger runs found no divergence: 600 tables with
+CI and `scripts/verify.sh` run 400 tables, which include 7,758 runs of full sorts on the
+forced-spill pipelines. Larger runs found no divergence: 600 tables with
 the DISTINCT queries (21,600 pipeline runs), 2,000 tables with the precedence-exercising
 generator (24,000 queries, 72,000 pipeline runs), and 2,000 tables with error kinds compared
 (40,000 queries, 136,000 pipeline runs).
@@ -533,6 +552,13 @@ deliberate or need a product decision:
   readers, gzip decoding.
 * **Resource behaviour**: the `--max-memory` accounting, worker queues, cancellation and
   thread interleavings (the parallel pipeline is tested, not proved).
+* **The sort's encodings and files**: the key words of `columnar_sort.rs` (only their two
+  hypotheses are modelled; a randomized test compares the store with `slice::sort_by` over
+  every column encoding), the run file's value codec (round-trip tests over every value
+  kind), when a run is cut, and I/O errors. The model's runs are lists of rows.
+* **Output formatting**: that the batch writers produce the bytes of the row writers, and the
+  ordered hand-over of formatted batches, are tested (`app.rs`, `tests/orderby_execution.rs`),
+  not proved.
 * **Float arithmetic values.** Orders, keys and conversions of floats are proved; the results
   of float `+ - * /` are trusted to be the correctly rounded IEEE-754 operations, which both Lean
   and Rust delegate to the hardware.
@@ -559,6 +585,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `HashJoinTable`, `BatchHashJoinOperator`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.join_push_left_filter_pure` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort`, `prefixKey64_exact_interior` |
+| `RowStore::sorted_order`, `BatchOrderByOperator::spill`, `sort_records`, `SpilledRuns::into_merge`, `Merger` | `Sort.sortedRun_eq_stableSort`, `Sort.kWayMerge`, `Sort.MergePasses`, `Sort.externalSort`, `Sort.selectMin` |
 | `encode_number`, `encode_value` | `IEEE.encodeNumber64`, `IEEE.numericSlot` |
 | `Bitmap`, `SelectionVector`, `kernels.rs` | `Bitmap.Bitmap`, `Bitmap.SelectionVector`, `Bitmap.filter*`, `Bitmap.sumI64Selected` |
 

@@ -32,9 +32,11 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
 | `src/execution/datasource.rs`, `regex_format.rs` | Readers, compression detection, built-in and custom formats |
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON projection, and per-alias scoped join projections |
-| `src/execution/parallel.rs`, `json_gzip.rs` | Mmap strategy selection, parallel framing COUNT, gzip aggregate pipeline |
+| `src/execution/parallel.rs`, `json_gzip.rs` | Parallel-input eligibility, parallel framing COUNT, gzip aggregate pipeline |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
 | `src/execution/prefix_sort.rs` | Sort-key encoding and bounded top-N heap |
+| `src/execution/columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
+| `src/app/batch_output.rs` | Batch-native NDJSON/JSON/CSV formatting, parallel for large results |
 | `src/functions/` | Registered scalar functions and shared function handles |
 | `src/simd/` | Typed kernels, bitmaps, selection vectors, padded storage |
 
@@ -162,9 +164,10 @@ to avoid converting rejected rows back into records. Supported expressions bind
 function handles for repeated evaluation. Typed kernels operate on contiguous
 numeric data and validity bitmaps; mixed values retain scalar semantics.
 
-JSON/NDJSON consume the selected batch stream directly, borrowing string and
-mixed-value cells instead of rebuilding a map per output row. The row API, CSV
-and table consumers still use `BatchToRowAdapter` as needed. Both result interfaces
+JSON, NDJSON and CSV consume the selected batch stream directly, borrowing string and
+mixed-value cells instead of rebuilding a map per output row, and format large
+results on several threads (see [Output](#output)). The row API and the table
+consumer still use `BatchToRowAdapter` as needed. Both result interfaces
 share pipeline selection, LIMIT guards and the query memory tracker. Duplicate
 output names use the last occurrence consistently in projection, predicates,
 sorting and serialization.
@@ -182,7 +185,7 @@ the original evaluation path.
 | Exact percentile / GROUP AS | Values or records captured for each group |
 | Approximate aggregates | Sketch state per group |
 | DISTINCT | Seen row keys (encoded); with worker-local DISTINCT, one key set per worker until merged |
-| ORDER BY without LIMIT | Complete sortable result |
+| ORDER BY without LIMIT | The input batches as typed columns, plus one key entry and one order word per row; under `--max-memory`, one run's worth at a time, the rest in a temporary file |
 | ORDER BY with LIMIT k | At most k candidate rows in a bounded heap; on an eligible parallel scan (k ≤ 16,384), one such heap per worker plus the consumer's merge heap |
 | Cross/outer/hash joins | Materialized join inputs and optional hash state |
 | UNION ALL | Left stream followed by right stream |
@@ -222,7 +225,7 @@ decomposes composable subtrees (`DataSource -> [AttachScope | HashJoinProbe | Fi
 into a `PipelineSource` and a bottom-up chain of `WorkerOp` stages executed inside
 parallel workers:
 
-- **`MorselStreamingStream`** (`sinks.rs`): schedules 256 KiB newline-aligned mmap
+- **`MorselStreamingStream`** (`sinks.rs`): schedules 256 KiB newline-aligned file
   morsels dynamically across workers with per-slot targeted condition variables,
   bounded reorder queues, sparse-batch compaction (`compact_if_sparse`), exact
   first-failing-row error cutoff, demand-driven `LIMIT` cancellation, and shared
@@ -237,7 +240,7 @@ parallel workers:
   then probes it lock-free across all left-side morsel workers — fusing scan,
   probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)
   into one parallel pipeline.
-- **`MorselAggregateStream`** (`sinks.rs`): schedules one contiguous mmap range
+- **`MorselAggregateStream`** (`sinks.rs`): schedules one contiguous file range
   per worker (or lazy per-file JSONL shards, including gzip shards), runs the
   worker operator chain directly into worker-local `PartialAggregateState`s, and
   merges states in exact morsel order.
@@ -262,6 +265,33 @@ operator, so input after the requested rows stays unread. With `--max-memory`,
 DISTINCT also keeps the streaming operator: each worker would retain its own copy
 of a key that occurs in several chunks.
 
+A full `ORDER BY` (no LIMIT) on the batch pipeline keeps its input batches as
+typed columns (`columnar_sort.rs`) and builds one fixed-width entry of `u64` words
+per row: for each key an optional type-tag word — present when the column holds
+NULL, MISSING or more than one type class — and an order-preserving payload (the
+sign-flipped `i64`, the binary64 total-order key, or a big-endian string prefix as
+wide as the column needs, up to 32 bytes), then the row's position. Entries are
+sorted in parallel as plain words; because the position comes last, the unstable
+sort returns the stable sort (`map_fst_eq_stableSort` in
+[verification](verification.md)). Where a prefix cannot decide — a string past its
+prefix or containing NUL, numbers at or beyond ±2^53 in a column mixing Int and
+Float, sub-microsecond timestamps, keys that did not fit into eight words — the
+values are compared through the columns before the next key is consulted. Output
+batches are gathered from the retained columns in sorted order, by worker threads
+a bounded number of batches ahead of the consumer (`ordered_parallel.rs`).
+
+Under `--max-memory` the sort spills (`sort_spill.rs`): when the retained rows no
+longer fit — or would leave too little of the budget for the batches a parallel
+scan above holds ready — they are sorted and written as one run to an unnamed
+temporary file in the system temporary directory, and collection starts over.
+Runs are consecutive segments of the input, so merging them with the lowest run
+index winning ties is the stable sort of the whole input
+(`kWayMerge_eq_stableSort`); with more runs than the remaining budget can buffer,
+consecutive groups are merged first (`kWayMerge_passes`). Rows are stored in a
+lossless encoding of `Value`. The row pipeline's ORDER BY spills its records the
+same way. The file is removed by the operating system when the query ends; its
+space is not reclaimed between merge passes.
+
 Eligible `ORDER BY … LIMIT k` plans (k ≤ 16,384) run one bounded top-N heap per
 worker over the projected rows — each worker scans one contiguous range, or one
 shard per task — and send only the candidates, in the worker's stable order; the
@@ -275,11 +305,16 @@ rows by the worker count.
 
 A single gzip JSONL file can use one decoder thread and the remaining
 thread budget for parsers on eligible full-aggregation plans; compressed input
-is never memory-mapped. With `--max-memory`, this single-file decoded-chunk route
+is never split into byte ranges. With `--max-memory`, this single-file decoded-chunk route
 is disabled, preserving the sequential decoder's budget behavior.
 
-Input files must remain immutable throughout execution. Modifying or truncating
-an active memory mapping is unsupported. Worker cancellation and teardown must
+Input files must not change during a query. Plain files are read at offsets into
+one 264 KiB window per worker (`FileRangeReader`), never mapped: only the windows
+in use are resident, and a file that shrinks ends its ranges early instead of
+faulting — but the rows of a file that is rewritten under a query are unspecified.
+Each reader finds its own line boundaries: it starts one byte before its range to
+see whether a line begins exactly there, and reads past the end to the newline of
+its last line. Worker cancellation and teardown must
 also preserve LIMIT behavior, earlier input errors, and ordered aggregate semantics.
 
 ### Memory Budget
@@ -287,10 +322,11 @@ also preserve LIMIT behavior, earlier input errors, and ordered aggregate semant
 `--max-memory` applies a shared soft estimate to retained execution state in both
 pipelines. Operators reserve estimated bytes for owned keys, values, records,
 hash structures, candidate rows, and materialized batches. Exceeding the limit
-returns `MemoryBudgetExceeded`; there is no spill-to-disk fallback.
+returns `MemoryBudgetExceeded` — except in a full ORDER BY, which spills (below).
+Grouping, DISTINCT, set operations and joins have no spill-to-disk fallback.
 
-The estimate is not heap usage or an RSS cap. Scanner buffers, resident mmap
-pages, output formatting, and allocation overhead may sit outside it. In
+The estimate is not heap usage or an RSS cap. Scanner read windows, output
+formatting buffers, and allocation overhead sit outside it. In
 particular, the default table renderer buffers all displayed rows separately.
 Use NDJSON or CSV for large results. Memory estimates and actual peak RSS must
 be measured and reported separately in performance work.
@@ -363,12 +399,20 @@ lines. A prefix LIMIT can stop before later lines are consumed.
 
 ## Output
 
-`app::run_with_memory_limit` consumes records and formats output:
+`app::run_with_memory_limit` consumes the result and formats output:
 
 - **Table:** prettytable-rs, buffers rows until completion.
 - **CSV:** csv writer, streams rows without a header.
-- **JSON:** writes one array incrementally through a buffered writer.
-- **NDJSON:** writes one object per line through a buffered writer.
+- **JSON:** writes one array incrementally.
+- **NDJSON:** writes one object per line.
+
+CSV, JSON and NDJSON take batches when the plan produces them
+(`app/batch_output.rs`): each batch is formatted into one byte buffer and written
+with one call. After 16 batches, up to eight threads format batches while the
+calling thread keeps pulling — at most twice that many batches ahead of the one
+being written — and writes the buffers in batch order. The bytes are those of the
+row writers. When the stream fails, every batch it returned first is written
+before the error is reported.
 
 JSON output encodes both MISSING and NULL values as `null`; explicit projection
 therefore loses that distinction. Star projection only carries fields present
