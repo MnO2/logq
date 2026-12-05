@@ -315,6 +315,116 @@ fn formula_projections_match_rows_for_like_and_comparisons() {
 }
 
 #[test]
+fn cast_kernels_match_rows_for_every_scalar_type() {
+    let mut input = String::new();
+    for row in 0..2600i64 {
+        let code = ["200", "404", "503"][(row % 3) as usize];
+        match row % 9 {
+            2 => input.push_str(&format!(
+                "{{\"n\":null,\"f\":{row}.25,\"code\":\"{code}\",\"flag\":true,\"text\":\"{row}\"}}\n"
+            )),
+            5 => input.push_str(&format!(
+                "{{\"n\":{row},\"code\":null,\"flag\":null,\"text\":\"-{row}\"}}\n"
+            )),
+            7 => input.push_str(&format!("{{\"f\":-0.5,\"code\":\"{code}\",\"text\":\"{row}\"}}\n")),
+            _ => input.push_str(&format!(
+                "{{\"n\":{},\"f\":{}.5,\"code\":\"{code}\",\"flag\":{},\"text\":\"{row}\"}}\n",
+                row * 7919 - 9000,
+                row - 1300,
+                row % 2 == 0
+            )),
+        }
+    }
+    for sql in [
+        "select cast(n as varchar) as s, cast(n as float) as f, cast(n as int) as i from it",
+        "select cast(f as int) as i, cast(f as varchar) as s, cast(f as float) as same from it",
+        "select cast(code as int) as i, cast(code as float) as f, cast(code as varchar) as s from it",
+        "select cast(flag as int) as i, cast(flag as varchar) as s, cast(flag as boolean) as b from it",
+        "select cast(text as int) as i, cast(text as float) as f from it",
+        "select cast(cast(n as varchar) as int) + 1 as n, upper(cast(f as varchar)) as f from it",
+        "select sum(cast(code as int)) as total, max(cast(n as float)) as high from it",
+    ] {
+        assert_batch(sql);
+        assert_row_parity(&input, sql);
+    }
+    // A string that does not parse, a float that does not fit and a pair of types that never
+    // converts each fail on their own row, after the rows before it.
+    for bad_row in [0, 6, 1023, 1024, 2590] {
+        let mut lines: Vec<&str> = input.lines().collect();
+        lines[bad_row] = "{\"n\":3,\"f\":1e19,\"code\":\"20x\",\"flag\":true,\"text\":\"1.5\"}";
+        let input = lines.join("\n");
+        for sql in [
+            "select cast(code as int) as i from it",
+            "select cast(f as int) as i from it",
+            "select cast(text as int) as i from it",
+            "select cast(n as boolean) as b from it",
+            "select cast(code as varchar) as s, cast(f as int) as i, cast(code as int) as c from it",
+            "select cast(code as int) as i from it where flag = true",
+        ] {
+            assert_row_parity(&input, sql);
+        }
+    }
+}
+
+#[test]
+fn arithmetic_kernels_match_rows_with_checked_integers_and_error_order() {
+    let mut input = String::new();
+    for row in 0..2600i64 {
+        match row % 10 {
+            3 => input.push_str(&format!("{{\"a\":null,\"b\":{row},\"f\":0.5,\"t\":\"{row}\"}}\n")),
+            6 => input.push_str(&format!("{{\"a\":{row},\"f\":{row}.125,\"t\":\"7\"}}\n")),
+            8 => input.push_str(&format!("{{\"a\":{row},\"b\":0,\"f\":null,\"t\":\"8\"}}\n")),
+            _ => input.push_str(&format!(
+                "{{\"a\":{},\"b\":{},\"f\":{}.75,\"t\":\"{row}\"}}\n",
+                row * 7919 % 2_000_000 + 128,
+                row % 17 - 8,
+                row - 1300
+            )),
+        }
+    }
+    for sql in [
+        "select a * 8 / 1024 as kbit, a + b as sum, a - b as difference, a * b as product, a / b as ratio from it",
+        "select a + f as x, f * a as y, a / f as z, f - 1 as w, 10 / a as inverse from it",
+        "select (a + b) * (a - b) / 3 + f as mixed, a / 0 as none, a / -1 as negated from it",
+        "select a * 8 / 1024 as kbit, upper(t) as t, cast(t as int) + a as n from it where b > 0",
+        "select sum(a * 8) as bits, max(a / b) as high, count(a + b) as counted from it",
+        "select b + 1 as b, count(*) as c, sum(a * 2) as total from it group by b order by b asc",
+        "select a * b as product from it order by product desc limit 9",
+    ] {
+        assert_batch(sql);
+        assert_row_parity(&input, sql);
+    }
+    // An overflow and a failing cast in different rows and SELECT-list positions: the first
+    // row that fails ends the query, with the error of its first failing expression.
+    let overflow = format!("{{\"a\":{},\"b\":2,\"f\":1.5,\"t\":\"1\"}}", i64::MAX);
+    let bad_cast = "{\"a\":1,\"b\":2,\"f\":1.5,\"t\":\"one\"}".to_string();
+    let both = format!("{{\"a\":{},\"b\":-1,\"f\":1.5,\"t\":\"one\"}}", i64::MIN);
+    for (first, second) in [(700, 1500), (1500, 700), (1023, 1024), (5, 5)] {
+        for swap in [false, true] {
+            let mut lines: Vec<String> = input.lines().map(str::to_string).collect();
+            if first == second {
+                lines[first] = both.clone();
+            } else {
+                lines[first] = if swap { bad_cast.clone() } else { overflow.clone() };
+                lines[second] = if swap { overflow.clone() } else { bad_cast.clone() };
+            }
+            let input = lines.join("\n");
+            for sql in [
+                "select a * b as product, cast(t as int) as n from it",
+                "select cast(t as int) as n, a * b as product from it",
+                "select a + 1 as next, a / b as ratio, cast(t as int) as n, a - b as difference from it",
+                "select cast(t as int) + a * b as n from it",
+                "select a * b as n, cast(t as int) as n from it",
+                "select a * b as product, cast(t as int) as n from it where f > 0.0",
+                "select sum(a * b) as product, max(cast(t as int)) as n from it",
+            ] {
+                assert_row_parity(&input, sql);
+            }
+        }
+    }
+}
+
+#[test]
 fn case_and_coalesce_only_evaluate_selected_branches() {
     let input = "{\"x\":4,\"keep\":true}\n{\"x\":9,\"keep\":false}\n{\"x\":null}\n";
     for sql in [

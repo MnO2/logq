@@ -289,7 +289,10 @@ impl BoundExpression {
                         }
                     }
                     BuiltinKernel::Plus | BuiltinKernel::Minus | BuiltinKernel::Times | BuiltinKernel::Divide => {
-                        return None;
+                        let [left, right] = operands.as_slice() else {
+                            return None;
+                        };
+                        arithmetic(kernel, left, right, len, active, frontier)?
                     }
                 };
                 Some(Operand::Column(Cow::Owned(column)))
@@ -310,6 +313,187 @@ impl BoundExpression {
             _ => None,
         }
     }
+}
+
+/// One operand of a binary kernel: a column's values, or the same value for every row.
+#[derive(Clone, Copy)]
+enum Side<'a, T> {
+    Column(&'a [T]),
+    Scalar(T),
+}
+
+impl<T: Copy> Side<'_, T> {
+    #[inline]
+    fn at(&self, row: usize) -> T {
+        match self {
+            Side::Column(values) => values[row],
+            Side::Scalar(value) => *value,
+        }
+    }
+}
+
+/// A numeric operand, by the type that selects the arithmetic.
+enum Numeric<'a> {
+    Int(Side<'a, i64>),
+    Float(Side<'a, f64>),
+}
+
+/// The numeric view of an operand with its NULL and MISSING bitmaps (none for a constant).
+/// `None` for anything else, including a NULL or MISSING constant.
+fn numeric<'a>(operand: &'a Operand<'_>) -> Option<(Numeric<'a>, Option<(&'a Bitmap, &'a Bitmap)>)> {
+    match operand {
+        Operand::Scalar(Value::Int(value)) => Some((Numeric::Int(Side::Scalar(*value)), None)),
+        Operand::Scalar(Value::Float(value)) => Some((Numeric::Float(Side::Scalar(value.into_inner())), None)),
+        Operand::Scalar(_) => None,
+        Operand::Column(column) => match column.as_ref() {
+            TypedColumn::Int64 { data, null, missing } => {
+                Some((Numeric::Int(Side::Column(data)), Some((null, missing))))
+            }
+            TypedColumn::Float64 { data, null, missing } => {
+                Some((Numeric::Float(Side::Column(data)), Some((null, missing))))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// `f(left[row], right[row])` for every row, in one pass without per-row dispatch.
+#[inline(always)]
+fn zip_with<A: Copy, B: Copy, T>(
+    left: Side<'_, A>,
+    right: Side<'_, B>,
+    len: usize,
+    mut f: impl FnMut(A, B) -> T,
+) -> Vec<T> {
+    // Room for the padding `PaddedVec::from_vec` appends.
+    let mut out = Vec::with_capacity(len + 32);
+    match (left, right) {
+        (Side::Column(left), Side::Column(right)) => {
+            out.extend(left[..len].iter().zip(&right[..len]).map(|(&x, &y)| f(x, y)))
+        }
+        (Side::Column(left), Side::Scalar(y)) => out.extend(left[..len].iter().map(|&x| f(x, y))),
+        (Side::Scalar(x), Side::Column(right)) => out.extend(right[..len].iter().map(|&y| f(x, y))),
+        (Side::Scalar(x), Side::Scalar(y)) => out.extend((0..len).map(|_| f(x, y))),
+    }
+    out
+}
+
+/// The checked `i64` operation of `Plus`, `Minus`, `Times` and `Divide` (`intOp` in
+/// `lean/Logq/Value.lean`); the divisor is not zero.
+#[inline]
+fn checked_int(kernel: BuiltinKernel, x: i64, y: i64) -> Option<i64> {
+    match kernel {
+        BuiltinKernel::Plus => x.checked_add(y),
+        BuiltinKernel::Minus => x.checked_sub(y),
+        BuiltinKernel::Times => x.checked_mul(y),
+        _ => x.checked_div(y),
+    }
+}
+
+/// `Plus`, `Minus`, `Times` and `Divide` over `Int64` and `Float64` operands, at least one of
+/// them a column (`arith` in `lean/Logq/Value.lean`, `arithColumn_spec` in `Kernel.lean`).
+///
+/// A row is MISSING when either operand is, else NULL when either is, which is the AND of the
+/// operands' bitmaps. Two integers give a checked integer: the loop computes wrapping results
+/// and only records that some row overflowed, and a second pass over the evaluated rows then
+/// finds the first one that really does — an overflow in a NULL, MISSING or inactive row's
+/// stale data is not an error. An integer divided by zero is NULL. An integer and a float give
+/// a float, the integer rounded to binary64 first; float arithmetic never fails.
+fn arithmetic(
+    kernel: BuiltinKernel,
+    left: &Operand<'_>,
+    right: &Operand<'_>,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    let (left, left_validity) = numeric(left)?;
+    let (right, right_validity) = numeric(right)?;
+    let (mut null, missing) = match (left_validity, right_validity) {
+        (Some((left_null, left_missing)), Some((right_null, right_missing))) => {
+            (left_null.and(right_null), left_missing.and(right_missing))
+        }
+        (Some((null, missing)), None) | (None, Some((null, missing))) => (null.clone(), missing.clone()),
+        // A function of constants is called once by the caller.
+        (None, None) => return None,
+    };
+    macro_rules! floats {
+        (|$x:ident, $y:ident| $left:expr, $right:expr, $l:expr, $r:expr) => {
+            match kernel {
+                BuiltinKernel::Plus => zip_with($l, $r, len, |$x, $y| $left + $right),
+                BuiltinKernel::Minus => zip_with($l, $r, len, |$x, $y| $left - $right),
+                BuiltinKernel::Times => zip_with($l, $r, len, |$x, $y| $left * $right),
+                _ => zip_with($l, $r, len, |$x, $y| $left / $right),
+            }
+        };
+    }
+    let data = match (left, right) {
+        (Numeric::Int(left), Numeric::Int(right)) => {
+            let mut overflow = false;
+            let data = match kernel {
+                BuiltinKernel::Plus => zip_with(left, right, len, |x, y| {
+                    let (value, overflowed) = x.overflowing_add(y);
+                    overflow |= overflowed;
+                    value
+                }),
+                BuiltinKernel::Minus => zip_with(left, right, len, |x, y| {
+                    let (value, overflowed) = x.overflowing_sub(y);
+                    overflow |= overflowed;
+                    value
+                }),
+                BuiltinKernel::Times => zip_with(left, right, len, |x, y| {
+                    let (value, overflowed) = x.overflowing_mul(y);
+                    overflow |= overflowed;
+                    value
+                }),
+                _ => {
+                    let mut by_zero = false;
+                    let data = zip_with(left, right, len, |x, y| {
+                        if y == 0 {
+                            by_zero = true;
+                            0
+                        } else {
+                            let (value, overflowed) = x.overflowing_div(y);
+                            overflow |= overflowed;
+                            value
+                        }
+                    });
+                    if by_zero {
+                        // Integer division by zero is NULL (where neither operand is MISSING).
+                        for row in 0..len {
+                            if right.at(row) == 0 {
+                                null.unset(row);
+                            }
+                        }
+                    }
+                    data
+                }
+            };
+            if overflow {
+                let mut rows = null.and(&missing);
+                rows.and_inplace(active);
+                let rows = rows_before(&rows, frontier.limit());
+                if let Some(row) =
+                    set_rows(&rows).find(|&row| checked_int(kernel, left.at(row), right.at(row)).is_none())
+                {
+                    frontier.fail(row, ExpressionError::NumericOverflow);
+                }
+            }
+            return Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(data),
+                null,
+                missing,
+            });
+        }
+        (Numeric::Int(left), Numeric::Float(right)) => floats!(|x, y| x as f64, y, left, right),
+        (Numeric::Float(left), Numeric::Int(right)) => floats!(|x, y| x, y as f64, left, right),
+        (Numeric::Float(left), Numeric::Float(right)) => floats!(|x, y| x, y, left, right),
+    };
+    Some(TypedColumn::Float64 {
+        data: PaddedVec::from_vec(data),
+        null,
+        missing,
+    })
 }
 
 /// The NULL and MISSING bitmaps of a column.
@@ -1399,6 +1583,223 @@ pub(crate) mod tests {
                 &cast_to(field("x"), kind),
                 &[("x", mixed.clone())]
             ));
+        }
+    }
+
+    const OPERATORS: [&str; 4] = ["plus", "minus", "times", "divide"];
+
+    fn float(value: f64) -> Expression {
+        Expression::Constant(Value::Float(value.into()))
+    }
+
+    /// Deterministic cells: mostly small values, some extreme ones, some NULL and MISSING.
+    fn random_ints(seed: u64, rows: usize, extremes: bool) -> Vec<Cell<i64>> {
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        (0..rows)
+            .map(|_| match next() % 23 {
+                0 => Null,
+                1 => Missing,
+                2 => Is(0),
+                3 => Is(-1),
+                4 if extremes => Is(i64::MAX),
+                5 if extremes => Is(i64::MIN),
+                6 if extremes => Is(i64::MAX / 3 + 7),
+                7 => Is(1),
+                _ => Is((next() % 2_000_001) as i64 - 1_000_000),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn integer_arithmetic_kernels_match_rows_with_overflow_and_division_by_zero() {
+        let special = [
+            Is(1),
+            Is(i64::MAX),
+            Null,
+            Is(i64::MIN),
+            Missing,
+            Is(-1),
+            Is(0),
+            Is(i64::MAX),
+            Is(i64::MIN),
+            Is(2),
+            Is(-7),
+            Is(i64::MIN),
+        ];
+        let other = [
+            Is(1),
+            Is(1),
+            Is(5),
+            Is(-1),
+            Is(0),
+            Null,
+            Is(0),
+            Missing,
+            Is(1),
+            Is(i64::MAX),
+            Is(3),
+            Is(0),
+        ];
+        for operator in OPERATORS {
+            // Column with column, column with constant, constant with column.
+            assert!(kernel_matches_rows(
+                &call(operator, vec![field("a"), field("b")]),
+                &[("a", ints(&special)), ("b", ints(&other))]
+            ));
+            assert!(kernel_matches_rows(
+                &call(operator, vec![field("b"), field("a")]),
+                &[("a", ints(&special)), ("b", ints(&other))]
+            ));
+            for constant in [0, 1, -1, 2, 1024, i64::MAX, i64::MIN] {
+                for cells in [&special[..], &other[..], &[Is(5), Is(-9), Null, Missing, Is(0)]] {
+                    let columns = [("a", ints(cells))];
+                    assert!(
+                        kernel_matches_rows(&call(operator, vec![field("a"), int(constant)]), &columns),
+                        "a {operator} {constant}"
+                    );
+                    assert!(
+                        kernel_matches_rows(&call(operator, vec![int(constant), field("a")]), &columns),
+                        "{constant} {operator} a"
+                    );
+                }
+            }
+            // Longer than one bitmap word: the overflowing rows lie anywhere, or nowhere.
+            for seed in 0..40 {
+                let columns = [
+                    ("a", ints(&random_ints(seed, 150, seed % 2 == 0))),
+                    ("b", ints(&random_ints(seed + 1000, 150, seed % 3 == 0))),
+                ];
+                assert!(kernel_matches_rows(
+                    &call(operator, vec![field("a"), field("b")]),
+                    &columns
+                ));
+                // `bytes * 8 / 1024`-shaped chains, and errors in either operand of a parent.
+                for expression in [
+                    call("divide", vec![call(operator, vec![field("a"), int(8)]), int(1024)]),
+                    call(
+                        operator,
+                        vec![
+                            call("times", vec![field("a"), field("b")]),
+                            call("plus", vec![field("b"), int(i64::MAX - 5)]),
+                        ],
+                    ),
+                    call(
+                        operator,
+                        vec![
+                            call("minus", vec![field("a"), field("b")]),
+                            call("divide", vec![field("a"), field("b")]),
+                        ],
+                    ),
+                ] {
+                    assert!(kernel_matches_rows(&expression, &columns), "{expression:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_and_mixed_arithmetic_kernels_match_rows_bit_for_bit() {
+        let reals = floats(&[
+            Is(0.1),
+            Is(-0.0),
+            Null,
+            Is(f64::NAN),
+            Missing,
+            Is(f64::INFINITY),
+            Is(9_007_199_254_740_993.0),
+            Is(f64::MIN_POSITIVE),
+            Is(-2.5),
+            Is(f64::MAX),
+            Is(0.0),
+            Is(1e-320),
+        ]);
+        let wholes = ints(&[
+            Is(3),
+            Is(0),
+            Is(7),
+            Null,
+            Is(1),
+            Missing,
+            Is(9_007_199_254_740_993),
+            Is(i64::MAX),
+            Is(i64::MIN),
+            Is(-1),
+            Is(0),
+            Is(1024),
+        ]);
+        let columns = [("f", reals.clone()), ("i", wholes), ("g", reals)];
+        for operator in OPERATORS {
+            for expression in [
+                call(operator, vec![field("f"), field("g")]),
+                call(operator, vec![field("f"), field("i")]),
+                call(operator, vec![field("i"), field("f")]),
+                call(operator, vec![field("f"), float(0.1)]),
+                call(operator, vec![float(1e308), field("f")]),
+                call(operator, vec![field("f"), float(0.0)]),
+                call(operator, vec![field("i"), float(-0.0)]),
+                call(operator, vec![float(f64::NAN), field("i")]),
+                call(operator, vec![field("f"), int(3)]),
+                call(operator, vec![int(i64::MAX), field("f")]),
+                // An integer result as the operand of a float operation, and the reverse.
+                call(operator, vec![call("times", vec![field("i"), int(2)]), field("f")]),
+                call("plus", vec![call(operator, vec![field("i"), field("f")]), int(1)]),
+                call(
+                    operator,
+                    vec![
+                        cast_to(field("i"), CastType::Float),
+                        cast_to(field("f"), CastType::Varchar),
+                    ],
+                ),
+            ] {
+                let used = kernel_matches_rows(&expression, &columns);
+                // The last one adds a number to a string: the row evaluator's error.
+                let strings = format!("{expression:?}").contains("Varchar");
+                assert_eq!(used, !strings, "{expression:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn arithmetic_kernels_leave_other_operands_to_the_row_evaluator() {
+        let numbers = ints(&[Is(1), Null, Is(3)]);
+        let strings = utf8(&[Is(b"1"), Is(b"x"), Null]);
+        let truths = booleans(&[Is(true), Is(false), Null]);
+        let mixed = TypedColumn::Mixed {
+            data: vec![Value::Int(1), Value::Float(2.5.into()), Value::String("x".into())],
+            null: Bitmap::all_set(3),
+            missing: Bitmap::all_set(3),
+        };
+        let columns = [("n", numbers), ("s", strings), ("b", truths), ("m", mixed)];
+        for operator in OPERATORS {
+            for expression in [
+                call(operator, vec![field("n"), field("s")]),
+                call(operator, vec![field("s"), int(1)]),
+                call(operator, vec![field("b"), field("n")]),
+                call(operator, vec![field("m"), int(2)]),
+                call(operator, vec![field("n"), text("1")]),
+                // NULL and MISSING constants absorb the other operand row by row.
+                call(operator, vec![field("n"), Expression::Constant(Value::Null)]),
+                call(operator, vec![Expression::Constant(Value::Missing), field("n")]),
+            ] {
+                assert!(!kernel_matches(&expression, &columns, 3), "{expression:?}");
+            }
+            // Constants only: one call, and its error is the first active row's.
+            for expression in [
+                call(operator, vec![int(i64::MAX), int(2)]),
+                call(operator, vec![int(7), int(0)]),
+                call(operator, vec![int(i64::MIN), int(-1)]),
+                call(operator, vec![float(1.5), int(2)]),
+                call(operator, vec![int(1), text("x")]),
+                call(operator, vec![Expression::Constant(Value::Null), int(1)]),
+            ] {
+                assert!(kernel_matches(&expression, &columns, 3), "{expression:?}");
+            }
         }
     }
 }
