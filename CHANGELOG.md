@@ -50,6 +50,7 @@
 - Exclude `lean/` from the published crate.
 - Add a [DuckDB comparison](docs/performance/2026-11-30-duckdb-comparison.md): 15 answer-checked queries against DuckDB 2.0.1 at 100 MB and 1 GB, with default threads and with one thread. It includes peak memory, DuckDB's startup and schema-detection costs, a native-table control, and profiles of both engines. It ends with a ranked list of DuckDB techniques to adopt.
 - Re-measure the five-query 100 MB suite after the four optimizations above and add the 2026-12-01 round to [docs/benchmarks.md](docs/benchmarks.md), paired against the previous round's `2d163ac` binary (rebuilt bit-identically from its clean tree) with the documented answer-checked protocol: the four field-reading queries are 1.10–1.19× faster with default threads and 1.16–1.18× faster on one thread, while `count(*)` and peak RSS are unchanged.
+- Re-measure the five-query 100 MB suite after the JSONL tokenizer and IN-list changes and add the 2026-12-02 round to [docs/benchmarks.md](docs/benchmarks.md). It is paired against the previous round's `a4981e4` binary with the same answer-checked protocol. On one thread every query is 1.22–1.29× faster, `count(*)` included, and peak RSS is unchanged. Default threads are not reported for this round: the shared host was never quiet enough for both binaries of a round to pass the protocol's precision check.
 
 ## 0.3.0 - 2026-09-07
 
