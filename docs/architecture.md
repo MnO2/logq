@@ -28,6 +28,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/types.rs` | Physical nodes, pipeline selection, expression and aggregate behavior |
 | `src/execution/stream.rs` | Row records and pull operators |
 | `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join.rs`), set operations (`batch_setop.rs`) |
+| `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
 | `src/execution/datasource.rs`, `regex_format.rs` | Readers, compression detection, built-in and custom formats |
@@ -226,6 +227,19 @@ evaluated again row by row up to the first failing row. A batch stage that fails
 row (WHERE, a pushed-down WHERE, a computed projection, time-bucket keys) passes on the
 rows before it and raises the error on the next pull. Later stages can still fail on
 those rows first, and a LIMIT they satisfy never sees the error.
+
+A computed projection (`BatchExpressionOperator`) evaluates each SELECT-list expression
+with typed column kernels where it has them (`batch_kernels.rs`): `lower`, `upper` and
+`split_part` (once per dictionary entry of a dictionary column), formulas used as values
+(through the bitmap evaluator), `CAST` between the scalar types, checked `Int64`
+arithmetic and its `Float64` mixes, and `CASE` on selection bitmaps. A kernel exists only
+where the operand columns' types determine the result column; nested paths, other
+functions and `Mixed` operands leave the whole expression to the bound row evaluator.
+The first-failing-row rule is kept by a frontier: subexpressions are evaluated in the row
+evaluator's order, each over the rows before the first failure found so far, and
+expressions without a kernel are then evaluated row by row up to that point
+(`frontier_eq_rowMajor` in `lean/Logq/Kernel.lean`). Queries with a memory budget keep
+the row evaluation.
 
 ### Parallel Morsel Pipeline and Aggregation (`execution/pipeline/`)
 

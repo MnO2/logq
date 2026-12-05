@@ -170,6 +170,9 @@ impl BatchStream for BatchExpressionOperator {
                     // A plain column read cannot fail, and its value is moved or not kept.
                     continue;
                 }
+                if !expression.has_kernel_shape() {
+                    continue;
+                }
                 let mut frontier = Frontier::new(failure.as_ref().map_or(batch.len, |(row, ..)| *row));
                 let Some(operand) = expression.evaluate_column(&input, &active, &mut frontier) else {
                     continue;

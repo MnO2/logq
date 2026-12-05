@@ -12,6 +12,9 @@ reports cover [expanded workloads](performance/2026-09-05-expansion.md) and
 Full `ORDER BY`, sorting under `--max-memory`, peak RSS of scans and large CSV/NDJSON
 output were measured on the 1 GB corpus on 2026-12-04, against the previous binary and
 DuckDB 2.0.1: see [the full-sort, spill and output report](performance/2026-12-04-full-sort-spill-output.md).
+Computed projections — string functions, `LIKE`, `CAST`, integer arithmetic, `CASE` — and
+computed projections over ELB files were measured the same day:
+see [the typed projection kernels report](performance/2026-12-04-typed-projection-kernels.md).
 The peak-RSS figures of 108–114 MiB "with default threads" quoted below predate it: the
 input is no longer memory-mapped.
 The first section below is the current measurement and the section after it is the

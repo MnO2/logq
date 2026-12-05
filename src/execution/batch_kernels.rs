@@ -199,6 +199,28 @@ fn truth(
 }
 
 impl BoundExpression {
+    /// Whether every node of this expression is of a kind that has a kernel, so that
+    /// [`Self::evaluate_column`] can decline only because of a batch's column types. An
+    /// expression that contains a function without a kernel or a nested path is not worth
+    /// starting on: the kernels of its other operands would run and be thrown away.
+    pub(crate) fn has_kernel_shape(&self) -> bool {
+        match self {
+            Self::Constant(_) | Self::Logic(..) => true,
+            Self::Column { path, next_segment, .. } => *next_segment >= path.path_segments.len(),
+            Self::Function {
+                function, arguments, ..
+            } => {
+                function.as_ref().is_some_and(|function| function.kernel().is_some())
+                    && arguments.iter().all(Self::has_kernel_shape)
+            }
+            Self::Cast(inner, _) => inner.has_kernel_shape(),
+            Self::Branch(branches, otherwise) => {
+                branches.iter().all(|branch| branch.value.has_kernel_shape())
+                    && otherwise.as_ref().is_none_or(|value| value.has_kernel_shape())
+            }
+        }
+    }
+
     /// This expression over the `active` rows of the batch that lie before the frontier, or
     /// `None` when it has no kernel for these columns.
     ///
@@ -2251,5 +2273,50 @@ pub(crate) mod tests {
             panic!("constant branches make a dictionary")
         };
         assert_eq!(&dict_data[..], b"posother");
+    }
+
+    #[test]
+    fn kernel_shape_is_decided_without_a_batch() {
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let schema = BatchSchema {
+            names: vec!["a".into(), "s".into()],
+            types: vec![ColumnType::Mixed; 2],
+        };
+        let positive = || compare(Relation::MoreThan, field("a"), int(0));
+        let nested = Expression::Variable(PathExpr::new(vec![
+            PathSegment::AttrName("s".into()),
+            PathSegment::AttrName("inner".into()),
+        ]));
+        for (expression, expected) in [
+            (
+                call("plus", vec![call("times", vec![field("a"), int(2)]), int(1)]),
+                true,
+            ),
+            (cast_to(call("upper", vec![field("s")]), CastType::Int), true),
+            (case(vec![(positive(), field("a"))], Some(int(0))), true),
+            // A condition may hold anything: it goes through the bitmap evaluator.
+            (
+                case(vec![(like(call("trim", vec![field("s")]), "a%"), int(1))], None),
+                true,
+            ),
+            (logic(like(call("trim", vec![field("s")]), "a%")), true),
+            (
+                call(
+                    "plus",
+                    vec![call("times", vec![field("a"), int(2)]), call("abs", vec![field("a")])],
+                ),
+                false,
+            ),
+            (call("lower", vec![call("trim", vec![field("s")])]), false),
+            (call("lower", vec![nested]), false),
+            (
+                case(vec![(positive(), call("trim", vec![field("s")]))], Some(text("-"))),
+                false,
+            ),
+            (cast_to(call("nosuchfunction", vec![field("a")]), CastType::Int), false),
+        ] {
+            let bound = BoundExpression::bind(&expression, &schema, &Variables::new(), &registry);
+            assert_eq!(bound.has_kernel_shape(), expected, "{expression:?}");
+        }
     }
 }
