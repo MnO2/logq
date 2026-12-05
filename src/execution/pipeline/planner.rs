@@ -18,6 +18,7 @@ use crate::execution::parallel::{self, TopNPruneSpec};
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{
     BatchOptions, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType, Named, NamedAggregate,
     Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
@@ -158,6 +159,17 @@ fn extract_pipeline(
         None => json_fields,
     };
 
+    // A regex-format scan reads the leaf's root names; an unaliased query that reads whole
+    // records (`SELECT *` above a filter) has no projection and reads every capture.
+    let regex_scan = |format: &str| -> Option<CreateStreamResult<RegexScan>> {
+        let names = match &single_alias {
+            Some(_) => Some(leaf_json_proj?.names()),
+            None => leaf_json_proj.map(|projection| projection.names()),
+        };
+        // The row reader fails a definition file it cannot use with `Reader Error`.
+        Some(RegexScan::new(format, names).map_err(|_| CreateStreamError::Reader))
+    };
+
     // For fixed-format scans without an alias binding, a Filter directly above DataSource is
     // pushed into BatchScanOperator so rejected rows skip parsing non-filter columns.
     let mut pushed_fixed_filter: Option<&Formula> = None;
@@ -182,6 +194,11 @@ fn extract_pipeline(
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
+                    }
+                } else if crate::execution::datasource::is_regex_format(format) {
+                    match regex_scan(format)? {
+                        Ok(scan) => PipelineSource::FileRegex { input, scan },
+                        Err(error) => return Some(Err(error)),
                     }
                 } else {
                     if crate::execution::datasource::is_dynamic_format(format) {
@@ -244,6 +261,34 @@ fn extract_pipeline(
                 }
             } else {
                 return None;
+            }
+        }
+        DataSource::Files(paths, format, _) if crate::execution::datasource::is_regex_format(format) => {
+            if paths.is_empty()
+                || !paths
+                    .iter()
+                    .all(|path| path.metadata().is_ok_and(|metadata| metadata.is_file()))
+            {
+                return None;
+            }
+            // One large plain file is split into ranges; otherwise each shard is one task.
+            let input = match paths.as_slice() {
+                [path] => parallel::open_parallel_input(path),
+                _ => None,
+            };
+            if input.is_none() && !allow_multi_files {
+                return None;
+            }
+            let scan = match regex_scan(format)? {
+                Ok(scan) => scan,
+                Err(error) => return Some(Err(error)),
+            };
+            match input {
+                Some(input) => PipelineSource::FileRegex { input, scan },
+                None => PipelineSource::RegexFiles {
+                    paths: Arc::new(paths.clone()),
+                    scan,
+                },
             }
         }
         _ => return None,

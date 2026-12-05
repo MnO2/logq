@@ -141,12 +141,27 @@ fn explain_keeps_subquery_projection_in_row_execution() {
 
 #[test]
 fn explain_names_dynamic_source_row_fallback() {
-    let stdout = output(&["explain", "select a from it", "--table", "it:clf=data/structured.log"]);
+    // A JSONL scan needs to know which root fields a query reads; a wildcard path hides them.
+    let stdout = output(&[
+        "explain",
+        "select count(*) as n from it where a[*].b = 1",
+        "--table",
+        "it:jsonl=data/structured.log",
+    ]);
     assert!(stdout.contains("Execution pipeline: row"), "{stdout}");
     assert!(
-        stdout.contains("Batch fallback: DataSource (dynamic format `clf`)"),
+        stdout.contains("Batch fallback: DataSource (dynamic format `jsonl`)"),
         "{stdout}"
     );
+}
+
+#[test]
+fn explain_reports_batch_for_regex_format_files() {
+    // The captures of a regex format are known: its files are scanned in batches.
+    for query in ["select a from it", "select count(*) as n from it where a[*].b = 1"] {
+        let stdout = output(&["explain", query, "--table", "it:clf=data/structured.log"]);
+        assert!(stdout.contains("Execution pipeline: batch"), "{query}: {stdout}");
+    }
 }
 
 #[test]
