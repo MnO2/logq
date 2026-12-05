@@ -19,6 +19,9 @@ The peak-RSS figures of 108–114 MiB "with default threads" quoted below predat
 input is no longer memory-mapped.
 `SELECT *` queries were measured on 2026-12-05: see
 [the late-materialization report](performance/2026-12-05-select-star-late-materialization.md).
+Combined logs (`clf`, `combined` and `--format-file` tables) were measured the same day, at
+100 MB and 1 GB against the previous binary: see
+[the regex-format batch scan report](performance/2026-12-05-regex-format-batch-scan.md).
 The first section below is the current measurement and the two sections after it are the
 previous measurement rounds; the remaining sections are the historical 0.2.0 development
 baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not
