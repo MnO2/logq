@@ -255,6 +255,36 @@ else:
             self.assertIn("| Full-file count | logq | 100.0 ± 10.0 ms | 12.5 MiB |", rendered)
             self.assertIn("| Top-10 latency | 100.0 ± 10.0 ms | — |", rendered)
 
+    def test_formatter_renders_a_single_run_without_a_deviation(self) -> None:
+        # hyperfine exports "stddev": null for one measured run, which --runs 1 allows.
+        queries = json.loads((HERE / "queries.json").read_text())["queries"]
+        with tempfile.TemporaryDirectory() as directory:
+            results = Path(directory)
+            (results / "metadata.json").write_text(
+                json.dumps(
+                    {
+                        "date": "2026-12-05",
+                        "dataset": "jsonl-100mb.jsonl",
+                        "dataset_bytes": 100 * 1024**2,
+                        "hardware": "Test CPU",
+                        "runs": 1,
+                        "warmup": 0,
+                        "versions": {"logq": "logq 0.3.0"},
+                        "hyperfine": "hyperfine 1.20.0",
+                    }
+                )
+            )
+            (results / "rss.json").write_text(
+                json.dumps({query["id"]: {"logq": 8.0} for query in queries})
+            )
+            for query in queries:
+                result = {"results": [{"command": "logq", "mean": 0.1, "stddev": None}]}
+                (results / f"{query['id']}.json").write_text(json.dumps(result))
+
+            rendered = formatter.render(results)
+            self.assertIn("| Full-file count | 100.0 ms |", rendered)
+            self.assertIn("| Full-file count | logq | 100.0 ms | 8.0 MiB |", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
