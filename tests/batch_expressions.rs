@@ -890,85 +890,107 @@ fn fixed_format_parallel_batches_keep_row_order_errors_and_prefix_limits() {
 }
 
 #[test]
-fn fixed_format_projections_over_a_filter_keep_the_lenient_scan_and_see_every_column() {
+fn fixed_format_projections_over_a_filter_keep_the_field_scan_and_see_every_column() {
     // A computed projection over a filter never read the row reader's records: the filter
-    // ran on the lenient batch scan, and the projection on its rows. It still does — quotes
-    // stripped, a bad token NULL, blank lines skipped — and now sees the columns the filter
-    // does not read as well (they were absent, so every expression over them was NULL).
-    let input = format!(
-        "{ELB_OK}\n{}{}",
-        ELB_OK.replace(" 7 12 ", " 7 bad "),
-        ELB_OK.replace(" 200 200 ", " 404 404 ")
-    );
+    // ran on the batch scan of the fields it reads, and the projection on its rows. It still
+    // does — quotes stripped, blank lines skipped, fields the query does not read not looked
+    // at — and now sees the columns the filter does not read as well (they were absent, so
+    // every expression over them was NULL). A token that does not parse in a field the query
+    // does read is that scan's Reader Error at its row, after the rows before it.
+    let other = ELB_OK.replace(" 200 200 ", " 404 404 ");
+    let unread = format!("{ELB_OK}\n{}{other}", ELB_OK.replace(" 0.5 ", " x.5 "));
+    let read = format!("{ELB_OK}\n{}{other}", ELB_OK.replace(" 7 12 ", " 7 bad "));
     for threads in [1, 4] {
-        for (sql, expected) in [
+        for (sql, expected, before_the_bad_row) in [
             (
                 "select upper(user_agent) as agent, sent_bytes + 1 as n, received_bytes * 2 as r from it where elb_status_code = '200'",
-                vec![
-                    json!({"agent":"MOZILLA/5.0 (X11) AGENT","n":13,"r":14}),
-                    json!({"agent":"MOZILLA/5.0 (X11) AGENT","n":null,"r":14}),
-                ],
+                vec![json!({"agent":"MOZILLA/5.0 (X11) AGENT","n":13,"r":14}); 2],
+                vec![json!({"agent":"MOZILLA/5.0 (X11) AGENT","n":13,"r":14})],
             ),
             (
                 "select lower(ssl_protocol) as tls, elb_status_code from it where user_agent = 'Mozilla/5.0 (X11) Agent' and sent_bytes > 0",
                 vec![
                     json!({"tls":"tlsv1.2","elb_status_code":"200"}),
+                    json!({"tls":"tlsv1.2","elb_status_code":"200"}),
                     json!({"tls":"tlsv1.2","elb_status_code":"404"}),
                 ],
+                vec![json!({"tls":"tlsv1.2","elb_status_code":"200"})],
             ),
             (
                 "select elb_status_code, sum(sent_bytes * 2) as n, count(*) as c from it where received_bytes = 7 group by elb_status_code order by elb_status_code asc",
                 vec![
-                    json!({"elb_status_code":"200","n":24,"c":2}),
+                    json!({"elb_status_code":"200","n":48,"c":2}),
                     json!({"elb_status_code":"404","n":24,"c":1}),
                 ],
+                vec![],
             ),
         ] {
             let plan = explain_format(sql, "elb");
             assert!(plan.contains("Execution pipeline: batch"), "{sql}: {plan}");
-            let rows = values(run_bytes(input.as_bytes(), sql, threads, false, "elb"));
+            // The bad token is in a field the query does not read.
+            let rows = values(run_bytes(unread.as_bytes(), sql, threads, false, "elb"));
             assert_eq!(rows, expected, "threads={threads}: {sql}");
+            // The bad token is in a field the query reads.
+            let failed = run_bytes(read.as_bytes(), sql, threads, false, "elb");
+            assert!(!failed.status.success(), "threads={threads}: {sql}");
+            assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
+            let printed: Vec<Value> = String::from_utf8(failed.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(printed, before_the_bad_row, "threads={threads}: {sql}");
         }
         // A join under a computed projection ran on rows, each side read by the row reader:
         // the line with the bad token fails it, and without that line the strings are quoted.
         let sql = "select a.sent_bytes + b.sent_bytes as n, upper(a.user_agent) as agent from it as a join it as b on a.elb_status_code = b.elb_status_code where a.elb_status_code = '404'";
         assert!(explain_format(sql, "elb").contains("Execution pipeline: batch"));
-        let failed = run_bytes(input.as_bytes(), sql, threads, false, "elb");
+        let failed = run_bytes(read.as_bytes(), sql, threads, false, "elb");
         assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
-        let clean = format!("{ELB_OK}{}", ELB_OK.replace(" 200 200 ", " 404 404 "));
+        let clean = format!("{ELB_OK}{other}");
         let rows = values(run_bytes(clean.as_bytes(), sql, threads, false, "elb"));
         assert_eq!(rows, vec![json!({"n":24,"agent":"\"MOZILLA/5.0 (X11) AGENT\""})]);
     }
 }
 
 #[test]
-fn fixed_format_plain_projections_keep_the_lenient_scan() {
-    // Queries that ran on the batch pipeline before keep their answers: quotes stripped,
-    // unparseable tokens NULL, blank lines skipped.
+fn fixed_format_plain_projections_keep_the_field_scan() {
+    // Queries that ran on the batch pipeline before keep its scan: quotes stripped, blank
+    // lines skipped, and only the fields a query reads looked at — where a token that does
+    // not parse is a Reader Error at its row.
     let input = format!("{ELB_OK}\n{}", ELB_OK.replace(" 7 12 ", " 7 bad "));
     for threads in [1, 4] {
         let rows = values(run_bytes(
             input.as_bytes(),
-            "select sent_bytes, user_agent from it",
+            "select received_bytes, user_agent from it",
             threads,
             false,
             "elb",
         ));
         assert_eq!(
             rows,
-            vec![
-                json!({"sent_bytes":12,"user_agent":"Mozilla/5.0 (X11) Agent"}),
-                json!({"sent_bytes":null,"user_agent":"Mozilla/5.0 (X11) Agent"}),
-            ]
+            vec![json!({"received_bytes":7,"user_agent":"Mozilla/5.0 (X11) Agent"}); 2]
         );
-        let rows = values(run_bytes(
+        let failed = run_bytes(
             input.as_bytes(),
-            "select time_bucket(\"5m\", timestamp) as t, count(*) as c from it group by t",
+            "select sent_bytes, user_agent from it",
             threads,
             false,
             "elb",
-        ));
-        // The blank line is not a record, and the line with the bad token still is.
+        );
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
+        assert_eq!(
+            String::from_utf8_lossy(&failed.stdout),
+            "{\"sent_bytes\":12,\"user_agent\":\"Mozilla/5.0 (X11) Agent\"}\n"
+        );
+        // The time-bucket grouping reads every field of this scan, the bad token included; a
+        // blank line is still not a record.
+        let grouped = "select time_bucket(\"5m\", timestamp) as t, count(*) as c from it group by t";
+        let failed = run_bytes(input.as_bytes(), grouped, threads, false, "elb");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
+        let clean = format!("{ELB_OK}\n{ELB_OK}");
+        let rows = values(run_bytes(clean.as_bytes(), grouped, threads, false, "elb"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["c"], json!(2));
         let rows = values(run_bytes(

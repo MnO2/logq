@@ -55,8 +55,8 @@ strings, `LIKE`, `CAST`, `Int64` arithmetic, `CASE`.
 
 - **A row-compatible fixed-format scan** (`batch_scan.rs`, `field_parser.rs`,
   `batch_tokenizer.rs`; `dadba72`). The lenient batch scan strips the quotes of a string,
-  turns a token that does not parse into NULL, skips blank lines and looks only at the
-  fields the query reads. The row reader keeps the quotes, fails with `Reader Error` on
+  turns a token that does not parse into NULL (at `dd34cea`; see "After merging `master`"),
+  skips blank lines and looks only at the fields the query reads. The row reader keeps the quotes, fails with `Reader Error` on
   such a token in *any* field of the line, and returns a record of NULLs for a blank line.
   `FixedScanMode::RowCompatible` is the row reader exactly: its token boundaries (compared
   with `LogTokenizer` on every line of up to six bytes over the bytes either tokenizer
@@ -180,7 +180,7 @@ $ logq query --table it:elb=one.log "select received_bytes + 1 as n from it wher
 ```
 
 Those queries now return the values. Everything else about them is as before: over a filter
-the source is still read by the lenient scan (quotes stripped, bad tokens NULL), and directly
+the source is still read by the lenient scan (quotes stripped, blank lines skipped), and directly
 under a computed projection by the row reader, because that is what each plan shape got in
 the base. Two readers with different values for the same file is a wart this work keeps
 rather than resolves; unifying them would change existing answers and was not attempted.
@@ -221,6 +221,59 @@ rather than resolves; unifying them would change existing answers and was not at
   test required — 400 tables, 8,000 queries and 4,800 join/set-operation queries whose
   projections include arithmetic, `CASE`, `COALESCE`, `NULLIF` and `CAST`, through the row,
   batch and parallel pipelines: 0 divergences.
+
+## After merging `master` (2026-12-05)
+
+While this branch was measured, `master` gained four fixes that make file input fail like
+stdin (`d9bce25`, `314f7c5`, `7d842a5`, `28eebe5`); it was merged at `303b171`. Everything
+above describes `dd34cea` and `59714bf`. What the merge changes:
+
+- **The lenient fixed-format scan no longer reads an unparseable token as NULL.** In a field
+  the query reads it is a `Reader Error` at its row, after the rows before it (`7d842a5`); a
+  line that fails to read keeps the complete lines before it (`28eebe5`); and the pushed-down
+  WHERE folds constants (`314f7c5`). The row-compatible scan already had the first two — it
+  is the row reader — and shares the constructor that folds. The lenient scan still strips
+  quotes, skips blank lines, splits tokens its own way and looks only at the fields a query
+  reads, so the two readers remain.
+- **With the defect fix, the two compose.** A computed projection over a filter now reads its
+  own columns, so master's rule applies to them. Over three ELB lines whose second has an
+  unparseable `sent_bytes`, `select sent_bytes + 1 as n from it where elb_status_code = '200'`
+  gives:
+
+  | Second line's status | `master` from a file | merged, from a file | from stdin |
+  | --- | --- | --- | --- |
+  | `200` (passes the WHERE) | `null`, `null`, `null` | `13`, then `Reader Error` | `13`, then `Reader Error` |
+  | `404` (rejected by the WHERE) | `null`, `null` | `13`, `13` | `13`, then `Reader Error` |
+
+  The last row is master's documented pruning: a projected field of a row the WHERE rejects
+  is not parsed.
+- **The JSONL scan changed under the six JSONL queries** (`d9bce25`: the complete rows before
+  a failed line become a batch of their own). The ELB queries' row-compatible path changed
+  only in bookkeeping. The merged binary's output is byte-identical to the timed binary's for
+  all nine queries in NDJSON and CSV. Re-timed on one thread, paired, 14 samples each
+  (medians in ms):
+
+  | Query | timed `59714bf` | merged | merged / timed |
+  | --- | ---: | ---: | ---: |
+  | plain projection | 1,105.5 | 1,117.4 | 1.011 |
+  | `bytes * 8 / 1024` | 1,031.9 | 1,033.7 | 1.002 |
+  | `case when status_code >= 500 …` | 994.6 | 997.2 | 1.003 |
+  | two `cast`s | 1,129.2 | 1,121.9 | 0.994 |
+  | `lower`, `upper`, `split_part` | 1,361.0 | 1,343.1 | 0.987 |
+  | `user_agent like '%Firefox%'` | 1,004.5 | 1,000.6 | 0.996 |
+  | arithmetic and `case` together | 1,098.8 | 1,086.7 | 0.989 |
+
+  No query moves by more than 1.3%, in either direction; on the plain projection the base,
+  master, timed and merged binaries read 1,060, 1,064, 1,095 and 1,085 ms in one invocation,
+  which is that invocation's noise. The default-thread tables above were **not** re-measured:
+  two attempts were discarded because the host was busy with other work (load average 7–8;
+  the same binary differed by up to 2× between invocations), so those numbers remain those of
+  `59714bf`.
+- **Checks on the merged tree**: `./scripts/verify.sh` (1,275 tests, 244 theorems), clippy
+  with and without `--all-features`, and a differential run of the merged binary against
+  master's — 450 random ELB files, 5,400 runs, 0 differences in output, error text or exit
+  status. Two tests of this branch that pinned the NULL reading of the lenient scan now pin
+  master's rule.
 
 ## Not done
 

@@ -500,7 +500,13 @@ that runs on all three pipelines and names the theorem it checks.
     next pull, so later stages can still fail on those rows first, and a LIMIT they satisfy
     never sees the error (`scanRows_prefix`). For example,
     `select sent_bytes from it where sent_bytes * 100000 > 0 limit 1` over an ELB file used to
-    fail on its second row although the first one matches.
+    fail on its second row although the first one matches. The batch readers follow the same
+    rule: a JSONL line that fails to read or parse, and a fixed-format line that fails to read
+    or has an unparseable value in a field the scan reads, end the scan after the complete
+    rows before them, so an earlier row's error comes first. The JSONL reader parsed a whole
+    batch before any of it was evaluated, so `{"x": 1}` / `{"x": "a"}` / `{"x": }` with
+    `where x < 2` reported the third line's Reader Error from a file and the second row's Type
+    Mismatch from stdin.
 
 14. **Qualified `INNER JOIN` columns leaked left values when the right cell was `MISSING`.**
     Found by the multi-table differential test (`MultiQuery.lean`): `BatchHashJoinOperator`
@@ -536,6 +542,42 @@ deliberate or need a product decision:
   query reports (`filterConjOld_order_matters`). By contrast, `push_filters_below_joins` pushes
   only statically error-free conjuncts (`is_error_free_formula`, justified by
   `eval_and_swap_of_errorFree` and `join_push_left_filter_pure`).
+* **The fixed-format batch scan parses only the fields a query reads.** The row reader
+  parses every schema field of every line it reads, so an unparseable value anywhere on a
+  line is a Reader Error from stdin, on plans that take the row pipeline, and for a source
+  read directly by a computed projection, whose scan is the row reader exactly
+  (`FixedScanMode::RowCompatible`; see below). The batch scan
+  parses the pushed-down WHERE's fields of every row and the projected fields of the rows
+  that pass it. It parses each of those tokens with the row reader's rule for the field's
+  type (`i64` `from_str`, a finite `f64`, RFC 3339 timestamps, `-` as a NULL host, a
+  request with its quotes trimmed) and fails at the same first row with the same Reader
+  Error, after the rows before it. A malformed value in a field the query never reads, or in
+  a projected field of a row the pushed-down WHERE rejects, is not seen when the plan takes
+  the batch scan; `select count(*) from it` without a WHERE reads no field at all. This
+  pruning is what the two-phase scan is for: checking every field of every line would cost
+  what the row reader costs. The JSONL scans validate every consumed line in full because a
+  line's JSON grammar decides where each value ends; a fixed-format line is split into
+  tokens first, so leaving one field unparsed cannot change another.
+* **The fixed-format row reader and batch scan still read some input differently** (open).
+  The batch scan skips blank lines, which the row reader reads as rows of NULLs. It removes
+  one pair of surrounding quotes or brackets from string fields (`"agent"` reads as
+  `agent`), which the row reader keeps. And the row reader's tokenizer also ends an
+  unquoted token at `'`, `[`, `]` and a carriage return, where the batch tokenizer does not.
+  Queries over such input answer differently from stdin than from a file whose plan takes
+  the batch scan. The differential test generates JSONL tables only, so it does not see
+  these; which reading is intended needs a decision before fixed-format tables join it.
+  Until then both readings exist in the batch pipeline. A computed projection over a
+  fixed-format file used to send the query to the row pipeline; it now runs in batches,
+  and each source keeps the reading it had (`Node::fixed_scan_below`): a source the row
+  pipeline reached itself — directly under a computed projection, or under a join that ran
+  on rows — is scanned in `FixedScanMode::RowCompatible`, which has
+  the row reader's blank lines, quotes, token boundaries and whole-line validation
+  (`tests/batch_expressions.rs` compares it with stdin over 25 kinds of bad line); a source
+  below a filter or a plain projection keeps the scan described here. So
+  `select upper(user_agent) from it` returns the quoted string and
+  `select upper(user_agent) from it where elb_status_code = '200'` the unquoted one, as
+  before. What changed for the second shape is a defect: its projection used to run on rows
+  that held only the filter's columns, so an expression over any other column was NULL.
 * **Numeric equality unifies `Int64` and `Float64`** (`1 = 1.0` and `0 = 0.0 = -0.0` are true)
   consistently across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, joins, and `ORDER BY`
   without rounding `i64` through `f64` (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`).

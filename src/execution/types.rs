@@ -1054,10 +1054,10 @@ impl Node {
     /// given the one of its parent (`RowCompatible` above the root).
     ///
     /// The lenient batch scan and the row reader disagree: the scan strips the quotes of a
-    /// string, turns a token that does not parse into NULL, skips blank lines and looks only
-    /// at the fields the query reads; the row reader keeps the quotes, fails on such a token
-    /// in any field, and returns a record of NULLs for a blank line. Which of the two a
-    /// source had was decided by where batch execution began: a plan with a computed
+    /// string, skips blank lines, ends tokens differently and fails on a token that does not
+    /// parse only in the fields the query reads; the row reader keeps the quotes, fails on
+    /// such a token in any field, and returns a record of NULLs for a blank line. Which of
+    /// the two a source had was decided by where batch execution began: a plan with a computed
     /// projection over a fixed-format source ran on rows from the root down to the first
     /// subtree that could run in batches without one (lenient from there on), and a source
     /// reached on rows was read by the row reader. Now that such projections run in batches,

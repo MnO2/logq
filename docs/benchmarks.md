@@ -17,12 +17,51 @@ computed projections over ELB files were measured the same day:
 see [the typed projection kernels report](performance/2026-12-04-typed-projection-kernels.md).
 The peak-RSS figures of 108–114 MiB "with default threads" quoted below predate it: the
 input is no longer memory-mapped.
-The first section below is the current measurement and the section after it is the
-previous measurement round; the remaining sections are the historical 0.2.0 development
+The first section below is the current measurement and the two sections after it are the
+previous measurement rounds; the remaining sections are the historical 0.2.0 development
 baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not
 describe the current checkout.
 
-## Current measurements (2026-12-01)
+## Current measurements (2026-12-02)
+
+Same corpus (`jsonl-100mb.jsonl`, 457,048 rows, SHA-256
+`39768e2134e7a47c838700ca84d3dba455960d51d0fdd206b3aeb4fc48971a4a`), host model (Apple M4
+Pro, macOS 27.0.1, rustc 1.97.0) and answer-checked protocol as the previous round: two
+rounds per configuration with the binary order reversed in the second, five measured runs
+after one warmup each, and the median of the ten samples in the table. A round counts only
+if no compiler ran during it and the middle three of each query's five runs span at most
+4.5% of their median; otherwise it is repeated. `perf` is commit `a4981e4`, the same binary
+as in the previous round (SHA-256 `0a2d31b8…`). `tokenizer` is commit `fe61719` (binary
+SHA-256 `e4da1238…`), which adds the hand-written JSONL tokenizer, bitmap evaluation of IN
+lists and two error-reporting fixes. Answers were identical between the binaries.
+
+| Query | perf, 1 thread | tokenizer, 1 thread |
+| --- | ---: | ---: |
+| Full-file count | 104.0 ms | 80.6 ms |
+| Selective status filter | 107.0 ms | 84.0 ms |
+| Group by status | 111.9 ms | 88.7 ms |
+| Top-10 latency | 127.9 ms | 104.6 ms |
+| User-agent substring | 110.1 ms | 87.4 ms |
+
+Every query is 1.22–1.29× faster on one thread, `count(*)` included (1.29×). A query that
+reads no fields still tokenizes every line, because ignored values are still validated.
+The speedups are close to the tokenizer's 1 GB measurements in the CHANGELOG (1.22–1.33×
+on one thread). Peak RSS is the same for both binaries (7.6–8.8 MiB). The two
+rounds' medians agree within 1.1%, and every sample lies within 3.6% of its cell's median.
+The `perf` medians are 2.5–3.6% below the previous round's published numbers for the same
+binary. The host's speed shifts from day to day, so compare binaries within one section,
+not across sections. The suite has no IN query; the IN-list change is measured in
+[its report](performance/2026-12-01-in-list-predicate.md).
+
+Default threads are not reported for this round. Each default-thread run takes about
+20 ms, so a millisecond of scheduling delay from other work on the shared host moves a run
+by 5%. From 2026-12-02 to 2026-12-05 the host was never quiet long enough: no
+default-thread round passed the check above for both binaries, and the protocol does not
+publish rounds that fail it. The previous section's default-thread numbers remain the
+latest for `perf`. The tokenizer's default-thread speedup on the 1 GB corpus is in the
+CHANGELOG (1.14–1.29×).
+
+## Previous measurements (2026-12-01)
 
 Same corpus as the previous round (`jsonl-100mb.jsonl`, 457,048 rows, regenerated with
 `scripts/bench_e2e/gen_data.py` and verified against SHA-256

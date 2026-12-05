@@ -116,10 +116,12 @@ operators. Unsupported parents can still consume a batch child through
 
 Fixed-format files support typed batch scans, with two readers of a line
 (`FixedScanMode` in `batch_scan.rs`). The lenient one strips the quotes of a string,
-turns a token that does not parse into NULL, skips blank lines and looks only at the
-fields the query reads. The row-compatible one is the row reader exactly: every line
-is a record, strings keep their quotes, and a token the row reader rejects in any
-field of the line ends the scan with `Reader Error` after the rows before it.
+skips blank lines and looks only at the fields the query reads — the pushed-down
+WHERE's fields of every row and the projected fields of the rows that pass it — where
+a token the row reader rejects ends the scan with `Reader Error` after the rows before
+it. The row-compatible one is the row reader exactly: every line is a record, strings
+keep their quotes, tokens end where the row tokenizer ends them, and a rejected token
+in any field of any line ends the scan the same way.
 Computed projections over fixed formats run in batches on either; which one a source
 gets is the reader it had while such projections still ran on rows
 (`Node::fixed_scan_below`): row-compatible where the row pipeline reached the source

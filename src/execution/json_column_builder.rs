@@ -164,6 +164,34 @@ impl JsonColumnBuilder {
         self.mark_present();
     }
 
+    /// Drop begun rows beyond the first `rows`, with any writes a failed line left in them.
+    /// The next row begun after this reuses their slots; a type upgrade the dropped row
+    /// caused may remain, which `finish` re-derives from the final values.
+    pub(crate) fn rollback_to(&mut self, rows: usize) {
+        while self.len > rows {
+            let row = self.len - 1;
+            match &mut self.data {
+                ColumnData::Int(data) => {
+                    data.pop();
+                }
+                ColumnData::Float(data) => {
+                    data.pop();
+                }
+                ColumnData::Utf8 { data, offsets } => {
+                    data.truncate(offsets[row] as usize);
+                    offsets.pop();
+                }
+                ColumnData::Mixed(data) => {
+                    data.pop();
+                }
+                ColumnData::Empty | ColumnData::Boolean(_) => {}
+            }
+            self.null.set(row);
+            self.missing.unset(row);
+            self.len -= 1;
+        }
+    }
+
     pub(crate) fn finish(self, dictionary: bool) -> TypedColumn {
         let null = finish_bitmap(self.null, self.len);
         let missing = finish_bitmap(self.missing, self.len);
@@ -299,6 +327,43 @@ mod tests {
         );
         assert_eq!(BatchToRowAdapter::extract_value(&column, 1), Value::Null);
         assert_eq!(BatchToRowAdapter::extract_value(&column, 2), Value::Missing);
+    }
+
+    #[test]
+    fn rollback_to_drops_a_failed_lines_writes_and_keeps_the_rows_before() {
+        // `n` is an int column whose failed row wrote a string, upgrading it to dynamic
+        // values; `s` is a string column whose failed row left bytes in the arena.
+        let mut n = JsonColumnBuilder::new();
+        let mut s = JsonColumnBuilder::new();
+        n.begin_row();
+        n.put_int(1);
+        s.begin_row();
+        s.put_str("ab");
+        n.begin_row();
+        s.begin_row();
+        s.put_null();
+        // The failed line's writes, dropped by the rollback.
+        n.begin_row();
+        n.put_str("x");
+        s.begin_row();
+        s.put_str("written then dropped");
+        n.rollback_to(2);
+        s.rollback_to(2);
+        let ColumnData::Utf8 { data, offsets } = &s.data else {
+            panic!()
+        };
+        assert_eq!(data, b"ab", "the arena holds only the kept rows' bytes");
+        assert_eq!(offsets.len(), 3);
+        let n = n.finish(false);
+        assert!(
+            matches!(n, TypedColumn::Int64 { .. }),
+            "the dropped row's string must not change the final column type"
+        );
+        assert_eq!(BatchToRowAdapter::extract_value(&n, 0), Value::Int(1));
+        assert_eq!(BatchToRowAdapter::extract_value(&n, 1), Value::Missing);
+        let s = s.finish(false);
+        assert_eq!(BatchToRowAdapter::extract_value(&s, 0), Value::String("ab".into()));
+        assert_eq!(BatchToRowAdapter::extract_value(&s, 1), Value::Null);
     }
 
     #[test]
