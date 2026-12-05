@@ -15,6 +15,7 @@ use crate::functions;
 use crate::logical;
 use crate::syntax;
 
+mod batch_output;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod lifecycle_probe;
 
@@ -506,35 +507,31 @@ fn write_json_batch_record<W: Write>(
     serde_json::to_writer(writer, &JsonBatchRecord { batch, row, columns })
 }
 
+#[cfg(test)]
 fn write_json_stream<W: Write>(
-    mut writer: W,
+    writer: W,
     stream: execution::types::ExecutionStream,
     array: bool,
     query: &str,
 ) -> AppResult<()> {
-    fn write_item<W: Write, T: serde::Serialize>(
-        writer: &mut W,
-        value: &T,
-        array: bool,
-        first: &mut bool,
-    ) -> AppResult<()> {
-        if array && !*first {
-            writer.write_all(b",")?;
-        }
-        serde_json::to_writer(&mut *writer, value)?;
-        if !array {
-            writer.write_all(b"\n")?;
-        }
-        *first = false;
-        Ok(())
-    }
+    write_json_stream_threaded(writer, stream, array, query, 1)
+}
 
+/// Writes the result as NDJSON or as one JSON array. Batches are formatted natively, on up to
+/// `threads` threads once the result is large (`batch_output`).
+fn write_json_stream_threaded<W: Write>(
+    mut writer: W,
+    stream: execution::types::ExecutionStream,
+    array: bool,
+    query: &str,
+    threads: usize,
+) -> AppResult<()> {
     if array {
         writer.write_all(b"[")?;
     }
-    let mut first = true;
     match stream {
         execution::types::ExecutionStream::Rows(mut rows) => {
+            let mut first = true;
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
                 if array && !first {
                     writer.write_all(b",")?;
@@ -546,36 +543,44 @@ fn write_json_stream<W: Write>(
                 first = false;
             }
         }
-        execution::types::ExecutionStream::Batches(mut batches) => {
-            while let Some(batch) = batches
-                .next_batch()
-                .map_err(|error| render_runtime_error(query, error))?
-            {
-                if batch.len == 0 || !batch.selection.any_active(batch.len) {
-                    continue;
-                }
-                let columns = json_output_columns(&batch);
-                for row in 0..batch.len {
-                    if batch.selection.is_active(row, batch.len) {
-                        write_item(
-                            &mut writer,
-                            &JsonBatchRecord {
-                                batch: &batch,
-                                row,
-                                columns: &columns,
-                            },
-                            array,
-                            &mut first,
-                        )?;
-                    }
-                }
-            }
+        execution::types::ExecutionStream::Batches(batches) => {
+            let format = if array {
+                batch_output::BatchFormat::JsonArray
+            } else {
+                batch_output::BatchFormat::Ndjson
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
         }
     }
     if array {
         writer.write_all(b"]\n")?;
     }
     writer.flush()?;
+    Ok(())
+}
+
+/// Writes the result as CSV: rows through one `csv` writer, batches formatted natively
+/// (`batch_output`) with the same cell text and quoting.
+fn write_csv_stream<W: Write>(
+    writer: W,
+    stream: execution::types::ExecutionStream,
+    query: &str,
+    threads: usize,
+) -> AppResult<()> {
+    match stream {
+        execution::types::ExecutionStream::Rows(mut rows) => {
+            let mut writer = Writer::from_writer(writer);
+            while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                writer.write_record(record.to_csv_record())?;
+            }
+            writer.flush()?;
+        }
+        execution::types::ExecutionStream::Batches(batches) => {
+            let mut writer = std::io::BufWriter::new(writer);
+            batch_output::write_batches(&mut writer, batches, batch_output::BatchFormat::Csv, threads, query)?;
+            writer.flush()?;
+        }
+    }
     Ok(())
 }
 
@@ -663,7 +668,25 @@ pub fn run_with_memory_limit(
             .map_err(creation_error)?;
         let stdout = std::io::stdout();
         let writer = std::io::BufWriter::new(stdout.lock());
-        return write_json_stream(writer, stream, matches!(output_mode, OutputMode::Json), query_str);
+        return write_json_stream_threaded(
+            writer,
+            stream,
+            matches!(output_mode, OutputMode::Json),
+            query_str,
+            execution::types::resolve_threads(threads),
+        );
+    }
+    if matches!(output_mode, OutputMode::Csv) {
+        let stream = physical_plan
+            .get_output_with_memory_limit(variables, registry, threads, max_memory)
+            .map_err(creation_error)?;
+        let stdout = std::io::stdout();
+        return write_csv_stream(
+            stdout.lock(),
+            stream,
+            query_str,
+            execution::types::resolve_threads(threads),
+        );
     }
     let mut stream = physical_plan
         .get_with_memory_limit(variables, registry, threads, max_memory)
@@ -681,15 +704,9 @@ pub fn run_with_memory_limit(
             table.print(&mut writer)?;
             writer.flush()?;
         }
-        OutputMode::Csv => {
-            let mut wtr = Writer::from_writer(std::io::stdout());
-            while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
-                let csv_record = record.to_csv_record();
-                wtr.write_record(csv_record)?;
-            }
-            wtr.flush()?;
+        OutputMode::Csv | OutputMode::Json | OutputMode::Ndjson => {
+            unreachable!("CSV and JSON output were handled above")
         }
-        OutputMode::Json | OutputMode::Ndjson => unreachable!("JSON output was handled above"),
     }
 
     Ok(())
@@ -872,6 +889,310 @@ mod tests {
             batch.columns.pop();
             batch.names.pop();
         }
+    }
+
+    /// Batches for the output tests, optionally followed by a stream error.
+    struct ScriptedBatches {
+        batches: std::collections::VecDeque<crate::execution::batch::ColumnBatch>,
+        error: Option<execution::types::StreamError>,
+        schema: crate::execution::batch::BatchSchema,
+    }
+
+    impl crate::execution::batch::BatchStream for ScriptedBatches {
+        fn next_batch(&mut self) -> execution::types::StreamResult<Option<crate::execution::batch::ColumnBatch>> {
+            match self.batches.pop_front() {
+                Some(batch) => Ok(Some(batch)),
+                None => self.error.take().map_or(Ok(None), Err),
+            }
+        }
+        fn schema(&self) -> &crate::execution::batch::BatchSchema {
+            &self.schema
+        }
+        fn close(&self) {}
+    }
+
+    /// `count` batches of an integer, a string that needs quoting in both formats and a
+    /// float; every third batch carries a selection, every seventh is empty.
+    fn scripted(count: usize, error: bool) -> execution::types::ExecutionStream {
+        use crate::execution::batch::{BatchSchema, ColumnBatch, ColumnType, TypedColumn};
+        use crate::simd::bitmap::Bitmap;
+        use crate::simd::padded_vec::PaddedVec;
+        use crate::simd::selection::SelectionVector;
+        let names = vec!["i".to_string(), "s".to_string(), "f".to_string()];
+        let batches = (0..count)
+            .map(|batch| {
+                let len = if batch % 7 == 6 { 0 } else { 1 + batch % 5 };
+                let mut text = Vec::new();
+                let mut offsets = vec![0u32];
+                for row in 0..len {
+                    text.extend_from_slice(format!("b{batch},\"r{row}\"\n雪").as_bytes());
+                    offsets.push(text.len() as u32);
+                }
+                let mut null = Bitmap::all_set(len);
+                if len > 1 {
+                    null.unset(1);
+                }
+                let selection = if batch % 3 == 2 && len > 0 {
+                    let mut active = Bitmap::all_set(len);
+                    active.unset(0);
+                    SelectionVector::Bitmap(active)
+                } else {
+                    SelectionVector::All
+                };
+                ColumnBatch {
+                    columns: vec![
+                        TypedColumn::Int64 {
+                            data: PaddedVec::from_vec((0..len).map(|row| (batch * 10 + row) as i64).collect()),
+                            null: null.clone(),
+                            missing: Bitmap::all_set(len),
+                        },
+                        TypedColumn::Utf8 {
+                            data: PaddedVec::from_vec(text),
+                            offsets: PaddedVec::from_vec(offsets),
+                            null: Bitmap::all_set(len),
+                            missing: Bitmap::all_set(len),
+                        },
+                        TypedColumn::Float64 {
+                            data: PaddedVec::from_vec((0..len).map(|row| batch as f64 + row as f64 / 4.0).collect()),
+                            null: Bitmap::all_set(len),
+                            missing: null,
+                        },
+                    ],
+                    names: names.clone(),
+                    selection,
+                    len,
+                }
+            })
+            .collect();
+        execution::types::ExecutionStream::Batches(Box::new(ScriptedBatches {
+            batches,
+            error: error.then(|| execution::types::StreamError::General("scripted failure".into())),
+            schema: BatchSchema {
+                names,
+                types: vec![ColumnType::Int64, ColumnType::Utf8, ColumnType::Float64],
+            },
+        }))
+    }
+
+    /// Writes a result in one of the three batch formats; `None` is CSV.
+    fn write_output(
+        stream: execution::types::ExecutionStream,
+        array: Option<bool>,
+        threads: usize,
+    ) -> (Vec<u8>, AppResult<()>) {
+        let mut bytes = Vec::new();
+        let result = match array {
+            Some(array) => super::write_json_stream_threaded(&mut bytes, stream, array, "select 1", threads),
+            None => super::write_csv_stream(&mut bytes, stream, "select 1", threads),
+        };
+        (bytes, result)
+    }
+
+    /// Formatting batches on worker threads writes the bytes of the one-thread writer, which
+    /// are those of the row writer — for results below and far above the inline threshold.
+    #[test]
+    fn parallel_batch_output_writes_the_sequential_bytes_in_order() {
+        use crate::execution::batch::BatchToRowAdapter;
+        use crate::execution::types::ExecutionStream;
+        for count in [0, 1, 15, 16, 17, 40, 400] {
+            for array in [Some(true), Some(false), None] {
+                let ExecutionStream::Batches(batches) = scripted(count, false) else {
+                    unreachable!()
+                };
+                let rows = ExecutionStream::Rows(Box::new(BatchToRowAdapter::new(batches)));
+                let (expected, result) = write_output(rows, array, 1);
+                result.unwrap();
+                for threads in [1, 2, 8] {
+                    let (actual, result) = write_output(scripted(count, false), array, threads);
+                    result.unwrap();
+                    assert_eq!(
+                        String::from_utf8_lossy(&actual),
+                        String::from_utf8_lossy(&expected),
+                        "{count} batches, array {array:?}, {threads} threads"
+                    );
+                }
+            }
+        }
+    }
+
+    /// When the stream fails, the batches it returned first are all written, in order, and
+    /// then the error is reported; a writer that fails ends the output with its error.
+    #[test]
+    fn parallel_batch_output_keeps_rows_before_a_stream_error_and_reports_write_errors() {
+        for count in [3, 16, 100] {
+            for array in [Some(true), Some(false), None] {
+                let (complete, result) = write_output(scripted(count, false), array, 1);
+                result.unwrap();
+                // A JSON array is closed only after a complete stream.
+                let complete = match array {
+                    Some(true) => &complete[..complete.len() - 2],
+                    _ => &complete[..],
+                };
+                for threads in [1, 4] {
+                    let (actual, result) = write_output(scripted(count, true), array, threads);
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("scripted failure"), "{error}");
+                    assert_eq!(actual, complete, "{count} batches, array {array:?}, {threads} threads");
+                }
+            }
+        }
+
+        struct Limited {
+            left: usize,
+        }
+        impl std::io::Write for Limited {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.left < bytes.len() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"));
+                }
+                self.left -= bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for threads in [1, 4] {
+            for left in [0, 500, 20_000] {
+                let result = super::write_json_stream_threaded(
+                    Limited { left },
+                    scripted(2000, false),
+                    false,
+                    "select 1",
+                    threads,
+                );
+                assert!(result.unwrap_err().to_string().contains("closed"));
+            }
+        }
+    }
+
+    /// CSV cells of every column encoding and value kind, with duplicate column names: the
+    /// batch writer and the row writer produce the same bytes.
+    #[test]
+    fn batch_csv_output_matches_the_row_writer_for_every_column_kind() {
+        use crate::common::types::{Host, HttpRequest};
+        use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
+        use crate::execution::types::ExecutionStream;
+        use crate::simd::bitmap::Bitmap;
+        use crate::simd::padded_vec::PaddedVec;
+        use crate::simd::selection::SelectionVector;
+        use ordered_float::OrderedFloat;
+
+        let stream = || {
+            let valid = || Bitmap::all_set(4);
+            let mut null = valid();
+            null.unset(1);
+            let mut missing = valid();
+            missing.unset(2);
+            let mut object = common::types::Variables::new();
+            object.insert("k".into(), Value::Int(1));
+            let columns = vec![
+                TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(vec![i64::MIN, 0, 0, i64::MAX]),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                },
+                TypedColumn::Boolean {
+                    data: {
+                        let mut data = valid();
+                        data.unset(3);
+                        data
+                    },
+                    null: null.clone(),
+                    missing: missing.clone(),
+                },
+                TypedColumn::Utf8 {
+                    data: PaddedVec::from_vec(b"a,\"b\"\n\xe9\x9b\xaa\xff".to_vec()),
+                    offsets: PaddedVec::from_vec(vec![0, 6, 6, 6, 10]),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                },
+                TypedColumn::DictUtf8 {
+                    dict_data: PaddedVec::from_vec(b"same\r\n".to_vec()),
+                    dict_offsets: PaddedVec::from_vec(vec![0, 6]),
+                    codes: PaddedVec::from_vec(vec![0, 0, 0, 0]),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                },
+                TypedColumn::DateTime {
+                    data: PaddedVec::from_vec(vec![-1, 0, 0, 1_000_001]),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                },
+                TypedColumn::Float64 {
+                    data: PaddedVec::from_vec(vec![-0.0, 1.0, f64::NAN, 1e300]),
+                    null: valid(),
+                    missing: valid(),
+                },
+                TypedColumn::Float64 {
+                    data: PaddedVec::from_vec(vec![f64::INFINITY, 1.25, f64::MIN_POSITIVE, 1e-12]),
+                    null: valid(),
+                    missing: valid(),
+                },
+                TypedColumn::Mixed {
+                    data: vec![
+                        Value::Object(Box::new(object)),
+                        Value::Null,
+                        Value::Missing,
+                        Value::Array(vec![Value::Int(7)]),
+                    ],
+                    null: valid(),
+                    missing: valid(),
+                },
+                TypedColumn::Mixed {
+                    data: vec![
+                        Value::Host(Box::new(Host {
+                            hostname: "h,ost".into(),
+                            port: 80,
+                        })),
+                        Value::HttpRequest(Box::new(HttpRequest {
+                            http_method: "GET",
+                            url_raw: "http://example.com/\"q\"".into(),
+                            http_version: "HTTP/1.1",
+                        })),
+                        Value::String("".into()),
+                        Value::Float(OrderedFloat(2.5)),
+                    ],
+                    null: valid(),
+                    missing: valid(),
+                },
+            ];
+            let names: Vec<String> = ["a", "flag", "text", "a", "time", "f", "g", "nested", "text"]
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            let mut active = valid();
+            active.unset(2);
+            let types = vec![ColumnType::Mixed; names.len()];
+            Box::new(ScriptedBatches {
+                batches: [SelectionVector::All, SelectionVector::Bitmap(active)]
+                    .into_iter()
+                    .map(|selection| ColumnBatch {
+                        columns: columns.clone(),
+                        names: names.clone(),
+                        selection,
+                        len: 4,
+                    })
+                    .collect(),
+                error: None,
+                schema: BatchSchema { names, types },
+            })
+        };
+        let (expected, result) = write_output(
+            ExecutionStream::Rows(Box::new(BatchToRowAdapter::new(stream()))),
+            None,
+            1,
+        );
+        result.unwrap();
+        let (actual, result) = write_output(ExecutionStream::Batches(stream()), None, 1);
+        result.unwrap();
+        assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected));
+        // The first `a` and the first `text` are overwritten by the later columns of that name.
+        assert!(
+            expected.starts_with(b"true,\"same\r\n\",1969-12-31 23:59:59.999999 +00:00,-0,inf,{...},\"h,ost:80\"\n"),
+            "{:?}",
+            String::from_utf8_lossy(&expected)
+        );
     }
 
     #[test]

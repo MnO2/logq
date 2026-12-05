@@ -505,3 +505,50 @@ fn tiny_runs_keep_every_value_kind_and_tie_order() {
         }
     }
 }
+
+/// CSV, JSON and NDJSON output of a large result — formatted a batch at a time on worker
+/// threads — is byte for byte the output of the row pipeline, at every thread count, with and
+/// without a full sort.
+#[test]
+fn large_output_bytes_match_the_row_pipeline_in_every_format() {
+    let lines = sort_table();
+    let layouts = layouts(&lines, 3);
+    let plain = layouts.plain.display().to_string();
+    let run = |table: Option<&str>, stdin: Option<&Path>, sql: &str, format: &str, threads: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+        command
+            .args(["query", "--output", format, "--threads", threads, "--table"])
+            .arg(format!("it:jsonl={}", table.unwrap_or("stdin")))
+            .arg(sql);
+        match stdin {
+            Some(path) => command.stdin(Stdio::from(std::fs::File::open(path).unwrap())),
+            None => command.stdin(Stdio::null()),
+        };
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{sql} ({format}, {threads} threads): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    for sql in [
+        "select id, s, n, f, t from it where k >= 1",
+        "select id, s, n, f, t, s from it order by n desc, s asc",
+    ] {
+        for format in ["csv", "json", "ndjson"] {
+            let reference = run(None, Some(&layouts.plain), sql, format, "1");
+            assert!(reference.len() > 4 * 1024 * 1024, "{sql} ({format}) is a large result");
+            for threads in ["1", "4", "0"] {
+                let actual = run(Some(&plain), None, sql, format, threads);
+                assert!(
+                    actual == reference,
+                    "{sql}: {format} output with --threads {threads} differs from the row pipeline \
+                     ({} bytes against {})",
+                    actual.len(),
+                    reference.len()
+                );
+            }
+        }
+    }
+}
