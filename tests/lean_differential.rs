@@ -26,6 +26,11 @@
 //! The top-N queries additionally run with two and eight threads, so the `(task, row)`
 //! tie-break is checked across task-to-worker assignments.
 //!
+//! Every query that sorts its whole output (ORDER BY without LIMIT) additionally runs on the
+//! three pipelines with the external merge sort forced: a sorted run is spilled every one to
+//! three rows and merged with fan-in two, in several passes (`row-spill`, `batch-spill`,
+//! `parallel-spill`; `kWayMerge_eq_stableSort` and `kWayMerge_passes` in `lean/Logq/Sort.lean`).
+//!
 //! The model receives each query as an explicit tree; the SQL text is printed with only the
 //! parentheses that the parser's precedence requires, plus an occasional redundant pair, so
 //! the test also checks how the parser groups operators: arithmetic under IS, LIKE, IN and
@@ -1133,11 +1138,37 @@ fn error_kind(stderr: &str) -> Option<&'static str> {
     }
 }
 
+/// Runs made on a `-spill` pipeline, to report and to notice if no query ever qualified.
+static SPILL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A pipeline named `<base>-spill` is `<base>` with the full sort forced through the external
+/// merge sort: `LOGQ_SORT_RUN_ROWS` cuts a sorted run every one to three rows and
+/// `LOGQ_SORT_FAN_IN=2` makes the merge take several passes (`kWayMerge_passes`).
+fn spill_base<'a>(command: &mut Command, sql: &str, pipeline: &'a str) -> &'a str {
+    command.env_remove("LOGQ_SORT_RUN_ROWS").env_remove("LOGQ_SORT_FAN_IN");
+    match pipeline.strip_suffix("-spill") {
+        Some(base) => {
+            SPILL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            command
+                .env("LOGQ_SORT_RUN_ROWS", (1 + sql.len() % 3).to_string())
+                .env("LOGQ_SORT_FAN_IN", "2");
+            base
+        }
+        None => pipeline,
+    }
+}
+
+/// Whether the query sorts its whole output: an ORDER BY without LIMIT.
+fn is_full_sort(sql: &str) -> bool {
+    sql.contains(" order by ") && !sql.contains(" limit ")
+}
+
 /// One pipeline's result: rows, or the error message.
 fn run_logq(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
     command.args(["query", "--output", "json"]);
     let full = dir.join("table.jsonl");
+    let pipeline = spill_base(&mut command, sql, pipeline);
     match pipeline {
         "row" => {
             command.args(["--threads", "1", "--table", "it:jsonl=stdin"]);
@@ -1281,6 +1312,9 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         if index >= queries + DISTINCT_QUERIES {
             pipelines.extend(["parallel2", "parallel8"]);
         }
+        if is_full_sort(&q.sql) {
+            pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
+        }
         for pipeline in pipelines {
             let answer = if pipeline.starts_with("parallel") {
                 chunked_answer
@@ -1354,10 +1388,16 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
+    let spill_runs = SPILL_RUNS.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), {} divergences",
+        "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), \
+         {spill_runs} forced-spill runs of full sorts so far, {} divergences",
         scenarios * (12 + (DISTINCT_QUERIES + TOPN_QUERIES) as u64),
         failures.len()
+    );
+    assert!(
+        scenarios < 48 || spill_runs > 0,
+        "no generated query was a full sort: the forced-spill pipelines never ran"
     );
     assert!(
         failures.is_empty(),
@@ -1711,6 +1751,7 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
     command.args(["query", "--output", "json"]);
     let full_a = dir.join("a.jsonl");
     let full_b = dir.join("b.jsonl");
+    let pipeline = spill_base(&mut command, sql, pipeline);
     match pipeline {
         "row" => {
             command.args(["--threads", "1", "--table", "a:jsonl=stdin", "--table"]);
@@ -1855,8 +1896,12 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
 
     let mut failures = Vec::new();
     for ((q, seq_answer), chunked_answer) in generated.iter().zip(&seq_answers).zip(&chunked_answers) {
-        for pipeline in ["row", "batch", "parallel"] {
-            let answer = if pipeline == "parallel" {
+        let mut pipelines = vec!["row", "batch", "parallel"];
+        if is_full_sort(&q.sql) {
+            pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
+        }
+        for pipeline in pipelines {
+            let answer = if pipeline.starts_with("parallel") {
                 chunked_answer
             } else {
                 seq_answer
