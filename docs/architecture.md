@@ -37,6 +37,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/prefix_sort.rs` | Sort-key encoding and bounded top-N heap |
 | `src/execution/columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
 | `src/app/batch_output.rs` | Batch-native NDJSON/JSON/CSV formatting, parallel for large results |
+| `src/execution/star_scan.rs` | `SELECT *` over JSONL files: records decoded from their lines after the batch stages |
 | `src/functions/` | Registered scalar functions and shared function handles |
 | `src/simd/` | Typed kernels, bitmaps, selection vectors, padded storage |
 
@@ -186,6 +187,7 @@ the original evaluation path.
 | Approximate aggregates | Sketch state per group |
 | DISTINCT | Seen row keys (encoded); with worker-local DISTINCT, one key set per worker until merged |
 | ORDER BY without LIMIT | The input batches as typed columns, plus one key entry and one order word per row; under `--max-memory`, one run's worth at a time, the rest in a temporary file |
+| `SELECT *` over JSONL files | The lines of the rows in flight, as one string column; records only where rows are written |
 | ORDER BY with LIMIT k | At most k candidate rows in a bounded heap; on an eligible parallel scan (k ≤ 16,384), one such heap per worker plus the consumer's merge heap |
 | Cross/outer/hash joins | Materialized join inputs and optional hash state |
 | UNION ALL | Left stream followed by right stream |
@@ -264,6 +266,21 @@ streaming DISTINCT operator emits (`dedup_chunks` in
 operator, so input after the requested rows stays unread. With `--max-memory`,
 DISTINCT also keeps the streaming operator: each worker would retain its own copy
 of a key that occurs in several chunks.
+
+`SELECT *` over JSONL files has no fixed set of columns, so its rows cannot be
+batches of fields. They are batches of *lines* instead (`star_scan.rs`): the scan
+decodes only the fields the WHERE and the ORDER BY read and keeps each row's line —
+the bytes `read_line` would frame, line ending included — in a last string column
+(`JsonProjection::with_line`). Filter, full sort (spilling under `--max-memory`) and
+bounded top-N run as the batch operators on those columns, in parallel where the
+source allows. The record is decoded from its line, with the row reader's decoder,
+only for a row that is written: on the formatting threads for NDJSON and JSON, and
+through `StarRecordStream` for CSV, the table and the row API. Decoding last gives
+the rows of decoding first (`lateFilterSort`, `lateFilterTopN` in
+[verification](verification.md)); the scan validates every line it consumes, so the
+errors are the row reader's too. A LIMIT without ORDER BY, stdin, and a predicate
+that may read any field (a wildcard path, a subquery) keep the row reader: the first
+must not read past the rows it returns.
 
 A full `ORDER BY` (no LIMIT) on the batch pipeline keeps its input batches as
 typed columns (`columnar_sort.rs`) and builds one fixed-width entry of `u64` words
@@ -411,7 +428,9 @@ CSV, JSON and NDJSON take batches when the plan produces them
 with one call. After 16 batches, up to eight threads format batches while the
 calling thread keeps pulling — at most twice that many batches ahead of the one
 being written — and writes the buffers in batch order. The bytes are those of the
-row writers. When the stream fails, every batch it returned first is written
+row writers. For a `SELECT *`, whose batches carry lines, the formatting threads
+decode each record and write it as the row writer does; its CSV goes through the
+row writer itself, which checks that every record has as many fields as the first. When the stream fails, every batch it returned first is written
 before the error is reported.
 
 JSON output encodes both MISSING and NULL values as `null`; explicit projection

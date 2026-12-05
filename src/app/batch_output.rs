@@ -26,7 +26,7 @@ use std::thread::JoinHandle;
 /// Batches formatted on the calling thread before worker threads are started: small results
 /// never pay for threads.
 const INLINE_BATCHES: usize = 16;
-/// Most formatting threads; beyond this the single writer is the limit.
+/// Most threads formatting fields; beyond this the single writer is the limit.
 const MAX_WORKERS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,7 +336,12 @@ pub(super) fn write_batches<W: Write>(
     threads: usize,
     query: &str,
 ) -> AppResult<()> {
-    let workers = threads.min(MAX_WORKERS);
+    // Formatting fields is light enough that eight threads keep up with the writer; decoding
+    // the records of a `SELECT *` is not, and takes every thread.
+    let workers = match format {
+        BatchFormat::StarNdjson | BatchFormat::StarJsonArray => threads,
+        _ => threads.min(MAX_WORKERS),
+    };
     let mut first = true;
     let mut buffer = Vec::new();
     let mut inline = 0;
