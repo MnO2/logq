@@ -4,80 +4,92 @@
 
 use crate::common::types::{Value, f64_trunc_to_checked_i64};
 use crate::execution::types::ExpressionError;
-use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
+use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use ordered_float::OrderedFloat;
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // ── Existing operator-style functions ──
 
-    registry.register_builtin_plus(FunctionDef {
-        name: "Plus".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => a
-                .checked_add(*b)
-                .map(Value::Int)
-                .ok_or(ExpressionError::NumericOverflow),
-            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 + b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + *b as f64))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Plus,
+        FunctionDef {
+            name: "Plus".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => a
+                    .checked_add(*b)
+                    .map(Value::Int)
+                    .ok_or(ExpressionError::NumericOverflow),
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 + b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
-    registry.register(FunctionDef {
-        name: "Minus".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => a
-                .checked_sub(*b)
-                .map(Value::Int)
-                .ok_or(ExpressionError::NumericOverflow),
-            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 - b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - *b as f64))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Minus,
+        FunctionDef {
+            name: "Minus".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => a
+                    .checked_sub(*b)
+                    .map(Value::Int)
+                    .ok_or(ExpressionError::NumericOverflow),
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 - b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
-    registry.register_builtin_times(FunctionDef {
-        name: "Times".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => a
-                .checked_mul(*b)
-                .map(Value::Int)
-                .ok_or(ExpressionError::NumericOverflow),
-            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 * b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * *b as f64))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Times,
+        FunctionDef {
+            name: "Times".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => a
+                    .checked_mul(*b)
+                    .map(Value::Int)
+                    .ok_or(ExpressionError::NumericOverflow),
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 * b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
-    registry.register(FunctionDef {
-        name: "Divide".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    Ok(Value::Null)
-                } else {
-                    a.checked_div(*b)
-                        .map(Value::Int)
-                        .ok_or(ExpressionError::NumericOverflow)
+    registry.register_builtin(
+        BuiltinKernel::Divide,
+        FunctionDef {
+            name: "Divide".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        Ok(Value::Null)
+                    } else {
+                        a.checked_div(*b)
+                            .map(Value::Int)
+                            .ok_or(ExpressionError::NumericOverflow)
+                    }
                 }
-            }
-            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 / b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / *b as f64))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 / b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // ── Basic math (Arity::Exact(1)) ──
 

@@ -1,13 +1,16 @@
-//! Batch projection: moves whole columns for plain column maps, and evaluates bound scalar
-//! expressions over the active rows for computed projections, row by row in SELECT-list order.
-//! When a row fails, the rows before it are passed on and then that row's error is raised.
+//! Batch projection: moves whole columns for plain column maps, and evaluates computed
+//! projections over the active rows — with typed column kernels (`batch_kernels`) where an
+//! expression has one, row by row in SELECT-list order otherwise. Either way, when a row fails,
+//! the rows before it are passed on and then the error of that row's first failing expression
+//! is raised.
 
 use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
 use crate::execution::batch::*;
 use crate::execution::batch_expression::BoundExpression;
+use crate::execution::batch_kernels::{Frontier, KernelInput};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::types::StreamResult;
-use crate::execution::types::{Expression, Named};
+use crate::execution::types::{Expression, ExpressionError, Named};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 #[cfg(test)]
@@ -119,18 +122,22 @@ impl BatchStream for BatchExpressionOperator {
         }
         let mut passthrough = vec![None; self.schema.names.len()];
         let mut typed: Vec<Option<TypedColumn>> = (0..self.schema.names.len()).map(|_| None).collect();
-        let mut typed_occurrences = vec![false; self.bound.len()];
+        // Expressions already evaluated for the whole batch; the row loop skips them.
+        let mut evaluated = vec![false; self.bound.len()];
+        // The first failure in row order, then SELECT-list order: (row, position, error).
+        let mut failure: Option<(usize, usize, ExpressionError)> = None;
         // Moving an arena can retain inactive rows or spare capacity that the
         // old materialization discarded. Preserve budgeted-query behavior until
         // ownership transfer and compaction have shared memory accounting.
         if !self.output_memory.is_enabled() {
+            // The expression whose value each output column holds: its last occurrence.
             let mut final_expressions = vec![None; self.schema.names.len()];
             for (position, output) in self.output_positions.iter().enumerate() {
                 final_expressions[*output] = Some(position);
             }
             let mut used = vec![false; batch.columns.len()];
-            for (output, position) in final_expressions.into_iter().enumerate().rev() {
-                let Some(position) = position else { continue };
+            for (output, position) in final_expressions.iter().enumerate().rev() {
+                let Some(position) = *position else { continue };
                 let expression = &self.bound[position];
                 if let Some(source) = expression.direct_column() {
                     if !used[source] {
@@ -141,7 +148,34 @@ impl BatchStream for BatchExpressionOperator {
                     // Only this final, pure and non-throwing occurrence is
                     // precomputed. Overwritten expressions still execute below.
                     typed[output] = Some(column);
-                    typed_occurrences[position] = true;
+                    evaluated[position] = true;
+                }
+            }
+            // Column kernels, in SELECT-list order. Each sees the rows before the first
+            // failure found so far: an earlier expression fails first on that row itself.
+            let active = batch.selection.to_bitmap(batch.len);
+            let input = KernelInput { batch: &batch };
+            for (position, expression) in self.bound.iter_mut().enumerate() {
+                let output = self.output_positions[position];
+                let is_final = final_expressions[output] == Some(position);
+                if evaluated[position] {
+                    continue;
+                }
+                if expression.direct_column().is_some() && (!is_final || passthrough[output].is_some()) {
+                    // A plain column read cannot fail, and its value is moved or not kept.
+                    continue;
+                }
+                let mut frontier = Frontier::new(failure.as_ref().map_or(batch.len, |(row, ..)| *row));
+                let Some(operand) = expression.evaluate_column(&input, &active, &mut frontier) else {
+                    continue;
+                };
+                evaluated[position] = true;
+                if let Some((row, error)) = frontier.into_failure() {
+                    failure = Some((row, position, error));
+                }
+                // An overwritten expression was evaluated for its errors only.
+                if is_final {
+                    typed[output] = Some(operand.into_output(batch.len, &active));
                 }
             }
         }
@@ -150,29 +184,39 @@ impl BatchStream for BatchExpressionOperator {
             .zip(&typed)
             .map(|(source, typed)| (source.is_none() && typed.is_none()).then(|| vec![Value::Missing; batch.len]))
             .collect();
-        // The first failing row and its error; the rows before it are still passed on.
-        let mut failure = None;
-        'rows: for row in (0..batch.len).filter(|&row| batch.selection.is_active(row, batch.len)) {
-            // Keep row/SELECT-list evaluation order, including overwritten
-            // aliases whose expressions can still report an error.
-            for (position, (expression, output)) in self.bound.iter_mut().zip(&self.output_positions).enumerate() {
-                if typed_occurrences[position] || (columns[*output].is_none() && expression.direct_column().is_some()) {
-                    continue;
-                }
-                let value = match expression.evaluate(&batch, row) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        failure = Some((row, error));
+        // What is left is evaluated row by row, up to the failure the kernels found: on
+        // that row only the expressions before the failing one are still reached.
+        let reached = failure.as_ref().map(|(row, position, _)| (*row, *position));
+        let by_rows: Vec<usize> = (0..self.bound.len())
+            .filter(|&position| {
+                !evaluated[position]
+                    && (columns[self.output_positions[position]].is_some()
+                        || self.bound[position].direct_column().is_none())
+            })
+            .collect();
+        if !by_rows.is_empty() {
+            'rows: for row in (0..batch.len).filter(|&row| batch.selection.is_active(row, batch.len)) {
+                // Keep row/SELECT-list evaluation order, including overwritten
+                // aliases whose expressions can still report an error.
+                for &position in &by_rows {
+                    if reached.is_some_and(|reached| (row, position) > reached) {
                         break 'rows;
                     }
-                };
-                if let Some(column) = &mut columns[*output] {
-                    column[row] = value;
+                    let value = match self.bound[position].evaluate(&batch, row) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            failure = Some((row, position, error));
+                            break 'rows;
+                        }
+                    };
+                    if let Some(column) = &mut columns[self.output_positions[position]] {
+                        column[row] = value;
+                    }
                 }
             }
         }
         let selection = match &failure {
-            Some((row, _)) => batch.selection.before(*row, batch.len),
+            Some((row, ..)) => batch.selection.before(*row, batch.len),
             None => batch.selection,
         };
         let mut input: Vec<_> = batch.columns.into_iter().map(Some).collect();
@@ -197,7 +241,7 @@ impl BatchStream for BatchExpressionOperator {
             self.output_memory.resize(estimate_batch(&output))?;
         }
         match failure {
-            Some((_, error)) => self.failed.defer(output, error.into()),
+            Some((_, _, error)) => self.failed.defer(output, error.into()),
             None => Ok(Some(output)),
         }
     }
@@ -464,6 +508,120 @@ mod tests {
         let output = operator.next_batch().unwrap().unwrap();
         assert!(output.selection.is_active(0, 4) && !output.selection.is_active(1, 4));
         assert_eq!(operator.next_batch().err().unwrap().to_string(), "Type Mismatch");
+    }
+
+    /// A kernel finds its failing row before the row loop runs. The loop must still evaluate,
+    /// in order, what the row evaluator reaches before that failure — and nothing after it.
+    #[test]
+    fn kernel_failures_keep_row_then_select_list_order_with_row_evaluated_expressions() {
+        use crate::functions::{Arity, FunctionDef, NullHandling};
+        use std::sync::Mutex;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let mut registry = crate::functions::register_all().unwrap();
+        registry
+            .register(FunctionDef {
+                name: "record".into(),
+                arity: Arity::Exact(2),
+                null_handling: NullHandling::Custom,
+                func: Box::new(move |args| {
+                    recorded.lock().unwrap().push((args[0].clone(), args[1].clone()));
+                    if args[1] == Value::String("fail".into()) {
+                        Err(ExpressionError::TypeMismatch)
+                    } else {
+                        Ok(args[1].clone())
+                    }
+                }),
+            })
+            .unwrap();
+        let registry = Arc::new(registry);
+        let function = |name: &str, arguments: Vec<Expression>| {
+            Expression::Function(
+                name.into(),
+                arguments
+                    .into_iter()
+                    .map(|argument| Named::Expression(argument, None))
+                    .collect(),
+            )
+        };
+        let record = |tag: i64| function("record", vec![Expression::Constant(Value::Int(tag)), field("x")]);
+        // `lower(3)` is a kernel call of constants: it fails on the first active row.
+        let lower_of_int = function("lower", vec![Expression::Constant(Value::Int(3))]);
+        let upper = function("upper", vec![field("s")]);
+        let batch = |x: [&str; 4]| {
+            let mut active = Bitmap::all_set(4);
+            active.unset(0);
+            ColumnBatch {
+                columns: vec![
+                    crate::execution::json_batch_scan::typed_column(
+                        x.iter().map(|value| Value::String((*value).into())).collect(),
+                    ),
+                    crate::execution::json_batch_scan::typed_column(
+                        ["a", "b", "c", "d"]
+                            .iter()
+                            .map(|value| Value::String((*value).into()))
+                            .collect(),
+                    ),
+                ],
+                names: vec!["x".into(), "s".into()],
+                selection: SelectionVector::Bitmap(active),
+                len: 4,
+            }
+        };
+        let named = |expression: Expression, alias: &str| Named::Expression(expression, Some(alias.into()));
+
+        // Kernel failure on row 1 at position 2: positions 0 and 1 of row 1 are still reached.
+        let mut operator = expression_operator(
+            batch(["skip", "one", "two", "three"]),
+            vec![
+                named(record(0), "a"),
+                named(upper.clone(), "u"),
+                named(lower_of_int.clone(), "bad"),
+                named(record(3), "b"),
+            ],
+            registry.clone(),
+        );
+        assert_eq!(operator.next_batch().err().unwrap().to_string(), "Invalid Arguments");
+        assert_eq!(
+            std::mem::take(&mut *calls.lock().unwrap()),
+            vec![(Value::Int(0), Value::String("one".into()))]
+        );
+
+        // A row-evaluated expression that fails earlier on the same row wins.
+        let mut operator = expression_operator(
+            batch(["skip", "fail", "two", "three"]),
+            vec![named(record(0), "a"), named(lower_of_int.clone(), "bad")],
+            registry.clone(),
+        );
+        assert_eq!(operator.next_batch().err().unwrap().to_string(), "Type Mismatch");
+        assert_eq!(calls.lock().unwrap().drain(..).count(), 1);
+
+        // Without a kernel failure, a row failure cuts the kernel's column as well.
+        let mut operator = expression_operator(
+            batch(["skip", "one", "fail", "three"]),
+            vec![named(upper.clone(), "u"), named(record(1), "r"), named(upper, "u2")],
+            registry,
+        );
+        let output = operator.next_batch().unwrap().unwrap();
+        let rows: Vec<_> = (0..4).filter(|&row| output.selection.is_active(row, 4)).collect();
+        assert_eq!(rows, [1]);
+        assert!(matches!(&output.columns[0], TypedColumn::Utf8 { .. }));
+        for column in [0, 2] {
+            assert_eq!(
+                BatchToRowAdapter::extract_value(&output.columns[column], 1),
+                Value::String("B".into())
+            );
+            assert_eq!(
+                BatchToRowAdapter::extract_value(&output.columns[column], 0),
+                Value::Missing
+            );
+        }
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&output.columns[1], 1),
+            Value::String("one".into())
+        );
+        assert_eq!(operator.next_batch().err().unwrap().to_string(), "Type Mismatch");
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     fn float_chain(mut expression: Expression, constants: &[f64]) -> Expression {

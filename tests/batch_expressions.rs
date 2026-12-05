@@ -198,6 +198,78 @@ fn float_plus_chains_preserve_prefix_limit_and_overwritten_errors() {
     }
 }
 
+/// Rows that cycle through a low-cardinality string column (dictionary-encoded by the scan),
+/// a high-cardinality one, NULL, MISSING, an empty string and text beyond ASCII.
+fn string_rows(rows: usize) -> String {
+    let mut input = String::new();
+    for row in 0..rows {
+        let method = ["GET", "post", "Put", "DELETE"][row % 4];
+        match row % 11 {
+            3 => input.push_str(&format!("{{\"method\":null,\"path\":\"/api/v1/resource/{row}\",\"keep\":true}}\n")),
+            5 => input.push_str(&format!("{{\"path\":\"/a//{row}\",\"keep\":true}}\n")),
+            7 => input.push_str("{\"method\":\"\",\"path\":\"\",\"keep\":false}\n"),
+            9 => input.push_str(&format!(
+                "{{\"method\":\"Stra\u{df}e \u{3a3}\u{391}\u{3a3}\",\"path\":\"/\u{130}i/{row}/\u{e9}\",\"keep\":true}}\n"
+            )),
+            _ => input.push_str(&format!(
+                "{{\"method\":\"{method}\",\"path\":\"/api/v1/resource/{row}\",\"keep\":true}}\n"
+            )),
+        }
+    }
+    input
+}
+
+fn assert_row_parity(input: &str, sql: &str) {
+    let expected = run(input, sql, 1, true);
+    for threads in [1, 4] {
+        let actual = run(input, sql, threads, false);
+        assert_eq!(
+            (
+                actual.status.code(),
+                String::from_utf8_lossy(&actual.stdout),
+                String::from_utf8_lossy(&actual.stderr)
+            ),
+            (
+                expected.status.code(),
+                String::from_utf8_lossy(&expected.stdout),
+                String::from_utf8_lossy(&expected.stderr)
+            ),
+            "threads={threads}: {sql}"
+        );
+    }
+}
+
+#[test]
+fn string_kernels_match_rows_on_dictionary_and_plain_columns() {
+    let input = string_rows(2600);
+    for sql in [
+        "select lower(method) as m, upper(method) as u, upper(path) as p from it",
+        "select split_part(path, '/', 5) as id, split_part(path, '//', 2) as rest, split_part(method, 'e', 1) as head from it",
+        "select split_part(path, '/', 0) as none, split_part(path, '', 2) as first, split_part(path, '/', 99) as far from it",
+        "select lower(upper(method)) as m, upper(split_part(path, '/', 2)) as api, method from it where keep = true",
+        "select upper(method) as method, lower(method) as method, method as original from it",
+        "select lower(method) as m, count(*) as c from it group by m order by m asc",
+        "select distinct upper(method) as m from it order by m asc",
+        "select upper(path) as p from it order by p desc limit 5",
+    ] {
+        assert_batch(sql);
+        assert_row_parity(&input, sql);
+    }
+    // A value that is not a string fails on its own row, after the rows before it.
+    for bad_row in [0, 5, 1023, 1024, 2500] {
+        let mut lines: Vec<&str> = input.lines().collect();
+        lines[bad_row] = "{\"method\":7,\"path\":[1],\"keep\":true}";
+        let input = lines.join("\n");
+        for sql in [
+            "select lower(method) as m from it",
+            "select upper(path) as p, lower(method) as m from it",
+            "select split_part(path, '/', 2) as p from it where keep = true",
+        ] {
+            assert_row_parity(&input, sql);
+        }
+    }
+}
+
 #[test]
 fn case_and_coalesce_only_evaluate_selected_branches() {
     let input = "{\"x\":4,\"keep\":true}\n{\"x\":9,\"keep\":false}\n{\"x\":null}\n";

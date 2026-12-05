@@ -65,13 +65,21 @@ impl FunctionDef {
 /// No name lookup or registry identity check is needed at execution time.
 struct RegisteredFunction {
     definition: FunctionDef,
-    builtin_arithmetic: Option<BuiltinArithmetic>,
+    kernel: Option<BuiltinKernel>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BuiltinArithmetic {
+/// A built-in function that has a typed column kernel (`execution::batch_kernels`). The tag is
+/// set by the function library's own registration only, never by name, so a function a caller
+/// registers as `plus` or `lower` is always called row by row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuiltinKernel {
     Plus,
+    Minus,
     Times,
+    Divide,
+    Lower,
+    Upper,
+    SplitPart,
 }
 
 pub(crate) struct ResolvedFunction(Arc<RegisteredFunction>);
@@ -82,11 +90,16 @@ impl ResolvedFunction {
     }
 
     pub(crate) fn is_builtin_plus(&self) -> bool {
-        self.0.builtin_arithmetic == Some(BuiltinArithmetic::Plus)
+        self.0.kernel == Some(BuiltinKernel::Plus)
     }
 
     pub(crate) fn is_builtin_times(&self) -> bool {
-        self.0.builtin_arithmetic == Some(BuiltinArithmetic::Times)
+        self.0.kernel == Some(BuiltinKernel::Times)
+    }
+
+    /// The column kernel of this function, when it is the built-in one.
+    pub(crate) fn kernel(&self) -> Option<BuiltinKernel> {
+        self.0.kernel
     }
 }
 
@@ -146,21 +159,13 @@ impl FunctionRegistry {
         self.register_entry(def, None)
     }
 
-    // Only arithmetic registration supplies this trusted implementation tag.
-    // Public registration is always opaque, including functions named Plus or Times.
-    pub(super) fn register_builtin_plus(&mut self, def: FunctionDef) -> Result<(), RegistryError> {
-        self.register_entry(def, Some(BuiltinArithmetic::Plus))
+    // Only the function library's own registration supplies this trusted implementation tag.
+    // Public registration is always opaque, including functions named Plus or lower.
+    pub(super) fn register_builtin(&mut self, kernel: BuiltinKernel, def: FunctionDef) -> Result<(), RegistryError> {
+        self.register_entry(def, Some(kernel))
     }
 
-    pub(super) fn register_builtin_times(&mut self, def: FunctionDef) -> Result<(), RegistryError> {
-        self.register_entry(def, Some(BuiltinArithmetic::Times))
-    }
-
-    fn register_entry(
-        &mut self,
-        def: FunctionDef,
-        builtin_arithmetic: Option<BuiltinArithmetic>,
-    ) -> Result<(), RegistryError> {
+    fn register_entry(&mut self, def: FunctionDef, kernel: Option<BuiltinKernel>) -> Result<(), RegistryError> {
         let key = def.name.to_ascii_lowercase();
         if self.functions.contains_key(&key) {
             return Err(RegistryError::DuplicateFunction(def.name.clone()));
@@ -169,7 +174,7 @@ impl FunctionRegistry {
             key,
             Arc::new(RegisteredFunction {
                 definition: def,
-                builtin_arithmetic,
+                kernel,
             }),
         );
         Ok(())

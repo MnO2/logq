@@ -2,7 +2,7 @@
 
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
-use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
+use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // Concat: binary string concatenation operator
@@ -21,26 +21,32 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // upper: convert string to uppercase
-    registry.register(FunctionDef {
-        name: "upper".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => Ok(Value::String(s.to_uppercase())),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Upper,
+        FunctionDef {
+            name: "upper".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => Ok(Value::String(s.to_uppercase())),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // lower: convert string to lowercase
-    registry.register(FunctionDef {
-        name: "lower".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => Ok(Value::String(s.to_lowercase())),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Lower,
+        FunctionDef {
+            name: "lower".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => Ok(Value::String(s.to_lowercase())),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // char_length: return character length of string
     registry.register(FunctionDef {
@@ -326,21 +332,24 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // split_part: split_part(string, delimiter, index) → String (1-based)
-    registry.register(FunctionDef {
-        name: "split_part".to_string(),
-        arity: Arity::Exact(3),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
-            (Value::String(s), Value::String(delim), Value::Int(idx)) => {
-                if *idx <= 0 {
-                    return Ok(Value::String("".into()));
+    registry.register_builtin(
+        BuiltinKernel::SplitPart,
+        FunctionDef {
+            name: "split_part".to_string(),
+            arity: Arity::Exact(3),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
+                (Value::String(s), Value::String(delim), Value::Int(idx)) => {
+                    if *idx <= 0 {
+                        return Ok(Value::String("".into()));
+                    }
+                    let part = s.split(delim.as_str()).nth((*idx - 1) as usize).unwrap_or("");
+                    Ok(Value::String(part.into()))
                 }
-                let part = s.split(delim.as_str()).nth((*idx - 1) as usize).unwrap_or("");
-                Ok(Value::String(part.into()))
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // concat_ws: concat_ws(separator, str1, str2, ...) → String
     // Uses Custom null handling to skip null values but propagate null separator
