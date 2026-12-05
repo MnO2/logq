@@ -309,6 +309,22 @@ def showError : EvalError → String
   | .numericOverflow => "numeric-overflow"
   | .invalidType => "invalid-type"
 
+def sliceChunks (rows : List Row) (cuts : List Nat) : List (List Row) :=
+  let rec go (prev : Nat) : List Nat → List (List Row)
+    | [] => [rows.drop prev]
+    | c :: rest => ((rows.drop prev).take (c - prev)) :: go c rest
+  go 0 cuts
+
+def writeResult (stdout : IO.FS.Stream) (r : Except EvalError Result) : IO Unit := do
+  match r with
+  | .error e => stdout.putStrLn s!"error {showError e}"
+  | .ok res =>
+    stdout.putStrLn "ok"
+    stdout.putStrLn (" ".intercalate ("cols" :: res.columns))
+    for row in res.rows do
+      stdout.putStrLn (" ".intercalate ("row" :: row.map showValue))
+  stdout.putStrLn "end"
+
 def main (args : List String) : IO UInt32 := do
   let [path] := args
     | IO.eprintln "usage: logq-model <casefile>"; return 2
@@ -333,13 +349,36 @@ def main (args : List String) : IO UInt32 := do
       | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
       | .ok query =>
         let env : TableEnv := tables.map fun (n, arr) => (n, arr.toList)
-        match runMultiQuery env query with
-        | .error e => stdout.putStrLn s!"error {showError e}"
-        | .ok res =>
-          stdout.putStrLn "ok"
-          stdout.putStrLn (" ".intercalate ("cols" :: res.columns))
-          for row in res.rows do
-            stdout.putStrLn (" ".intercalate ("row" :: row.map showValue))
-        stdout.putStrLn "end"
-    | .ok _ => IO.eprintln s!"line {lineNo}: expected (table …), (row …), or (query …)"; return 1
+        writeResult stdout (runMultiQuery env query)
+    | .ok (.list [.atom "query-chunks", .list cutAtoms, q]) =>
+      let parseCut : SExp → Except String Nat
+        | .atom s => match s.toNat? with | some n => .ok n | none => .error s!"bad cut '{s}'"
+        | _ => .error "bad cut"
+      let cuts ← match cutAtoms.mapM parseCut with
+        | .ok cs => pure cs
+        | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
+      match parseQuery q with
+      | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
+      | .ok query =>
+        let rows := (tables.find? (·.1 == "it")).map (·.2.toList) |>.getD []
+        writeResult stdout (runQueryChunked (sliceChunks rows cuts) query)
+    | .ok (.list [.atom "query-multi-chunks", .list tblSpecs, q]) =>
+      let parseCut : SExp → Except String Nat
+        | .atom s => match s.toNat? with | some n => .ok n | none => .error s!"bad cut '{s}'"
+        | _ => .error "bad cut"
+      let parseTblSpec : SExp → Except String (String × List Nat)
+        | .list (.atom tbl :: cutAtoms) => do
+          let cs ← cutAtoms.mapM parseCut
+          return (tbl, cs)
+        | _ => .error "malformed table chunk spec"
+      let specs ← match tblSpecs.mapM parseTblSpec with
+        | .ok ss => pure ss
+        | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
+      match parseMultiQuery q with
+      | .error e => IO.eprintln s!"line {lineNo}: {e}"; return 1
+      | .ok query =>
+        let env : TableEnv := tables.map fun (n, arr) => (n, arr.toList)
+        let chunks : ChunkEnv := specs.map fun (n, cs) => (n, sliceChunks (env.get n) cs)
+        writeResult stdout (runMultiQueryChunked env chunks query)
+    | .ok _ => IO.eprintln s!"line {lineNo}: expected (table …), (row …), (query …), (query-chunks …), or (query-multi-chunks …)"; return 1
   return 0

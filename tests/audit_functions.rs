@@ -5,19 +5,20 @@ use ordered_float::OrderedFloat;
 #[test]
 fn array_sort_uses_numeric_order_without_rounding_integers() {
     let registry = register_all().unwrap();
+    let two_pow_53: i64 = 1i64 << 53;
     assert_eq!(
         registry.call(
             "array_sort",
             &[Value::Array(vec![
-                Value::Int(16_777_217),
-                Value::Float(OrderedFloat(16_777_216.0)),
-                Value::Int(16_777_215)
+                Value::Int(two_pow_53 + 1),
+                Value::Float(OrderedFloat(two_pow_53 as f64)),
+                Value::Int(two_pow_53 - 1)
             ])]
         ),
         Ok(Value::Array(vec![
-            Value::Int(16_777_215),
-            Value::Float(OrderedFloat(16_777_216.0)),
-            Value::Int(16_777_217)
+            Value::Int(two_pow_53 - 1),
+            Value::Float(OrderedFloat(two_pow_53 as f64)),
+            Value::Int(two_pow_53 + 1)
         ]))
     );
 }
@@ -67,7 +68,7 @@ fn character_lengths_count_unicode_scalars() {
 #[test]
 fn string_positions_handle_full_integer_range() {
     let registry = register_all().unwrap();
-    for index in [i32::MIN, -1, 0] {
+    for index in [i64::MIN, -1, 0] {
         assert_eq!(
             registry.call("substring", &[Value::String("臺灣🦀".into()), Value::Int(index)]),
             Ok(Value::String("臺灣🦀".into()))
@@ -85,7 +86,7 @@ fn string_positions_handle_full_integer_range() {
         );
     }
     assert_eq!(
-        registry.call("substring", &[Value::String("臺灣🦀".into()), Value::Int(i32::MAX)]),
+        registry.call("substring", &[Value::String("臺灣🦀".into()), Value::Int(i64::MAX)]),
         Ok(Value::String("".into()))
     );
     assert_eq!(
@@ -94,7 +95,7 @@ fn string_positions_handle_full_integer_range() {
             &[
                 Value::String("a/b/c".into()),
                 Value::String("/".into()),
-                Value::Int(i32::MAX)
+                Value::Int(i64::MAX)
             ]
         ),
         Ok(Value::String("".into()))
@@ -105,11 +106,11 @@ fn string_positions_handle_full_integer_range() {
 fn integer_arithmetic_overflow_returns_errors() {
     let registry = register_all().unwrap();
     for (name, args) in [
-        ("plus", vec![Value::Int(i32::MAX), Value::Int(1)]),
-        ("minus", vec![Value::Int(i32::MIN), Value::Int(1)]),
-        ("times", vec![Value::Int(i32::MAX), Value::Int(2)]),
-        ("divide", vec![Value::Int(i32::MIN), Value::Int(-1)]),
-        ("abs", vec![Value::Int(i32::MIN)]),
+        ("plus", vec![Value::Int(i64::MAX), Value::Int(1)]),
+        ("minus", vec![Value::Int(i64::MIN), Value::Int(1)]),
+        ("times", vec![Value::Int(i64::MAX), Value::Int(2)]),
+        ("divide", vec![Value::Int(i64::MIN), Value::Int(-1)]),
+        ("abs", vec![Value::Int(i64::MIN)]),
     ] {
         assert!(registry.call(name, &args).is_err(), "{name}");
     }
@@ -120,7 +121,7 @@ fn remainder_of_minimum_integer_by_minus_one_is_zero() {
     let registry = register_all().unwrap();
     for name in ["mod", "modulus"] {
         assert_eq!(
-            registry.call(name, &[Value::Int(i32::MIN), Value::Int(-1)]),
+            registry.call(name, &[Value::Int(i64::MIN), Value::Int(-1)]),
             Ok(Value::Int(0))
         );
         assert_eq!(registry.call(name, &[Value::Int(1), Value::Int(0)]), Ok(Value::Null));
@@ -131,7 +132,7 @@ fn remainder_of_minimum_integer_by_minus_one_is_zero() {
 fn bit_shifts_validate_the_shift_width() {
     let registry = register_all().unwrap();
     for name in ["bitwise_shift_left", "bitwise_shift_right"] {
-        for width in [i32::MIN, -1, 32, i32::MAX] {
+        for width in [i64::MIN, -1, 64, 1i64 << 32, i64::MAX] {
             assert!(
                 registry.call(name, &[Value::Int(1), Value::Int(width)]).is_err(),
                 "{name}({width})"
@@ -139,8 +140,8 @@ fn bit_shifts_validate_the_shift_width() {
         }
     }
     assert_eq!(
-        registry.call("bitwise_shift_left", &[Value::Int(1), Value::Int(31)]),
-        Ok(Value::Int(i32::MIN))
+        registry.call("bitwise_shift_left", &[Value::Int(1), Value::Int(63)]),
+        Ok(Value::Int(i64::MIN))
     );
     assert_eq!(
         registry.call("bitwise_shift_right", &[Value::Int(-2), Value::Int(1)]),

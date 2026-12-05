@@ -212,8 +212,8 @@ pub(crate) fn typed_column(values: Vec<Value>) -> TypedColumn {
                 missing.unset(row);
                 continue;
             }
-            Value::Int(_) => ColumnType::Int32,
-            Value::Float(_) => ColumnType::Float32,
+            Value::Int(_) => ColumnType::Int64,
+            Value::Float(_) => ColumnType::Float64,
             Value::Boolean(_) => ColumnType::Boolean,
             Value::String(value) => {
                 string_bytes += value.len();
@@ -228,7 +228,7 @@ pub(crate) fn typed_column(values: Vec<Value>) -> TypedColumn {
         });
     }
     match kind.unwrap_or(ColumnType::Mixed) {
-        ColumnType::Int32 => {
+        ColumnType::Int64 => {
             // Include SIMD tail padding in the allocation made before filling.
             let mut data = PaddedVecBuilder::with_capacity(len + 8);
             for value in values {
@@ -237,13 +237,13 @@ pub(crate) fn typed_column(values: Vec<Value>) -> TypedColumn {
                     _ => 0,
                 });
             }
-            TypedColumn::Int32 {
+            TypedColumn::Int64 {
                 data: data.seal(),
                 null,
                 missing,
             }
         }
-        ColumnType::Float32 => {
+        ColumnType::Float64 => {
             let mut data = PaddedVecBuilder::with_capacity(len + 8);
             for value in values {
                 data.push(match value {
@@ -251,7 +251,7 @@ pub(crate) fn typed_column(values: Vec<Value>) -> TypedColumn {
                     _ => 0.0,
                 });
             }
-            TypedColumn::Float32 {
+            TypedColumn::Float64 {
                 data: data.seal(),
                 null,
                 missing,
@@ -356,10 +356,10 @@ mod tests {
         assert_eq!(scan.schema().types, vec![ColumnType::Mixed; 4]);
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 3);
-        assert!(matches!(batch.columns[0], TypedColumn::Int32 { .. }));
+        assert!(matches!(batch.columns[0], TypedColumn::Int64 { .. }));
         assert!(matches!(batch.columns[1], TypedColumn::Utf8 { .. }));
         assert!(matches!(batch.columns[2], TypedColumn::Boolean { .. }));
-        assert!(matches!(batch.columns[3], TypedColumn::Float32 { .. }));
+        assert!(matches!(batch.columns[3], TypedColumn::Float64 { .. }));
         let expected = [
             Value::Int(7),
             Value::String("hello".into()),
@@ -393,7 +393,9 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[0], row), expected);
+            let actual = BatchToRowAdapter::extract_value(&batch.columns[0], row);
+            assert_eq!(std::mem::discriminant(&actual), std::mem::discriminant(&expected));
+            assert_eq!(actual, expected);
         }
     }
 
@@ -404,7 +406,7 @@ mod tests {
         let mut scan = scanner(input, &["x"]);
         let first = scan.next_batch().unwrap().unwrap();
         assert_eq!(first.len, BATCH_SIZE);
-        assert!(matches!(first.columns[0], TypedColumn::Int32 { .. }));
+        assert!(matches!(first.columns[0], TypedColumn::Int64 { .. }));
         let second = scan.next_batch().unwrap().unwrap();
         assert_eq!(second.len, 1);
         assert!(matches!(second.columns[0], TypedColumn::Utf8 { .. }));
@@ -426,6 +428,9 @@ mod tests {
     fn test_json_batch_validation_matches_projected_reader() {
         for input in [
             r#"{"x":1,"ignored":1e9999}"#,
+            r#"{"x":1,"ignored":9223372036854775808}"#,
+            r#"{"x":1,"ignored":-9223372036854775809}"#,
+            r#"{"x":1,"ignored":18446744073709551615}"#,
             r#"{"x":1,"ignored":"\uD800"}"#,
             r#"{"x":1,"ignored":{"\uD800":0}}"#,
             r#"{"x":1,"ignored":[1,]}"#,
@@ -444,8 +449,7 @@ mod tests {
 
     #[test]
     fn test_json_batch_matches_reader_for_escaped_keys_duplicates_and_nested_values() {
-        let input =
-            r#"{"omit":0,"\u0078":{"a":1,"b":2,"a":3},"x":[null,{"a":1,"b":2,"a":4}],"f":18446744073709551615}"#;
+        let input = r#"{"omit":0,"\u0078":{"a":1,"b":2,"a":3},"x":[null,{"a":1,"b":2,"a":4}],"f":9223372036854775807}"#;
         let fields = vec!["x".to_string(), "f".to_string(), "absent".to_string()];
         let mut reader = ReaderBuilder::new("jsonl".into())
             .with_required_fields(fields.clone())
@@ -701,6 +705,11 @@ mod tests {
     }
 
     fn assert_value_bits_eq(actual: &Value, expected: &Value, context: &str) {
+        assert_eq!(
+            std::mem::discriminant(actual),
+            std::mem::discriminant(expected),
+            "value variant {actual:?} vs {expected:?}: {context}"
+        );
         match (actual, expected) {
             (Value::Float(actual), Value::Float(expected)) => {
                 assert_eq!(actual.0.to_bits(), expected.0.to_bits(), "float bits: {context}");
@@ -977,8 +986,8 @@ mod tests {
             r#"{"x":false,"x":1.5}"#,
             r#"{"x":{"a":[1,2]},"x":"last"}"#,
             r#"{"x":"obsolete","x":{"a":1,"a":2}}"#,
-            r#"{"x":18446744073709551615}"#,
-            r#"{"x":-2147483649}"#,
+            r#"{"x":9223372036854775807}"#,
+            r#"{"x":-9223372036854775808}"#,
         ];
         // Rotate the first retained type to cover every typed-to-Mixed upgrade.
         for start in 0..rows.len() {

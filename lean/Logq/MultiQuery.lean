@@ -234,6 +234,89 @@ def runSetOp (env : TableEnv) (op : SetOpKind)
     let out := SetOp.except true (resultToRows lres) (resultToRows rres)
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
 
+/-- Chunked parallel join + `WHERE` + `GROUP BY` matching morsel-parallel probing of an
+immutable `Arc<HashJoinTable>` with per-shard `BatchGroupByOperator` partial states merged
+in shard order (`ParallelAggregateStream`). -/
+def aggJoinChunked (probeOne : Row → Except EvalError (List Row))
+    (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
+    (probeChunks : List (List Row)) : Except EvalError (List (List Value)) := do
+  let kinds := aggs.map (·.2.kind)
+  let init : List (Group Float) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
+  let states ← probeChunks.mapM fun chunk =>
+    chunk.foldlM (init := init) fun gs l => do
+      let joined ← probeOne l
+      joined.foldlM (init := gs) fun gs' r => do
+        if !(← passesWhere r w) then return gs'
+        let kvals := keys.map r.get
+        let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
+        Group.insertRow f64Ops kinds gs' (kvals, args)
+  let merged := match states with
+    | [] => init
+    | s :: rest => rest.foldl (Group.mergeGroups f64Ops) s
+  merged.mapM fun g => do
+    let vals ← g.accs.mapM finalize
+    return g.rep ++ vals
+
+/-- Named table chunk layouts for parallel shard execution. -/
+abbrev ChunkEnv := List (String × List (List Row))
+
+def ChunkEnv.get (env : ChunkEnv) (name : String) : List (List Row) :=
+  match env.find? (·.1 == name) with
+  | some (_, cs) => cs
+  | none => []
+
+/-- Run any single-table or multi-table query over explicit per-table shard partitions. -/
+def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → Except EvalError Result
+  | .single tbl q => runQueryChunked (chunks.get tbl) q
+  | .join kind leftTbl rightTbl equiKeys residual body =>
+    if body.limit == some 0 then
+      .ok ⟨joinBodyColumns body, []⟩
+    else match body with
+    | .scan .. => runJoin env kind leftTbl rightTbl equiKeys residual body
+    | .agg keys aggs w order lim =>
+      let (jt, probeChunks, buildRows, probeKey, buildKey, merge, nullPad) :
+          Join.JoinType × List (List Row) × List Row × (Row → List Value) × (Row → List Value) ×
+            (Row → Row → Row) × (Row → Row) :=
+        match kind with
+        | .right =>
+          ( Join.JoinType.left,
+            chunks.get rightTbl,
+            env.get leftTbl,
+            fun r => equiKeys.map fun (_, rk) => r.get rk,
+            fun l => equiKeys.map fun (lk, _) => l.get lk,
+            fun r l => prefixRow rightTbl r ++ prefixRow leftTbl l,
+            fun r => prefixRow rightTbl r )
+        | .inner =>
+          ( Join.JoinType.inner,
+            chunks.get leftTbl,
+            env.get rightTbl,
+            fun l => equiKeys.map fun (lk, _) => l.get lk,
+            fun r => equiKeys.map fun (_, rk) => r.get rk,
+            fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r,
+            fun l => prefixRow leftTbl l )
+        | .left =>
+          ( Join.JoinType.left,
+            chunks.get leftTbl,
+            env.get rightTbl,
+            fun l => equiKeys.map fun (lk, _) => l.get lk,
+            fun r => equiKeys.map fun (_, rk) => r.get rk,
+            fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r,
+            fun l => prefixRow leftTbl l )
+      let resFn : Row → Row → Except EvalError Truth := fun l r =>
+        match residual with
+        | none => .ok (some true)
+        | some c => whereTruth (merge l r) c
+      let table := Join.buildTable buildKey buildRows
+      let probeOne : Row → Except EvalError (List Row) :=
+        Join.probeRow probeKey merge nullPad resFn jt table
+      do
+        let cols := keys.map lastSegment ++ aggs.map Prod.fst
+        let out ← aggJoinChunked probeOne keys aggs w probeChunks
+        let out := if order.isEmpty then out else orderRows cols order out
+        return ⟨cols, applyLimit lim out⟩
+  | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
+
 /-- Run any single-table or multi-table query over `env`. -/
 def runMultiQuery (env : TableEnv) : MultiQuery → Except EvalError Result
   | .single tbl q => runQuery (env.get tbl) q

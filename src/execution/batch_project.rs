@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(operator.next_batch().err().unwrap().to_string(), "Type Mismatch");
     }
 
-    fn float_chain(mut expression: Expression, constants: &[f32]) -> Expression {
+    fn float_chain(mut expression: Expression, constants: &[f64]) -> Expression {
         for &value in constants {
             expression = Expression::Function(
                 "plus".into(),
@@ -480,7 +480,16 @@ mod tests {
     }
 
     fn float_batch() -> ColumnBatch {
-        let data = vec![16777216.0, -16777216.0, f32::NAN, f32::INFINITY, -0.0, 4.0, 9.0, 12.0];
+        let data = vec![
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+            f64::NAN,
+            f64::INFINITY,
+            -0.0,
+            4.0,
+            9.0,
+            12.0,
+        ];
         let len = data.len();
         let mut null = Bitmap::all_set(len);
         null.unset(5);
@@ -489,7 +498,7 @@ mod tests {
         let mut active = Bitmap::all_set(len);
         active.unset(7);
         ColumnBatch {
-            columns: vec![TypedColumn::Float32 {
+            columns: vec![TypedColumn::Float64 {
                 data: PaddedVec::from_vec(data),
                 null,
                 missing,
@@ -503,7 +512,7 @@ mod tests {
     #[test]
     fn float_plus_projection_builds_typed_nullish_output_and_preserves_budget_fallback() {
         let make_batch = || ColumnBatch {
-            columns: vec![TypedColumn::Float32 {
+            columns: vec![TypedColumn::Float64 {
                 data: PaddedVec::from_vec(vec![1.0, 2.0]),
                 null: Bitmap::all_unset(2),
                 missing: {
@@ -523,8 +532,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(&output.columns[0], TypedColumn::Float32 { .. }),
-            "direct Float32 output avoids Value staging even for nullish inputs"
+            matches!(&output.columns[0], TypedColumn::Float64 { .. }),
+            "direct Float64 output avoids Value staging even for nullish inputs"
         );
         assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 0), Value::Null);
         assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 1), Value::Missing);
@@ -552,7 +561,7 @@ mod tests {
         let batch = float_batch();
         let schema = BatchSchema {
             names: batch.names.clone(),
-            types: vec![ColumnType::Float32],
+            types: vec![ColumnType::Float64],
         };
         let mut scalar = BoundExpression::bind(&chain, &schema, &Variables::new(), &registry);
         let expected: Vec<_> = (0..batch.len)
@@ -586,8 +595,8 @@ mod tests {
         }
         assert_eq!(
             BatchToRowAdapter::extract_value(&output.columns[1], 0),
-            Value::Float(16777216.0.into()),
-            "each f32 step must round; cannot collapse into +8"
+            Value::Float(9_007_199_254_740_992.0.into()),
+            "each f64 step must round; cannot collapse into +8"
         );
     }
 
@@ -835,12 +844,12 @@ mod tests {
 
     #[test]
     fn test_project_selects_columns() {
-        let col_a = TypedColumn::Int32 {
+        let col_a = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![1, 2, 3]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
         };
-        let col_b = TypedColumn::Int32 {
+        let col_b = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 30]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -868,7 +877,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["a".to_string(), "b".to_string()],
-            types: vec![ColumnType::Int32, ColumnType::Int32],
+            types: vec![ColumnType::Int64, ColumnType::Int64],
         };
         let mut proj = BatchProjectOperator::new(
             Box::new(OneBatch {
@@ -881,18 +890,18 @@ mod tests {
         assert_eq!(result.columns.len(), 1);
         assert_eq!(result.names, vec!["b".to_string()]);
         match &result.columns[0] {
-            TypedColumn::Int32 { data, .. } => {
+            TypedColumn::Int64 { data, .. } => {
                 assert_eq!(data[0], 10);
                 assert_eq!(data[1], 20);
                 assert_eq!(data[2], 30);
             }
-            _ => panic!("expected Int32"),
+            _ => panic!("expected Int64"),
         }
     }
 
     #[test]
     fn test_project_preserves_selection() {
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![1, 2, 3]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -923,7 +932,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let mut proj = BatchProjectOperator::new(
             Box::new(OneBatch {
@@ -943,7 +952,7 @@ mod tests {
         let mut missing = Bitmap::all_set(3);
         missing.unset(2);
         let batch = ColumnBatch {
-            columns: vec![TypedColumn::Float32 {
+            columns: vec![TypedColumn::Float64 {
                 data: PaddedVec::from_vec(vec![1.5, 0.0, 0.0]),
                 null,
                 missing,
@@ -954,7 +963,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["lat".into()],
-            types: vec![ColumnType::Float32],
+            types: vec![ColumnType::Float64],
         };
         let mut proj = BatchProjectOperator::with_projection(
             Box::new(ExpressionBatch {
@@ -965,8 +974,8 @@ mod tests {
         );
         let out = proj.next_batch().unwrap().unwrap();
         assert_eq!(out.names, vec!["lat_a", "lat_b"]);
-        assert!(matches!(&out.columns[0], TypedColumn::Float32 { .. }));
-        assert!(matches!(&out.columns[1], TypedColumn::Float32 { .. }));
+        assert!(matches!(&out.columns[0], TypedColumn::Float64 { .. }));
+        assert!(matches!(&out.columns[1], TypedColumn::Float64 { .. }));
         for col in &out.columns {
             assert_eq!(BatchToRowAdapter::extract_value(col, 0), Value::Float(1.5.into()));
             assert_eq!(BatchToRowAdapter::extract_value(col, 1), Value::Null);
@@ -976,7 +985,7 @@ mod tests {
 
     #[test]
     fn cached_plan_refreshes_on_schema_change_and_identity_fast_path() {
-        let make_col = |vals: Vec<i32>| TypedColumn::Int32 {
+        let make_col = |vals: Vec<i64>| TypedColumn::Int64 {
             null: Bitmap::all_set(vals.len()),
             missing: Bitmap::all_set(vals.len()),
             data: PaddedVec::from_vec(vals),
@@ -995,7 +1004,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["a".into(), "b".into()],
-            types: vec![ColumnType::Int32, ColumnType::Int32],
+            types: vec![ColumnType::Int64, ColumnType::Int64],
         };
         let mut proj = BatchProjectOperator::new(
             Box::new(PrecomputedBatchStream::new(vec![b1, b2], schema)),

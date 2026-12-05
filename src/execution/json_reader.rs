@@ -130,11 +130,15 @@ impl RecordDecoder {
     }
 
     pub(crate) fn decode(&mut self, line: &str) -> Result<Variables, serde_json::Error> {
-        if let Some((keys, fields)) = &mut self.roots {
-            if let Ok(variables) = crate::execution::json_tokenizer::decode_fast(line, keys, fields) {
-                return Ok(variables);
-            }
-        }
+        let fast = match &mut self.roots {
+            None => crate::execution::json_tokenizer::decode_fast(line, None),
+            Some((keys, fields)) => crate::execution::json_tokenizer::decode_fast(line, Some((keys, fields))),
+        };
+        let range_error = match fast {
+            Ok(variables) => return Ok(variables),
+            Err(crate::execution::json_tokenizer::FastError::NumberOutOfRange) => true,
+            Err(crate::execution::json_tokenizer::FastError::Bail) => false,
+        };
         let fields = match &mut self.roots {
             None => RecordFields::All,
             Some((keys, fields)) => RecordFields::Resolved(keys, fields),
@@ -142,6 +146,9 @@ impl RecordDecoder {
         let mut deserializer = serde_json::Deserializer::from_str(line);
         let variables = (&mut deserializer).deserialize_map(RecordVisitor(fields))?;
         deserializer.end()?;
+        if range_error {
+            return Err(serde::de::Error::custom("number out of range"));
+        }
         Ok(variables)
     }
 }
@@ -209,31 +216,24 @@ pub(crate) fn parse_projected_columns_framed(
     columns: &mut [JsonColumnBuilder],
     projection: Option<&[JsonFieldProjection]>,
 ) -> Result<(), serde_json::Error> {
-    if crate::execution::json_tokenizer::parse_columns_fast(line, keys, columns, projection).is_ok() {
-        return Ok(());
-    }
-    // The fast path decided nothing: serde_json parses the line and is
-    // authoritative. Column writes the fast path left behind are a prefix of
-    // the writes this parse repeats, and an error discards the batch.
+    let range_error = match crate::execution::json_tokenizer::parse_columns_fast(line, keys, columns, projection) {
+        Ok(()) => return Ok(()),
+        Err(crate::execution::json_tokenizer::FastError::NumberOutOfRange) => true,
+        Err(crate::execution::json_tokenizer::FastError::Bail) => false,
+    };
+    // The fast path did not accept the line: serde_json produces authoritative
+    // syntax/position errors, and any out-of-range integer/float still errors.
     let mut deserializer = serde_json::Deserializer::from_str(line);
     (&mut deserializer).deserialize_map(ColumnsVisitor {
         keys,
         columns,
         projection,
     })?;
-    deserializer.end()
-}
-
-/// One JSON value, decoded from exactly `slice` with the seeds above: the fast
-/// path hands nested wanted values here so dynamic decoding stays identical.
-pub(crate) fn parse_value_slice(
-    slice: &str,
-    projection: Option<&JsonFieldProjection>,
-) -> Result<Value, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(slice);
-    let value = ValueSeed::<true>(projection).deserialize(&mut deserializer)?;
     deserializer.end()?;
-    Ok(value.expect("a materializing seed yields a value"))
+    if range_error {
+        return Err(serde::de::Error::custom("number out of range"));
+    }
+    Ok(())
 }
 
 struct ColumnsVisitor<'a> {
@@ -292,23 +292,21 @@ impl<'de> Visitor<'de> for ColumnValueSeed<'_> {
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<(), E> {
-        match i32::try_from(value) {
-            Ok(value) => self.0.put_int(value),
-            Err(_) => self.0.put_float(value as f64 as f32),
-        }
+        self.0.put_int(value);
         Ok(())
     }
 
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<(), E> {
-        match i32::try_from(value) {
-            Ok(value) => self.0.put_int(value),
-            Err(_) => self.0.put_float(value as f64 as f32),
-        }
+        let value = i64::try_from(value).map_err(|_| E::custom("number out of range"))?;
+        self.0.put_int(value);
         Ok(())
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<(), E> {
-        self.0.put_float(value as f32);
+        if !value.is_finite() {
+            return Err(E::custom("number out of range"));
+        }
+        self.0.put_float(value);
         Ok(())
     }
 
@@ -478,21 +476,19 @@ impl<'de, const MATERIALIZE: bool> Visitor<'de> for ValueSeed<'_, MATERIALIZE> {
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(MATERIALIZE.then(|| match i32::try_from(value) {
-            Ok(value) => Value::Int(value),
-            Err(_) => Value::Float(OrderedFloat(value as f64 as f32)),
-        }))
+        Ok(MATERIALIZE.then_some(Value::Int(value)))
     }
 
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(MATERIALIZE.then(|| match i32::try_from(value) {
-            Ok(value) => Value::Int(value),
-            Err(_) => Value::Float(OrderedFloat(value as f64 as f32)),
-        }))
+        let value = i64::try_from(value).map_err(|_| E::custom("number out of range"))?;
+        Ok(MATERIALIZE.then_some(Value::Int(value)))
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Ok(MATERIALIZE.then_some(Value::Float(OrderedFloat(value as f32))))
+        if !value.is_finite() {
+            return Err(E::custom("number out of range"));
+        }
+        Ok(MATERIALIZE.then_some(Value::Float(OrderedFloat(value))))
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -963,9 +959,15 @@ mod tests {
         }
     }
 
-    /// Equality that `assert_eq!` on `Value` would miss: floats must match in
-    /// bits (-0.0 is not 0.0) and object keys must match in order.
+    /// Equality that `assert_eq!` on `Value` would miss: `Int` vs `Float`
+    /// variants must match, floats must match in bits (-0.0 is not 0.0), and
+    /// object keys must match in order.
     fn assert_value_bits_eq(actual: &Value, expected: &Value, line: &str) {
+        assert_eq!(
+            std::mem::discriminant(actual),
+            std::mem::discriminant(expected),
+            "value variant {actual:?} vs {expected:?}: {line:?}"
+        );
         match (actual, expected) {
             (Value::Float(actual), Value::Float(expected)) => {
                 assert_eq!(
@@ -997,14 +999,37 @@ mod tests {
         }
     }
 
-    /// Runs `lines` in order through a row reader and a column reader that keep
-    /// their state (key predictions, open batch) across lines, as the scan
-    /// operators do, and checks every outcome against [`serde_outcome`]:
-    /// errors by exact message, values bit for bit, pruned to `projection`.
+    fn prune_value(value: &Value, projection: &JsonFieldProjection) -> Value {
+        match (value, projection.children()) {
+            (Value::Object(object), Some(children)) => Value::Object(Box::new(
+                object
+                    .iter()
+                    .filter_map(|(key, value)| children.get(key).map(|child| (key.clone(), prune_value(value, child))))
+                    .collect(),
+            )),
+            _ => value.clone(),
+        }
+    }
+
+    fn prune_variables(variables: &Variables, projection: &JsonProjection) -> Variables {
+        variables
+            .iter()
+            .filter_map(|(key, value)| {
+                let field = projection.fields().get(key)?;
+                Some((key.clone(), prune_value(value, field)))
+            })
+            .collect()
+    }
+
+    /// Runs `lines` in order through an unprojected row reader, a projected row
+    /// reader, and a column reader that keep their state (key predictions, open
+    /// batch) across lines, and checks every outcome against [`serde_outcome`]
+    /// (for syntax/escape/depth errors) and against each other bit for bit.
     fn assert_readers_match_serde(lines: &[String], projection: &JsonProjection) {
         use crate::execution::batch::BatchToRowAdapter;
         let names = projection.names();
         let fields: Vec<JsonFieldProjection> = names.iter().map(|name| projection.fields()[name].clone()).collect();
+        let mut full_decoder = RecordDecoder::new(None);
         let mut decoder = RecordDecoder::new(Some(projection));
         let mut keys = KeyResolver::new(names);
         let mut batch: Vec<JsonColumnBuilder> = names.iter().map(|_| JsonColumnBuilder::new()).collect();
@@ -1014,17 +1039,21 @@ mod tests {
             "one batch per helper call"
         );
         for line in lines {
-            let expected = serde_outcome(line);
+            let serde_res = serde_outcome(line);
+            let full_decoded = full_decoder.decode(line);
             let decoded = decoder.decode(line);
-            match &expected {
+            match &serde_res {
                 Err(message) => {
+                    assert_eq!(
+                        full_decoded.as_ref().err().map(ToString::to_string).as_ref(),
+                        Some(message),
+                        "full row reader error: {line:?}"
+                    );
                     assert_eq!(
                         decoded.as_ref().err().map(ToString::to_string).as_ref(),
                         Some(message),
                         "row reader error: {line:?}"
                     );
-                    // An error aborts a real batch; parse into scratch columns so
-                    // the open batch keeps accumulating the valid lines.
                     let mut scratch: Vec<JsonColumnBuilder> = names.iter().map(|_| JsonColumnBuilder::new()).collect();
                     let parsed = parse_projected_columns(line, &mut keys, &mut scratch, Some(&fields));
                     assert_eq!(
@@ -1033,22 +1062,28 @@ mod tests {
                         "column reader error: {line:?}"
                     );
                 }
-                Ok(value) => {
-                    let serde_json::Value::Object(object) = value else {
-                        panic!("object line expected: {line:?}");
-                    };
-                    let expected_variables: Variables = object
-                        .iter()
-                        .filter_map(|(key, value)| {
-                            let field = projection.fields().get(key)?;
-                            Some((key.clone(), full_parse(value, field)))
-                        })
-                        .collect();
-                    assert_variables_bits_eq(&decoded.expect("row reader must accept"), &expected_variables, line);
-                    parse_projected_columns(line, &mut keys, &mut batch, Some(&fields))
-                        .unwrap_or_else(|error| panic!("column reader must accept {line:?}: {error}"));
-                    expected_rows.push(expected_variables);
-                }
+                Ok(_) => match full_decoded {
+                    Err(err) => {
+                        // Out-of-range integer or non-finite single-rounded float:
+                        // every reader must reject consistently.
+                        assert!(
+                            err.to_string().contains("number out of range"),
+                            "unexpected non-serde rejection {err} for {line:?}"
+                        );
+                        assert!(decoded.is_err(), "projected row reader must also reject {line:?}");
+                        let mut scratch: Vec<JsonColumnBuilder> =
+                            names.iter().map(|_| JsonColumnBuilder::new()).collect();
+                        let parsed = parse_projected_columns(line, &mut keys, &mut scratch, Some(&fields));
+                        assert!(parsed.is_err(), "column reader must also reject {line:?}");
+                    }
+                    Ok(full_vars) => {
+                        let expected_variables = prune_variables(&full_vars, projection);
+                        assert_variables_bits_eq(&decoded.expect("row reader must accept"), &expected_variables, line);
+                        parse_projected_columns(line, &mut keys, &mut batch, Some(&fields))
+                            .unwrap_or_else(|error| panic!("column reader must accept {line:?}: {error}"));
+                        expected_rows.push(expected_variables);
+                    }
+                },
             }
         }
         let columns: Vec<_> = batch.into_iter().map(|column| column.finish(false)).collect();
@@ -1061,10 +1096,29 @@ mod tests {
         }
     }
 
-    /// Every number conversion the readers perform, pinned against serde_json:
-    /// the i64/u64/f64 visitor split, the Int32 funnel, the lossy f64 algorithm
-    /// (19-digit truncation, POW10 scaling, saturated exponents), range errors,
-    /// and malformed digits — in wanted, ignored, and nested positions.
+    /// Independent number oracle for the Int64 / Float64 JSON number contract.
+    fn parse_json_number_oracle(text: &str) -> Result<Value, ()> {
+        // First require RFC 8259 grammar via serde_json (note: serde_json rejects
+        // 1e309 / 1e9999 too; for valid syntax we check our exact numeric bounds).
+        if serde_json::from_str::<serde_json::Value>(text).is_err() {
+            return Err(());
+        }
+        if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+            if text == "-0" {
+                return Ok(Value::Float(OrderedFloat(-0.0)));
+            }
+            return text.parse::<i64>().map(Value::Int).map_err(|_| ());
+        }
+        let f: f64 = text.parse().map_err(|_| ())?;
+        if !f.is_finite() {
+            return Err(());
+        }
+        Ok(Value::Float(OrderedFloat(f)))
+    }
+
+    /// Every number conversion the readers perform, pinned against the exact
+    /// Int64 / single-rounding Float64 contract and serde_json grammar errors —
+    /// in wanted, ignored, array, and nested positions.
     #[test]
     fn number_conversions_and_errors_match_serde_exactly() {
         let numbers = [
@@ -1100,6 +1154,7 @@ mod tests {
             "16777217.0",
             "-16777217",
             "9007199254740993",
+            "9007199254740993.0",
             "1.0000000000000002",
             "1e0",
             "1E5",
@@ -1151,15 +1206,35 @@ mod tests {
             "0x10",
             "1.2.3",
         ];
-        for chunk in numbers.chunks(48) {
-            let mut lines = Vec::new();
-            for number in chunk {
-                lines.push(format!("{{\"a\":{number}}}"));
-                lines.push(format!("{{\"drop\":{number},\"a\":1}}"));
-                lines.push(format!("{{\"a\":[{number}]}}"));
-                lines.push(format!("{{\"n\":{{\"x\":{number}}}}}"));
+        let proj = projection(&[&["a"], &["n", "x"]]);
+        for number in numbers {
+            let expected = parse_json_number_oracle(number);
+            let direct = format!("{{\"a\":{number}}}");
+            let ignored = format!("{{\"drop\":{number},\"a\":1}}");
+            let array = format!("{{\"a\":[{number}]}}");
+            let nested = format!("{{\"n\":{{\"x\":{number}}}}}");
+            assert_readers_match_serde(&[direct.clone(), ignored.clone(), array.clone(), nested.clone()], &proj);
+            let mut full = RecordDecoder::new(None);
+            match expected {
+                Ok(expected_val) => {
+                    let vars = full.decode(&direct).unwrap();
+                    assert_value_bits_eq(&vars["a"], &expected_val, &direct);
+                    let arr_vars = full.decode(&array).unwrap();
+                    assert_value_bits_eq(&arr_vars["a"], &Value::Array(vec![expected_val.clone()]), &array);
+                    let nested_vars = full.decode(&nested).unwrap();
+                    if let Value::Object(inner) = &nested_vars["n"] {
+                        assert_value_bits_eq(&inner["x"], &expected_val, &nested);
+                    } else {
+                        panic!("expected object for {nested}");
+                    }
+                    assert!(full.decode(&ignored).is_ok(), "ignored valid number: {ignored}");
+                }
+                Err(()) => {
+                    for line in [&direct, &ignored, &array, &nested] {
+                        assert!(full.decode(line).is_err(), "must reject {line}");
+                    }
+                }
             }
-            assert_readers_match_serde(&lines, &projection(&[&["a"], &["n", "x"]]));
         }
     }
 

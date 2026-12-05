@@ -27,7 +27,7 @@ fn bench_udfs(c: &mut Criterion) {
     });
 
     // U2: round(3.14159, 2) -- Arithmetic
-    let args_round = vec![Value::Float(OrderedFloat::from(std::f32::consts::PI)), Value::Int(2)];
+    let args_round = vec![Value::Float(OrderedFloat::from(std::f64::consts::PI)), Value::Int(2)];
     group.bench_function("round", |b| {
         b.iter(|| {
             let _ = black_box(

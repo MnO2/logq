@@ -442,7 +442,7 @@ mod tests {
         ])))
     }
 
-    fn int_const(v: i32) -> Box<Expression> {
+    fn int_const(v: i64) -> Box<Expression> {
         Box::new(Expression::Constant(Value::Int(v)))
     }
 

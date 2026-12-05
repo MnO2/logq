@@ -48,7 +48,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::String(s) => i32::try_from(s.chars().count())
+            Value::String(s) => i64::try_from(s.chars().count())
                 .map(Value::Int)
                 .map_err(|_| ExpressionError::NumericOverflow),
             _ => Err(ExpressionError::InvalidArguments),
@@ -61,7 +61,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::String(s) => i32::try_from(s.chars().count())
+            Value::String(s) => i64::try_from(s.chars().count())
                 .map(Value::Int)
                 .map_err(|_| ExpressionError::NumericOverflow),
             _ => Err(ExpressionError::InvalidArguments),
@@ -263,7 +263,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     Some(byte_pos) => {
                         // Convert byte position to 1-based character position
                         let char_pos = s[..byte_pos].chars().count() + 1;
-                        Ok(Value::Int(char_pos as i32))
+                        Ok(Value::Int(char_pos as i64))
                     }
                     None => Ok(Value::Int(0)),
                 }
@@ -281,7 +281,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(s), Value::String(sub)) => match s.find(sub.as_str()) {
                 Some(byte_pos) => {
                     let char_pos = s[..byte_pos].chars().count() + 1;
-                    Ok(Value::Int(char_pos as i32))
+                    Ok(Value::Int(char_pos as i64))
                 }
                 None => Ok(Value::Int(0)),
             },
@@ -377,7 +377,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Int(cp) => match char::from_u32(*cp as u32) {
+            Value::Int(cp) => match u32::try_from(*cp).ok().and_then(char::from_u32) {
                 Some(c) => Ok(Value::String(c.to_string().into())),
                 None => Err(ExpressionError::InvalidArguments),
             },
@@ -396,7 +396,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 if chars.len() != 1 {
                     return Err(ExpressionError::InvalidArguments);
                 }
-                Ok(Value::Int(chars[0] as i32))
+                Ok(Value::Int(i64::from(u32::from(chars[0]))))
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -425,7 +425,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                         diagonal = above;
                     }
                 }
-                i32::try_from(row[width])
+                i64::try_from(row[width])
                     .map(Value::Int)
                     .map_err(|_| ExpressionError::NumericOverflow)
             }
@@ -446,7 +446,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     return Err(ExpressionError::InvalidArguments);
                 }
                 let dist = a.iter().zip(b.iter()).filter(|(c1, c2)| c1 != c2).count();
-                Ok(Value::Int(dist as i32))
+                Ok(Value::Int(dist as i64))
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),

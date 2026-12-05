@@ -512,8 +512,8 @@ pub struct JsonGzipProbeConfig {
 #[cfg(feature = "bench-internals")]
 #[derive(Debug, serde::Serialize)]
 pub struct JsonGzipProbeReport {
-    pub count: i32,
-    pub sum: Option<f32>,
+    pub count: i64,
+    pub sum: Option<f64>,
     pub elapsed_ns: u64,
     pub decoded_bytes: u64,
     pub chunks: u64,
@@ -607,6 +607,7 @@ fn run_profile(
     };
     let sum = if config.sum_field.is_some() {
         match BatchToRowAdapter::extract_value(&batch.columns[1], 0) {
+            Value::Int(value) => Some(value as f64),
             Value::Float(value) => Some(value.0),
             Value::Null => None,
             _ => unreachable!("sum result"),

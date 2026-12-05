@@ -79,8 +79,8 @@ pub mod probe {
 
     #[derive(Debug, serde::Serialize)]
     pub struct JsonParallelProbeReport {
-        pub count: i32,
-        pub sum: Option<f32>,
+        pub count: i64,
+        pub sum: Option<f64>,
         pub elapsed_ns: u64,
         pub workers_used: usize,
         pub tasks_scheduled: usize,
@@ -201,6 +201,7 @@ pub mod probe {
         };
         let sum = if config.sum_field.is_some() {
             match BatchToRowAdapter::extract_value(&batch.columns[1], 0) {
+                Value::Int(value) => Some(value as f64),
                 Value::Float(value) => Some(value.0),
                 Value::Null => None,
                 _ => return Err("SUM returned an unexpected value".into()),
@@ -386,7 +387,7 @@ struct AggregateSpec {
 }
 
 type ScanFactory = dyn Fn(usize, Arc<AtomicBool>) -> Box<dyn BatchStream> + Send + Sync;
-type CountFactory = dyn Fn(usize, Arc<AtomicBool>) -> StreamResult<i64> + Send + Sync;
+type CountFactory = dyn Fn(usize, Arc<AtomicBool>) -> StreamResult<i128> + Send + Sync;
 
 struct PendingWorkers {
     count: usize,
@@ -1342,8 +1343,11 @@ pub(crate) fn merge_count(a: &CountAggregate, b: &CountAggregate) -> CountAggreg
 pub(crate) fn merge_sum(a: &SumAggregate, b: &SumAggregate) -> SumAggregate {
     let mut merged = a.clone();
     for (key, &sum) in b.sums.iter() {
-        let entry = merged.sums.entry(key.clone()).or_insert(OrderedFloat(0.0f64));
-        *entry = OrderedFloat(entry.into_inner() + sum.into_inner());
+        let entry = merged
+            .sums
+            .entry(key.clone())
+            .or_insert(crate::execution::types::SumState::Empty);
+        entry.merge(sum).expect("merge_sum overflow");
     }
     merged
 }
@@ -1684,10 +1688,7 @@ mod streaming_tests {
                 MemoryTracker::default(),
             );
         let batch = grouped.next_batch().unwrap().unwrap();
-        assert_eq!(
-            BatchToRowAdapter::extract_value(&batch.columns[0], 0),
-            Value::Float(OrderedFloat(1.0))
-        );
+        assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[0], 0), Value::Int(1));
         assert_eq!(
             BatchToRowAdapter::extract_value(&batch.columns[1], 0),
             Value::Float(OrderedFloat(1.0 / 3.0))
@@ -1754,7 +1755,7 @@ mod streaming_tests {
             .into_bytes()
     }
 
-    fn collect_elapsed(stream: &mut ParallelBatchStream) -> Vec<i32> {
+    fn collect_elapsed(stream: &mut ParallelBatchStream) -> Vec<i64> {
         let mut values = Vec::new();
         while let Some(batch) = stream.next_batch().unwrap() {
             for row in 0..batch.len {
@@ -1810,7 +1811,7 @@ mod streaming_tests {
         let rows = BATCH_SIZE * 64 + 17;
         for workers in [1, 2, 4, 8] {
             let mut stream = scan_input(&squid_lines(rows), workers, None);
-            assert_eq!(collect_elapsed(&mut stream), (0..rows as i32).collect::<Vec<_>>());
+            assert_eq!(collect_elapsed(&mut stream), (0..rows as i64).collect::<Vec<_>>());
         }
     }
 
@@ -1846,7 +1847,7 @@ mod streaming_tests {
         .unwrap();
         assert_eq!(
             collect_elapsed(&mut stream),
-            (first_match as i32..first_match as i32 + 7).collect::<Vec<_>>()
+            (first_match as i64..first_match as i64 + 7).collect::<Vec<_>>()
         );
     }
 
@@ -1923,7 +1924,7 @@ mod streaming_tests {
                 started_tx.send((task, std::thread::current().id())).unwrap();
                 let batch = ColumnBatch {
                     columns: vec![TypedColumn::Mixed {
-                        data: vec![Value::Int(task as i32)],
+                        data: vec![Value::Int(task as i64)],
                         null: crate::simd::bitmap::Bitmap::all_set(1),
                         missing: crate::simd::bitmap::Bitmap::all_set(1),
                     }],
@@ -1965,7 +1966,7 @@ mod streaming_tests {
         }
         assert_eq!(
             actual,
-            (0..tasks).map(|task| Value::Int(task as i32)).collect::<Vec<_>>()
+            (0..tasks).map(|task| Value::Int(task as i64)).collect::<Vec<_>>()
         );
         assert!(stream.workers.borrow().is_empty());
     }
@@ -2301,7 +2302,7 @@ mod streaming_tests {
         let output = stream.next_batch().unwrap().unwrap();
         assert_eq!(
             BatchToRowAdapter::extract_value(&output.columns[0], 0),
-            Value::Int((rows - first_match) as i32)
+            Value::Int((rows - first_match) as i64)
         );
     }
 
@@ -2344,7 +2345,7 @@ mod streaming_tests {
         for row in 0..2 {
             assert_eq!(
                 BatchToRowAdapter::extract_value(&batch.columns[1], row),
-                Value::Float(OrderedFloat(2500.0))
+                Value::Int(2500)
             );
             assert_eq!(
                 BatchToRowAdapter::extract_value(&batch.columns[2], row),
@@ -2694,18 +2695,19 @@ mod tests {
 
     #[test]
     fn test_merge_sum() {
+        use crate::execution::types::SumState;
         let mut a = SumAggregate::new();
-        a.sums.insert(key("x"), OrderedFloat(1.0f64));
-        a.sums.insert(key("y"), OrderedFloat(2.5f64));
+        a.sums.insert(key("x"), SumState::Float(OrderedFloat(1.0f64)));
+        a.sums.insert(key("y"), SumState::Float(OrderedFloat(2.5f64)));
 
         let mut b = SumAggregate::new();
-        b.sums.insert(key("y"), OrderedFloat(3.5f64));
-        b.sums.insert(key("z"), OrderedFloat(4.0f64));
+        b.sums.insert(key("y"), SumState::Float(OrderedFloat(3.5f64)));
+        b.sums.insert(key("z"), SumState::Float(OrderedFloat(4.0f64)));
 
         let merged = merge_sum(&a, &b);
-        assert_eq!(merged.sums.get(&key("x")), Some(&OrderedFloat(1.0f64)));
-        assert_eq!(merged.sums.get(&key("y")), Some(&OrderedFloat(6.0f64)));
-        assert_eq!(merged.sums.get(&key("z")), Some(&OrderedFloat(4.0f64)));
+        assert_eq!(merged.sums.get(&key("x")), Some(&SumState::Float(OrderedFloat(1.0f64))));
+        assert_eq!(merged.sums.get(&key("y")), Some(&SumState::Float(OrderedFloat(6.0f64))));
+        assert_eq!(merged.sums.get(&key("z")), Some(&SumState::Float(OrderedFloat(4.0f64))));
     }
 
     #[test]

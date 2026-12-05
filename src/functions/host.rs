@@ -26,7 +26,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::Null => Ok(Value::Null),
             Value::Missing => Ok(Value::Missing),
-            Value::Host(h) => Ok(Value::Int(i32::from(h.port))),
+            Value::Host(h) => Ok(Value::Int(i64::from(h.port))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;

@@ -502,7 +502,7 @@ fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) ->
                     let percentile = match named {
                         types::Named::Expression(types::Expression::Constant(common::Value::Float(f)), _) => f,
                         types::Named::Expression(types::Expression::Constant(common::Value::Int(n)), _) => {
-                            ordered_float::OrderedFloat(n as f32)
+                            ordered_float::OrderedFloat(n as f64)
                         }
                         _ => {
                             return Err(ParseError::InvalidArguments(format!(

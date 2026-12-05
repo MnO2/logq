@@ -1,18 +1,13 @@
-//! A validating JSONL fast path with serde_json's exact semantics.
+//! A validating JSONL fast path with strict Int64 / Float64 numeric semantics.
 //!
 //! [`parse_columns_fast`] and [`decode_fast`] scan one line directly, without
-//! the serde visitor machinery. For every construct they accept they produce
-//! exactly what the serde_json visitors in [`json_reader`](super::json_reader)
-//! produce: the same number conversions bit for bit (the non-`float_roundtrip`
-//! serde_json 1.0.150 algorithm is replicated below), the same duplicate-key
-//! effects and field presence, the same unescaping, and full validation of
-//! every value, including ignored ones. For everything else — anything
-//! malformed, anything serde_json rejects (lone surrogates, control
-//! characters, numbers out of range), and rare shapes this path does not
-//! decode (nesting beyond [`MAX_FAST_DEPTH`]) — they return [`Bail`] without
-//! deciding: the caller re-runs the whole line through the serde_json path,
-//! which produces the authoritative result or error, message and position
-//! included. The fast path never produces an error of its own.
+//! the serde visitor machinery. Integer tokens in `i64::MIN..=i64::MAX` decode
+//! as `Value::Int(i64)`, `-0` decodes as `Value::Float(-0.0)`, decimal/exponent
+//! tokens decode with single-rounding binary64 conversion, and any out-of-range
+//! integer or non-finite decimal returns [`FastError::NumberOutOfRange`] (even
+//! inside ignored/pruned fields). For syntax errors, invalid escapes/surrogates,
+//! and nesting beyond [`MAX_FAST_DEPTH`], they return [`FastError::Bail`] so the
+//! serde_json path produces the authoritative error, message and position included.
 //!
 //! A bailed line may leave a prefix of its column writes behind. That is
 //! sound: the serde_json re-run repeats exactly those writes (same key
@@ -22,69 +17,55 @@
 use crate::common::types::{Value, Variables};
 use crate::execution::field_analysis::JsonFieldProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
-use crate::execution::json_reader::{KeyResolver, insert_preserving_order, parse_value_slice};
+use crate::execution::json_reader::{KeyResolver, insert_preserving_order};
 use ordered_float::OrderedFloat;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
-/// The fast path refuses to decide this line; the serde_json path must run it.
+/// The window fast path refuses to decide this line; the framed path must run it.
 pub(crate) struct Bail;
 
-type Fast<T> = Result<T, Bail>;
+/// Outcome when the fast scanner does not complete a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastError {
+    /// Syntax error, invalid escape/UTF-8, recursion limit, or incomplete window.
+    Bail,
+    /// Valid JSON number grammar whose value is outside signed Int64 or finite Float64.
+    NumberOutOfRange,
+}
 
-/// Containers the fast path will enter before bailing. serde_json's recursion
-/// limit is 128 from the root; staying well inside it keeps every fast-path
-/// acceptance inside serde_json's accepted region, and the sub-parses of
-/// deeper wanted values (fresh deserializers with the full budget) can never
-/// accept what the whole-line parse would reject.
-const MAX_FAST_DEPTH: usize = 100;
+type Fast<T> = Result<T, FastError>;
 
-/// `1e0..=1e308`, exactly serde_json's `POW10` table: `str::parse` rounds
-/// decimal literals the same way the compiler rounds serde_json's constants.
-static POW10: LazyLock<[f64; 309]> = LazyLock::new(|| {
-    let mut table = [0.0; 309];
-    for (exponent, entry) in table.iter_mut().enumerate() {
-        *entry = format!("1e{exponent}").parse().expect("powers of ten parse");
-    }
-    table
-});
+/// serde_json's recursion limit from the root (root object is depth 1; up to
+/// 126 nested containers are accepted, 127 nested containers hit the limit).
+const MAX_FAST_DEPTH: usize = 127;
 
-/// A number as serde_json's parser hands it to a visitor.
+/// Exact binary64 powers of ten (`1e0..=1e22`, all representable without rounding).
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+    1e21, 1e22,
+];
+
+/// Largest integer significand representable exactly in IEEE 754 binary64.
+const MAX_EXACT_F64_SIG: u64 = 1u64 << 53;
+
+/// A validated JSON number under logq's Int64 / Float64 numeric contract.
 enum Number {
-    PosInt(u64),
-    NegInt(i64),
+    Int(i64),
     Float(f64),
 }
 
 impl Number {
-    /// The conversion `ValueSeed` applies: `visit_u64`/`visit_i64` funnel into
-    /// Int32 and overflow to `as f64 as f32`; `visit_f64` casts to f32.
     fn into_value(self) -> Value {
         match self {
-            Number::PosInt(value) => match i32::try_from(value) {
-                Ok(value) => Value::Int(value),
-                Err(_) => Value::Float(OrderedFloat(value as f64 as f32)),
-            },
-            Number::NegInt(value) => match i32::try_from(value) {
-                Ok(value) => Value::Int(value),
-                Err(_) => Value::Float(OrderedFloat(value as f64 as f32)),
-            },
-            Number::Float(value) => Value::Float(OrderedFloat(value as f32)),
+            Number::Int(value) => Value::Int(value),
+            Number::Float(value) => Value::Float(OrderedFloat(value)),
         }
     }
 
-    /// The same conversion through `ColumnValueSeed` into column storage.
     fn put(self, column: &mut JsonColumnBuilder) {
         match self {
-            Number::PosInt(value) => match i32::try_from(value) {
-                Ok(value) => column.put_int(value),
-                Err(_) => column.put_float(value as f64 as f32),
-            },
-            Number::NegInt(value) => match i32::try_from(value) {
-                Ok(value) => column.put_int(value),
-                Err(_) => column.put_float(value as f64 as f32),
-            },
-            Number::Float(value) => column.put_float(value as f32),
+            Number::Int(value) => column.put_int(value),
+            Number::Float(value) => column.put_float(value),
         }
     }
 }
@@ -169,7 +150,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
 
     #[inline]
     fn next_byte(&mut self) -> Fast<u8> {
-        let byte = *self.bytes.get(self.pos).ok_or(Bail)?;
+        let byte = *self.bytes.get(self.pos).ok_or(FastError::Bail)?;
         self.pos += 1;
         Ok(byte)
     }
@@ -191,7 +172,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     /// the whole line, applied to exactly the spans string scanning finds.
     #[inline]
     fn str_span(&self, start: usize, end: usize) -> Fast<&'a str> {
-        std::str::from_utf8(&self.bytes[start..end]).map_err(|_| Bail)
+        std::str::from_utf8(&self.bytes[start..end]).map_err(|_| FastError::Bail)
     }
 
     /// Validates a string the caller will not resolve into UTF-8 text (an
@@ -263,7 +244,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
             self.pos += 1;
             Ok(())
         } else {
-            Err(Bail)
+            Err(FastError::Bail)
         }
     }
 
@@ -274,7 +255,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
             self.pos += ident.len();
             Ok(())
         } else {
-            Err(Bail)
+            Err(FastError::Bail)
         }
     }
 
@@ -285,7 +266,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         self.pos += 1;
         let start = self.pos;
         let (special, high) = find_special(self.bytes, self.pos);
-        let special = special.ok_or(Bail)?;
+        let special = special.ok_or(FastError::Bail)?;
         self.pos = special;
         match self.bytes[special] {
             b'"' => {
@@ -294,7 +275,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 return Ok(Text::Span(start, special));
             }
             b'\\' => {}
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         }
         scratch.clear();
         scratch.push_str(self.str_span(start, special)?);
@@ -302,7 +283,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
             self.parse_escape_into(scratch)?;
             let chunk = self.pos;
             let (special, _) = find_special(self.bytes, self.pos);
-            let special = special.ok_or(Bail)?;
+            let special = special.ok_or(FastError::Bail)?;
             self.pos = special;
             scratch.push_str(self.str_span(chunk, special)?);
             match self.bytes[special] {
@@ -313,7 +294,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                     return Ok(Text::Scratch);
                 }
                 b'\\' => {}
-                _ => return Err(Bail),
+                _ => return Err(FastError::Bail),
             }
         }
     }
@@ -336,15 +317,15 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
             b'u' => {
                 let lead = self.hex4()?;
                 if (0xDC00..=0xDFFF).contains(&lead) {
-                    return Err(Bail);
+                    return Err(FastError::Bail);
                 }
                 if (0xD800..=0xDBFF).contains(&lead) {
                     if self.next_byte()? != b'\\' || self.next_byte()? != b'u' {
-                        return Err(Bail);
+                        return Err(FastError::Bail);
                     }
                     let trail = self.hex4()?;
                     if !(0xDC00..=0xDFFF).contains(&trail) {
-                        return Err(Bail);
+                        return Err(FastError::Bail);
                     }
                     let code = 0x1_0000 + (((u32::from(lead) - 0xD800) << 10) | (u32::from(trail) - 0xDC00));
                     scratch.push(char::from_u32(code).expect("paired surrogates form a scalar value"));
@@ -352,7 +333,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                     scratch.push(char::from_u32(u32::from(lead)).expect("a non-surrogate BMP code point is a char"));
                 }
             }
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         }
         Ok(())
     }
@@ -364,16 +345,23 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 byte @ b'0'..=b'9' => byte - b'0',
                 byte @ b'a'..=b'f' => byte - b'a' + 10,
                 byte @ b'A'..=b'F' => byte - b'A' + 10,
-                _ => return Err(Bail),
+                _ => return Err(FastError::Bail),
             };
             value = (value << 4) | u16::from(digit);
         }
         Ok(value)
     }
 
-    /// serde_json's `parse_integer`/`parse_number`, with the cursor on `-` or
-    /// the first digit. Bails exactly where serde_json errors.
+    /// Strict RFC 8259 JSON number parser under logq's Int64 / Float64 contract:
+    /// - Integer tokens in `i64::MIN..=i64::MAX` become `Number::Int(i64)`.
+    /// - `-0` becomes `Number::Float(-0.0)`.
+    /// - Integer tokens outside `i64::MIN..=i64::MAX` (including `u64 > i64::MAX`)
+    ///   return `FastError::NumberOutOfRange`.
+    /// - Decimal/exponent tokens round once to finite IEEE 754 binary64
+    ///   (Clinger fast path when exact; `str::parse::<f64>()` otherwise) and
+    ///   reject non-finite results with `FastError::NumberOutOfRange`.
     fn parse_number(&mut self) -> Fast<Number> {
+        let start = self.pos;
         let positive = if self.peek() == Some(b'-') {
             self.pos += 1;
             false
@@ -383,98 +371,104 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         let mut significand = match self.next_byte()? {
             b'0' => {
                 if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(Bail);
+                    return Err(FastError::Bail);
                 }
                 0u64
             }
             byte @ b'1'..=b'9' => u64::from(byte - b'0'),
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         };
+        let mut overflowed_u64 = false;
         if significand != 0 {
             while let Some(byte @ b'0'..=b'9') = self.peek() {
                 let digit = u64::from(byte - b'0');
-                if significand >= u64::MAX / 10 && (significand > u64::MAX / 10 || digit > u64::MAX % 10) {
-                    return self.parse_long_integer(positive, significand).map(Number::Float);
+                if !overflowed_u64 {
+                    if significand > u64::MAX / 10 || (significand == u64::MAX / 10 && digit > u64::MAX % 10) {
+                        overflowed_u64 = true;
+                    } else {
+                        significand = significand * 10 + digit;
+                    }
                 }
                 self.pos += 1;
-                significand = significand * 10 + digit;
             }
         }
         match self.peek() {
-            Some(b'.') => self.parse_decimal(positive, significand, 0).map(Number::Float),
-            Some(b'e' | b'E') => self.parse_exponent(positive, significand, 0).map(Number::Float),
+            Some(b'.') => self
+                .parse_decimal(start, positive, significand, overflowed_u64)
+                .map(Number::Float),
+            Some(b'e' | b'E') => self
+                .parse_exponent(start, positive, significand, 0, overflowed_u64)
+                .map(Number::Float),
             _ => {
+                if overflowed_u64 {
+                    return Err(FastError::NumberOutOfRange);
+                }
                 if positive {
-                    Ok(Number::PosInt(significand))
+                    i64::try_from(significand)
+                        .map(Number::Int)
+                        .map_err(|_| FastError::NumberOutOfRange)
+                } else if significand == 0 {
+                    Ok(Number::Float(-0.0))
                 } else {
-                    let neg = (significand as i64).wrapping_neg();
-                    // Underflow and -0 become floats, as in serde_json.
-                    if neg >= 0 {
-                        Ok(Number::Float(-(significand as f64)))
+                    const MIN_ABS: u64 = 1u64 << 63;
+                    if significand <= MIN_ABS {
+                        Ok(Number::Int(significand.wrapping_neg() as i64))
                     } else {
-                        Ok(Number::NegInt(neg))
+                        Err(FastError::NumberOutOfRange)
                     }
                 }
             }
         }
     }
 
-    /// Integral digits past u64: count them into the exponent, digits ignored,
-    /// as serde_json's non-roundtrip `parse_long_integer` does.
-    #[cold]
-    fn parse_long_integer(&mut self, positive: bool, significand: u64) -> Fast<f64> {
-        let mut exponent = 0i64;
-        loop {
-            match self.peek() {
-                Some(b'0'..=b'9') => {
-                    self.pos += 1;
-                    exponent += 1;
-                }
-                Some(b'.') => return self.parse_decimal(positive, significand, exponent),
-                Some(b'e' | b'E') => return self.parse_exponent(positive, significand, exponent),
-                _ => return Self::f64_from_parts(positive, significand, exponent),
-            }
-        }
-    }
-
-    /// serde_json's `parse_decimal`, cursor on the `.`: fraction digits extend
-    /// the significand until it would overflow, further digits are dropped and
-    /// only counted; at least one digit must follow the point.
-    fn parse_decimal(&mut self, positive: bool, mut significand: u64, exponent_before: i64) -> Fast<f64> {
+    fn parse_decimal(&mut self, start: usize, positive: bool, mut significand: u64, mut overflowed: bool) -> Fast<f64> {
         self.pos += 1;
-        let mut exponent_after = 0i64;
+        if significand > MAX_EXACT_F64_SIG {
+            overflowed = true;
+        }
+        let mut has_digit = false;
+        let mut exponent_after: i32 = 0;
         while let Some(byte @ b'0'..=b'9') = self.peek() {
-            let digit = u64::from(byte - b'0');
-            if significand >= u64::MAX / 10 && (significand > u64::MAX / 10 || digit > u64::MAX % 10) {
-                // parse_decimal_overflow: ignore all further digits.
-                while let Some(b'0'..=b'9') = self.peek() {
-                    self.pos += 1;
-                }
-                let exponent = exponent_before + exponent_after;
-                return match self.peek() {
-                    Some(b'e' | b'E') => self.parse_exponent(positive, significand, exponent),
-                    _ => Self::f64_from_parts(positive, significand, exponent),
-                };
-            }
+            has_digit = true;
             self.pos += 1;
-            significand = significand * 10 + digit;
-            exponent_after -= 1;
+            if !overflowed {
+                let digit = u64::from(byte - b'0');
+                match significand
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(digit))
+                    .filter(|&value| value <= MAX_EXACT_F64_SIG)
+                {
+                    Some(next) => {
+                        significand = next;
+                        exponent_after -= 1;
+                        if exponent_after < -1000 {
+                            overflowed = true;
+                        }
+                    }
+                    None => overflowed = true,
+                }
+            }
         }
-        if exponent_after == 0 {
-            return Err(Bail);
+        if !has_digit {
+            return Err(FastError::Bail);
         }
-        let exponent = exponent_before + exponent_after;
         match self.peek() {
-            Some(b'e' | b'E') => self.parse_exponent(positive, significand, exponent),
-            _ => Self::f64_from_parts(positive, significand, exponent),
+            Some(b'e' | b'E') => self.parse_exponent(start, positive, significand, exponent_after, overflowed),
+            _ => self.finish_float(start, positive, significand, exponent_after, overflowed),
         }
     }
 
-    /// serde_json's `parse_exponent`, cursor on the `e`: explicit exponents
-    /// accumulate in i32 and overflow to an error for a non-zero significand
-    /// with a positive exponent, otherwise to ±0.0; the final exponent
-    /// saturates when the starting exponent is added.
-    fn parse_exponent(&mut self, positive: bool, significand: u64, starting_exp: i64) -> Fast<f64> {
+    fn parse_exponent(
+        &mut self,
+        start: usize,
+        positive: bool,
+        significand: u64,
+        starting_exp: i32,
+        mut overflowed: bool,
+    ) -> Fast<f64> {
+        if significand > MAX_EXACT_F64_SIG {
+            overflowed = true;
+        }
         self.pos += 1;
         let positive_exp = match self.peek() {
             Some(b'+') => {
@@ -489,65 +483,58 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         };
         let mut exp = match self.next_byte()? {
             byte @ b'0'..=b'9' => i32::from(byte - b'0'),
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         };
         while let Some(byte @ b'0'..=b'9') = self.peek() {
             self.pos += 1;
-            let digit = i32::from(byte - b'0');
-            if exp >= i32::MAX / 10 && (exp > i32::MAX / 10 || digit > i32::MAX % 10) {
-                // parse_exponent_overflow: error instead of infinity.
-                if significand != 0 && positive_exp {
-                    return Err(Bail);
+            if !overflowed {
+                let digit = i32::from(byte - b'0');
+                exp = exp * 10 + digit;
+                if exp > 1000 {
+                    overflowed = true;
                 }
-                while let Some(b'0'..=b'9') = self.peek() {
-                    self.pos += 1;
-                }
-                return Ok(if positive { 0.0 } else { -0.0 });
             }
-            exp = exp * 10 + digit;
         }
-        let starting_exp = i32::try_from(starting_exp).map_err(|_| Bail)?;
         let final_exp = if positive_exp {
             starting_exp.saturating_add(exp)
         } else {
             starting_exp.saturating_sub(exp)
         };
-        Self::f64_from_parts(positive, significand, i64::from(final_exp))
+        self.finish_float(start, positive, significand, final_exp, overflowed)
     }
 
-    /// serde_json's non-roundtrip `f64_from_parts`: one multiply or divide by
-    /// a power of ten from the table, shrinking oversized negative exponents
-    /// through 1e308; out of range bails where serde_json errors.
-    fn f64_from_parts(positive: bool, significand: u64, exponent: i64) -> Fast<f64> {
-        let mut exponent = i32::try_from(exponent).map_err(|_| Bail)?;
-        let pow10: &[f64; 309] = &POW10;
-        let mut f = significand as f64;
-        loop {
-            match pow10.get(exponent.wrapping_abs() as usize) {
-                Some(&pow) => {
-                    if exponent >= 0 {
-                        f *= pow;
-                        if f.is_infinite() {
-                            return Err(Bail);
-                        }
-                    } else {
-                        f /= pow;
-                    }
-                    break;
-                }
-                None => {
-                    if f == 0.0 {
-                        break;
-                    }
-                    if exponent >= 0 {
-                        return Err(Bail);
-                    }
-                    f /= 1e308;
-                    exponent += 308;
-                }
-            }
+    /// Exact single-rounding decimal-to-binary64 conversion: Clinger's exact
+    /// fast path when both significand (`<= 2^53`) and `10^|exp|` (`|exp| <= 22`)
+    /// are exact in `f64`, falling back to `str::parse::<f64>()` otherwise.
+    #[inline]
+    fn finish_float(
+        &self,
+        start: usize,
+        positive: bool,
+        significand: u64,
+        exponent: i32,
+        overflowed: bool,
+    ) -> Fast<f64> {
+        if !overflowed && significand <= MAX_EXACT_F64_SIG && (-22..=22).contains(&exponent) {
+            let f = significand as f64;
+            let scaled = if exponent >= 0 {
+                f * POW10[exponent as usize]
+            } else {
+                f / POW10[(-exponent) as usize]
+            };
+            return Ok(if positive { scaled } else { -scaled });
         }
-        Ok(if positive { f } else { -f })
+        self.parse_float_slow(start)
+    }
+
+    #[cold]
+    fn parse_float_slow(&self, start: usize) -> Fast<f64> {
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| FastError::Bail)?;
+        let value: f64 = text.parse().map_err(|_| FastError::Bail)?;
+        if !value.is_finite() {
+            return Err(FastError::NumberOutOfRange);
+        }
+        Ok(value)
     }
 
     /// Validates and consumes one value without materializing it, applying the
@@ -555,7 +542,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     /// number range, object keys, and the container grammar. `depth` counts
     /// the containers already open.
     fn skip_value(&mut self, scratch: &mut String, depth: usize) -> Fast<()> {
-        match self.peek().ok_or(Bail)? {
+        match self.peek().ok_or(FastError::Bail)? {
             b'"' => {
                 let text = self.parse_string(scratch)?;
                 self.validate_text(text)
@@ -566,7 +553,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
             b'n' => self.expect_ident(b"null"),
             b'[' => {
                 if depth >= MAX_FAST_DEPTH {
-                    return Err(Bail);
+                    return Err(FastError::Bail);
                 }
                 self.pos += 1;
                 self.skip_ws();
@@ -580,13 +567,13 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                     match self.next_byte()? {
                         b',' => self.skip_ws(),
                         b']' => return Ok(()),
-                        _ => return Err(Bail),
+                        _ => return Err(FastError::Bail),
                     }
                 }
             }
             b'{' => {
                 if depth >= MAX_FAST_DEPTH {
-                    return Err(Bail);
+                    return Err(FastError::Bail);
                 }
                 self.pos += 1;
                 self.skip_ws();
@@ -596,7 +583,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 }
                 loop {
                     if self.peek() != Some(b'"') {
-                        return Err(Bail);
+                        return Err(FastError::Bail);
                     }
                     let key = self.parse_string(scratch)?;
                     self.validate_text(key)?;
@@ -608,25 +595,23 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                     match self.next_byte()? {
                         b',' => self.skip_ws(),
                         b'}' => return Ok(()),
-                        _ => return Err(Bail),
+                        _ => return Err(FastError::Bail),
                     }
                 }
             }
-            _ => Err(Bail),
+            _ => Err(FastError::Bail),
         }
     }
 
-    /// A wanted root value, written straight into its column as the serde_json
-    /// path's `ColumnValueSeed` would write it. Nested values are validated by
-    /// the skipper, then decoded by the existing serde_json seeds over exactly
-    /// their extent, so dynamic values stay identical.
+    /// A wanted root value, written straight into its column. Nested values are
+    /// decoded directly with the same Int64 / Float64 validation and projection.
     fn parse_value_into_column(
         &mut self,
         column: &mut JsonColumnBuilder,
         projection: Option<&JsonFieldProjection>,
         scratch: &mut String,
     ) -> Fast<()> {
-        match self.peek().ok_or(Bail)? {
+        match self.peek().ok_or(FastError::Bail)? {
             b'"' => {
                 let text = self.parse_string(scratch)?;
                 column.put_str(self.resolve_text(scratch, text)?);
@@ -645,19 +630,23 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 column.put_null();
             }
             b'{' | b'[' => {
-                let start = self.pos;
-                self.skip_value(scratch, 1)?;
-                let value = parse_value_slice(self.str_span(start, self.pos)?, projection).map_err(|_| Bail)?;
+                let value = self.parse_value(projection, scratch, 1)?;
                 column.put_value(value);
             }
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         }
         Ok(())
     }
 
-    /// A wanted root value as the row path's `ValueSeed` would materialize it.
-    fn parse_value(&mut self, projection: Option<&JsonFieldProjection>, scratch: &mut String) -> Fast<Value> {
-        Ok(match self.peek().ok_or(Bail)? {
+    /// Materializes a JSON value (scalar or nested container) with optional
+    /// object-field projection. `depth` counts open containers above this value.
+    fn parse_value(
+        &mut self,
+        projection: Option<&JsonFieldProjection>,
+        scratch: &mut String,
+        depth: usize,
+    ) -> Fast<Value> {
+        Ok(match self.peek().ok_or(FastError::Bail)? {
             b'"' => {
                 let text = self.parse_string(scratch)?;
                 Value::String(self.resolve_text(scratch, text)?.into())
@@ -675,12 +664,81 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 self.expect_ident(b"null")?;
                 Value::Null
             }
-            b'{' | b'[' => {
-                let start = self.pos;
-                self.skip_value(scratch, 1)?;
-                parse_value_slice(self.str_span(start, self.pos)?, projection).map_err(|_| Bail)?
+            b'[' => {
+                if depth >= MAX_FAST_DEPTH {
+                    return Err(FastError::Bail);
+                }
+                self.pos += 1;
+                self.skip_ws();
+                let mut values = Vec::new();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(Value::Array(values));
+                }
+                loop {
+                    values.push(self.parse_value(None, scratch, depth + 1)?);
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => self.skip_ws(),
+                        b']' => return Ok(Value::Array(values)),
+                        _ => return Err(FastError::Bail),
+                    }
+                }
             }
-            _ => return Err(Bail),
+            b'{' => {
+                if depth >= MAX_FAST_DEPTH {
+                    return Err(FastError::Bail);
+                }
+                self.pos += 1;
+                self.skip_ws();
+                let mut variables = Variables::new();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(Value::Object(Box::new(variables)));
+                }
+                let children = projection.and_then(JsonFieldProjection::children);
+                loop {
+                    if self.peek() != Some(b'"') {
+                        return Err(FastError::Bail);
+                    }
+                    let key = self.parse_string(scratch)?;
+                    let retained: Option<(Cow<'a, str>, Option<&JsonFieldProjection>)> = match children {
+                        None => {
+                            let text: Cow<'a, str> = match key {
+                                Text::Span(start, end) => Cow::Borrowed(self.trusted_span(start, end)?),
+                                Text::Scratch => Cow::Owned(scratch.clone()),
+                            };
+                            Some((text, None))
+                        }
+                        Some(fields) => match key {
+                            Text::Span(start, end) => {
+                                let key_str = self.trusted_span(start, end)?;
+                                fields.get(key_str).map(|child| (Cow::Borrowed(key_str), Some(child)))
+                            }
+                            Text::Scratch => fields
+                                .get(scratch.as_str())
+                                .map(|child| (Cow::Owned(scratch.clone()), Some(child))),
+                        },
+                    };
+                    self.skip_ws();
+                    self.expect(b':')?;
+                    self.skip_ws();
+                    match retained {
+                        Some((key_text, child_projection)) => {
+                            let value = self.parse_value(child_projection, scratch, depth + 1)?;
+                            insert_preserving_order(&mut variables, key_text, value);
+                        }
+                        None => self.skip_value(scratch, depth + 1)?,
+                    }
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => self.skip_ws(),
+                        b'}' => return Ok(Value::Object(Box::new(variables))),
+                        _ => return Err(FastError::Bail),
+                    }
+                }
+            }
+            _ => return Err(FastError::Bail),
         })
     }
 
@@ -693,15 +751,17 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         if WINDOW {
             self.expect(b'\n')?;
         } else if self.pos != self.bytes.len() {
-            return Err(Bail);
+            return Err(FastError::Bail);
         }
         Ok(self.pos)
     }
 }
 
 /// The fast path of [`parse_projected_columns`]
-/// (`super::json_reader::parse_projected_columns`): `begin_row` has run, and a
-/// `Bail` hands the whole line to the serde_json path.
+/// (`super::json_reader::parse_projected_columns`): `begin_row` has run, and an
+/// `Err` hands the whole line to the serde_json path (preserving
+/// [`FastError::NumberOutOfRange`] when an integer exceeds signed Int64 or a
+/// decimal overflows finite Float64).
 pub(crate) fn parse_columns_fast(
     line: &str,
     keys: &mut KeyResolver,
@@ -725,8 +785,8 @@ pub(crate) fn parse_columns_fast_window(
     keys: &mut KeyResolver,
     columns: &mut [JsonColumnBuilder],
     projection: Option<&[JsonFieldProjection]>,
-) -> Fast<usize> {
-    parse_columns_scan::<true>(window, keys, columns, projection)
+) -> Result<usize, Bail> {
+    parse_columns_scan::<true>(window, keys, columns, projection).map_err(|_| Bail)
 }
 
 fn parse_columns_scan<const WINDOW: bool>(
@@ -747,7 +807,7 @@ fn parse_columns_scan<const WINDOW: bool>(
     let mut position = 0;
     loop {
         if scanner.peek() != Some(b'"') {
-            return Err(Bail);
+            return Err(FastError::Bail);
         }
         let key = scanner.parse_string(&mut scratch)?;
         scanner.validate_text(key)?;
@@ -767,16 +827,17 @@ fn parse_columns_scan<const WINDOW: bool>(
         match scanner.next_byte()? {
             b',' => scanner.skip_ws(),
             b'}' => break,
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         }
     }
     scanner.finish()
 }
 
 /// The fast path of [`RecordDecoder::decode`]
-/// (`super::json_reader::RecordDecoder`): resolved root fields only, with the
-/// same retained keys, duplicate-key replacement and value materialization.
-pub(crate) fn decode_fast(line: &str, keys: &mut KeyResolver, fields: &[JsonFieldProjection]) -> Fast<Variables> {
+/// (`super::json_reader::RecordDecoder`): handles both projected roots and
+/// full-object decoding with the same retained keys, duplicate-key replacement
+/// and strict Int64 / Float64 value materialization.
+pub(crate) fn decode_fast(line: &str, roots: Option<(&mut KeyResolver, &[JsonFieldProjection])>) -> Fast<Variables> {
     let mut scanner = Scanner::<false>::new(line.as_bytes());
     let mut scratch = String::new();
     let mut variables = Variables::new();
@@ -789,28 +850,40 @@ pub(crate) fn decode_fast(line: &str, keys: &mut KeyResolver, fields: &[JsonFiel
         return Ok(variables);
     }
     let mut position = 0;
+    let mut roots = roots;
     loop {
         if scanner.peek() != Some(b'"') {
-            return Err(Bail);
+            return Err(FastError::Bail);
         }
         let key = scanner.parse_string(&mut scratch)?;
         scanner.validate_text(key)?;
-        let field = keys.resolve(position, scanner.text_bytes(&scratch, key));
-        position += 1;
-        // A retained key is owned (or borrowed from the line) before the value
-        // parse reuses the scratch buffer, as the serde_json path does.
-        let key: Option<Cow<'_, str>> = match (field, key) {
-            (None, _) => None,
-            (Some(_), Text::Span(start, end)) => Some(Cow::Borrowed(scanner.trusted_span(start, end)?)),
-            (Some(_), Text::Scratch) => Some(Cow::Owned(scratch.clone())),
+        let retained: Option<(Cow<'_, str>, Option<&JsonFieldProjection>)> = match &mut roots {
+            None => {
+                let text = match key {
+                    Text::Span(start, end) => Cow::Borrowed(scanner.trusted_span(start, end)?),
+                    Text::Scratch => Cow::Owned(scratch.clone()),
+                };
+                Some((text, None))
+            }
+            Some((keys, fields)) => {
+                let field = keys.resolve(position, scanner.text_bytes(&scratch, key));
+                match (field, key) {
+                    (None, _) => None,
+                    (Some(idx), Text::Span(start, end)) => {
+                        Some((Cow::Borrowed(scanner.trusted_span(start, end)?), Some(&fields[idx])))
+                    }
+                    (Some(idx), Text::Scratch) => Some((Cow::Owned(scratch.clone()), Some(&fields[idx]))),
+                }
+            }
         };
+        position += 1;
         scanner.skip_ws();
         scanner.expect(b':')?;
         scanner.skip_ws();
-        match field {
-            Some(field) => {
-                let value = scanner.parse_value(Some(&fields[field]), &mut scratch)?;
-                insert_preserving_order(&mut variables, key.expect("retained key"), value);
+        match retained {
+            Some((key_text, field_projection)) => {
+                let value = scanner.parse_value(field_projection, &mut scratch, 1)?;
+                insert_preserving_order(&mut variables, key_text, value);
             }
             None => scanner.skip_value(&mut scratch, 1)?,
         }
@@ -818,7 +891,7 @@ pub(crate) fn decode_fast(line: &str, keys: &mut KeyResolver, fields: &[JsonFiel
         match scanner.next_byte()? {
             b',' => scanner.skip_ws(),
             b'}' => break,
-            _ => return Err(Bail),
+            _ => return Err(FastError::Bail),
         }
     }
     scanner.finish()?;
@@ -866,7 +939,7 @@ mod tests {
 
     #[test]
     fn fast_path_bails_rather_than_deciding_hard_cases() {
-        let deep = format!("{{\"a\":{}0{}}}", "[".repeat(120), "]".repeat(120));
+        let deep = format!("{{\"a\":{}0{}}}", "[".repeat(128), "]".repeat(128));
         let lines = [
             "null",
             "[]",
@@ -874,6 +947,8 @@ mod tests {
             "{\"a\":1,}",
             "{\"a\":01}",
             "{\"a\":1e309}",
+            "{\"a\":9223372036854775808}",
+            "{\"a\":-9223372036854775809}",
             "{\"a\":\"\\uD800\"}",
             "{\"a\":\"\u{1}\"}",
             "{\"a\":1}x",
@@ -893,7 +968,7 @@ mod tests {
             );
             let mut keys = KeyResolver::new(&["a"]);
             assert!(
-                decode_fast(line, &mut keys, &[JsonFieldProjection::All]).is_err(),
+                decode_fast(line, Some((&mut keys, &[JsonFieldProjection::All]))).is_err(),
                 "row fast path must bail on: {line:?}"
             );
         }
@@ -1103,6 +1178,11 @@ mod tests {
                         for (line_column, window_column) in line_columns.into_iter().zip(window_columns) {
                             let expected = BatchToRowAdapter::extract_value(&line_column.finish(false), 0);
                             let actual = BatchToRowAdapter::extract_value(&window_column.finish(false), 0);
+                            assert_eq!(
+                                std::mem::discriminant(&actual),
+                                std::mem::discriminant(&expected),
+                                "{line:?}"
+                            );
                             match (&actual, &expected) {
                                 (Value::Float(actual), Value::Float(expected)) => {
                                     assert_eq!(actual.0.to_bits(), expected.0.to_bits(), "{line:?}");
@@ -1111,7 +1191,7 @@ mod tests {
                             }
                         }
                     }
-                    (Err(Bail), Err(Bail)) => {}
+                    (Err(_), Err(Bail)) => {}
                     (line_outcome, window_outcome) => panic!(
                         "paths disagree on {line:?} with suffix {suffix:?}: line {:?}, window {:?}",
                         line_outcome.is_ok(),
@@ -1123,31 +1203,30 @@ mod tests {
     }
 
     #[test]
-    fn pow10_matches_serde_json_literals() {
-        assert_eq!(POW10.len(), 309);
+    fn pow10_matches_exact_f64_literals() {
+        assert_eq!(POW10.len(), 23);
         assert_eq!(POW10[0], 1e0);
-        assert_eq!(POW10[22], 1e22);
-        assert_eq!(POW10[100].to_bits(), 1e100_f64.to_bits());
-        assert_eq!(POW10[308].to_bits(), 1e308_f64.to_bits());
+        assert_eq!(POW10[22].to_bits(), 1e22_f64.to_bits());
     }
 
-    /// Spot checks of the replicated conversion; the json_reader test module
-    /// pins the full battery against serde_json itself.
+    /// Spot checks of the Int64 / Float64 JSON number contract.
     #[test]
     fn fast_number_conversions_match_the_documented_mapping() {
         let mut keys = KeyResolver::new(&["a"]);
         for (text, expected) in [
             ("0", Value::Int(0)),
             ("-0", Value::Float(OrderedFloat(-0.0))),
-            ("2147483647", Value::Int(i32::MAX)),
-            ("2147483648", Value::Float(OrderedFloat(2147483648.0))),
-            ("-2147483648", Value::Int(i32::MIN)),
-            (
-                "18446744073709551615",
-                Value::Float(OrderedFloat(u64::MAX as f64 as f32)),
-            ),
+            ("2147483647", Value::Int(i64::from(i32::MAX))),
+            ("2147483648", Value::Int(2_147_483_648)),
+            ("-2147483648", Value::Int(i64::from(i32::MIN))),
+            ("9223372036854775807", Value::Int(i64::MAX)),
+            ("-9223372036854775808", Value::Int(i64::MIN)),
+            ("9007199254740993", Value::Int(9_007_199_254_740_993)),
             ("3.2087", Value::Float(OrderedFloat(3.2087))),
+            ("1.0", Value::Float(OrderedFloat(1.0))),
             ("1e-400", Value::Float(OrderedFloat(0.0))),
+            ("-1e-400", Value::Float(OrderedFloat(-0.0))),
+            ("5e-324", Value::Float(OrderedFloat(5e-324))),
         ] {
             let line = format!("{{\"a\":{text}}}");
             let mut columns = [JsonColumnBuilder::new()];
@@ -1158,12 +1237,34 @@ mod tests {
             );
             let [column] = columns;
             let actual = BatchToRowAdapter::extract_value(&column.finish(false), 0);
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected),
+                "variant mismatch for {text}: actual={actual:?} expected={expected:?}"
+            );
             match (&actual, &expected) {
                 (Value::Float(actual), Value::Float(expected)) => {
                     assert_eq!(actual.0.to_bits(), expected.0.to_bits(), "{text}");
                 }
                 _ => assert_eq!(actual, expected, "{text}"),
             }
+        }
+        for rejected in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "18446744073709551616",
+            "1e309",
+            "-1e309",
+        ] {
+            let line = format!("{{\"a\":{rejected}}}");
+            let mut columns = [JsonColumnBuilder::new()];
+            columns[0].begin_row();
+            assert_eq!(
+                parse_columns_fast(&line, &mut keys, &mut columns, None),
+                Err(FastError::NumberOutOfRange),
+                "must reject out-of-range {rejected}"
+            );
         }
     }
 }

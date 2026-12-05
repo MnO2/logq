@@ -22,15 +22,6 @@ fn value_to_sort_string(v: &Value) -> String {
     }
 }
 
-/// Extract a numeric value as f64 for min/max comparisons.
-fn value_to_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(f) => Some(f.into_inner() as f64),
-        _ => None,
-    }
-}
-
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // array_sort: Sort array elements
     registry.register(FunctionDef {
@@ -140,7 +131,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // array_min: Return minimum element from numeric array
+    // array_min: Return minimum element from numeric array (exact Int64/Float64 comparison)
     registry.register(FunctionDef {
         name: "array_min".to_string(),
         arity: Arity::Exact(1),
@@ -148,13 +139,13 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::Array(arr) => {
                 let mut min_val: Option<&Value> = None;
-                let mut min_f64: Option<f64> = None;
                 for v in arr {
-                    if let Some(f) = value_to_f64(v) {
-                        if min_f64.is_none() || f < min_f64.unwrap() {
-                            min_f64 = Some(f);
-                            min_val = Some(v);
-                        }
+                    if matches!(v, Value::Int(_) | Value::Float(_))
+                        && min_val.is_none_or(|cur| {
+                            crate::execution::prefix_sort::compare_values(v, cur) == std::cmp::Ordering::Less
+                        })
+                    {
+                        min_val = Some(v);
                     }
                 }
                 match min_val {
@@ -166,7 +157,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // array_max: Return maximum element from numeric array
+    // array_max: Return maximum element from numeric array (exact Int64/Float64 comparison)
     registry.register(FunctionDef {
         name: "array_max".to_string(),
         arity: Arity::Exact(1),
@@ -174,13 +165,13 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::Array(arr) => {
                 let mut max_val: Option<&Value> = None;
-                let mut max_f64: Option<f64> = None;
                 for v in arr {
-                    if let Some(f) = value_to_f64(v) {
-                        if max_f64.is_none() || f > max_f64.unwrap() {
-                            max_f64 = Some(f);
-                            max_val = Some(v);
-                        }
+                    if matches!(v, Value::Int(_) | Value::Float(_))
+                        && max_val.is_none_or(|cur| {
+                            crate::execution::prefix_sort::compare_values(cur, v) == std::cmp::Ordering::Less
+                        })
+                    {
+                        max_val = Some(v);
                     }
                 }
                 match max_val {
@@ -202,7 +193,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 let element = &args[1];
                 for (i, v) in arr.iter().enumerate() {
                     if v == element {
-                        return Ok(Value::Int((i + 1) as i32));
+                        return Ok(Value::Int((i + 1) as i64));
                     }
                 }
                 Ok(Value::Int(0))
@@ -217,8 +208,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Array(arr) => Ok(Value::Int(arr.len() as i32)),
-            Value::Object(obj) => Ok(Value::Int(obj.len() as i32)),
+            Value::Array(arr) => Ok(Value::Int(arr.len() as i64)),
+            Value::Object(obj) => Ok(Value::Int(obj.len() as i64)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -390,7 +381,7 @@ mod tests {
         r
     }
 
-    fn int_array(vals: &[i32]) -> Value {
+    fn int_array(vals: &[i64]) -> Value {
         Value::Array(vals.iter().map(|v| Value::Int(*v)).collect())
     }
 

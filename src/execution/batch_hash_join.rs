@@ -31,16 +31,16 @@ use std::sync::Arc;
 /// Sentinel for end of intrusive hash chain or unmatched LEFT JOIN right row.
 const NO_ROW: u32 = u32::MAX;
 
-/// Maximum span `(max - min)` for direct dense-array Int32 lookup (covers HTTP status codes,
+/// Maximum span `(max - min)` for direct dense-array Int64 lookup (covers HTTP status codes,
 /// small dimension tables, etc. in 1 L1 load with zero hashing).
-const DENSE_INT32_MAX_SPAN: i64 = 4096;
+const DENSE_INT64_MAX_SPAN: i128 = 4096;
 
 /// Default build-side memory ceiling when `--max-memory` is unset (matches `HashJoinStream`).
 const DEFAULT_BUILD_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 
 #[inline]
-fn hash_i32(key: i32) -> u64 {
-    (key as u32 as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
+fn hash_i64(key: i64) -> u64 {
+    (key as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 #[inline]
@@ -72,8 +72,8 @@ fn extract_path_value(batch: &ColumnBatch, row: usize, path: &PathExpr, col_idx:
 #[inline]
 fn is_column_absent(col: &TypedColumn, row: usize) -> bool {
     match col {
-        TypedColumn::Int32 { null, missing, .. }
-        | TypedColumn::Float32 { null, missing, .. }
+        TypedColumn::Int64 { null, missing, .. }
+        | TypedColumn::Float64 { null, missing, .. }
         | TypedColumn::Boolean { null, missing, .. }
         | TypedColumn::Utf8 { null, missing, .. }
         | TypedColumn::DictUtf8 { null, missing, .. }
@@ -87,8 +87,8 @@ fn is_column_absent(col: &TypedColumn, row: usize) -> bool {
 #[inline]
 fn is_column_missing(col: &TypedColumn, row: usize) -> bool {
     match col {
-        TypedColumn::Int32 { missing, .. }
-        | TypedColumn::Float32 { missing, .. }
+        TypedColumn::Int64 { missing, .. }
+        | TypedColumn::Float64 { missing, .. }
         | TypedColumn::Boolean { missing, .. }
         | TypedColumn::Utf8 { missing, .. }
         | TypedColumn::DictUtf8 { missing, .. }
@@ -101,13 +101,13 @@ fn is_column_missing(col: &TypedColumn, row: usize) -> bool {
 enum BuildColumn {
     /// No present (non-NULL, non-MISSING) value seen yet.
     Absent { null: Vec<bool>, missing: Vec<bool> },
-    Int32 {
-        data: Vec<i32>,
+    Int64 {
+        data: Vec<i64>,
         null: Vec<bool>,
         missing: Vec<bool>,
     },
-    Float32 {
-        data: Vec<f32>,
+    Float64 {
+        data: Vec<f64>,
         null: Vec<bool>,
         missing: Vec<bool>,
     },
@@ -153,8 +153,8 @@ impl BuildColumn {
 
     fn column_type(&self) -> ColumnType {
         match self {
-            Self::Int32 { .. } => ColumnType::Int32,
-            Self::Float32 { .. } => ColumnType::Float32,
+            Self::Int64 { .. } => ColumnType::Int64,
+            Self::Float64 { .. } => ColumnType::Float64,
             Self::Boolean { .. } => ColumnType::Boolean,
             Self::DateTime { .. } => ColumnType::DateTime,
             Self::Utf8 { .. } => ColumnType::Utf8,
@@ -187,7 +187,7 @@ impl BuildColumn {
                     .collect();
                 (data, null, missing)
             }
-            Self::Int32 { data, null, missing } => {
+            Self::Int64 { data, null, missing } => {
                 let vals = data
                     .into_iter()
                     .zip(null.iter().zip(&missing))
@@ -203,7 +203,7 @@ impl BuildColumn {
                     .collect();
                 (vals, null, missing)
             }
-            Self::Float32 { data, null, missing } => {
+            Self::Float64 { data, null, missing } => {
                 let vals = data
                     .into_iter()
                     .zip(null.iter().zip(&missing))
@@ -286,7 +286,7 @@ impl BuildColumn {
     fn append_from(&mut self, col: &TypedColumn, row: usize) -> usize {
         // Check absence first so Absent columns stay polymorphic until first present value.
         match col {
-            TypedColumn::Int32 { data, null, missing } => {
+            TypedColumn::Int64 { data, null, missing } => {
                 let m = missing.is_set(row);
                 let n = null.is_set(row);
                 if !m || !n {
@@ -295,22 +295,22 @@ impl BuildColumn {
                 let v = data[row];
                 if let Self::Absent { null: pn, missing: pm } = self {
                     let len = pn.len();
-                    *self = Self::Int32 {
+                    *self = Self::Int64 {
                         data: vec![0; len],
                         null: std::mem::take(pn),
                         missing: std::mem::take(pm),
                     };
                 }
-                if let Self::Int32 { data, null, missing } = self {
+                if let Self::Int64 { data, null, missing } = self {
                     data.push(v);
                     null.push(true);
                     missing.push(true);
-                    return 6;
+                    return 10;
                 }
                 self.promote_to_mixed();
                 self.push_mixed(Value::Int(v))
             }
-            TypedColumn::Float32 { data, null, missing } => {
+            TypedColumn::Float64 { data, null, missing } => {
                 let m = missing.is_set(row);
                 let n = null.is_set(row);
                 if !m || !n {
@@ -319,17 +319,17 @@ impl BuildColumn {
                 let v = data[row];
                 if let Self::Absent { null: pn, missing: pm } = self {
                     let len = pn.len();
-                    *self = Self::Float32 {
+                    *self = Self::Float64 {
                         data: vec![0.0; len],
                         null: std::mem::take(pn),
                         missing: std::mem::take(pm),
                     };
                 }
-                if let Self::Float32 { data, null, missing } = self {
+                if let Self::Float64 { data, null, missing } = self {
                     data.push(v);
                     null.push(true);
                     missing.push(true);
-                    return 6;
+                    return 10;
                 }
                 self.promote_to_mixed();
                 self.push_mixed(Value::Float(ordered_float::OrderedFloat(v)))
@@ -421,17 +421,17 @@ impl BuildColumn {
                     Value::Int(v) => {
                         if let Self::Absent { null: pn, missing: pm } = self {
                             let len = pn.len();
-                            *self = Self::Int32 {
+                            *self = Self::Int64 {
                                 data: vec![0; len],
                                 null: std::mem::take(pn),
                                 missing: std::mem::take(pm),
                             };
                         }
-                        if let Self::Int32 { data, null, missing } = self {
+                        if let Self::Int64 { data, null, missing } = self {
                             data.push(v);
                             null.push(true);
                             missing.push(true);
-                            return 6;
+                            return 10;
                         }
                         self.promote_to_mixed();
                         self.push_mixed(Value::Int(v))
@@ -439,17 +439,17 @@ impl BuildColumn {
                     Value::Float(v) => {
                         if let Self::Absent { null: pn, missing: pm } = self {
                             let len = pn.len();
-                            *self = Self::Float32 {
+                            *self = Self::Float64 {
                                 data: vec![0.0; len],
                                 null: std::mem::take(pn),
                                 missing: std::mem::take(pm),
                             };
                         }
-                        if let Self::Float32 { data, null, missing } = self {
+                        if let Self::Float64 { data, null, missing } = self {
                             data.push(v.into_inner());
                             null.push(true);
                             missing.push(true);
-                            return 6;
+                            return 10;
                         }
                         self.promote_to_mixed();
                         self.push_mixed(Value::Float(v))
@@ -516,17 +516,17 @@ impl BuildColumn {
                 missing.push(is_non_missing);
                 2
             }
-            Self::Int32 { data, null, missing } => {
+            Self::Int64 { data, null, missing } => {
                 data.push(0);
                 null.push(is_non_null);
                 missing.push(is_non_missing);
-                6
+                10
             }
-            Self::Float32 { data, null, missing } => {
+            Self::Float64 { data, null, missing } => {
                 data.push(0.0);
                 null.push(is_non_null);
                 missing.push(is_non_missing);
-                6
+                10
             }
             Self::Boolean { data, null, missing } => {
                 data.push(false);
@@ -583,7 +583,7 @@ impl BuildColumn {
                     Value::Missing
                 }
             }
-            Self::Int32 { data, null, missing } => {
+            Self::Int64 { data, null, missing } => {
                 if !missing[row] {
                     Value::Missing
                 } else if !null[row] {
@@ -592,7 +592,7 @@ impl BuildColumn {
                     Value::Int(data[row])
                 }
             }
-            Self::Float32 { data, null, missing } => {
+            Self::Float64 { data, null, missing } => {
                 if !missing[row] {
                     Value::Missing
                 } else if !null[row] {
@@ -693,7 +693,7 @@ impl BuildColumn {
                     missing: out_missing,
                 }
             }
-            Self::Int32 { data, null, missing } => {
+            Self::Int64 { data, null, missing } => {
                 let mut out = PaddedVecBuilder::with_capacity(n);
                 for (dst, &r) in right_indices.iter().enumerate() {
                     if r == NO_ROW {
@@ -713,13 +713,13 @@ impl BuildColumn {
                         }
                     }
                 }
-                TypedColumn::Int32 {
+                TypedColumn::Int64 {
                     data: out.seal(),
                     null: out_null,
                     missing: out_missing,
                 }
             }
-            Self::Float32 { data, null, missing } => {
+            Self::Float64 { data, null, missing } => {
                 let mut out = PaddedVecBuilder::with_capacity(n);
                 for (dst, &r) in right_indices.iter().enumerate() {
                     if r == NO_ROW {
@@ -739,7 +739,7 @@ impl BuildColumn {
                         }
                     }
                 }
-                TypedColumn::Float32 {
+                TypedColumn::Float64 {
                     data: out.seal(),
                     null: out_null,
                     missing: out_missing,
@@ -916,17 +916,17 @@ impl BuildColumn {
 /// in exact build input order.
 enum JoinHashIndex {
     Empty,
-    /// Direct array lookup for small-span Int32 keys (e.g. HTTP status codes): 1 L1 load/row.
-    DenseInt32 {
-        min_key: i32,
+    /// Direct array lookup for small-span Int64 keys (e.g. HTTP status codes): 1 L1 load/row.
+    DenseInt64 {
+        min_key: i64,
         heads: Vec<u32>,
         next: Vec<u32>,
     },
-    /// Open-addressed Int32 table with min/max pre-filter and 1-cycle multiplicative hash.
-    SparseInt32 {
-        min_key: i32,
-        max_key: i32,
-        table: HashTable<(i32, u32)>,
+    /// Open-addressed Int64 table with min/max pre-filter and 1-cycle multiplicative hash.
+    SparseInt64 {
+        min_key: i64,
+        max_key: i64,
+        table: HashTable<(i64, u32)>,
         next: Vec<u32>,
     },
     /// Zero-allocation `&[u8]` probe over flat byte arena.
@@ -937,7 +937,7 @@ enum JoinHashIndex {
         next: Vec<u32>,
         hasher: DefaultHashBuilder,
     },
-    /// Canonical `encode_column` tuple keys (multi-key, Float32, Boolean, DateTime, Mixed).
+    /// Canonical `encode_column` tuple keys (multi-key, Float64, Boolean, DateTime, Mixed).
     Generic {
         arena: Vec<u8>,
         spans: Vec<(u32, u32)>,
@@ -1081,7 +1081,7 @@ impl HashJoinTable {
             JoinHashIndex::Empty
         } else if let Some(key_col) = direct_single_key {
             match &columns[key_col] {
-                BuildColumn::Int32 { data, .. } => Self::build_int32_index(data, &mut reservation)?,
+                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, &mut reservation)?,
                 BuildColumn::Utf8 { data, offsets, .. } => Self::build_utf8_index(data, offsets, &mut reservation)?,
                 other => Self::build_generic_single_col_index(other, num_indexed, &mut reservation)?,
             }
@@ -1100,9 +1100,9 @@ impl HashJoinTable {
         }))
     }
 
-    fn build_int32_index(data: &[i32], reservation: &mut MemoryReservation) -> StreamResult<JoinHashIndex> {
-        let mut min_key = i32::MAX;
-        let mut max_key = i32::MIN;
+    fn build_int64_index(data: &[i64], reservation: &mut MemoryReservation) -> StreamResult<JoinHashIndex> {
+        let mut min_key = i64::MAX;
+        let mut max_key = i64::MIN;
         for &k in data {
             if k < min_key {
                 min_key = k;
@@ -1111,16 +1111,16 @@ impl HashJoinTable {
                 max_key = k;
             }
         }
-        let span = (max_key as i64) - (min_key as i64);
+        let span = (max_key as i128) - (min_key as i128);
         let mut next = vec![NO_ROW; data.len()];
 
-        if (0..=DENSE_INT32_MAX_SPAN).contains(&span) {
+        if (0..=DENSE_INT64_MAX_SPAN).contains(&span) {
             let len = (span as usize) + 1;
             reservation.add(len * 4)?;
             let mut heads = vec![NO_ROW; len];
             let mut tails = vec![NO_ROW; len];
             for (idx, &k) in data.iter().enumerate() {
-                let slot = ((k as i64) - (min_key as i64)) as usize;
+                let slot = k.wrapping_sub(min_key) as usize;
                 let row_id = idx as u32;
                 if heads[slot] == NO_ROW {
                     heads[slot] = row_id;
@@ -1130,26 +1130,26 @@ impl HashJoinTable {
                     tails[slot] = row_id;
                 }
             }
-            return Ok(JoinHashIndex::DenseInt32 { min_key, heads, next });
+            return Ok(JoinHashIndex::DenseInt64 { min_key, heads, next });
         }
 
-        // Sparse Int32 hash table preserving build order via (key, head, tail).
-        let mut build_table: HashTable<(i32, u32, u32)> = HashTable::with_capacity(data.len());
+        // Sparse Int64 hash table preserving build order via (key, head, tail).
+        let mut build_table: HashTable<(i64, u32, u32)> = HashTable::with_capacity(data.len());
         for (idx, &k) in data.iter().enumerate() {
             let row_id = idx as u32;
-            let h = hash_i32(k);
+            let h = hash_i64(k);
             if let Some((_, _, tail)) = build_table.find_mut(h, |&(ek, _, _)| ek == k) {
                 next[*tail as usize] = row_id;
                 *tail = row_id;
             } else {
-                build_table.insert_unique(h, (k, row_id, row_id), |&(ek, _, _)| hash_i32(ek));
+                build_table.insert_unique(h, (k, row_id, row_id), |&(ek, _, _)| hash_i64(ek));
             }
         }
-        let mut table: HashTable<(i32, u32)> = HashTable::with_capacity(build_table.len());
+        let mut table: HashTable<(i64, u32)> = HashTable::with_capacity(build_table.len());
         for (k, head, _) in build_table {
-            table.insert_unique(hash_i32(k), (k, head), |&(ek, _)| hash_i32(ek));
+            table.insert_unique(hash_i64(k), (k, head), |&(ek, _)| hash_i64(ek));
         }
-        Ok(JoinHashIndex::SparseInt32 {
+        Ok(JoinHashIndex::SparseInt64 {
             min_key,
             max_key,
             table,
@@ -1489,18 +1489,22 @@ impl HashJoinTable {
     }
 
     #[inline]
-    fn probe_int32_head(&self, key: i32) -> (u32, &[u32]) {
+    fn probe_int64_head(&self, key: i64) -> (u32, &[u32]) {
         match &self.index {
-            JoinHashIndex::DenseInt32 { min_key, heads, next } => {
-                let delta = (key as i64) - (*min_key as i64);
-                let head = if (delta as u64) < (heads.len() as u64) {
-                    heads[delta as usize]
+            JoinHashIndex::DenseInt64 { min_key, heads, next } => {
+                let head = if key >= *min_key {
+                    let delta = key.wrapping_sub(*min_key) as u64;
+                    if delta < heads.len() as u64 {
+                        heads[delta as usize]
+                    } else {
+                        NO_ROW
+                    }
                 } else {
                     NO_ROW
                 };
                 (head, next)
             }
-            JoinHashIndex::SparseInt32 {
+            JoinHashIndex::SparseInt64 {
                 min_key,
                 max_key,
                 table,
@@ -1510,7 +1514,7 @@ impl HashJoinTable {
                     return (NO_ROW, next);
                 }
                 let head = table
-                    .find(hash_i32(key), |&(ek, _)| ek == key)
+                    .find(hash_i64(key), |&(ek, _)| ek == key)
                     .map_or(NO_ROW, |&(_, h)| h);
                 (head, next)
             }
@@ -1656,15 +1660,22 @@ impl BatchHashJoinOperator {
         let row_u32 = row as u32;
         match &self.table.index {
             JoinHashIndex::Empty => 0,
-            JoinHashIndex::DenseInt32 { .. } | JoinHashIndex::SparseInt32 { .. } => {
+            JoinHashIndex::DenseInt64 { .. } | JoinHashIndex::SparseInt64 { .. } => {
                 let Some((col_idx, next_seg)) = self.resolved_left_keys[0] else {
                     return 0;
                 };
                 let key_opt = if next_seg >= self.left_key_fields[0].path_segments.len() {
                     match &batch.columns[col_idx] {
-                        TypedColumn::Int32 { data, null, missing } => {
+                        TypedColumn::Int64 { data, null, missing } => {
                             if missing.is_set(row) && null.is_set(row) {
                                 Some(data[row])
+                            } else {
+                                None
+                            }
+                        }
+                        TypedColumn::Float64 { data, null, missing } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                crate::common::types::f64_to_exact_i64(data[row])
                             } else {
                                 None
                             }
@@ -1673,6 +1684,7 @@ impl BatchHashJoinOperator {
                             if missing.is_set(row) && null.is_set(row) {
                                 match data[row] {
                                     Value::Int(v) => Some(v),
+                                    Value::Float(f) => crate::common::types::f64_to_exact_i64(f.into_inner()),
                                     _ => None,
                                 }
                             } else {
@@ -1684,13 +1696,14 @@ impl BatchHashJoinOperator {
                 } else {
                     match extract_path_value(batch, row, &self.left_key_fields[0], col_idx, next_seg) {
                         Value::Int(v) => Some(v),
+                        Value::Float(f) => crate::common::types::f64_to_exact_i64(f.into_inner()),
                         _ => None,
                     }
                 };
                 let Some(key) = key_opt else {
                     return 0;
                 };
-                let (mut cur, next) = self.table.probe_int32_head(key);
+                let (mut cur, next) = self.table.probe_int64_head(key);
                 let mut count = 0;
                 while cur != NO_ROW {
                     left_out.push(row_u32);
@@ -1891,24 +1904,29 @@ impl BatchHashJoinOperator {
         let is_left_join = self.join_type == LogicalJoinType::Left;
         let mut is_identity = matches!(left_batch.selection, SelectionVector::All);
 
-        // Tight specialized loop for DenseInt32 + All-selected Int32 probe column (e.g. s_join_100mb).
-        let fast_dense_int32 = if let (
-            JoinHashIndex::DenseInt32 { min_key, heads, next },
+        // Tight specialized loop for DenseInt64 + All-selected Int64 probe column (e.g. s_join_100mb).
+        let fast_dense_int64 = if let (
+            JoinHashIndex::DenseInt64 { min_key, heads, next },
             Some((col_idx, next_seg)),
             SelectionVector::All,
         ) = (&self.table.index, self.resolved_left_keys[0], &left_batch.selection)
         {
             if next_seg >= self.left_key_fields[0].path_segments.len() {
-                if let TypedColumn::Int32 { data, null, missing } = &left_batch.columns[col_idx] {
-                    let min_k = *min_key as i64;
+                if let TypedColumn::Int64 { data, null, missing } = &left_batch.columns[col_idx] {
+                    let min_k = *min_key;
                     let heads_len = heads.len() as u64;
                     let all_present = left_batch.columns[col_idx].all_present(left_batch.len);
                     for row in 0..left_batch.len {
                         let valid = all_present || (missing.is_set(row) && null.is_set(row));
                         let mut cur = if valid {
-                            let delta = (data[row] as i64) - min_k;
-                            if (delta as u64) < heads_len {
-                                heads[delta as usize]
+                            let k = data[row];
+                            if k >= min_k {
+                                let delta = k.wrapping_sub(min_k) as u64;
+                                if delta < heads_len {
+                                    heads[delta as usize]
+                                } else {
+                                    NO_ROW
+                                }
                             } else {
                                 NO_ROW
                             }
@@ -1946,7 +1964,7 @@ impl BatchHashJoinOperator {
             false
         };
 
-        if !fast_dense_int32 {
+        if !fast_dense_int64 {
             for row in 0..left_batch.len {
                 if !left_batch.selection.is_active(row, left_batch.len) {
                     continue;

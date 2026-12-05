@@ -392,6 +392,7 @@ mod tests {
 
     #[test]
     fn full_sort_and_top_k_preserve_numeric_order_and_nullish_ties() {
+        let two_pow_53: i64 = 1i64 << 53;
         let values = vec![
             Value::Null,
             Value::Int(3),
@@ -399,16 +400,20 @@ mod tests {
             Value::Missing,
             Value::Float(OrderedFloat(-0.0)),
             Value::Int(0),
-            Value::Int(16_777_217),
-            Value::Float(OrderedFloat(16_777_216.0)),
+            Value::Int(two_pow_53 + 1),
+            Value::Float(OrderedFloat(two_pow_53 as f64)),
+            Value::Float(OrderedFloat(9_223_372_036_854_775_808.0)),
+            Value::Int(i64::MAX),
         ];
         let expected = vec![
             Value::Float(OrderedFloat(-0.0)),
             Value::Int(0),
             Value::Float(OrderedFloat(1.5)),
             Value::Int(3),
-            Value::Float(OrderedFloat(16_777_216.0)),
-            Value::Int(16_777_217),
+            Value::Float(OrderedFloat(two_pow_53 as f64)),
+            Value::Int(two_pow_53 + 1),
+            Value::Int(i64::MAX),
+            Value::Float(OrderedFloat(9_223_372_036_854_775_808.0)),
             Value::Null,
             Value::Missing,
         ];
@@ -515,7 +520,7 @@ mod tests {
 
     #[test]
     fn test_order_by_int_asc() {
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![30, 10, 20]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -528,7 +533,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let sort_col = PathExpr::new(vec![PathSegment::AttrName("x".to_string())]);
@@ -555,8 +560,8 @@ mod tests {
 
     #[test]
     fn test_top_n_retains_only_the_requested_rows() {
-        let values: Vec<i32> = (1..=100).rev().collect();
-        let col = TypedColumn::Int32 {
+        let values: Vec<i64> = (1..=100).rev().collect();
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(values),
             null: Bitmap::all_set(100),
             missing: Bitmap::all_set(100),
@@ -569,7 +574,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let sort_col = PathExpr::new(vec![PathSegment::AttrName("x".to_string())]);
         let mut op = BatchOrderByOperator::new_top_n(
@@ -593,7 +598,7 @@ mod tests {
 
     #[test]
     fn test_order_by_int_desc() {
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![30, 10, 20]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -606,7 +611,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let sort_col = PathExpr::new(vec![PathSegment::AttrName("x".to_string())]);
@@ -630,7 +635,7 @@ mod tests {
 
     #[test]
     fn test_order_by_respects_selection() {
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![30, 10, 20, 40]),
             null: Bitmap::all_set(4),
             missing: Bitmap::all_set(4),
@@ -647,7 +652,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let sort_col = PathExpr::new(vec![PathSegment::AttrName("x".to_string())]);
@@ -674,7 +679,7 @@ mod tests {
     fn test_order_by_empty() {
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         struct Empty {
             schema: BatchSchema,

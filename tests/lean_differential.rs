@@ -96,17 +96,17 @@ impl Rng {
 /// A runtime value of the fragment. `Missing` is an absent field.
 #[derive(Clone, Debug, PartialEq)]
 enum V {
-    Int(i32),
-    Float(f32),
+    Int(i64),
+    Float(f64),
     Bool(bool),
     Str(String),
     Null,
     Missing,
 }
 
-/// Includes the f32 values that `16777217`, `-16777217` and `2147483647` round to, so that
-/// comparisons which rounded the integer to f32 would be wrong.
-const NICE_FLOATS: [f32; 16] = [
+/// Includes the f64 values that `2^53 + 1`, `-(2^53 + 1)`, and `i64::MAX` round to, so that
+/// comparisons which rounded the integer through f64 would be wrong.
+const NICE_FLOATS: [f64; 18] = [
     0.0,
     -0.0,
     0.5,
@@ -117,19 +117,23 @@ const NICE_FLOATS: [f32; 16] = [
     7.0,
     0.125,
     -8.5,
-    16777216.0,
-    -16777216.0,
-    2147483648.0,
+    2_147_483_648.0,
+    9_007_199_254_740_992.0,
+    -9_007_199_254_740_992.0,
+    9_223_372_036_854_775_808.0,
+    -9_223_372_036_854_775_808.0,
     1024.75,
     0.1,
     2.5e-3,
 ];
-const BIG_INTS: [i32; 6] = [
-    16_777_216,
-    16_777_217,
-    -16_777_217,
-    2_147_483_647,
-    -2_147_483_648,
+const BIG_INTS: [i64; 8] = [
+    2_147_483_648,
+    -2_147_483_649,
+    9_007_199_254_740_992,
+    9_007_199_254_740_993,
+    -9_007_199_254_740_993,
+    i64::MAX,
+    i64::MIN,
     1_000_000,
 ];
 const STRINGS: [&str; 15] = [
@@ -160,7 +164,7 @@ impl V {
             V::Int(i) => i.to_string(),
             V::Float(f) => {
                 let text = format!("{f:?}");
-                assert_eq!((text.parse::<f64>().unwrap() as f32).to_bits(), f.to_bits());
+                assert_eq!(text.parse::<f64>().unwrap().to_bits(), f.to_bits());
                 text
             }
             V::Bool(b) => b.to_string(),
@@ -174,7 +178,7 @@ impl V {
     fn model(&self) -> String {
         match self {
             V::Int(i) => format!("(i {i})"),
-            V::Float(f) => format!("(f {:08x})", f.to_bits()),
+            V::Float(f) => format!("(f {:016x})", f.to_bits()),
             V::Bool(b) => format!("(b {})", u8::from(*b)),
             V::Str(s) if s.is_empty() => "(s)".into(),
             V::Str(s) => {
@@ -470,14 +474,14 @@ impl Gen<'_> {
         let roll = r.below(100);
         match field {
             "k" => match roll {
-                0..60 => V::Int(r.below(4) as i32),
+                0..60 => V::Int(r.below(4) as i64),
                 60..75 => V::Str(r.pick(&["a", "b"]).into()),
                 75..85 => V::Null,
                 85..95 => V::Missing,
                 _ => V::Float(r.pick(&[1.0, 0.5])),
             },
             "x" => match roll {
-                0..50 => V::Int(r.below(16) as i32 - 5),
+                0..50 => V::Int(r.below(16) as i64 - 5),
                 50..60 => V::Int(r.pick(&BIG_INTS)),
                 60..75 => V::Float(r.pick(&NICE_FLOATS)),
                 75..85 => V::Null,
@@ -486,7 +490,7 @@ impl Gen<'_> {
             },
             "y" => match roll {
                 0..70 => V::Float(r.pick(&NICE_FLOATS)),
-                70..80 => V::Int(r.below(10) as i32),
+                70..80 => V::Int(r.below(10) as i64),
                 80..90 => V::Null,
                 _ => V::Missing,
             },
@@ -507,7 +511,7 @@ impl Gen<'_> {
     fn literal(&mut self) -> V {
         let r = &mut *self.rng;
         match r.below(10) {
-            0..4 => V::Int(r.below(12) as i32 - 3),
+            0..4 => V::Int(r.below(12) as i64 - 3),
             4 => V::Int(r.pick(&BIG_INTS)),
             5..7 => V::Float(r.pick(&NICE_FLOATS)),
             7..9 => V::Str(r.pick(&STRINGS).replace('\n', " ")),
@@ -523,7 +527,7 @@ impl Gen<'_> {
         match self.rng.below(if depth == 0 { 3 } else { 5 }) {
             0 => E::Col(self.rng.pick(&["x", "y", "k"])),
             1 => E::Lit(if self.rng.chance(60) {
-                V::Int(self.rng.below(12) as i32 - 3)
+                V::Int(self.rng.below(12) as i64 - 3)
             } else {
                 V::Float(self.rng.pick(&NICE_FLOATS))
             }),
@@ -977,7 +981,7 @@ fn limit_model(limit: Option<usize>) -> String {
 #[derive(Clone, Debug, PartialEq)]
 enum M {
     Int(i64),
-    Float(u32),
+    Float(u64),
     Bool(bool),
     Str(String),
     Absent,
@@ -1012,7 +1016,7 @@ fn decode_value(tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) 
             assert_eq!(tokens.next().map(String::as_str), Some(")"));
             match (tag.as_str(), value) {
                 ("i", Some(v)) => M::Int(v.parse().unwrap()),
-                ("f", Some(v)) => M::Float(u32::from_str_radix(&v, 16).unwrap()),
+                ("f", Some(v)) => M::Float(u64::from_str_radix(&v, 16).unwrap()),
                 ("b", Some(v)) => M::Bool(v == "1"),
                 ("s", None) => M::Str(String::new()),
                 ("s", Some(v)) => {
@@ -1061,20 +1065,21 @@ fn parse_answers(text: &str) -> Vec<Answer> {
 }
 
 /// Whether a JSON output value is the model's value. JSON cannot distinguish NULL from MISSING
-/// (both are `null`), renders NaN and infinities as `null`, and prints an integral Float
-/// without a fraction, so numbers are compared by value: an Int exactly, a Float by its f32.
+/// (both are `null`) and renders NaN and infinities as `null`. Int64 values must serialize as
+/// exact JSON integers and finite Float64 values as JSON floats matching the exact IEEE-754
+/// binary64 bit pattern (including `-0.0`).
 fn same_value(model: &M, json: &Json) -> bool {
     match model {
         M::Absent => json.is_null(),
         M::Bool(b) => json.as_bool() == Some(*b),
         M::Str(s) => json.as_str() == Some(s.as_str()),
-        M::Int(i) => json.as_i64() == Some(*i),
+        M::Int(i) => json.is_i64() && json.as_i64() == Some(*i),
         M::Float(bits) => {
-            let f = f32::from_bits(*bits);
+            let f = f64::from_bits(*bits);
             if !f.is_finite() {
                 json.is_null()
             } else {
-                json.as_f64().is_some_and(|x| (x as f32).to_bits() == *bits)
+                json.is_f64() && json.as_f64().is_some_and(|x| x.to_bits() == *bits)
             }
         }
     }
@@ -1122,7 +1127,7 @@ fn error_kind(stderr: &str) -> Option<&'static str> {
     match stderr.lines().next()?.strip_prefix("error: ")? {
         "Type Mismatch" => Some("type-mismatch"),
         "Invalid Arguments" => Some("invalid-arguments"),
-        "Numeric result exceeds the 32-bit integer range" => Some("numeric-overflow"),
+        "Numeric result exceeds the 64-bit integer range" => Some("numeric-overflow"),
         "Invalid Type" => Some("invalid-type"),
         _ => None,
     }
@@ -1174,14 +1179,17 @@ const DISTINCT_QUERIES: usize = 4;
 /// `ORDER BY … LIMIT` queries per table; these also run at two and eight threads.
 const TOPN_QUERIES: usize = 4;
 
-/// Run the model on a table and queries; the case file is written to `path`.
+/// Run the model on a table and queries; returns `(sequential_answers, chunked_answers)` where
+/// `chunked_answers` models the exact 3-shard parallel task merge at `(cut1, cut2)` so even
+/// non-associative IEEE-754 float `SUM`/`AVG` merges are checked bit-for-bit.
 fn model_answers(
     model: &Path,
     path: &Path,
     rows: &[Vec<(&'static str, V)>],
+    cuts: (usize, usize),
     queries: &[Query],
     seed: u64,
-) -> Vec<Answer> {
+) -> (Vec<Answer>, Vec<Answer>) {
     let mut case = String::new();
     for row in rows {
         let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
@@ -1189,6 +1197,7 @@ fn model_answers(
     }
     for q in queries {
         writeln!(case, "(query {})", q.model).unwrap();
+        writeln!(case, "(query-chunks ({} {}) {})", cuts.0, cuts.1, q.model).unwrap();
     }
     std::fs::File::create(path).unwrap().write_all(case.as_bytes()).unwrap();
     let output = Command::new(model).arg(path).output().unwrap();
@@ -1198,8 +1207,15 @@ fn model_answers(
         String::from_utf8_lossy(&output.stderr)
     );
     let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
-    assert_eq!(answers.len(), queries.len(), "model answered every query");
-    answers
+    assert_eq!(answers.len(), queries.len() * 2, "model answered every query");
+    let mut seq = Vec::with_capacity(queries.len());
+    let mut chunked = Vec::with_capacity(queries.len());
+    let mut iter = answers.into_iter();
+    while let (Some(s), Some(c)) = (iter.next(), iter.next()) {
+        seq.push(s);
+        chunked.push(c);
+    }
+    (seq, chunked)
 }
 
 /// Generate one table and its queries, run everything, and return a description of every
@@ -1248,15 +1264,29 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         generated.extend((0..TOPN_QUERIES).map(|_| generator.topn_query()));
         generated
     };
-    let answers = model_answers(model, &dir.path().join("case.txt"), &table, &generated, seed);
+    let (seq_answers, chunked_answers) = model_answers(
+        model,
+        &dir.path().join("case.txt"),
+        &table,
+        (cut1, cut2),
+        &generated,
+        seed,
+    );
 
     let mut failures = Vec::new();
-    for (index, (q, answer)) in generated.iter().zip(&answers).enumerate() {
+    for (index, ((q, seq_answer), chunked_answer)) in
+        generated.iter().zip(&seq_answers).zip(&chunked_answers).enumerate()
+    {
         let mut pipelines = vec!["row", "batch", "parallel"];
         if index >= queries + DISTINCT_QUERIES {
             pipelines.extend(["parallel2", "parallel8"]);
         }
         for pipeline in pipelines {
+            let answer = if pipeline.starts_with("parallel") {
+                chunked_answer
+            } else {
+                seq_answer
+            };
             let actual = run_logq(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
                 (Answer::Error(kind), Err(stderr)) => error_kind(stderr) == Some(kind.as_str()),
@@ -1742,7 +1772,7 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     let table_a = gen_table(&mut rng, 28);
     let table_b = gen_table(&mut rng, 22);
 
-    let write_sharded = |prefix: &str, table: &[Vec<(&str, V)>], rng: &mut Rng| {
+    let write_sharded = |prefix: &str, table: &[Vec<(&str, V)>], rng: &mut Rng| -> (usize, usize) {
         let rows = table.len();
         let cut1 = rng.below(rows + 1);
         let cut2 = cut1 + rng.below(rows - cut1 + 1);
@@ -1757,9 +1787,10 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
             std::fs::write(dir.path().join(format!("{prefix}-part-{i}.jsonl")), shard).unwrap();
         }
         std::fs::write(dir.path().join(format!("{prefix}.jsonl")), &full).unwrap();
+        (cut1, cut2)
     };
-    write_sharded("a", &table_a, &mut rng);
-    write_sharded("b", &table_b, &mut rng);
+    let cuts_a = write_sharded("a", &table_a, &mut rng);
+    let cuts_b = write_sharded("b", &table_b, &mut rng);
 
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
@@ -1793,6 +1824,12 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     }
     for q in &generated {
         writeln!(case, "(query {})", q.model).unwrap();
+        writeln!(
+            case,
+            "(query-multi-chunks ((a {} {}) (b {} {})) {})",
+            cuts_a.0, cuts_a.1, cuts_b.0, cuts_b.1, q.model
+        )
+        .unwrap();
     }
     let case_path = dir.path().join("case.txt");
     std::fs::write(&case_path, case.as_bytes()).unwrap();
@@ -1802,12 +1839,28 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         "model failed on multi-table seed {seed}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
-    assert_eq!(answers.len(), generated.len(), "model answered every multi-table query");
+    let raw_answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
+    assert_eq!(
+        raw_answers.len(),
+        generated.len() * 2,
+        "model answered every multi-table query"
+    );
+    let mut seq_answers = Vec::with_capacity(generated.len());
+    let mut chunked_answers = Vec::with_capacity(generated.len());
+    let mut ans_iter = raw_answers.into_iter();
+    while let (Some(s), Some(c)) = (ans_iter.next(), ans_iter.next()) {
+        seq_answers.push(s);
+        chunked_answers.push(c);
+    }
 
     let mut failures = Vec::new();
-    for (q, answer) in generated.iter().zip(&answers) {
+    for ((q, seq_answer), chunked_answer) in generated.iter().zip(&seq_answers).zip(&chunked_answers) {
         for pipeline in ["row", "batch", "parallel"] {
+            let answer = if pipeline == "parallel" {
+                chunked_answer
+            } else {
+                seq_answer
+            };
             let actual = run_logq_multi(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
                 (Answer::Error(kind), Err(stderr)) => error_kind(stderr) == Some(kind.as_str()),

@@ -5,9 +5,11 @@
 //! * `BoundedTopN` keeps the best `k` rows of `ORDER BY … LIMIT k` in a max-heap; ties keep
 //!   input order through an ordinal. It returns exactly the first `k` rows of the stable sort
 //!   (`topN_eq_take` in `lean/Logq/Sort.lean`).
-//! * `PrefixSortEncoder` sorts by fixed-width byte keys (`encode_number` is the IEEE-754 total
-//!   order transform, proved in `lean/Logq/IEEE.lean`), falling back to `compare_records` for
-//!   truncated strings and timestamps; the result is the stable sort (`prefixSort_eq_stableSort`).
+//! * `PrefixSortEncoder` sorts by fixed-width byte keys (`encode_number` is the IEEE-754 binary64
+//!   total-order transform, proved monotone `(H1)` and exact on `(-2^53, 2^53)` `(H2)` in
+//!   `lean/Logq/ValueIEEE.lean`), falling back to `compare_records` for truncated strings,
+//!   timestamps, and equal numeric prefix keys outside `(-2^53, 2^53)`; the result is the stable
+//!   sort (`prefixSort_eq_stableSort`).
 
 use chrono;
 use std::collections::VecDeque;
@@ -24,8 +26,10 @@ fn encode_bool(value: bool, dest: &mut [u8]) {
     dest[0] = value as u8;
 }
 
-/// Both public numeric types are exact in f64. One encoding permits numeric
-/// comparison across types without rounding large integers through f32.
+/// Map any binary64 (or `i64 as f64`) to a big-endian order-preserving 8-byte prefix key.
+/// Monotone across all `Int64` and `Float64` (`prefixKey64_monotone`), and injective on
+/// `(-2^53, +2^53)` (`prefixKey64_exact_interior`); equal keys at/beyond `±2^53` resolve via
+/// exact `compare_records`.
 fn encode_number(value: f64, dest: &mut [u8]) {
     let encoded = if value.is_nan() {
         u64::MAX
@@ -94,12 +98,8 @@ pub(crate) fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Int(i1), Value::Int(i2)) => i1.cmp(i2),
         (Value::Float(f1), Value::Float(f2)) => f1.cmp(f2),
-        (Value::Int(i), Value::Float(f)) => {
-            ordered_float::OrderedFloat(*i as f64).cmp(&ordered_float::OrderedFloat(f.into_inner() as f64))
-        }
-        (Value::Float(f), Value::Int(i)) => {
-            ordered_float::OrderedFloat(f.into_inner() as f64).cmp(&ordered_float::OrderedFloat(*i as f64))
-        }
+        (Value::Int(i), Value::Float(f)) => crate::common::types::cmp_i64_f64(*i, f.into_inner()),
+        (Value::Float(f), Value::Int(i)) => crate::common::types::cmp_i64_f64(*i, f.into_inner()).reverse(),
         (Value::String(s1), Value::String(s2)) => s1.cmp(s2),
         (Value::Boolean(b1), Value::Boolean(b2)) => b1.cmp(b2),
         (Value::DateTime(dt1), Value::DateTime(dt2)) => dt1.cmp(dt2),
@@ -451,7 +451,7 @@ impl PrefixSortEncoder {
             Value::Float(f) => {
                 slot[0] = NULL_BYTE_NON_NULL;
                 slot[1] = TYPE_TAG_INT;
-                encode_number(f.into_inner() as f64, &mut slot[2..]);
+                encode_number(f.into_inner(), &mut slot[2..]);
             }
             Value::String(s) => {
                 slot[0] = NULL_BYTE_NON_NULL;
@@ -547,15 +547,30 @@ impl PrefixSortEncoder {
                 if !encoded_order.is_eq() {
                     return encoded_order;
                 }
+                let descending = orderings.get(k) == Some(&Ordering::Desc);
                 let mut tag = a_slot[1];
-                if orderings.get(k) == Some(&Ordering::Desc) {
+                if descending {
                     tag = !tag;
                 }
-                if !matches!(
+                if tag == TYPE_TAG_INT {
+                    // `encode_number` is monotone everywhere (H1) and exact on the open interior
+                    // `(-2^53, +2^53)` (`prefixKey64_exact_interior` in `lean/Logq/ValueIEEE.lean`).
+                    // Equal numeric prefix keys with `|x| >= 2^53`, `±inf`, or `NaN` can represent
+                    // distinct `i64` values or `i64::MAX` vs `2^63`, so resolve via `compare_records`.
+                    let mut raw = u64::from_be_bytes(a_slot[2..10].try_into().unwrap());
+                    if descending {
+                        raw = !raw;
+                    }
+                    const PREFIX_NEG_2P53: u64 = 0x3CBF_FFFF_FFFF_FFFF;
+                    const PREFIX_POS_2P53: u64 = 0xC340_0000_0000_0000;
+                    if raw > PREFIX_NEG_2P53 && raw < PREFIX_POS_2P53 {
+                        continue;
+                    }
+                } else if !matches!(
                     tag,
                     TYPE_TAG_STRING | TYPE_TAG_DATETIME | TYPE_TAG_HOST | TYPE_TAG_HTTP_REQUEST
                 ) {
-                    // Numeric, boolean and nullish encodings are complete.
+                    // Boolean, nullish, and empty-payload encodings are complete.
                     continue;
                 }
                 let direction = orderings.get(k).copied().unwrap_or(Ordering::Asc);
@@ -689,7 +704,7 @@ mod tests {
         let records: Vec<_> = values
             .into_iter()
             .enumerate()
-            .map(|(i, value)| Record::new(&["x".into(), "id".into()], vec![value, Value::Int(i as i32)]))
+            .map(|(i, value)| Record::new(&["x".into(), "id".into()], vec![value, Value::Int(i as i64)]))
             .collect();
         let keys = vec![PathExpr::new(vec![PathSegment::AttrName("x".into())])];
         for (direction, expected) in [
@@ -908,7 +923,7 @@ mod tests {
         let values = [
             Value::Boolean(true),
             Value::Int(1),
-            Value::Float(OrderedFloat::from(1.0f32)),
+            Value::Float(OrderedFloat::from(1.0f64)),
             Value::String("a".to_string().into()),
             Value::Null,
         ];
@@ -1111,12 +1126,66 @@ mod tests {
 
     proptest! {
         #[test]
-        fn prop_nullish_values_sort_last_ascending_and_first_descending(value in -1_000_000i32..=1_000_000) {
+        fn prop_nullish_values_sort_last_ascending_and_first_descending(value in -1_000_000i64..=1_000_000) {
             let value = Value::Int(value);
             for nullish in [Value::Null, Value::Missing] {
                 prop_assert_eq!(compare_values(&value, &nullish), std::cmp::Ordering::Less);
                 prop_assert_eq!(compare_values(&nullish, &value), std::cmp::Ordering::Greater);
                 prop_assert_eq!(compare_values(&nullish, &value).reverse(), std::cmp::Ordering::Less);
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_sort_resolves_i64_precision_boundaries_asc_and_desc() {
+        let two_pow_53: i64 = 1i64 << 53;
+        let values = vec![
+            Value::Float(OrderedFloat(9_223_372_036_854_775_808.0)), // 2^63
+            Value::Int(i64::MAX),
+            Value::Int(two_pow_53 + 2),
+            Value::Int(two_pow_53 + 1),
+            Value::Float(OrderedFloat(two_pow_53 as f64)),
+            Value::Int(two_pow_53),
+            Value::Int(-two_pow_53),
+            Value::Float(OrderedFloat(-(two_pow_53 as f64))),
+            Value::Int(-two_pow_53 - 1),
+            Value::Int(i64::MIN),
+        ];
+        let records: Vec<_> = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| Record::new(&["x".into(), "id".into()], vec![value, Value::Int(i as i64)]))
+            .collect();
+        let keys = vec![PathExpr::new(vec![PathSegment::AttrName("x".into())])];
+        for direction in [Ordering::Asc, Ordering::Desc] {
+            let mut direct = records.clone();
+            direct_sort(&mut direct, &keys, &[direction]);
+            let direct_ids: Vec<_> = direct
+                .iter()
+                .map(|r| r.get_field_value("id").unwrap().clone())
+                .collect();
+
+            let prefix = PrefixSortEncoder {
+                threshold: 0,
+                ..Default::default()
+            }
+            .sort(records.clone(), &keys, &[direction]);
+            let prefix_ids: Vec<_> = prefix
+                .iter()
+                .map(|r| r.get_field_value("id").unwrap().clone())
+                .collect();
+
+            assert_eq!(prefix_ids, direct_ids, "mismatch for direction={direction:?}");
+            // Verify exact order of the critical boundary pairs in ASC:
+            if direction == Ordering::Asc {
+                // id 9 (i64::MIN) < 8 (-2^53-1) < 6/7 (-2^53 ties) < 4/5 (2^53 ties) < 3 (2^53+1) < 2 (2^53+2) < 1 (i64::MAX) < 0 (2^63)
+                assert_eq!(
+                    prefix_ids,
+                    vec![9, 8, 6, 7, 4, 5, 3, 2, 1, 0]
+                        .into_iter()
+                        .map(Value::Int)
+                        .collect::<Vec<_>>()
+                );
             }
         }
     }

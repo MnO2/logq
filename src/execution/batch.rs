@@ -24,13 +24,13 @@ pub const BATCH_SIZE: usize = 1024;
 /// - `missing` bit 1, `null` bit 1: value is present (read from `data`)
 #[derive(Clone)]
 pub enum TypedColumn {
-    Int32 {
-        data: PaddedVec<i32>,
+    Int64 {
+        data: PaddedVec<i64>,
         null: Bitmap,
         missing: Bitmap,
     },
-    Float32 {
-        data: PaddedVec<f32>,
+    Float64 {
+        data: PaddedVec<f64>,
         null: Bitmap,
         missing: Bitmap,
     },
@@ -110,8 +110,8 @@ impl TypedColumn {
     /// Returns a bitmap where bit i is set iff row i is present (non-null and non-missing).
     pub fn validity_bitmap(&self, _len: usize) -> crate::simd::bitmap::Bitmap {
         let (null, missing) = match self {
-            TypedColumn::Int32 { null, missing, .. } => (null, missing),
-            TypedColumn::Float32 { null, missing, .. } => (null, missing),
+            TypedColumn::Int64 { null, missing, .. } => (null, missing),
+            TypedColumn::Float64 { null, missing, .. } => (null, missing),
             TypedColumn::Boolean { null, missing, .. } => (null, missing),
             TypedColumn::Utf8 { null, missing, .. } => (null, missing),
             TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
@@ -126,8 +126,8 @@ impl TypedColumn {
     #[inline]
     pub fn all_present(&self, len: usize) -> bool {
         let (null, missing) = match self {
-            TypedColumn::Int32 { null, missing, .. } => (null, missing),
-            TypedColumn::Float32 { null, missing, .. } => (null, missing),
+            TypedColumn::Int64 { null, missing, .. } => (null, missing),
+            TypedColumn::Float64 { null, missing, .. } => (null, missing),
             TypedColumn::Boolean { null, missing, .. } => (null, missing),
             TypedColumn::Utf8 { null, missing, .. } => (null, missing),
             TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
@@ -143,7 +143,7 @@ impl TypedColumn {
         let mut out_null = Bitmap::all_set(n);
         let mut out_missing = Bitmap::all_set(n);
         match self {
-            TypedColumn::Int32 { data, null, missing } => {
+            TypedColumn::Int64 { data, null, missing } => {
                 let mut out = PaddedVecBuilder::with_capacity(n);
                 for (dst, &src) in indices.iter().enumerate() {
                     let src = src as usize;
@@ -155,13 +155,13 @@ impl TypedColumn {
                         out_missing.unset(dst);
                     }
                 }
-                TypedColumn::Int32 {
+                TypedColumn::Int64 {
                     data: out.seal(),
                     null: out_null,
                     missing: out_missing,
                 }
             }
-            TypedColumn::Float32 { data, null, missing } => {
+            TypedColumn::Float64 { data, null, missing } => {
                 let mut out = PaddedVecBuilder::with_capacity(n);
                 for (dst, &src) in indices.iter().enumerate() {
                     let src = src as usize;
@@ -173,7 +173,7 @@ impl TypedColumn {
                         out_missing.unset(dst);
                     }
                 }
-                TypedColumn::Float32 {
+                TypedColumn::Float64 {
                     data: out.seal(),
                     null: out_null,
                     missing: out_missing,
@@ -376,8 +376,8 @@ pub struct BatchSchema {
 /// Column type tag (without data).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ColumnType {
-    Int32,
-    Float32,
+    Int64,
+    Float64,
     Boolean,
     Utf8,
     DateTime,
@@ -713,7 +713,7 @@ impl BatchToRowAdapter {
     /// `null` bitmap (if false -> `Value::Null`), then reads the actual data.
     pub(crate) fn extract_value(col: &TypedColumn, row: usize) -> Value {
         match col {
-            TypedColumn::Int32 { data, null, missing } => {
+            TypedColumn::Int64 { data, null, missing } => {
                 if !missing.is_set(row) {
                     return Value::Missing;
                 }
@@ -722,7 +722,7 @@ impl BatchToRowAdapter {
                 }
                 Value::Int(data[row])
             }
-            TypedColumn::Float32 { data, null, missing } => {
+            TypedColumn::Float64 { data, null, missing } => {
                 if !missing.is_set(row) {
                     return Value::Missing;
                 }
@@ -899,7 +899,7 @@ impl BatchStream for RowToBatchAdapter {
             let col_type = &self.schema.types[col_idx];
 
             let column = match col_type {
-                ColumnType::Int32 => {
+                ColumnType::Int64 => {
                     let mut data = Vec::with_capacity(num_rows);
                     let mut null_bm = Bitmap::all_set(num_rows);
                     let mut missing_bm = Bitmap::all_set(num_rows);
@@ -921,13 +921,13 @@ impl BatchStream for RowToBatchAdapter {
                             }
                         }
                     }
-                    TypedColumn::Int32 {
+                    TypedColumn::Int64 {
                         data: PaddedVec::from_vec(data),
                         null: null_bm,
                         missing: missing_bm,
                     }
                 }
-                ColumnType::Float32 => {
+                ColumnType::Float64 => {
                     let mut data = Vec::with_capacity(num_rows);
                     let mut null_bm = Bitmap::all_set(num_rows);
                     let mut missing_bm = Bitmap::all_set(num_rows);
@@ -948,7 +948,7 @@ impl BatchStream for RowToBatchAdapter {
                             }
                         }
                     }
-                    TypedColumn::Float32 {
+                    TypedColumn::Float64 {
                         data: PaddedVec::from_vec(data),
                         null: null_bm,
                         missing: missing_bm,
@@ -1150,14 +1150,14 @@ mod tests {
     use crate::simd::padded_vec::{PaddedVec, PaddedVecBuilder};
 
     #[test]
-    fn test_typed_column_int32_construction() {
-        let data = PaddedVec::from_vec(vec![1i32, 2, 3]);
+    fn test_typed_column_int64_construction() {
+        let data = PaddedVec::from_vec(vec![1i64, 2, 3]);
         let null = Bitmap::all_set(3);
         let missing = Bitmap::all_set(3);
-        let col = TypedColumn::Int32 { data, null, missing };
+        let col = TypedColumn::Int64 { data, null, missing };
         match &col {
-            TypedColumn::Int32 { data, .. } => assert_eq!(data.len(), 3),
-            _ => panic!("expected Int32"),
+            TypedColumn::Int64 { data, .. } => assert_eq!(data.len(), 3),
+            _ => panic!("expected Int64"),
         }
     }
 
@@ -1210,7 +1210,7 @@ mod tests {
 
     #[test]
     fn test_column_batch_construction() {
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20]),
             null: Bitmap::all_set(2),
             missing: Bitmap::all_set(2),
@@ -1249,9 +1249,9 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_to_row_adapter_converts_int32() {
+    fn test_batch_to_row_adapter_converts_int64() {
         use crate::execution::stream::RecordStream;
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 30]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -1264,7 +1264,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         struct OneBatch {
             batch: Option<ColumnBatch>,
@@ -1295,7 +1295,7 @@ mod tests {
     #[test]
     fn test_batch_to_row_adapter_respects_selection() {
         use crate::execution::stream::RecordStream;
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 30]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -1311,7 +1311,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         struct OneBatch {
             batch: Option<ColumnBatch>,
@@ -1360,18 +1360,18 @@ mod tests {
         let source = InMemoryStream::new(VecDeque::from(records));
         let schema = BatchSchema {
             names: vec!["x".to_string(), "y".to_string()],
-            types: vec![ColumnType::Int32, ColumnType::Utf8],
+            types: vec![ColumnType::Int64, ColumnType::Utf8],
         };
         let mut adapter = RowToBatchAdapter::new(Box::new(source), schema);
         let batch = adapter.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 2);
         assert_eq!(batch.columns.len(), 2);
         match &batch.columns[0] {
-            TypedColumn::Int32 { data, .. } => {
+            TypedColumn::Int64 { data, .. } => {
                 assert_eq!(data[0], 1);
                 assert_eq!(data[1], 2);
             }
-            _ => panic!("expected Int32"),
+            _ => panic!("expected Int64"),
         }
         assert!(adapter.next_batch().unwrap().is_none());
     }
@@ -1394,7 +1394,7 @@ mod tests {
         let source = InMemoryStream::new(VecDeque::from(records));
         let schema = BatchSchema {
             names: vec!["id".to_string(), "name".to_string()],
-            types: vec![ColumnType::Int32, ColumnType::Utf8],
+            types: vec![ColumnType::Int64, ColumnType::Utf8],
         };
         let batch_stream = RowToBatchAdapter::new(Box::new(source), schema);
         let mut row_stream = BatchToRowAdapter::new(Box::new(batch_stream));
@@ -1422,12 +1422,12 @@ mod tests {
         bool_data.set(3);
 
         let columns = vec![
-            TypedColumn::Int32 {
+            TypedColumn::Int64 {
                 data: PaddedVec::from_vec(vec![10, 0, 0, 40]),
                 null: null.clone(),
                 missing: missing.clone(),
             },
-            TypedColumn::Float32 {
+            TypedColumn::Float64 {
                 data: PaddedVec::from_vec(vec![1.5, 0.0, 0.0, -2.5]),
                 null: null.clone(),
                 missing: missing.clone(),

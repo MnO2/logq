@@ -117,7 +117,7 @@ pub enum ExpressionError {
     KeyNotFound,
     #[error("Invalid Arguments")]
     InvalidArguments,
-    #[error("Numeric result exceeds the 32-bit integer range")]
+    #[error("Numeric result exceeds the 64-bit integer range")]
     NumericOverflow,
     #[error("Unknown Function")]
     UnknownFunction,
@@ -264,18 +264,23 @@ pub(crate) fn cast_value(val: Value, cast_type: &CastType) -> ExpressionResult<V
         (Value::Null, _) => Ok(Value::Null),
         (Value::Missing, _) => Ok(Value::Missing),
         (Value::Int(_), CastType::Int) => Ok(val),
-        (Value::Float(f), CastType::Int) => Ok(Value::Int(f.into_inner() as i32)),
+        (Value::Float(f), CastType::Int) => common::types::f64_trunc_to_checked_i64(f.into_inner())
+            .map(Value::Int)
+            .ok_or(ExpressionError::NumericOverflow),
         (Value::String(s), CastType::Int) => s
-            .parse::<i32>()
+            .parse::<i64>()
             .map(Value::Int)
             .map_err(|_| ExpressionError::TypeMismatch),
         (Value::Boolean(b), CastType::Int) => Ok(Value::Int(if *b { 1 } else { 0 })),
         (Value::Float(_), CastType::Float) => Ok(val),
-        (Value::Int(i), CastType::Float) => Ok(Value::Float(OrderedFloat::from(*i as f32))),
-        (Value::String(s), CastType::Float) => s
-            .parse::<f32>()
-            .map(|f| Value::Float(OrderedFloat::from(f)))
-            .map_err(|_| ExpressionError::TypeMismatch),
+        (Value::Int(i), CastType::Float) => Ok(Value::Float(OrderedFloat::from(*i as f64))),
+        (Value::String(s), CastType::Float) => {
+            let f = s.parse::<f64>().map_err(|_| ExpressionError::TypeMismatch)?;
+            if !f.is_finite() {
+                return Err(ExpressionError::TypeMismatch);
+            }
+            Ok(Value::Float(OrderedFloat::from(f)))
+        }
         (Value::String(_), CastType::Varchar) => Ok(val),
         (Value::Int(i), CastType::Varchar) => Ok(Value::String(i.to_string().into())),
         (Value::Float(f), CastType::Varchar) => Ok(Value::String(f.to_string().into())),
@@ -300,22 +305,18 @@ pub enum Relation {
     LessEqual,
 }
 
-/// The order of two non-absent values under `<`, `<=`, `>`, `>=`: numbers compare exactly
-/// across Int and Float (both convert to f64 without rounding, as in ORDER BY), strings by
-/// bytes, timestamps by instant; any other pair is a type mismatch. `OrderedFloat` puts NaN
-/// above every number. The Lean model proves this order transitive and equal to the ORDER BY
-/// order on numbers (`compareRel_eq_sortCmp` in `lean/Logq/Value.lean`); rounding the integer
-/// to f32 first, as earlier versions did, is not transitive (`compareOld_not_transitive`).
+/// The order of two non-absent values under `<`, `<=`, `>`, `>=`: numbers compare
+/// mathematically without rounding Int64 through Float64 (`cmp_i64_f64`), strings by
+/// bytes, timestamps by instant; any other pair is a type mismatch. `OrderedFloat` puts
+/// NaN above every number. The Lean model proves this order transitive and equal to the
+/// ORDER BY order on numbers (`compareRel_eq_sortCmp` in `lean/Logq/Value.lean`); rounding
+/// the integer to f64 first is not transitive (`compareOld_not_transitive`).
 fn ordered_cmp(left: &Value, right: &Value) -> ExpressionResult<std::cmp::Ordering> {
     match (left, right) {
         (Value::Int(l), Value::Int(r)) => Ok(l.cmp(r)),
         (Value::Float(l), Value::Float(r)) => Ok(l.cmp(r)),
-        (Value::Int(l), Value::Float(r)) => {
-            Ok(OrderedFloat(f64::from(*l)).cmp(&OrderedFloat(f64::from(r.into_inner()))))
-        }
-        (Value::Float(l), Value::Int(r)) => {
-            Ok(OrderedFloat(f64::from(l.into_inner())).cmp(&OrderedFloat(f64::from(*r))))
-        }
+        (Value::Int(l), Value::Float(r)) => Ok(common::types::cmp_i64_f64(*l, r.into_inner())),
+        (Value::Float(l), Value::Int(r)) => Ok(common::types::cmp_i64_f64(*r, l.into_inner()).reverse()),
         (Value::String(l), Value::String(r)) => Ok(l.cmp(r)),
         (Value::DateTime(l), Value::DateTime(r)) => Ok(l.cmp(r)),
         _ => Err(ExpressionError::TypeMismatch),
@@ -326,8 +327,8 @@ impl Relation {
     /// Compare two Values by reference. Avoids cloning when values are
     /// already available as references (e.g., from LinkedHashMap::get).
     ///
-    /// NULL or MISSING on either side is UNKNOWN; `=` and `!=` are `Value` equality (an Int
-    /// never equals a Float); the ordered relations use [`ordered_cmp`].
+    /// NULL or MISSING on either side is UNKNOWN; `=` and `!=` use unified
+    /// numeric `Value` equality; the ordered relations use [`ordered_cmp`].
     pub(crate) fn compare_ref(&self, left: &Value, right: &Value) -> ExpressionResult<Option<bool>> {
         if matches!(left, Value::Null | Value::Missing) || matches!(right, Value::Null | Value::Missing) {
             return Ok(None);
@@ -1225,7 +1226,7 @@ impl Node {
         let agg_name = output_name.to_string();
         let batch_schema = BatchSchema {
             names: vec![agg_name.clone()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         if threads > 1 {
@@ -2539,26 +2540,28 @@ pub enum AggregateError {
     KeyNotFound,
     #[error("Invalid Type")]
     InvalidType,
-    #[error("aggregate cardinality exceeds the supported Int32 range (0..=2147483647)")]
+    #[error("aggregate cardinality exceeds the supported Int64 range (0..=9223372036854775807)")]
     CardinalityOverflow,
+    #[error("Numeric result exceeds the 64-bit integer range")]
+    NumericOverflow,
     #[error("percentile must be between 0 and 1")]
     InvalidPercentile,
 }
 
-fn validate_percentile(percentile: f32) -> AggregateResult<()> {
+fn validate_percentile(percentile: f64) -> AggregateResult<()> {
     if !(0.0..=1.0).contains(&percentile) {
         return Err(AggregateError::InvalidPercentile);
     }
     Ok(())
 }
 
-fn discrete_percentile_index(len: usize, percentile: f32) -> usize {
+fn discrete_percentile_index(len: usize, percentile: f64) -> usize {
     // Nearest rank is one-based; p=0 selects the first input as well.
-    let rank = ((len as f32) * percentile).ceil() as usize;
+    let rank = ((len as f64) * percentile).ceil() as usize;
     rank.saturating_sub(1).min(len - 1)
 }
 
-pub(crate) fn cardinality_value(count: impl TryInto<i32>) -> AggregateResult<Value> {
+pub(crate) fn cardinality_value(count: impl TryInto<i64>) -> AggregateResult<Value> {
     let count = count.try_into().map_err(|_| AggregateError::CardinalityOverflow)?;
     if count < 0 {
         return Err(AggregateError::CardinalityOverflow);
@@ -2635,12 +2638,12 @@ impl Aggregate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PercentileDiscAggregate {
     pub(crate) partitions: HashMap<Option<Tuple>, Vec<Value>>,
-    pub(crate) percentile: OrderedFloat<f32>,
+    pub(crate) percentile: OrderedFloat<f64>,
     pub(crate) ordering: Ordering,
 }
 
 impl PercentileDiscAggregate {
-    pub(crate) fn new(percentile: OrderedFloat<f32>, ordering: Ordering) -> Self {
+    pub(crate) fn new(percentile: OrderedFloat<f64>, ordering: Ordering) -> Self {
         PercentileDiscAggregate {
             partitions: HashMap::new(),
             percentile,
@@ -2705,8 +2708,8 @@ impl PercentileDiscAggregate {
             }
         });
 
-        let f32_percentile: f32 = self.percentile.into();
-        let idx: usize = ((v.len() as f32) * f32_percentile) as usize;
+        let f64_percentile: f64 = self.percentile.into();
+        let idx: usize = ((v.len() as f64) * f64_percentile) as usize;
         let ans = v[idx].clone();
         Ok(ans)
     }
@@ -2716,12 +2719,12 @@ impl PercentileDiscAggregate {
 pub(crate) struct ApproxPercentileAggregate {
     pub(crate) partitions: HashMap<Option<Tuple>, TDigest>,
     pub(crate) buffer: HashMap<Option<Tuple>, Vec<Value>>,
-    pub(crate) percentile: OrderedFloat<f32>,
+    pub(crate) percentile: OrderedFloat<f64>,
     pub(crate) ordering: Ordering,
 }
 
 impl ApproxPercentileAggregate {
-    pub(crate) fn new(percentile: OrderedFloat<f32>, ordering: Ordering) -> Self {
+    pub(crate) fn new(percentile: OrderedFloat<f64>, ordering: Ordering) -> Self {
         ApproxPercentileAggregate {
             partitions: HashMap::new(),
             buffer: HashMap::new(),
@@ -2747,10 +2750,10 @@ impl ApproxPercentileAggregate {
             for val in buf.iter() {
                 match val {
                     Value::Float(f) => {
-                        fvec.push(f64::from(f.into_inner()));
+                        fvec.push(f.into_inner());
                     }
                     Value::Int(i) => {
-                        fvec.push(f64::from(*i));
+                        fvec.push(*i as f64);
                     }
                     _ => {
                         return Err(AggregateError::InvalidType);
@@ -2779,10 +2782,10 @@ impl ApproxPercentileAggregate {
             for val in buf.iter() {
                 match val {
                     Value::Float(f) => {
-                        fvec.push(f64::from(f.into_inner()));
+                        fvec.push(f.into_inner());
                     }
                     Value::Int(i) => {
-                        fvec.push(f64::from(*i));
+                        fvec.push(*i as f64);
                     }
                     _ => {
                         return Err(AggregateError::InvalidType);
@@ -2795,10 +2798,9 @@ impl ApproxPercentileAggregate {
             self.partitions.get(key).unwrap().clone()
         };
 
-        let f32_percentile: f32 = self.percentile.into();
-        let f64_percentile: f64 = f64::from(f32_percentile);
+        let f64_percentile: f64 = self.percentile.into();
         let f64_ans = t.estimate_quantile(f64_percentile);
-        let ans = Value::Float(OrderedFloat::from(f64_ans as f32));
+        let ans = Value::Float(OrderedFloat::from(f64_ans));
         Ok(ans)
     }
 }
@@ -2821,7 +2823,7 @@ impl AvgAggregate {
     pub(crate) fn add_record(&mut self, key: &Option<Tuple>, value: &Value) -> AggregateResult<()> {
         let new_value: f64 = match *value {
             Value::Int(i) => i as f64,
-            Value::Float(f) => f.into_inner() as f64,
+            Value::Float(f) => f.into_inner(),
             _ => {
                 return Err(AggregateError::InvalidType);
             }
@@ -2835,9 +2837,7 @@ impl AvgAggregate {
     #[cfg(test)]
     pub(crate) fn get_aggregated(&self, key: &Option<Tuple>) -> AggregateResult<Value> {
         if let (Some(&sum), Some(&count)) = (self.sums.get(key), self.counts.get(key)) {
-            Ok(Value::Float(OrderedFloat::from(
-                (sum.into_inner() / count as f64) as f32,
-            )))
+            Ok(Value::Float(OrderedFloat::from(sum.into_inner() / count as f64)))
         } else {
             Err(AggregateError::KeyNotFound)
         }
@@ -2846,7 +2846,7 @@ impl AvgAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SumAggregate {
-    pub(crate) sums: HashMap<Option<Tuple>, OrderedFloat<f64>>,
+    pub(crate) sums: HashMap<Option<Tuple>, SumState>,
 }
 
 impl SumAggregate {
@@ -2856,26 +2856,19 @@ impl SumAggregate {
 
     #[cfg(test)]
     pub(crate) fn add_record(&mut self, key: &Option<Tuple>, value: &Value) -> AggregateResult<()> {
-        let new_value: OrderedFloat<f64> = match *value {
-            Value::Int(i) => OrderedFloat::from(i as f64),
-            Value::Float(f) => OrderedFloat(f.into_inner() as f64),
-            _ => {
-                return Err(AggregateError::InvalidType);
-            }
-        };
-
-        if let Some(sum) = self.sums.get_mut(key) {
-            *sum += new_value;
-        } else {
-            self.sums.insert(key.clone(), new_value);
+        let entry = self.sums.entry(key.clone()).or_insert(SumState::Empty);
+        match *value {
+            Value::Int(i) => entry.add_int(i)?,
+            Value::Float(f) => entry.add_f64(f.into_inner()),
+            _ => return Err(AggregateError::InvalidType),
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn get_aggregated(&self, key: &Option<Tuple>) -> AggregateResult<Value> {
-        if let Some(&average) = self.sums.get(key) {
-            Ok(Value::Float(OrderedFloat(average.into_inner() as f32)))
+        if let Some(state) = self.sums.get(key) {
+            state.finalize()
         } else {
             Err(AggregateError::KeyNotFound)
         }
@@ -3166,11 +3159,11 @@ pub(crate) enum AccumulatorKind {
     GroupAs,
     ApproxCountDistinct,
     PercentileDisc {
-        percentile: OrderedFloat<f32>,
+        percentile: OrderedFloat<f64>,
         ordering: Ordering,
     },
     ApproxPercentile {
-        percentile: OrderedFloat<f32>,
+        percentile: OrderedFloat<f64>,
         ordering: Ordering,
     },
 }
@@ -3286,9 +3279,9 @@ impl ExtremumState {
         }
     }
 
-    /// Typed fast path for `Int32` columns.
+    /// Typed fast path for `Int64` columns.
     #[inline]
-    pub(crate) fn accumulate_i32(&mut self, v: i32, is_max: bool) {
+    pub(crate) fn accumulate_i64(&mut self, v: i64, is_max: bool) {
         match self {
             Self::Empty => *self = Self::Single(Value::Int(v)),
             Self::Single(Value::Int(cur)) => {
@@ -3300,9 +3293,9 @@ impl ExtremumState {
         }
     }
 
-    /// Typed fast path for `Float32` columns.
+    /// Typed fast path for `Float64` columns.
     #[inline]
-    pub(crate) fn accumulate_f32(&mut self, v: f32, is_max: bool) {
+    pub(crate) fn accumulate_f64(&mut self, v: f64, is_max: bool) {
         let f = OrderedFloat(v);
         match self {
             Self::Empty => *self = Self::Single(Value::Float(f)),
@@ -3394,18 +3387,131 @@ impl ExtremumState {
     }
 }
 
+/// Exact integer / IEEE 754 binary64 sum accumulator state, matching
+/// `SumState` in `lean/Logq/Aggregate.lean`.
+///
+/// The `i128` integer total is stored as two 64-bit limbs so `SumState` keeps
+/// 8-byte alignment and does not inflate `AccumulatorState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SumState {
+    Empty,
+    IntOnly(u64, u64),
+    Float(OrderedFloat<f64>),
+}
+
+impl SumState {
+    #[inline]
+    pub(crate) fn from_i128(v: i128) -> Self {
+        let bits = v as u128;
+        Self::IntOnly(bits as u64, (bits >> 64) as u64)
+    }
+
+    #[inline]
+    pub(crate) fn int_total(lo: u64, hi: u64) -> i128 {
+        ((u128::from(hi) << 64) | u128::from(lo)) as i128
+    }
+
+    #[inline]
+    pub(crate) fn is_int_compatible(&self) -> bool {
+        matches!(self, Self::Empty | Self::IntOnly(..))
+    }
+
+    #[inline]
+    pub(crate) fn add_int(&mut self, v: i64) -> AggregateResult<()> {
+        self.add_int_i128(i128::from(v))
+    }
+
+    #[inline]
+    pub(crate) fn add_int_i128(&mut self, v: i128) -> AggregateResult<()> {
+        match *self {
+            Self::Empty => *self = Self::from_i128(v),
+            Self::IntOnly(lo, hi) => {
+                let total = Self::int_total(lo, hi)
+                    .checked_add(v)
+                    .ok_or(AggregateError::NumericOverflow)?;
+                *self = Self::from_i128(total);
+            }
+            Self::Float(total) => {
+                *self = Self::Float(OrderedFloat(total.into_inner() + (v as f64)));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn add_f64(&mut self, v: f64) {
+        match *self {
+            Self::Empty => *self = Self::Float(OrderedFloat(v)),
+            Self::IntOnly(lo, hi) => {
+                let total = Self::int_total(lo, hi) as f64;
+                *self = Self::Float(OrderedFloat(total + v));
+            }
+            Self::Float(total) => {
+                *self = Self::Float(OrderedFloat(total.into_inner() + v));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) -> AggregateResult<()> {
+        match (*self, other) {
+            (_, Self::Empty) => {}
+            (Self::Empty, other) => *self = other,
+            (Self::IntOnly(a_lo, a_hi), Self::IntOnly(b_lo, b_hi)) => {
+                let total = Self::int_total(a_lo, a_hi)
+                    .checked_add(Self::int_total(b_lo, b_hi))
+                    .ok_or(AggregateError::NumericOverflow)?;
+                *self = Self::from_i128(total);
+            }
+            (Self::IntOnly(a_lo, a_hi), Self::Float(b)) => {
+                let a = Self::int_total(a_lo, a_hi) as f64;
+                *self = Self::Float(OrderedFloat(a + b.into_inner()));
+            }
+            (Self::Float(a), Self::IntOnly(b_lo, b_hi)) => {
+                let b = Self::int_total(b_lo, b_hi) as f64;
+                *self = Self::Float(OrderedFloat(a.into_inner() + b));
+            }
+            (Self::Float(a), Self::Float(b)) => {
+                *self = Self::Float(OrderedFloat(a.into_inner() + b.into_inner()));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn finalize(&self) -> AggregateResult<Value> {
+        match *self {
+            Self::Empty => Ok(Value::Null),
+            Self::IntOnly(lo, hi) => i64::try_from(Self::int_total(lo, hi))
+                .map(Value::Int)
+                .map_err(|_| AggregateError::NumericOverflow),
+            Self::Float(total) => Ok(Value::Float(total)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn validate_finalize(&self) -> AggregateResult<()> {
+        match *self {
+            Self::IntOnly(lo, hi) => i64::try_from(Self::int_total(lo, hi))
+                .map(|_| ())
+                .map_err(|_| AggregateError::NumericOverflow),
+            Self::Empty | Self::Float(_) => Ok(()),
+        }
+    }
+}
+
 /// Derives `Debug` and `Clone` only.
 /// Does NOT derive `PartialEq` or `Eq` because:
 ///   - `HyperLogLog` (pdatastructs) does not implement `PartialEq`
 ///   - `TDigest` does not soundly implement `Eq` (NaN in f64 centroids)
 #[derive(Debug, Clone)]
 pub(crate) enum AccumulatorState {
-    Count(i64),
-    CountStar(i64),
-    Sum(Option<OrderedFloat<f64>>),
+    Count(u64),
+    CountStar(u64),
+    Sum(SumState),
     Avg {
         sum: OrderedFloat<f64>,
-        count: i64,
+        count: u64,
     },
     Min(ExtremumState),
     Max(ExtremumState),
@@ -3413,21 +3519,25 @@ pub(crate) enum AccumulatorState {
     Last(Option<Value>),
     GroupAs(Vec<Value>),
     ApproxCountDistinct(HyperLogLog<Value>),
-    PercentileDisc {
-        values: Vec<Value>,
-        percentile: OrderedFloat<f32>,
-        ordering: Ordering,
-    },
+    /// Boxed to keep `AccumulatorState` compact (40 bytes) when `percentile` is `f64`.
+    PercentileDisc(Box<PercentileDiscState>),
     /// Boxed: kept inline, the t-digest would more than double the size of every
     /// accumulator, and GROUP BY keeps one accumulator per group and aggregate.
     ApproxPercentile(Box<ApproxPercentileState>),
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PercentileDiscState {
+    pub(crate) values: Vec<Value>,
+    pub(crate) percentile: OrderedFloat<f64>,
+    pub(crate) ordering: Ordering,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ApproxPercentileState {
     pub(crate) digest: TDigest,
     pub(crate) buffer: Vec<Value>,
-    pub(crate) percentile: OrderedFloat<f32>,
+    pub(crate) percentile: OrderedFloat<f64>,
     pub(crate) ordering: Ordering,
 }
 
@@ -3437,7 +3547,7 @@ impl AccumulatorState {
         match kind {
             AccumulatorKind::Count => AccumulatorState::Count(0),
             AccumulatorKind::CountStar => AccumulatorState::CountStar(0),
-            AccumulatorKind::Sum => AccumulatorState::Sum(None),
+            AccumulatorKind::Sum => AccumulatorState::Sum(SumState::Empty),
             AccumulatorKind::Avg => AccumulatorState::Avg {
                 sum: OrderedFloat(0.0),
                 count: 0,
@@ -3448,11 +3558,13 @@ impl AccumulatorState {
             AccumulatorKind::Last => AccumulatorState::Last(None),
             AccumulatorKind::GroupAs => AccumulatorState::GroupAs(Vec::new()),
             AccumulatorKind::ApproxCountDistinct => AccumulatorState::ApproxCountDistinct(HyperLogLog::new(8)),
-            AccumulatorKind::PercentileDisc { percentile, ordering } => AccumulatorState::PercentileDisc {
-                values: Vec::new(),
-                percentile: *percentile,
-                ordering: *ordering,
-            },
+            AccumulatorKind::PercentileDisc { percentile, ordering } => {
+                AccumulatorState::PercentileDisc(Box::new(PercentileDiscState {
+                    values: Vec::new(),
+                    percentile: *percentile,
+                    ordering: *ordering,
+                }))
+            }
             AccumulatorKind::ApproxPercentile { percentile, ordering } => {
                 AccumulatorState::ApproxPercentile(Box::new(ApproxPercentileState {
                     digest: TDigest::new_with_size(100),
@@ -3477,7 +3589,7 @@ impl AccumulatorState {
         if matches!(val, Value::Null)
             && matches!(
                 self,
-                Self::Min(_) | Self::Max(_) | Self::PercentileDisc { .. } | Self::ApproxPercentile(_)
+                Self::Min(_) | Self::Max(_) | Self::PercentileDisc(_) | Self::ApproxPercentile(_)
             )
         {
             return Ok(());
@@ -3485,22 +3597,18 @@ impl AccumulatorState {
         match self {
             AccumulatorState::Count(count) => {
                 if !matches!(val, Value::Null) {
-                    *count += 1;
+                    *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
                 }
             }
-            AccumulatorState::Sum(opt_sum) => {
+            AccumulatorState::Sum(state) => {
                 if matches!(val, Value::Null) {
                     return Ok(());
                 }
-                let fval = match val {
-                    Value::Int(i) => OrderedFloat::from(*i as f64),
-                    Value::Float(f) => OrderedFloat(f.into_inner() as f64),
+                match val {
+                    Value::Int(i) => state.add_int(*i)?,
+                    Value::Float(f) => state.add_f64(f.into_inner()),
                     _ => return Err(AggregateError::InvalidType),
-                };
-                *opt_sum = Some(match opt_sum {
-                    Some(s) => OrderedFloat(s.into_inner() + fval.into_inner()),
-                    None => fval,
-                });
+                }
             }
             AccumulatorState::Avg { sum, count } => {
                 if matches!(val, Value::Null) {
@@ -3508,11 +3616,11 @@ impl AccumulatorState {
                 }
                 let fval: f64 = match val {
                     Value::Int(i) => *i as f64,
-                    Value::Float(f) => f.into_inner() as f64,
+                    Value::Float(f) => f.into_inner(),
                     _ => return Err(AggregateError::InvalidType),
                 };
                 *sum += fval;
-                *count += 1;
+                *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
             }
             AccumulatorState::Min(ext) => {
                 ext.accumulate(val, false);
@@ -3536,8 +3644,8 @@ impl AccumulatorState {
                     hll.add(val);
                 }
             }
-            AccumulatorState::PercentileDisc { values, .. } => {
-                values.push(val.clone());
+            AccumulatorState::PercentileDisc(state) => {
+                state.values.push(val.clone());
             }
             AccumulatorState::ApproxPercentile(state) => {
                 let ApproxPercentileState { digest, buffer, .. } = state.as_mut();
@@ -3549,8 +3657,8 @@ impl AccumulatorState {
                     let mut fvec = Vec::new();
                     for v in buffer.iter() {
                         match v {
-                            Value::Float(f) => fvec.push(f64::from(f.into_inner())),
-                            Value::Int(i) => fvec.push(f64::from(*i)),
+                            Value::Float(f) => fvec.push(f.into_inner()),
+                            Value::Int(i) => fvec.push(*i as f64),
                             _ => return Err(AggregateError::InvalidType),
                         }
                     }
@@ -3569,7 +3677,7 @@ impl AccumulatorState {
     pub(crate) fn accumulate_row(&mut self) -> AggregateResult<()> {
         match self {
             AccumulatorState::CountStar(count) => {
-                *count += 1;
+                *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
                 Ok(())
             }
             _ => unreachable!("accumulate_row called on non-CountStar"),
@@ -3583,24 +3691,26 @@ impl AccumulatorState {
     pub(crate) fn finalize(&mut self) -> AggregateResult<Value> {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c),
-            AccumulatorState::Sum(opt_sum) => Ok(opt_sum
-                .map(|v| Value::Float(OrderedFloat(v.into_inner() as f32)))
-                .unwrap_or(Value::Null)),
+            AccumulatorState::Sum(state) => state.finalize(),
             AccumulatorState::Avg { sum, count } => {
                 if *count == 0 {
                     return Ok(Value::Null);
                 }
-                Ok(Value::Float(OrderedFloat((sum.into_inner() / *count as f64) as f32)))
+                let Value::Int(checked_count) = cardinality_value(*count)? else {
+                    unreachable!("checked cardinality is Int64");
+                };
+                Ok(Value::Float(OrderedFloat(sum.into_inner() / checked_count as f64)))
             }
             AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => Ok(ext.finalize()),
             AccumulatorState::First(v) | AccumulatorState::Last(v) => Ok(v.clone().unwrap_or(Value::Null)),
             AccumulatorState::GroupAs(vals) => Ok(Value::Array(vals.clone())),
             AccumulatorState::ApproxCountDistinct(hll) => cardinality_value(hll.count()),
-            AccumulatorState::PercentileDisc {
-                values,
-                percentile,
-                ordering,
-            } => {
+            AccumulatorState::PercentileDisc(state) => {
+                let PercentileDiscState {
+                    values,
+                    percentile,
+                    ordering,
+                } = state.as_mut();
                 validate_percentile(percentile.into_inner())?;
                 if values.is_empty() {
                     return Ok(Value::Null);
@@ -3625,20 +3735,20 @@ impl AccumulatorState {
                     let mut fvec = Vec::new();
                     for v in buffer.iter() {
                         match v {
-                            Value::Float(f) => fvec.push(f64::from(f.into_inner())),
-                            Value::Int(i) => fvec.push(f64::from(*i)),
+                            Value::Float(f) => fvec.push(f.into_inner()),
+                            Value::Int(i) => fvec.push(*i as f64),
                             _ => return Err(AggregateError::InvalidType),
                         }
                     }
                     *digest = digest.merge_unsorted(fvec);
                     buffer.clear();
                 }
-                let mut f64_pct = f64::from(percentile.into_inner());
+                let mut f64_pct = percentile.into_inner();
                 if *ordering == Ordering::Desc {
                     f64_pct = 1.0 - f64_pct;
                 }
                 let result = digest.estimate_quantile(f64_pct);
-                Ok(Value::Float(OrderedFloat(result as f32)))
+                Ok(Value::Float(OrderedFloat(result)))
             }
         }
     }
@@ -3660,15 +3770,16 @@ impl AccumulatorState {
         )
     }
 
-    /// Validate that finalizing this accumulator cannot fail (e.g. `i32` cardinality overflow
-    /// on `COUNT`), so fused Top-N pruning preserves the exact error behavior of full output.
+    /// Validate that finalizing this accumulator cannot fail (e.g. `i64` cardinality overflow
+    /// on `COUNT`/`AVG` or `i64` range overflow on integer-only `SUM`), so fused Top-N pruning
+    /// preserves the exact error behavior of full output.
     #[inline]
     pub(crate) fn validate_finalize(&self) -> AggregateResult<()> {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c).map(|_| ()),
-            AccumulatorState::Sum(_)
-            | AccumulatorState::Avg { .. }
-            | AccumulatorState::Min(_)
+            AccumulatorState::Sum(state) => state.validate_finalize(),
+            AccumulatorState::Avg { count, .. } => cardinality_value(*count).map(|_| ()),
+            AccumulatorState::Min(_)
             | AccumulatorState::Max(_)
             | AccumulatorState::First(_)
             | AccumulatorState::Last(_) => Ok(()),
@@ -3686,17 +3797,18 @@ impl AccumulatorState {
                 let val = cardinality_value(*c)?;
                 Ok(compare_values(&val, other))
             }
-            AccumulatorState::Sum(opt_sum) => {
-                let val = opt_sum
-                    .map(|v| Value::Float(OrderedFloat(v.into_inner() as f32)))
-                    .unwrap_or(Value::Null);
+            AccumulatorState::Sum(state) => {
+                let val = state.finalize()?;
                 Ok(compare_values(&val, other))
             }
             AccumulatorState::Avg { sum, count } => {
                 let val = if *count == 0 {
                     Value::Null
                 } else {
-                    Value::Float(OrderedFloat((sum.into_inner() / *count as f64) as f32))
+                    let Value::Int(checked_count) = cardinality_value(*count)? else {
+                        unreachable!("checked cardinality is Int64");
+                    };
+                    Value::Float(OrderedFloat(sum.into_inner() / checked_count as f64))
                 };
                 Ok(compare_values(&val, other))
             }
@@ -3716,14 +3828,15 @@ impl AccumulatorState {
     pub(crate) fn finalize_immutable(&self) -> AggregateResult<Value> {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c),
-            AccumulatorState::Sum(opt_sum) => Ok(opt_sum
-                .map(|v| Value::Float(OrderedFloat(v.into_inner() as f32)))
-                .unwrap_or(Value::Null)),
+            AccumulatorState::Sum(state) => state.finalize(),
             AccumulatorState::Avg { sum, count } => {
                 if *count == 0 {
                     Ok(Value::Null)
                 } else {
-                    Ok(Value::Float(OrderedFloat((sum.into_inner() / *count as f64) as f32)))
+                    let Value::Int(checked_count) = cardinality_value(*count)? else {
+                        unreachable!("checked cardinality is Int64");
+                    };
+                    Ok(Value::Float(OrderedFloat(sum.into_inner() / checked_count as f64)))
                 }
             }
             AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => Ok(ext.finalize()),
@@ -3738,13 +3851,11 @@ impl AccumulatorState {
     #[cfg(test)]
     pub(crate) fn merge(&mut self, other: &AccumulatorState) {
         match (self, other) {
-            (AccumulatorState::Count(a), AccumulatorState::Count(b)) => *a += b,
-            (AccumulatorState::CountStar(a), AccumulatorState::CountStar(b)) => *a += b,
-            (AccumulatorState::Sum(a), AccumulatorState::Sum(b)) => match (a.as_mut(), b) {
-                (Some(a_val), Some(b_val)) => *a_val = OrderedFloat(a_val.0 + b_val.0),
-                (None, Some(b_val)) => *a = Some(*b_val),
-                _ => {}
-            },
+            (AccumulatorState::Count(a), AccumulatorState::Count(b)) => *a = a.saturating_add(*b),
+            (AccumulatorState::CountStar(a), AccumulatorState::CountStar(b)) => *a = a.saturating_add(*b),
+            (AccumulatorState::Sum(a), AccumulatorState::Sum(b)) => {
+                let _ = a.merge(*b);
+            }
             (
                 AccumulatorState::Avg {
                     sum: a_sum,
@@ -3756,7 +3867,7 @@ impl AccumulatorState {
                 },
             ) => {
                 *a_sum = OrderedFloat(a_sum.0 + b_sum.0);
-                *a_count += b_count;
+                *a_count = a_count.saturating_add(*b_count);
             }
             (AccumulatorState::Min(a), AccumulatorState::Min(b)) => {
                 a.merge_from(b.clone(), false);
@@ -3780,11 +3891,8 @@ impl AccumulatorState {
             (AccumulatorState::ApproxCountDistinct(a), AccumulatorState::ApproxCountDistinct(b)) => {
                 a.merge(b);
             }
-            (
-                AccumulatorState::PercentileDisc { values: a_vals, .. },
-                AccumulatorState::PercentileDisc { values: b_vals, .. },
-            ) => {
-                a_vals.extend(b_vals.iter().cloned());
+            (AccumulatorState::PercentileDisc(a), AccumulatorState::PercentileDisc(b)) => {
+                a.values.extend(b.values.iter().cloned());
             }
             (AccumulatorState::ApproxPercentile(a), AccumulatorState::ApproxPercentile(b)) => {
                 let ApproxPercentileState {
@@ -3802,7 +3910,7 @@ impl AccumulatorState {
                     let mut a_values: Vec<f64> = a_buf
                         .drain(..)
                         .filter_map(|v| match v {
-                            Value::Float(f) => Some(f.0 as f64),
+                            Value::Float(f) => Some(f.0),
                             Value::Int(i) => Some(i as f64),
                             _ => None,
                         })
@@ -3820,7 +3928,7 @@ impl AccumulatorState {
                     let mut b_values: Vec<f64> = b_buf
                         .iter()
                         .filter_map(|v| match v {
-                            Value::Float(f) => Some(f.0 as f64),
+                            Value::Float(f) => Some(f.0),
                             Value::Int(i) => Some(*i as f64),
                             _ => None,
                         })
@@ -3938,8 +4046,8 @@ pub(crate) fn value_less_than(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Int(i1), Value::Int(i2)) => i1 < i2,
         (Value::Float(f1), Value::Float(f2)) => f1 < f2,
-        (Value::Int(i), Value::Float(f)) => OrderedFloat(*i as f64) < OrderedFloat(f.into_inner() as f64),
-        (Value::Float(f), Value::Int(i)) => OrderedFloat(f.into_inner() as f64) < OrderedFloat(*i as f64),
+        (Value::Int(i), Value::Float(f)) => common::types::cmp_i64_f64(*i, f.into_inner()).is_lt(),
+        (Value::Float(f), Value::Int(i)) => common::types::cmp_i64_f64(*i, f.into_inner()).is_gt(),
         (Value::String(s1), Value::String(s2)) => s1 < s2,
         (Value::DateTime(d1), Value::DateTime(d2)) => d1 < d2,
         (Value::Boolean(b1), Value::Boolean(b2)) => !b1 & b2,
@@ -3965,7 +4073,7 @@ mod tests {
     #[test]
     fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states() {
         use std::io::Write;
-        const REPEATS: i32 = 4096;
+        const REPEATS: i64 = 4096;
         let file = tempfile::NamedTempFile::with_suffix(".jsonl.gz").unwrap();
         let data = b"{\"g\":\"a\",\"x\":1,\"keep\":true}\n{\"g\":\"b\",\"x\":10,\"keep\":true}\n{\"g\":\"a\",\"x\":2,\"keep\":false}\n{\"g\":\"a\",\"x\":null,\"keep\":true}\n{\"g\":\"a\",\"keep\":true}\n{\"g\":\"b\",\"x\":3,\"keep\":true}\n{\"g\":\"a\",\"x\":\"invalid arithmetic\",\"keep\":false}\n";
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -4056,10 +4164,10 @@ mod tests {
             let mut stream = query
                 .get_with_memory_limit(Variables::new(), registry.clone(), threads, limit)
                 .unwrap();
-            for (group, sum, avg, count_value, count_all) in [("a", 2.0, 2.0, 1, 3), ("b", 15.0, 7.5, 2, 2)] {
+            for (group, sum, avg, count_value, count_all) in [("a", 2i64, 2.0, 1i64, 3i64), ("b", 15, 7.5, 2, 2)] {
                 let row = stream.next().unwrap().unwrap().into_variables();
                 assert_eq!(row.get("g"), Some(&Value::String(group.into())));
-                assert_eq!(row.get("sum"), Some(&Value::Float(OrderedFloat(sum * REPEATS as f32))));
+                assert_eq!(row.get("sum"), Some(&Value::Int(sum * REPEATS)));
                 assert_eq!(row.get("avg"), Some(&Value::Float(OrderedFloat(avg))));
                 assert_eq!(row.get("count_value"), Some(&Value::Int(count_value * REPEATS)));
                 assert_eq!(row.get("count_all"), Some(&Value::Int(count_all * REPEATS)));
@@ -4196,10 +4304,10 @@ mod tests {
             Box::new(input),
         );
         let mut stream = query.get(Variables::new(), Arc::new(registry), 4).unwrap();
-        for (group, sum, avg) in [(0, 288.0, 36.0), (1, 304.0, 38.0)] {
+        for (group, sum, avg) in [(0, 288, 36.0), (1, 304, 38.0)] {
             let row = stream.next().unwrap().unwrap().into_variables();
             assert_eq!(row.get("g"), Some(&Value::Int(group)));
-            assert_eq!(row.get("sum"), Some(&Value::Float(OrderedFloat(sum))));
+            assert_eq!(row.get("sum"), Some(&Value::Int(sum)));
             assert_eq!(row.get("avg"), Some(&Value::Float(OrderedFloat(avg))));
             assert_eq!(row.get("n"), Some(&Value::Int(8)));
         }
@@ -4249,6 +4357,8 @@ mod tests {
     }
 
     /// The first occurrences of (g, x) among the rows of `distinct_shards` that pass `keep`.
+    /// Under unified numeric equality, `("b", 1)` matches earlier `("b", 1.0)` and `("a", 0)` /
+    /// `("a", 0.0)` match earlier `("a", -0.0)`, preserving first-occurrence representatives.
     fn distinct_shard_answer() -> Vec<(Value, Value)> {
         let object = |name: &str, value: Value| {
             let mut map = linked_hash_map::LinkedHashMap::new();
@@ -4256,7 +4366,7 @@ mod tests {
             Value::Object(Box::new(map))
         };
         let string = |text: &str| Value::String(text.into());
-        let float = |value: f32| Value::Float(OrderedFloat(value));
+        let float = |value: f64| Value::Float(OrderedFloat(value));
         vec![
             (string("a"), Value::Int(1)),
             (string("b"), float(1.0)),
@@ -4265,10 +4375,8 @@ mod tests {
             (Value::Missing, Value::Int(1)),
             (string("c"), Value::Array(vec![Value::Int(1)])),
             (string("c"), object("k", Value::Int(1))),
-            (string("b"), Value::Int(1)),
             (string("z"), Value::Int(9)),
             (string("a"), float(-0.0)),
-            (string("a"), Value::Int(0)),
             (Value::Null, Value::Null),
             (Value::Null, Value::Missing),
             (Value::Missing, Value::Missing),
@@ -4577,8 +4685,8 @@ mod tests {
 
     fn numeric_value() -> impl Strategy<Value = Value> {
         prop_oneof![
-            (-1_000_000i32..=1_000_000).prop_map(Value::Int),
-            (-1_000_000.0f32..=1_000_000.0f32).prop_map(|value| Value::Float(OrderedFloat(value))),
+            (-1_000_000i64..=1_000_000).prop_map(Value::Int),
+            (-1_000_000.0f64..=1_000_000.0f64).prop_map(|value| Value::Float(OrderedFloat(value))),
         ]
     }
 
@@ -4671,7 +4779,7 @@ mod tests {
         let tuple = Some(vec![Value::String("key".to_string().into())]);
 
         for i in 1..=10 {
-            let value = Value::Float(OrderedFloat::from(i as f32));
+            let value = Value::Float(OrderedFloat::from(i as f64));
             let _ = iter.add_record(&tuple, &value);
         }
 
@@ -4724,7 +4832,7 @@ mod tests {
         let tuple = Some(vec![Value::String("key".to_string().into())]);
 
         for i in 1..=10 {
-            let value = Value::Float(OrderedFloat::from(i as f32));
+            let value = Value::Float(OrderedFloat::from(i as f64));
             let _ = iter.add_record(&tuple, &value);
         }
 
@@ -4865,20 +4973,20 @@ mod tests {
             registry.call(
                 "Plus",
                 &[
-                    Value::Float(OrderedFloat::from(1.5f32)),
-                    Value::Float(OrderedFloat::from(2.5f32))
+                    Value::Float(OrderedFloat::from(1.5f64)),
+                    Value::Float(OrderedFloat::from(2.5f64))
                 ]
             ),
-            Ok(Value::Float(OrderedFloat::from(4.0f32)))
+            Ok(Value::Float(OrderedFloat::from(4.0f64)))
         );
         // Mixed Int/Float promotion
         assert_eq!(
-            registry.call("Plus", &[Value::Int(1), Value::Float(OrderedFloat::from(2.5f32))]),
-            Ok(Value::Float(OrderedFloat::from(3.5f32)))
+            registry.call("Plus", &[Value::Int(1), Value::Float(OrderedFloat::from(2.5f64))]),
+            Ok(Value::Float(OrderedFloat::from(3.5f64)))
         );
         assert_eq!(
-            registry.call("Plus", &[Value::Float(OrderedFloat::from(2.5f32)), Value::Int(1)]),
-            Ok(Value::Float(OrderedFloat::from(3.5f32)))
+            registry.call("Plus", &[Value::Float(OrderedFloat::from(2.5f64)), Value::Int(1)]),
+            Ok(Value::Float(OrderedFloat::from(3.5f64)))
         );
     }
 
@@ -4887,13 +4995,13 @@ mod tests {
         let vars = Variables::default();
         let registry = test_registry();
         let rel = Relation::MoreThan;
-        let left = Expression::Constant(Value::Float(OrderedFloat::from(2.5f32)));
+        let left = Expression::Constant(Value::Float(OrderedFloat::from(2.5f64)));
         let right = Expression::Constant(Value::Int(1));
         assert_eq!(rel.apply(&vars, &left, &right, &registry), Ok(Some(true)));
 
         let rel = Relation::LessThan;
         let left = Expression::Constant(Value::Int(1));
-        let right = Expression::Constant(Value::Float(OrderedFloat::from(2.5f32)));
+        let right = Expression::Constant(Value::Float(OrderedFloat::from(2.5f64)));
         assert_eq!(rel.apply(&vars, &left, &right, &registry), Ok(Some(true)));
     }
 
@@ -5512,7 +5620,7 @@ mod tests {
         let vars = Variables::default();
         let registry = test_registry();
         let expr = Expression::Cast(
-            Box::new(Expression::Constant(Value::Float(OrderedFloat::from(3.7f32)))),
+            Box::new(Expression::Constant(Value::Float(OrderedFloat::from(3.7f64)))),
             CastType::Int,
         );
         assert_eq!(expr.expression_value(&vars, &registry), Ok(Value::Int(3)));
@@ -5525,7 +5633,7 @@ mod tests {
         let expr = Expression::Cast(Box::new(Expression::Constant(Value::Int(5))), CastType::Float);
         assert_eq!(
             expr.expression_value(&vars, &registry),
-            Ok(Value::Float(OrderedFloat::from(5.0f32)))
+            Ok(Value::Float(OrderedFloat::from(5.0f64)))
         );
     }
 
@@ -5539,7 +5647,7 @@ mod tests {
         );
         assert_eq!(
             expr.expression_value(&vars, &registry),
-            Ok(Value::Float(OrderedFloat::from("3.14".parse::<f32>().unwrap())))
+            Ok(Value::Float(OrderedFloat::from("3.14".parse::<f64>().unwrap())))
         );
     }
 
@@ -5636,7 +5744,7 @@ mod tests {
         let vars = Variables::default();
         let registry = test_registry();
         let expr = Expression::Cast(
-            Box::new(Expression::Constant(Value::Float(OrderedFloat::from(2.5f32)))),
+            Box::new(Expression::Constant(Value::Float(OrderedFloat::from(2.5f64)))),
             CastType::Varchar,
         );
         assert_eq!(
@@ -5864,37 +5972,37 @@ mod accumulator_tests {
 
     #[test]
     fn count_result_rejects_out_of_range_instead_of_wrapping() {
-        for count in [i64::from(i32::MAX) + 1, i64::from(u32::MAX) + 1, i64::MAX] {
+        for count in [(i64::MAX as u64) + 1, u64::MAX] {
             assert!(AccumulatorState::Count(count).finalize().is_err());
             assert!(AccumulatorState::CountStar(count).finalize().is_err());
-            let mut legacy = CountAggregate::new();
-            legacy.counts.insert(None, count);
-            assert!(legacy.get_aggregated(&None).is_err());
         }
+        let mut legacy = CountAggregate::new();
+        legacy.counts.insert(None, -1);
+        assert!(legacy.get_aggregated(&None).is_err());
         assert_eq!(
-            AccumulatorState::CountStar(i64::from(i32::MAX)).finalize().unwrap(),
-            Value::Int(i32::MAX)
+            AccumulatorState::CountStar(i64::MAX as u64).finalize().unwrap(),
+            Value::Int(i64::MAX)
         );
     }
 
     #[test]
     fn cardinality_estimates_use_the_same_checked_public_range() {
         assert_eq!(cardinality_value(0usize), Ok(Value::Int(0)));
-        assert_eq!(cardinality_value(i32::MAX as usize), Ok(Value::Int(i32::MAX)));
+        assert_eq!(cardinality_value(i64::MAX as u64), Ok(Value::Int(i64::MAX)));
         assert_eq!(
-            cardinality_value(i32::MAX as usize + 1),
+            cardinality_value((i64::MAX as u64) + 1),
             Err(AggregateError::CardinalityOverflow)
         );
-        assert_eq!(cardinality_value(usize::MAX), Err(AggregateError::CardinalityOverflow));
+        assert_eq!(cardinality_value(u64::MAX), Err(AggregateError::CardinalityOverflow));
         assert_eq!(cardinality_value(-1i64), Err(AggregateError::CardinalityOverflow));
-        let error: StreamError = cardinality_value(i64::MAX).unwrap_err().into();
-        assert!(error.to_string().contains("Int32 range"));
+        let error: StreamError = cardinality_value((i64::MAX as u64) + 1).unwrap_err().into();
+        assert!(error.to_string().contains("Int64 range"));
     }
 
     #[test]
     fn test_accumulator_state_new_sum() {
         let state = AccumulatorState::new(&AccumulatorKind::Sum);
-        assert!(matches!(state, AccumulatorState::Sum(None)));
+        assert!(matches!(state, AccumulatorState::Sum(SumState::Empty)));
     }
 
     #[test]
@@ -5958,15 +6066,20 @@ mod accumulator_tests {
     }
 
     #[test]
-    fn test_sum_accumulates_before_rounding_to_public_float() {
+    fn test_sum_accumulates_exact_i128_and_checks_i64_finalization() {
         let mut state = AccumulatorState::new(&AccumulatorKind::Sum);
         let mut legacy = SumAggregate::new();
-        for value in [16_777_216, 1, -16_777_216] {
+        for value in [i64::MAX, 1, -i64::MAX] {
             state.accumulate(&Value::Int(value)).unwrap();
             legacy.add_record(&None, &Value::Int(value)).unwrap();
         }
-        assert_eq!(state.finalize().unwrap(), Value::Float(OrderedFloat(1.0)));
-        assert_eq!(legacy.get_aggregated(&None).unwrap(), Value::Float(OrderedFloat(1.0)));
+        assert_eq!(state.finalize().unwrap(), Value::Int(1));
+        assert_eq!(legacy.get_aggregated(&None).unwrap(), Value::Int(1));
+
+        let mut overflow = AccumulatorState::new(&AccumulatorKind::Sum);
+        overflow.accumulate(&Value::Int(i64::MAX)).unwrap();
+        overflow.accumulate(&Value::Int(1)).unwrap();
+        assert_eq!(overflow.finalize(), Err(AggregateError::NumericOverflow));
     }
 
     #[test]
@@ -5974,17 +6087,14 @@ mod accumulator_tests {
         let mut state = AccumulatorState::new(&AccumulatorKind::Sum);
         state.accumulate(&Value::Int(10)).unwrap();
         state.accumulate(&Value::Int(20)).unwrap();
-        match &state {
-            AccumulatorState::Sum(Some(s)) => assert_eq!(s.into_inner(), 30.0),
-            _ => panic!("expected Sum(Some(...))"),
-        }
+        assert_eq!(state.finalize().unwrap(), Value::Int(30));
     }
 
     #[test]
     fn test_sum_skips_missing() {
         let mut state = AccumulatorState::new(&AccumulatorKind::Sum);
         state.accumulate(&Value::Missing).unwrap();
-        assert!(matches!(state, AccumulatorState::Sum(None)));
+        assert!(matches!(state, AccumulatorState::Sum(SumState::Empty)));
     }
 
     #[test]
@@ -6227,7 +6337,7 @@ mod accumulator_tests {
         state.accumulate(&Value::Int(10)).unwrap();
         state.accumulate(&Value::Null).unwrap();
         state.accumulate(&Value::Int(20)).unwrap();
-        assert_eq!(state.finalize().unwrap(), Value::Float(OrderedFloat(30.0)));
+        assert_eq!(state.finalize().unwrap(), Value::Int(30));
     }
 
     #[test]
@@ -6258,18 +6368,18 @@ mod accumulator_tests {
 
     #[test]
     fn test_accumulator_merge_sum() {
-        let mut a = AccumulatorState::Sum(Some(OrderedFloat(3.0f64)));
-        let b = AccumulatorState::Sum(Some(OrderedFloat(7.0f64)));
+        let mut a = AccumulatorState::Sum(SumState::Float(OrderedFloat(3.0f64)));
+        let b = AccumulatorState::Sum(SumState::Float(OrderedFloat(7.0f64)));
         a.merge(&b);
-        assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(10.0f32)));
+        assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(10.0f64)));
     }
 
     #[test]
     fn test_accumulator_merge_sum_none_left() {
-        let mut a = AccumulatorState::Sum(None);
-        let b = AccumulatorState::Sum(Some(OrderedFloat(5.0f64)));
+        let mut a = AccumulatorState::Sum(SumState::Empty);
+        let b = AccumulatorState::Sum(SumState::Float(OrderedFloat(5.0f64)));
         a.merge(&b);
-        assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(5.0f32)));
+        assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(5.0f64)));
     }
 
     #[test]
@@ -6283,7 +6393,7 @@ mod accumulator_tests {
             count: 3,
         };
         a.merge(&b);
-        assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(6.0f32)));
+        assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(6.0f64)));
     }
 
     #[test]
@@ -6377,17 +6487,17 @@ mod accumulator_tests {
         ];
         let mut gs_a = GroupState::new(&defs);
         gs_a.accumulators[0] = AccumulatorState::CountStar(3);
-        gs_a.accumulators[1] = AccumulatorState::Sum(Some(OrderedFloat(10.0f64)));
+        gs_a.accumulators[1] = AccumulatorState::Sum(SumState::Float(OrderedFloat(10.0f64)));
 
         let mut gs_b = GroupState::new(&defs);
         gs_b.accumulators[0] = AccumulatorState::CountStar(2);
-        gs_b.accumulators[1] = AccumulatorState::Sum(Some(OrderedFloat(5.0f64)));
+        gs_b.accumulators[1] = AccumulatorState::Sum(SumState::Float(OrderedFloat(5.0f64)));
 
         gs_a.merge(&gs_b);
         assert_eq!(gs_a.accumulators[0].finalize().unwrap(), Value::Int(5));
         assert_eq!(
             gs_a.accumulators[1].finalize().unwrap(),
-            Value::Float(OrderedFloat(15.0f32))
+            Value::Float(OrderedFloat(15.0f64))
         );
     }
 

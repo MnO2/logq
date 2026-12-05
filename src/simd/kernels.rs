@@ -1,44 +1,44 @@
 //! Auto-vectorizable kernels: column-versus-constant comparisons producing byte masks,
-//! string equality and substring search, selected sums and counts, and hashing. The f32
+//! string equality and substring search, selected sums and counts, and hashing. The f64
 //! comparisons use IEEE semantics and are only used when no NaN is involved.
 
 use crate::simd::bitmap::Bitmap;
 
 // --- Integer filter kernels (auto-vectorizable) ---
 
-/// Compare i32 values >= threshold, write 0/1 bytes.
+/// Compare i64 values >= threshold, write 0/1 bytes.
 /// LLVM auto-vectorizes into SIMD compare + byte store.
-pub fn filter_ge_i32(data: &[i32], threshold: i32, result: &mut [u8]) {
+pub fn filter_ge_i64(data: &[i64], threshold: i64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] >= threshold) as u8;
     }
 }
 
-pub fn filter_eq_i32(data: &[i32], value: i32, result: &mut [u8]) {
+pub fn filter_eq_i64(data: &[i64], value: i64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] == value) as u8;
     }
 }
 
-pub fn filter_gt_i32(data: &[i32], threshold: i32, result: &mut [u8]) {
+pub fn filter_gt_i64(data: &[i64], threshold: i64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] > threshold) as u8;
     }
 }
 
-pub fn filter_le_i32(data: &[i32], threshold: i32, result: &mut [u8]) {
+pub fn filter_le_i64(data: &[i64], threshold: i64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] <= threshold) as u8;
     }
 }
 
-pub fn filter_lt_i32(data: &[i32], threshold: i32, result: &mut [u8]) {
+pub fn filter_lt_i64(data: &[i64], threshold: i64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] < threshold) as u8;
     }
 }
 
-pub fn filter_ne_i32(data: &[i32], value: i32, result: &mut [u8]) {
+pub fn filter_ne_i64(data: &[i64], value: i64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] != value) as u8;
     }
@@ -46,37 +46,37 @@ pub fn filter_ne_i32(data: &[i32], value: i32, result: &mut [u8]) {
 
 // --- Float filter kernels ---
 
-pub fn filter_ge_f32(data: &[f32], threshold: f32, result: &mut [u8]) {
+pub fn filter_ge_f64(data: &[f64], threshold: f64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] >= threshold) as u8;
     }
 }
 
-pub fn filter_eq_f32(data: &[f32], value: f32, result: &mut [u8]) {
+pub fn filter_eq_f64(data: &[f64], value: f64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] == value) as u8;
     }
 }
 
-pub fn filter_gt_f32(data: &[f32], threshold: f32, result: &mut [u8]) {
+pub fn filter_gt_f64(data: &[f64], threshold: f64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] > threshold) as u8;
     }
 }
 
-pub fn filter_lt_f32(data: &[f32], threshold: f32, result: &mut [u8]) {
+pub fn filter_lt_f64(data: &[f64], threshold: f64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] < threshold) as u8;
     }
 }
 
-pub fn filter_le_f32(data: &[f32], threshold: f32, result: &mut [u8]) {
+pub fn filter_le_f64(data: &[f64], threshold: f64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] <= threshold) as u8;
     }
 }
 
-pub fn filter_ne_f32(data: &[f32], value: f32, result: &mut [u8]) {
+pub fn filter_ne_f64(data: &[f64], value: f64, result: &mut [u8]) {
     for i in 0..data.len() {
         result[i] = (data[i] != value) as u8;
     }
@@ -84,15 +84,15 @@ pub fn filter_ne_f32(data: &[f32], value: f32, result: &mut [u8]) {
 
 // --- Full pipeline: compare → bytes → bitmap ---
 
-pub fn filter_ge_i32_to_bitmap(data: &[i32], threshold: i32) -> Bitmap {
+pub fn filter_ge_i64_to_bitmap(data: &[i64], threshold: i64) -> Bitmap {
     let mut bytes = vec![0u8; data.len()];
-    filter_ge_i32(data, threshold, &mut bytes);
+    filter_ge_i64(data, threshold, &mut bytes);
     Bitmap::pack_from_bytes(&bytes)
 }
 
-pub fn filter_eq_i32_to_bitmap(data: &[i32], value: i32) -> Bitmap {
+pub fn filter_eq_i64_to_bitmap(data: &[i64], value: i64) -> Bitmap {
     let mut bytes = vec![0u8; data.len()];
-    filter_eq_i32(data, value, &mut bytes);
+    filter_eq_i64(data, value, &mut bytes);
     Bitmap::pack_from_bytes(&bytes)
 }
 
@@ -123,13 +123,14 @@ pub fn str_contains_scalar(haystack: &[u8], offsets: &[u32], needle: &[u8], resu
 
 const HASH_MULT: u64 = 0x517cc1b727220a95;
 
-/// Sum i32 values where selection bitmap is set.
-/// Branch-free multiply-accumulate that LLVM auto-vectorizes.
-pub fn sum_i32_selected(data: &[i32], selection: &Bitmap) -> i64 {
+/// Sum i64 values where selection bitmap is set into exact i128.
+/// Branch-free multiply-accumulate; formally proved overflow-free for up to 2^64 rows
+/// (`sumI64Selected_no_overflow` in `lean/Logq/Bitmap.lean`).
+pub fn sum_i64_selected(data: &[i64], selection: &Bitmap) -> i128 {
     let mask = selection.unpack_to_bytes(data.len());
-    let mut total: i64 = 0;
+    let mut total: i128 = 0;
     for i in 0..data.len() {
-        total += (data[i] as i64) * (mask[i] as i64);
+        total += (data[i] as i128) * (mask[i] as i128);
     }
     total
 }
@@ -140,7 +141,7 @@ pub fn count_selected(selection: &Bitmap) -> usize {
 }
 
 /// Multiply-shift hash for integer column. Auto-vectorizable.
-pub fn hash_column_i32(data: &[i32], hashes: &mut [u64]) {
+pub fn hash_column_i64(data: &[i64], hashes: &mut [u64]) {
     for i in 0..data.len() {
         hashes[i] = (data[i] as u64).wrapping_mul(HASH_MULT);
     }
@@ -177,42 +178,42 @@ mod tests {
     use crate::simd::bitmap::Bitmap;
 
     #[test]
-    fn test_filter_ge_i32() {
+    fn test_filter_ge_i64() {
         let data = [1, 5, 10, 3, 7, 2, 8, 15];
         let mut result = vec![0u8; 8];
-        filter_ge_i32(&data, 5, &mut result);
+        filter_ge_i64(&data, 5, &mut result);
         assert_eq!(result, vec![0, 1, 1, 0, 1, 0, 1, 1]);
     }
 
     #[test]
-    fn test_filter_eq_i32() {
+    fn test_filter_eq_i64() {
         let data = [1, 5, 5, 3, 5];
         let mut result = vec![0u8; 5];
-        filter_eq_i32(&data, 5, &mut result);
+        filter_eq_i64(&data, 5, &mut result);
         assert_eq!(result, vec![0, 1, 1, 0, 1]);
     }
 
     #[test]
-    fn test_filter_ge_f32() {
-        let data = [1.0f32, 5.5, 10.0, 3.0];
+    fn test_filter_ge_f64() {
+        let data = [1.0f64, 5.5, 10.0, 3.0];
         let mut result = vec![0u8; 4];
-        filter_ge_f32(&data, 5.0, &mut result);
+        filter_ge_f64(&data, 5.0, &mut result);
         assert_eq!(result, vec![0, 1, 1, 0]);
     }
 
     #[test]
-    fn test_filter_ge_i32_to_bitmap() {
-        let data: Vec<i32> = (0..128).collect();
-        let bm = filter_ge_i32_to_bitmap(&data, 64);
+    fn test_filter_ge_i64_to_bitmap() {
+        let data: Vec<i64> = (0..128).collect();
+        let bm = filter_ge_i64_to_bitmap(&data, 64);
         assert_eq!(bm.count_ones(), 64); // values 64..127
         assert!(!bm.is_set(63));
         assert!(bm.is_set(64));
     }
 
     #[test]
-    fn test_filter_ge_i32_1024() {
-        let data: Vec<i32> = (0..1024).collect();
-        let bm = filter_ge_i32_to_bitmap(&data, 512);
+    fn test_filter_ge_i64_1024() {
+        let data: Vec<i64> = (0..1024).collect();
+        let bm = filter_ge_i64_to_bitmap(&data, 512);
         assert_eq!(bm.count_ones(), 512);
     }
 
@@ -228,20 +229,20 @@ mod tests {
     }
 
     #[test]
-    fn test_sum_i32_selected() {
-        let data = [10i32, 20, 30, 40, 50];
+    fn test_sum_i64_selected() {
+        let data = [10i64, 20, 30, 40, 50];
         let mut bm = Bitmap::all_unset(5);
         bm.set(0);
         bm.set(2);
         bm.set(4); // select 10, 30, 50
-        assert_eq!(sum_i32_selected(&data, &bm), 90);
+        assert_eq!(sum_i64_selected(&data, &bm), 90);
     }
 
     #[test]
-    fn test_sum_i32_all() {
-        let data = [1i32, 2, 3, 4, 5];
-        let bm = Bitmap::all_set(5);
-        assert_eq!(sum_i32_selected(&data, &bm), 15);
+    fn test_sum_i64_all_large() {
+        let data = [i64::MAX, i64::MAX, -i64::MAX];
+        let bm = Bitmap::all_set(3);
+        assert_eq!(sum_i64_selected(&data, &bm), i64::MAX as i128);
     }
 
     #[test]
@@ -254,10 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_column_i32() {
-        let data = [1i32, 2, 3, 1];
+    fn test_hash_column_i64() {
+        let data = [1i64, 2, 3, 1];
         let mut hashes = vec![0u64; 4];
-        hash_column_i32(&data, &mut hashes);
+        hash_column_i64(&data, &mut hashes);
         // Same input → same hash
         assert_eq!(hashes[0], hashes[3]);
         // Different inputs → different hashes (with high probability)
@@ -278,42 +279,42 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_gt_f32() {
-        let data = [1.0f32, 5.5, 10.0, 3.0];
+    fn test_filter_gt_f64() {
+        let data = [1.0f64, 5.5, 10.0, 3.0];
         let mut result = vec![0u8; 4];
-        filter_gt_f32(&data, 5.0, &mut result);
+        filter_gt_f64(&data, 5.0, &mut result);
         assert_eq!(result, vec![0, 1, 1, 0]);
     }
 
     #[test]
-    fn test_filter_lt_f32() {
-        let data = [1.0f32, 5.5, 10.0, 3.0];
+    fn test_filter_lt_f64() {
+        let data = [1.0f64, 5.5, 10.0, 3.0];
         let mut result = vec![0u8; 4];
-        filter_lt_f32(&data, 5.0, &mut result);
+        filter_lt_f64(&data, 5.0, &mut result);
         assert_eq!(result, vec![1, 0, 0, 1]);
     }
 
     #[test]
-    fn test_filter_le_f32() {
-        let data = [1.0f32, 5.0, 10.0, 3.0];
+    fn test_filter_le_f64() {
+        let data = [1.0f64, 5.0, 10.0, 3.0];
         let mut result = vec![0u8; 4];
-        filter_le_f32(&data, 5.0, &mut result);
+        filter_le_f64(&data, 5.0, &mut result);
         assert_eq!(result, vec![1, 1, 0, 1]);
     }
 
     #[test]
-    fn test_filter_ne_f32() {
-        let data = [1.0f32, 5.0, 5.0, 3.0];
+    fn test_filter_ne_f64() {
+        let data = [1.0f64, 5.0, 5.0, 3.0];
         let mut result = vec![0u8; 4];
-        filter_ne_f32(&data, 5.0, &mut result);
+        filter_ne_f64(&data, 5.0, &mut result);
         assert_eq!(result, vec![1, 0, 0, 1]);
     }
 
     #[test]
-    fn test_filter_ne_i32() {
+    fn test_filter_ne_i64() {
         let data = [1, 5, 5, 3, 5];
         let mut result = vec![0u8; 5];
-        filter_ne_i32(&data, 5, &mut result);
+        filter_ne_i64(&data, 5, &mut result);
         assert_eq!(result, vec![1, 0, 0, 1, 0]);
     }
 

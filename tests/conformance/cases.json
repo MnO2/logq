@@ -46,7 +46,7 @@
     {"name":"case","source":"eval/primitives/operators/case-operator.ion","query":"select case when active then \"yes\" else \"no\" end as result from it order by uid asc","expected":[{"result":"yes"},{"result":"no"},{"result":"yes"},{"result":"no"}]},
     {"name":"coalesce","source":"eval/primitives/functions/coalesce.ion","query":"select coalesce(optional, \"fallback\") as result from it order by uid asc","expected":[{"result":"fallback"},{"result":"x"},{"result":"fallback"},{"result":"y"}]},
     {"name":"nullif","source":"eval/primitives/functions/nullif.ion","query":"select nullif(category, \"alpha\") as result from it order by uid asc","expected":[{"result":null},{"result":"beta"},{"result":null},{"result":"beta"}]},
-    {"name":"cast","source":"eval/primitives/cast.ion","query":"select cast(uid as float) as result from it order by uid asc","expected":[{"result":1},{"result":2},{"result":3},{"result":4}]},
+    {"name":"cast","source":"eval/primitives/cast.ion","query":"select cast(uid as float) as result from it order by uid asc","expected":[{"result":1.0},{"result":2.0},{"result":3.0},{"result":4.0}]},
 
     {"name":"count_star","source":"eval/query/select/sql-aggregate.ion","query":"select count(*) as result from it","expected":[{"result":4}]},
     {"name":"count_value","source":"eval/query/select/sql-aggregate.ion","query":"select count(optional) as result from it","expected":[{"result":2}]},

@@ -258,7 +258,7 @@ fn aggregates_read_projected_nested_and_array_arguments() {
     assert_query(
         input,
         "select avg(n.v) as mean, min(n.v) as lo, max(n.v) as hi, count(n.v) as n, first(n.v) as first_value, last(n.v) as last_value, approx_count_distinct(n.v) as distinct_values from it",
-        json!([{"mean":2,"lo":1,"hi":3,"n":2,"first_value":1,"last_value":null,"distinct_values":2}]),
+        json!([{"mean":2.0,"lo":1,"hi":3,"n":2,"first_value":1,"last_value":null,"distinct_values":2}]),
     );
     assert_query(
         input,
@@ -268,11 +268,11 @@ fn aggregates_read_projected_nested_and_array_arguments() {
     assert_query(
         input,
         "select avg(items[0]) as mean, sum(items[0]) as total from it",
-        json!([{"mean":3,"total":6}]),
+        json!([{"mean":3.0,"total":6}]),
     );
     assert_query(
         input,
         "select avg(n.v as v_input) as mean, min(items[0] as item_input) as lo from it",
-        json!([{"mean":2,"lo":2}]),
+        json!([{"mean":2.0,"lo":2}]),
     );
 }

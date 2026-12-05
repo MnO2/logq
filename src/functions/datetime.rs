@@ -81,12 +81,12 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 let date_part_unit = common::types::parse_date_part_unit(date_part_unit_str)?;
 
                 match date_part_unit {
-                    common::types::DatePartUnit::Second => Ok(Value::Float(OrderedFloat::from(dt.second() as f32))),
-                    common::types::DatePartUnit::Minute => Ok(Value::Float(OrderedFloat::from(dt.minute() as f32))),
-                    common::types::DatePartUnit::Hour => Ok(Value::Float(OrderedFloat::from(dt.hour() as f32))),
-                    common::types::DatePartUnit::Day => Ok(Value::Float(OrderedFloat::from(dt.day() as f32))),
-                    common::types::DatePartUnit::Month => Ok(Value::Float(OrderedFloat::from(dt.month() as f32))),
-                    common::types::DatePartUnit::Year => Ok(Value::Float(OrderedFloat::from(dt.year() as f32))),
+                    common::types::DatePartUnit::Second => Ok(Value::Float(OrderedFloat::from(dt.second() as f64))),
+                    common::types::DatePartUnit::Minute => Ok(Value::Float(OrderedFloat::from(dt.minute() as f64))),
+                    common::types::DatePartUnit::Hour => Ok(Value::Float(OrderedFloat::from(dt.hour() as f64))),
+                    common::types::DatePartUnit::Day => Ok(Value::Float(OrderedFloat::from(dt.day() as f64))),
+                    common::types::DatePartUnit::Month => Ok(Value::Float(OrderedFloat::from(dt.month() as f64))),
+                    common::types::DatePartUnit::Year => Ok(Value::Float(OrderedFloat::from(dt.year() as f64))),
                 }
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -112,7 +112,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.year())),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.year()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -123,7 +123,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.month() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.month()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -134,7 +134,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.day() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.day()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -145,7 +145,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.hour() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.hour()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -156,7 +156,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.minute() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.minute()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -167,7 +167,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.second() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.second()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -178,7 +178,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.timestamp_subsec_millis() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.timestamp_subsec_millis()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -189,7 +189,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(((dt.month() - 1) / 3 + 1) as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from((dt.month() - 1) / 3 + 1))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -200,7 +200,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.iso_week().week() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.iso_week().week()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -211,7 +211,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.weekday().num_days_from_monday() as i32 + 1)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.weekday().num_days_from_monday()) + 1)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -222,7 +222,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.ordinal() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.ordinal()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -235,10 +235,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
             (Value::String(unit), Value::Int(amount), Value::DateTime(dt)) => {
                 let duration = match unit.as_str() {
-                    "second" => Duration::seconds(*amount as i64),
-                    "minute" => Duration::minutes(*amount as i64),
-                    "hour" => Duration::hours(*amount as i64),
-                    "day" => Duration::days(*amount as i64),
+                    "second" => Duration::seconds(*amount),
+                    "minute" => Duration::minutes(*amount),
+                    "hour" => Duration::hours(*amount),
+                    "day" => Duration::days(*amount),
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
                 let new_dt = *dt + duration;
@@ -257,10 +257,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(unit), Value::DateTime(start), Value::DateTime(end)) => {
                 let diff = *end - *start;
                 let result = match unit.as_str() {
-                    "second" => diff.num_seconds() as i32,
-                    "minute" => diff.num_minutes() as i32,
-                    "hour" => diff.num_hours() as i32,
-                    "day" => diff.num_days() as i32,
+                    "second" => diff.num_seconds(),
+                    "minute" => diff.num_minutes(),
+                    "hour" => diff.num_hours(),
+                    "day" => diff.num_days(),
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
                 Ok(Value::Int(result))
@@ -305,7 +305,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Int(epoch) => {
-                let fixed = chrono::DateTime::from_timestamp(i64::from(*epoch), 0)
+                let fixed = chrono::DateTime::from_timestamp(*epoch, 0)
                     .ok_or(ExpressionError::InvalidArguments)?
                     .fixed_offset();
                 Ok(Value::DateTime(fixed))
@@ -320,7 +320,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.timestamp() as i32)),
+            Value::DateTime(dt) => Ok(Value::Int(dt.timestamp())),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;

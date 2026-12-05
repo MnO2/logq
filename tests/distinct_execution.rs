@@ -224,8 +224,10 @@ fn distinct_keeps_null_missing_and_typed_values_apart() {
     .map(|line| format!("{line}\n"))
     .collect();
     let layouts = layouts(&lines, 4);
+    // Under unified numeric equality, `1` and `1.0` unify (preserving the first occurrence `1`)
+    // and `-0.0`, `0.0`, `0` unify (preserving the first occurrence `-0.0`).
     // Each check projects a tag column that shows the value's kind, because JSON output
-    // writes MISSING as null and 1.0 as 1.
+    // writes MISSING as null.
     let typed = "select distinct a, b, \
         case when a is missing then 'missing' when a is null then 'null' else 'value' end as a_kind, \
         case when b is missing then 'missing' when b is null then 'null' else 'value' end as b_kind \
@@ -233,10 +235,8 @@ fn distinct_keeps_null_missing_and_typed_values_apart() {
     let expected = [
         r#"{"a":1,"b":null,"a_kind":"value","b_kind":"null"}"#,
         r#"{"a":1,"b":null,"a_kind":"value","b_kind":"missing"}"#,
-        r#"{"a":1,"b":null,"a_kind":"value","b_kind":"missing"}"#,
         r#"{"a":"1","b":null,"a_kind":"value","b_kind":"missing"}"#,
         r#"{"a":-0.0,"b":null,"a_kind":"value","b_kind":"missing"}"#,
-        r#"{"a":0,"b":null,"a_kind":"value","b_kind":"missing"}"#,
         r#"{"a":{"x":1,"y":2},"b":null,"a_kind":"value","b_kind":"missing"}"#,
         r#"{"a":{"y":2,"x":1},"b":null,"a_kind":"value","b_kind":"missing"}"#,
         r#"{"a":[1],"b":null,"a_kind":"value","b_kind":"missing"}"#,
@@ -249,15 +249,15 @@ fn distinct_keeps_null_missing_and_typed_values_apart() {
         r#"{"a":null,"b":null,"a_kind":"null","b_kind":"missing"}"#,
     ];
     assert_eq!(assert_same_everywhere(&layouts, typed), expected);
-    // Without the tags, 1 and 1.0 (and NULL and MISSING) remain distinct rows.
+    // Without the tags, NULL and MISSING remain distinct rows while 1 == 1.0 and -0.0 == 0.0 == 0 unify.
     assert_eq!(
         assert_same_everywhere(&layouts, "select distinct a, b from it").len(),
-        16
+        14
     );
-    // 1, 1.0, '1', -0.0 (equal to 0.0), 0, both objects, [1], '[1]', true, 'true', NULL.
+    // 1 (unified with 1.0), '1', -0.0 (unified with 0.0 and 0), both objects, [1], '[1]', true, 'true', NULL.
     assert_eq!(
         assert_same_everywhere(&layouts, "select distinct a from it where a is not missing").len(),
-        12
+        10
     );
 }
 

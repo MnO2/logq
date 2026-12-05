@@ -62,7 +62,7 @@ fn arithmetic_cast_coalesce_and_string_projections_stay_batch() {
     let sql = "select x + 1 as n, cast(x as float) as f, coalesce(x, 7) as c, upper(label) as label from it";
     assert_batch(sql);
     let expected = vec![
-        json!({"n":3,"f":2,"c":2,"label":"ALPHA"}),
+        json!({"n":3,"f":2.0,"c":2,"label":"ALPHA"}),
         json!({"n":null,"f":null,"c":7,"label":null}),
         json!({"n":null,"f":null,"c":7,"label":null}),
     ];
@@ -74,12 +74,12 @@ fn arithmetic_cast_coalesce_and_string_projections_stay_batch() {
 
 #[test]
 fn float_plus_chains_match_rows_across_masks_aliases_and_batch_type_changes() {
-    // Decimal spelling makes the first complete batch Float32, including 2^24
+    // Decimal spelling makes the first complete batch Float64, including 2^53
     // where sixteen rounded +0.5 steps differ from one folded +8 operation.
     let mut input = String::new();
     for row in 0..2200 {
         input.push_str(match row % 6 {
-            0 => "{\"v\":16777216.0,\"keep\":true}\n",
+            0 => "{\"v\":9007199254740992.0,\"keep\":true}\n",
             1 => "{\"v\":1.25,\"keep\":true}\n",
             2 => "{\"v\":null,\"keep\":true}\n",
             3 => "{\"keep\":true}\n",
@@ -87,7 +87,7 @@ fn float_plus_chains_match_rows_across_masks_aliases_and_batch_type_changes() {
             _ => "{\"v\":-0.0,\"keep\":true}\n",
         });
     }
-    // Later batches can change to Mixed/Int32 and must conservatively use the
+    // Later batches can change to Mixed/Int64 and must conservatively use the
     // scalar evaluator without stale runtime type assumptions.
     input.push_str("{\"v\":3,\"keep\":true}\n{\"v\":\"bad\",\"keep\":false}\n");
     let chain = format!("v{}", " + 0.5".repeat(16));
@@ -111,12 +111,12 @@ fn float_plus_chains_match_rows_across_masks_aliases_and_batch_type_changes() {
         }
     }
     let first = values(run(
-        "{\"v\":16777216.0}\n",
+        "{\"v\":9007199254740992.0}\n",
         &format!("select {chain} as n from it"),
         1,
         false,
     ));
-    assert_eq!(first, vec![json!({"n":16777216})]);
+    assert_eq!(first, vec![json!({"n":9007199254740992.0})]);
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn aggregate_expressions_consume_materialized_projection_once() {
     for (sql, expected) in [
         (
             "select sum(x + 1) as n, avg(x + 1) as a, count(x + 1) as c from it",
-            vec![json!({"n":10,"a":3.3333333,"c":3})],
+            vec![json!({"n":10,"a":10.0_f64 / 3.0_f64,"c":3})],
         ),
         (
             "select g, sum(x + 1) as n, count(*) as c from it group by g order by g asc",
@@ -360,7 +360,7 @@ fn json_time_functions_run_in_bound_batches() {
     let sql = "select date_part(\"minute\", from_unixtime(ts)) as minute, time_bucket(\"5m\", from_unixtime(ts)) as bucket from it";
     assert_batch(sql);
     let expected = values(run(input, sql, 1, true));
-    assert_eq!(expected[0], json!({"minute":0,"bucket":"1970-01-01 00:00:00 +00:00"}));
+    assert_eq!(expected[0], json!({"minute":0.0,"bucket":"1970-01-01 00:00:00 +00:00"}));
     for threads in [1, 4] {
         assert_eq!(values(run(input, sql, threads, false)), expected);
     }

@@ -54,13 +54,16 @@ fn exact_percentile_uses_nearest_rank_and_accepts_endpoints() {
 
 #[test]
 fn percentiles_ignore_null_and_missing_values() {
-    for name in ["percentile_disc", "approx_percentile"] {
+    for (name, expected) in [
+        ("percentile_disc", json!({"p":7})),
+        ("approx_percentile", json!({"p":7.0})),
+    ] {
         assert_eq!(
             query(
                 "{\"x\":null}\n{}\n{\"x\":7}\n",
                 &format!("select {name}(0.9) within group (order by x asc) as p from it")
             ),
-            json!({"p":7})
+            expected
         );
         assert_eq!(
             query(
@@ -80,13 +83,13 @@ fn approximate_percentile_respects_descending_order() {
             input,
             "select approx_percentile(0.0) within group (order by x desc) as p from it"
         ),
-        json!({"p":40})
+        json!({"p":40.0})
     );
     assert_eq!(
         query(
             input,
             "select approx_percentile(1.0) within group (order by x desc) as p from it"
         ),
-        json!({"p":10})
+        json!({"p":10.0})
     );
 }

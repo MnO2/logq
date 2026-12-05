@@ -212,15 +212,15 @@ impl BoundExpression {
         }
     }
 
-    /// A total Float32 chain: trusted Plus with float constants/root columns,
-    /// and trusted Times with float constants. Every intermediate rounds to f32.
+    /// A total Float64 chain: trusted Plus with float constants/root columns,
+    /// and trusted Times with float constants. Every intermediate rounds to f64.
     /// User functions, right-hand expression trees, casts, Mixed values, and
     /// integer operations remain in row/SELECT-list evaluation order.
     pub(crate) fn float_arithmetic_column(&self, batch: &ColumnBatch) -> Option<TypedColumn> {
         enum Step<'a> {
-            PlusConstant(f32),
+            PlusConstant(f64),
             PlusColumn(&'a TypedColumn),
-            TimesConstant(f32),
+            TimesConstant(f64),
         }
         let mut steps = Vec::new();
         let mut expression = self;
@@ -241,7 +241,7 @@ impl BoundExpression {
                         Self::Constant(Value::Float(value)) => Step::TimesConstant(value.into_inner()),
                         right if function.is_builtin_plus() => {
                             let column = &batch.columns[right.direct_column()?];
-                            if !matches!(column, TypedColumn::Float32 { .. }) {
+                            if !matches!(column, TypedColumn::Float64 { .. }) {
                                 return None;
                             }
                             Step::PlusColumn(column)
@@ -257,7 +257,7 @@ impl BoundExpression {
         if steps.is_empty() {
             return None;
         }
-        let TypedColumn::Float32 {
+        let TypedColumn::Float64 {
             data,
             null: input_null,
             missing: input_missing,
@@ -268,7 +268,7 @@ impl BoundExpression {
         let mut null = input_null.clone();
         let mut missing = input_missing.clone();
         for step in &steps {
-            if let Step::PlusColumn(TypedColumn::Float32 {
+            if let Step::PlusColumn(TypedColumn::Float64 {
                 null: right_null,
                 missing: right_missing,
                 ..
@@ -287,20 +287,20 @@ impl BoundExpression {
                 output.push(0.0);
             } else {
                 let mut value = data[row];
-                // Walk from the root outwards and round at every f32 step.
-                // Collapsing/reassociating constants changes values near 2^24.
+                // Walk from the root outwards and round at every f64 step.
+                // Collapsing/reassociating constants changes values near 2^53.
                 for step in steps.iter().rev() {
                     match step {
                         Step::PlusConstant(constant) => value += constant,
                         Step::TimesConstant(constant) => value *= constant,
-                        Step::PlusColumn(TypedColumn::Float32 { data, .. }) => value += data[row],
-                        Step::PlusColumn(_) => unreachable!("runtime Float32 column checked before evaluation"),
+                        Step::PlusColumn(TypedColumn::Float64 { data, .. }) => value += data[row],
+                        Step::PlusColumn(_) => unreachable!("runtime Float64 column checked before evaluation"),
                     }
                 }
                 output.push(value);
             }
         }
-        Some(TypedColumn::Float32 {
+        Some(TypedColumn::Float64 {
             data: output.seal(),
             null,
             missing,
@@ -534,7 +534,7 @@ mod tests {
         )
     }
 
-    fn float_literal(value: f32) -> Expression {
+    fn float_literal(value: f64) -> Expression {
         Expression::Constant(Value::Float(value.into()))
     }
 
@@ -543,16 +543,25 @@ mod tests {
         use crate::simd::padded_vec::PaddedVec;
         let schema = BatchSchema {
             names: vec!["x".into(), "y".into()],
-            types: vec![ColumnType::Float32; 2],
+            types: vec![ColumnType::Float64; 2],
         };
-        let values = [16777216.0, -0.0, f32::NAN, f32::MAX, f32::from_bits(1), 2.0, 4.0, 8.0];
+        let values = [
+            9_007_199_254_740_992.0,
+            -0.0,
+            f64::NAN,
+            f64::MAX,
+            f64::from_bits(1),
+            2.0,
+            4.0,
+            8.0,
+        ];
         let len = values.len();
         let column = |right: bool| {
             let mut null = Bitmap::all_set(len);
             let mut missing = Bitmap::all_set(len);
             null.unset(if right { 6 } else { 5 });
             missing.unset(if right { 5 } else { 6 });
-            TypedColumn::Float32 {
+            TypedColumn::Float64 {
                 data: PaddedVec::from_vec(if right { vec![0.5; len] } else { values.to_vec() }),
                 null,
                 missing,
@@ -611,9 +620,9 @@ mod tests {
         use crate::simd::padded_vec::PaddedVec;
         let schema = BatchSchema {
             names: vec!["x".into(), "y".into()],
-            types: vec![ColumnType::Float32; 2],
+            types: vec![ColumnType::Float64; 2],
         };
-        let column = || TypedColumn::Float32 {
+        let column = || TypedColumn::Float64 {
             data: PaddedVec::from_vec(vec![1.25]),
             null: Bitmap::all_set(1),
             missing: Bitmap::all_set(1),
@@ -653,7 +662,7 @@ mod tests {
             assert!(bound.float_arithmetic_column(&batch).is_none());
         }
         for column in [
-            TypedColumn::Int32 {
+            TypedColumn::Int64 {
                 data: PaddedVec::from_vec(vec![1]),
                 null: Bitmap::all_set(1),
                 missing: Bitmap::all_set(1),
@@ -935,7 +944,7 @@ mod tests {
                     name: "next_value".into(),
                     arity: Arity::Exact(0),
                     null_handling: NullHandling::Custom,
-                    func: Box::new(move |_| Ok(Value::Int(calls.fetch_add(1, Ordering::SeqCst) + 1))),
+                    func: Box::new(move |_| Ok(Value::Int(i64::from(calls.fetch_add(1, Ordering::SeqCst) + 1)))),
                 })
                 .unwrap();
             let expression = Expression::Function("next_value".into(), vec![]);

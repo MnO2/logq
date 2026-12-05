@@ -1,8 +1,8 @@
 //! Arithmetic and math functions. Integer `+ - * /` and `abs` are checked: a result outside
-//! Int32 is an error; integer division by zero is NULL. Int/Float mixtures round the integer to
-//! Float32 first.
+//! Int64 is an error; integer division by zero is NULL. Int/Float mixtures round the integer to
+//! Float64 first.
 
-use crate::common::types::Value;
+use crate::common::types::{Value, f64_trunc_to_checked_i64};
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use ordered_float::OrderedFloat;
@@ -20,8 +20,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 .map(Value::Int)
                 .ok_or(ExpressionError::NumericOverflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f32 + b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + *b as f32))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 + b.into_inner()))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() + *b as f64))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -36,8 +36,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 .map(Value::Int)
                 .ok_or(ExpressionError::NumericOverflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f32 - b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - *b as f32))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 - b.into_inner()))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() - *b as f64))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -52,8 +52,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 .map(Value::Int)
                 .ok_or(ExpressionError::NumericOverflow),
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f32 * b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * *b as f32))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 * b.into_inner()))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() * *b as f64))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -73,8 +73,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 }
             }
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f32 / b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / *b as f32))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 / b.into_inner()))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() / *b as f64))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -99,7 +99,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Float(v) => Ok(Value::Int(v.into_inner().ceil() as i32)),
+            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().ceil())
+                .map(Value::Int)
+                .ok_or(ExpressionError::NumericOverflow),
             Value::Int(v) => Ok(Value::Int(*v)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -111,7 +113,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Float(v) => Ok(Value::Int(v.into_inner().ceil() as i32)),
+            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().ceil())
+                .map(Value::Int)
+                .ok_or(ExpressionError::NumericOverflow),
             Value::Int(v) => Ok(Value::Int(*v)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -123,7 +127,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Float(v) => Ok(Value::Int(v.into_inner().floor() as i32)),
+            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().floor())
+                .map(Value::Int)
+                .ok_or(ExpressionError::NumericOverflow),
             Value::Int(v) => Ok(Value::Int(*v)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -137,7 +143,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| {
             if args.len() == 1 {
                 match &args[0] {
-                    Value::Float(v) => Ok(Value::Int(v.into_inner().round() as i32)),
+                    Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().round())
+                        .map(Value::Int)
+                        .ok_or(ExpressionError::NumericOverflow),
                     Value::Int(v) => Ok(Value::Int(*v)),
                     _ => Err(ExpressionError::InvalidArguments),
                 }
@@ -145,14 +153,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 // 2-arg form: round(value, decimals) → Float
                 let val = match &args[0] {
                     Value::Float(v) => v.into_inner(),
-                    Value::Int(v) => *v as f32,
+                    Value::Int(v) => *v as f64,
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
                 let decimals = match &args[1] {
-                    Value::Int(d) => *d,
+                    Value::Int(d) => i32::try_from(*d).map_err(|_| ExpressionError::InvalidArguments)?,
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
-                let factor = 10.0_f32.powi(decimals);
+                let factor = 10.0_f64.powi(decimals);
                 Ok(Value::Float(OrderedFloat((val * factor).round() / factor)))
             }
         }),
@@ -165,7 +173,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().sqrt()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).sqrt()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).sqrt()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -203,7 +211,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Float(v) => Ok(Value::Int(v.into_inner().trunc() as i32)),
+            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner())
+                .map(Value::Int)
+                .ok_or(ExpressionError::NumericOverflow),
             Value::Int(v) => Ok(Value::Int(*v)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -215,7 +225,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Float(v) => Ok(Value::Int(v.into_inner().trunc() as i32)),
+            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner())
+                .map(Value::Int)
+                .ok_or(ExpressionError::NumericOverflow),
             Value::Int(v) => Ok(Value::Int(*v)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -228,7 +240,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().ln()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).ln()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).ln()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -240,7 +252,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().log2()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).log2()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).log2()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -252,7 +264,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().log10()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).log10()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).log10()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -264,7 +276,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().exp()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).exp()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).exp()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -279,12 +291,12 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| {
             let base = match &args[0] {
                 Value::Float(v) => v.into_inner(),
-                Value::Int(v) => *v as f32,
+                Value::Int(v) => *v as f64,
                 _ => return Err(ExpressionError::InvalidArguments),
             };
             let exp = match &args[1] {
                 Value::Float(v) => v.into_inner(),
-                Value::Int(v) => *v as f32,
+                Value::Int(v) => *v as f64,
                 _ => return Err(ExpressionError::InvalidArguments),
             };
             Ok(Value::Float(OrderedFloat(base.powf(exp))))
@@ -299,12 +311,12 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| {
             let base = match &args[0] {
                 Value::Float(v) => v.into_inner(),
-                Value::Int(v) => *v as f32,
+                Value::Int(v) => *v as f64,
                 _ => return Err(ExpressionError::InvalidArguments),
             };
             let exp = match &args[1] {
                 Value::Float(v) => v.into_inner(),
-                Value::Int(v) => *v as f32,
+                Value::Int(v) => *v as f64,
                 _ => return Err(ExpressionError::InvalidArguments),
             };
             Ok(Value::Float(OrderedFloat(base.powf(exp))))
@@ -321,14 +333,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 if *b == 0 {
                     Ok(Value::Null)
                 } else {
-                    // MIN % -1 is mathematically zero, but the native i32
+                    // MIN % -1 is mathematically zero, but the native i64
                     // remainder instruction overflows along with division.
                     Ok(Value::Int(a.checked_rem(*b).unwrap_or(0)))
                 }
             }
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f32 % b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f32))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -347,8 +359,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 }
             }
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f32 % b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f32))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -361,12 +373,12 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| {
             let y = match &args[0] {
                 Value::Float(v) => v.into_inner(),
-                Value::Int(v) => *v as f32,
+                Value::Int(v) => *v as f64,
                 _ => return Err(ExpressionError::InvalidArguments),
             };
             let x = match &args[1] {
                 Value::Float(v) => v.into_inner(),
-                Value::Int(v) => *v as f32,
+                Value::Int(v) => *v as f64,
                 _ => return Err(ExpressionError::InvalidArguments),
             };
             Ok(Value::Float(OrderedFloat(y.atan2(x))))
@@ -380,7 +392,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "pi".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(std::f32::consts::PI)))),
+        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(std::f64::consts::PI)))),
     })?;
 
     // e
@@ -388,7 +400,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "e".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(std::f32::consts::E)))),
+        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(std::f64::consts::E)))),
     })?;
 
     // infinity
@@ -396,7 +408,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "infinity".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(f32::INFINITY)))),
+        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(f64::INFINITY)))),
     })?;
 
     // nan
@@ -404,7 +416,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "nan".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(f32::NAN)))),
+        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(f64::NAN)))),
     })?;
 
     // ── Predicates (Arity::Exact(1), return Boolean) ──
@@ -454,9 +466,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(
-                v.into_inner() * std::f32::consts::PI / 180.0,
+                v.into_inner() * std::f64::consts::PI / 180.0,
             ))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat(*v as f32 * std::f32::consts::PI / 180.0))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat(*v as f64 * std::f64::consts::PI / 180.0))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -468,9 +480,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(
-                v.into_inner() * 180.0 / std::f32::consts::PI,
+                v.into_inner() * 180.0 / std::f64::consts::PI,
             ))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat(*v as f32 * 180.0 / std::f32::consts::PI))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat(*v as f64 * 180.0 / std::f64::consts::PI))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -482,7 +494,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().sin()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).sin()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).sin()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -494,7 +506,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().cos()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).cos()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).cos()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -506,7 +518,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().tan()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).tan()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).tan()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -518,7 +530,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().asin()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).asin()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).asin()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -530,7 +542,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().acos()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).acos()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).acos()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -542,7 +554,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().atan()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).atan()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).atan()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -554,7 +566,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().cosh()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).cosh()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).cosh()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -566,7 +578,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().tanh()))),
-            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f32).tanh()))),
+            Value::Int(v) => Ok(Value::Float(OrderedFloat((*v as f64).tanh()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -583,7 +595,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .subsec_nanos();
-            Ok(Value::Float(OrderedFloat(nanos as f32 / 1_000_000_000.0)))
+            Ok(Value::Float(OrderedFloat(nanos as f64 / 1_000_000_000.0)))
         }),
     })?;
 
@@ -597,7 +609,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .subsec_nanos();
-            Ok(Value::Float(OrderedFloat(nanos as f32 / 1_000_000_000.0)))
+            Ok(Value::Float(OrderedFloat(nanos as f64 / 1_000_000_000.0)))
         }),
     })?;
 
@@ -679,8 +691,8 @@ mod tests {
     fn test_abs_float() {
         let r = make_registry();
         assert_eq!(
-            r.call("abs", &[Value::Float(OrderedFloat(-std::f32::consts::PI))]),
-            Ok(Value::Float(OrderedFloat(std::f32::consts::PI)))
+            r.call("abs", &[Value::Float(OrderedFloat(-std::f64::consts::PI))]),
+            Ok(Value::Float(OrderedFloat(std::f64::consts::PI)))
         );
     }
 
@@ -732,7 +744,7 @@ mod tests {
         assert_eq!(
             r.call(
                 "round",
-                &[Value::Float(OrderedFloat(std::f32::consts::PI)), Value::Int(2)],
+                &[Value::Float(OrderedFloat(std::f64::consts::PI)), Value::Int(2)],
             ),
             Ok(Value::Float(OrderedFloat(314.0 / 100.0)))
         );
@@ -770,7 +782,7 @@ mod tests {
                 "power",
                 &[Value::Float(OrderedFloat(2.0)), Value::Float(OrderedFloat(0.5))]
             ),
-            Ok(Value::Float(OrderedFloat(2.0_f32.powf(0.5))))
+            Ok(Value::Float(OrderedFloat(2.0_f64.powf(0.5))))
         );
     }
 
@@ -863,11 +875,11 @@ mod tests {
     #[test]
     fn test_ln_e() {
         let r = make_registry();
-        let result = r.call("ln", &[Value::Float(OrderedFloat(std::f32::consts::E))]);
+        let result = r.call("ln", &[Value::Float(OrderedFloat(std::f64::consts::E))]);
         match result {
             Ok(Value::Float(v)) => {
                 let diff = (v.into_inner() - 1.0).abs();
-                assert!(diff < 1e-6, "ln(e) should be ~1.0, got {}", v.into_inner());
+                assert!(diff < 1e-12, "ln(e) should be ~1.0, got {}", v.into_inner());
             }
             other => panic!("Expected Float, got {:?}", other),
         }
@@ -914,26 +926,26 @@ mod tests {
                 "atan2",
                 &[Value::Float(OrderedFloat(1.0)), Value::Float(OrderedFloat(1.0))]
             ),
-            Ok(Value::Float(OrderedFloat(1.0_f32.atan2(1.0))))
+            Ok(Value::Float(OrderedFloat(1.0_f64.atan2(1.0))))
         );
     }
 
     #[test]
     fn test_pi() {
         let r = make_registry();
-        assert_eq!(r.call("pi", &[]), Ok(Value::Float(OrderedFloat(std::f32::consts::PI))));
+        assert_eq!(r.call("pi", &[]), Ok(Value::Float(OrderedFloat(std::f64::consts::PI))));
     }
 
     #[test]
     fn test_e_constant() {
         let r = make_registry();
-        assert_eq!(r.call("e", &[]), Ok(Value::Float(OrderedFloat(std::f32::consts::E))));
+        assert_eq!(r.call("e", &[]), Ok(Value::Float(OrderedFloat(std::f64::consts::E))));
     }
 
     #[test]
     fn test_infinity() {
         let r = make_registry();
-        assert_eq!(r.call("infinity", &[]), Ok(Value::Float(OrderedFloat(f32::INFINITY))));
+        assert_eq!(r.call("infinity", &[]), Ok(Value::Float(OrderedFloat(f64::INFINITY))));
     }
 
     #[test]
@@ -950,7 +962,7 @@ mod tests {
     fn test_is_nan() {
         let r = make_registry();
         assert_eq!(
-            r.call("is_nan", &[Value::Float(OrderedFloat(f32::NAN))]),
+            r.call("is_nan", &[Value::Float(OrderedFloat(f64::NAN))]),
             Ok(Value::Boolean(true))
         );
         assert_eq!(
@@ -967,7 +979,7 @@ mod tests {
             Ok(Value::Boolean(true))
         );
         assert_eq!(
-            r.call("is_finite", &[Value::Float(OrderedFloat(f32::INFINITY))]),
+            r.call("is_finite", &[Value::Float(OrderedFloat(f64::INFINITY))]),
             Ok(Value::Boolean(false))
         );
     }
@@ -976,11 +988,11 @@ mod tests {
     fn test_is_infinite() {
         let r = make_registry();
         assert_eq!(
-            r.call("is_infinite", &[Value::Float(OrderedFloat(f32::INFINITY))]),
+            r.call("is_infinite", &[Value::Float(OrderedFloat(f64::INFINITY))]),
             Ok(Value::Boolean(true))
         );
         assert_eq!(
-            r.call("is_infinite", &[Value::Float(OrderedFloat(f32::NEG_INFINITY))]),
+            r.call("is_infinite", &[Value::Float(OrderedFloat(f64::NEG_INFINITY))]),
             Ok(Value::Boolean(true))
         );
         assert_eq!(
@@ -988,7 +1000,7 @@ mod tests {
             Ok(Value::Boolean(false))
         );
         assert_eq!(
-            r.call("is_infinite", &[Value::Float(OrderedFloat(f32::NAN))]),
+            r.call("is_infinite", &[Value::Float(OrderedFloat(f64::NAN))]),
             Ok(Value::Boolean(false))
         );
     }
@@ -1053,13 +1065,13 @@ mod tests {
     fn test_radians() {
         let r = make_registry();
         let result = r.call("radians", &[Value::Float(OrderedFloat(180.0))]);
-        assert_eq!(result, Ok(Value::Float(OrderedFloat(std::f32::consts::PI))));
+        assert_eq!(result, Ok(Value::Float(OrderedFloat(std::f64::consts::PI))));
     }
 
     #[test]
     fn test_degrees() {
         let r = make_registry();
-        let result = r.call("degrees", &[Value::Float(OrderedFloat(std::f32::consts::PI))]);
+        let result = r.call("degrees", &[Value::Float(OrderedFloat(std::f64::consts::PI))]);
         assert_eq!(result, Ok(Value::Float(OrderedFloat(180.0))));
     }
 

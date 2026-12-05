@@ -95,8 +95,8 @@ fn key_at(row: usize, config: &GroupProbeConfig) -> usize {
     }
 }
 
-fn value_at(row: usize) -> i32 {
-    ((row % 97 * 17) % 97) as i32 - 48
+fn value_at(row: usize) -> i64 {
+    ((row % 97 * 17) % 97) as i64 - 48
 }
 
 fn path(name: &str) -> PathExpr {
@@ -106,7 +106,7 @@ fn path(name: &str) -> PathExpr {
 fn input_schema() -> BatchSchema {
     BatchSchema {
         names: vec!["g".into(), "v".into()],
-        types: vec![ColumnType::Int32; 2],
+        types: vec![ColumnType::Int64; 2],
     }
 }
 
@@ -132,7 +132,7 @@ fn prepare(config: &GroupProbeConfig) -> Vec<PreparedPartition> {
                 let mut keys = Vec::with_capacity(len);
                 let mut values = Vec::with_capacity(len);
                 for index in first..end {
-                    keys.push(key_at(index, config) as i32);
+                    keys.push(key_at(index, config) as i64);
                     values.push(value_at(index));
                     if config.nullable {
                         if index % 13 == 0 {
@@ -145,12 +145,12 @@ fn prepare(config: &GroupProbeConfig) -> Vec<PreparedPartition> {
                 batches.push(ColumnBatch {
                     names: input_schema().names,
                     columns: vec![
-                        TypedColumn::Int32 {
+                        TypedColumn::Int64 {
                             data: PaddedVec::from_vec(keys),
                             null: Bitmap::all_set(len),
                             missing: Bitmap::all_set(len),
                         },
-                        TypedColumn::Int32 {
+                        TypedColumn::Int64 {
                             data: PaddedVec::from_vec(values),
                             null,
                             missing,
@@ -279,8 +279,8 @@ fn run_phases(config: &GroupProbeConfig, verify: bool, clock: &impl Fn() -> u64)
 
 #[derive(Default, Clone)]
 struct ExpectedGroup {
-    count: i32,
-    present: i32,
+    count: i64,
+    present: i64,
     sum: i64,
 }
 
@@ -291,7 +291,7 @@ fn validate_batch(batch: &ColumnBatch, config: &GroupProbeConfig) -> ProbeResult
         group.count += 1;
         if !config.nullable || (row % 13 != 0 && row % 11 != 0) {
             group.present += 1;
-            group.sum += i64::from(value_at(row));
+            group.sum += value_at(row);
         }
     }
     if batch.names != ["g", "n", "present", "total", "mean"]
@@ -314,12 +314,12 @@ fn validate_batch(batch: &ColumnBatch, config: &GroupProbeConfig) -> ProbeResult
         let sum = if group.present == 0 {
             Value::Null
         } else {
-            Value::Float(OrderedFloat(group.sum as f32))
+            Value::Int(group.sum)
         };
         let mean = if group.present == 0 {
             Value::Null
         } else {
-            Value::Float(OrderedFloat((group.sum as f64 / f64::from(group.present)) as f32))
+            Value::Float(OrderedFloat(group.sum as f64 / group.present as f64))
         };
         for (column, expected) in
             batch.columns[1..]
@@ -502,8 +502,8 @@ mod tests {
         assert_eq!(
             actual,
             vec![
-                serde_json::json!({"g": 0, "n": 3, "present": 2, "total": 6, "mean": 3}),
-                serde_json::json!({"g": 1, "n": 2, "present": 2, "total": -28, "mean": -14}),
+                serde_json::json!({"g": 0, "n": 3, "present": 2, "total": 6, "mean": 3.0}),
+                serde_json::json!({"g": 1, "n": 2, "present": 2, "total": -28, "mean": -14.0}),
             ]
         );
         struct BrokenWriter;

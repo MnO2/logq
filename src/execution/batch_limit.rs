@@ -84,7 +84,7 @@ mod tests {
     fn test_limit_truncates() {
         let batches: Vec<ColumnBatch> = (0..3)
             .map(|i| ColumnBatch {
-                columns: vec![TypedColumn::Int32 {
+                columns: vec![TypedColumn::Int64 {
                     data: PaddedVec::from_vec(vec![i; 10]),
                     null: Bitmap::all_set(10),
                     missing: Bitmap::all_set(10),
@@ -115,7 +115,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let mut limit = BatchLimitOperator::new(Box::new(MultiBatch { batches, schema }), 15);
 
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn test_limit_exact_fit() {
         let batch = ColumnBatch {
-            columns: vec![TypedColumn::Int32 {
+            columns: vec![TypedColumn::Int64 {
                 data: PaddedVec::from_vec(vec![1, 2, 3]),
                 null: Bitmap::all_set(3),
                 missing: Bitmap::all_set(3),
@@ -160,7 +160,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let mut limit = BatchLimitOperator::new(
             Box::new(OneBatch {
@@ -182,7 +182,7 @@ mod tests {
         sel.set(2);
         sel.set(4); // 3 active rows
         let batch = ColumnBatch {
-            columns: vec![TypedColumn::Int32 {
+            columns: vec![TypedColumn::Int64 {
                 data: PaddedVec::from_vec(vec![10, 20, 30, 40, 50, 60]),
                 null: Bitmap::all_set(6),
                 missing: Bitmap::all_set(6),
@@ -208,7 +208,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let mut limit = BatchLimitOperator::new(
             Box::new(OneBatch {

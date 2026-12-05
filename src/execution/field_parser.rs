@@ -1,5 +1,5 @@
-//! Parses tokenized fields of the fixed log formats directly into typed columns (Int32,
-//! Float32, UTF-8, DateTime), with optional dictionary encoding of repetitive strings.
+//! Parses tokenized fields of the fixed log formats directly into typed columns (Int64,
+//! Float64, UTF-8, DateTime), with optional dictionary encoding of repetitive strings.
 
 use crate::common::types::Value;
 use crate::execution::batch::TypedColumn;
@@ -9,30 +9,45 @@ use crate::simd::padded_vec::{PaddedVec, PaddedVecBuilder};
 use crate::simd::selection::SelectionVector;
 use hashbrown::HashMap;
 
-/// Fast i32 parsing from ASCII bytes without UTF-8 validation or allocator.
+/// Fast i64 parsing from ASCII bytes without UTF-8 validation or allocator.
+/// Accepts the full signed 64-bit range including `i64::MIN`.
 #[inline]
-fn parse_i32_fast(bytes: &[u8]) -> Option<i32> {
+fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
     if bytes.is_empty() {
         return None;
     }
-    let (neg, start) = if bytes[0] == b'-' { (true, 1) } else { (false, 0) };
+    let (neg, start) = match bytes[0] {
+        b'-' => (true, 1),
+        b'+' => (false, 1),
+        _ => (false, 0),
+    };
     if start >= bytes.len() {
         return None;
     }
-    let mut n: i32 = 0;
-    for &b in &bytes[start..] {
-        if !b.is_ascii_digit() {
-            return None;
+    let mut n: i64 = 0;
+    if neg {
+        for &b in &bytes[start..] {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            n = n.checked_mul(10)?.checked_sub((b - b'0') as i64)?;
         }
-        n = n.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+    } else {
+        for &b in &bytes[start..] {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            n = n.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+        }
     }
-    Some(if neg { -n } else { n })
+    Some(n)
 }
 
-/// Parse a UTF-8 field as an `f32`.
+/// Parse a UTF-8 field as a finite `f64`.
 #[inline]
-fn parse_f32_fast(bytes: &[u8]) -> Option<f32> {
-    std::str::from_utf8(bytes).ok()?.parse().ok()
+fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
+    let value: f64 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+    value.is_finite().then_some(value)
 }
 
 /// Parse a single field column from all rows in the batch.
@@ -76,7 +91,7 @@ pub(crate) fn parse_field_column<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let bytes = &lines[row].as_ref()[start..end];
-                    match parse_i32_fast(bytes) {
+                    match parse_i64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
                             data.push(0);
@@ -88,7 +103,7 @@ pub(crate) fn parse_field_column<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                     null_bm.unset(row);
                 }
             }
-            TypedColumn::Int32 {
+            TypedColumn::Int64 {
                 data: PaddedVec::from_vec(data),
                 null: null_bm,
                 missing: missing_bm,
@@ -102,7 +117,7 @@ pub(crate) fn parse_field_column<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let bytes = &lines[row].as_ref()[start..end];
-                    match parse_f32_fast(bytes) {
+                    match parse_f64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
                             data.push(0.0);
@@ -114,7 +129,7 @@ pub(crate) fn parse_field_column<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                     null_bm.unset(row);
                 }
             }
-            TypedColumn::Float32 {
+            TypedColumn::Float64 {
                 data: PaddedVec::from_vec(data),
                 null: null_bm,
                 missing: missing_bm,
@@ -243,7 +258,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let bytes = &lines[row].as_ref()[start..end];
-                    match parse_i32_fast(bytes) {
+                    match parse_i64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
                             data.push(0);
@@ -255,7 +270,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     null_bm.unset(row);
                 }
             }
-            TypedColumn::Int32 {
+            TypedColumn::Int64 {
                 data: PaddedVec::from_vec(data),
                 null: null_bm,
                 missing: missing_bm,
@@ -274,7 +289,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let bytes = &lines[row].as_ref()[start..end];
-                    match parse_f32_fast(bytes) {
+                    match parse_f64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
                             data.push(0.0);
@@ -286,7 +301,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     null_bm.unset(row);
                 }
             }
-            TypedColumn::Float32 {
+            TypedColumn::Float64 {
                 data: PaddedVec::from_vec(data),
                 null: null_bm,
                 missing: missing_bm,
@@ -520,10 +535,17 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_float_rejects_invalid_utf8() {
-        assert_eq!(parse_f32_fast(b"1.25"), Some(1.25));
-        assert_eq!(parse_f32_fast(b"not-a-number"), None);
-        assert_eq!(parse_f32_fast(&[0xff]), None);
+    fn test_parse_float_rejects_invalid_utf8_and_nonfinite() {
+        assert_eq!(parse_f64_fast(b"1.25"), Some(1.25));
+        assert_eq!(parse_f64_fast(b"not-a-number"), None);
+        assert_eq!(parse_f64_fast(b"NaN"), None);
+        assert_eq!(parse_f64_fast(b"inf"), None);
+        assert_eq!(parse_f64_fast(b"1e309"), None);
+        assert_eq!(parse_f64_fast(&[0xff]), None);
+        assert_eq!(parse_i64_fast(b"-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_i64_fast(b"9223372036854775807"), Some(i64::MAX));
+        assert_eq!(parse_i64_fast(b"9223372036854775808"), None);
+        assert_eq!(parse_i64_fast(b"-9223372036854775809"), None);
     }
 
     #[test]
@@ -547,11 +569,11 @@ mod tests {
         let fields = vec![vec![(0, 3), (4, 9)], vec![(0, 3), (4, 9)]];
         let col = parse_field_column(&lines, &fields, 0, &DataType::Integral);
         match col {
-            TypedColumn::Int32 { data, .. } => {
+            TypedColumn::Int64 { data, .. } => {
                 assert_eq!(data[0], 100);
                 assert_eq!(data[1], 200);
             }
-            _ => panic!("expected Int32"),
+            _ => panic!("expected Int64"),
         }
     }
 
@@ -587,7 +609,7 @@ mod tests {
         let sel = SelectionVector::Bitmap(sel_bm);
         let col = parse_field_column_selected(&lines, &fields, 0, &DataType::Integral, &sel);
         match col {
-            TypedColumn::Int32 { data, null, .. } => {
+            TypedColumn::Int64 { data, null, .. } => {
                 assert_eq!(data[0], 100);
                 assert_eq!(data[1], 0); // inactive row gets default 0
                 assert_eq!(data[2], 300);
@@ -595,7 +617,7 @@ mod tests {
                 assert!(!null.is_set(1)); // inactive, null unset
                 assert!(null.is_set(2)); // active, parsed ok
             }
-            _ => panic!("expected Int32"),
+            _ => panic!("expected Int64"),
         }
     }
 
@@ -608,7 +630,7 @@ mod tests {
         let sel = SelectionVector::Bitmap(sel_bm);
         let col = parse_field_column_selected(&lines, &fields, 0, &DataType::Float, &sel);
         match col {
-            TypedColumn::Float32 { data, null, .. } => {
+            TypedColumn::Float64 { data, null, .. } => {
                 assert_eq!(data[0], 1.5);
                 assert_eq!(data[1], 0.0); // inactive row gets default 0.0
                 assert_eq!(data[2], 0.0); // inactive row gets default 0.0
@@ -616,7 +638,7 @@ mod tests {
                 assert!(!null.is_set(1)); // inactive, null unset
                 assert!(!null.is_set(2)); // inactive, null unset
             }
-            _ => panic!("expected Float32"),
+            _ => panic!("expected Float64"),
         }
     }
 

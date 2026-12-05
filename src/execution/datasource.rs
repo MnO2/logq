@@ -755,6 +755,8 @@ pub enum ReaderError {
     ParseIntegral(#[from] std::num::ParseIntError),
     #[error("{0}")]
     ParseFloat(#[from] std::num::ParseFloatError),
+    #[error("numeric value out of range")]
+    NumericOutOfRange,
     #[error("{0}")]
     ParseUrl(#[from] url::ParseError),
     #[error("{0}")]
@@ -885,10 +887,10 @@ pub(crate) fn json_to_data_model(parsed: &JsonValue) -> Value {
         JsonValue::String(s) => Value::String(s.clone().into()),
         JsonValue::Bool(b) => Value::Boolean(*b),
         JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64().and_then(|i| i32::try_from(i).ok()) {
+            if let Some(i) = n.as_i64() {
                 Value::Int(i)
             } else {
-                Value::Float(OrderedFloat::from(n.as_f64().unwrap_or_default() as f32))
+                Value::Float(OrderedFloat::from(n.as_f64().unwrap_or_default()))
             }
         }
     }
@@ -1013,11 +1015,14 @@ impl<R: io::Read> RecordRead for Reader<R> {
                         record_vars.insert(field_names[i].clone(), Value::String(s.into()));
                     }
                     DataType::Integral => {
-                        let i_val = s.parse::<i32>()?;
+                        let i_val = s.parse::<i64>()?;
                         record_vars.insert(field_names[i].clone(), Value::Int(i_val));
                     }
                     DataType::Float => {
-                        let f = s.parse::<f32>()?;
+                        let f = s.parse::<f64>()?;
+                        if !f.is_finite() {
+                            return Err(ReaderError::NumericOutOfRange);
+                        }
                         record_vars.insert(field_names[i].clone(), Value::Float(OrderedFloat::from(f)));
                     }
                     DataType::Host => {
@@ -1078,7 +1083,7 @@ mod tests {
         let inputs = [
             r#"{"a":1,"b":2,"a":3,"nested":{"x":1,"y":2,"x":4}}"#,
             r#"{"escaped\u005fkey":"\uD83D\uDE00\n\t\\\"","array":[null,true,false,{},[],[1,"x"]]}"#,
-            r#"{"lo":-2147483648,"hi":2147483647,"below":-2147483649,"above":2147483648,"u64":18446744073709551615,"huge":18446744073709551616,"float":1.0,"negative_zero":-0.0,"big_float":1e100}"#,
+            r#"{"lo":-9223372036854775808,"hi":9223372036854775807,"i32_below":-2147483649,"i32_above":2147483648,"above_2p53":9007199254740993,"float":1.0,"negative_zero":-0.0,"big_float":1e100}"#,
         ];
         for input in inputs {
             let parsed: JsonValue = serde_json::from_str(input).unwrap();
@@ -1101,6 +1106,18 @@ mod tests {
             if let Some(Value::Object(nested)) = actual.get("nested") {
                 assert_eq!(nested.keys().map(String::as_str).collect::<Vec<_>>(), ["x", "y"]);
             }
+        }
+        for out_of_range in [
+            r#"{"u64":9223372036854775808}"#,
+            r#"{"below":-9223372036854775809}"#,
+            r#"{"u64":18446744073709551615}"#,
+            r#"{"huge":18446744073709551616}"#,
+            r#"{"inf":1e309}"#,
+        ] {
+            let mut reader = ReaderBuilder::new("jsonl".to_string())
+                .with_reader(out_of_range.as_bytes())
+                .unwrap();
+            assert!(reader.read_record().is_err(), "must reject {out_of_range}");
         }
     }
 

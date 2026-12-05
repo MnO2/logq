@@ -157,8 +157,8 @@ impl Record {
 pub(crate) enum JoinKey {
     /// Single string key: hash raw bytes.
     SingleString(String),
-    /// Single integer key: use i32 directly.
-    SingleInt(i32),
+    /// Single exact integer key (Int64 or integral Float64 within i64 range): use i64 directly.
+    SingleInt(i64),
     /// Multi-column or exotic types: fall back to Vec<Value>.
     Composite(Vec<Value>),
 }
@@ -189,7 +189,8 @@ impl std::hash::Hash for JoinKey {
 }
 
 /// Extract a join key from a record using path expressions.
-/// For single-column keys, specializes to SingleString or SingleInt.
+/// For single-column keys, specializes to SingleString or SingleInt (including
+/// integral `Float64` values so `Int64(n)` joins with `Float64(n as f64)`).
 /// NULL and Missing keys use Composite path (they won't match anything
 /// since NULL != NULL in SQL semantics).
 pub(crate) fn extract_key(record: &Record, key_fields: &[ast::PathExpr]) -> JoinKey {
@@ -197,6 +198,10 @@ pub(crate) fn extract_key(record: &Record, key_fields: &[ast::PathExpr]) -> Join
         match join_value(record, &key_fields[0]) {
             Value::String(s) => JoinKey::SingleString(s.to_string()),
             Value::Int(i) => JoinKey::SingleInt(i),
+            Value::Float(f) => match crate::common::types::f64_to_exact_i64(f.into_inner()) {
+                Some(i) => JoinKey::SingleInt(i),
+                None => JoinKey::Composite(vec![Value::Float(f)]),
+            },
             other => JoinKey::Composite(vec![other]),
         }
     } else {
@@ -704,7 +709,7 @@ impl RecordStream for ProjectionStream {
                                         let mut v = vec![e.clone()];
 
                                         if push_idx {
-                                            v.push(Value::Int(i as i32))
+                                            v.push(Value::Int(i as i64))
                                         }
 
                                         replica.push(v);
@@ -713,7 +718,7 @@ impl RecordStream for ProjectionStream {
                                             row.push(e.clone());
 
                                             if push_idx {
-                                                row.push(Value::Int(i as i32));
+                                                row.push(Value::Int(i as i64));
                                             }
                                         }
                                     }
@@ -1133,8 +1138,8 @@ impl HashJoinStream {
                         + 24
                         + match v {
                             Value::String(s) => s.len() + 24,
-                            Value::Int(_) => 4,
-                            Value::Float(_) => 4,
+                            Value::Int(_) => 8,
+                            Value::Float(_) => 8,
                             Value::Boolean(_) => 1,
                             _ => 24,
                         }

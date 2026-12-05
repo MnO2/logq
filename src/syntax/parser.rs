@@ -18,7 +18,6 @@ use nom::{
     combinator::{cut, map, map_res, not, opt, recognize},
     error::{Error, ErrorKind, context},
     multi::{fold_many0, many0, many1, separated_list0},
-    number::complete,
     sequence::{delimited, pair, preceded, terminated, tuple},
 };
 
@@ -192,9 +191,28 @@ fn literal_boundary(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
 }
 
 fn float(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
-    map(terminated(complete::float, literal_boundary), |f| {
-        ast::Value::Float(OrderedFloat::from(f))
-    })(i)
+    map_res(
+        terminated(nom::number::complete::recognize_float, literal_boundary),
+        |token: &str| {
+            // Require decimal point or exponent so out-of-range integer literals never
+            // silently fall back to Float64, and reject non-numeric spellings like "inf"/"nan".
+            let bytes = token.as_bytes();
+            let first_after_sign = match bytes.first() {
+                Some(b'+' | b'-') => bytes.get(1),
+                other => other,
+            };
+            let starts_numeric = matches!(first_after_sign, Some(b'0'..=b'9' | b'.'));
+            let has_decimal_or_exp = bytes.iter().any(|&b| matches!(b, b'.' | b'e' | b'E'));
+            if !starts_numeric || !has_decimal_or_exp {
+                return Err("not a float literal");
+            }
+            let f = token.parse::<f64>().map_err(|_| "invalid float literal")?;
+            if !f.is_finite() {
+                return Err("non-finite float literal");
+            }
+            Ok(ast::Value::Float(OrderedFloat::from(f)))
+        },
+    )(i)
 }
 
 fn integral(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
@@ -203,7 +221,7 @@ fn integral(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
             recognize(pair(opt(tag("-")), digit1)),
             pair(not(char('.')), literal_boundary),
         ),
-        |integer: &str| integer.parse::<i32>().map(ast::Value::Integral),
+        |integer: &str| integer.parse::<i64>().map(ast::Value::Integral),
     )(i)
 }
 
@@ -1237,9 +1255,18 @@ mod test {
     fn test_integral() {
         assert_eq!(integral("123"), Ok(("", ast::Value::Integral(123))));
         assert_eq!(integral("-123"), Ok(("", ast::Value::Integral(-123))));
-        assert_eq!(integral("-2147483648"), Ok(("", ast::Value::Integral(i32::MIN))));
-        assert!(integral("2147483648").is_err());
-        assert!(integral("-2147483649").is_err());
+        assert_eq!(
+            integral("-9223372036854775808"),
+            Ok(("", ast::Value::Integral(i64::MIN)))
+        );
+        assert_eq!(
+            integral("9223372036854775807"),
+            Ok(("", ast::Value::Integral(i64::MAX)))
+        );
+        assert!(integral("9223372036854775808").is_err());
+        assert!(integral("-9223372036854775809").is_err());
+        assert!(value("9223372036854775808").is_err());
+        assert!(value("-9223372036854775809").is_err());
     }
 
     #[test]
@@ -1250,6 +1277,12 @@ mod test {
             Ok(("", ast::Value::Float(OrderedFloat::from(-123.123))))
         );
         assert_eq!(float("0.9"), Ok(("", ast::Value::Float(OrderedFloat::from(0.9)))));
+        assert_eq!(float("1e308"), Ok(("", ast::Value::Float(OrderedFloat::from(1e308)))));
+        assert!(float("1e309").is_err());
+        assert!(float("-1e309").is_err());
+        assert!(float("inf").is_err());
+        assert!(float("nan").is_err());
+        assert!(float("42").is_err());
     }
 
     #[test]
@@ -1897,7 +1930,7 @@ mod test {
         use ast::BinaryOperator as Op;
         use ast::Expression as E;
         let col = |name: &str| E::Column(PathExpr::new(vec![PathSegment::AttrName(name.to_string())]));
-        let int = |i: i32| E::Value(ast::Value::Integral(i));
+        let int = |i: i64| E::Value(ast::Value::Integral(i));
         let string = |s: &str| E::Value(ast::Value::StringLiteral(s.to_string()));
         let bin = |op: Op, l: E, r: E| E::BinaryOperator(op, Box::new(l), Box::new(r));
         let negate = |e: E| E::UnaryOperator(ast::UnaryOperator::Not, Box::new(e));

@@ -280,14 +280,16 @@ fn check_group_count(groups: usize) -> StreamResult<()> {
 }
 
 /// Worker output owns its memory charge until merging or final output transfers
-/// the retained state. SUM/AVG remain f64 here; only finish converts to Value f32.
+/// the retained state. Integer-only SUM uses exact i128 state; mixed/float SUM
+/// and AVG accumulate in f64.
 ///
 /// Groups are stored flat, in order of first occurrence. Group `g` has the stored hash
 /// `hashes[g]`, the canonical key encoding that ends at `key_ends[g]` in `keys` (and starts
 /// where group `g - 1`'s ends), and the accumulators `accumulators[g * stride..][..stride]`.
 /// A key is kept once, as its encoding, and `finish` decodes the output values from it. Only
 /// when the encoding does not reproduce the first row's key values (`key_is_exact`), as for
-/// `-0.0` or a date-time offset, are those values kept as well, in `exact_keys`.
+/// integral floats (`1.0`, `-0.0`, `0.0`), non-canonical NaNs, or a date-time offset, are
+/// those values kept as well, in `exact_keys`.
 pub(crate) struct PartialAggregateState {
     hasher: hashbrown::DefaultHashBuilder,
     table: hashbrown::HashTable<GroupSlot>,
@@ -310,7 +312,8 @@ fn stored_key<'a>(keys: &'a [u8], key_ends: &[usize], group: usize) -> &'a [u8] 
 }
 
 impl PartialAggregateState {
-    pub(crate) fn count_star(count: i64, output_name: String, memory: MemoryTracker) -> StreamResult<Self> {
+    pub(crate) fn count_star(count: i128, output_name: String, memory: MemoryTracker) -> StreamResult<Self> {
+        let count = u64::try_from(count).map_err(|_| crate::execution::types::AggregateError::CardinalityOverflow)?;
         let defs = [AggregateDef {
             kind: AccumulatorKind::CountStar,
             extraction: ExtractionStrategy::None,
@@ -440,7 +443,7 @@ impl PartialAggregateState {
                     let charge_enabled = self.reservation.is_enabled();
                     for (left, right) in earlier.iter_mut().zip(later_accumulators.by_ref().take(stride)) {
                         let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
-                        merge_accumulator(left, right);
+                        merge_accumulator(left, right)?;
                         if charge_enabled {
                             update_charge(&mut self.reservation, left, before)?;
                         }
@@ -951,7 +954,7 @@ fn merge_partition(
                     let charge_enabled = reservation.is_enabled();
                     for (left, right) in earlier.iter_mut().zip(state.accumulators_of(group)) {
                         let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
-                        merge_accumulator(left, right.clone());
+                        merge_accumulator(left, right.clone())?;
                         if charge_enabled {
                             update_charge(&mut reservation, left, before)?;
                         }
@@ -1059,14 +1062,15 @@ fn mixed_column(data: Vec<Value>) -> TypedColumn {
     TypedColumn::Mixed { data, null, missing }
 }
 
-fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) {
+fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) -> StreamResult<()> {
+    use crate::execution::types::AggregateError;
     match (left, right) {
         (AccumulatorState::Count(a), AccumulatorState::Count(b))
-        | (AccumulatorState::CountStar(a), AccumulatorState::CountStar(b)) => *a += b,
+        | (AccumulatorState::CountStar(a), AccumulatorState::CountStar(b)) => {
+            *a = a.checked_add(b).ok_or(AggregateError::CardinalityOverflow)?;
+        }
         (AccumulatorState::Sum(a), AccumulatorState::Sum(b)) => {
-            if let Some(b) = b {
-                *a = Some(a.map_or(b, |a| OrderedFloat(a.0 + b.0)));
-            }
+            a.merge(b)?;
         }
         (
             AccumulatorState::Avg { sum, count },
@@ -1076,7 +1080,9 @@ fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) {
             },
         ) => {
             *sum += other_sum;
-            *count += other_count;
+            *count = count
+                .checked_add(other_count)
+                .ok_or(AggregateError::CardinalityOverflow)?;
         }
         (AccumulatorState::Min(a), AccumulatorState::Min(b)) => a.merge_from(b, false),
         (AccumulatorState::Max(a), AccumulatorState::Max(b)) => a.merge_from(b, true),
@@ -1092,6 +1098,7 @@ fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) {
         }
         _ => unreachable!("parallel planning only permits Count/Sum/Avg/Min/Max/First/Last"),
     }
+    Ok(())
 }
 
 pub(crate) fn output_names(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> Vec<String> {
@@ -1215,8 +1222,8 @@ fn fill_row(batch: &ColumnBatch, row: usize, variables: &mut Variables) {
 
 fn masks(column: &TypedColumn) -> (&Bitmap, &Bitmap) {
     match column {
-        TypedColumn::Int32 { null, missing, .. }
-        | TypedColumn::Float32 { null, missing, .. }
+        TypedColumn::Int64 { null, missing, .. }
+        | TypedColumn::Float64 { null, missing, .. }
         | TypedColumn::Boolean { null, missing, .. }
         | TypedColumn::Utf8 { null, missing, .. }
         | TypedColumn::DictUtf8 { null, missing, .. }
@@ -1231,10 +1238,13 @@ fn accumulate_ungrouped(
     batch: &ColumnBatch,
     reservation: &mut MemoryReservation,
 ) -> StreamResult<()> {
+    use crate::execution::types::AggregateError;
     let selected = batch.selection.to_bitmap(batch.len);
     for (state, source) in accumulators.iter_mut().zip(sources) {
         if let (AccumulatorState::CountStar(count), InputSource::None) = (&mut *state, source) {
-            *count += selected.count_ones() as i64;
+            *count = count
+                .checked_add(selected.count_ones() as u64)
+                .ok_or(AggregateError::CardinalityOverflow)?;
             continue;
         }
         if let InputSource::Column(index) = source {
@@ -1243,36 +1253,91 @@ fn accumulate_ungrouped(
             let active = selected.and(&null.and(missing));
             match (&mut *state, column) {
                 (AccumulatorState::Count(count), column) if !matches!(column, TypedColumn::Mixed { .. }) => {
-                    *count += active.count_ones() as i64;
+                    *count = count
+                        .checked_add(active.count_ones() as u64)
+                        .ok_or(AggregateError::CardinalityOverflow)?;
                     continue;
                 }
-                (AccumulatorState::Sum(_) | AccumulatorState::Avg { .. }, TypedColumn::Int32 { data, .. }) => {
-                    let count = active.count_ones() as i64;
-                    let sum = crate::simd::kernels::sum_i32_selected(data, &active) as f64;
-                    add_numeric_batch(state, sum, count);
+                (AccumulatorState::Sum(sum_state), TypedColumn::Int64 { data, .. }) => {
+                    let count = active.count_ones();
+                    if count > 0 {
+                        if sum_state.is_int_compatible() {
+                            let batch_sum = crate::simd::kernels::sum_i64_selected(data, &active);
+                            sum_state.add_int_i128(batch_sum)?;
+                        } else if count == batch.len {
+                            for &v in data.iter().take(batch.len) {
+                                sum_state.add_int(v)?;
+                            }
+                        } else {
+                            for row in 0..batch.len {
+                                if active.is_set(row) {
+                                    sum_state.add_int(data[row])?;
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                (AccumulatorState::Sum(_) | AccumulatorState::Avg { .. }, TypedColumn::Float32 { data, .. }) => {
-                    let count = active.count_ones() as i64;
+                (AccumulatorState::Avg { sum, count }, TypedColumn::Int64 { data, .. }) => {
+                    let rows = active.count_ones();
+                    if rows > 0 {
+                        if rows == batch.len {
+                            for &v in data.iter().take(batch.len) {
+                                *sum += v as f64;
+                            }
+                        } else {
+                            for row in 0..batch.len {
+                                if active.is_set(row) {
+                                    *sum += data[row] as f64;
+                                }
+                            }
+                        }
+                        *count = count
+                            .checked_add(rows as u64)
+                            .ok_or(AggregateError::CardinalityOverflow)?;
+                    }
+                    continue;
+                }
+                (AccumulatorState::Sum(sum_state), TypedColumn::Float64 { data, .. }) => {
+                    let rows = active.count_ones();
                     // Multiplying by a zero mask lets inactive NaN/Inf poison
                     // the sum. Do not perform arithmetic on inactive values.
-                    let sum = if count as usize == batch.len {
-                        data.iter()
-                            .take(batch.len)
-                            .map(|value| *value as f64)
-                            .reduce(|left, right| left + right)
-                            .unwrap_or(0.0)
-                    } else {
-                        (0..batch.len)
-                            .filter(|row| active.is_set(*row))
-                            .map(|row| data[row] as f64)
-                            .reduce(|left, right| left + right)
-                            .unwrap_or(0.0)
-                    };
-                    add_numeric_batch(state, sum, count);
+                    if rows > 0 {
+                        if rows == batch.len {
+                            for &v in data.iter().take(batch.len) {
+                                sum_state.add_f64(v);
+                            }
+                        } else {
+                            for row in 0..batch.len {
+                                if active.is_set(row) {
+                                    sum_state.add_f64(data[row]);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                (AccumulatorState::Min(ext), TypedColumn::Int32 { data, .. }) => {
+                (AccumulatorState::Avg { sum, count }, TypedColumn::Float64 { data, .. }) => {
+                    let rows = active.count_ones();
+                    if rows > 0 {
+                        if rows == batch.len {
+                            for &v in data.iter().take(batch.len) {
+                                *sum += v;
+                            }
+                        } else {
+                            for row in 0..batch.len {
+                                if active.is_set(row) {
+                                    *sum += data[row];
+                                }
+                            }
+                        }
+                        *count = count
+                            .checked_add(rows as u64)
+                            .ok_or(AggregateError::CardinalityOverflow)?;
+                    }
+                    continue;
+                }
+                (AccumulatorState::Min(ext), TypedColumn::Int64 { data, .. }) => {
                     let best = if active.count_ones() == batch.len {
                         data.iter().take(batch.len).copied().min()
                     } else {
@@ -1287,7 +1352,7 @@ fn accumulate_ungrouped(
                         } else {
                             0
                         };
-                        ext.accumulate_i32(v, false);
+                        ext.accumulate_i64(v, false);
                         if reservation.is_enabled() {
                             let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
                             reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
@@ -1295,7 +1360,7 @@ fn accumulate_ungrouped(
                     }
                     continue;
                 }
-                (AccumulatorState::Max(ext), TypedColumn::Int32 { data, .. }) => {
+                (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => {
                     let best = if active.count_ones() == batch.len {
                         data.iter().take(batch.len).copied().max()
                     } else {
@@ -1310,7 +1375,7 @@ fn accumulate_ungrouped(
                         } else {
                             0
                         };
-                        ext.accumulate_i32(v, true);
+                        ext.accumulate_i64(v, true);
                         if reservation.is_enabled() {
                             let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
                             reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
@@ -1318,8 +1383,8 @@ fn accumulate_ungrouped(
                     }
                     continue;
                 }
-                (AccumulatorState::Min(ext), TypedColumn::Float32 { data, .. }) => {
-                    let mut best: Option<OrderedFloat<f32>> = None;
+                (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => {
+                    let mut best: Option<OrderedFloat<f64>> = None;
                     if active.count_ones() == batch.len {
                         for &v in data.iter().take(batch.len) {
                             let f = OrderedFloat(v);
@@ -1343,7 +1408,7 @@ fn accumulate_ungrouped(
                         } else {
                             0
                         };
-                        ext.accumulate_f32(v.0, false);
+                        ext.accumulate_f64(v.0, false);
                         if reservation.is_enabled() {
                             let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
                             reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
@@ -1351,8 +1416,8 @@ fn accumulate_ungrouped(
                     }
                     continue;
                 }
-                (AccumulatorState::Max(ext), TypedColumn::Float32 { data, .. }) => {
-                    let mut best: Option<OrderedFloat<f32>> = None;
+                (AccumulatorState::Max(ext), TypedColumn::Float64 { data, .. }) => {
+                    let mut best: Option<OrderedFloat<f64>> = None;
                     if active.count_ones() == batch.len {
                         for &v in data.iter().take(batch.len) {
                             let f = OrderedFloat(v);
@@ -1376,7 +1441,7 @@ fn accumulate_ungrouped(
                         } else {
                             0
                         };
-                        ext.accumulate_f32(v.0, true);
+                        ext.accumulate_f64(v.0, true);
                         if reservation.is_enabled() {
                             let after = size_of::<AccumulatorState>() + ext.estimated_payload_bytes();
                             reservation.resize(reservation.bytes().saturating_sub(before).saturating_add(after))?;
@@ -1407,20 +1472,8 @@ fn accumulate_ungrouped(
     }
     Ok(())
 }
-fn add_numeric_batch(state: &mut AccumulatorState, value: f64, rows: i64) {
-    if rows == 0 {
-        return;
-    }
-    match state {
-        AccumulatorState::Sum(sum) => *sum = Some(OrderedFloat(sum.map_or(value, |sum| sum.0 + value))),
-        AccumulatorState::Avg { sum, count } => {
-            *sum += value;
-            *count += rows;
-        }
-        _ => unreachable!(),
-    }
-}
 fn accumulate_column(state: &mut AccumulatorState, column: &TypedColumn, row: usize) -> StreamResult<()> {
+    use crate::execution::types::AggregateError;
     let (null, missing) = masks(column);
     if !missing.is_set(row) {
         return Ok(());
@@ -1434,16 +1487,18 @@ fn accumulate_column(state: &mut AccumulatorState, column: &TypedColumn, row: us
         return Ok(());
     }
     if let AccumulatorState::Count(count) = state {
-        *count += 1;
+        *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
         return Ok(());
     }
     match (state, column) {
-        (AccumulatorState::Min(ext), TypedColumn::Int32 { data, .. }) => ext.accumulate_i32(data[row], false),
-        (AccumulatorState::Max(ext), TypedColumn::Int32 { data, .. }) => ext.accumulate_i32(data[row], true),
-        (AccumulatorState::Min(ext), TypedColumn::Float32 { data, .. }) => ext.accumulate_f32(data[row], false),
-        (AccumulatorState::Max(ext), TypedColumn::Float32 { data, .. }) => ext.accumulate_f32(data[row], true),
-        (state, TypedColumn::Int32 { data, .. }) => state.accumulate(&Value::Int(data[row]))?,
-        (state, TypedColumn::Float32 { data, .. }) => state.accumulate(&Value::Float(OrderedFloat(data[row])))?,
+        (AccumulatorState::Sum(sum), TypedColumn::Int64 { data, .. }) => sum.add_int(data[row])?,
+        (AccumulatorState::Sum(sum), TypedColumn::Float64 { data, .. }) => sum.add_f64(data[row]),
+        (AccumulatorState::Min(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], false),
+        (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], true),
+        (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], false),
+        (AccumulatorState::Max(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], true),
+        (state, TypedColumn::Int64 { data, .. }) => state.accumulate(&Value::Int(data[row]))?,
+        (state, TypedColumn::Float64 { data, .. }) => state.accumulate(&Value::Float(OrderedFloat(data[row])))?,
         (state, _) => state.accumulate(&BatchToRowAdapter::extract_value(column, row))?,
     }
     Ok(())
@@ -1468,20 +1523,18 @@ fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
 }
-/// The bits that represent a float in a key: `-0.0` as `0.0`, and every NaN as one NaN,
-/// as `OrderedFloat` equality requires.
-fn canonical_float(value: f32) -> u32 {
-    if value == 0.0 {
-        0
-    } else if value.is_nan() {
-        f32::NAN.to_bits()
+/// Canonical numeric key encoding for Float64: any float mathematically equal to an
+/// Int64 (including `-0.0` and `0.0`) encodes identically to that Int64 under tag `0`;
+/// all other floats encode under tag `1` with canonical NaN bits.
+#[inline]
+fn encode_float(value: f64, out: &mut Vec<u8>) {
+    if let Some(exact_int) = crate::common::types::f64_to_exact_i64(value) {
+        out.push(0);
+        out.extend_from_slice(&exact_int.to_le_bytes());
     } else {
-        value.to_bits()
+        out.push(1);
+        out.extend_from_slice(&crate::common::types::canonical_f64_bits(value).to_le_bytes());
     }
-}
-fn encode_float(value: f32, out: &mut Vec<u8>) {
-    out.push(1);
-    out.extend_from_slice(&canonical_float(value).to_le_bytes());
 }
 fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(3);
@@ -1505,11 +1558,11 @@ pub(crate) fn encode_column(column: &TypedColumn, row: usize, out: &mut Vec<u8>)
         return;
     }
     match column {
-        TypedColumn::Int32 { data, .. } => {
+        TypedColumn::Int64 { data, .. } => {
             out.push(0);
             out.extend_from_slice(&data[row].to_le_bytes());
         }
-        TypedColumn::Float32 { data, .. } => encode_float(data[row], out),
+        TypedColumn::Float64 { data, .. } => encode_float(data[row], out),
         TypedColumn::Boolean { data, .. } => {
             out.push(2);
             out.push(data.is_set(row) as u8);
@@ -1603,7 +1656,7 @@ fn cell_is_exact(column: &TypedColumn, row: usize) -> bool {
         return true;
     }
     match column {
-        TypedColumn::Float32 { data, .. } => float_is_exact(data[row]),
+        TypedColumn::Float64 { data, .. } => float_is_exact(data[row]),
         TypedColumn::Mixed { data, .. } => value_is_exact(&data[row]),
         // A string column's key holds the same lossy UTF-8 conversion that its values show,
         // and a date-time column holds UTC instants.
@@ -1621,8 +1674,13 @@ fn value_is_exact(value: &Value) -> bool {
         Value::HttpRequest(_) | Value::Host(_) | Value::Object(_) | Value::Array(_) => false,
     }
 }
-fn float_is_exact(value: f32) -> bool {
-    canonical_float(value) == value.to_bits()
+/// Returns `true` iff `decode_value` reproduces this exact `Value::Float` (same variant
+/// and exact bit pattern). Integral floats in the Int64 range encode under tag `0` (so
+/// they share a key with Int64) and must record `exact_keys` to preserve the `Float`
+/// first-occurrence representative; non-canonical NaNs also record `exact_keys`.
+fn float_is_exact(value: f64) -> bool {
+    crate::common::types::f64_to_exact_i64(value).is_none()
+        && crate::common::types::canonical_f64_bits(value) == value.to_bits()
 }
 
 /// Decode the next value of an encoded key, if it is of a kind whose exact values the
@@ -1632,8 +1690,8 @@ fn decode_value(bytes: &mut &[u8]) -> Option<Value> {
     let (&tag, rest) = bytes.split_first()?;
     *bytes = rest;
     Some(match tag {
-        0 => Value::Int(i32::from_le_bytes(take(bytes)?)),
-        1 => Value::Float(OrderedFloat(f32::from_bits(u32::from_le_bytes(take(bytes)?)))),
+        0 => Value::Int(i64::from_le_bytes(take(bytes)?)),
+        1 => Value::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(take(bytes)?)))),
         2 => Value::Boolean(take::<1>(bytes)?[0] != 0),
         3 => {
             let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
@@ -1659,7 +1717,7 @@ fn skip_encoded_value(bytes: &mut &[u8]) -> Option<()> {
     *bytes = rest;
     match tag {
         0 | 1 => {
-            take::<4>(bytes)?;
+            take::<8>(bytes)?;
             Some(())
         }
         2 => {
@@ -1688,9 +1746,9 @@ fn compare_encoded_value(bytes: &mut &[u8], other: &Value) -> Option<std::cmp::O
     let (&tag, rest) = bytes.split_first()?;
     *bytes = rest;
     Some(match tag {
-        0 => compare_values(&Value::Int(i32::from_le_bytes(take(bytes)?)), other),
+        0 => compare_values(&Value::Int(i64::from_le_bytes(take(bytes)?)), other),
         1 => compare_values(
-            &Value::Float(OrderedFloat(f32::from_bits(u32::from_le_bytes(take(bytes)?)))),
+            &Value::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(take(bytes)?)))),
             other,
         ),
         2 => compare_values(&Value::Boolean(take::<1>(bytes)?[0] != 0), other),
@@ -1817,8 +1875,13 @@ pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     let payload = match accumulator {
         AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => ext.estimated_payload_bytes(),
         AccumulatorState::First(value) | AccumulatorState::Last(value) => value.as_ref().map_or(0, estimate_value),
-        AccumulatorState::GroupAs(values) | AccumulatorState::PercentileDisc { values, .. } => {
+        AccumulatorState::GroupAs(values) => {
             values.capacity() * size_of::<Value>() + values.iter().map(estimate_value).sum::<usize>()
+        }
+        AccumulatorState::PercentileDisc(state) => {
+            size_of::<crate::execution::types::PercentileDiscState>()
+                + state.values.capacity() * size_of::<Value>()
+                + state.values.iter().map(estimate_value).sum::<usize>()
         }
         AccumulatorState::ApproxCountDistinct(_) => 512,
         AccumulatorState::ApproxPercentile(state) => {
@@ -1948,7 +2011,7 @@ mod tests {
         assert_eq!(result.columns.len(), 2, "should have 2 columns (status, cnt)");
 
         // Collect the results into a map for order-independent checking
-        let mut group_counts: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+        let mut group_counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         for row in 0..result.len {
             let status_val = BatchToRowAdapter::extract_value(&result.columns[0], row);
             let count_val = BatchToRowAdapter::extract_value(&result.columns[1], row);
@@ -2009,9 +2072,9 @@ mod tests {
 
     #[test]
     fn test_batch_groupby_ungrouped_fast_count_star() {
-        // Ungrouped COUNT(*) over Int32 data -- should use column-direct fast path
+        // Ungrouped COUNT(*) over Int64 data -- should use column-direct fast path
         use crate::simd::padded_vec::PaddedVec;
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 30, 40]),
             null: Bitmap::all_set(4),
             missing: Bitmap::all_set(4),
@@ -2024,7 +2087,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let count_agg = NamedAggregate::new(
@@ -2055,7 +2118,7 @@ mod tests {
         use crate::execution::types::SumAggregate;
         use crate::simd::padded_vec::PaddedVec;
 
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 30, 40]),
             null: Bitmap::all_set(4),
             missing: Bitmap::all_set(4),
@@ -2068,7 +2131,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let sum_agg = NamedAggregate::new(
@@ -2099,7 +2162,7 @@ mod tests {
         let result = op.next_batch().unwrap().unwrap();
         assert_eq!(result.len, 1);
         let sum_val = BatchToRowAdapter::extract_value(&result.columns[0], 0);
-        assert_eq!(sum_val, Value::Float(OrderedFloat(100.0f32)));
+        assert_eq!(sum_val, Value::Int(100));
     }
 
     #[test]
@@ -2107,7 +2170,7 @@ mod tests {
         use crate::simd::padded_vec::PaddedVec;
 
         // 4 rows, but only 2 active
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 30, 40]),
             null: Bitmap::all_set(4),
             missing: Bitmap::all_set(4),
@@ -2123,7 +2186,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let count_agg = NamedAggregate::new(
@@ -2176,8 +2239,8 @@ mod tests {
                 .map(|column| ColumnBatch {
                     len: match &column {
                         TypedColumn::Mixed { data, .. } => data.len(),
-                        TypedColumn::Int32 { data, .. } => data.len(),
-                        TypedColumn::Float32 { data, .. } => data.len(),
+                        TypedColumn::Int64 { data, .. } => data.len(),
+                        TypedColumn::Float64 { data, .. } => data.len(),
                         _ => unreachable!(),
                     },
                     names: vec!["x".into()],
@@ -2225,7 +2288,7 @@ mod tests {
     fn test_batch_groupby_typed_mixed_keys_are_identical() {
         use crate::simd::padded_vec::PaddedVec;
         let child = batches(vec![
-            TypedColumn::Int32 {
+            TypedColumn::Int64 {
                 data: PaddedVec::from_vec(vec![1, 2]),
                 null: Bitmap::all_set(2),
                 missing: Bitmap::all_set(2),
@@ -2264,7 +2327,7 @@ mod tests {
             actual,
             vec![
                 Value::Int(2),
-                Value::Float(OrderedFloat(3.0)),
+                Value::Int(3),
                 Value::Float(OrderedFloat(1.5)),
                 Value::Int(1),
                 Value::Int(2)
@@ -2290,8 +2353,8 @@ mod tests {
         selected.set(0);
         let child = OneBatch {
             batch: Some(ColumnBatch {
-                columns: vec![TypedColumn::Float32 {
-                    data: PaddedVec::from_vec(vec![2.0, f32::NAN, f32::INFINITY]),
+                columns: vec![TypedColumn::Float64 {
+                    data: PaddedVec::from_vec(vec![2.0, f64::NAN, f64::INFINITY]),
                     null: Bitmap::all_set(3),
                     missing: Bitmap::all_set(3),
                 }],
@@ -2301,7 +2364,7 @@ mod tests {
             }),
             schema: BatchSchema {
                 names: vec!["x".into()],
-                types: vec![ColumnType::Float32],
+                types: vec![ColumnType::Float64],
             },
         };
         let result = operator(Box::new(child), false, &["sum", "avg"])
@@ -2318,14 +2381,14 @@ mod tests {
     #[test]
     fn test_batch_groupby_partial_sum_keeps_precision_and_encounter_order() {
         let mut first = operator(
-            batches(vec![mixed(vec![Value::Int(16_777_216), Value::Int(1)])]),
+            batches(vec![mixed(vec![Value::Int(i64::MAX), Value::Int(1)])]),
             false,
             &["sum", "avg", "count", "star"],
         )
         .consume_partial()
         .unwrap();
         let second = operator(
-            batches(vec![mixed(vec![Value::Int(-16_777_216)])]),
+            batches(vec![mixed(vec![Value::Int(-i64::MAX)])]),
             false,
             &["sum", "avg", "count", "star"],
         )
@@ -2333,14 +2396,7 @@ mod tests {
         .unwrap();
         first.merge(second).unwrap();
         let (result, _) = first.finish().unwrap();
-        assert_eq!(
-            BatchToRowAdapter::extract_value(&result.columns[0], 0),
-            Value::Float(OrderedFloat(1.0))
-        );
-        assert_eq!(
-            BatchToRowAdapter::extract_value(&result.columns[1], 0),
-            Value::Float(OrderedFloat(1.0 / 3.0))
-        );
+        assert_eq!(BatchToRowAdapter::extract_value(&result.columns[0], 0), Value::Int(1));
         assert_eq!(BatchToRowAdapter::extract_value(&result.columns[2], 0), Value::Int(3));
         assert_eq!(BatchToRowAdapter::extract_value(&result.columns[3], 0), Value::Int(3));
         let mut first = operator(
@@ -2443,8 +2499,8 @@ mod tests {
             Value::Missing,
             Value::Float(OrderedFloat(0.0)),
             Value::Float(OrderedFloat(-0.0)),
-            Value::Float(OrderedFloat(f32::NAN)),
-            Value::Float(OrderedFloat(f32::from_bits(0x7fc00001))),
+            Value::Float(OrderedFloat(f64::NAN)),
+            Value::Float(OrderedFloat(f64::from_bits(0x7ff8_0000_0000_0001))),
             Value::DateTime(instant),
             Value::DateTime(later_offset),
             Value::Array(vec![Value::String("ab".into()), Value::String("c".into())]),
@@ -2539,10 +2595,7 @@ mod tests {
         let result = op.next_batch().unwrap().unwrap();
         assert_eq!(result.len, 1);
         assert_eq!(BatchToRowAdapter::extract_value(&result.columns[0], 0), Value::Int(7));
-        assert_eq!(
-            BatchToRowAdapter::extract_value(&result.columns[1], 0),
-            Value::Float(OrderedFloat(14.0))
-        );
+        assert_eq!(BatchToRowAdapter::extract_value(&result.columns[1], 0), Value::Int(14));
 
         let mut scope = Variables::new();
         scope.insert("x".into(), Value::Int(5));
@@ -2566,10 +2619,7 @@ mod tests {
             Arc::new(FunctionRegistry::new()),
         );
         let result = op.next_batch().unwrap().unwrap();
-        assert_eq!(
-            BatchToRowAdapter::extract_value(&result.columns[0], 0),
-            Value::Float(OrderedFloat(15.0))
-        );
+        assert_eq!(BatchToRowAdapter::extract_value(&result.columns[0], 0), Value::Int(15));
     }
     #[test]
     fn test_batch_groupby_group_as_growth_is_budgeted_and_released() {
@@ -2596,7 +2646,7 @@ mod tests {
     }
     #[test]
     fn test_batch_groupby_hashes_each_row_once_and_merges_with_stored_hashes() {
-        let ints = |range: std::ops::Range<i32>| batches(vec![mixed(range.map(Value::Int).collect())]);
+        let ints = |range: std::ops::Range<i64>| batches(vec![mixed(range.map(Value::Int).collect())]);
         let before = key_hashes();
         let mut first = operator(ints(0..1000), true, &["star"]).consume_partial().unwrap();
         let second = operator(ints(500..2000), true, &["star"]).consume_partial().unwrap();
@@ -2626,13 +2676,13 @@ mod tests {
             .fixed_offset();
         let mut values = key_pool();
         values.extend([
-            Value::Int(i32::MIN),
-            Value::Int(i32::MAX),
-            Value::Float(OrderedFloat(f32::INFINITY)),
-            Value::Float(OrderedFloat(f32::NEG_INFINITY)),
-            Value::Float(OrderedFloat(f32::from_bits(1))),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MAX),
+            Value::Float(OrderedFloat(f64::INFINITY)),
+            Value::Float(OrderedFloat(f64::NEG_INFINITY)),
+            Value::Float(OrderedFloat(f64::from_bits(1))),
             Value::Float(OrderedFloat(-1.5)),
-            Value::Float(OrderedFloat(f32::from_bits(0xffc0_0000))),
+            Value::Float(OrderedFloat(f64::from_bits(0xfff8_0000_0000_0000))),
             Value::Boolean(false),
             Value::String("".into()),
             Value::String("ünïcødé ✓".into()),
@@ -2687,35 +2737,35 @@ mod tests {
                     Value::Int(1),
                     Value::Int(2),
                     Value::Int(2),
-                    Value::Float(OrderedFloat(2.0)),
+                    Value::Int(2),
                     Value::Float(OrderedFloat(1.0)),
                 ],
                 vec![
                     Value::String("a".into()),
                     Value::Int(1),
                     Value::Int(1),
-                    Value::Float(OrderedFloat(1.0)),
+                    Value::Int(1),
                     Value::Float(OrderedFloat(1.0)),
                 ],
                 vec![
                     Value::Float(OrderedFloat(1.5)),
                     Value::Int(1),
                     Value::Int(1),
-                    Value::Float(OrderedFloat(1.0)),
+                    Value::Int(1),
                     Value::Float(OrderedFloat(1.0)),
                 ],
                 vec![
                     Value::Float(OrderedFloat(-0.0)),
                     Value::Int(2),
                     Value::Int(2),
-                    Value::Float(OrderedFloat(2.0)),
+                    Value::Int(2),
                     Value::Float(OrderedFloat(1.0)),
                 ],
                 vec![
                     Value::Array(vec![Value::Int(1)]),
                     Value::Int(1),
                     Value::Int(1),
-                    Value::Float(OrderedFloat(1.0)),
+                    Value::Int(1),
                     Value::Float(OrderedFloat(1.0)),
                 ],
             ],
@@ -2725,8 +2775,8 @@ mod tests {
     #[test]
     fn test_batch_groupby_typed_column_keys_keep_first_row_values() {
         use crate::simd::padded_vec::PaddedVec;
-        let floats = [-0.0, 0.0, f32::from_bits(0x7fc0_0001), f32::NAN, 2.5];
-        let float_column = TypedColumn::Float32 {
+        let floats = [-0.0, 0.0, f64::from_bits(0x7ff8_0000_0000_0001), f64::NAN, 2.5];
+        let float_column = TypedColumn::Float64 {
             data: PaddedVec::from_vec(floats.to_vec()),
             null: Bitmap::all_set(floats.len()),
             missing: Bitmap::all_set(floats.len()),
@@ -2752,7 +2802,7 @@ mod tests {
         };
         for column in [float_column, utf8_column, time_column] {
             let len = match &column {
-                TypedColumn::Float32 { .. } => floats.len(),
+                TypedColumn::Float64 { .. } => floats.len(),
                 TypedColumn::Utf8 { .. } => bytes.len(),
                 _ => micros.len(),
             };
@@ -2785,18 +2835,24 @@ mod tests {
         }
     }
     #[test]
-    fn test_batch_groupby_partial_count_stays_i64_until_finish() {
+    fn test_batch_groupby_partial_count_stays_u64_until_finish() {
         let mut first =
-            PartialAggregateState::count_star(i32::MAX as i64, "n".into(), MemoryTracker::default()).unwrap();
+            PartialAggregateState::count_star(i64::MAX as i128, "n".into(), MemoryTracker::default()).unwrap();
         first
             .merge(PartialAggregateState::count_star(2, "n".into(), MemoryTracker::default()).unwrap())
             .unwrap();
-        assert!(matches!(first.accumulators[0], AccumulatorState::CountStar(value) if value == i32::MAX as i64 + 2));
+        assert!(matches!(first.accumulators[0], AccumulatorState::CountStar(value) if value == (i64::MAX as u64) + 2));
+        assert!(matches!(
+            first.finish(),
+            Err(StreamError::Aggregate(
+                crate::execution::types::AggregateError::CardinalityOverflow
+            ))
+        ));
     }
     #[test]
     fn test_batch_groupby_high_cardinality_partial_merge_matches_value_keys() {
         let memory = MemoryTracker::new(Some(32 * 1024 * 1024));
-        let mut expected = std::collections::HashMap::<Value, i32>::new();
+        let mut expected = std::collections::HashMap::<Value, i64>::new();
         let mut merged: Option<PartialAggregateState> = None;
         for worker in 0..4 {
             let values: Vec<_> = (0..4096)
@@ -2806,7 +2862,7 @@ mod tests {
                         0 => Value::Null,
                         1 => Value::Missing,
                         2 => Value::String(format!("long dictionary-equivalent group {}", index % 300).into()),
-                        3 => Value::Float(OrderedFloat((index % 2000) as f32)),
+                        3 => Value::Float(OrderedFloat((index % 2000) as f64)),
                         _ => Value::Int(index % 5000),
                     }
                 })
@@ -2844,7 +2900,7 @@ mod tests {
         use crate::simd::padded_vec::PaddedVec;
         for column in [
             mixed(vec![Value::Float(OrderedFloat(-0.0))]),
-            TypedColumn::Float32 {
+            TypedColumn::Float64 {
                 data: PaddedVec::from_vec(vec![-0.0]),
                 null: Bitmap::all_set(1),
                 missing: Bitmap::all_set(1),
@@ -2862,7 +2918,7 @@ mod tests {
             let Value::Float(value) = BatchToRowAdapter::extract_value(&result.columns[0], 0) else {
                 panic!("expected float");
             };
-            assert_eq!(value.0.to_bits(), (-0.0f32).to_bits());
+            assert_eq!(value.0.to_bits(), (-0.0f64).to_bits());
         }
     }
     #[test]
@@ -2971,15 +3027,20 @@ mod tests {
 
     /// Sequential grouping written independently of the operator: groups in order of first
     /// occurrence under `Value` equality, each showing its first row's key value, with COUNT(v),
-    /// COUNT(*), SUM(v) and AVG(v) accumulated in f64 and rounded to f32 at the end.
+    /// COUNT(*), exact integer / f64 SUM(v), and f64 AVG(v).
     fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec<Vec<Value>> {
+        enum ModelSum {
+            Empty,
+            Int(i128),
+            Float(f64),
+        }
         struct Group {
             key: Value,
-            count: i32,
-            rows: i32,
-            sum: Option<f64>,
+            count: i64,
+            rows: i64,
+            sum: ModelSum,
             total: f64,
-            numbers: i32,
+            numbers: i64,
         }
         let mut groups: Vec<Group> = Vec::new();
         for (key, value) in rows {
@@ -2990,7 +3051,7 @@ mod tests {
                         key: key.clone(),
                         count: 0,
                         rows: 0,
-                        sum: None,
+                        sum: ModelSum::Empty,
                         total: 0.0,
                         numbers: 0,
                     });
@@ -3002,15 +3063,26 @@ mod tests {
             if !matches!(value, Value::Null | Value::Missing) {
                 group.count += 1;
             }
-            let number = match value {
-                Value::Int(value) => Some(*value as f64),
-                Value::Float(value) => Some(value.0 as f64),
-                _ => None,
-            };
-            if let Some(number) = number {
-                group.sum = Some(group.sum.map_or(number, |sum| sum + number));
-                group.total += number;
-                group.numbers += 1;
+            match value {
+                Value::Int(v) => {
+                    group.sum = match group.sum {
+                        ModelSum::Empty => ModelSum::Int(*v as i128),
+                        ModelSum::Int(s) => ModelSum::Int(s + *v as i128),
+                        ModelSum::Float(s) => ModelSum::Float(s + *v as f64),
+                    };
+                    group.total += *v as f64;
+                    group.numbers += 1;
+                }
+                Value::Float(v) => {
+                    group.sum = match group.sum {
+                        ModelSum::Empty => ModelSum::Float(v.0),
+                        ModelSum::Int(s) => ModelSum::Float(s as f64 + v.0),
+                        ModelSum::Float(s) => ModelSum::Float(s + v.0),
+                    };
+                    group.total += v.0;
+                    group.numbers += 1;
+                }
+                _ => {}
             }
         }
         groups
@@ -3020,15 +3092,15 @@ mod tests {
                 if with_aggregates {
                     row.push(Value::Int(group.count));
                     row.push(Value::Int(group.rows));
-                    row.push(
-                        group
-                            .sum
-                            .map_or(Value::Null, |sum| Value::Float(OrderedFloat(sum as f32))),
-                    );
+                    row.push(match group.sum {
+                        ModelSum::Empty => Value::Null,
+                        ModelSum::Int(s) => Value::Int(i64::try_from(s).unwrap()),
+                        ModelSum::Float(s) => Value::Float(OrderedFloat(s)),
+                    });
                     row.push(if group.numbers == 0 {
                         Value::Null
                     } else {
-                        Value::Float(OrderedFloat((group.total / group.numbers as f64) as f32))
+                        Value::Float(OrderedFloat(group.total / group.numbers as f64))
                     });
                 }
                 row
@@ -3036,11 +3108,13 @@ mod tests {
             .collect()
     }
 
-    /// Equal values that are also represented alike: the same float bits (`-0.0`, NaN payloads)
-    /// and the same date-time offsets, recursively.
+    /// Equal values that are also represented alike: same variant (`Int` vs `Float`),
+    /// the same float bits (`-0.0`, NaN payloads), and the same date-time offsets, recursively.
     fn same_representation(left: &Value, right: &Value) -> bool {
         match (left, right) {
+            (Value::Int(l), Value::Int(r)) => l == r,
             (Value::Float(left), Value::Float(right)) => left.0.to_bits() == right.0.to_bits(),
+            (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
             (Value::DateTime(left), Value::DateTime(right)) => left == right && left.offset() == right.offset(),
             (Value::Array(left), Value::Array(right)) => {
                 left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_representation(l, r))
@@ -3090,8 +3164,8 @@ mod tests {
             Value::Float(OrderedFloat(1.0)),
             Value::Float(OrderedFloat(0.0)),
             Value::Float(OrderedFloat(-0.0)),
-            Value::Float(OrderedFloat(f32::NAN)),
-            Value::Float(OrderedFloat(f32::from_bits(0x7fc0_0001))),
+            Value::Float(OrderedFloat(f64::NAN)),
+            Value::Float(OrderedFloat(f64::from_bits(0x7ff8_0000_0000_0001))),
             Value::Boolean(true),
             Value::String("a".into()),
             Value::String("a string too long to be stored inline".into()),
@@ -3256,7 +3330,7 @@ mod tests {
         assert_eq!(
             rows_of(&batches),
             vec![vec![
-                Value::Float(OrderedFloat(1.0)),
+                Value::Int(1),
                 Value::Float(OrderedFloat(1.0 / 3.0)),
                 Value::Int(3),
                 Value::Int(3)
@@ -3277,7 +3351,7 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
-            states[1].accumulators[3 * 4 + 1] = AccumulatorState::CountStar(i32::MAX as i64);
+            states[1].accumulators[3 * 4 + 1] = AccumulatorState::CountStar(i64::MAX as u64);
             states
         };
         let serial = PartialAggregateState::finish_merged(states(&MemoryTracker::default()), 1, 0)
@@ -3308,7 +3382,7 @@ mod tests {
     fn test_batch_groupby_output_keys_are_the_first_rows_values() {
         let instant = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").unwrap();
         let shifted = chrono::DateTime::parse_from_rfc3339("2024-01-01T02:00:00+02:00").unwrap();
-        let payload = Value::Float(OrderedFloat(f32::from_bits(0x7fc0_0001)));
+        let payload = Value::Float(OrderedFloat(f64::from_bits(0x7ff8_0000_0000_0001)));
         let one = Value::Int(1);
         let rows =
             |keys: &[Value]| -> Vec<(Value, Value)> { keys.iter().map(|key| (key.clone(), one.clone())).collect() };
@@ -3321,7 +3395,7 @@ mod tests {
             Value::Float(OrderedFloat(0.0)),
             payload.clone(),
             Value::DateTime(instant),
-            Value::Float(OrderedFloat(f32::NAN)),
+            Value::Float(OrderedFloat(f64::NAN)),
         ]);
         let expected = vec![
             vec![Value::Float(OrderedFloat(-0.0))],
@@ -3346,7 +3420,7 @@ mod tests {
             .unwrap();
         let expected = vec![
             vec![Value::Float(OrderedFloat(0.0))],
-            vec![Value::Float(OrderedFloat(f32::from_bits(0x7fc0_0001)))],
+            vec![Value::Float(OrderedFloat(f64::from_bits(0x7ff8_0000_0000_0001)))],
             vec![Value::DateTime(instant)],
         ];
         assert_rows(Some(&merged.finish().unwrap().0), &expected, "merged, new groups");
@@ -3452,7 +3526,7 @@ mod tests {
                 v.push(if idx % 9 == 0 {
                     Value::Null
                 } else {
-                    Value::Int((idx % 7) as i32)
+                    Value::Int((idx % 7) as i64)
                 });
                 m.push(m_pool[(idx * 7 + chunk_idx) % m_pool.len()].clone());
             }

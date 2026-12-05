@@ -1,6 +1,6 @@
 //! Type functions: `typeof` and `try_cast`.
 
-use crate::common::types::Value;
+use crate::common::types::{Value, f64_trunc_to_checked_i64};
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use ordered_float::OrderedFloat;
@@ -35,8 +35,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (value, Value::String(target_type)) => match target_type.to_ascii_lowercase().as_str() {
                 "integer" | "int" => match value {
                     Value::Int(_) => Ok(value.clone()),
-                    Value::Float(f) => Ok(Value::Int(f.into_inner() as i32)),
-                    Value::String(s) => match s.parse::<i32>() {
+                    Value::Float(f) => Ok(f64_trunc_to_checked_i64(f.into_inner())
+                        .map(Value::Int)
+                        .unwrap_or(Value::Null)),
+                    Value::String(s) => match s.parse::<i64>() {
                         Ok(n) => Ok(Value::Int(n)),
                         Err(_) => Ok(Value::Null),
                     },
@@ -45,10 +47,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 },
                 "float" | "double" | "real" => match value {
                     Value::Float(_) => Ok(value.clone()),
-                    Value::Int(i) => Ok(Value::Float(OrderedFloat(*i as f32))),
-                    Value::String(s) => match s.parse::<f32>() {
-                        Ok(f) => Ok(Value::Float(OrderedFloat(f))),
-                        Err(_) => Ok(Value::Null),
+                    Value::Int(i) => Ok(Value::Float(OrderedFloat(*i as f64))),
+                    Value::String(s) => match s.parse::<f64>() {
+                        Ok(f) if f.is_finite() => Ok(Value::Float(OrderedFloat(f))),
+                        _ => Ok(Value::Null),
                     },
                     Value::Boolean(b) => Ok(Value::Float(OrderedFloat(if *b { 1.0 } else { 0.0 }))),
                     _ => Ok(Value::Null),
@@ -87,16 +89,16 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     return Err(ExpressionError::InvalidArguments);
                 }
                 let mut result = String::new();
-                let mut num = (*n).abs();
-                let radix = *radix as u32;
+                let mut num = n.unsigned_abs();
+                let radix = *radix as u64;
                 if num == 0 {
                     return Ok(Value::String("0".into()));
                 }
                 while num > 0 {
-                    let digit = (num as u32 % radix) as u8;
+                    let digit = (num % radix) as u8;
                     let c = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
                     result.push(c as char);
-                    num = (num as u32 / radix) as i32;
+                    num /= radix;
                 }
                 if *n < 0 {
                     result.push('-');
@@ -117,7 +119,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 if *radix < 2 || *radix > 36 {
                     return Err(ExpressionError::InvalidArguments);
                 }
-                match i32::from_str_radix(s, *radix as u32) {
+                match i64::from_str_radix(s, *radix as u32) {
                     Ok(n) => Ok(Value::Int(n)),
                     Err(_) => Err(ExpressionError::InvalidArguments),
                 }
@@ -132,12 +134,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(2),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(n), Value::Int(places)) => Ok(Value::String(
-                format!("{:.prec$}", *n as f64, prec = *places as usize).into(),
-            )),
-            (Value::Float(f), Value::Int(places)) => Ok(Value::String(
-                format!("{:.prec$}", f.into_inner() as f64, prec = *places as usize).into(),
-            )),
+            (Value::Int(n), Value::Int(places)) => {
+                let prec = usize::try_from(*places).map_err(|_| ExpressionError::InvalidArguments)?;
+                Ok(Value::String(format!("{:.prec$}", *n as f64, prec = prec).into()))
+            }
+            (Value::Float(f), Value::Int(places)) => {
+                let prec = usize::try_from(*places).map_err(|_| ExpressionError::InvalidArguments)?;
+                Ok(Value::String(format!("{:.prec$}", f.into_inner(), prec = prec).into()))
+            }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -256,7 +260,7 @@ mod tests {
         assert_eq!(
             r.call(
                 "format_number",
-                &[Value::Float(OrderedFloat(std::f32::consts::PI)), Value::Int(2)],
+                &[Value::Float(OrderedFloat(std::f64::consts::PI)), Value::Int(2)],
             ),
             Ok(Value::String("3.14".into()))
         );

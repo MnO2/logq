@@ -10,8 +10,8 @@ use ordered_float::OrderedFloat;
 
 enum ColumnData {
     Empty,
-    Int(Vec<i32>),
-    Float(Vec<f32>),
+    Int(Vec<i64>),
+    Float(Vec<f64>),
     Boolean(Bitmap),
     Utf8 { data: Vec<u8>, offsets: Vec<u32> },
     Mixed(Vec<Value>),
@@ -66,7 +66,7 @@ impl JsonColumnBuilder {
         self.missing.set(row);
     }
 
-    pub(crate) fn put_int(&mut self, value: i32) {
+    pub(crate) fn put_int(&mut self, value: i64) {
         if matches!(self.data, ColumnData::Empty) {
             let mut data = Vec::with_capacity(BATCH_SIZE + 8);
             data.resize(self.len, 0);
@@ -80,7 +80,7 @@ impl JsonColumnBuilder {
         }
     }
 
-    pub(crate) fn put_float(&mut self, value: f32) {
+    pub(crate) fn put_float(&mut self, value: f64) {
         if matches!(self.data, ColumnData::Empty) {
             let mut data = Vec::with_capacity(BATCH_SIZE + 8);
             data.resize(self.len, 0.0);
@@ -181,12 +181,12 @@ impl JsonColumnBuilder {
                 null,
                 missing,
             },
-            ColumnData::Int(data) => TypedColumn::Int32 {
+            ColumnData::Int(data) => TypedColumn::Int64 {
                 data: PaddedVec::from_vec(data),
                 null,
                 missing,
             },
-            ColumnData::Float(data) => TypedColumn::Float32 {
+            ColumnData::Float(data) => TypedColumn::Float64 {
                 data: PaddedVec::from_vec(data),
                 null,
                 missing,
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(offsets.len(), 101);
         let string_pointer = data.as_ptr();
         let mut columns = columns.into_iter();
-        let TypedColumn::Int32 { data, .. } = columns.next().unwrap().finish(false) else {
+        let TypedColumn::Int64 { data, .. } = columns.next().unwrap().finish(false) else {
             panic!()
         };
         assert_eq!(

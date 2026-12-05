@@ -515,6 +515,41 @@ pipeline returns before reading the input). -/
 def runQuery (rows : List Row) (q : Query) : Except EvalError Result :=
   if q.limit == some 0 then .ok ⟨q.columns, []⟩ else runQueryRows rows q
 
+/-- Chunked parallel aggregation matching `ParallelAggregateStream`: build one partial group
+state per shard in task order, merge partial states in task order with `Group.merge`, then
+finalize. For every aggregate except IEEE-754 float `SUM`/`AVG`, `Group.groupAcc_chunks` proves
+this equals `aggregate` bit-for-bit; for float `SUM`/`AVG`, it models the exact task-order
+partial-sum merge of the given shard layout. -/
+def aggregateChunked (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
+    (chunks : List (List Row)) : Except EvalError (List (List Value)) := do
+  let kinds := aggs.map (·.2.kind)
+  let init : List (Group Float) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
+  let states ← chunks.mapM fun chunk =>
+    chunk.foldlM (init := init) fun gs r => do
+      if !(← passesWhere r w) then return gs
+      let kvals := keys.map r.get
+      let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
+      Group.insertRow f64Ops kinds gs (kvals, args)
+  let merged := match states with
+    | [] => init
+    | s :: rest => rest.foldl (Group.mergeGroups f64Ops) s
+  merged.mapM fun g => do
+    let vals ← g.accs.mapM finalize
+    return g.rep ++ vals
+
+/-- Run a query over an explicit shard partition (used by `logq-model` to check the parallel
+multi-shard pipeline bit-for-bit even on non-associative IEEE-754 float `SUM`/`AVG`). -/
+def runQueryChunked (chunks : List (List Row)) (q : Query) : Except EvalError Result :=
+  if q.limit == some 0 then .ok ⟨q.columns, []⟩
+  else match q with
+  | .scan .. => runQueryRows chunks.flatten q
+  | .agg keys aggs w order lim => do
+    let cols := keys ++ aggs.map (·.1)
+    let out ← aggregateChunked keys aggs w chunks
+    let out := if order.isEmpty then out else orderRows cols order out
+    return ⟨cols, applyLimit lim out⟩
+
 /-- `LIMIT 0` never fails and returns no rows, whatever the input. -/
 theorem runQuery_limit_zero (rows : List Row) (q : Query) (h : q.limit = some 0) :
     runQuery rows q = .ok ⟨q.columns, []⟩ := by

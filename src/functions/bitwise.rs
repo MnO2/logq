@@ -1,4 +1,4 @@
-//! Bitwise functions on Int32; shift widths must be between 0 and 31.
+//! Bitwise functions on Int64; shift widths must be between 0 and 63.
 
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
@@ -55,35 +55,39 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::Int(a) => Ok(Value::Int(a.count_ones() as i32)),
+            Value::Int(a) => Ok(Value::Int(i64::from(a.count_ones()))),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
 
-    // bitwise_shift_left(a, bits) → a << bits
+    // bitwise_shift_left(a, bits) → a << bits (shift count in 0..64, two's-complement bit shift)
     registry.register(FunctionDef {
         name: "bitwise_shift_left".to_string(),
         arity: Arity::Exact(2),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => a
-                .checked_shl(*b as u32)
-                .map(Value::Int)
-                .ok_or(ExpressionError::InvalidArguments),
+            (Value::Int(a), Value::Int(b)) => {
+                if !(0..64).contains(b) {
+                    return Err(ExpressionError::InvalidArguments);
+                }
+                Ok(Value::Int(a.wrapping_shl(*b as u32)))
+            }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
 
-    // bitwise_shift_right(a, bits) → a >> bits (arithmetic shift)
+    // bitwise_shift_right(a, bits) → a >> bits (arithmetic shift, count in 0..64)
     registry.register(FunctionDef {
         name: "bitwise_shift_right".to_string(),
         arity: Arity::Exact(2),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => a
-                .checked_shr(*b as u32)
-                .map(Value::Int)
-                .ok_or(ExpressionError::InvalidArguments),
+            (Value::Int(a), Value::Int(b)) => {
+                if !(0..64).contains(b) {
+                    return Err(ExpressionError::InvalidArguments);
+                }
+                Ok(Value::Int(a >> (*b as u32)))
+            }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;

@@ -722,7 +722,6 @@ mod tests {
     fn test_streaming_groupby_with_sum_aggregate() {
         use crate::execution::types::{Expression, SumAggregate};
         use crate::syntax::ast::{PathExpr, PathSegment};
-        use ordered_float::OrderedFloat;
 
         let registry = Arc::new(crate::functions::register_all().unwrap());
         let variables = LinkedHashMap::new();
@@ -789,10 +788,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         // Bucket 10:00: count=2, sum=300
         assert_eq!(rows[0].1, Value::Int(2));
-        assert_eq!(rows[0].2, Value::Float(OrderedFloat(300.0f32)));
+        assert_eq!(rows[0].2, Value::Int(300));
         // Bucket 10:05: count=2, sum=700
         assert_eq!(rows[1].1, Value::Int(2));
-        assert_eq!(rows[1].2, Value::Float(OrderedFloat(700.0f32)));
+        assert_eq!(rows[1].2, Value::Int(700));
     }
 
     #[test]

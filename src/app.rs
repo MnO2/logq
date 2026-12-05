@@ -369,12 +369,15 @@ fn plan_query(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn value_to_json(value: common::types::Value) -> serde_json::Value {
     use common::types::Value;
     match value {
         Value::Boolean(value) => value.into(),
         Value::DateTime(value) => value.to_string().into(),
-        Value::Float(value) => serde_json::from_str(&value.into_inner().to_string()).unwrap_or(serde_json::Value::Null),
+        Value::Float(value) => serde_json::Number::from_f64(value.into_inner())
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
         Value::Host(value) => value.to_string().into(),
         Value::HttpRequest(value) => value.to_string().into(),
         Value::Int(value) => value.into(),
@@ -400,8 +403,15 @@ impl serde::Serialize for JsonValue<'_> {
         use serde::ser::{SerializeMap, SerializeSeq};
         match self.0 {
             Value::Boolean(value) => serializer.serialize_bool(*value),
-            Value::Int(value) => serializer.serialize_i32(*value),
-            Value::Float(value) => value_to_json(Value::Float(*value)).serialize(serializer),
+            Value::Int(value) => serializer.serialize_i64(*value),
+            Value::Float(value) => {
+                let f = value.into_inner();
+                if f.is_finite() {
+                    serializer.serialize_f64(f)
+                } else {
+                    serializer.serialize_none()
+                }
+            }
             Value::Null | Value::Missing => serializer.serialize_none(),
             Value::String(value) => serializer.serialize_str(value),
             Value::DateTime(value) => serializer.collect_str(value),
@@ -772,8 +782,8 @@ mod tests {
         missing.unset(2);
         let masks = || (null.clone(), missing.clone());
         let (null, missing) = masks();
-        let integer = TypedColumn::Int32 {
-            data: PaddedVec::from_vec(vec![i32::MIN, 0, 0, i32::MAX]),
+        let integer = TypedColumn::Int64 {
+            data: PaddedVec::from_vec(vec![i64::MIN, 0, 0, i64::MAX]),
             null,
             missing,
         };
@@ -833,13 +843,13 @@ mod tests {
             0.0,
             -0.0,
             1.2,
-            f32::MAX,
-            f32::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN_POSITIVE,
             1e-12,
-            f32::NAN,
-            f32::INFINITY,
+            f64::NAN,
+            f64::INFINITY,
         ] {
-            batch.columns.push(TypedColumn::Float32 {
+            batch.columns.push(TypedColumn::Float64 {
                 data: PaddedVec::from_vec(vec![number; 4]),
                 null: valid(),
                 missing: valid(),
@@ -885,7 +895,7 @@ mod tests {
                         len: 0,
                     },
                     ColumnBatch {
-                        columns: vec![TypedColumn::Int32 {
+                        columns: vec![TypedColumn::Int64 {
                             data: PaddedVec::from_vec(vec![1, 2, 3]),
                             null: Bitmap::all_set(3),
                             missing: Bitmap::all_set(3),
@@ -1009,14 +1019,14 @@ mod tests {
         use crate::execution::stream::Record;
         use ordered_float::OrderedFloat;
         for number in [
-            0.0_f32,
+            0.0_f64,
             -0.0,
             1.2,
-            f32::MAX,
-            f32::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN_POSITIVE,
             1e-12,
-            f32::NAN,
-            f32::INFINITY,
+            f64::NAN,
+            f64::INFINITY,
         ] {
             let mut object = Variables::new();
             object.insert("escaped \" ☃".into(), Value::String("line\nback\\slash".into()));

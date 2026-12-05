@@ -172,13 +172,13 @@ impl BatchScanOperator {
     /// Count framed nonblank UTF-8 lines without tokenization or a line arena.
     /// Complete lines are inspected in the reader's buffer; only lines split
     /// across buffers need temporary storage.
-    fn count_unfiltered_rows(&mut self) -> StreamResult<i64> {
+    fn count_unfiltered_rows(&mut self) -> StreamResult<i128> {
         fn nonblank(line: &[u8]) -> StreamResult<bool> {
             let text = std::str::from_utf8(line).map_err(|_| StreamError::Reader)?;
             Ok(!text.trim_end().is_empty())
         }
 
-        let mut count = 0;
+        let mut count: i128 = 0;
         let mut partial = Vec::new();
         loop {
             let input = self.reader.fill_buf().map_err(|_| StreamError::Reader)?;
@@ -197,21 +197,21 @@ impl BatchScanOperator {
                     partial.clear();
                     present
                 };
-                count += i64::from(present);
+                count += i128::from(present);
                 start = end + 1;
             }
             partial.extend_from_slice(&input[start..]);
             self.reader.consume(consumed);
         }
         if !partial.is_empty() {
-            count += i64::from(nonblank(&partial)?);
+            count += i128::from(nonblank(&partial)?);
         }
         Ok(count)
     }
 
-    /// Consume COUNT(*) into mergeable i64 state without narrowing it into
-    /// the public Int32 output representation at each parallel worker.
-    pub(crate) fn consume_count(&mut self) -> StreamResult<i64> {
+    /// Consume COUNT(*) into mergeable i128 state without narrowing it into
+    /// the public Int64 output representation at each parallel worker.
+    pub(crate) fn consume_count(&mut self) -> StreamResult<i128> {
         if self.done {
             return Ok(0);
         }
@@ -220,7 +220,7 @@ impl BatchScanOperator {
             self.done = true;
             self.count_unfiltered_rows()?
         } else {
-            let mut count: i64 = 0;
+            let mut count: i128 = 0;
             while !self.done {
                 self.read_lines()?;
                 if self.arena.len() == 0 {
@@ -250,7 +250,7 @@ impl BatchScanOperator {
                 let (formula, variables, registry) = self.pushed_predicate.as_ref().unwrap();
                 count += evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry)
                     .map_err(|failure| failure.error)?
-                    .count_ones() as i64;
+                    .count_ones() as i128;
             }
             count
         };
@@ -267,13 +267,13 @@ impl BatchScanOperator {
         self.count_batch(count)
     }
 
-    fn count_batch(&self, count: i64) -> StreamResult<Option<ColumnBatch>> {
+    fn count_batch(&self, count: i128) -> StreamResult<Option<ColumnBatch>> {
         let crate::common::types::Value::Int(count) = crate::execution::types::cardinality_value(count)? else {
-            unreachable!("checked cardinalities are Int32 values");
+            unreachable!("checked cardinalities are Int64 values");
         };
-        let mut builder = PaddedVecBuilder::<i32>::with_capacity(1);
+        let mut builder = PaddedVecBuilder::<i64>::with_capacity(1);
         builder.push(count);
-        let column = TypedColumn::Int32 {
+        let column = TypedColumn::Int64 {
             data: builder.seal(),
             null: Bitmap::all_set(1),
             missing: Bitmap::all_set(1),
@@ -421,8 +421,8 @@ impl BatchStream for BatchScanOperator {
 pub(crate) fn datatype_to_column_type(dt: &DataType) -> ColumnType {
     match dt {
         DataType::String => ColumnType::Utf8,
-        DataType::Integral => ColumnType::Int32,
-        DataType::Float => ColumnType::Float32,
+        DataType::Integral => ColumnType::Int64,
+        DataType::Float => ColumnType::Float64,
         DataType::DateTime => ColumnType::Mixed,
         DataType::Host => ColumnType::Mixed,
         DataType::HttpRequest => ColumnType::Mixed,
@@ -469,7 +469,7 @@ mod tests {
             ScanAggregation::CountStar,
             BatchSchema {
                 names: vec!["n".into()],
-                types: vec![ColumnType::Int32],
+                types: vec![ColumnType::Int64],
             },
         )
     }
@@ -477,28 +477,28 @@ mod tests {
     #[test]
     fn count_scan_output_rejects_cardinality_overflow_without_reading_billions_of_rows() {
         let scan = count_scan(Box::new(Cursor::new(Vec::<u8>::new())));
-        for count in [0, i64::from(i32::MAX)] {
+        for count in [0i128, i128::from(i64::MAX)] {
             let batch = scan.count_batch(count).unwrap().unwrap();
             assert_eq!(
                 BatchToRowAdapter::extract_value(&batch.columns[0], 0),
-                Value::Int(count as i32)
+                Value::Int(count as i64)
             );
         }
-        for count in [i64::from(i32::MAX) + 1, i64::from(u32::MAX) + 1, i64::MAX, -1] {
+        for count in [i128::from(i64::MAX) + 1, i128::from(u64::MAX), -1] {
             assert!(
                 matches!(
                     scan.count_batch(count),
                     Err(StreamError::Aggregate(AggregateError::CardinalityOverflow))
                 ),
-                "invalid count {count} must not be narrowed to Int32"
+                "invalid count {count} must not be narrowed to Int64"
             );
         }
     }
 
     #[test]
-    fn consume_count_keeps_i64_state_without_output_column() {
+    fn consume_count_keeps_i128_state_without_output_column() {
         let mut scan = count_scan(Box::new(Cursor::new(b"one\ntwo\nlast".to_vec())));
-        assert_eq!(scan.consume_count().unwrap(), 3i64);
+        assert_eq!(scan.consume_count().unwrap(), 3i128);
         assert!(scan.next_batch().unwrap().is_none());
         assert!(scan.arena.spans.is_empty());
         assert!(scan.field_offsets.is_empty());
@@ -829,7 +829,7 @@ mod tests {
         let projected = vec![0];
         let output_schema = BatchSchema {
             names: vec!["_count".to_string()],
-            types: vec![crate::execution::batch::ColumnType::Int32],
+            types: vec![crate::execution::batch::ColumnType::Int64],
         };
         let mut scan = BatchScanOperator::new(reader, schema, projected, vec![], None)
             .with_scan_aggregation(ScanAggregation::CountStar, output_schema);
@@ -839,8 +839,8 @@ mod tests {
         assert_eq!(batch.columns.len(), 1);
         // Extract the count value
         match &batch.columns[0] {
-            TypedColumn::Int32 { data, .. } => assert_eq!(data[0], 3),
-            _ => panic!("expected Int32 column"),
+            TypedColumn::Int64 { data, .. } => assert_eq!(data[0], 3),
+            _ => panic!("expected Int64 column"),
         }
         // Second call should return None
         assert!(scan.next_batch().unwrap().is_none());
@@ -868,7 +868,7 @@ mod tests {
 
         let output_schema = BatchSchema {
             names: vec!["_count".to_string()],
-            types: vec![crate::execution::batch::ColumnType::Int32],
+            types: vec![crate::execution::batch::ColumnType::Int64],
         };
         let mut scan = BatchScanOperator::new(
             reader,
@@ -882,8 +882,8 @@ mod tests {
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 1);
         match &batch.columns[0] {
-            TypedColumn::Int32 { data, .. } => assert_eq!(data[0], 2),
-            _ => panic!("expected Int32 column"),
+            TypedColumn::Int64 { data, .. } => assert_eq!(data[0], 2),
+            _ => panic!("expected Int64 column"),
         }
     }
 
@@ -908,7 +908,7 @@ mod tests {
 
         let output_schema = BatchSchema {
             names: vec!["_count".to_string()],
-            types: vec![crate::execution::batch::ColumnType::Int32],
+            types: vec![crate::execution::batch::ColumnType::Int64],
         };
         let mut scan = BatchScanOperator::new(
             reader,
@@ -922,8 +922,8 @@ mod tests {
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 1);
         match &batch.columns[0] {
-            TypedColumn::Int32 { data, .. } => assert_eq!(data[0], 0),
-            _ => panic!("expected Int32 column"),
+            TypedColumn::Int64 { data, .. } => assert_eq!(data[0], 0),
+            _ => panic!("expected Int64 column"),
         }
     }
 
@@ -935,7 +935,7 @@ mod tests {
         let projected = vec![0];
         let output_schema = BatchSchema {
             names: vec!["_count".to_string()],
-            types: vec![crate::execution::batch::ColumnType::Int32],
+            types: vec![crate::execution::batch::ColumnType::Int64],
         };
         let mut scan = BatchScanOperator::new(reader, schema, projected, vec![], None)
             .with_scan_aggregation(ScanAggregation::CountStar, output_schema);
@@ -944,8 +944,8 @@ mod tests {
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 1);
         match &batch.columns[0] {
-            TypedColumn::Int32 { data, .. } => assert_eq!(data[0], 0),
-            _ => panic!("expected Int32 column"),
+            TypedColumn::Int64 { data, .. } => assert_eq!(data[0], 0),
+            _ => panic!("expected Int64 column"),
         }
     }
 }

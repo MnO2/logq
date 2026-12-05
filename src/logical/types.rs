@@ -501,8 +501,8 @@ pub(crate) enum Aggregate {
     Min(Named),
     Sum(Named),
     ApproxCountDistinct(Named),
-    PercentileDisc(OrderedFloat<f32>, ast::PathExpr, Ordering),
-    ApproxPercentile(OrderedFloat<f32>, ast::PathExpr, Ordering),
+    PercentileDisc(OrderedFloat<f64>, ast::PathExpr, Ordering),
+    ApproxPercentile(OrderedFloat<f64>, ast::PathExpr, Ordering),
     GroupAs(Named),
 }
 

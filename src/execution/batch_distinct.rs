@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn test_distinct_removes_duplicates() {
         // [10, 20, 10, 30, 20]
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20, 10, 30, 20]),
             null: Bitmap::all_set(5),
             missing: Bitmap::all_set(5),
@@ -261,7 +261,7 @@ mod tests {
         };
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn test_distinct_across_batches() {
-        let col1 = TypedColumn::Int32 {
+        let col1 = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20]),
             null: Bitmap::all_set(2),
             missing: Bitmap::all_set(2),
@@ -298,7 +298,7 @@ mod tests {
             len: 2,
         };
 
-        let col2 = TypedColumn::Int32 {
+        let col2 = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![20, 30]),
             null: Bitmap::all_set(2),
             missing: Bitmap::all_set(2),
@@ -312,7 +312,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn test_distinct_all_duplicates_skips_batch() {
-        let col1 = TypedColumn::Int32 {
+        let col1 = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20]),
             null: Bitmap::all_set(2),
             missing: Bitmap::all_set(2),
@@ -359,7 +359,7 @@ mod tests {
         };
 
         // Second batch has only duplicates
-        let col2 = TypedColumn::Int32 {
+        let col2 = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 20]),
             null: Bitmap::all_set(2),
             missing: Bitmap::all_set(2),
@@ -372,7 +372,7 @@ mod tests {
         };
 
         // Third batch has one new value
-        let col3 = TypedColumn::Int32 {
+        let col3 = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![10, 30]),
             null: Bitmap::all_set(2),
             missing: Bitmap::all_set(2),
@@ -386,7 +386,7 @@ mod tests {
 
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
@@ -502,7 +502,7 @@ mod tests {
     /// equal another's exactly when their extracted `Value`s are equal.
     fn typed_batches() -> Vec<ColumnBatch> {
         use crate::execution::json_batch_scan::typed_column;
-        let float = |value: f32| Value::Float(ordered_float::OrderedFloat(value));
+        let float = |value: f64| Value::Float(ordered_float::OrderedFloat(value));
         let string = |text: &str| Value::String(text.into());
         let dictionary = {
             let words: [&[u8]; 3] = [b"a", b"b", b"\xffa"];
@@ -596,9 +596,9 @@ mod tests {
                         float(1.0),
                         float(-0.0),
                         float(0.0),
-                        float(f32::NAN),
-                        float(f32::from_bits(0x7fc0_0001)),
-                        float(-f32::NAN),
+                        float(f64::NAN),
+                        float(f64::from_bits(0x7ff8_0000_0000_0001)),
+                        float(-f64::NAN),
                         Value::Null,
                         float(2.5),
                     ]),
@@ -660,15 +660,15 @@ mod tests {
     fn distinct_keys_agree_with_value_equality_across_column_representations() {
         let expected = reference_distinct(&typed_batches());
         assert_eq!(distinct_rows(typed_batches()), expected);
-        // The batches contribute 7, 6, 4, 4 and 5 rows. Duplicates: Int 1 again (typed, then
-        // Mixed); 0.0 after -0.0; NaNs with other payloads or signs; the epoch at +02:00. Kept
-        // apart: 1 and 1.0, NULL and MISSING, a string and the value it spells, and instants
+        // Under unified numeric equality, Float(1.0) merges with Int(1) when paired with "a",
+        // -0.0 equals 0.0, all NaNs collapse to one value, and the epoch at +02:00 equals UTC.
+        // Kept apart: NULL and MISSING, a string and the value it spells, and instants
         // that differ by one nanosecond. Invalid UTF-8 equals its lossy decoding.
-        assert_eq!(expected.len(), 27);
+        assert_eq!(expected.len(), 26);
     }
 
     fn value_pool() -> Vec<Value> {
-        let float = |value: f32| Value::Float(ordered_float::OrderedFloat(value));
+        let float = |value: f64| Value::Float(ordered_float::OrderedFloat(value));
         let string = |text: &str| Value::String(text.into());
         let object = |fields: &[(&str, Value)]| {
             let mut map = linked_hash_map::LinkedHashMap::new();
@@ -683,8 +683,8 @@ mod tests {
             float(0.0),
             float(-0.0),
             float(1.0),
-            float(f32::NAN),
-            float(-f32::NAN),
+            float(f64::NAN),
+            float(-f64::NAN),
             Value::Boolean(true),
             string(""),
             string("1"),
@@ -748,7 +748,7 @@ mod tests {
     fn test_distinct_empty() {
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
 
         let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {

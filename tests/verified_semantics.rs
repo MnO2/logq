@@ -334,10 +334,12 @@ fn groups_keep_first_occurrence_order() {
         assert_all(&input, "select k, count(*) as n from it group by k", &expected);
     }
     for _ in 0..3 {
+        // Under unified numeric equality, `1.0` and `1` form one group preserving the first
+        // occurrence (`1.0`), and `min([0.0, -0.0])` preserves the first tied minimum (`0.0`).
         assert_all(
             "{\"k\": 1.0, \"y\": 0.0}\n{\"k\": 1, \"y\": -0.0}\n",
             "select k, min(y) as m from it group by k order by k asc, m asc",
-            "[{\"k\":1,\"m\":0},{\"k\":1,\"m\":-0.0}]",
+            "[{\"k\":1.0,\"m\":0.0}]",
         );
     }
 }
@@ -382,10 +384,10 @@ fn predicate_errors_in_expressions_keep_their_kind() {
         assert_all_fail(input, sql, "Type Mismatch");
     }
     for sql in [
-        "select x + 2147483647 > 0 as r from it",
-        "select case when x + 2147483647 > 0 then 1 end as r from it",
+        "select x + 9223372036854775807 > 0 as r from it",
+        "select case when x + 9223372036854775807 > 0 then 1 end as r from it",
     ] {
-        assert_all_fail(input, sql, "32-bit integer range");
+        assert_all_fail(input, sql, "64-bit integer range");
     }
 }
 
@@ -415,13 +417,13 @@ fn aggregate_type_errors_keep_their_kind() {
 #[test]
 fn a_later_where_error_does_not_hide_an_earlier_row_error() {
     // Row 2 overflows in the SELECT list; row 3 fails WHERE.
-    let input = "{\"x\": 1, \"s\": \"ab\"}\n{\"x\": 2147483647, \"s\": \"ab\"}\n{\"x\": 1, \"s\": 5}\n";
+    let input = "{\"x\": 1, \"s\": \"ab\"}\n{\"x\": 9223372036854775807, \"s\": \"ab\"}\n{\"x\": 1, \"s\": 5}\n";
     for sql in [
         "select x + 1 as c from it where s like 'a%'",
         "select distinct x + 1 as c from it where s like 'a%'",
         "select x + 1 as c from it where s like 'a%' order by c asc",
     ] {
-        assert_all_fail(input, sql, "32-bit integer range");
+        assert_all_fail(input, sql, "64-bit integer range");
     }
     // Row 1 adds a Boolean to SUM and AVG; row 2 fails WHERE.
     let input = "{\"x\": 10, \"b\": false}\n{\"x\": \"bad\", \"b\": 1}\n";
@@ -444,10 +446,10 @@ fn rows_before_the_failing_row_are_written_on_every_pipeline() {
     for (sql, written) in [
         // Row 4 fails WHERE.
         ("select x from it where s like 'a%'", "[{\"x\":1},{\"x\":3}"),
-        // Row 3 overflows in the SELECT list.
+        // Row 3 overflows in the SELECT list (3 * 4e18 > i64::MAX).
         (
-            "select x * 1000000000 as y from it",
-            "[{\"y\":1000000000},{\"y\":2000000000}",
+            "select x * 4000000000000000000 as y from it",
+            "[{\"y\":4000000000000000000},{\"y\":8000000000000000000}",
         ),
     ] {
         for (threads, row, name) in PIPELINES {
@@ -495,7 +497,7 @@ fn a_later_aggregate_argument_error_does_not_hide_an_earlier_step_error() {
 fn a_predicate_reports_the_error_of_its_first_failing_row() {
     // Row 1: `x + 1 > 0` holds (or `x + 1 < 0` does not) and `s like 'a%'` fails; row 2:
     // `x + 1` overflows.
-    let input = "{\"x\": 1, \"s\": 5}\n{\"x\": 2147483647, \"s\": \"ab\"}\n";
+    let input = "{\"x\": 1, \"s\": 5}\n{\"x\": 9223372036854775807, \"s\": \"ab\"}\n";
     for sql in [
         "select x from it where x + 1 > 0 and s like 'a%'",
         "select x from it where x + 1 < 0 or s like 'a%'",
@@ -534,7 +536,7 @@ fn select_list_errors_are_reported_for_the_first_failing_row() {
 /// row failed the query that the row pipeline answers.
 #[test]
 fn limit_satisfied_before_a_failing_row_reports_no_error() {
-    // Two ELB lines: `sent_bytes` is 85, then 42355, and 42355 * 100000 overflows.
+    // Two ELB lines: `sent_bytes` is 85, then 42355, and 42355 * 1000000000000000 overflows Int64.
     let lines: Vec<&str> = include_str!("../data/AWSELB.log").lines().take(2).collect();
     let input = format!("{}\n{}\n", lines[1], lines[0]);
     let directory = tempfile::tempdir().unwrap();
@@ -567,12 +569,12 @@ fn limit_satisfied_before_a_failing_row_reports_no_error() {
     };
     for (sql, expected) in [
         (
-            "select sent_bytes from it where sent_bytes * 100000 > 0 limit 1",
+            "select sent_bytes from it where sent_bytes * 1000000000000000 > 0 limit 1",
             "[{\"sent_bytes\":85}]",
         ),
         (
-            "select sent_bytes * 100000 as b from it where sent_bytes > 0 limit 1",
-            "[{\"b\":8500000}]",
+            "select sent_bytes * 1000000000000000 as b from it where sent_bytes > 0 limit 1",
+            "[{\"b\":85000000000000000}]",
         ),
     ] {
         for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
@@ -589,7 +591,7 @@ fn limit_satisfied_before_a_failing_row_reports_no_error() {
         for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
             let output = run(unlimited, threads, stdin);
             assert!(!output.status.success(), "`{unlimited}` succeeded");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("32-bit integer range"));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("64-bit integer range"));
         }
     }
 }
@@ -640,15 +642,15 @@ fn inner_join_missing_right_column_does_not_leak_left_value() {
     for (sql, expected) in [
         (
             "select a.k as ak, a.y as ay, b.y as by_val, b.y is missing as m from a inner join b on a.k = b.k order by ak asc",
-            "[{\"ak\":1,\"ay\":1,\"by_val\":2,\"m\":false},{\"ak\":2,\"ay\":0.5,\"by_val\":null,\"m\":true}]",
+            "[{\"ak\":1,\"ay\":1.0,\"by_val\":2.0,\"m\":false},{\"ak\":2,\"ay\":0.5,\"by_val\":null,\"m\":true}]",
         ),
         (
             "select b.k, max(b.y) as mx from a inner join b on a.k = b.k where not b.y < a.y group by b.k",
-            "[{\"k\":1,\"mx\":2}]",
+            "[{\"k\":1,\"mx\":2.0}]",
         ),
         (
             "select a.k as ak, b.y as by_val from a inner join b on a.k = b.k and not b.y < a.y",
-            "[{\"ak\":1,\"by_val\":2}]",
+            "[{\"ak\":1,\"by_val\":2.0}]",
         ),
     ] {
         for mode in ["row", "batch", "parallel"] {

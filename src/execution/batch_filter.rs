@@ -237,7 +237,7 @@ mod tests {
     fn test_batch_filter_skips_empty_batches() {
         use crate::simd::padded_vec::PaddedVec;
         // All rows filtered out
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(vec![1, 2, 3]),
             null: Bitmap::all_set(3),
             missing: Bitmap::all_set(3),
@@ -275,7 +275,7 @@ mod tests {
         let registry = Arc::new(crate::functions::register_all().unwrap());
         let schema = BatchSchema {
             names: vec!["x".to_string()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let mut filter = BatchFilterOperator::new(
             Box::new(OneBatch {

@@ -42,7 +42,7 @@ pub fn profile_expressions(config: ExpressionProbeConfig) -> ProbeResult<Express
     let batch = input(&config);
     let schema = BatchSchema {
         names: batch.names.clone(),
-        types: vec![ColumnType::Float32],
+        types: vec![ColumnType::Float64],
     };
     let registry = crate::functions::register_all()?;
     let mut expression = Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("v".into())]));
@@ -118,10 +118,10 @@ fn profile_float_arithmetic(config: ExpressionProbeConfig) -> ProbeResult<Expres
                     null.unset(row);
                 }
             }
-            (row % 7) as f32 * 0.125 - 0.5
+            (row % 7) as f64 * 0.125 - 0.5
         })
         .collect();
-    batch.columns.push(TypedColumn::Float32 {
+    batch.columns.push(TypedColumn::Float64 {
         data: PaddedVec::from_vec(right),
         null,
         missing,
@@ -130,7 +130,7 @@ fn profile_float_arithmetic(config: ExpressionProbeConfig) -> ProbeResult<Expres
     let registry = crate::functions::register_all()?;
     let schema = BatchSchema {
         names: batch.names.clone(),
-        types: vec![ColumnType::Float32; 2],
+        types: vec![ColumnType::Float64; 2],
     };
     let mut expression = Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("v".into())]));
     let mut scalar_steps = Vec::new();
@@ -165,16 +165,14 @@ fn profile_float_arithmetic(config: ExpressionProbeConfig) -> ProbeResult<Expres
                     (Value::Missing, _) | (_, Value::Missing) => Value::Missing,
                     (Value::Null, _) | (_, Value::Null) => Value::Null,
                     (Value::Float(left), Value::Float(right)) => {
-                        // Each product of two f32 significands fits in f64;
-                        // round back after each operation, never use mul_add.
                         let value = if name == "times" {
-                            f64::from(left.0) * f64::from(right.0)
+                            left.0 * right.0
                         } else {
-                            f64::from(left.0) + f64::from(right.0)
+                            left.0 + right.0
                         };
-                        Value::Float(OrderedFloat(value as f32))
+                        Value::Float(OrderedFloat(value))
                     }
-                    _ => unreachable!("fixed Float32 inputs"),
+                    _ => unreachable!("fixed Float64 inputs"),
                 };
             }
         }
@@ -260,16 +258,16 @@ fn profile_float_arithmetic(config: ExpressionProbeConfig) -> ProbeResult<Expres
 
 fn input(config: &ExpressionProbeConfig) -> ColumnBatch {
     let special = [
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        16777216.0,
-        -16777216.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        9_007_199_254_740_992.0,
+        -9_007_199_254_740_992.0,
         -0.0,
-        f32::from_bits(1),
-        f32::MIN_POSITIVE,
-        f32::MAX,
-        -f32::MAX,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        -f64::MAX,
     ];
     let mut null = Bitmap::all_set(config.rows);
     let mut missing = Bitmap::all_set(config.rows);
@@ -286,11 +284,11 @@ fn input(config: &ExpressionProbeConfig) -> ColumnBatch {
             if row % 100 < config.active_percent as usize {
                 active.set(row);
             }
-            special.get(row).copied().unwrap_or((row % 1021) as f32 * 0.25 - 128.0)
+            special.get(row).copied().unwrap_or((row % 1021) as f64 * 0.25 - 128.0)
         })
         .collect();
     ColumnBatch {
-        columns: vec![TypedColumn::Float32 {
+        columns: vec![TypedColumn::Float64 {
             data: PaddedVec::from_vec(data),
             null,
             missing,
@@ -332,13 +330,13 @@ fn run_kernel(
 }
 
 fn run_typed(batch: &ColumnBatch, chain: usize) -> TypedColumn {
-    let TypedColumn::Float32 {
+    let TypedColumn::Float64 {
         data,
         null: input_null,
         missing: input_missing,
     } = &batch.columns[0]
     else {
-        unreachable!("fixed Float32 fixture")
+        unreachable!("fixed Float64 fixture")
     };
     let mut output = PaddedVecBuilder::with_capacity(batch.len + 8);
     let mut null = Bitmap::all_set(batch.len);
@@ -353,12 +351,12 @@ fn run_typed(batch: &ColumnBatch, chain: usize) -> TypedColumn {
         } else {
             let mut value = data[row];
             for _ in 0..chain {
-                value += 0.5_f32;
+                value += 0.5_f64;
             }
             output.push(value);
         }
     }
-    TypedColumn::Float32 {
+    TypedColumn::Float64 {
         data: output.seal(),
         null,
         missing,
@@ -369,7 +367,7 @@ fn oracle_value(batch: &ColumnBatch, row: usize, chain: usize) -> Value {
     if !batch.selection.is_active(row, batch.len) {
         return Value::Missing;
     }
-    let TypedColumn::Float32 { data, null, missing } = &batch.columns[0] else {
+    let TypedColumn::Float64 { data, null, missing } = &batch.columns[0] else {
         unreachable!()
     };
     if !missing.is_set(row) {
@@ -378,11 +376,10 @@ fn oracle_value(batch: &ColumnBatch, row: usize, chain: usize) -> Value {
     if !null.is_set(row) {
         return Value::Null;
     }
-    // Compute at f64 precision and round after EVERY step; a collapsed
-    // +chain*0.5 is observably different at 2^24.
+    // Round after EVERY step; a collapsed +chain*0.5 is observably different at 2^53.
     let mut value = data[row];
     for _ in 0..chain {
-        value = (f64::from(value) + 0.5) as f32;
+        value += 0.5_f64;
     }
     Value::Float(OrderedFloat(value))
 }
@@ -420,9 +417,9 @@ fn summarize(config: &ExpressionProbeConfig, values: impl Iterator<Item = Value>
             Value::Missing => missing += 1,
             Value::Float(value) => {
                 numbers += 1;
-                sum += f64::from(value.0);
+                sum += value.0;
             }
-            _ => unreachable!("fixed Float32 output"),
+            _ => unreachable!("fixed Float64 output"),
         }
     }
     let kind = if numbers == 0 {
@@ -533,11 +530,14 @@ mod tests {
             ..config()
         };
         let batch = input(&config);
-        assert_eq!(oracle_value(&batch, 3, 16), Value::Float(OrderedFloat(16777216.0)));
-        assert_ne!(16777216.0_f32 + 8.0, 16777216.0_f32);
+        assert_eq!(
+            oracle_value(&batch, 3, 16),
+            Value::Float(OrderedFloat(9_007_199_254_740_992.0))
+        );
+        assert_ne!(9_007_199_254_740_992.0_f64 + 8.0, 9_007_199_254_740_992.0_f64);
         let mut output = run_typed(&batch, 16);
         validate_output(&batch, &output, 16).unwrap();
-        if let TypedColumn::Float32 { data, .. } = &mut output {
+        if let TypedColumn::Float64 { data, .. } = &mut output {
             data.inner[100] += 1.0;
             data.inner[101] -= 1.0;
         }
@@ -550,7 +550,7 @@ mod tests {
             ..config
         });
         let mut output = run_typed(&batch, 1);
-        if let TypedColumn::Float32 { missing, .. } = &mut output {
+        if let TypedColumn::Float64 { missing, .. } = &mut output {
             missing.set(0);
         }
         assert!(validate_output(&batch, &output, 1).is_err());
@@ -584,7 +584,7 @@ mod tests {
             &expression,
             &BatchSchema {
                 names: batch.names.clone(),
-                types: vec![ColumnType::Float32],
+                types: vec![ColumnType::Float64],
             },
             &Variables::new(),
             &registry,

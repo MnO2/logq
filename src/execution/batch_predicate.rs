@@ -303,8 +303,8 @@ fn evaluate_column_truth(
     }
     let use_kernel = match (column, constant) {
         (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, Value::String(_)) => true,
-        (TypedColumn::Int32 { .. }, Value::Int(_)) => true,
-        (TypedColumn::Float32 { data, .. }, Value::Float(value)) => {
+        (TypedColumn::Int64 { .. }, Value::Int(_)) => true,
+        (TypedColumn::Float64 { data, .. }, Value::Float(value)) => {
             !value.is_nan() && !data.iter().any(|value| value.is_nan())
         }
         _ => false,
@@ -533,17 +533,17 @@ fn evaluate_column_vs_constant(
                 Ok(bm.and(&valid))
             }
         }
-        // Int32 comparisons -- use SIMD kernels
-        (TypedColumn::Int32 { data, null, missing }, Value::Int(threshold)) => {
+        // Int64 comparisons -- use SIMD kernels
+        (TypedColumn::Int64 { data, null, missing }, Value::Int(threshold)) => {
             let threshold = *threshold;
             let mut result_bytes = vec![0u8; len];
             match relation {
-                Relation::Equal => kernels::filter_eq_i32(data, threshold, &mut result_bytes),
-                Relation::MoreThan => kernels::filter_gt_i32(data, threshold, &mut result_bytes),
-                Relation::LessThan => kernels::filter_lt_i32(data, threshold, &mut result_bytes),
-                Relation::GreaterEqual => kernels::filter_ge_i32(data, threshold, &mut result_bytes),
-                Relation::LessEqual => kernels::filter_le_i32(data, threshold, &mut result_bytes),
-                Relation::NotEqual => kernels::filter_ne_i32(data, threshold, &mut result_bytes),
+                Relation::Equal => kernels::filter_eq_i64(data, threshold, &mut result_bytes),
+                Relation::MoreThan => kernels::filter_gt_i64(data, threshold, &mut result_bytes),
+                Relation::LessThan => kernels::filter_lt_i64(data, threshold, &mut result_bytes),
+                Relation::GreaterEqual => kernels::filter_ge_i64(data, threshold, &mut result_bytes),
+                Relation::LessEqual => kernels::filter_le_i64(data, threshold, &mut result_bytes),
+                Relation::NotEqual => kernels::filter_ne_i64(data, threshold, &mut result_bytes),
             }
             let bm = Bitmap::pack_from_bytes(&result_bytes);
             if col.all_present(len) {
@@ -553,17 +553,17 @@ fn evaluate_column_vs_constant(
                 Ok(bm.and(&valid))
             }
         }
-        // Float32 comparisons -- use SIMD kernels
-        (TypedColumn::Float32 { data, null, missing }, Value::Float(threshold)) => {
+        // Float64 comparisons -- use SIMD kernels
+        (TypedColumn::Float64 { data, null, missing }, Value::Float(threshold)) => {
             let t = threshold.into_inner();
             let mut result_bytes = vec![0u8; len];
             match relation {
-                Relation::Equal => kernels::filter_eq_f32(data, t, &mut result_bytes),
-                Relation::GreaterEqual => kernels::filter_ge_f32(data, t, &mut result_bytes),
-                Relation::MoreThan => kernels::filter_gt_f32(data, t, &mut result_bytes),
-                Relation::LessThan => kernels::filter_lt_f32(data, t, &mut result_bytes),
-                Relation::LessEqual => kernels::filter_le_f32(data, t, &mut result_bytes),
-                Relation::NotEqual => kernels::filter_ne_f32(data, t, &mut result_bytes),
+                Relation::Equal => kernels::filter_eq_f64(data, t, &mut result_bytes),
+                Relation::GreaterEqual => kernels::filter_ge_f64(data, t, &mut result_bytes),
+                Relation::MoreThan => kernels::filter_gt_f64(data, t, &mut result_bytes),
+                Relation::LessThan => kernels::filter_lt_f64(data, t, &mut result_bytes),
+                Relation::LessEqual => kernels::filter_le_f64(data, t, &mut result_bytes),
+                Relation::NotEqual => kernels::filter_ne_f64(data, t, &mut result_bytes),
             }
             let bm = Bitmap::pack_from_bytes(&result_bytes);
             if col.all_present(len) {
@@ -775,8 +775,8 @@ fn flip_relation(r: &Relation) -> Relation {
 
 fn get_null_missing_bitmaps(col: &TypedColumn) -> (&Bitmap, &Bitmap) {
     match col {
-        TypedColumn::Int32 { null, missing, .. } => (null, missing),
-        TypedColumn::Float32 { null, missing, .. } => (null, missing),
+        TypedColumn::Int64 { null, missing, .. } => (null, missing),
+        TypedColumn::Float64 { null, missing, .. } => (null, missing),
         TypedColumn::Boolean { null, missing, .. } => (null, missing),
         TypedColumn::Utf8 { null, missing, .. } => (null, missing),
         TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
@@ -874,7 +874,7 @@ mod tests {
         // Row 0 passes, row 1 does not, row 2 fails `s like 'a%'`, row 3 overflows `x + 1`.
         let mut batch = ColumnBatch {
             columns: vec![
-                column(vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(i32::MAX)]),
+                column(vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(i64::MAX)]),
                 column(vec![
                     Value::String("ab".into()),
                     Value::String("cd".into()),
@@ -906,7 +906,7 @@ mod tests {
         );
         let registry = Arc::new(crate::functions::register_all().unwrap());
         let scope = Variables::new();
-        let overflow = "Numeric result exceeds the 32-bit integer range";
+        let overflow = "Numeric result exceeds the 64-bit integer range";
         let rows = |bitmap: &Bitmap| (0..4).filter(|&row| bitmap.is_set(row)).collect::<Vec<_>>();
 
         let batch_error = evaluate_batch_predicate(&formula, &batch, &scope, &registry)
@@ -1153,10 +1153,10 @@ mod tests {
         }
     }
 
-    fn make_int_batch(values: &[i32]) -> ColumnBatch {
+    fn make_int_batch(values: &[i64]) -> ColumnBatch {
         use crate::simd::padded_vec::PaddedVec;
         let len = values.len();
-        let col = TypedColumn::Int32 {
+        let col = TypedColumn::Int64 {
             data: PaddedVec::from_vec(values.to_vec()),
             null: Bitmap::all_set(len),
             missing: Bitmap::all_set(len),
@@ -1423,7 +1423,7 @@ mod tests {
         let mut null = Bitmap::all_set(3);
         null.unset(2);
         let batch = ColumnBatch {
-            columns: vec![TypedColumn::Int32 {
+            columns: vec![TypedColumn::Int64 {
                 data: PaddedVec::from_vec(vec![1, 3, 0]),
                 null,
                 missing: Bitmap::all_set(3),
@@ -1467,7 +1467,7 @@ mod tests {
                 Value::Int(-7),
                 Value::Null,
                 Value::Missing,
-                Value::Int(2),
+                Value::Int(9_007_199_254_740_993),
             ],
             // Float column without NaN: typed kernels compare these rows.
             vec![
@@ -1476,12 +1476,12 @@ mod tests {
                 Value::Float(3.5.into()),
                 Value::Null,
                 Value::Missing,
-                Value::Float(2.5.into()),
+                Value::Float(9_007_199_254_740_992.0.into()),
             ],
             // Float column with NaN rows: NaN = NaN under Value equality, unlike IEEE kernels.
             vec![
                 Value::Float(1.0.into()),
-                Value::Float(f32::NAN.into()),
+                Value::Float(f64::NAN.into()),
                 Value::Float((-0.0).into()),
                 Value::Null,
                 Value::Missing,
@@ -1502,9 +1502,13 @@ mod tests {
             vec![constant(Value::Null)],
             vec![constant(Value::Missing), constant(string("absent"))],
             vec![constant(Value::Int(1)), constant(Value::Int(2))],
-            // Int never equals Float under Value equality, in either direction.
-            vec![constant(Value::Float(1.0.into())), constant(Value::Int(0))],
-            vec![constant(Value::Float(f32::NAN.into()))],
+            // Unified numeric equality: Int64(1) == Float64(1.0), 2^53+1 != 2^53.0.
+            vec![
+                constant(Value::Float(1.0.into())),
+                constant(Value::Int(0)),
+                constant(Value::Float(9_007_199_254_740_992.0.into())),
+            ],
+            vec![constant(Value::Float(f64::NAN.into()))],
             vec![constant(Value::Float(0.0.into()))],
             vec![
                 constant(Value::Boolean(true)),

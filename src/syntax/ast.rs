@@ -289,8 +289,8 @@ impl fmt::Display for UnaryOperator {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Value {
-    Integral(i32),
-    Float(OrderedFloat<f32>),
+    Integral(i64),
+    Float(OrderedFloat<f64>),
     StringLiteral(String),
     Boolean(bool),
     Null,

@@ -34,6 +34,8 @@ pub enum RegexFormatError {
         field: String,
         source: std::num::ParseFloatError,
     },
+    #[error("capture group `{field}` float is outside finite Float64 range")]
+    NonFiniteFloat { field: String },
     #[error("capture group `{field}` is not a valid datetime: {source}")]
     ParseDateTime {
         field: String,
@@ -152,16 +154,24 @@ impl RegexFormat {
             }
             let value = match &field.kind {
                 CaptureType::String => Value::String(value.into()),
-                CaptureType::Integer => Value::Int(value.parse().map_err(|source| RegexFormatError::ParseInteger {
-                    field: field.name.clone(),
-                    source,
-                })?),
-                CaptureType::Float => Value::Float(OrderedFloat::from(value.parse::<f32>().map_err(|source| {
-                    RegexFormatError::ParseFloat {
+                CaptureType::Integer => {
+                    Value::Int(value.parse::<i64>().map_err(|source| RegexFormatError::ParseInteger {
                         field: field.name.clone(),
                         source,
+                    })?)
+                }
+                CaptureType::Float => {
+                    let f = value.parse::<f64>().map_err(|source| RegexFormatError::ParseFloat {
+                        field: field.name.clone(),
+                        source,
+                    })?;
+                    if !f.is_finite() {
+                        return Err(RegexFormatError::NonFiniteFloat {
+                            field: field.name.clone(),
+                        });
                     }
-                })?)),
+                    Value::Float(OrderedFloat::from(f))
+                }
                 CaptureType::DateTime(format) => {
                     Value::DateTime(chrono::DateTime::parse_from_str(value, format).map_err(|source| {
                         RegexFormatError::ParseDateTime {

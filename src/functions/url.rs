@@ -36,7 +36,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             Value::HttpRequest(r) => {
                 let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
                 if let Some(port) = url.port() {
-                    Ok(Value::Int(port as i32))
+                    Ok(Value::Int(i64::from(port)))
                 } else {
                     Ok(Value::Null)
                 }

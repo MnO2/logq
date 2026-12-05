@@ -121,7 +121,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(s), Value::String(pattern)) => with_regex(pattern, |re| {
-                i32::try_from(re.find_iter(s).count())
+                i64::try_from(re.find_iter(s).count())
                     .map(Value::Int)
                     .map_err(|_| ExpressionError::NumericOverflow)
             }),

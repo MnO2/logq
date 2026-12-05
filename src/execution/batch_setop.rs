@@ -306,14 +306,14 @@ mod tests {
     fn union_lazy_right_is_not_opened_when_limit_stops_in_left() {
         let schema = BatchSchema {
             names: vec!["x".into()],
-            types: vec![ColumnType::Int32],
+            types: vec![ColumnType::Int64],
         };
         let left_closed = Arc::new(AtomicBool::new(false));
         let right_opened = Arc::new(AtomicBool::new(false));
         let right_opened_clone = right_opened.clone();
         let left = Box::new(SingleBatch {
             batch: Some(ColumnBatch {
-                columns: vec![TypedColumn::Int32 {
+                columns: vec![TypedColumn::Int64 {
                     data: PaddedVec::from_vec(vec![10, 20, 30]),
                     null: Bitmap::all_set(3),
                     missing: Bitmap::all_set(3),

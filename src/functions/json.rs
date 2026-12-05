@@ -163,7 +163,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             Value::String(json_str) => {
                 let parsed = parse_json(json_str)?;
                 if parsed.is_array() {
-                    Ok(Value::Int(parsed.as_array().unwrap().len() as i32))
+                    Ok(Value::Int(parsed.as_array().unwrap().len() as i64))
                 } else {
                     Ok(Value::Null)
                 }
@@ -192,8 +192,25 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                             }
                         }
                         Value::Int(i) => {
-                            if member.is_number() && member.as_i64() == Some(i64::from(*i)) {
+                            if member.is_number()
+                                && (member.as_i64() == Some(*i)
+                                    || member.as_f64().and_then(crate::common::types::f64_to_exact_i64) == Some(*i))
+                            {
                                 return Ok(Value::Boolean(true));
+                            }
+                        }
+                        Value::Float(f) => {
+                            let fv = f.into_inner();
+                            if member.is_number() {
+                                if let Some(mi) = member.as_i64() {
+                                    if crate::common::types::f64_to_exact_i64(fv) == Some(mi) {
+                                        return Ok(Value::Boolean(true));
+                                    }
+                                } else if let Some(mf) = member.as_f64() {
+                                    if ordered_float::OrderedFloat(mf) == *f {
+                                        return Ok(Value::Boolean(true));
+                                    }
+                                }
                             }
                         }
                         Value::Boolean(b) if member.is_boolean() && member.as_bool() == Some(*b) => {
@@ -224,7 +241,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                                 .map(Vec::len)
                                 .or_else(|| val.as_object().map(serde_json::Map::len))
                                 .unwrap_or(0);
-                            Ok(Value::Int(len as i32))
+                            Ok(Value::Int(len as i64))
                         } else {
                             Ok(Value::Int(0))
                         }

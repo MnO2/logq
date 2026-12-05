@@ -129,8 +129,8 @@ pub(crate) fn estimate_batch(batch: &crate::execution::batch::ColumnBatch) -> us
         + batch.columns.capacity() * size_of::<TypedColumn>();
     for column in &batch.columns {
         let (data_bytes, null, missing) = match column {
-            TypedColumn::Int32 { data, null, missing } => (data.capacity() * size_of::<i32>(), null, missing),
-            TypedColumn::Float32 { data, null, missing } => (data.capacity() * size_of::<f32>(), null, missing),
+            TypedColumn::Int64 { data, null, missing } => (data.capacity() * size_of::<i64>(), null, missing),
+            TypedColumn::Float64 { data, null, missing } => (data.capacity() * size_of::<f64>(), null, missing),
             TypedColumn::DateTime { data, null, missing } => (data.capacity() * size_of::<i64>(), null, missing),
             TypedColumn::Boolean { data, null, missing } => (data.words.capacity() * size_of::<u64>(), null, missing),
             TypedColumn::Utf8 {

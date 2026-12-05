@@ -9,17 +9,92 @@ use chrono;
 use compact_str::CompactString;
 use linked_hash_map::LinkedHashMap;
 use ordered_float::OrderedFloat;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::result;
 use std::sync::Arc;
 use url;
 
-#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+/// `-2^63` as `f64` (exact in IEEE-754 binary64, bit pattern `0xC3E0_0000_0000_0000`).
+pub(crate) const MIN_I64_F64: f64 = -9223372036854775808.0;
+/// `+2^63` as `f64` (exact in IEEE-754 binary64, bit pattern `0x43E0_0000_0000_0000`).
+/// The largest `f64` strictly below `2^63` is `2^63 - 1024 = 9223372036854774784.0`,
+/// which is exact in `i64`.
+pub(crate) const MAX_I64_EXCL_F64: f64 = 9223372036854775808.0;
+
+/// Canonical IEEE-754 binary64 bit pattern for hashing/keying non-integral floats:
+/// all NaN payloads collapse to `f64::NAN.to_bits()`, and `-0.0` collapses to `0.0`.
+#[inline]
+pub(crate) fn canonical_f64_bits(f: f64) -> u64 {
+    if f.is_nan() {
+        f64::NAN.to_bits()
+    } else if f == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        f.to_bits()
+    }
+}
+
+/// If `f` is a finite integral binary64 value in `i64::MIN..=i64::MAX`, return that exact `i64`.
+/// Formally verified equivalent to `f64NumKey b = intNumKey i` (`f64ToExactI64_iff` in `lean/Logq/Value.lean`).
+#[inline]
+pub(crate) fn f64_to_exact_i64(f: f64) -> Option<i64> {
+    if f.is_finite() && (MIN_I64_F64..MAX_I64_EXCL_F64).contains(&f) && f.trunc() == f {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+/// Checked truncation toward zero for `CAST(f64 AS INT)`: accepts finite values in `[-2^63, 2^63)`
+/// and rejects non-finite or out-of-range values without saturating (`f64TruncToCheckedI64_inI64`).
+#[inline]
+pub(crate) fn f64_trunc_to_checked_i64(f: f64) -> Option<i64> {
+    if f.is_finite() && (MIN_I64_F64..MAX_I64_EXCL_F64).contains(&f) {
+        Some(f.trunc() as i64)
+    } else {
+        None
+    }
+}
+
+/// Exact mathematical ordering between an `i64` and an `f64` without rounding `i` through `f64`.
+/// Matches `OrderedFloat<f64>` conventions: `-0.0 == 0 == 0.0`, NaN is greater than every number.
+/// Formally verified in `lean/Logq/Value.lean` (`cmpI64F64_eq`).
+#[inline]
+pub(crate) fn cmp_i64_f64(i: i64, f: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if f < MIN_I64_F64 {
+        return Ordering::Greater;
+    }
+    if f >= MAX_I64_EXCL_F64 {
+        return Ordering::Less;
+    }
+    let t = f.trunc();
+    let ti = t as i64;
+    match i.cmp(&ti) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            if f > t {
+                Ordering::Less
+            } else if f < t {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Value {
-    Int(i32),
-    Float(OrderedFloat<f32>),
+    Int(i64),
+    Float(OrderedFloat<f64>),
     Boolean(bool),
     String(CompactString),
     Null,
@@ -29,6 +104,81 @@ pub enum Value {
     Missing,
     Object(Box<LinkedHashMap<String, Value>>),
     Array(Vec<Value>),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => {
+                f64_to_exact_i64(f.into_inner()) == Some(*i)
+            }
+            (Value::Boolean(a), Value::Boolean(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::Null, Value::Null) => true,
+            (Value::Missing, Value::Missing) => true,
+            (Value::DateTime(a), Value::DateTime(b)) => a == b,
+            (Value::HttpRequest(a), Value::HttpRequest(b)) => a == b,
+            (Value::Host(a), Value::Host(b)) => a == b,
+            (Value::Object(a), Value::Object(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Value::Int(i) => {
+                0u8.hash(state);
+                i.hash(state);
+            }
+            Value::Float(f) => {
+                let v = f.into_inner();
+                if let Some(i) = f64_to_exact_i64(v) {
+                    0u8.hash(state);
+                    i.hash(state);
+                } else {
+                    1u8.hash(state);
+                    canonical_f64_bits(v).hash(state);
+                }
+            }
+            Value::Boolean(b) => {
+                2u8.hash(state);
+                b.hash(state);
+            }
+            Value::String(s) => {
+                3u8.hash(state);
+                s.hash(state);
+            }
+            Value::Null => 4u8.hash(state),
+            Value::DateTime(dt) => {
+                5u8.hash(state);
+                dt.hash(state);
+            }
+            Value::HttpRequest(r) => {
+                6u8.hash(state);
+                r.hash(state);
+            }
+            Value::Host(h) => {
+                7u8.hash(state);
+                h.hash(state);
+            }
+            Value::Missing => 8u8.hash(state),
+            Value::Object(o) => {
+                9u8.hash(state);
+                o.hash(state);
+            }
+            Value::Array(a) => {
+                10u8.hash(state);
+                a.hash(state);
+            }
+        }
+    }
 }
 
 pub(crate) type ParseHostResult<T> = result::Result<T, ParseHostError>;

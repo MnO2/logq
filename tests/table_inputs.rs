@@ -124,14 +124,14 @@ fn jsonl_to_json_output_round_trips_nested_values_and_field_order() {
 }
 
 #[test]
-fn json_output_uses_the_shortest_f32_representation() {
+fn json_output_uses_the_shortest_f64_representation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("float.jsonl");
-    std::fs::write(&path, b"{\"value\":1.2}\n").unwrap();
+    std::fs::write(&path, b"{\"value\":1.2,\"precise\":1.2345678901234567}\n").unwrap();
 
     let output = run_query("select * from it", &format!("it:jsonl={}", path.display()));
 
-    assert_eq!(output.trim(), r#"[{"value":1.2}]"#);
+    assert_eq!(output.trim(), r#"[{"value":1.2,"precise":1.2345678901234567}]"#);
 }
 
 #[test]
