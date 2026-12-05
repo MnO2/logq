@@ -13,6 +13,7 @@ use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
 use crate::execution::batch_scan::FixedScanMode;
 use crate::execution::field_analysis::ScopedProjections;
+use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel::{self, TopNPruneSpec};
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
@@ -77,6 +78,7 @@ fn extract_pipeline(
         scoped_projections,
         memory,
         fixed_scan,
+        join_build,
     } = options;
     if threads <= 1 {
         return None;
@@ -114,6 +116,11 @@ fn extract_pipeline(
                     return None;
                 }
                 if residual.as_ref().is_some_and(|r| !BoundFormula::supports(r)) {
+                    return None;
+                }
+                // A join built on its left input probes with its right one and emits from the
+                // consumer (`join_build.rs`); it is not a stage over the left leaf.
+                if join_build == JoinBuild::Choose && planned_build_side(left, right, *join_type) == BuildSide::Left {
                     return None;
                 }
                 stages_top_down.push(RawStage::HashJoin {
@@ -377,6 +384,37 @@ pub(crate) fn try_build_parallel_streaming(
         options.threads,
         MorselSplit::DynamicStreaming,
         row_limit,
+        options.memory.clone(),
+    );
+    Some(Ok(Box::new(stream) as Box<dyn BatchStream>))
+}
+
+/// The right input of a join built on its left input, read by the morsel workers: `node`'s own
+/// pipeline with [`WorkerOp::JoinKeyTag`] on top, its batches in input order. `None` when
+/// `node` is not such a pipeline (the caller then tags a sequential stream).
+///
+/// `options` are those of `node`'s parent, the join.
+pub(crate) fn try_build_parallel_tagged(
+    node: &Node,
+    table: Arc<HashJoinTable>,
+    key_fields: Vec<PathExpr>,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    required_fields: &[usize],
+    options: BatchOptions<'_>,
+) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    let (source, mut ops) =
+        match extract_pipeline(node, variables, registry, required_fields, options, false, false, false)? {
+            Ok(pair) => pair,
+            Err(err) => return Some(Err(err)),
+        };
+    ops.push(WorkerOp::JoinKeyTag { table, key_fields });
+    let stream = MorselStreamingStream::new(
+        source,
+        ops,
+        options.threads,
+        MorselSplit::DynamicStreaming,
+        None,
         options.memory.clone(),
     );
     Some(Ok(Box::new(stream) as Box<dyn BatchStream>))

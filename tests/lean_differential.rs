@@ -1315,6 +1315,10 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
         }
+        // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
+        if q.sql.contains(" inner join ") {
+            pipelines.extend(["batch-left", "parallel-left"]);
+        }
         for pipeline in pipelines {
             let answer = if pipeline.starts_with("parallel") {
                 chunked_answer
@@ -1752,6 +1756,16 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
     let full_a = dir.join("a.jsonl");
     let full_b = dir.join("b.jsonl");
     let pipeline = spill_base(&mut command, sql, pipeline);
+    // `-left`: every INNER hash join builds its table on its left input whatever the sizes of
+    // the tables (`src/execution/join_build.rs`); without it the sizes decide.
+    command.env_remove("LOGQ_JOIN_BUILD");
+    let pipeline = match pipeline.strip_suffix("-left") {
+        Some(base) => {
+            command.env("LOGQ_JOIN_BUILD", "left");
+            base
+        }
+        None => pipeline,
+    };
     match pipeline {
         "row" => {
             command.args(["--threads", "1", "--table", "a:jsonl=stdin", "--table"]);
@@ -1900,6 +1914,10 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
         }
+        // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
+        if q.sql.contains(" inner join ") {
+            pipelines.extend(["batch-left", "parallel-left"]);
+        }
         for pipeline in pipelines {
             let answer = if pipeline.starts_with("parallel") {
                 chunked_answer
@@ -1973,7 +1991,7 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     eprintln!(
-        "lean multi-table differential: {scenarios} table pairs, {} join/setop queries, 3 pipelines each, {} divergences",
+        "lean multi-table differential: {scenarios} table pairs, {} join/setop queries, 3 pipelines each (5 for INNER joins: both build sides), {} divergences",
         scenarios * 12,
         failures.len()
     );

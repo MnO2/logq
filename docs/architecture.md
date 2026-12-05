@@ -148,8 +148,31 @@ projections. Non-equi cross/outer joins, stdin, complex table bindings, regex fo
 and unsupported expression shapes retain row operators. Prefix LIMIT paths preserve
 demand-driven parsing and expression evaluation so they need not read later invalid rows.
 
+A join's rows follow its left input — each left row in order, with its matches in the right
+input's order — so `a JOIN b` and `b JOIN a` are different queries and the inputs are never
+swapped. The side the hash table is *built* on is a separate, physical choice
+(`src/execution/join_build.rs`). By default it is the right input, probed by the left one.
+An `INNER` join whose left input's plain files hold at most half the bytes of its right
+input's is built on the left instead: the left rows go into a `HashJoinTable`; the right
+input is read once, in the morsel workers where it qualifies (`WorkerOp::JoinKeyTag`),
+keeping the rows whose key some left row has, each tagged with that key's bucket; the kept
+rows are chained per bucket in arrival order (`HashJoinTable::build_bucketed`); and the left
+rows are replayed in their order through the usual probe (`TableReplayStream`), which reads
+each row's bucket instead of hashing its key. The output — rows, order, column names and
+scopes, residual evaluation order and its first error — is that of the right-side build
+(`bucketJoin_eq_joinSpec` in `lean/Logq/Join.lean`; `tests/join_build_side.rs`), and only the
+right rows that match are retained. The choice reads the sizes of the plan's files and
+nothing else: two `stat` calls, the same on every run. Standard input, gzip files and join
+subtrees have no known size and keep the right-side build, as do `LEFT` and `RIGHT` joins
+and the row operators. A left-side build that does not complete — an input fails, or the
+tables exceed the memory they may retain — is discarded with its reservations, and the join
+runs with the right-side build, which reads the inputs again and reproduces the rows and
+the error the join had before the choice existed.
+
 `logq explain` reports the top-level batch/row capability and the first fallback
-reason, along with requested/resolved thread settings and an optional budget.
+reason, along with requested/resolved thread settings and an optional budget, and
+for every hash join the side its table is planned to be built on with the two file
+sizes compared (`Hash join build side: left (left input … bytes, right input … bytes)`).
 It does not execute rows or promise that the input will qualify for parallel
 scanning. Pass the same table mappings as the query; otherwise the CLI assumes
 `it:jsonl=stdin`.
@@ -202,7 +225,9 @@ the original evaluation path.
 | ORDER BY without LIMIT | The input batches as typed columns, plus one key entry and one order word per row; under `--max-memory`, one run's worth at a time, the rest in a temporary file |
 | `SELECT *` over JSONL files | The lines of the rows in flight, as one string column; records only where rows are written |
 | ORDER BY with LIMIT k | At most k candidate rows in a bounded heap; on an eligible parallel scan (k ≤ 16,384), one such heap per worker plus the consumer's merge heap |
-| Cross/outer/hash joins | Materialized join inputs and optional hash state |
+| Cross/outer joins | Materialized join inputs |
+| Hash join, built on the right input | The right input's rows with a present key (the columns the query reads) and their hash index |
+| Hash join, built on the left input | The left input's rows with a present key and their hash index, plus the right input's rows whose key some left row has, each once, and one chain link per row |
 | UNION ALL | Left stream followed by right stream |
 | UNION DISTINCT | Concatenated stream plus deduplication state |
 | INTERSECT/EXCEPT | Right-side membership or multiplicity state, plus distinctness state when needed |
@@ -267,7 +292,11 @@ parallel workers:
   and cross-type `f64_to_exact_i64` float probing),
   then probes it lock-free across all left-side morsel workers — fusing scan,
   probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)
-  into one parallel pipeline.
+  into one parallel pipeline. When the table is built on the left input instead
+  (`join_build.rs`), the workers probe it with the right input's morsels
+  (`WorkerOp::JoinKeyTag`) and hand the matching rows on in input order; the join's
+  rows are then emitted from the consumer thread, and the operators above it
+  (filter, projection, grouping, sorting) run on that stream.
 - **`MorselAggregateStream`** (`sinks.rs`): schedules one contiguous file range
   per worker (or lazy per-file JSONL shards, including gzip shards), runs the
   worker operator chain directly into worker-local `PartialAggregateState`s, and
@@ -367,6 +396,16 @@ pipelines. Operators reserve estimated bytes for owned keys, values, records,
 hash structures, candidate rows, and materialized batches. Exceeding the limit
 returns `MemoryBudgetExceeded` — except in a full ORDER BY, which spills (below).
 Grouping, DISTINCT, set operations and joins have no spill-to-disk fallback.
+
+A hash join's tables are charged to the budget, or to a 512 MiB build ceiling when no
+budget is set. Built on the right input, a join retains every right row with a present
+key. Built on the left input, it retains the left rows and only the right rows that
+match — far less for a selective join, and at most the left table more than the
+right-side build when every right row matches — and both tables are charged to the one
+budget or ceiling. If that charge fails, the left-side build is dropped and the join is
+built on the right input instead, so the join's own tables never exceed a budget that the
+right-side build fits. What the left table adds when every right row matches is charged
+for the life of the join and is not available to the operators above it.
 
 The estimate is not heap usage or an RSS cap. Scanner read windows, output
 formatting buffers, and allocation overhead sit outside it. In

@@ -1,0 +1,353 @@
+//! The side an `INNER` equi-join builds its hash table on.
+//!
+//! A join's output follows its left input: left rows in order, each with its matches in the
+//! right input's order. Building the table on the right input and probing with the left one
+//! gives that order directly, but when the left input is the small one it means hashing the
+//! large input on one thread and probing with a handful of rows. So when the left input's
+//! files are at most a [`BUILD_LEFT_SIZE_RATIO`]-th of the right input's, the table is built
+//! on the left input instead, and the order is restored by bucketing: the right input is read
+//! once (in the morsel workers where it qualifies) keeping the rows whose key some left row
+//! has, each tagged with that key's bucket; the kept rows are chained per bucket in arrival
+//! order; and the left rows are replayed in order through the usual probe.
+//!
+//! `lean/Logq/Join.lean` proves that this join returns exactly the rows, order and first error
+//! of the right-side build (`bucketJoin_eq_joinSpec`, `tagRows_chunks`), and that the cheaper
+//! alternative of swapping the inputs does not (`swap_changes_order`, `swap_changes_first`):
+//! a swap returns the same rows only as a multiset (`joinSpec_swap_perm`), and nearly every
+//! consumer reads the order (`tests/join_build_side.rs`).
+//!
+//! The choice uses the sizes of the plan's files and nothing else, so it costs two `stat`s
+//! and is the same on every run. Both tables are charged to the query's memory tracker (or to
+//! the default build ceiling); when the left-side build does not complete, because an input
+//! fails or the tables do not fit, it is discarded and the join runs with the right-side
+//! build, which reproduces the outcome the join had before the choice existed.
+
+use crate::common::types::{DataSource, Variables};
+use crate::execution::batch::BatchStream;
+use crate::execution::batch_hash_join::{BatchHashJoinOperator, HashJoinTable, JoinKeyTagOperator, TableReplayStream};
+use crate::execution::types::{BatchOptions, Formula, LogicalJoinType, Node};
+use crate::functions::FunctionRegistry;
+use crate::syntax::ast::PathExpr;
+use std::sync::Arc;
+
+/// The left input is built on when its files hold at most one part in this many of the right
+/// input's bytes. At equal sizes the left-side build reads no less and adds the bucketing, so
+/// the right side stays; from half the size down, hashing the smaller input wins.
+pub(crate) const BUILD_LEFT_SIZE_RATIO: u64 = 2;
+
+/// The input a hash join's table is built on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildSide {
+    Left,
+    Right,
+}
+
+/// Whether the joins below a node may choose their build side ([`BatchOptions::join_build`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum JoinBuild {
+    /// Each join is planned by [`planned_build_side`].
+    #[default]
+    Choose,
+    /// Every join builds on its right input: the plan of a join whose left-side build did not
+    /// complete, and of everything below it.
+    RightOnly,
+}
+
+/// Test hook: `LOGQ_JOIN_BUILD=left` builds every `INNER` hash join of the batch pipeline on
+/// its left input whatever the sizes, and `LOGQ_JOIN_BUILD=right` none, so tests can compare
+/// the two builds on the same inputs. `LOGQ_JOIN_BUILD=require-left` is `left` without the
+/// fallback: a left-side build that does not complete fails the query, so a test can tell that
+/// its rows came from that build. Not a tuning interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hook {
+    Left,
+    RequireLeft,
+    Right,
+}
+
+fn hook() -> Option<Hook> {
+    static HOOK: std::sync::OnceLock<Option<Hook>> = std::sync::OnceLock::new();
+    *HOOK.get_or_init(|| match std::env::var("LOGQ_JOIN_BUILD").ok()?.as_str() {
+        "left" => Some(Hook::Left),
+        "require-left" => Some(Hook::RequireLeft),
+        "right" => Some(Hook::Right),
+        _ => None,
+    })
+}
+
+/// Whether a left-side build that does not complete fails the query instead of falling back
+/// to the right-side build (`LOGQ_JOIN_BUILD=require-left`).
+pub(crate) fn left_build_is_required() -> bool {
+    hook() == Some(Hook::RequireLeft)
+}
+
+/// The bytes of the plain files a join input reads, when that is all it reads: a table (one
+/// file or several), possibly under filters and projections. Standard input, gzip files
+/// (whose size says little about their rows) and joins have no known size.
+fn input_bytes(node: &Node) -> Option<u64> {
+    let plain_len = |path: &std::path::PathBuf| {
+        let metadata = path.metadata().ok().filter(|metadata| metadata.is_file())?;
+        match crate::execution::datasource::path_is_gzip(path) {
+            Ok(false) => Some(metadata.len()),
+            _ => None,
+        }
+    };
+    match node {
+        Node::DataSource(DataSource::File(path, _, _), _) => plain_len(path),
+        Node::DataSource(DataSource::Files(paths, _, _), _) => paths
+            .iter()
+            .try_fold(0u64, |sum, path| Some(sum.saturating_add(plain_len(path)?))),
+        Node::Filter(source, _) | Node::Map(_, source) => input_bytes(source),
+        _ => None,
+    }
+}
+
+/// The side the batch pipeline builds a hash join's table on, and the sizes it compared.
+pub(crate) fn planned_build(left: &Node, right: &Node, join_type: LogicalJoinType) -> (BuildSide, Option<(u64, u64)>) {
+    let sizes = input_bytes(left).zip(input_bytes(right));
+    (choose(hook(), join_type, sizes), sizes)
+}
+
+/// The build side for a join of `join_type` over inputs of `sizes` bytes (left, right).
+fn choose(hook: Option<Hook>, join_type: LogicalJoinType, sizes: Option<(u64, u64)>) -> BuildSide {
+    // Outer joins pad unmatched rows from the right input's first row, which the tagged
+    // right input does not carry; they keep the right-side build.
+    if join_type != LogicalJoinType::Inner {
+        return BuildSide::Right;
+    }
+    match (hook, sizes) {
+        (Some(Hook::Left | Hook::RequireLeft), _) => BuildSide::Left,
+        (Some(Hook::Right), _) => BuildSide::Right,
+        (None, Some((left_bytes, right_bytes)))
+            if right_bytes > 0 && left_bytes <= right_bytes / BUILD_LEFT_SIZE_RATIO =>
+        {
+            BuildSide::Left
+        }
+        (None, _) => BuildSide::Right,
+    }
+}
+
+/// [`planned_build`] without the sizes.
+pub(crate) fn planned_build_side(left: &Node, right: &Node, join_type: LogicalJoinType) -> BuildSide {
+    planned_build(left, right, join_type).0
+}
+
+/// One line per hash join of `plan`, outermost first, for `logq explain`. `batch` is whether
+/// the query runs on the batch pipeline; the row operators always build on the right input.
+pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
+    fn walk(node: &Node, batch: bool, lines: &mut Vec<String>) {
+        match node {
+            Node::HashJoin {
+                left, right, join_type, ..
+            } => {
+                let (side, sizes) = if batch {
+                    planned_build(left, right, *join_type)
+                } else {
+                    (BuildSide::Right, None)
+                };
+                let side = match side {
+                    BuildSide::Left => "left",
+                    BuildSide::Right => "right",
+                };
+                lines.push(match sizes {
+                    Some((left_bytes, right_bytes)) => format!(
+                        "Hash join build side: {side} (left input {left_bytes} bytes, right input {right_bytes} bytes)"
+                    ),
+                    None => format!("Hash join build side: {side}"),
+                });
+                walk(left, batch, lines);
+                walk(right, batch, lines);
+            }
+            Node::DataSource(..) => {}
+            Node::Filter(source, _)
+            | Node::Map(_, source)
+            | Node::GroupBy(_, _, source)
+            | Node::Limit(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::Distinct(source) => walk(source, batch, lines),
+            Node::CrossJoin(left, right)
+            | Node::LeftJoin(left, right, _)
+            | Node::Union(left, right)
+            | Node::Intersect(left, right, _)
+            | Node::Except(left, right, _) => {
+                walk(left, batch, lines);
+                walk(right, batch, lines);
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    walk(plan, batch, &mut lines);
+    lines
+}
+
+/// The join of `left` and `right` with its table built on `left`, or `None` when that build
+/// did not complete: an input could not be read as batches or failed, or the tables exceeded
+/// the memory they may retain. Nothing of a failed attempt is kept (its reservations are
+/// released with it), and the caller then builds the join on the right input, which reads the
+/// inputs again and reproduces the join's rows and error.
+///
+/// `options` are the join's own (those its children are built with).
+pub(crate) fn try_build_left(
+    left: &Node,
+    right: &Node,
+    equi_keys: &[(PathExpr, PathExpr)],
+    residual: Option<&Formula>,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    options: BatchOptions<'_>,
+) -> Option<Box<dyn BatchStream>> {
+    let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
+    let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
+    let tracker = HashJoinTable::build_tracker(options.memory.clone());
+
+    // The left input is read to its end and closed before the right one is opened.
+    let left_fields = left.compute_required_fields_for_batch();
+    let left_stream = left
+        .try_get_batch_limited(variables, registry, &left_fields, None, options)?
+        .ok()?;
+    let left_table = HashJoinTable::build_in(left_stream, &left_keys, tracker.clone()).ok()?;
+
+    let right_fields = right.compute_required_fields_for_batch();
+    let tagged = match crate::execution::pipeline::planner::try_build_parallel_tagged(
+        right,
+        left_table.clone(),
+        right_keys.clone(),
+        variables,
+        registry,
+        &right_fields,
+        options,
+    ) {
+        Some(stream) => stream.ok()?,
+        None => {
+            let right_stream = right
+                .try_get_batch_limited(variables, registry, &right_fields, None, options)?
+                .ok()?;
+            Box::new(JoinKeyTagOperator::new(right_stream, left_table.clone(), right_keys))
+        }
+    };
+    let right_table = HashJoinTable::build_bucketed(tagged, &left_table, tracker).ok()?;
+
+    Some(Box::new(BatchHashJoinOperator::new(
+        Box::new(TableReplayStream::new(left_table)),
+        right_table,
+        left_keys,
+        residual.cloned(),
+        LogicalJoinType::Inner,
+        options.scoped_projections,
+        variables.clone(),
+        registry.clone(),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::types::Binding;
+    use crate::execution::types::Formula;
+    use std::path::Path;
+
+    fn table(path: &Path) -> Node {
+        Node::DataSource(
+            DataSource::File(path.to_path_buf(), "jsonl".to_string(), "t".to_string()),
+            Vec::<Binding>::new(),
+        )
+    }
+
+    /// The left input is built on from half the size of the right one down; the hook overrides
+    /// the sizes; outer joins and inputs of unknown size keep the right side.
+    #[test]
+    fn the_smaller_input_is_built_on_from_half_the_size_down() {
+        use BuildSide::{Left, Right};
+        use LogicalJoinType::Inner;
+        for (sizes, side) in [
+            (Some((50, 100)), Left),
+            (Some((0, 1)), Left),
+            (Some((4_800_000, 1_073_741_862)), Left),
+            (Some((51, 100)), Right),
+            (Some((100, 100)), Right),
+            (Some((100, 50)), Right),
+            (Some((0, 0)), Right),
+            (Some((u64::MAX, u64::MAX)), Right),
+            (None, Right),
+        ] {
+            assert_eq!(choose(None, Inner, sizes), side, "{sizes:?}");
+            assert_eq!(choose(None, LogicalJoinType::Left, sizes), Right, "LEFT JOIN {sizes:?}");
+            assert_eq!(choose(Some(Hook::Left), Inner, sizes), Left, "hook left {sizes:?}");
+            assert_eq!(
+                choose(Some(Hook::RequireLeft), Inner, sizes),
+                Left,
+                "hook require-left {sizes:?}"
+            );
+            assert_eq!(choose(Some(Hook::Right), Inner, sizes), Right, "hook right {sizes:?}");
+            assert_eq!(
+                choose(Some(Hook::Left), LogicalJoinType::Left, sizes),
+                Right,
+                "hook, LEFT JOIN"
+            );
+        }
+    }
+
+    /// Sizes come from the plain files a table reads, through filters and projections; standard
+    /// input, gzip files, missing files and joins have none.
+    #[test]
+    fn input_sizes_are_those_of_plain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, gz) = (
+            dir.path().join("a.jsonl"),
+            dir.path().join("b.jsonl"),
+            dir.path().join("c.jsonl.gz"),
+        );
+        std::fs::write(&a, "{\"k\": 1}\n").unwrap();
+        std::fs::write(&b, "{\"k\": 1}\n{\"k\": 2}\n").unwrap();
+        // A gzip member header is enough for the magic-number check.
+        std::fs::write(&gz, [0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03]).unwrap();
+
+        assert_eq!(input_bytes(&table(&a)), Some(9));
+        let shards = Node::DataSource(
+            DataSource::Files(vec![a.clone(), b.clone()], "jsonl".to_string(), "t".to_string()),
+            Vec::new(),
+        );
+        assert_eq!(input_bytes(&shards), Some(27));
+        let filtered = Node::Filter(
+            Box::new(Node::Map(Vec::new(), Box::new(table(&b)))),
+            Box::new(Formula::Constant(true)),
+        );
+        assert_eq!(input_bytes(&filtered), Some(18));
+
+        assert_eq!(input_bytes(&table(&gz)), None);
+        assert_eq!(input_bytes(&table(&dir.path().join("absent.jsonl"))), None);
+        assert_eq!(input_bytes(&table(dir.path())), None);
+        let with_gzip = Node::DataSource(
+            DataSource::Files(vec![a.clone(), gz], "jsonl".to_string(), "t".to_string()),
+            Vec::new(),
+        );
+        assert_eq!(input_bytes(&with_gzip), None);
+        let stdin = Node::DataSource(DataSource::Stdin("jsonl".to_string(), "t".to_string()), Vec::new());
+        assert_eq!(input_bytes(&stdin), None);
+        let join = Node::HashJoin {
+            left: Box::new(table(&a)),
+            right: Box::new(table(&b)),
+            equi_keys: Vec::new(),
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+        };
+        assert_eq!(input_bytes(&join), None);
+        assert_eq!(input_bytes(&Node::Distinct(Box::new(table(&a)))), None);
+
+        // The sizes `explain` reports are the ones the choice used.
+        if hook().is_none() {
+            assert_eq!(
+                planned_build(&table(&a), &table(&b), LogicalJoinType::Inner),
+                (BuildSide::Left, Some((9, 18)))
+            );
+            assert_eq!(
+                planned_build(&table(&b), &table(&a), LogicalJoinType::Inner),
+                (BuildSide::Right, Some((18, 9)))
+            );
+            assert_eq!(
+                planned_build(&table(&a), &join, LogicalJoinType::Inner),
+                (BuildSide::Right, None)
+            );
+        }
+    }
+}

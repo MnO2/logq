@@ -815,6 +815,8 @@ pub(crate) struct BatchOptions<'a> {
     /// The reader of the fixed-format sources at and below the node whose children are being
     /// built ([`Node::fixed_scan_below`]).
     pub(crate) fixed_scan: crate::execution::batch_scan::FixedScanMode,
+    /// Whether the hash joins at and below the node may build on their left input.
+    pub(crate) join_build: crate::execution::join_build::JoinBuild,
 }
 
 impl BatchOptions<'_> {
@@ -1641,6 +1643,7 @@ impl Node {
                 memory,
                 // Above the root nothing ran in batches.
                 fixed_scan: crate::execution::batch_scan::FixedScanMode::RowCompatible,
+                join_build: crate::execution::join_build::JoinBuild::Choose,
             },
         )
     }
@@ -1663,6 +1666,7 @@ impl Node {
             json_fields,
             scoped_projections,
             memory,
+            join_build,
             ..
         } = options;
         // Builders that take this node itself get the parent's options; its children get its own.
@@ -1817,6 +1821,7 @@ impl Node {
                                     scoped_projections: None,
                                     memory: &memory,
                                     fixed_scan,
+                                    join_build,
                                 },
                             )
                             .unwrap_or_else(|| {
@@ -2140,6 +2145,41 @@ impl Node {
                 {
                     return None;
                 }
+                // The smaller input is built on (`join_build.rs`). A left-side build that does
+                // not complete, because an input fails or the tables do not fit, is discarded,
+                // and this join and those below it run as they are written, which reads the
+                // inputs again and reproduces the rows and the error of the right-side build.
+                if join_build == crate::execution::join_build::JoinBuild::Choose
+                    && crate::execution::join_build::planned_build_side(left, right, *join_type)
+                        == crate::execution::join_build::BuildSide::Left
+                {
+                    if let Some(stream) = crate::execution::join_build::try_build_left(
+                        left,
+                        right,
+                        equi_keys,
+                        residual.as_deref(),
+                        variables,
+                        registry,
+                        options,
+                    ) {
+                        return Some(Ok(stream));
+                    }
+                    if crate::execution::join_build::left_build_is_required() {
+                        return Some(Err(CreateStreamError::Stream(Box::new(StreamError::General(
+                            "LOGQ_JOIN_BUILD=require-left: the left-side build did not complete".into(),
+                        )))));
+                    }
+                    return self.try_get_batch_limited(
+                        variables,
+                        registry,
+                        required_fields,
+                        row_limit,
+                        BatchOptions {
+                            join_build: crate::execution::join_build::JoinBuild::RightOnly,
+                            ..parent_options
+                        },
+                    );
+                }
                 if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
                     self,
                     variables,
@@ -2213,6 +2253,7 @@ impl Node {
                         scoped_projections: left_scoped.as_ref(),
                         memory,
                         fixed_scan,
+                        join_build,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2237,6 +2278,7 @@ impl Node {
                                 scoped_projections: right_scoped.as_ref(),
                                 memory: &right_memory,
                                 fixed_scan,
+                                join_build,
                             },
                         )
                         .unwrap_or_else(|| {
@@ -2275,6 +2317,7 @@ impl Node {
                         scoped_projections: right_scoped.as_ref(),
                         memory,
                         fixed_scan,
+                        join_build,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2297,6 +2340,7 @@ impl Node {
                         scoped_projections: left_scoped.as_ref(),
                         memory,
                         fixed_scan,
+                        join_build,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2332,6 +2376,7 @@ impl Node {
                         scoped_projections: right_scoped.as_ref(),
                         memory,
                         fixed_scan,
+                        join_build,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -2354,6 +2399,7 @@ impl Node {
                         scoped_projections: left_scoped.as_ref(),
                         memory,
                         fixed_scan,
+                        join_build,
                     },
                 ) {
                     Some(Ok(stream)) => stream,
@@ -4349,6 +4395,7 @@ mod tests {
                     scoped_projections: None,
                     memory: &memory,
                     fixed_scan: Default::default(),
+                    join_build: Default::default(),
                 }
             )
             .is_some(),
@@ -4370,6 +4417,7 @@ mod tests {
                         scoped_projections: None,
                         memory,
                         fixed_scan: Default::default(),
+                        join_build: Default::default(),
                     }
                 )
                 .is_none(),
@@ -4433,6 +4481,7 @@ mod tests {
                     scoped_projections: None,
                     memory: &crate::execution::memory::MemoryTracker::default(),
                     fixed_scan: Default::default(),
+                    join_build: Default::default(),
                 },
             )
             .is_none(),
@@ -4719,6 +4768,7 @@ mod tests {
                         scoped_projections: None,
                         memory,
                         fixed_scan: Default::default(),
+                        join_build: Default::default(),
                     },
                 )
                 .unwrap()
@@ -4780,6 +4830,7 @@ mod tests {
             scoped_projections: None,
             memory: &memory,
             fixed_scan: Default::default(),
+            join_build: Default::default(),
         };
         let eligible = Node::Map(named.clone(), source.clone());
         assert!(Node::try_build_parallel_distinct(&eligible, &Variables::new(), &registry, &[], options(4)).is_some());
@@ -4816,6 +4867,7 @@ mod tests {
             scoped_projections: None,
             memory: &memory,
             fixed_scan: Default::default(),
+            join_build: Default::default(),
         };
         let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
         let keys = vec![path("g"), path("x")];

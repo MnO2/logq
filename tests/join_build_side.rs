@@ -24,6 +24,8 @@ enum Build {
     Auto,
     /// The left input whenever the join supports it.
     Left,
+    /// `Left`, failing the query instead of falling back when that build does not complete.
+    RequireLeft,
     /// The right input, as every join did before the choice existed.
     Right,
 }
@@ -33,6 +35,8 @@ const BUILDS: [Build; 3] = [Build::Auto, Build::Left, Build::Right];
 struct Tables {
     dir: tempfile::TempDir,
     names: Vec<String>,
+    /// Tables that are not JSONL: `(name, format)`; their file is `<name>.<format>`.
+    formats: Vec<(String, String)>,
 }
 
 impl Tables {
@@ -44,11 +48,27 @@ impl Tables {
         Self {
             dir,
             names: tables.iter().map(|(name, _)| (*name).to_string()).collect(),
+            formats: Vec::new(),
         }
     }
 
+    /// Add a table of another format (`elb`, ...), stored as `<name>.<format>`.
+    fn with_table(mut self, name: &str, format: &str, contents: &[u8]) -> Self {
+        std::fs::write(self.dir.path().join(format!("{name}.{format}")), contents).unwrap();
+        self.names.push(name.to_string());
+        self.formats.push((name.to_string(), format.to_string()));
+        self
+    }
+
+    fn format(&self, name: &str) -> &str {
+        self.formats
+            .iter()
+            .find(|(table, _)| table == name)
+            .map_or("jsonl", |(_, format)| format.as_str())
+    }
+
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(format!("{name}.jsonl"))
+        self.dir.path().join(format!("{name}.{}", self.format(name)))
     }
 
     /// Run `sql` with every table read from its file.
@@ -67,16 +87,18 @@ impl Tables {
         command.args(extra);
         for name in &self.names {
             command.arg("--table");
+            let format = self.format(name);
             if stdin_table == Some(name.as_str()) {
-                command.arg(format!("{name}:jsonl=stdin"));
+                command.arg(format!("{name}:{format}=stdin"));
             } else {
-                command.arg(format!("{name}:jsonl={}", self.path(name).display()));
+                command.arg(format!("{name}:{format}={}", self.path(name).display()));
             }
         }
         command.arg(sql);
         match build {
             Build::Auto => command.env_remove("LOGQ_JOIN_BUILD"),
             Build::Left => command.env("LOGQ_JOIN_BUILD", "left"),
+            Build::RequireLeft => command.env("LOGQ_JOIN_BUILD", "require-left"),
             Build::Right => command.env("LOGQ_JOIN_BUILD", "right"),
         };
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -139,10 +161,18 @@ fn same_everywhere(tables: &Tables, leftmost: &str, sql: &str, extra: &[&str]) -
     reference
 }
 
-/// `same_everywhere` for a query that succeeds, returning its output.
+/// `same_everywhere` for a query that succeeds, returning its output. The left-side build is
+/// also run without its fallback, so the comparison is known to be against that build.
 fn rows_everywhere(tables: &Tables, leftmost: &str, sql: &str) -> String {
     let result = same_everywhere(tables, leftmost, sql, &[]);
     assert!(result.success, "`{sql}` failed: {}", result.stderr);
+    for threads in [1, 4] {
+        let actual = outcome(&tables.files(sql, threads, Build::RequireLeft, &[]));
+        assert_eq!(
+            actual, result,
+            "`{sql}` with {threads} thread(s), required left-side build"
+        );
+    }
     result.stdout
 }
 
@@ -535,6 +565,50 @@ fn outer_and_nested_joins_are_unchanged() {
     }
 }
 
+/// A fixed-format log on either side of a JSONL table: the typed scan's columns go through
+/// the left-side table and the tagged right input like the JSONL ones.
+#[test]
+fn fixed_format_inputs_match_on_every_build_side() {
+    let elb = std::fs::read("data/AWSELB.log").unwrap();
+    let codes = concat!(
+        "{\"code\": \"200\", \"label\": \"ok\", \"sent_bytes\": -1}\n",
+        "{\"code\": \"500\", \"label\": \"error\"}\n",
+        "{\"code\": \"200\", \"label\": \"fine\"}\n",
+        "{\"code\": null, \"label\": \"none\"}\n",
+        "{\"code\": 200, \"label\": \"a number\"}\n",
+    );
+    let tables = Tables::new(&[("d", codes)]).with_table("e", "elb", &elb);
+    for (select, on, tail) in [
+        (
+            "e.elb_status_code as status, d.label as label, e.sent_bytes as sent",
+            "e.elb_status_code = d.code",
+            "",
+        ),
+        ("label, sent_bytes, received_bytes", "e.elb_status_code = d.code", ""),
+        (
+            "e.timestamp as ts, d.label as label",
+            "e.elb_status_code = d.code and e.sent_bytes != d.sent_bytes",
+            "",
+        ),
+        (
+            "d.label as label, count(*) as n, sum(e.sent_bytes) as sent, first(e.timestamp) as f, max(e.backend_processing_time) as slowest",
+            "e.elb_status_code = d.code",
+            " group by d.label",
+        ),
+        (
+            "e.elb_status_code as status, e.sent_bytes + 1 as sent, upper(d.label) as label",
+            "e.elb_status_code = d.code",
+            " where e.sent_bytes > 100 order by sent desc limit 7",
+        ),
+    ] {
+        for (left, right) in [("d", "e"), ("e", "d")] {
+            let sql = format!("select {select} from {left} inner join {right} on {on}{tail}");
+            let rows = rows_everywhere(&tables, left, &sql);
+            assert!(rows.len() > 2, "`{sql}` returned no rows");
+        }
+    }
+}
+
 /// Empty inputs and inputs without a single matching or present key.
 #[test]
 fn empty_and_unmatched_inputs() {
@@ -684,6 +758,7 @@ fn large_tables() -> Tables {
     Tables {
         dir,
         names: vec!["fact".into(), "dim".into(), "picked".into()],
+        formats: Vec::new(),
     }
 }
 
@@ -710,12 +785,12 @@ fn large_inputs_match_on_every_build_side_and_thread_count() {
         assert!(reference.success, "`{sql}`: {}", reference.stderr);
         assert!(reference.stdout.len() > 2, "`{sql}` returned no rows");
         for (threads, build) in [
-            (1, Build::Left),
+            (1, Build::RequireLeft),
             (1, Build::Auto),
             (4, Build::Right),
-            (4, Build::Left),
+            (4, Build::RequireLeft),
             (4, Build::Auto),
-            (8, Build::Left),
+            (8, Build::RequireLeft),
         ] {
             let actual = outcome(&tables.files(sql, threads, build, &[]));
             assert_eq!(
@@ -771,6 +846,104 @@ fn large_inputs_report_the_same_error_on_every_build_side() {
                 actual, reference,
                 "`{sql}` with {threads} thread(s), build side {build:?}"
             );
+        }
+    }
+}
+// ---------------------------------------------------------------------------------------------
+// The choice of the build side, and the memory budget
+// ---------------------------------------------------------------------------------------------
+
+fn explain(tables: &Tables, sql: &str, build: Build) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+    command.arg("explain");
+    for name in &tables.names {
+        command.arg("--table");
+        command.arg(format!(
+            "{name}:{}={}",
+            tables.format(name),
+            tables.path(name).display()
+        ));
+    }
+    command.arg(sql);
+    match build {
+        Build::Auto => command.env_remove("LOGQ_JOIN_BUILD"),
+        Build::Left => command.env("LOGQ_JOIN_BUILD", "left"),
+        Build::RequireLeft => command.env("LOGQ_JOIN_BUILD", "require-left"),
+        Build::Right => command.env("LOGQ_JOIN_BUILD", "right"),
+    };
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The build side follows the sizes of the input files, not the spelling: the left input when
+/// it is at most half the size of the right one, otherwise the right input.
+#[test]
+fn explain_reports_the_build_side_chosen_from_file_sizes() {
+    let tables = join_tables();
+    let small_left = "select s.t as st from s inner join b on s.k = b.k";
+    let small_right = "select s.t as st from b inner join s on s.k = b.k";
+    assert!(explain(&tables, small_left, Build::Auto).contains("Hash join build side: left"));
+    assert!(explain(&tables, small_right, Build::Auto).contains("Hash join build side: right"));
+    assert!(explain(&tables, small_left, Build::Right).contains("Hash join build side: right"));
+    assert!(explain(&tables, small_right, Build::Left).contains("Hash join build side: left"));
+    // Outer joins keep the right side.
+    let outer = "select s.t as st from s left join b on s.k = b.k";
+    assert!(explain(&tables, outer, Build::Auto).contains("Hash join build side: right"));
+    assert!(explain(&tables, outer, Build::Left).contains("Hash join build side: right"));
+    // Inputs of similar size keep the right side.
+    let twins = Tables::new(&[
+        ("s", "{\"k\": 1, \"t\": \"s1\"}\n{\"k\": 2, \"t\": \"s2\"}\n"),
+        (
+            "b",
+            "{\"k\": 1, \"u\": \"b1\"}\n{\"k\": 2, \"u\": \"b2\"}\n{\"k\": 3, \"u\": \"b3\"}\n",
+        ),
+    ]);
+    assert!(explain(&twins, small_left, Build::Auto).contains("Hash join build side: right"));
+}
+
+/// Under `--max-memory` the left-side build retains the small input and the matching rows of
+/// the large one, so a selective join fits a budget that the right-side build of the whole
+/// large input exceeds; a build that does not fit falls back to the right side, so a join that
+/// fitted before still does.
+#[test]
+fn a_memory_budget_is_charged_for_the_side_that_is_built() {
+    let tables = large_tables();
+    let selective =
+        "select picked.owner as owner, fact.rid as rid from picked inner join fact on picked.rid = fact.rid";
+    let unbudgeted = outcome(&tables.files(selective, 4, Build::Right, &[]));
+    assert!(unbudgeted.success);
+    for threads in [1, 4] {
+        let right = outcome(&tables.files(selective, threads, Build::Right, &["--max-memory", "2MiB"]));
+        assert!(!right.success && right.stderr.contains("memory budget"), "{right:?}");
+        for build in [Build::Auto, Build::RequireLeft] {
+            let left = outcome(&tables.files(selective, threads, build, &["--max-memory", "2MiB"]));
+            assert_eq!(left, unbudgeted, "{threads} thread(s), build side {build:?}");
+        }
+    }
+    // Forced onto the large input, the left-side build exceeds the budget and the join runs
+    // with the right-side build, which fits.
+    let large_left =
+        "select dim.tier as tier, count(*) as n from fact inner join dim on dim.status = fact.status group by dim.tier";
+    let unbudgeted = outcome(&tables.files(large_left, 4, Build::Right, &[]));
+    assert!(unbudgeted.success);
+    for threads in [1, 4] {
+        for build in BUILDS {
+            let budgeted = outcome(&tables.files(large_left, threads, build, &["--max-memory", "2MiB"]));
+            assert_eq!(budgeted, unbudgeted, "{threads} thread(s), build side {build:?}");
+        }
+    }
+    // A budget that neither side fits fails on every build side with the same error.
+    let all_match = "select dim.tier as tier, fact.rid as rid from dim inner join fact on dim.status = fact.status";
+    let reference = outcome(&tables.files(all_match, 1, Build::Right, &["--max-memory", "64KiB"]));
+    assert!(
+        !reference.success && reference.stderr.contains("memory budget"),
+        "{reference:?}"
+    );
+    for threads in [1, 4] {
+        for build in BUILDS {
+            let budgeted = outcome(&tables.files(all_match, threads, build, &["--max-memory", "64KiB"]));
+            assert_eq!(budgeted, reference, "{threads} thread(s), build side {build:?}");
         }
     }
 }

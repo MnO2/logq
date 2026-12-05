@@ -627,12 +627,16 @@ pub fn explain_with_options(
     let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
 
     let pipeline = physical_plan.execution_pipeline_with_variables(&variables);
+    let batch = matches!(pipeline, execution::types::ExecutionPipeline::Batch);
     match pipeline {
         execution::types::ExecutionPipeline::Batch => println!("Execution pipeline: batch"),
         execution::types::ExecutionPipeline::Row(fallback) => {
             println!("Execution pipeline: row");
             println!("Batch fallback: {} ({})", fallback.node, fallback.reason);
         }
+    }
+    for line in execution::join_build::explain_lines(&physical_plan, batch) {
+        println!("{line}");
     }
     println!("Requested threads: {threads} (0 = auto)");
     println!("Resolved thread limit: {}", execution::types::resolve_threads(threads));

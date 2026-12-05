@@ -5,7 +5,7 @@ use crate::execution::batch::{
     BatchSchema, BatchStream, ColumnScope, ColumnType, ScopedBatchStream, resolve_column_path,
 };
 use crate::execution::batch_filter::BatchFilterOperator;
-use crate::execution::batch_hash_join::{BatchHashJoinOperator, HashJoinTable};
+use crate::execution::batch_hash_join::{BatchHashJoinOperator, HashJoinTable, JoinKeyTagOperator};
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::{BatchExpressionOperator, BatchProjectOperator};
 use crate::execution::field_analysis::ScopedProjections;
@@ -29,6 +29,12 @@ pub(crate) enum WorkerOp {
         projections: Option<Arc<ScopedProjections>>,
         scope: Variables,
         registry: Arc<FunctionRegistry>,
+    },
+    /// Keep the rows whose key the shared left-side table has, tagged with its bucket, for a
+    /// join built on its left input (`join_build.rs`).
+    JoinKeyTag {
+        table: Arc<HashJoinTable>,
+        key_fields: Vec<PathExpr>,
     },
     Filter {
         formula: Formula,
@@ -82,6 +88,7 @@ impl WorkerOp {
                 let plan = table.output_plan(input, input_scopes, *join_type, projections.as_deref());
                 (plan.schema, plan.scopes)
             }
+            WorkerOp::JoinKeyTag { .. } => JoinKeyTagOperator::output_schema_and_scopes(input, input_scopes),
             WorkerOp::Filter { .. } | WorkerOp::TopN { .. } => (input.clone(), input_scopes.to_vec()),
             WorkerOp::SimpleProject { projection, .. } => {
                 let mut unique: Vec<(&PathExpr, &str)> = Vec::new();
@@ -150,6 +157,9 @@ impl WorkerOp {
                 scope.clone(),
                 registry.clone(),
             )),
+            WorkerOp::JoinKeyTag { table, key_fields } => {
+                Box::new(JoinKeyTagOperator::new(child, table.clone(), key_fields.clone()))
+            }
             WorkerOp::Filter {
                 formula,
                 scope,
