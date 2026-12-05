@@ -130,7 +130,7 @@ impl MorselStreamingStream {
         row_limit: Option<usize>,
         memory: MemoryTracker,
     ) -> Self {
-        let (schema, scopes) = chain_schema_and_scopes(&source.schema(), &ops);
+        let (schema, scopes) = chain_schema_and_scopes(&source, &ops);
         let (workers, total_morsels, morsel_bytes) = if row_limit == Some(0) {
             (0, 0, 1)
         } else {
@@ -619,7 +619,7 @@ impl MorselAggregateStream {
         threads: usize,
         top_n_prune: Option<TopNPruneSpec>,
     ) -> Self {
-        let (input_schema, _) = chain_schema_and_scopes(&source.schema(), &ops);
+        let (input_schema, _) = chain_schema_and_scopes(&source, &ops);
         let names = output_names(&keys, &aggregates);
         let schema = BatchSchema {
             types: vec![crate::execution::batch::ColumnType::Mixed; names.len()],
@@ -836,6 +836,7 @@ impl MorselAggregateStream {
         let mut merged: Option<PartialAggregateState> = None;
         let mut states = Vec::new();
         let mut consumer_error: Option<StreamError> = None;
+        let mut float_sum = false;
 
         loop {
             let item = {
@@ -863,6 +864,7 @@ impl MorselAggregateStream {
 
             match item {
                 Some(Ok(state)) => {
+                    float_sum |= state.has_float_sum();
                     if collect {
                         states.push(*state);
                     } else if let Some(acc) = merged.as_mut() {
@@ -899,6 +901,27 @@ impl MorselAggregateStream {
         }
 
         states.extend(merged);
+        // A join built on its left input aggregated in order on one thread before its rows
+        // were emitted by the workers, and its float sums stay the sums of that order: a SUM
+        // that added a float in some range is not merged from the ranges' partial sums but
+        // taken again from the join's rows in order. The tables are in memory, so this
+        // reads no input. Integer sums are exact in any partition and keep the merge.
+        if float_sum {
+            if let Some(rows) = source.reopen_whole() {
+                states.clear();
+                states.push(
+                    BatchGroupByOperator::new(
+                        wrap_chain(rows, &ops),
+                        self.keys.clone(),
+                        self.aggregates.clone(),
+                        self.variables.clone(),
+                        self.registry.clone(),
+                    )
+                    .with_memory_tracker(self.memory.clone())
+                    .consume_partial()?,
+                );
+            }
+        }
         if states.is_empty() {
             states.push(
                 BatchGroupByOperator::new(

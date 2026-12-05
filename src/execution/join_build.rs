@@ -23,9 +23,8 @@
 //! build, which reproduces the outcome the join had before the choice existed.
 
 use crate::common::types::{DataSource, Variables};
-use crate::execution::batch::BatchStream;
-use crate::execution::batch_hash_join::{BatchHashJoinOperator, HashJoinTable, JoinKeyTagOperator, TableReplayStream};
-use crate::execution::types::{BatchOptions, Formula, LogicalJoinType, Node};
+use crate::execution::batch_hash_join::{BucketJoinSource, HashJoinTable, JoinKeyTagOperator};
+use crate::execution::types::{BatchOptions, CreateStreamError, Formula, LogicalJoinType, Node, StreamError};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 use std::sync::Arc;
@@ -73,12 +72,6 @@ fn hook() -> Option<Hook> {
         "right" => Some(Hook::Right),
         _ => None,
     })
-}
-
-/// Whether a left-side build that does not complete fails the query instead of falling back
-/// to the right-side build (`LOGQ_JOIN_BUILD=require-left`).
-pub(crate) fn left_build_is_required() -> bool {
-    hook() == Some(Hook::RequireLeft)
 }
 
 /// The bytes of the plain files a join input reads, when that is all it reads: a table (one
@@ -180,14 +173,15 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
     lines
 }
 
-/// The join of `left` and `right` with its table built on `left`, or `None` when that build
-/// did not complete: an input could not be read as batches or failed, or the tables exceeded
-/// the memory they may retain. Nothing of a failed attempt is kept (its reservations are
-/// released with it), and the caller then builds the join on the right input, which reads the
-/// inputs again and reproduces the join's rows and error.
+/// The join of `left` and `right` with its tables built on `left`, ready to be emitted, or
+/// `Err` when that build did not complete: an input could not be read as batches or failed,
+/// or the tables exceeded the memory they may retain. Nothing of a failed attempt is kept
+/// (its reservations are released with it), and the caller then builds the join on the right
+/// input, which reads the inputs again and reproduces the join's rows and error; `Err(None)`
+/// says so. `Err(Some(_))` is the error to report instead, under `LOGQ_JOIN_BUILD=require-left`.
 ///
 /// `options` are the join's own (those its children are built with).
-pub(crate) fn try_build_left(
+pub(crate) fn bucket_join_source(
     left: &Node,
     right: &Node,
     equi_keys: &[(PathExpr, PathExpr)],
@@ -195,9 +189,36 @@ pub(crate) fn try_build_left(
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     options: BatchOptions<'_>,
-) -> Option<Box<dyn BatchStream>> {
+) -> Result<BucketJoinSource, Option<CreateStreamError>> {
     let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
+    match build_tables(left, right, &left_keys, right_keys, variables, registry, options) {
+        Some((left_table, right_table)) => Ok(BucketJoinSource::new(
+            left_table,
+            right_table,
+            left_keys,
+            residual.cloned(),
+            options.scoped_projections,
+            variables.clone(),
+            registry.clone(),
+        )),
+        None if hook() == Some(Hook::RequireLeft) => Err(Some(CreateStreamError::Stream(Box::new(
+            StreamError::General("LOGQ_JOIN_BUILD=require-left: the left-side build did not complete".into()),
+        )))),
+        None => Err(None),
+    }
+}
+
+/// The left input's table and the table of the right rows that match it.
+fn build_tables(
+    left: &Node,
+    right: &Node,
+    left_keys: &[PathExpr],
+    right_keys: Vec<PathExpr>,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    options: BatchOptions<'_>,
+) -> Option<(Arc<HashJoinTable>, Arc<HashJoinTable>)> {
     let tracker = HashJoinTable::build_tracker(options.memory.clone());
 
     // The left input is read to its end and closed before the right one is opened.
@@ -205,7 +226,7 @@ pub(crate) fn try_build_left(
     let left_stream = left
         .try_get_batch_limited(variables, registry, &left_fields, None, options)?
         .ok()?;
-    let left_table = HashJoinTable::build_in(left_stream, &left_keys, tracker.clone()).ok()?;
+    let left_table = HashJoinTable::build_in(left_stream, left_keys, tracker.clone()).ok()?;
 
     let right_fields = right.compute_required_fields_for_batch();
     let tagged = match crate::execution::pipeline::planner::try_build_parallel_tagged(
@@ -226,17 +247,7 @@ pub(crate) fn try_build_left(
         }
     };
     let right_table = HashJoinTable::build_bucketed(tagged, &left_table, tracker).ok()?;
-
-    Some(Box::new(BatchHashJoinOperator::new(
-        Box::new(TableReplayStream::new(left_table)),
-        right_table,
-        left_keys,
-        residual.cloned(),
-        LogicalJoinType::Inner,
-        options.scoped_projections,
-        variables.clone(),
-        registry.clone(),
-    )))
+    Some((left_table, right_table))
 }
 
 #[cfg(test)]

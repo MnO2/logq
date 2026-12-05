@@ -6,7 +6,8 @@
 //! instead of faulting, and peak RSS does not grow with the input.
 
 use crate::common::types::Variables;
-use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType};
+use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType};
+use crate::execution::batch_hash_join::BucketJoinSource;
 use crate::execution::batch_scan::{BatchScanOperator, FixedScanMode};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
@@ -343,6 +344,8 @@ pub(crate) enum PipelineSource {
         path: PathBuf,
         projection: JsonProjection,
     },
+    /// A join built on its left input, emitted in ranges of left rows (`join_build.rs`).
+    BucketJoin(Arc<BucketJoinSource>),
 }
 
 /// How a source is partitioned into morsels.
@@ -378,6 +381,25 @@ impl PipelineSource {
                     .map(|&index| crate::execution::batch_scan::datatype_to_column_type(&schema.field_type(index)))
                     .collect(),
             },
+            PipelineSource::BucketJoin(join) => join.schema().clone(),
+        }
+    }
+
+    /// The whole source as one stream on the calling thread, for a join built on its left
+    /// input, whose tables are in memory and can be emitted again; `None` for a scan.
+    pub(crate) fn reopen_whole(&self) -> Option<Box<dyn BatchStream>> {
+        match self {
+            PipelineSource::BucketJoin(join) => Some(join.open()),
+            _ => None,
+        }
+    }
+
+    /// The table-alias scopes of the source's columns: none for a scan, whose alias the
+    /// pipeline attaches itself, and those of the join's output for a join.
+    pub(crate) fn scopes(&self) -> Vec<ColumnScope> {
+        match self {
+            PipelineSource::BucketJoin(join) => join.scopes().to_vec(),
+            _ => Vec::new(),
         }
     }
 
@@ -410,6 +432,10 @@ impl PipelineSource {
                 (threads.min(paths.len()).max(1), paths.len(), 0)
             }
             PipelineSource::GzipJson { .. } => (threads.max(1), 1, 0),
+            PipelineSource::BucketJoin(join) => {
+                let (workers, morsels) = join.plan_morsels(threads, split == MorselSplit::DynamicStreaming);
+                (workers, morsels, 0)
+            }
         }
     }
 
@@ -462,6 +488,7 @@ impl PipelineSource {
             PipelineSource::GzipJson { .. } => {
                 unreachable!("gzip aggregate source is dispatched to GzipAggregateStream")
             }
+            PipelineSource::BucketJoin(join) => join.open_morsel(morsel_id, total_morsels),
         }
     }
 

@@ -83,7 +83,8 @@ assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
 
 -- Join build side: the build-left join keeps the nested-loop order; swapping the inputs does not.
 assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable_tagRows
-  Join.bucketJoin_eq_joinSpec Join.tagRows_chunks Join.tagRows_length_le Join.keysMatch_comm
+  Join.bucketJoin_eq_joinSpec Join.bucketJoin_chunks Join.tagRows_chunks Join.tagRows_length_le
+  Join.keysMatch_comm
   Join.joinSpec_inner_pure Join.flatMap_filter_swap_perm Join.joinSpec_swap_perm
   Join.joinSpec_swap_count Join.swap_changes_order Join.swap_changes_first
 

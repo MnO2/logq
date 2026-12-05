@@ -528,8 +528,9 @@ end HashJoin
 
 /-! ## Building on the left input
 
-`HashJoinTable::build_bucketed`, `JoinKeyTagOperator` and `TableReplayStream`
-(`src/execution/batch_hash_join.rs`), planned by `src/execution/join_build.rs`.
+`HashJoinTable::build_bucketed`, `JoinKeyTagOperator`, `TableReplayStream` and
+`BucketJoinSource` (`src/execution/batch_hash_join.rs`), planned by
+`src/execution/join_build.rs`.
 
 When the left input is the smaller one, the hash table is built on it instead. The right input
 is then read once: each of its rows is tagged with the bucket of the left table that its key
@@ -673,6 +674,17 @@ theorem bucketJoin_eq_joinSpec (jt : JoinType) (left : List α) (right : List β
   dsimp only
   exact joinRows_congr left
     (fun l hl => probeRow_bucketTable leftKey rightKey merge nullPad residual jt left right l hl)
+
+/-- **Morsel-parallel emission of the build-left join.** With both tables built, emitting the
+join for consecutive ranges of left rows and concatenating the results in range order equals
+emitting it for the whole left input, with the same row order and the same first error.
+`BucketJoinSource` cuts the left table into such ranges for the morsel workers, which run the
+operators above the join on them. -/
+theorem bucketJoin_chunks (jt : JoinType) (chunks : List (List α)) (right : List β) :
+    let buckets := bucketTable (tagRows rightKey (buildTable leftKey chunks.flatten) right)
+    (chunks.mapM (joinRows (probeRow leftKey merge nullPad residual jt buckets))).map List.flatten =
+      bucketJoin leftKey rightKey merge nullPad residual jt chunks.flatten right := by
+  exact joinRows_chunks _ chunks
 
 /-- **Morsel-parallel tagging.** Tagging each morsel of the right input against the shared
 left table and concatenating the tagged rows in morsel order equals tagging the whole input, so

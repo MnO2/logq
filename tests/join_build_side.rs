@@ -26,6 +26,9 @@ enum Build {
     Left,
     /// `Left`, failing the query instead of falling back when that build does not complete.
     RequireLeft,
+    /// `RequireLeft` with the join emitted in morsels of two candidate pairs
+    /// (`LOGQ_JOIN_MORSEL_PAIRS`), so that small tables exercise many morsels.
+    RequireLeftInMorsels,
     /// The right input, as every join did before the choice existed.
     Right,
 }
@@ -95,12 +98,7 @@ impl Tables {
             }
         }
         command.arg(sql);
-        match build {
-            Build::Auto => command.env_remove("LOGQ_JOIN_BUILD"),
-            Build::Left => command.env("LOGQ_JOIN_BUILD", "left"),
-            Build::RequireLeft => command.env("LOGQ_JOIN_BUILD", "require-left"),
-            Build::Right => command.env("LOGQ_JOIN_BUILD", "right"),
-        };
+        set_build(&mut command, build);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         match stdin_table {
             Some(name) => {
@@ -111,6 +109,29 @@ impl Tables {
             }
         }
         command.output().unwrap()
+    }
+}
+
+fn set_build(command: &mut Command, build: Build) {
+    command
+        .env_remove("LOGQ_JOIN_BUILD")
+        .env_remove("LOGQ_JOIN_MORSEL_PAIRS");
+    match build {
+        Build::Auto => {}
+        Build::Left => {
+            command.env("LOGQ_JOIN_BUILD", "left");
+        }
+        Build::RequireLeft => {
+            command.env("LOGQ_JOIN_BUILD", "require-left");
+        }
+        Build::RequireLeftInMorsels => {
+            command
+                .env("LOGQ_JOIN_BUILD", "require-left")
+                .env("LOGQ_JOIN_MORSEL_PAIRS", "2");
+        }
+        Build::Right => {
+            command.env("LOGQ_JOIN_BUILD", "right");
+        }
     }
 }
 
@@ -166,12 +187,14 @@ fn same_everywhere(tables: &Tables, leftmost: &str, sql: &str, extra: &[&str]) -
 fn rows_everywhere(tables: &Tables, leftmost: &str, sql: &str) -> String {
     let result = same_everywhere(tables, leftmost, sql, &[]);
     assert!(result.success, "`{sql}` failed: {}", result.stderr);
-    for threads in [1, 4] {
-        let actual = outcome(&tables.files(sql, threads, Build::RequireLeft, &[]));
-        assert_eq!(
-            actual, result,
-            "`{sql}` with {threads} thread(s), required left-side build"
-        );
+    for (threads, build) in [
+        (1, Build::RequireLeft),
+        (4, Build::RequireLeft),
+        (2, Build::RequireLeftInMorsels),
+        (4, Build::RequireLeftInMorsels),
+    ] {
+        let actual = outcome(&tables.files(sql, threads, build, &[]));
+        assert_eq!(actual, result, "`{sql}` with {threads} thread(s), {build:?}");
     }
     result.stdout
 }
@@ -252,6 +275,70 @@ fn first_last_and_float_sums_follow_the_join_order() {
             "[{\"s\":0.0,\"a\":0.0}]",
         ),
     ]);
+}
+
+/// The workers emit a join built on its left input in ranges of left rows and may aggregate
+/// each range on its own, but a float SUM or AVG stays the sum of the rows in order: here
+/// `1.0 + 1e100 + -1e100` is `0.0`, where adding the ranges' sums (`1.0` and `0.0`) gives `1.0`.
+/// An integer SUM, COUNT, MIN, MAX, FIRST and LAST merge to the same result in any ranges.
+#[test]
+fn float_sums_over_a_left_built_join_are_those_of_the_rows_in_order() {
+    let tables = Tables::new(&[
+        (
+            "p",
+            "{\"k\": 1, \"t\": \"p1\"}\n{\"k\": 2, \"t\": \"p2\"}\n{\"k\": 3, \"t\": \"p3\"}\n",
+        ),
+        (
+            "q",
+            concat!(
+                "{\"k\": 2, \"g\": 1e100, \"i\": 2, \"u\": \"q1\"}\n",
+                "{\"k\": 1, \"g\": 1.0, \"i\": 3, \"u\": \"q2\"}\n",
+                "{\"k\": 2, \"g\": -1e100, \"i\": 5, \"u\": \"q3\"}\n",
+                "{\"k\": 3, \"g\": 4, \"i\": 7, \"u\": \"q4\"}\n",
+                "{\"k\": 3, \"g\": 0.5, \"i\": 11, \"u\": \"q5\"}\n",
+            ),
+        ),
+    ]);
+    for (select, tail, expected) in [
+        ("sum(q.g) as s", "", "[{\"s\":4.5}]"),
+        ("avg(q.g) as a, count(*) as n", "", "[{\"a\":0.9,\"n\":5}]"),
+        (
+            "sum(q.g) as s, sum(q.i) as si, min(q.g) as mn, max(q.i) as mx, first(q.u) as f, last(q.u) as l",
+            "",
+            "[{\"s\":4.5,\"si\":28,\"mn\":-1e+100,\"mx\":11,\"f\":\"q2\",\"l\":\"q5\"}]",
+        ),
+        (
+            "sum(q.i) as si, count(q.g) as c, first(p.t) as f",
+            "",
+            "[{\"si\":28,\"c\":5,\"f\":\"p1\"}]",
+        ),
+        (
+            "p.t as t, sum(q.g) as s, avg(q.i) as a",
+            " group by p.t",
+            "[{\"t\":\"p1\",\"s\":1.0,\"a\":3.0},{\"t\":\"p2\",\"s\":0.0,\"a\":3.5},{\"t\":\"p3\",\"s\":4.5,\"a\":9.0}]",
+        ),
+    ] {
+        let sql = format!("select {select} from p inner join q on p.k = q.k{tail}");
+        assert_eq!(rows_everywhere(&tables, "p", &sql), expected, "`{sql}`");
+        // One candidate pair per morsel: every left row's matches are a range of their own.
+        for threads in [2, 3, 4, 8] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+            command
+                .args(["query", "--output", "json", "--threads", &threads.to_string()])
+                .args(["--table", &format!("p:jsonl={}", tables.path("p").display())])
+                .args(["--table", &format!("q:jsonl={}", tables.path("q").display())])
+                .arg(&sql)
+                .env("LOGQ_JOIN_BUILD", "require-left")
+                .env("LOGQ_JOIN_MORSEL_PAIRS", "1");
+            let output = command.output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "`{sql}` with {threads} threads, one pair per morsel: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }
 
 /// MIN and MAX keep the first of several numerically equal values, so `1` or `1.0` and `0.0`
@@ -865,12 +952,7 @@ fn explain(tables: &Tables, sql: &str, build: Build) -> String {
         ));
     }
     command.arg(sql);
-    match build {
-        Build::Auto => command.env_remove("LOGQ_JOIN_BUILD"),
-        Build::Left => command.env("LOGQ_JOIN_BUILD", "left"),
-        Build::RequireLeft => command.env("LOGQ_JOIN_BUILD", "require-left"),
-        Build::Right => command.env("LOGQ_JOIN_BUILD", "right"),
-    };
+    set_build(&mut command, build);
     let output = command.output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8_lossy(&output.stdout).into_owned()

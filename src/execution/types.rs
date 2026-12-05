@@ -2145,15 +2145,19 @@ impl Node {
                 {
                     return None;
                 }
-                // The smaller input is built on (`join_build.rs`). A left-side build that does
-                // not complete, because an input fails or the tables do not fit, is discarded,
-                // and this join and those below it run as they are written, which reads the
-                // inputs again and reproduces the rows and the error of the right-side build.
-                if join_build == crate::execution::join_build::JoinBuild::Choose
+                // The smaller input is built on (`join_build.rs`). With several threads the join
+                // is then the source of a morsel pipeline (`extract_pipeline`, reached through
+                // the builder below); on one thread it is emitted here. A left-side build that
+                // does not complete, because an input fails or the tables do not fit, is
+                // discarded, and this join and those below it run as they are written, which
+                // reads the inputs again and reproduces the rows and the error of the
+                // right-side build.
+                if threads <= 1
+                    && join_build == crate::execution::join_build::JoinBuild::Choose
                     && crate::execution::join_build::planned_build_side(left, right, *join_type)
                         == crate::execution::join_build::BuildSide::Left
                 {
-                    if let Some(stream) = crate::execution::join_build::try_build_left(
+                    return match crate::execution::join_build::bucket_join_source(
                         left,
                         right,
                         equi_keys,
@@ -2162,23 +2166,19 @@ impl Node {
                         registry,
                         options,
                     ) {
-                        return Some(Ok(stream));
-                    }
-                    if crate::execution::join_build::left_build_is_required() {
-                        return Some(Err(CreateStreamError::Stream(Box::new(StreamError::General(
-                            "LOGQ_JOIN_BUILD=require-left: the left-side build did not complete".into(),
-                        )))));
-                    }
-                    return self.try_get_batch_limited(
-                        variables,
-                        registry,
-                        required_fields,
-                        row_limit,
-                        BatchOptions {
-                            join_build: crate::execution::join_build::JoinBuild::RightOnly,
-                            ..parent_options
-                        },
-                    );
+                        Ok(join) => Some(Ok(join.open())),
+                        Err(Some(error)) => Some(Err(error)),
+                        Err(None) => self.try_get_batch_limited(
+                            variables,
+                            registry,
+                            required_fields,
+                            row_limit,
+                            BatchOptions {
+                                join_build: crate::execution::join_build::JoinBuild::RightOnly,
+                                ..parent_options
+                            },
+                        ),
+                    };
                 }
                 if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
                     self,

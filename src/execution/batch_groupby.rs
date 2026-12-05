@@ -367,6 +367,28 @@ impl PartialAggregateState {
         self.hashes.len()
     }
 
+    /// Whether a SUM of this state has added a float. Such a sum is the result of float
+    /// additions in the order its rows arrived, so merging it with another state's adds in a
+    /// different association than one pass over all the rows; a SUM of integers only is exact
+    /// (`i128`) and merges to the same total in any partition (`Acc.foldAcc_sum_intOnly_append`).
+    pub(crate) fn has_float_sum(&self) -> bool {
+        self.accumulators.iter().any(|accumulator| {
+            matches!(
+                accumulator,
+                AccumulatorState::Sum(crate::execution::types::SumState::Float(_))
+            )
+        })
+    }
+
+    /// Whether worker-local states of these aggregates merge to exactly the result of one pass
+    /// in input order, provided no SUM adds a float ([`Self::has_float_sum`]): every mergeable
+    /// aggregate but AVG, which always accumulates in `f64`.
+    pub(crate) fn merges_exactly_without_float_sums(aggregates: &[NamedAggregate]) -> bool {
+        aggregates
+            .iter()
+            .all(|aggregate| !matches!(AggregateDef::from_named_aggregate(aggregate).kind, AccumulatorKind::Avg))
+    }
+
     /// The index of the group with this encoded key, found with one probe. For a new group,
     /// `exact` gives the first row's key values if the encoding does not reproduce them. A new
     /// group is added only once its memory charge succeeds.

@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 261 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 262 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -310,6 +310,10 @@ kind (`batch_kernels.rs` tests).
   `Join.lookupTable_bucketTable` (a bucket holds the tagged rows of its key, in arrival order)
   and `Join.lookupTable_bucketTable_tagRows` (for a key some left row has, that is the bucket
   a table built on all of `right` holds).
+* `Join.bucketJoin_chunks`: with both tables built, emitting that join for consecutive ranges
+  of left rows and concatenating in range order equals emitting it whole, with the same first
+  error (`BucketJoinSource`, whose morsels are such ranges, under `MorselStreamingStream` and
+  `MorselAggregateStream`).
 * `Join.tagRows_chunks`: tagging each morsel of the right input against the shared left table
   and concatenating in morsel order equals tagging the whole input, so the buckets are in the
   right input's order at every thread count (`WorkerOp::JoinKeyTag` under
@@ -340,7 +344,7 @@ kind (`batch_kernels.rs` tests).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 261 headline theorems depends on anything other than Lean's three standard
+build if any of the 262 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -352,7 +356,7 @@ info: Logq/Audit.lean: 21 theorems checked: standard axioms only    -- aggregati
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
 info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
-info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
+info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- batch set operations
 info: Logq/Audit.lean:  8 theorems checked: standard axioms only    -- partitioned parallel merging & fused top-N
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
@@ -386,7 +390,9 @@ operators, not a tuning interface: without them a sort spills only when it outgr
 not complete) is the same kind of hook for the build side of a join, which is otherwise
 chosen from the sizes of the two tables' files; the plain batch and parallel pipelines take
 that choice, so their joins are built on the left input whenever table `a` happens to be at
-most half the size of table `b`.
+most half the size of table `b`. The `-left` pipelines also set `LOGQ_JOIN_MORSEL_PAIRS` to
+one to three, the number of candidate pairs after which the workers start a new range of
+left rows (2,048 otherwise), so a join of two forty-row tables is emitted in many morsels.
 
 **Tables** have up to 40 rows over five fields with deliberately awkward values: small and
 boundary 64-bit integers (`2^31`, `2^53 - 1`, `2^53`, `2^53 + 1`, `i64::MIN`, `i64::MAX`),
@@ -663,6 +669,14 @@ deliberate or need a product decision:
   all `Int64` values; in general the last bits of a mixed/float `SUM` or `AVG` can depend on
   the thread/shard layout (verified 0-ULP bit-for-bit against `runQueryChunked` /
   `runMultiQueryChunked`). `foldAcc_append` is stated for associative addition for this reason.
+  A join built on its left input is the exception: its workers emit it in ranges of left rows
+  that follow neither threads nor shards, so its float sums are kept those of the rows in
+  order — `AVG` is aggregated on the consumer, and a `SUM` that added a float in some range
+  is taken again in order — and equal the one-thread answer at every thread count
+  (`float_sums_over_a_left_built_join_are_those_of_the_rows_in_order` in
+  `tests/join_build_side.rs`; removing the second pass makes it return `5.5` for `4.5`). The
+  differential test compares such joins with the model's sequential answer, but its tables'
+  float sums come out the same in every association, so it does not see this property.
 * **Preconditions checked only by `debug_assert`**: bitmap operands of equal length, bytes 0/1
   for `pack_from_bytes`, a key per sort column for `try_push_lazy`. The model states what
   happens outside them (`not_oversized`, `packFromBytes_lowbit_spec`); all call sites satisfy
@@ -728,7 +742,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |
 | `HashJoinTable`, `BatchHashJoinOperator`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.join_push_left_filter_pure` |
-| `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `join_build::try_build_left` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin` |
+| `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort`, `prefixKey64_exact_interior` |
 | `Node::try_star_stream`, `JsonProjection::with_line`, `star_scan::decode_row` | `Sort.lateFilter`, `Sort.lateSort`, `Sort.lateTopN`, `Sort.lateFilterSort`, `Sort.lateFilterTopN` |

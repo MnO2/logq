@@ -10,6 +10,7 @@ use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::{BatchExpressionOperator, BatchProjectOperator};
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::memory::MemoryTracker;
+use crate::execution::pipeline::source::PipelineSource;
 use crate::execution::types::{Formula, LogicalJoinType, Named, Ordering};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
@@ -195,10 +196,11 @@ impl WorkerOp {
     }
 }
 
-/// Compute the final output `(BatchSchema, Vec<ColumnScope>)` after applying a bottom-up chain.
-pub(crate) fn chain_schema_and_scopes(input: &BatchSchema, ops: &[WorkerOp]) -> (BatchSchema, Vec<ColumnScope>) {
-    let mut schema = input.clone();
-    let mut scopes = Vec::new();
+/// Compute the final output `(BatchSchema, Vec<ColumnScope>)` after applying a bottom-up chain
+/// to a source.
+pub(crate) fn chain_schema_and_scopes(source: &PipelineSource, ops: &[WorkerOp]) -> (BatchSchema, Vec<ColumnScope>) {
+    let mut schema = source.schema();
+    let mut scopes = source.scopes();
     for op in ops {
         let (next_schema, next_scopes) = op.output_schema_and_scopes(&schema, &scopes);
         schema = next_schema;

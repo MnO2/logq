@@ -158,7 +158,17 @@ input is read once, in the morsel workers where it qualifies (`WorkerOp::JoinKey
 keeping the rows whose key some left row has, each tagged with that key's bucket; the kept
 rows are chained per bucket in arrival order (`HashJoinTable::build_bucketed`); and the left
 rows are replayed in their order through the usual probe (`TableReplayStream`), which reads
-each row's bucket instead of hashing its key. The output — rows, order, column names and
+each row's bucket instead of hashing its key. With several threads that join is the source
+of a morsel pipeline (`PipelineSource::BucketJoin`): a morsel is a contiguous range of left
+rows, cut by the number of candidate pairs before each row, so the workers emit the join and
+run the filters, projections, partial aggregation and top-N above it, and the sinks keep the
+left input's order as they do over a file. Before this choice such a join was aggregated on
+one thread, in order, and its float sums are still those of that order at every thread
+count: `AVG`, which accumulates in `f64` whatever its input, is taken on the consumer from
+the rows the workers emit in order, and a `SUM` that met a float in some range is taken
+again from the join's rows in order (the tables are in memory, so no input is read twice).
+`COUNT`, `MIN`, `MAX`, `FIRST`, `LAST` and integer `SUM` merge exactly from the ranges. The
+output — rows, order, column names and
 scopes, residual evaluation order and its first error — is that of the right-side build
 (`bucketJoin_eq_joinSpec` in `lean/Logq/Join.lean`; `tests/join_build_side.rs`), and only the
 right rows that match are retained. The choice reads the sizes of the plan's files and
@@ -274,7 +284,8 @@ the row evaluation.
 
 `--threads 0` uses `available_parallelism`; `1` selects sequential execution.
 The unified morsel-driven pipeline planner (`src/execution/pipeline/planner.rs`)
-decomposes composable subtrees (`DataSource -> [AttachScope | HashJoinProbe | Filter | Map]*`)
+decomposes composable subtrees (`DataSource -> [AttachScope | HashJoinProbe | Filter | Map]*`,
+or the same stages over a join built on its left input)
 into a `PipelineSource` and a bottom-up chain of `WorkerOp` stages executed inside
 parallel workers:
 
@@ -293,10 +304,11 @@ parallel workers:
   then probes it lock-free across all left-side morsel workers — fusing scan,
   probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)
   into one parallel pipeline. When the table is built on the left input instead
-  (`join_build.rs`), the workers probe it with the right input's morsels
-  (`WorkerOp::JoinKeyTag`) and hand the matching rows on in input order; the join's
-  rows are then emitted from the consumer thread, and the operators above it
-  (filter, projection, grouping, sorting) run on that stream.
+  (`join_build.rs`), the workers first probe it with the right input's morsels
+  (`WorkerOp::JoinKeyTag`) and hand the matching rows on in input order to the
+  thread that stores and chains them (the one sequential step); the join is then a
+  `PipelineSource::BucketJoin`, whose morsels are ranges of left rows, and the same
+  workers emit it and run the stages above it.
 - **`MorselAggregateStream`** (`sinks.rs`): schedules one contiguous file range
   per worker (or lazy per-file JSONL shards, including gzip shards), runs the
   worker operator chain directly into worker-local `PartialAggregateState`s, and

@@ -958,10 +958,12 @@ enum JoinHashIndex {
         next: Vec<u32>,
         hasher: DefaultHashBuilder,
     },
-    /// No key lookup: the probe rows are the rows of the left table replayed in order, and
-    /// `heads[i]` is the first matching row for the `i`-th of them (`build_bucketed`).
+    /// No key lookup: the probe rows are the rows of the left table replayed in order.
+    /// `heads[i]` is the first matching row for the `i`-th of them and `matches[i]` the
+    /// length of its chain (`build_bucketed`).
     ByProbeRow {
         heads: Vec<u32>,
+        matches: Vec<u32>,
         next: Vec<u32>,
     },
 }
@@ -1190,8 +1192,9 @@ impl HashJoinTable {
         let index = if buckets.is_empty() {
             JoinHashIndex::Empty
         } else {
-            reservation.add(left.rows.saturating_mul(4))?;
+            reservation.add(left.rows.saturating_mul(8))?;
             let mut heads = vec![NO_ROW; left.rows];
+            let mut matches = vec![0u32; left.rows];
             let mut tails = vec![NO_ROW; left.rows];
             let mut next = vec![NO_ROW; buckets.len()];
             for (idx, &bucket) in buckets.iter().enumerate() {
@@ -1202,6 +1205,7 @@ impl HashJoinTable {
                     next[tails[bucket] as usize] = row_id;
                 }
                 tails[bucket] = row_id;
+                matches[bucket] += 1;
             }
             // A bucket is named by the first left row with its key; the later left rows with
             // that key (after it in the left table's chain) read the same chain.
@@ -1210,14 +1214,15 @@ impl HashJoinTable {
                 if tails[bucket] == NO_ROW {
                     continue;
                 }
-                let head = heads[bucket];
+                let (head, count) = (heads[bucket], matches[bucket]);
                 let mut cur = left_next[bucket];
                 while cur != NO_ROW {
                     heads[cur as usize] = head;
+                    matches[cur as usize] = count;
                     cur = left_next[cur as usize];
                 }
             }
-            JoinHashIndex::ByProbeRow { heads, next }
+            JoinHashIndex::ByProbeRow { heads, matches, next }
         };
 
         Ok(Arc::new(Self {
@@ -1926,6 +1931,13 @@ impl BatchHashJoinOperator {
         }
     }
 
+    /// The position in the left table of the first row `left` yields, for a join built on
+    /// the left input whose rows are replayed in ranges ([`BucketJoinSource`]).
+    fn with_probe_base(mut self, base: usize) -> Self {
+        self.probe_base = base;
+        self
+    }
+
     /// Collect hash-table matches for a single active probe row `row`.
     /// Appends matched `(row, right_idx)` pairs into `left_out`/`right_out` and returns
     /// the number of matches appended.
@@ -2466,11 +2478,18 @@ pub(crate) struct TableReplayStream {
     table: Arc<HashJoinTable>,
     schema: BatchSchema,
     next_row: usize,
+    end_row: usize,
     indices: Vec<u32>,
 }
 
 impl TableReplayStream {
     pub(crate) fn new(table: Arc<HashJoinTable>) -> Self {
+        let rows = 0..table.rows;
+        Self::range(table, rows)
+    }
+
+    /// The rows `rows` of the table, in order.
+    pub(crate) fn range(table: Arc<HashJoinTable>, rows: std::ops::Range<usize>) -> Self {
         let schema = BatchSchema {
             names: table.names.clone(),
             types: table.columns.iter().map(BuildColumn::column_type).collect(),
@@ -2478,7 +2497,8 @@ impl TableReplayStream {
         Self {
             table,
             schema,
-            next_row: 0,
+            next_row: rows.start,
+            end_row: rows.end,
             indices: Vec::with_capacity(BATCH_SIZE),
         }
     }
@@ -2486,10 +2506,10 @@ impl TableReplayStream {
 
 impl BatchStream for TableReplayStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        if self.next_row >= self.table.rows {
+        if self.next_row >= self.end_row {
             return Ok(None);
         }
-        let end = (self.next_row + BATCH_SIZE).min(self.table.rows);
+        let end = (self.next_row + BATCH_SIZE).min(self.end_row);
         self.indices.clear();
         self.indices.extend(self.next_row as u32..end as u32);
         self.next_row = end;
@@ -2515,6 +2535,153 @@ impl BatchStream for TableReplayStream {
     }
 
     fn close(&self) {}
+}
+
+/// Candidate pairs a streaming morsel of a [`BucketJoinSource`] covers: two batches, the
+/// size of the 256 KiB file morsels of the scans, so a morsel fits its slot of the bounded
+/// reorder queue.
+const JOIN_MORSEL_PAIRS: u64 = 2 * BATCH_SIZE as u64;
+
+/// [`JOIN_MORSEL_PAIRS`], or the value of the test hook `LOGQ_JOIN_MORSEL_PAIRS`, which lets
+/// tests cut the join of two forty-row tables into many morsels. Not a tuning interface.
+fn join_morsel_pairs() -> u64 {
+    static PAIRS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAIRS.get_or_init(|| {
+        std::env::var("LOGQ_JOIN_MORSEL_PAIRS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&pairs| pairs > 0)
+            .unwrap_or(JOIN_MORSEL_PAIRS)
+    })
+}
+
+/// A join built on its left input, as the source of a morsel pipeline: both tables are
+/// built, and what remains is to emit, for the left rows in order, each row's matches. A
+/// morsel is a contiguous range of left rows (`bucketJoin_chunks` in `lean/Logq/Join.lean`:
+/// replaying the ranges in order is replaying the table), so the workers emit the join and
+/// run the operators above it, and the sinks keep the left input's order as they do over a
+/// file. Ranges are cut where the number of candidate pairs before a row crosses a multiple
+/// of the morsel size, so a row with many matches does not share a morsel with many others;
+/// one row's matches are never split.
+pub(crate) struct BucketJoinSource {
+    left: Arc<HashJoinTable>,
+    right: Arc<HashJoinTable>,
+    left_keys: Vec<PathExpr>,
+    residual: Option<Formula>,
+    projections: Option<Arc<ScopedProjections>>,
+    variables: Variables,
+    registry: Arc<FunctionRegistry>,
+    /// `pairs_before[i]`: candidate pairs of the left rows before row `i`; one entry more
+    /// than there are rows.
+    pairs_before: Vec<u64>,
+    plan: JoinOutputPlan,
+}
+
+impl BucketJoinSource {
+    /// `left` is the left input's table and `right` the table [`HashJoinTable::build_bucketed`]
+    /// made of the right input for it.
+    pub(crate) fn new(
+        left: Arc<HashJoinTable>,
+        right: Arc<HashJoinTable>,
+        left_keys: Vec<PathExpr>,
+        residual: Option<Formula>,
+        projections: Option<&ScopedProjections>,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+    ) -> Self {
+        let mut pairs_before = Vec::with_capacity(left.rows + 1);
+        let mut pairs = 0u64;
+        pairs_before.push(pairs);
+        if let JoinHashIndex::ByProbeRow { matches, .. } = &right.index {
+            for &count in matches {
+                pairs += u64::from(count);
+                pairs_before.push(pairs);
+            }
+        } else {
+            // No right row matched: no left row has a pair.
+            pairs_before.resize(left.rows + 1, 0);
+        }
+        let replay = TableReplayStream::new(left.clone());
+        let plan = right.output_plan(replay.schema(), replay.scopes(), LogicalJoinType::Inner, projections);
+        Self {
+            left,
+            right,
+            left_keys,
+            residual,
+            projections: projections.cloned().map(Arc::new),
+            variables,
+            registry,
+            pairs_before,
+            plan,
+        }
+    }
+
+    pub(crate) fn schema(&self) -> &BatchSchema {
+        &self.plan.schema
+    }
+
+    pub(crate) fn scopes(&self) -> &[ColumnScope] {
+        &self.plan.scopes
+    }
+
+    /// Candidate pairs of the whole join (before the residual predicate).
+    fn pairs(&self) -> u64 {
+        *self.pairs_before.last().expect("one entry more than rows")
+    }
+
+    /// `(workers, morsels)` for `threads` workers: morsels of [`join_morsel_pairs`] pairs for a
+    /// streaming sink, at most one range per worker for a stateful one. No morsel when
+    /// nothing matches.
+    pub(crate) fn plan_morsels(&self, threads: usize, streaming: bool) -> (usize, usize) {
+        let pairs = self.pairs();
+        if pairs == 0 {
+            return (0, 0);
+        }
+        let mut morsels = pairs.div_ceil(join_morsel_pairs());
+        if !streaming {
+            morsels = morsels.min(threads as u64);
+        }
+        let morsels = usize::try_from(morsels).unwrap_or(usize::MAX).max(1);
+        (threads.min(morsels).max(1), morsels)
+    }
+
+    /// The left rows of morsel `morsel` of `morsels`: those whose first candidate pair falls
+    /// in the morsel's share of the pairs. The ranges of consecutive morsels are consecutive,
+    /// and together they hold every left row that has a match.
+    fn morsel_rows(&self, morsel: usize, morsels: usize) -> std::ops::Range<usize> {
+        let pairs = u128::from(self.pairs());
+        let bound = |index: usize| (pairs * index as u128 / morsels as u128) as u64;
+        let (low, high) = (bound(morsel), bound(morsel + 1));
+        let starts = &self.pairs_before[..self.left.rows];
+        starts.partition_point(|&before| before < low)..starts.partition_point(|&before| before < high)
+    }
+
+    /// The join's rows for morsel `morsel` of `morsels`, in the left input's order.
+    pub(crate) fn open_morsel(&self, morsel: usize, morsels: usize) -> Box<dyn BatchStream> {
+        self.open_rows(self.morsel_rows(morsel, morsels))
+    }
+
+    /// The whole join on the calling thread.
+    pub(crate) fn open(&self) -> Box<dyn BatchStream> {
+        self.open_rows(0..self.left.rows)
+    }
+
+    fn open_rows(&self, rows: std::ops::Range<usize>) -> Box<dyn BatchStream> {
+        let base = rows.start;
+        Box::new(
+            BatchHashJoinOperator::new(
+                Box::new(TableReplayStream::range(self.left.clone(), rows)),
+                self.right.clone(),
+                self.left_keys.clone(),
+                self.residual.clone(),
+                LogicalJoinType::Inner,
+                self.projections.as_deref(),
+                self.variables.clone(),
+                self.registry.clone(),
+            )
+            .with_probe_base(base),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3036,6 +3203,138 @@ mod build_side_tests {
         assert!(expected.2.len() > 100 * BATCH_SIZE);
         let (actual, _) = left_build(&left, &right, &["k"]);
         assert_eq!(actual, expected);
+    }
+
+    fn drain_stream(mut stream: Box<dyn BatchStream>) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in 0..batch.len {
+                if batch.selection.is_active(row, batch.len) {
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|column| BatchToRowAdapter::extract_value(column, row))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    /// `bucketJoin_chunks`: emitting the join morsel by morsel, in morsel order, gives the rows
+    /// of emitting it in one piece, for every number of morsels; the morsels' row ranges are
+    /// consecutive, and a left row's matches stay in one morsel.
+    #[test]
+    fn the_left_side_join_is_the_same_in_every_number_of_morsels() {
+        let left_rows = 3 * BATCH_SIZE + 17;
+        // Keys 0..40: key 0 has one huge bucket, keys 1..20 a few rows each, 20..40 none.
+        let left = Input {
+            alias: "l",
+            names: vec!["k", "t"],
+            batches: vec![(
+                vec![
+                    ints(
+                        &(0..left_rows)
+                            .map(|i| if i % 97 == 5 { None } else { Some((i % 40) as i64) })
+                            .collect::<Vec<_>>(),
+                    ),
+                    ints(&(0..left_rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                ],
+                None,
+            )],
+        };
+        let right_rows = 2 * BATCH_SIZE;
+        let right = Input {
+            alias: "r",
+            names: vec!["k", "u"],
+            batches: vec![(
+                vec![
+                    ints(
+                        &(0..right_rows)
+                            .map(|i| Some(if i % 3 == 0 { 0 } else { (i % 19 + 1) as i64 }))
+                            .collect::<Vec<_>>(),
+                    ),
+                    ints(&(0..right_rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                ],
+                None,
+            )],
+        };
+        let (left_keys, right_keys) = (vec![key("l", "k")], vec![key("r", "k")]);
+        let tracker = HashJoinTable::build_tracker(MemoryTracker::default());
+        let left_table = HashJoinTable::build_in(left.stream(), &left_keys, tracker.clone()).unwrap();
+        let tagged = JoinKeyTagOperator::new(right.stream(), left_table.clone(), right_keys);
+        let right_table = HashJoinTable::build_bucketed(Box::new(tagged), &left_table, tracker).unwrap();
+        let source = BucketJoinSource::new(
+            left_table,
+            right_table,
+            left_keys,
+            None,
+            None,
+            Variables::new(),
+            registry(),
+        );
+        let whole = drain_stream(source.open());
+        assert_eq!(whole.len() as u64, source.pairs());
+        assert_eq!(whole, right_build(&left, &right, &["k"]).2);
+
+        for morsels in [1, 2, 3, 7, 12, 64, 1000, 100_000] {
+            let mut rows = Vec::new();
+            let mut next_row = 0;
+            for morsel in 0..morsels {
+                let range = source.morsel_rows(morsel, morsels);
+                assert!(range.start >= next_row, "{morsels} morsels: ranges overlap");
+                // Rows skipped between two morsels have no match.
+                for skipped in next_row..range.start {
+                    assert_eq!(source.pairs_before[skipped], source.pairs_before[skipped + 1]);
+                }
+                next_row = range.end;
+                rows.extend(drain_stream(source.open_morsel(morsel, morsels)));
+            }
+            assert_eq!(rows, whole, "{morsels} morsels");
+        }
+
+        // A streaming sink gets morsels of two batches of pairs; a stateful one a range per worker.
+        let pairs = source.pairs();
+        assert_eq!(
+            source.plan_morsels(4, true),
+            (4, pairs.div_ceil(join_morsel_pairs()) as usize)
+        );
+        assert_eq!(source.plan_morsels(4, false), (4, 4));
+        assert_eq!(source.plan_morsels(1, false), (1, 1));
+    }
+
+    /// A join in which nothing matches has no morsel, and no rows.
+    #[test]
+    fn a_left_side_join_without_matches_has_no_morsel() {
+        let left = Input {
+            alias: "l",
+            names: vec!["k"],
+            batches: vec![(vec![ints(&[Some(1), Some(2)])], None)],
+        };
+        let right = Input {
+            alias: "r",
+            names: vec!["k"],
+            batches: vec![(vec![ints(&[Some(3), None])], None)],
+        };
+        let (left_keys, right_keys) = (vec![key("l", "k")], vec![key("r", "k")]);
+        let tracker = HashJoinTable::build_tracker(MemoryTracker::default());
+        let left_table = HashJoinTable::build_in(left.stream(), &left_keys, tracker.clone()).unwrap();
+        let tagged = JoinKeyTagOperator::new(right.stream(), left_table.clone(), right_keys);
+        let right_table = HashJoinTable::build_bucketed(Box::new(tagged), &left_table, tracker).unwrap();
+        let source = BucketJoinSource::new(
+            left_table,
+            right_table,
+            left_keys,
+            None,
+            None,
+            Variables::new(),
+            registry(),
+        );
+        assert_eq!(source.plan_morsels(8, true), (0, 0));
+        assert_eq!(source.plan_morsels(8, false), (0, 0));
+        assert!(drain_stream(source.open()).is_empty());
     }
 
     /// Both tables of a left-side build are charged to one tracker, and a build that does not
