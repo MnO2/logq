@@ -13,6 +13,8 @@
 
 - **Formulas as values: `x LIKE p`, comparisons, `AND`/`OR`/`NOT`, `IS NULL`, `IN`**. A projected formula (`user_agent like '%Firefox%' as ff`, `status_code >= 500 as failed`) is evaluated by the bitmap evaluator of WHERE (`batch_predicate`, proved equal to the row evaluator by `evalB_spec`): TRUE and FALSE become a boolean column and UNKNOWN its NULLs, with LIKE matched once per dictionary entry or distinct string. That evaluator says that some row fails, not which is first, so on that path the formula is evaluated again row by row up to the first failing row.
 
+- **`CAST` kernels for the scalar types**. Integer, float and boolean columns convert to each other and to strings in typed loops, and string columns parse to `Int`, `Float` and `Boolean` — once per dictionary entry for a dictionary column. A string that does not parse (`Type Mismatch`) or a float outside `Int64` (`Numeric Overflow`) is the error of its own row; `Mixed` and timestamp sources, and pairs of types that never convert, stay with the row evaluator.
+
 ### Verification
 
 - **`src/execution/batch_kernels.rs` tests**: every kernel against the bound row evaluator on the same batch, under four selections — same first failing row and error, same value (floats by bits) in every active row before it, MISSING in inactive rows — over plain and dictionary columns holding empty strings, text beyond ASCII (ß, final sigma, İ, the Kelvin sign, titlecase digraphs), bytes that are not UTF-8, NULL and MISSING; `split_part` for ten delimiters (empty, multi-byte, multi-character, U+FFFD) × nine indexes from `i64::MIN` to `i64::MAX`; shapes that must stay with the row evaluator; and functions a caller registers under a kernel's name.

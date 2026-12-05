@@ -22,13 +22,15 @@
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{ColumnBatch, ColumnScope, TypedColumn};
 use crate::execution::batch_expression::{BoundExpression, BoundFormula};
-use crate::execution::types::{ExpressionError, Formula};
+use crate::execution::types::{ExpressionError, Formula, cast_value};
 use crate::functions::FunctionRegistry;
 use crate::functions::registry::BuiltinKernel;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
+use crate::syntax::ast::CastType;
 use compact_str::CompactString;
 use std::borrow::Cow;
+use std::io::Write;
 use std::sync::Arc;
 
 /// What a kernel reads: the input batch of the projection and the context its formulas are
@@ -292,6 +294,10 @@ impl BoundExpression {
                 };
                 Some(Operand::Column(Cow::Owned(column)))
             }
+            Self::Cast(inner, kind) => {
+                let operand = inner.evaluate_column(input, active, frontier)?;
+                cast(operand, kind, len, active, frontier)
+            }
             // A formula as a value: TRUE and FALSE are booleans, UNKNOWN is NULL.
             Self::Logic(bound, formula) => {
                 let (yes, unknown) = truth(bound, formula, input, active, frontier);
@@ -303,6 +309,251 @@ impl BoundExpression {
             }
             _ => None,
         }
+    }
+}
+
+/// The NULL and MISSING bitmaps of a column.
+fn validity(column: &TypedColumn) -> (&Bitmap, &Bitmap) {
+    let (TypedColumn::Int64 { null, missing, .. }
+    | TypedColumn::Float64 { null, missing, .. }
+    | TypedColumn::Boolean { null, missing, .. }
+    | TypedColumn::Utf8 { null, missing, .. }
+    | TypedColumn::DictUtf8 { null, missing, .. }
+    | TypedColumn::DateTime { null, missing, .. }
+    | TypedColumn::Mixed { null, missing, .. }) = column;
+    (null, missing)
+}
+
+/// The rows of `column` that hold a value, are active and lie before the frontier: the rows
+/// on which a kernel may raise an error.
+fn evaluated_rows(column: &TypedColumn, active: &Bitmap, frontier: &Frontier) -> Bitmap {
+    let (null, missing) = validity(column);
+    let mut rows = null.and(missing);
+    rows.and_inplace(active);
+    rows_before(&rows, frontier.limit())
+}
+
+/// `CAST(operand AS kind)` (`cast_value`) for a typed operand: NULL and MISSING pass through,
+/// and a value that does not convert is its row's error. Sources without a typed kernel —
+/// `Mixed` and timestamp columns, and pairs of types `cast_value` always rejects — are `None`.
+fn cast<'a>(
+    operand: Operand<'a>,
+    kind: &CastType,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<Operand<'a>> {
+    let column = match operand {
+        Operand::Scalar(value) => {
+            return Some(Operand::Scalar(match cast_value(value, kind) {
+                Ok(value) => value,
+                Err(error) => {
+                    if let Some(row) = first_set_below(active, frontier.limit()) {
+                        frontier.fail(row, error);
+                    }
+                    Value::Null
+                }
+            }));
+        }
+        Operand::Column(column) => column,
+    };
+    let (null, missing) = validity(&column);
+    let output = match (column.as_ref(), kind) {
+        (TypedColumn::Int64 { .. }, CastType::Int)
+        | (TypedColumn::Float64 { .. }, CastType::Float)
+        | (TypedColumn::Boolean { .. }, CastType::Boolean)
+        | (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Varchar) => {
+            return Some(Operand::Column(column));
+        }
+        (TypedColumn::Int64 { data, .. }, CastType::Float) => TypedColumn::Float64 {
+            data: PaddedVec::from_vec(data.iter().map(|&value| value as f64).collect()),
+            null: null.clone(),
+            missing: missing.clone(),
+        },
+        (TypedColumn::Int64 { data, .. }, CastType::Varchar) => {
+            format_strings(&column, len, active, |row, out| push_i64(data[row], out))?
+        }
+        (TypedColumn::Float64 { data, .. }, CastType::Int) => {
+            let mut out = vec![0i64; len];
+            for row in set_rows(&evaluated_rows(&column, active, frontier)) {
+                match crate::common::types::f64_trunc_to_checked_i64(data[row]) {
+                    Some(value) => out[row] = value,
+                    None => {
+                        frontier.fail(row, ExpressionError::NumericOverflow);
+                        break;
+                    }
+                }
+            }
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            }
+        }
+        (TypedColumn::Float64 { data, .. }, CastType::Varchar) => format_strings(&column, len, active, |row, out| {
+            // `OrderedFloat`'s `to_string`, as `cast_value` formats it.
+            let _ = write!(out, "{}", ordered_float::OrderedFloat(data[row]));
+        })?,
+        (TypedColumn::Boolean { data, .. }, CastType::Int) => TypedColumn::Int64 {
+            data: PaddedVec::from_vec((0..len).map(|row| i64::from(data.is_set(row))).collect()),
+            null: null.clone(),
+            missing: missing.clone(),
+        },
+        (TypedColumn::Boolean { data, .. }, CastType::Varchar) => format_strings(&column, len, active, |row, out| {
+            out.extend_from_slice(if data.is_set(row) { b"true" } else { b"false" });
+        })?,
+        (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Int) => {
+            let mut out = vec![0i64; len];
+            parse_strings(
+                &column,
+                active,
+                frontier,
+                |text| text.parse::<i64>().ok(),
+                |row, value| out[row] = value,
+            );
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            }
+        }
+        (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Float) => {
+            let mut out = vec![0f64; len];
+            parse_strings(
+                &column,
+                active,
+                frontier,
+                |text| text.parse::<f64>().ok().filter(|value| value.is_finite()),
+                |row, value| out[row] = value,
+            );
+            TypedColumn::Float64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            }
+        }
+        (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Boolean) => {
+            let mut out = Bitmap::all_unset(len);
+            parse_strings(
+                &column,
+                active,
+                frontier,
+                |text| match CompactString::from_str_to_lowercase(text).as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+                |row, value| {
+                    if value {
+                        out.set(row)
+                    }
+                },
+            );
+            TypedColumn::Boolean {
+                data: out,
+                null: null.clone(),
+                missing: missing.clone(),
+            }
+        }
+        _ => return None,
+    };
+    Some(Operand::Column(Cow::Owned(output)))
+}
+
+/// `value.to_string()` appended to `out`.
+fn push_i64(value: i64, out: &mut Vec<u8>) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// A string column with the text `format` writes for each present active row of `column`.
+fn format_strings(
+    column: &TypedColumn,
+    len: usize,
+    active: &Bitmap,
+    mut format: impl FnMut(usize, &mut Vec<u8>),
+) -> Option<TypedColumn> {
+    let (null, missing) = validity(column);
+    let mut present = null.and(missing);
+    present.and_inplace(active);
+    let dense = present.count_ones() == len;
+    let mut data = Vec::with_capacity(len * 8 + 8);
+    let mut offsets = Vec::with_capacity(len + 1);
+    offsets.push(0u32);
+    for row in 0..len {
+        if dense || present.is_set(row) {
+            format(row, &mut data);
+        }
+        offsets.push(u32::try_from(data.len()).ok()?);
+    }
+    Some(TypedColumn::Utf8 {
+        data: PaddedVec::from_vec(data),
+        offsets: PaddedVec::from_vec(offsets),
+        null: null.clone(),
+        missing: missing.clone(),
+    })
+}
+
+/// Parses the strings of the rows a cast evaluates, in row order, passing each value to
+/// `store`; the first string `parse` rejects is its row's `TypeMismatch`. A dictionary entry
+/// is parsed once. Bytes that are not UTF-8 never parse: the row evaluator reads them with
+/// U+FFFD, which no number or boolean contains.
+fn parse_strings<T: Copy>(
+    column: &TypedColumn,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+    parse: impl Fn(&str) -> Option<T>,
+    mut store: impl FnMut(usize, T),
+) {
+    let parse = |bytes: &[u8]| std::str::from_utf8(bytes).ok().and_then(&parse);
+    let rows = evaluated_rows(column, active, frontier);
+    match column {
+        TypedColumn::Utf8 { data, offsets, .. } => {
+            for row in set_rows(&rows) {
+                match parse(&data[offsets[row] as usize..offsets[row + 1] as usize]) {
+                    Some(value) => store(row, value),
+                    None => {
+                        frontier.fail(row, ExpressionError::TypeMismatch);
+                        return;
+                    }
+                }
+            }
+        }
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            ..
+        } => {
+            let mut parsed: Vec<Option<Option<T>>> = vec![None; dict_offsets.len().saturating_sub(1)];
+            for row in set_rows(&rows) {
+                let code = codes[row] as usize;
+                let entry = *parsed[code].get_or_insert_with(|| {
+                    parse(&dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize])
+                });
+                match entry {
+                    Some(value) => store(row, value),
+                    None => {
+                        frontier.fail(row, ExpressionError::TypeMismatch);
+                        return;
+                    }
+                }
+            }
+        }
+        _ => unreachable!("string columns only"),
     }
 }
 
@@ -521,15 +772,20 @@ pub(crate) mod tests {
     /// before it the same value in every active row, with MISSING in the inactive ones.
     /// Returns whether a kernel evaluated the expression.
     pub(crate) fn kernel_matches_rows(expression: &Expression, columns: &[(&str, TypedColumn)]) -> bool {
-        let registry = std::sync::Arc::new(crate::functions::register_all().unwrap());
         let len = columns.first().map_or(1, |(_, column)| match column {
             TypedColumn::Int64 { data, .. } | TypedColumn::DateTime { data, .. } => data.len(),
             TypedColumn::Float64 { data, .. } => data.len(),
             TypedColumn::Utf8 { offsets, .. } => offsets.len() - 1,
             TypedColumn::DictUtf8 { codes, .. } => codes.len(),
             TypedColumn::Mixed { data, .. } => data.len(),
-            TypedColumn::Boolean { null, .. } => null.words.len() * 64,
+            TypedColumn::Boolean { .. } => panic!("a bitmap does not know its length: use kernel_matches"),
         });
+        kernel_matches(expression, columns, len)
+    }
+
+    /// [`kernel_matches_rows`] for columns of `len` rows.
+    pub(crate) fn kernel_matches(expression: &Expression, columns: &[(&str, TypedColumn)], len: usize) -> bool {
+        let registry = std::sync::Arc::new(crate::functions::register_all().unwrap());
         let schema = BatchSchema {
             names: columns.iter().map(|(name, _)| (*name).to_string()).collect(),
             types: vec![ColumnType::Mixed; columns.len()],
@@ -910,6 +1166,239 @@ pub(crate) mod tests {
                 let nested = call("lower", vec![expression]);
                 assert!(!kernel_matches_rows(&nested, &columns), "{nested:?}");
             }
+        }
+    }
+
+    pub(crate) fn floats(cells: &[Cell<f64>]) -> TypedColumn {
+        let (null, missing) = bitmaps(cells);
+        TypedColumn::Float64 {
+            data: PaddedVec::from_vec(
+                cells
+                    .iter()
+                    .map(|cell| if let Is(value) = cell { *value } else { 0.0 })
+                    .collect(),
+            ),
+            null,
+            missing,
+        }
+    }
+
+    pub(crate) fn booleans(cells: &[Cell<bool>]) -> TypedColumn {
+        let (null, missing) = bitmaps(cells);
+        let mut data = Bitmap::all_unset(cells.len());
+        for (row, cell) in cells.iter().enumerate() {
+            if matches!(cell, Is(true)) {
+                data.set(row);
+            }
+        }
+        TypedColumn::Boolean { data, null, missing }
+    }
+
+    fn cast_to(expression: Expression, kind: CastType) -> Expression {
+        Expression::Cast(Box::new(expression), kind)
+    }
+
+    const KINDS: [CastType; 4] = [CastType::Int, CastType::Float, CastType::Varchar, CastType::Boolean];
+
+    #[test]
+    fn push_i64_writes_the_decimal_text_of_to_string() {
+        for value in [
+            0,
+            1,
+            -1,
+            9,
+            10,
+            -10,
+            12345,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+            1_000_000_007,
+        ] {
+            let mut out = b"x".to_vec();
+            push_i64(value, &mut out);
+            assert_eq!(String::from_utf8(out).unwrap(), format!("x{value}"));
+        }
+    }
+
+    #[test]
+    fn cast_kernels_match_rows_for_every_source_and_target_type() {
+        let numbers = ints(&[Is(0), Is(-1), Null, Is(i64::MAX), Missing, Is(i64::MIN), Is(42), Is(1)]);
+        // Finite values, then values whose cast to an integer overflows.
+        let finite = floats(&[
+            Is(0.0),
+            Is(-0.0),
+            Null,
+            Is(1.5),
+            Missing,
+            Is(-2.999),
+            Is(9_007_199_254_740_993.0),
+            Is(-9_223_372_036_854_775_808.0),
+            Is(1e-7),
+            Is(0.1 + 0.2),
+            Is(1e21),
+            Is(f64::MIN_POSITIVE),
+        ]);
+        let truths = booleans(&[Is(true), Is(false), Null, Is(true), Missing, Is(false)]);
+        let mut columns = vec![(numbers, 8), (finite, 12), (truths, 6)];
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9_223_372_036_854_775_808.0,
+            -9.3e18,
+            1e300,
+        ] {
+            // The failing value sits behind good rows, a NULL and a MISSING.
+            columns.push((floats(&[Is(1.0), Null, Missing, Is(2.5), Is(bad), Is(3.0), Is(bad)]), 7));
+        }
+        for (column, len) in columns {
+            for kind in KINDS {
+                let expression = cast_to(field("x"), kind.clone());
+                let used = kernel_matches(&expression, &[("x", column.clone())], len);
+                // Pairs `cast_value` always rejects are left to the row evaluator.
+                let rejected = matches!(
+                    (&column, &kind),
+                    (
+                        TypedColumn::Int64 { .. } | TypedColumn::Float64 { .. },
+                        CastType::Boolean
+                    ) | (TypedColumn::Boolean { .. }, CastType::Float)
+                );
+                assert_eq!(used, !rejected, "{expression:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cast_kernels_parse_plain_and_dictionary_strings_like_rows() {
+        let good: &[&[Cell<&[u8]>]] = &[
+            &[
+                Is(b"12"),
+                Is(b"-7"),
+                Null,
+                Is(b"+5"),
+                Missing,
+                Is(b"0"),
+                Is(b"12"),
+                Is(b"9223372036854775807"),
+            ],
+            &[
+                Is(b"1.5"),
+                Is(b"1e3"),
+                Null,
+                Is(b"-0"),
+                Missing,
+                Is(b".5"),
+                Is(b"5."),
+                Is(b"1E-2"),
+                Is(b"12"),
+            ],
+            &[
+                Is(b"true"),
+                Is(b"FALSE"),
+                Null,
+                Is(b"True"),
+                Missing,
+                Is(b"fAlSe"),
+                Is(b"true"),
+            ],
+        ];
+        let bad: &[&[u8]] = &[
+            b"",
+            b" 5",
+            b"5 ",
+            b"abc",
+            b"1.5",
+            b"0x10",
+            b"9223372036854775808",
+            b"-9223372036854775809",
+            b"inf",
+            b"-inf",
+            b"NaN",
+            b"infinity",
+            b"1e999",
+            b"yes",
+            b"1",
+            b"tru\xc3\xa9",
+            b"\xff",
+            "\u{212a}".as_bytes(),
+            b"+",
+            b"-",
+        ];
+        let mut sources: Vec<Vec<Cell<&[u8]>>> = good.iter().map(|cells| cells.to_vec()).collect();
+        for value in bad {
+            // Each doubtful string behind good ones and absent cells, and repeated.
+            sources.push(vec![
+                Is(b"12"),
+                Null,
+                Missing,
+                Is(b"true"),
+                Is(*value),
+                Is(b"1.5"),
+                Is(*value),
+            ]);
+            sources.push(vec![Is(*value)]);
+        }
+        for cells in &sources {
+            for column in [utf8(cells), dict(cells)] {
+                for kind in KINDS {
+                    let expression = cast_to(field("x"), kind);
+                    assert!(
+                        kernel_matches_rows(&expression, &[("x", column.clone())]),
+                        "{expression:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cast_kernels_compose_and_leave_dynamic_sources_to_rows() {
+        let strings = utf8(&[Is(b"12"), Is(b"-7"), Null, Is(b"x"), Missing, Is(b"8")]);
+        let numbers = ints(&[Is(3), Is(-4), Null, Is(i64::MAX), Missing, Is(0)]);
+        let columns = [("s", strings), ("n", numbers)];
+        for expression in [
+            cast_to(cast_to(field("n"), CastType::Varchar), CastType::Int),
+            cast_to(
+                cast_to(cast_to(field("n"), CastType::Float), CastType::Varchar),
+                CastType::Float,
+            ),
+            call("upper", vec![cast_to(field("n"), CastType::Varchar)]),
+            cast_to(call("lower", vec![field("s")]), CastType::Int),
+            cast_to(
+                logic(compare(Relation::GreaterEqual, field("n"), int(0))),
+                CastType::Int,
+            ),
+            cast_to(
+                logic(compare(Relation::GreaterEqual, field("n"), int(0))),
+                CastType::Varchar,
+            ),
+            cast_to(
+                call(
+                    "split_part",
+                    vec![cast_to(field("n"), CastType::Varchar), text("-"), int(2)],
+                ),
+                CastType::Int,
+            ),
+            // Constants: cast once, and a failure is the first active row's.
+            cast_to(text("17"), CastType::Int),
+            cast_to(text("bad"), CastType::Int),
+            cast_to(Expression::Constant(Value::Null), CastType::Float),
+            cast_to(Expression::Constant(Value::Float(f64::NAN.into())), CastType::Int),
+            call("lower", vec![cast_to(text("bad"), CastType::Boolean)]),
+        ] {
+            assert!(kernel_matches_rows(&expression, &columns), "{expression:?}");
+        }
+        let mixed = TypedColumn::Mixed {
+            data: vec![Value::Int(1), Value::String("2".into()), Value::Boolean(true)],
+            null: Bitmap::all_set(3),
+            missing: Bitmap::all_set(3),
+        };
+        for kind in KINDS {
+            assert!(!kernel_matches_rows(
+                &cast_to(field("x"), kind),
+                &[("x", mixed.clone())]
+            ));
         }
     }
 }
