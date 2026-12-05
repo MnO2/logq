@@ -2272,6 +2272,78 @@ theorem kWayMerge_heap_unique {cmp : α → α → Ordering} (hc : Lawful cmp) {
 
 end ExternalSort
 
+/-! ## Late materialization (`SELECT *`, `src/execution/star_scan.rs`)
+
+A `SELECT *` over JSONL does not decode a record for every line before its WHERE looks at it.
+The scan yields one *scanned row* per line: the columns the WHERE and the ORDER BY read, and the
+line itself (`JsonProjection::with_line`). The filter, the sort and the bounded top-N are the
+batch operators on those columns; the record is decoded from its line only for the rows that
+are returned (`star_scan::decode_row`, with the row reader's decoder).
+
+Here `α` is the scanned rows, `β` the records and `decode : α → β`. The hypotheses say that the
+batch predicate `q` and the batch comparator `c`, which see only the scanned columns, decide as
+the row pipeline's predicate `p` and comparator `cmp` decide on the decoded record — which holds
+because the scanned columns are the record's fields of those names, decoded by the same rules.
+The theorems then say that decoding last is decoding first: `lateFilter`, `lateSort`, `lateTopN`,
+and the two plans `lateFilterSort` and `lateFilterTopN`.
+
+Not modelled: that the scan's columns agree with the decoded record (tested: the batch scan and
+the row reader are compared field by field, and `tests/star_execution.rs` compares whole
+queries), and errors — both pipelines validate every line they read and report the first failing
+row, and a LIMIT without ORDER BY stays on the row reader.
+-/
+
+section LateMaterialization
+
+variable {α : Type u} {β : Type v}
+
+/-- **Filter, then decode.** Filtering the scanned rows and decoding the survivors gives the
+rows the row pipeline keeps: decode every line, then filter the records. -/
+theorem lateFilter (decode : α → β) {p : β → Bool} {q : α → Bool}
+    (hq : ∀ a, q a = p (decode a)) (xs : List α) :
+    (xs.filter q).map decode = (xs.map decode).filter p := by
+  rw [List.filter_map]
+  congr 1
+  exact List.filter_congr fun a _ => hq a
+
+/-- **Sort, then decode.** The stable sort of the scanned rows by the batch comparator, decoded,
+is the stable sort of the decoded records: the same rows in the same order, ties included. -/
+theorem lateSort (decode : α → β) {cmp : β → β → Ordering} {c : α → α → Ordering}
+    (hc : ∀ a b, c a b = cmp (decode a) (decode b)) (xs : List α) :
+    (stableSort c xs).map decode = stableSort cmp (xs.map decode) := by
+  unfold stableSort
+  exact List.map_mergeSort fun a _ b _ => by rw [hc]
+
+/-- **Top-N, then decode.** The bounded heap over the scanned rows keeps exactly the rows whose
+records the row pipeline's heap keeps, in the same order — so only `k` records are ever decoded. -/
+theorem lateTopN (decode : α → β) {cmp : β → β → Ordering} (hcmp : Lawful cmp)
+    {c : α → α → Ordering} (hc : ∀ a b, c a b = cmp (decode a) (decode b)) (k : Nat)
+    (xs : List α) :
+    (topN c k xs).map decode = topN cmp k (xs.map decode) := by
+  have hlaw : Lawful c := by
+    have : c = fun a b => cmp (decode a) (decode b) := funext fun a => funext fun b => hc a b
+    rw [this]
+    exact hcmp.comap decode
+  rw [topN_eq_take hlaw, topN_eq_take hcmp, List.map_take, lateSort decode hc]
+
+/-- `SELECT * … WHERE p ORDER BY keys`: filter and sort the scanned rows, decode at the end. -/
+theorem lateFilterSort (decode : α → β) {p : β → Bool} {q : α → Bool}
+    (hq : ∀ a, q a = p (decode a)) {cmp : β → β → Ordering} {c : α → α → Ordering}
+    (hc : ∀ a b, c a b = cmp (decode a) (decode b)) (xs : List α) :
+    (stableSort c (xs.filter q)).map decode = stableSort cmp ((xs.map decode).filter p) := by
+  rw [lateSort decode hc, lateFilter decode hq]
+
+/-- `SELECT * … WHERE p ORDER BY keys LIMIT k`: filter the scanned rows, keep the top `k`,
+decode those. -/
+theorem lateFilterTopN (decode : α → β) {p : β → Bool} {q : α → Bool}
+    (hq : ∀ a, q a = p (decode a)) {cmp : β → β → Ordering} (hcmp : Lawful cmp)
+    {c : α → α → Ordering} (hc : ∀ a b, c a b = cmp (decode a) (decode b)) (k : Nat)
+    (xs : List α) :
+    (topN c k (xs.filter q)).map decode = topN cmp k ((xs.map decode).filter p) := by
+  rw [lateTopN decode hcmp hc, lateFilter decode hq]
+
+end LateMaterialization
+
 /-! ## Examples -/
 
 namespace Examples
