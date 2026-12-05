@@ -1884,7 +1884,8 @@ impl Node {
                                 orderings.clone(),
                             )
                         }
-                        .with_memory_tracker(memory.clone());
+                        .with_memory_tracker(memory.clone())
+                        .with_threads(options.threads);
                         Some(Ok(Box::new(op) as Box<dyn BatchStream>))
                     }
                     Some(Err(e)) => Some(Err(e)),

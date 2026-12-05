@@ -1,30 +1,40 @@
-//! Batch ORDER BY: compacts active rows, sorts a permutation index with columnar comparators,
-//! and emits sorted batches; with LIMIT it keeps a bounded top-N and materializes only accepted
-//! rows (`try_push_lazy`).
+//! Batch ORDER BY. Without LIMIT it retains the input batches as columns, sorts normalized key
+//! entries in parallel and gathers sorted batches on demand (`columnar_sort`); with LIMIT it
+//! keeps a bounded top-N and materializes only accepted rows (`try_push_lazy`).
 
 use crate::common::types::Value;
 use crate::execution::batch::*;
-use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
-use crate::execution::prefix_sort::{BoundedTopN, compare_values};
+use crate::execution::columnar_sort::{RowStore, SortKey};
+use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
+use crate::execution::prefix_sort::BoundedTopN;
 use crate::execution::stream::Record;
 use crate::execution::types::{Ordering, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
-use std::cmp;
 
-/// Batch-native ORDER BY operator. Consumes all batches, compacts active rows
-/// into dense columns, sorts using a permutation index on columnar comparators,
-/// then emits sorted batches.
+/// The retained rows of a full sort and the order to emit them in.
+struct SortedRows {
+    store: RowStore,
+    order: Vec<u64>,
+    next: usize,
+}
+
+/// Batch-native ORDER BY operator. Consumes all batches, then emits sorted batches: the whole
+/// input in stable sorted order, or its first `limit` rows.
 pub(crate) struct BatchOrderByOperator {
     child: Box<dyn BatchStream>,
     sort_columns: Vec<PathExpr>,
     orderings: Vec<Ordering>,
     schema: BatchSchema,
     consumed: bool,
+    /// Output of the bounded top-N.
     result_batches: Vec<ColumnBatch>,
     emit_idx: usize,
+    /// Output of the full sort.
+    sorted: Option<SortedRows>,
     limit: Option<usize>,
+    threads: usize,
     memory: MemoryReservation,
     #[cfg(test)]
     peak_retained_rows: usize,
@@ -62,7 +72,9 @@ impl BatchOrderByOperator {
             consumed: false,
             result_batches: Vec::new(),
             emit_idx: 0,
+            sorted: None,
             limit,
+            threads: 1,
             memory: MemoryReservation::default(),
             #[cfg(test)]
             peak_retained_rows: 0,
@@ -74,101 +86,47 @@ impl BatchOrderByOperator {
         self
     }
 
+    /// Threads the full sort may use for key encoding and sorting.
+    pub(crate) fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
+    }
+
+    /// The sort keys as output columns. The batch planner admits single-name keys only; a name
+    /// that is not an output column is MISSING on every row and ties them all.
+    fn sort_keys(&self) -> Vec<SortKey> {
+        self.sort_columns
+            .iter()
+            .enumerate()
+            .map(|(index, path)| SortKey {
+                column: match path.path_segments.last() {
+                    Some(PathSegment::AttrName(name)) => self.schema.names.iter().rposition(|column| column == name),
+                    _ => None,
+                },
+                descending: self.orderings.get(index) == Some(&Ordering::Desc),
+            })
+            .collect()
+    }
+
     fn consume_and_sort(&mut self) -> StreamResult<()> {
         if let Some(limit) = self.limit {
             return self.consume_top_n(limit);
         }
 
-        // Phase 1: Collect all active rows into accumulated columns
-        let mut all_values: Vec<Vec<Value>> = Vec::new();
-        let num_cols = self.schema.names.len();
-        for _ in 0..num_cols {
-            all_values.push(Vec::new());
-        }
-
+        let mut store = RowStore::new(self.sort_keys(), self.schema.names.len());
         let track_memory = self.memory.is_enabled();
-        while let Some(mut batch) = self.child.next_batch()? {
-            let mut input_memory = MemoryReservation::new(self.memory.tracker());
+        while let Some(batch) = self.child.next_batch()? {
+            store.push(RowStore::compact(batch));
             if track_memory {
-                input_memory.add(estimate_batch(&batch))?;
-            }
-            for row in 0..batch.len {
-                if !batch.selection.is_active(row, batch.len) {
-                    continue;
-                }
-                for (col_idx, col) in batch.columns.iter_mut().enumerate() {
-                    let val = take_value(col, row);
-                    if track_memory {
-                        // Covers growing input columns plus the later gather's
-                        // destination slots; payload ownership is moved once.
-                        self.memory
-                            .add(estimate_value(&val).saturating_add(3 * std::mem::size_of::<Value>()))?;
-                    }
-                    all_values[col_idx].push(val);
-                }
+                // The retained columns plus the sort's entry and order words for their rows.
+                self.memory.resize(store.retained_bytes())?;
             }
         }
-
-        let total_rows = if num_cols > 0 { all_values[0].len() } else { 0 };
-        if total_rows == 0 {
+        if store.is_empty() || self.schema.names.is_empty() {
             return Ok(());
         }
-
-        // Phase 2: Resolve sort column indices
-        let sort_col_indices: Vec<Option<usize>> = self
-            .sort_columns
-            .iter()
-            .map(|path| {
-                if let Some(PathSegment::AttrName(name)) = path.path_segments.last() {
-                    self.schema.names.iter().rposition(|n| n == name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Phase 3: Build permutation index and sort
-        if track_memory {
-            // Permutation plus the stable sort's scratch space.
-            self.memory
-                .add(total_rows.saturating_mul(2 * std::mem::size_of::<usize>()))?;
-        }
-        let mut indices: Vec<usize> = (0..total_rows).collect();
-        indices.sort_by(|&a, &b| {
-            for (i, col_idx_opt) in sort_col_indices.iter().enumerate() {
-                let col_idx = match col_idx_opt {
-                    Some(idx) => *idx,
-                    None => continue,
-                };
-                let va = &all_values[col_idx][a];
-                let vb = &all_values[col_idx][b];
-                let ord = compare_values(va, vb);
-                if ord == cmp::Ordering::Equal {
-                    continue;
-                }
-                let ordering = self.orderings.get(i).copied().unwrap_or(Ordering::Asc);
-                return match ordering {
-                    Ordering::Asc => ord,
-                    Ordering::Desc => ord.reverse(),
-                };
-            }
-            cmp::Ordering::Equal
-        });
-
-        // Phase 4: Scatter into sorted order and emit as batches
-        let mut sorted_values: Vec<Vec<Value>> = Vec::with_capacity(num_cols);
-        for values in all_values.iter_mut().take(num_cols) {
-            let mut col_data = Vec::with_capacity(total_rows);
-            for &idx in &indices {
-                col_data.push(std::mem::replace(&mut values[idx], Value::Missing));
-            }
-            sorted_values.push(col_data);
-        }
-
-        drop(all_values);
-        drop(indices);
-        self.emit_sorted_values(sorted_values, total_rows)?;
-
+        let order = store.sorted_order(self.threads);
+        self.sorted = Some(SortedRows { store, order, next: 0 });
         Ok(())
     }
 
@@ -320,6 +278,15 @@ impl BatchStream for BatchOrderByOperator {
             self.consumed = true;
             self.consume_and_sort()?;
         }
+        if let Some(sorted) = &mut self.sorted {
+            if sorted.next == sorted.order.len() {
+                return Ok(None);
+            }
+            let end = (sorted.next + BATCH_SIZE).min(sorted.order.len());
+            let batch = sorted.store.gather(&sorted.order[sorted.next..end], &self.schema.names);
+            sorted.next = end;
+            return Ok(Some(batch));
+        }
         if self.emit_idx < self.result_batches.len() {
             let idx = self.emit_idx;
             self.emit_idx += 1;
@@ -352,8 +319,10 @@ impl BatchStream for BatchOrderByOperator {
 mod tests {
     use super::*;
     use crate::common::types::Value;
+    use crate::execution::prefix_sort::compare_values;
     use crate::simd::padded_vec::PaddedVec;
     use ordered_float::OrderedFloat;
+    use std::cmp;
 
     struct OneBatch {
         batch: Option<ColumnBatch>,

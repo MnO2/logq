@@ -14,6 +14,7 @@ pub mod batch_scan;
 pub(crate) mod batch_setop;
 pub(crate) mod batch_streaming_groupby;
 pub mod batch_tokenizer;
+pub(crate) mod columnar_sort;
 pub mod datasource;
 #[cfg(any(test, feature = "bench-internals"))]
 pub(crate) mod expression_probe;

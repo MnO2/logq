@@ -31,7 +31,15 @@ fn encode_bool(value: bool, dest: &mut [u8]) {
 /// `(-2^53, +2^53)` (`prefixKey64_exact_interior`); equal keys at/beyond `±2^53` resolve via
 /// exact `compare_records`.
 fn encode_number(value: f64, dest: &mut [u8]) {
-    let encoded = if value.is_nan() {
+    dest[..8].copy_from_slice(&number_prefix_key(value).to_be_bytes());
+}
+
+/// The order-preserving 64-bit key of a binary64 (or of `i64 as f64`): unsigned comparison of
+/// keys is `OrderedFloat::cmp` (`compare_encodeNumber64` in `lean/Logq/IEEE.lean`), with every
+/// NaN mapped to the largest key and both zeros to one key.
+#[inline]
+pub(crate) fn number_prefix_key(value: f64) -> u64 {
+    if value.is_nan() {
         u64::MAX
     } else {
         // OrderedFloat considers signed zero equal, so preserve input ties.
@@ -41,9 +49,15 @@ fn encode_number(value: f64, dest: &mut [u8]) {
             value.to_bits()
         };
         if bits & (1 << 63) != 0 { !bits } else { bits ^ (1 << 63) }
-    };
-    dest[..8].copy_from_slice(&encoded.to_be_bytes());
+    }
 }
+
+/// Keys strictly between these are numbers inside `(-2^53, +2^53)`, where `i64 as f64` is exact
+/// and so equal keys mean equal numbers (`prefixKey64_exact_interior` in
+/// `lean/Logq/ValueIEEE.lean`). At or beyond them distinct `i64` values, or `i64::MAX` and
+/// `2^63`, can share a key and must be compared exactly.
+pub(crate) const PREFIX_NEG_2P53: u64 = 0x3CBF_FFFF_FFFF_FFFF;
+pub(crate) const PREFIX_POS_2P53: u64 = 0xC340_0000_0000_0000;
 
 /// Encode DateTime as i64 epoch seconds, sign-flipped big-endian.
 #[inline]
@@ -65,15 +79,15 @@ fn encode_string_prefix(s: &str, dest: &mut [u8], prefix_len: usize) {
     }
 }
 
-const TYPE_TAG_NULL: u8 = 0x00;
-const TYPE_TAG_BOOL: u8 = 0x01;
-const TYPE_TAG_INT: u8 = 0x02;
-const TYPE_TAG_STRING: u8 = 0x04;
-const TYPE_TAG_DATETIME: u8 = 0x05;
-const TYPE_TAG_HOST: u8 = 0x06;
-const TYPE_TAG_HTTP_REQUEST: u8 = 0x07;
-const TYPE_TAG_OBJECT: u8 = 0x08;
-const TYPE_TAG_ARRAY: u8 = 0x09;
+pub(crate) const TYPE_TAG_NULL: u8 = 0x00;
+pub(crate) const TYPE_TAG_BOOL: u8 = 0x01;
+pub(crate) const TYPE_TAG_INT: u8 = 0x02;
+pub(crate) const TYPE_TAG_STRING: u8 = 0x04;
+pub(crate) const TYPE_TAG_DATETIME: u8 = 0x05;
+pub(crate) const TYPE_TAG_HOST: u8 = 0x06;
+pub(crate) const TYPE_TAG_HTTP_REQUEST: u8 = 0x07;
+pub(crate) const TYPE_TAG_OBJECT: u8 = 0x08;
+pub(crate) const TYPE_TAG_ARRAY: u8 = 0x09;
 
 const NULL_BYTE_NON_NULL: u8 = 0x00;
 const NULL_BYTE_NULL: u8 = 0xFF;
@@ -122,6 +136,15 @@ pub(crate) fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         // Same-type complex values remain ties. Different type families must
         // have a consistent order to keep sorting and heap comparison transitive.
         _ => type_rank(a).cmp(&type_rank(b)),
+    }
+}
+
+/// `compare_values(value, &Value::String(text))` without building the string value.
+pub(crate) fn compare_value_with_str(value: &Value, text: &str) -> std::cmp::Ordering {
+    match value {
+        Value::String(other) => other.as_str().cmp(text),
+        Value::Null | Value::Missing => std::cmp::Ordering::Greater,
+        other => type_rank(other).cmp(&TYPE_TAG_STRING),
     }
 }
 
@@ -561,8 +584,6 @@ impl PrefixSortEncoder {
                     if descending {
                         raw = !raw;
                     }
-                    const PREFIX_NEG_2P53: u64 = 0x3CBF_FFFF_FFFF_FFFF;
-                    const PREFIX_POS_2P53: u64 = 0xC340_0000_0000_0000;
                     if raw > PREFIX_NEG_2P53 && raw < PREFIX_POS_2P53 {
                         continue;
                     }
