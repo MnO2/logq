@@ -38,7 +38,13 @@ pub(crate) fn is_time_ordered(format: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn is_dynamic_format(format: &str) -> bool {
-    matches!(format, "jsonl" | "clf" | "combined") || format.starts_with("regex:")
+    format == "jsonl" || is_regex_format(format)
+}
+
+/// The formats a [`RegexFormat`] defines: the built-in `clf` and `combined`, and a
+/// `--format-file` definition (`regex:<path>`).
+pub(crate) fn is_regex_format(format: &str) -> bool {
+    matches!(format, "clf" | "combined") || format.starts_with("regex:")
 }
 
 /// Fast UTC ISO 8601 timestamp parser for the common AWS log format.
