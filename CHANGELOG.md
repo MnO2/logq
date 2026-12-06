@@ -1,12 +1,16 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Scalar subqueries evaluated once; stdin read at most once (2026-12-06)
+## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` (2026-12-06)
 
 ### Fixed
 
 - **Scalar subqueries returned wrong answers and ran once per row (verification finding #21)**: `(SELECT …)` used as a value was evaluated again for every outer row with that row's fields in scope, so an unqualified column the outer table also has named the outer row's value: `select v, (select max(v) from it) as x from it` returned each row's own `v`, and `where v >= (select max(v) from it)` kept every row (the README's own `sent_bytes > (select avg(sent_bytes) from it)` example was affected). The query also took quadratic time. `Expression::materialize_subqueries` now evaluates each scalar subquery once, before the outer query, like `IN` and `EXISTS` (`SemiJoinSet::eval_scalar`), so the outer query can run in batches and in parallel: on the 1 GB benchmark corpus `select count(*) from it where latency > (select avg(latency) from it)` takes 0.38 s, with DuckDB's answer.
 - **Scalar subqueries with several rows or columns are errors** (SQL's cardinality rule, as DuckDB): a SELECT list of several expressions is rejected while planning (`scalar subquery must return exactly one column, but its SELECT list has N`, also by `explain`); a second row, or a `SELECT *` row with several fields, fails when the subquery runs (`scalar subquery returned more than one row` / `… must return exactly one column`). They used to give the first column of the first row. No row is still `NULL`. Only two rows of the subquery are read.
 - **Queries that read stdin twice answered from an empty second read (finding #22)**: a subquery over the outer stdin table, both sides of a set operation over stdin, or a CTE over stdin used twice saw standard input already consumed (`select v from it union all select v from it` returned 3 rows for 6). The planner now counts every stdin scan of the plan, subqueries included, and rejects a second one (`Stdin can only be read once …`), generalising the existing join check.
+
+### Performance
+
+- **JSONL `count(*)` keeps the key prediction (`src/execution/json_reader.rs`)**: with no field to read, `KeyResolver::resolve` returned before remembering any key, so the window scanner's raw-byte key match (`match_predicted_quoted`) never hit and every key was decoded and validated: `count(*)` was 1.5× slower than `count(*) where region is not missing`. Keys are now remembered as `None`. 1 GB JSONL, 4.68M rows: one thread 926 → 531 ms (median of 9; DuckDB 2.0.1 with an explicit schema: 479 ms), default threads 112 → 74.5 ms (DuckDB: 86.8 ms).
 
 ### Verification
 

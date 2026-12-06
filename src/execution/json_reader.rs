@@ -66,11 +66,11 @@ impl KeyResolver {
     /// object. Keys are compared as the decoded key text's bytes, which is
     /// the string comparison it always was; the fast path hands pure-ASCII
     /// spans here without making a `&str` of them first.
+    ///
+    /// A resolver without fields (`count(*)`) still remembers its keys, as `None`: the window
+    /// scanner confirms a remembered key against the raw input and so skips decoding it.
     #[inline]
     pub(crate) fn resolve(&mut self, position: usize, key: &[u8]) -> Option<usize> {
-        if self.fields.is_empty() {
-            return None;
-        }
         if let Some(&(len, field, _)) = self.predictions.get(position) {
             let start = position * PREDICTED_KEY_BYTES;
             if len == key.len() && self.keys[start..start + len] == *key {
@@ -755,17 +755,24 @@ mod tests {
         assert_eq!(resolver.misses, 7);
     }
 
-    /// `count(*)` wants no fields: no key is compared, looked up or remembered.
+    /// `count(*)` wants no fields, but its keys are still remembered: the window scanner
+    /// confirms a remembered key against the raw input (`match_predicted_quoted`) instead of
+    /// decoding and validating every key, which made `count(*)` 1.5× slower than a count that
+    /// reads a field. Only the first row is looked up.
     #[test]
-    fn key_resolver_without_fields_does_no_work() {
+    fn key_resolver_without_fields_still_predicts_keys() {
         let mut resolver = KeyResolver::new::<&str>(&[]);
+        let row = ["timestamp", "status", "a", ""];
         for _ in 0..3 {
-            for (position, key) in ["a", "b", "a", ""].into_iter().enumerate() {
+            for (position, key) in row.into_iter().enumerate() {
                 assert_eq!(resolver.resolve(position, key.as_bytes()), None);
             }
         }
-        assert_eq!(resolver.misses, 0);
-        assert_eq!(resolver.remembered_bytes(), 0);
+        assert_eq!(resolver.misses, row.len());
+        let line = br#"{"timestamp":1,"status":2}"#;
+        assert_eq!(resolver.match_predicted_quoted(0, line, 1), Some((12, None)));
+        assert_eq!(resolver.match_predicted_quoted(1, line, 15), Some((23, None)));
+        assert_eq!(resolver.match_predicted_quoted(1, line, 1), None);
     }
 
     #[test]
