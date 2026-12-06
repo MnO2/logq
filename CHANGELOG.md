@@ -1,5 +1,53 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Direction 2: SQL ergonomics, analytical queries (`GROUP BY` expressions, `DISTINCT` aggregates, `WITH` CTEs, `[NOT] IN`/`EXISTS` subqueries), open semantic bug fixes, and synchronized Lean 4 verification (2026-12-05)
+
+### Added
+
+- **SQL ergonomics**:
+  - `<>` as an alias for `!=` (`src/syntax/parser.rs`).
+  - Optional `ASC` default on `ORDER BY` and `WITHIN GROUP (ORDER BY ...)` terms (`ORDER BY a, b DESC`).
+  - `LIMIT n OFFSET m`, `OFFSET m LIMIT n`, and standalone `OFFSET m` (`Node::Offset`, `BatchOffsetOperator`, `OffsetStream`, `star_scan`). Demand-driven on scans (`LIMIT k OFFSET m` reads only `m + k` rows; `LIMIT 0 OFFSET m` evaluates nothing), fused as `topN(m + k).drop(m)` over `ORDER BY`.
+  - Standard SQL no-aggregate `GROUP BY` (`SELECT k FROM it GROUP BY k` deduplicates keys in first-occurrence order; empty input yields `[]`).
+- **Analytical `GROUP BY` & exact `DISTINCT` aggregates**:
+  - `GROUP BY <expression>` and `GROUP BY <select_alias>` (e.g., `GROUP BY CASE WHEN ...`, `GROUP BY time_bucket('5m', timestamp)` / `GROUP BY t`), resolving expressions and SELECT aliases directly into the `Map` feeding `GroupBy` so both batch and parallel morsel aggregation run vectorized with column pruning.
+  - Exact `COUNT(DISTINCT expr)`, `SUM(DISTINCT expr)`, and `AVG(DISTINCT expr)` (`DistinctKeySet` and `DistinctNumState` in `src/execution/types/accumulator.rs`, keeping `size_of::<AccumulatorState>() <= 40`), with specialized `HashSet<i64>` / `HashSet<Box<str>>` fast paths, unified `Int64`/`Float64` deduplication, exact `i128` integer sums, canonical bit-for-bit float summation across parallel chunks, and full `--max-memory` accounting. `MIN(DISTINCT x)` / `MAX(DISTINCT x)` lower directly to `MIN`/`MAX`.
+- **Non-recursive `WITH` CTEs (`src/syntax/parser.rs`, `src/logical/parser.rs`, `Node::Alias`)**:
+  - Single, chained, and base-table-shadowing `WITH cte1 AS (q1), cte2 AS (q2) <query>` usable in `FROM`, `JOIN`, set operations, and subqueries.
+  - Unaliased single-table CTEs inline directly into the logical tree (with `eliminate_redundant_star_maps` stripping redundant inner `SELECT *` wrappers beneath outer projections) so `MorselStreamingStream` and `MorselAggregateStream` execute across CTE boundaries with full column pruning. Aliased and joined CTEs wrap in `Node::Alias` (`ScopedBatchStream` on batches, `ProjectionStream` on rows).
+- **Verified batch semi-join / anti-join & `EXISTS` (`src/execution/semi_join.rs`, `src/execution/batch_predicate.rs`, `src/execution/batch_expression.rs`)**:
+  - `WHERE expr [NOT] IN (SELECT col FROM ...)` (also usable in `SELECT` and `CASE WHEN`) materializes once after `LIMIT 0` short-circuiting into an immutable, `Send + Sync` `Arc<SemiJoinSet>` (`DenseInt64` bitset for `(max - min) <= 65_536`, `HashSet<i64>`, `HashSet<Box<str>>`, or unified `HashSet<Value>`) with exact SQL three-valued `is_empty` and `has_absent` (`NULL`/`MISSING`) semantics, vectorized column probing (including `DictUtf8` dictionary pushdown), and `--max-memory` tracking.
+  - `[NOT] EXISTS (SELECT ...)` evaluates via `Node::Limit(1, sub)` into `Formula::Constant(bool)`, short-circuiting after the first row.
+
+### Fixed
+
+- **Three-table row join alias loss**: `collect_table_aliases` now collects every left-subtree table alias so `HashJoinStream`, `LeftJoinStream`, and `CrossJoinStream` preserve earlier aliases when a later table has a colliding bare field name (`docs/verification.md`, finding 16).
+- **Row-pipeline `HashJoinStream` partial `[` on failing build input & `LIMIT 0` over joins/set operations**: `HashJoinStream` now builds its hash table eagerly before streaming output (matching batch `BatchHashJoinOperator`, `IntersectStream`, `ExceptStream`, and `OrderBy`), and `Node::Limit(0, _)` short-circuits before constructing blocking children or materializing subqueries (`docs/verification.md`, finding 17).
+- **`GROUP BY <select_alias>` returning `null` and scanning all fixed-format fields**: `SELECT time_bucket('5m', timestamp) AS t, COUNT(*) FROM it GROUP BY t` now projects `time_bucket('5m', timestamp)` directly rather than reading a nonexistent raw column `t` (`docs/verification.md`, finding 18).
+
+### Performance
+
+Measured on a 1,000,000-row (153.4 MB) synthetic JSONL dataset + 5,000-row dimension table (paired medians of 5 runs after warmup, default threads, verified identical answers against DuckDB 2.0.1):
+
+| Query | logq (ms) | DuckDB 2.0.1 (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| `GROUP BY CASE ...` + `<>` + `ORDER BY` | 30.1 | 71.0 | 2.36× |
+| `COUNT(DISTINCT user_id)` + `SUM(DISTINCT status)` grouped | 34.4 | 82.0 | 2.38× |
+| `WITH` CTE + `GROUP BY` + `LIMIT 3 OFFSET 1` | 31.3 | 75.2 | 2.41× |
+| `WHERE user_id IN (SELECT id FROM bad)` (`DenseInt64` semi-join) | 29.8 | 74.3 | 2.49× |
+| `WHERE user_id NOT IN (SELECT id FROM bad)` (verified anti-join) | 27.6 | 72.0 | 2.61× |
+
+### Verification
+
+- **Lean 4 proofs (`lean/Logq/Audit.lean` checks 274 theorems, up from 262 — standard axioms only)**:
+  - `Sort.topN_offset_eq`, `Sort.topN_offset_zero`, `scanRows_offset_prefix` (`Sort.lean`, `Query.lean`).
+  - `insertDistinctKey_mergeDistinctKeys`, `insertDistinctVal_mergeDistinctVals`, `Acc.foldAcc_countDistinct_append`, `Acc.foldAcc_sumDistinct_append`, `Acc.foldAcc_avgDistinct_append` (`Aggregate.lean`, automatically covered by `GroupMerge.lean`).
+  - `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.antiJoin_naive_null_counterexample`, `Join.exists_eq_limit_one` (`Join.lean`).
+  - Extended `MultiQuery.lean` (`cte`, `in-sub`, `exists-sub`, plus candidate-by-candidate `foldJoinRow` streaming matching `HashJoinStream` and `BatchHashJoinOperator`'s deferred-error precedence).
+- **Differential & regression testing**:
+  - `LOGQ_REQUIRE_LEAN_MODEL=1 LOGQ_DIFF_SCENARIOS=400 cargo test --test lean_differential`: 8,000 single-table queries (9,870 forced-spill runs) + 6,400 multi-table join/setop/CTE/`IN`/`NOT IN`/`EXISTS` queries across row, batch, parallel, spill, and left-build pipelines — **0 divergences**.
+  - Added end-to-end regression suites in `tests/verified_semantics.rs` covering all four milestones across row, batch, and parallel pipelines, `--max-memory`, `LIMIT 0`, and `explain` batch verification.
+
 ## Unreleased — Structural cleanup: the legacy parallel scan removed, `types.rs` and `batch_hash_join.rs` split (2026-12-05)
 
 No query changes its answer, its errors or the pipeline it runs on.

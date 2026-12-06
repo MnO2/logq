@@ -881,4 +881,154 @@ theorem swap_changes_first :
   intro left right res
   exact ⟨rfl, rfl⟩
 
+/-! ## Semi-Join, Anti-Join (`[NOT] IN (SELECT …)`), and `EXISTS` -/
+
+/-- One step of SQL three-valued `x IN ys`. -/
+def inSubqueryStep (x : Value) (acc : Truth) (y : Value) : Truth :=
+  Truth.or3 acc (if x.isAbsent || y.isAbsent then none else some (eqv x y))
+
+/-- Exact SQL three-valued semantics of `x IN (ys)` where `ys` is the list of values returned by
+a single-column subquery: empty `ys` yields `some false` even when `x` is NULL/MISSING; otherwise
+a match (`eqv x y`) yields `some true`, any absent operand yields `none` (UNKNOWN) if no match
+exists, and otherwise `some false`. -/
+def evalInSubquery (x : Value) (ys : List Value) : Truth :=
+  ys.foldl (inSubqueryStep x) (some false)
+
+/-- Exact SQL three-valued semantics of `x NOT IN (ys)`: `NOT (x IN (ys))`. -/
+def evalNotInSubquery (x : Value) (ys : List Value) : Truth :=
+  Truth.not3 (evalInSubquery x ys)
+
+/-- Pre-materialized hash set for batch semi-join / anti-join probing (`SemiJoinSet` in
+`src/execution/semi_join.rs`): stores canonical `GKey`s of non-absent subquery values together
+with `hasAbsent` (whether the subquery produced any `NULL` or `MISSING`) and `isEmpty`. -/
+structure SemiJoinSet where
+  keys : List GKey
+  hasAbsent : Bool
+  isEmpty : Bool
+  deriving Repr, DecidableEq
+
+def buildSemiJoinSet (ys : List Value) : SemiJoinSet :=
+  { keys := (ys.filter fun y => !y.isAbsent).map gkey
+    hasAbsent := ys.any Value.isAbsent
+    isEmpty := ys.isEmpty }
+
+/-- Hash-set probe for `x IN (subquery)`. -/
+def probeSemiJoin (s : SemiJoinSet) (x : Value) : Truth :=
+  if s.isEmpty then some false
+  else if x.isAbsent then none
+  else if s.keys.contains (gkey x) then some true
+  else if s.hasAbsent then none
+  else some false
+
+/-- Hash-set probe for `x NOT IN (subquery)`. -/
+def probeAntiJoin (s : SemiJoinSet) (x : Value) : Truth :=
+  if s.isEmpty then some true
+  else if x.isAbsent then none
+  else if s.keys.contains (gkey x) then some false
+  else if s.hasAbsent then none
+  else some true
+
+/-- Naive hash anti-join that forgets `hasAbsent`: unsound when the subquery yields NULL/MISSING. -/
+def naiveAntiJoin (s : SemiJoinSet) (x : Value) : Truth :=
+  if s.isEmpty then some true
+  else if x.isAbsent then none
+  else some (!s.keys.contains (gkey x))
+
+private theorem foldl_inSubqueryStep_spec (x : Value) (ys : List Value) (acc : Truth) :
+    ys.foldl (inSubqueryStep x) acc = Truth.or3 acc (probeSemiJoin (buildSemiJoinSet ys) x) := by
+  induction ys generalizing acc with
+  | nil =>
+    cases acc with
+    | none => rfl
+    | some b => cases b <;> rfl
+  | cons y ys ih =>
+    simp only [List.foldl_cons]
+    rw [ih (inSubqueryStep x acc y)]
+    unfold inSubqueryStep
+    rw [Truth.or3_assoc]
+    congr 1
+    unfold probeSemiJoin buildSemiJoinSet
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+    cases hx : x.isAbsent
+    · cases hy : y.isAbsent
+      · simp only [hy, Bool.false_or, Bool.false_eq_true, ite_false, List.filter_cons, Bool.not_false,
+          ite_true, List.map_cons, List.contains_cons, List.any_cons]
+        have hbeq : (gkey x == gkey y) = eqv x y := rfl
+        rw [hbeq]
+        cases heq : eqv x y
+        · simp only [Bool.false_or]
+          cases ys with
+          | nil => rfl
+          | cons z zs =>
+            simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+            cases ((List.filter (fun y => !y.isAbsent) (z :: zs)).map gkey).contains (gkey x) <;>
+              cases (z :: zs).any Value.isAbsent <;> rfl
+        · simp only [Bool.true_or, ite_true]
+          cases ys with
+          | nil => rfl
+          | cons z zs =>
+            simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+            cases ((List.filter (fun y => !y.isAbsent) (z :: zs)).map gkey).contains (gkey x) <;>
+              cases (z :: zs).any Value.isAbsent <;> rfl
+      · simp only [hy, Bool.false_or, ite_true, List.filter_cons, Bool.not_true, Bool.false_eq_true,
+          ite_false, List.any_cons, Bool.true_or]
+        cases ys with
+        | nil => rfl
+        | cons z zs =>
+          simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+          cases ((List.filter (fun y => !y.isAbsent) (z :: zs)).map gkey).contains (gkey x) <;>
+            cases (z :: zs).any Value.isAbsent <;> rfl
+    · simp only [Bool.true_or, ite_true]
+      cases ys with
+      | nil => rfl
+      | cons z zs => simp [Truth.or3]
+
+/-- **Verified batch semi-join (`IN (SELECT …)`):** probing `buildSemiJoinSet ys` reproduces the
+exact SQL three-valued `evalInSubquery x ys` for every value `x` and subquery output `ys`
+(including empty subqueries, `NULL`/`MISSING`, and unified `Int64`/`Float64` equality). -/
+theorem semiJoin_eq_inSubquery (x : Value) (ys : List Value) :
+    probeSemiJoin (buildSemiJoinSet ys) x = evalInSubquery x ys := by
+  unfold evalInSubquery
+  rw [foldl_inSubqueryStep_spec]
+  cases probeSemiJoin (buildSemiJoinSet ys) x with
+  | none => rfl
+  | some b => cases b <;> rfl
+
+/-- **Verified batch anti-join (`NOT IN (SELECT …)`):** probing `buildSemiJoinSet ys` with
+`hasAbsent` tracking reproduces exact SQL three-valued `evalNotInSubquery x ys`. -/
+theorem antiJoin_eq_notInSubquery (x : Value) (ys : List Value) :
+    probeAntiJoin (buildSemiJoinSet ys) x = evalNotInSubquery x ys := by
+  unfold evalNotInSubquery
+  rw [← semiJoin_eq_inSubquery]
+  unfold probeAntiJoin probeSemiJoin
+  cases (buildSemiJoinSet ys).isEmpty <;> cases x.isAbsent <;>
+    cases (buildSemiJoinSet ys).keys.contains (gkey x) <;>
+    cases (buildSemiJoinSet ys).hasAbsent <;> rfl
+
+/-- **Counterexample: naive hash anti-join is unsound with NULL/MISSING in the subquery.**
+For `1 NOT IN (2, NULL)`, SQL three-valued logic yields `none` (UNKNOWN), whereas ignoring
+`hasAbsent` wrongly returns `some true`. -/
+theorem antiJoin_naive_null_counterexample :
+    let ys : List Value := [.int 2, .null]
+    evalNotInSubquery (.int 1) ys = none ∧
+      probeAntiJoin (buildSemiJoinSet ys) (.int 1) = none ∧
+      naiveAntiJoin (buildSemiJoinSet ys) (.int 1) = some true := by
+  have hneq : gkey (.int 1) ≠ gkey (.int 2) := by
+    intro h
+    have hmul : (1 : Int) * scale1074 = 2 * scale1074 := by simpa [gkey, intNumKey] using h
+    have hpos : (0 : Int) < scale1074 := scale1074_pos
+    omega
+  have hbeq : (gkey (.int 1) == gkey (.int 2)) = false := by
+    cases h : (gkey (.int 1) == gkey (.int 2))
+    · rfl
+    · exact absurd (beq_iff_eq.mp h) hneq
+  simp [evalNotInSubquery, evalInSubquery, inSubqueryStep, probeAntiJoin, naiveAntiJoin,
+    buildSemiJoinSet, isAbsent, eqv, hneq, hbeq, Truth.or3, Truth.not3]
+
+/-- **`EXISTS (SELECT …)` short-circuiting with `LIMIT 1`:** checking whether the first 1 row
+exists is equivalent to checking whether the full subquery result is non-empty. -/
+theorem exists_eq_limit_one {α : Type} (rows : List α) :
+    !(rows.take 1).isEmpty = !rows.isEmpty := by
+  cases rows <;> rfl
+
 end Logq.Join

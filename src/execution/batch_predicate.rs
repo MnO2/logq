@@ -276,8 +276,180 @@ fn evaluate_truth(
             }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
+        Formula::InSet { expr, set, negated } => {
+            if let Expression::Variable(path) = expr.as_ref() {
+                if let Some(index) = resolve_direct_column(&batch.names, scopes, path) {
+                    return Ok(evaluate_column_in_set_truth(
+                        &batch.columns[index],
+                        set,
+                        *negated,
+                        batch.len,
+                        active,
+                    ));
+                }
+            }
+            evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
+        }
         _ => evaluate_scalar_truth(formula, batch, scopes, variables, registry, active),
     }
+}
+
+fn evaluate_column_in_set_truth(
+    column: &TypedColumn,
+    set: &crate::execution::semi_join::SemiJoinSet,
+    negated: bool,
+    len: usize,
+    active: &Bitmap,
+) -> PredicateTruth {
+    if set.is_empty() {
+        return PredicateTruth::known(
+            if negated {
+                active.clone()
+            } else {
+                Bitmap::all_unset(len)
+            },
+            len,
+        );
+    }
+
+    let mut matched = Bitmap::all_unset(len);
+    let absent: Bitmap;
+
+    match column {
+        TypedColumn::Int64 { data, null, missing } => {
+            let present = missing.and(null).and(active);
+            absent = active.and(&present.not(len));
+            for (word_idx, &word) in present.words.iter().enumerate() {
+                let mut w = word;
+                let base = word_idx * 64;
+                while w != 0 {
+                    let row = base + w.trailing_zeros() as usize;
+                    if set.contains_i64(data[row]) {
+                        matched.set(row);
+                    }
+                    w &= w - 1;
+                }
+            }
+        }
+        TypedColumn::Float64 { data, null, missing } => {
+            let present = missing.and(null).and(active);
+            absent = active.and(&present.not(len));
+            for (word_idx, &word) in present.words.iter().enumerate() {
+                let mut w = word;
+                let base = word_idx * 64;
+                while w != 0 {
+                    let row = base + w.trailing_zeros() as usize;
+                    if set.contains_f64(data[row]) {
+                        matched.set(row);
+                    }
+                    w &= w - 1;
+                }
+            }
+        }
+        TypedColumn::Utf8 {
+            data,
+            offsets,
+            null,
+            missing,
+        } => {
+            let present = missing.and(null).and(active);
+            absent = active.and(&present.not(len));
+            for (word_idx, &word) in present.words.iter().enumerate() {
+                let mut w = word;
+                let base = word_idx * 64;
+                while w != 0 {
+                    let row = base + w.trailing_zeros() as usize;
+                    let start = offsets[row] as usize;
+                    let end = offsets[row + 1] as usize;
+                    let bytes = &data[start..end];
+                    let hit = match std::str::from_utf8(bytes) {
+                        Ok(s) => set.contains_str(s),
+                        Err(_) => set.contains_str(String::from_utf8_lossy(bytes).as_ref()),
+                    };
+                    if hit {
+                        matched.set(row);
+                    }
+                    w &= w - 1;
+                }
+            }
+        }
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            null,
+            missing,
+        } => {
+            let present = missing.and(null).and(active);
+            absent = active.and(&present.not(len));
+            let dict_len = dict_offsets.len().saturating_sub(1);
+            let mut dict_hits = vec![false; dict_len];
+            for (code, hit) in dict_hits.iter_mut().enumerate() {
+                let start = dict_offsets[code] as usize;
+                let end = dict_offsets[code + 1] as usize;
+                let bytes = &dict_data[start..end];
+                *hit = match std::str::from_utf8(bytes) {
+                    Ok(s) => set.contains_str(s),
+                    Err(_) => set.contains_str(String::from_utf8_lossy(bytes).as_ref()),
+                };
+            }
+            for (word_idx, &word) in present.words.iter().enumerate() {
+                let mut w = word;
+                let base = word_idx * 64;
+                while w != 0 {
+                    let row = base + w.trailing_zeros() as usize;
+                    if dict_hits[codes[row] as usize] {
+                        matched.set(row);
+                    }
+                    w &= w - 1;
+                }
+            }
+        }
+        TypedColumn::Boolean { data, null, missing } => {
+            let present = missing.and(null).and(active);
+            absent = active.and(&present.not(len));
+            let has_true = set.contains_value(&Value::Boolean(true));
+            let has_false = set.contains_value(&Value::Boolean(false));
+            matched = match (has_true, has_false) {
+                (true, true) => present,
+                (true, false) => present.and(data),
+                (false, true) => present.and(&data.not(len)),
+                (false, false) => Bitmap::all_unset(len),
+            };
+        }
+        TypedColumn::DateTime { .. } | TypedColumn::Mixed { .. } => {
+            let mut abs = Bitmap::all_unset(len);
+            for (word_idx, &word) in active.words.iter().enumerate() {
+                let mut w = word;
+                let base = word_idx * 64;
+                while w != 0 {
+                    let row = base + w.trailing_zeros() as usize;
+                    let val = BatchToRowAdapter::extract_value(column, row);
+                    if matches!(val, Value::Null | Value::Missing) {
+                        abs.set(row);
+                    } else if set.contains_value(&val) {
+                        matched.set(row);
+                    }
+                    w &= w - 1;
+                }
+            }
+            absent = abs;
+        }
+    }
+
+    let unknown = if set.has_absent() {
+        active.and(&matched.not(len))
+    } else {
+        absent.clone()
+    };
+    let yes = if !negated {
+        matched
+    } else if set.has_absent() {
+        Bitmap::all_unset(len)
+    } else {
+        active.and(&matched.or(&absent).not(len))
+    };
+    PredicateTruth { yes, unknown }
 }
 
 // Borrow direct literals and external scope values once per batch, while

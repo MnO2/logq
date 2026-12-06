@@ -15,6 +15,7 @@ use crate::functions::FunctionRegistry;
 use crate::functions::registry::ResolvedFunction;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::syntax::ast::{CastType, PathExpr, PathSegment};
+use std::sync::Arc;
 
 pub(crate) enum BoundExpression {
     Constant(Value),
@@ -328,12 +329,17 @@ pub(crate) enum BoundFormula {
     Expression(BoundExpression),
     Like(BoundExpression, BoundExpression, bool),
     In(BoundExpression, Vec<BoundExpression>, bool),
+    InSet {
+        expr: BoundExpression,
+        set: Arc<crate::execution::semi_join::SemiJoinSet>,
+        negated: bool,
+    },
 }
 
 impl BoundFormula {
     pub(crate) fn supports(formula: &Formula) -> bool {
         match formula {
-            Formula::Constant(_) => true,
+            Formula::Constant(_) | Formula::Exists(_) => true,
             Formula::And(left, right) | Formula::Or(left, right) => Self::supports(left) && Self::supports(right),
             Formula::Not(inner) => Self::supports(inner),
             Formula::Predicate(_, left, right) | Formula::Like(left, right) | Formula::NotLike(left, right) => {
@@ -346,6 +352,9 @@ impl BoundFormula {
             | Formula::ExpressionPredicate(inner) => BoundExpression::supports(inner),
             Formula::In(value, items) | Formula::NotIn(value, items) => {
                 BoundExpression::supports(value) && items.iter().all(BoundExpression::supports)
+            }
+            Formula::InSet { expr, .. } | Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) => {
+                BoundExpression::supports(expr)
             }
         }
     }
@@ -379,6 +388,14 @@ impl BoundFormula {
             Formula::NotLike(value, pattern) => Self::Like(bind(value), bind(pattern), true),
             Formula::In(value, items) => Self::In(bind(value), items.iter().map(bind).collect(), false),
             Formula::NotIn(value, items) => Self::In(bind(value), items.iter().map(bind).collect(), true),
+            Formula::InSet { expr, set, negated } => Self::InSet {
+                expr: bind(expr),
+                set: Arc::clone(set),
+                negated: *negated,
+            },
+            Formula::InSubquery(..) | Formula::NotInSubquery(..) | Formula::Exists(..) => {
+                unreachable!("subquery formulas are materialized before batch binding")
+            }
         }
     }
 
@@ -447,6 +464,10 @@ impl BoundFormula {
                 }
                 Ok(if unknown { None } else { Some(*negated) })
             }
+            Self::InSet { expr, set, negated } => {
+                let value = expr.evaluate(batch, row)?;
+                Ok(set.probe_value(&value, *negated))
+            }
         }
     }
 }
@@ -509,7 +530,10 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                     rewrite_expression(item, scope);
                 }
             }
-            Formula::Constant(_) => {}
+            Formula::InSet { expr, .. } | Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) => {
+                rewrite_expression(expr, scope);
+            }
+            Formula::Constant(_) | Formula::Exists(_) => {}
         }
     }
     let mut resolved = expression.clone();

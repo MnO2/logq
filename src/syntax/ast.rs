@@ -15,6 +15,12 @@ pub(crate) enum SetOperator {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct Cte {
+    pub(crate) name: String,
+    pub(crate) query: Box<Query>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum Query {
     Select(Box<SelectStatement>),
     SetOp {
@@ -22,6 +28,10 @@ pub(crate) enum Query {
         all: bool,
         left: Box<Query>,
         right: Box<Query>,
+    },
+    With {
+        ctes: Vec<Cte>,
+        body: Box<Query>,
     },
 }
 
@@ -221,6 +231,9 @@ pub(crate) enum Expression {
     NotLike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
+    InSubquery(Box<Expression>, Box<Query>),
+    NotInSubquery(Box<Expression>, Box<Query>),
+    Exists(Box<Query>),
     Between(Box<Expression>, Box<Expression>, Box<Expression>), // expr BETWEEN lo AND hi
     NotBetween(Box<Expression>, Box<Expression>, Box<Expression>), // expr NOT BETWEEN lo AND hi
     Cast(Box<Expression>, CastType),

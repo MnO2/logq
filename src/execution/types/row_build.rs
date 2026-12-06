@@ -89,6 +89,18 @@ impl Node {
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 Ok(Box::new(OffsetStream::new(*count, child)))
             }
+            Node::Alias(alias, preserve_bare, source) => {
+                let child_roots = source.required_json_projection(&variables);
+                let child =
+                    source.get_expression_prefix_rows(variables, registry, threads, memory, child_roots.as_ref())?;
+                let bindings = vec![crate::common::types::Binding {
+                    path_expr: PathExpr::new(vec![]),
+                    name: alias.clone(),
+                    idx_name: None,
+                    preserve_source: *preserve_bare,
+                }];
+                Ok(Box::new(ProjectionStream::new(child, bindings)))
+            }
             _ => self.get_with_context(variables, registry, threads, memory, required_roots),
         }
     }
@@ -131,12 +143,27 @@ impl Node {
         threads: usize,
         max_memory: Option<usize>,
     ) -> CreateStreamResult<ExecutionStream> {
+        self.get_execution_stream_with_memory_tracker(
+            variables,
+            registry,
+            threads,
+            crate::execution::memory::MemoryTracker::new(max_memory),
+        )
+    }
+
+    pub(crate) fn get_execution_stream_with_memory_tracker(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+    ) -> CreateStreamResult<ExecutionStream> {
         let required_roots = self.required_json_projection(&variables);
         self.get_execution_stream_with_context(
             variables,
             registry,
             resolve_threads(threads),
-            crate::execution::memory::MemoryTracker::new(max_memory),
+            memory,
             required_roots.as_ref(),
         )
     }
@@ -178,12 +205,25 @@ impl Node {
         memory: crate::execution::memory::MemoryTracker,
         required_roots: Option<&JsonProjection>,
     ) -> CreateStreamResult<ExecutionStream> {
-        if let Node::Limit(count, source) = self {
+        if let Node::Limit(count, _) = self {
             if *count == 0 {
                 return Ok(ExecutionStream::Rows(Box::new(InMemoryStream::new(
                     std::collections::VecDeque::new(),
                 ))));
             }
+        }
+        if self.has_subquery_formula() {
+            let materialized = self.materialize_subqueries(&variables, &registry, threads, &memory)?;
+            let mat_roots = materialized.required_json_projection(&variables);
+            return materialized.get_execution_stream_with_context(
+                variables,
+                registry,
+                threads,
+                memory,
+                mat_roots.as_ref(),
+            );
+        }
+        if let Node::Limit(count, source) = self {
             if source.prefix_requires_row_scan() {
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
@@ -524,6 +564,18 @@ impl Node {
                     memory,
                 )?))
             }
+            Node::Alias(alias, preserve_bare, child) => {
+                let child_roots = child.required_json_projection(&variables);
+                let child_stream =
+                    child.get_with_context(variables, registry, threads, memory, child_roots.as_ref())?;
+                let bindings = vec![crate::common::types::Binding {
+                    path_expr: PathExpr::new(vec![]),
+                    name: alias.clone(),
+                    idx_name: None,
+                    preserve_source: *preserve_bare,
+                }];
+                Ok(Box::new(ProjectionStream::new(child_stream, bindings)))
+            }
         }
     }
 }
@@ -537,6 +589,11 @@ fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
                 if !out.contains(&binding.name) {
                     out.push(binding.name.clone());
                 }
+            }
+        }
+        Node::Alias(alias, _, _) => {
+            if !out.contains(alias) {
+                out.push(alias.clone());
             }
         }
         Node::Filter(child, _)

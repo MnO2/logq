@@ -47,6 +47,8 @@ pub(crate) enum Node {
     Union(Box<Node>, Box<Node>),           // Concatenate two result sets
     Intersect(Box<Node>, Box<Node>, bool), // Rows in both (bool = ALL)
     Except(Box<Node>, Box<Node>, bool),    // Rows in left not in right (bool = ALL)
+    /// Wraps a non-DataSource subtree (e.g. a CTE) with a table alias scope `(alias, preserve_bare)`.
+    Alias(String, bool, Box<Node>),
 }
 
 impl Node {
@@ -204,6 +206,11 @@ impl Node {
                 let node = execution::Node::Except(left_child, right_child, *all);
                 Ok((Box::new(node), return_variables))
             }
+            Node::Alias(alias, preserve_bare, source) => {
+                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let node = execution::Node::Alias(alias.clone(), *preserve_bare, child);
+                Ok((Box::new(node), child_variables))
+            }
         }
     }
 }
@@ -344,6 +351,9 @@ pub(crate) enum Formula {
     NotLike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
+    InSubquery(Box<Expression>, Box<Node>),
+    NotInSubquery(Box<Expression>, Box<Node>),
+    Exists(Box<Node>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +472,28 @@ impl Formula {
                     Box::new(execution::Formula::NotIn(physical_expr, physical_list)),
                     variables,
                 ))
+            }
+            Formula::InSubquery(expr, subquery) => {
+                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
+                let variables = common::merge(&expr_variables, &sub_variables);
+                Ok((
+                    Box::new(execution::Formula::InSubquery(physical_expr, physical_sub)),
+                    variables,
+                ))
+            }
+            Formula::NotInSubquery(expr, subquery) => {
+                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
+                let variables = common::merge(&expr_variables, &sub_variables);
+                Ok((
+                    Box::new(execution::Formula::NotInSubquery(physical_expr, physical_sub)),
+                    variables,
+                ))
+            }
+            Formula::Exists(subquery) => {
+                let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
+                Ok((Box::new(execution::Formula::Exists(physical_sub)), sub_variables))
             }
         }
     }

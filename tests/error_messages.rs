@@ -90,7 +90,7 @@ fn representative_failures_have_stable_diagnostic_categories() {
         },
         ErrorCase {
             name: "group_without_aggregate",
-            query: "select a from it group by a",
+            query: "select a from it group by a group as g",
             expected: "no aggregate function",
         },
         ErrorCase {
@@ -163,7 +163,7 @@ fn planning_failures_point_to_the_invalid_name_and_suggest_a_fix() {
             "check the function's argument count and types",
         ),
         (
-            "select a from it group by a",
+            "select a from it group by a group as g",
             "GROUP BY has no aggregate",
             "add an aggregate function",
         ),

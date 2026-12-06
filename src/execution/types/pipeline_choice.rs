@@ -374,6 +374,22 @@ impl Node {
                     fixed_projections,
                 )
             }
+            Node::Alias(alias, _, child) => {
+                if !scoped.is_some_and(|sp| sp.by_alias.contains_key(alias)) {
+                    return Err(BatchFallback {
+                        node: "Alias",
+                        reason: "aliased CTE requires explicit column projection".to_string(),
+                    });
+                }
+                let child_proj = child.required_json_projection(variables);
+                let child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
+                child.batch_support_with(
+                    child_proj.is_some(),
+                    child_scoped.as_ref(),
+                    variables,
+                    fixed_projections,
+                )
+            }
         }
     }
 
@@ -389,7 +405,8 @@ impl Node {
             | Node::Limit(_, source)
             | Node::Offset(_, source)
             | Node::Distinct(source)
-            | Node::OrderBy(_, _, source) => source.find_datasource_format(),
+            | Node::OrderBy(_, _, source)
+            | Node::Alias(_, _, source) => source.find_datasource_format(),
             Node::GroupBy(_, _, source) => source.find_datasource_format(),
             _ => None,
         }
@@ -409,7 +426,8 @@ impl Node {
             | Node::Offset(_, source)
             | Node::Distinct(source)
             | Node::OrderBy(_, _, source)
-            | Node::GroupBy(_, _, source) => source.reads_only_jsonl(),
+            | Node::GroupBy(_, _, source)
+            | Node::Alias(_, _, source) => source.reads_only_jsonl(),
             _ => self
                 .find_datasource_format()
                 .is_some_and(|(format, _)| format == "jsonl"),
@@ -452,7 +470,8 @@ impl Node {
             | Node::Filter(source, _)
             | Node::Distinct(source)
             | Node::Limit(_, source)
-            | Node::Offset(_, source) => source.prefix_requires_row_scan(),
+            | Node::Offset(_, source)
+            | Node::Alias(_, _, source) => source.prefix_requires_row_scan(),
             Node::HashJoin { left, .. } => left.prefix_requires_row_scan(),
             // These operators must consume all input before LIMIT can emit.
             Node::OrderBy(..) | Node::GroupBy(..) => false,

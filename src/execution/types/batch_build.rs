@@ -904,6 +904,40 @@ impl Node {
                 let op = crate::execution::batch_setop::BatchSetFilterOperator::new_except(left_stream, bag, *all);
                 Some(Ok(Box::new(op) as Box<dyn BatchStream>))
             }
+            Node::Alias(alias, preserve_bare, child) => {
+                let child_json = child.required_json_projection(variables);
+                let child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
+                if child
+                    .batch_support(child_json.is_some(), child_scoped.as_ref(), variables)
+                    .is_err()
+                {
+                    return None;
+                }
+                let child_fields = child.compute_required_fields_for_batch();
+                let child_stream = match child.try_get_batch_limited(
+                    variables,
+                    registry,
+                    &child_fields,
+                    row_limit,
+                    BatchOptions {
+                        threads,
+                        json_fields: child_json.as_ref(),
+                        scoped_projections: child_scoped.as_ref(),
+                        memory,
+                        fixed_scan,
+                        join_build,
+                    },
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => return None,
+                };
+                Some(Ok(Box::new(crate::execution::batch::ScopedBatchStream::new(
+                    child_stream,
+                    alias.clone(),
+                    *preserve_bare,
+                )) as Box<dyn BatchStream>))
+            }
             _ => None,
         }
     }

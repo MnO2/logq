@@ -746,6 +746,18 @@ fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<
     Ok((i, ast::Expression::Cast(Box::new(expr), cast_type)))
 }
 
+fn exists_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
+    let (i, _) = multispace0(i)?;
+    let (i, _) = tag_no_case("exists")(i)?;
+    let (i, _) = multispace0(i)?;
+    let (i, _) = tag("(")(i)?;
+    let (i, _) = multispace0(i)?;
+    let (i, q) = query(i)?;
+    let (i, _) = multispace0(i)?;
+    let (i, _) = tag(")")(i)?;
+    Ok((i, ast::Expression::Exists(Box::new(q))))
+}
+
 fn parse_expression_atom(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     alt((
         preceded(
@@ -753,6 +765,7 @@ fn parse_expression_atom(i: &str) -> IResult<&str, ast::Expression, nom::error::
             map(case_when_expression, ast::Expression::CaseWhenExpression),
         ),
         cast_expression,
+        exists_expression,
         factor,
     ))(i)
 }
@@ -905,6 +918,16 @@ fn parse_postfix_in<'a>(
     let (i, _) = multispace0(i)?;
     let (i, _) = tag("(")(i)?;
     let (i, _) = multispace0(i)?;
+    // Try subquery (`IN (SELECT ...)` / `IN (WITH ...)`) before expression list.
+    if let Ok((i_sub, q)) = query(i) {
+        if let Ok((i_end, _)) = preceded(multispace0, tag::<&str, &str, nom::error::Error<&str>>(")"))(i_sub) {
+            return if negated {
+                Ok((i_end, ast::Expression::NotInSubquery(Box::new(expr), Box::new(q))))
+            } else {
+                Ok((i_end, ast::Expression::InSubquery(Box::new(expr), Box::new(q))))
+            };
+        }
+    }
     // Parse comma-separated list of expressions
     let (i, first) = expression(i)?;
     let (i, rest) = many0(|i: &'a str| {
@@ -1181,7 +1204,37 @@ fn set_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::error::
     ))(i)
 }
 
+fn cte_definition(i: &str) -> IResult<&str, ast::Cte, nom::error::Error<&str>> {
+    let (i, _) = multispace0(i)?;
+    let (i, name) = identifier(i)?;
+    let (i, _) = multispace1(i)?;
+    let (i, _) = tag_no_case("as")(i)?;
+    let (i, _) = multispace0(i)?;
+    let (i, _) = tag("(")(i)?;
+    let (i, _) = multispace0(i)?;
+    let (i, q) = query(i)?;
+    let (i, _) = multispace0(i)?;
+    let (i, _) = tag(")")(i)?;
+    Ok((
+        i,
+        ast::Cte {
+            name: name.to_string(),
+            query: Box::new(q),
+        },
+    ))
+}
+
+fn with_clause(i: &str) -> IResult<&str, Vec<ast::Cte>, nom::error::Error<&str>> {
+    let (i, _) = multispace0(i)?;
+    let (i, _) = tag_no_case("with")(i)?;
+    let (i, _) = multispace1(i)?;
+    let (i, ctes) = nom::multi::separated_list1(delimited(multispace0, char(','), multispace0), cte_definition)(i)?;
+    let (i, _) = multispace1(i)?;
+    Ok((i, ctes))
+}
+
 pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+    let (i, ctes_opt) = opt(with_clause)(i)?;
     let (i, first) = select_query(i)?;
     let mut result = ast::Query::Select(Box::new(first));
 
@@ -1203,6 +1256,13 @@ pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str
         } else {
             break;
         }
+    }
+
+    if let Some(ctes) = ctes_opt {
+        result = ast::Query::With {
+            ctes,
+            body: Box::new(result),
+        };
     }
 
     Ok((remaining, result))
@@ -2939,5 +2999,75 @@ mod test {
         assert_eq!(col_named_offset.0, "");
         assert_eq!(col_named_offset.1.limit_expr_opt, Some(ast::LimitExpression::new(3)));
         assert_eq!(col_named_offset.1.offset_expr_opt, Some(ast::OffsetExpression::new(1)));
+    }
+
+    #[test]
+    fn test_parse_with_ctes_single_chained_and_setop() {
+        let single = query("WITH active AS (SELECT k, x FROM it WHERE x > 0) SELECT k FROM active").unwrap();
+        assert_eq!(single.0, "");
+        match single.1 {
+            ast::Query::With { ctes, .. } => {
+                assert_eq!(ctes.len(), 1);
+                assert_eq!(ctes[0].name, "active");
+            }
+            other => panic!("expected Query::With, got {:?}", other),
+        }
+
+        let chained = query(
+            "WITH a AS (SELECT k, x FROM it), b AS (SELECT k FROM a UNION ALL SELECT k FROM other) SELECT k FROM b",
+        )
+        .unwrap();
+        assert_eq!(chained.0, "");
+        match chained.1 {
+            ast::Query::With { ctes, .. } => {
+                assert_eq!(ctes.len(), 2);
+                assert_eq!(ctes[0].name, "a");
+                assert_eq!(ctes[1].name, "b");
+            }
+            other => panic!("expected Query::With, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_in_subquery_and_exists() {
+        let in_sub = query("SELECT k FROM a WHERE k IN (SELECT k FROM b WHERE x > 1)").unwrap();
+        assert_eq!(in_sub.0, "");
+        if let ast::Query::Select(stmt) = in_sub.1 {
+            assert!(matches!(
+                stmt.where_expr_opt.unwrap().expr,
+                ast::Expression::InSubquery(_, _)
+            ));
+        } else {
+            panic!("expected Select");
+        }
+
+        let not_in_sub = query("SELECT k FROM a WHERE k NOT IN (SELECT k FROM b UNION SELECT k FROM c)").unwrap();
+        assert_eq!(not_in_sub.0, "");
+        if let ast::Query::Select(stmt) = not_in_sub.1 {
+            assert!(matches!(
+                stmt.where_expr_opt.unwrap().expr,
+                ast::Expression::NotInSubquery(_, _)
+            ));
+        } else {
+            panic!("expected Select");
+        }
+
+        let exists = query("SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b) AND NOT EXISTS (SELECT k FROM c)").unwrap();
+        assert_eq!(exists.0, "");
+        if let ast::Query::Select(stmt) = exists.1 {
+            match stmt.where_expr_opt.unwrap().expr {
+                ast::Expression::BinaryOperator(ast::BinaryOperator::And, l, r) => {
+                    assert!(matches!(*l, ast::Expression::Exists(_)));
+                    assert!(matches!(
+                        *r,
+                        ast::Expression::UnaryOperator(ast::UnaryOperator::Not, inner)
+                            if matches!(*inner, ast::Expression::Exists(_))
+                    ));
+                }
+                other => panic!("expected Exists AND NOT Exists, got {:?}", other),
+            }
+        } else {
+            panic!("expected Select");
+        }
     }
 }

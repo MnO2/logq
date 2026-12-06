@@ -14,6 +14,16 @@ pub(crate) fn desugar_query(q: Query) -> Query {
             left: Box::new(desugar_query(*left)),
             right: Box::new(desugar_query(*right)),
         },
+        Query::With { ctes, body } => Query::With {
+            ctes: ctes
+                .into_iter()
+                .map(|cte| Cte {
+                    name: cte.name,
+                    query: Box::new(desugar_query(*cte.query)),
+                })
+                .collect(),
+            body: Box::new(desugar_query(*body)),
+        },
     }
 }
 
@@ -118,6 +128,13 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
             Box::new(desugar_expr(*expr)),
             list.into_iter().map(desugar_expr).collect(),
         ),
+        Expression::InSubquery(expr, q) => {
+            Expression::InSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
+        }
+        Expression::NotInSubquery(expr, q) => {
+            Expression::NotInSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
+        }
+        Expression::Exists(q) => Expression::Exists(Box::new(desugar_query(*q))),
         Expression::Between(expr, lo, hi) => {
             // BETWEEN(x, lo, hi) → x >= lo AND x <= hi
             let x = desugar_expr(*expr);

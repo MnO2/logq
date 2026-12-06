@@ -39,6 +39,7 @@ pub enum Node {
     Union(Box<Node>, Box<Node>),
     Intersect(Box<Node>, Box<Node>, bool),
     Except(Box<Node>, Box<Node>, bool),
+    Alias(String, bool, Box<Node>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -26,6 +26,10 @@ fn visit(expression: &Expression, visitor: &mut impl FnMut(&Expression)) {
                 visit(value, visitor);
             }
         }
+        Expression::InSubquery(inner, _) | Expression::NotInSubquery(inner, _) => {
+            visit(inner, visitor);
+        }
+        Expression::Exists(_) => {}
         Expression::Between(value, lower, upper) | Expression::NotBetween(value, lower, upper) => {
             for child in [value, lower, upper] {
                 visit(child, visitor);
@@ -224,6 +228,10 @@ impl Binder {
                     self.bind(value)?;
                 }
             }
+            Expression::InSubquery(inner, _) | Expression::NotInSubquery(inner, _) => {
+                self.bind(inner)?;
+            }
+            Expression::Exists(_) => {}
             Expression::Between(value, lower, upper) | Expression::NotBetween(value, lower, upper) => {
                 for child in [value, lower, upper] {
                     self.bind(child)?;

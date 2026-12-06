@@ -4,6 +4,7 @@
 
 use super::types;
 use crate::common::types as common;
+#[cfg(test)]
 use crate::common::types::ParsingContext;
 use crate::execution;
 use crate::functions::FunctionRegistry;
@@ -62,31 +63,95 @@ impl From<RegistryError> for ParseError {
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
-fn parse_prefix_operator(
+struct PlanCtx<'a> {
+    parsing: &'a common::ParsingContext,
+    ctes: &'a HashMap<String, types::Node>,
+    uses_cte_source: bool,
+}
+
+#[cfg(test)]
+fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Formula>> {
+    let empty_ctes = HashMap::new();
+    let pctx = PlanCtx {
+        parsing: ctx,
+        ctes: &empty_ctes,
+        uses_cte_source: false,
+    };
+    parse_logic_ctx(&pctx, expr)
+}
+
+#[cfg(test)]
+fn parse_logic_expression(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
+    let empty_ctes = HashMap::new();
+    let pctx = PlanCtx {
+        parsing: ctx,
+        ctes: &empty_ctes,
+        uses_cte_source: false,
+    };
+    parse_logic_expression_ctx(&pctx, expr)
+}
+
+#[cfg(test)]
+fn parse_value_expression(
     ctx: &common::ParsingContext,
+    value_expr: &ast::Expression,
+) -> ParseResult<Box<types::Expression>> {
+    let empty_ctes = HashMap::new();
+    let pctx = PlanCtx {
+        parsing: ctx,
+        ctes: &empty_ctes,
+        uses_cte_source: false,
+    };
+    parse_value_expression_ctx(&pctx, value_expr)
+}
+
+#[cfg(test)]
+fn parse_condition(ctx: &common::ParsingContext, condition: &ast::Expression) -> ParseResult<Box<types::Formula>> {
+    let empty_ctes = HashMap::new();
+    let pctx = PlanCtx {
+        parsing: ctx,
+        ctes: &empty_ctes,
+        uses_cte_source: false,
+    };
+    parse_condition_ctx(&pctx, condition)
+}
+
+#[cfg(test)]
+fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) -> ParseResult<types::NamedAggregate> {
+    let empty_ctes = HashMap::new();
+    let pctx = PlanCtx {
+        parsing: ctx,
+        ctes: &empty_ctes,
+        uses_cte_source: false,
+    };
+    parse_aggregate_ctx(&pctx, select_expr)
+}
+
+fn parse_prefix_operator(
+    ctx: &PlanCtx<'_>,
     op: types::LogicPrefixOp,
     child: &ast::Expression,
 ) -> ParseResult<Box<types::Formula>> {
-    let child_parsed = parse_logic(ctx, child)?;
+    let child_parsed = parse_logic_ctx(ctx, child)?;
 
     let prefix_op = types::Formula::PrefixOperator(op, child_parsed);
     Ok(Box::new(prefix_op))
 }
 
 fn parse_infix_operator(
-    ctx: &common::ParsingContext,
+    ctx: &PlanCtx<'_>,
     op: types::LogicInfixOp,
     left: &ast::Expression,
     right: &ast::Expression,
 ) -> ParseResult<Box<types::Formula>> {
-    let left_parsed = parse_logic(ctx, left)?;
-    let right_parsed = parse_logic(ctx, right)?;
+    let left_parsed = parse_logic_ctx(ctx, left)?;
+    let right_parsed = parse_logic_ctx(ctx, right)?;
 
     let infix_op = types::Formula::InfixOperator(op, left_parsed, right_parsed);
     Ok(Box::new(infix_op))
 }
 
-fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Formula>> {
+fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     match expr {
         ast::Expression::BinaryOperator(op, l, r) => {
             if op == &ast::BinaryOperator::And {
@@ -96,7 +161,7 @@ fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseRes
                 let formula = parse_infix_operator(ctx, types::LogicInfixOp::Or, l, r)?;
                 Ok(formula)
             } else {
-                parse_condition(ctx, expr)
+                parse_condition_ctx(ctx, expr)
             }
         }
         ast::Expression::UnaryOperator(op, c) => {
@@ -112,56 +177,85 @@ fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseRes
             _ => Err(ParseError::TypeMismatch),
         },
         ast::Expression::IsNull(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             Ok(Box::new(types::Formula::IsNull(inner_expr)))
         }
         ast::Expression::IsNotNull(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             Ok(Box::new(types::Formula::IsNotNull(inner_expr)))
         }
         ast::Expression::IsMissing(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             Ok(Box::new(types::Formula::IsMissing(inner_expr)))
         }
         ast::Expression::IsNotMissing(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             Ok(Box::new(types::Formula::IsNotMissing(inner_expr)))
         }
         ast::Expression::Like(inner_expr, pattern) => {
-            let left = parse_value_expression(ctx, inner_expr)?;
-            let right = parse_value_expression(ctx, pattern)?;
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
             Ok(Box::new(types::Formula::Like(left, right)))
         }
         ast::Expression::NotLike(inner_expr, pattern) => {
-            let left = parse_value_expression(ctx, inner_expr)?;
-            let right = parse_value_expression(ctx, pattern)?;
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
             Ok(Box::new(types::Formula::NotLike(left, right)))
         }
         ast::Expression::In(inner_expr, list) => {
-            let expr = parse_value_expression(ctx, inner_expr)?;
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let list_exprs: Vec<types::Expression> = list
                 .iter()
-                .map(|e| parse_value_expression(ctx, e).map(|boxed| *boxed))
+                .map(|e| parse_value_expression_ctx(ctx, e).map(|boxed| *boxed))
                 .collect::<ParseResult<Vec<_>>>()?;
             Ok(Box::new(types::Formula::In(expr, list_exprs)))
         }
         ast::Expression::NotIn(inner_expr, list) => {
-            let expr = parse_value_expression(ctx, inner_expr)?;
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let list_exprs: Vec<types::Expression> = list
                 .iter()
-                .map(|e| parse_value_expression(ctx, e).map(|boxed| *boxed))
+                .map(|e| parse_value_expression_ctx(ctx, e).map(|boxed| *boxed))
                 .collect::<ParseResult<Vec<_>>>()?;
             Ok(Box::new(types::Formula::NotIn(expr, list_exprs)))
+        }
+        ast::Expression::InSubquery(inner_expr, subquery) => {
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
+            let sub_node = parse_query_top_with_ctes(
+                *subquery.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
+            Ok(Box::new(types::Formula::InSubquery(expr, Box::new(sub_node))))
+        }
+        ast::Expression::NotInSubquery(inner_expr, subquery) => {
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
+            let sub_node = parse_query_top_with_ctes(
+                *subquery.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
+            Ok(Box::new(types::Formula::NotInSubquery(expr, Box::new(sub_node))))
+        }
+        ast::Expression::Exists(subquery) => {
+            let sub_node = parse_query_top_with_ctes(
+                *subquery.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
+            Ok(Box::new(types::Formula::Exists(Box::new(sub_node))))
         }
         ast::Expression::Between(_, _, _) | ast::Expression::NotBetween(_, _, _) => {
             unreachable!("BETWEEN/NOT BETWEEN should be desugared before reaching the logical planner")
         }
         ast::Expression::Cast(inner, cast_type) => {
-            let expr = parse_value_expression(ctx, &ast::Expression::Cast(inner.clone(), cast_type.clone()))?;
+            let expr = parse_value_expression_ctx(ctx, &ast::Expression::Cast(inner.clone(), cast_type.clone()))?;
             Ok(Box::new(types::Formula::ExpressionPredicate(expr)))
         }
         ast::Expression::Subquery(_) => {
-            let expr = parse_value_expression(ctx, expr)?;
+            let expr = parse_value_expression_ctx(ctx, expr)?;
             Ok(Box::new(types::Formula::ExpressionPredicate(expr)))
         }
         ast::Expression::FuncCall(_, _, _)
@@ -170,14 +264,14 @@ fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseRes
         | ast::Expression::Column(_) => {
             // Expression used in boolean context — treat as a condition
             // by wrapping in an ExpressionPredicate
-            let expr = parse_value_expression(ctx, expr)?;
+            let expr = parse_value_expression_ctx(ctx, expr)?;
             Ok(Box::new(types::Formula::ExpressionPredicate(expr)))
         }
     }
 }
 
-fn parse_logic_expression(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
-    let formula = parse_logic(ctx, expr)?;
+fn parse_logic_expression_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
+    let formula = parse_logic_ctx(ctx, expr)?;
     Ok(Box::new(types::Expression::Logic(formula)))
 }
 
@@ -194,20 +288,17 @@ fn parse_value(value: &ast::Value) -> ParseResult<Box<types::Expression>> {
     }
 }
 
-fn parse_case_when_expression(
-    ctx: &common::ParsingContext,
-    value_expr: &ast::Expression,
-) -> ParseResult<Box<types::Expression>> {
+fn parse_case_when_expression(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
     match value_expr {
         ast::Expression::CaseWhenExpression(case_when_expr) => {
             let mut branches = Vec::new();
             for (condition, then_expr) in &case_when_expr.branches {
-                let formula = parse_logic(ctx, condition)?;
-                let expr = parse_value_expression(ctx, then_expr)?;
+                let formula = parse_logic_ctx(ctx, condition)?;
+                let expr = parse_value_expression_ctx(ctx, then_expr)?;
                 branches.push((formula, expr));
             }
             let else_expr = if let Some(e) = &case_when_expr.else_expr {
-                Some(parse_value_expression(ctx, e)?)
+                Some(parse_value_expression_ctx(ctx, e)?)
             } else {
                 None
             };
@@ -220,14 +311,11 @@ fn parse_case_when_expression(
     }
 }
 
-fn parse_binary_operator(
-    ctx: &common::ParsingContext,
-    value_expr: &ast::Expression,
-) -> ParseResult<Box<types::Expression>> {
+fn parse_binary_operator(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
     match value_expr {
         ast::Expression::BinaryOperator(op, left_expr, right_expr) => {
             if op == &ast::BinaryOperator::And || op == &ast::BinaryOperator::Or {
-                parse_logic_expression(ctx, value_expr)
+                parse_logic_expression_ctx(ctx, value_expr)
             } else if op == &ast::BinaryOperator::Equal
                 || op == &ast::BinaryOperator::NotEqual
                 || op == &ast::BinaryOperator::MoreThan
@@ -235,12 +323,12 @@ fn parse_binary_operator(
                 || op == &ast::BinaryOperator::GreaterEqual
                 || op == &ast::BinaryOperator::LessEqual
             {
-                let formula = parse_condition(ctx, value_expr)?;
+                let formula = parse_condition_ctx(ctx, value_expr)?;
                 Ok(Box::new(types::Expression::Logic(formula)))
             } else {
                 let func_name = (*op).to_string();
-                let left = parse_value_expression(ctx, left_expr)?;
-                let right = parse_value_expression(ctx, right_expr)?;
+                let left = parse_value_expression_ctx(ctx, left_expr)?;
+                let right = parse_value_expression_ctx(ctx, right_expr)?;
                 let args = vec![
                     types::Named::Expression(*left, None),
                     types::Named::Expression(*right, None),
@@ -254,7 +342,7 @@ fn parse_binary_operator(
     }
 }
 
-fn parse_unary_operator(ctx: &ParsingContext, value_expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
+fn parse_unary_operator(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
     match value_expr {
         ast::Expression::UnaryOperator(op, expr) if op == &ast::UnaryOperator::Not => {
             let formula = parse_prefix_operator(ctx, types::LogicPrefixOp::Not, expr)?;
@@ -266,10 +354,7 @@ fn parse_unary_operator(ctx: &ParsingContext, value_expr: &ast::Expression) -> P
     }
 }
 
-fn parse_value_expression(
-    ctx: &common::ParsingContext,
-    value_expr: &ast::Expression,
-) -> ParseResult<Box<types::Expression>> {
+fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
     match value_expr {
         ast::Expression::Value(v) => {
             let expr = parse_value(v)?;
@@ -283,17 +368,18 @@ fn parse_value_expression(
         ast::Expression::UnaryOperator(_, _) => parse_unary_operator(ctx, value_expr),
         ast::Expression::FuncCall(func_name, select_exprs, _) => {
             // Validate scalar functions at planning time.
-            // Aggregate functions are handled by parse_aggregate() and should not
+            // Aggregate functions are handled by parse_aggregate_ctx() and should not
             // be validated as scalar functions.
             if !is_aggregate_name(func_name) {
-                ctx.registry
+                ctx.parsing
+                    .registry
                     .validate(func_name, select_exprs.len())
                     .map_err(ParseError::from)?;
             }
 
             let mut args = Vec::new();
             for select_expr in select_exprs.iter() {
-                let arg = parse_expression(ctx, select_expr)?;
+                let arg = parse_expression_ctx(ctx, select_expr)?;
                 args.push(*arg);
             }
             Ok(Box::new(types::Expression::Function(func_name.clone(), args)))
@@ -303,80 +389,120 @@ fn parse_value_expression(
         ))),
         ast::Expression::CaseWhenExpression(_) => parse_case_when_expression(ctx, value_expr),
         ast::Expression::IsNull(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             let formula = Box::new(types::Formula::IsNull(inner_expr));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::IsNotNull(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             let formula = Box::new(types::Formula::IsNotNull(inner_expr));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::IsMissing(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             let formula = Box::new(types::Formula::IsMissing(inner_expr));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::IsNotMissing(inner) => {
-            let inner_expr = parse_value_expression(ctx, inner)?;
+            let inner_expr = parse_value_expression_ctx(ctx, inner)?;
             let formula = Box::new(types::Formula::IsNotMissing(inner_expr));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::Like(inner_expr, pattern) => {
-            let left = parse_value_expression(ctx, inner_expr)?;
-            let right = parse_value_expression(ctx, pattern)?;
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
             let formula = Box::new(types::Formula::Like(left, right));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::NotLike(inner_expr, pattern) => {
-            let left = parse_value_expression(ctx, inner_expr)?;
-            let right = parse_value_expression(ctx, pattern)?;
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
             let formula = Box::new(types::Formula::NotLike(left, right));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::In(inner_expr, list) => {
-            let expr = parse_value_expression(ctx, inner_expr)?;
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let list_exprs: Vec<types::Expression> = list
                 .iter()
-                .map(|e| parse_value_expression(ctx, e).map(|boxed| *boxed))
+                .map(|e| parse_value_expression_ctx(ctx, e).map(|boxed| *boxed))
                 .collect::<ParseResult<Vec<_>>>()?;
             let formula = Box::new(types::Formula::In(expr, list_exprs));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::NotIn(inner_expr, list) => {
-            let expr = parse_value_expression(ctx, inner_expr)?;
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let list_exprs: Vec<types::Expression> = list
                 .iter()
-                .map(|e| parse_value_expression(ctx, e).map(|boxed| *boxed))
+                .map(|e| parse_value_expression_ctx(ctx, e).map(|boxed| *boxed))
                 .collect::<ParseResult<Vec<_>>>()?;
             let formula = Box::new(types::Formula::NotIn(expr, list_exprs));
+            Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::InSubquery(inner_expr, subquery) => {
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
+            let sub_node = parse_query_top_with_ctes(
+                *subquery.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
+            let formula = Box::new(types::Formula::InSubquery(expr, Box::new(sub_node)));
+            Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::NotInSubquery(inner_expr, subquery) => {
+            let expr = parse_value_expression_ctx(ctx, inner_expr)?;
+            let sub_node = parse_query_top_with_ctes(
+                *subquery.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
+            let formula = Box::new(types::Formula::NotInSubquery(expr, Box::new(sub_node)));
+            Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::Exists(subquery) => {
+            let sub_node = parse_query_top_with_ctes(
+                *subquery.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
+            let formula = Box::new(types::Formula::Exists(Box::new(sub_node)));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::Between(_, _, _) | ast::Expression::NotBetween(_, _, _) => {
             unreachable!("BETWEEN/NOT BETWEEN should be desugared before reaching the logical planner")
         }
         ast::Expression::Cast(inner, cast_type) => {
-            let expr = parse_value_expression(ctx, inner)?;
+            let expr = parse_value_expression_ctx(ctx, inner)?;
             Ok(Box::new(types::Expression::Cast(expr, cast_type.clone())))
         }
         ast::Expression::Subquery(stmt) => {
-            let inner_node = parse_query(*stmt.clone(), ctx.data_sources.clone(), ctx.registry.clone())?;
+            let inner_node = parse_query_with_ctes(
+                *stmt.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+            )?;
             Ok(Box::new(types::Expression::Subquery(Box::new(inner_node))))
         }
     }
 }
 
-fn validate_fixed_schema_column(ctx: &common::ParsingContext, path_expr: &PathExpr) -> ParseResult<()> {
+fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
+    if ctx.uses_cte_source {
+        return Ok(());
+    }
     let [PathSegment::AttrName(column)] = path_expr.path_segments.as_slice() else {
         // Qualified and nested paths can involve FROM aliases, so validate only
         // unambiguous bare columns here.
         return Ok(());
     };
-    if ctx.query_aliases.contains(column) {
+    if ctx.parsing.query_aliases.contains(column) {
         return Ok(());
     }
-    let Some(data_source) = (ctx.data_sources.len() == 1)
-        .then(|| ctx.data_sources.values().next())
+    let Some(data_source) = (ctx.parsing.data_sources.len() == 1)
+        .then(|| ctx.parsing.data_sources.values().next())
         .flatten()
     else {
         return Ok(());
@@ -413,28 +539,28 @@ fn parse_relation(op: &ast::BinaryOperator) -> ParseResult<types::Relation> {
     }
 }
 
-fn parse_condition(ctx: &common::ParsingContext, condition: &ast::Expression) -> ParseResult<Box<types::Formula>> {
+fn parse_condition_ctx(ctx: &PlanCtx<'_>, condition: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     match condition {
         ast::Expression::BinaryOperator(op, left_expr, right_expr) => {
-            let left = parse_value_expression(ctx, left_expr)?;
-            let right = parse_value_expression(ctx, right_expr)?;
+            let left = parse_value_expression_ctx(ctx, left_expr)?;
+            let right = parse_value_expression_ctx(ctx, right_expr)?;
             let rel_op = parse_relation(op)?;
             Ok(Box::new(types::Formula::Predicate(rel_op, left, right)))
         }
         _ => {
             // Non-comparison expression in condition context (e.g., a function call
             // or column reference used as a boolean predicate)
-            let expr = parse_value_expression(ctx, condition)?;
+            let expr = parse_value_expression_ctx(ctx, condition)?;
             Ok(Box::new(types::Formula::ExpressionPredicate(expr)))
         }
     }
 }
 
-fn parse_expression(ctx: &ParsingContext, select_expr: &ast::SelectExpression) -> ParseResult<Box<types::Named>> {
+fn parse_expression_ctx(ctx: &PlanCtx<'_>, select_expr: &ast::SelectExpression) -> ParseResult<Box<types::Named>> {
     match select_expr {
         ast::SelectExpression::Star => Ok(Box::new(types::Named::Star)),
         ast::SelectExpression::Expression(expr, name_opt) => {
-            let e = parse_value_expression(ctx, expr)?;
+            let e = parse_value_expression_ctx(ctx, expr)?;
             match &*e {
                 types::Expression::Variable(path_expr) => {
                     let name = match path_expr.path_segments.last().unwrap() {
@@ -489,7 +615,7 @@ fn parse_ordering(ordering: ast::Ordering) -> ParseResult<types::Ordering> {
     }
 }
 
-fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) -> ParseResult<types::NamedAggregate> {
+fn parse_aggregate_ctx(ctx: &PlanCtx<'_>, select_expr: &ast::SelectExpression) -> ParseResult<types::NamedAggregate> {
     match select_expr {
         ast::SelectExpression::Expression(expr, name_opt) => match &**expr {
             ast::Expression::FuncCall(func_name, args, within_group_opt) => {
@@ -502,7 +628,7 @@ fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) ->
                         args.len()
                     )));
                 }
-                let named = *parse_expression(ctx, &args[0])?;
+                let named = *parse_expression_ctx(ctx, &args[0])?;
 
                 let aggregate = if let Some(within_group_clause) = within_group_opt {
                     let percentile = match named {
@@ -553,7 +679,7 @@ fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) ->
                         args.len()
                     )));
                 }
-                let named = *parse_expression(ctx, &args[0])?;
+                let named = *parse_expression_ctx(ctx, &args[0])?;
                 if matches!(named, types::Named::Star) {
                     return Err(ParseError::InvalidArguments(format!(
                         "{func_name}(DISTINCT *) is not supported"
@@ -601,7 +727,11 @@ fn check_contains_group_as_var(named_list: &[types::Named], group_as_var: &Strin
     false
 }
 
-fn check_env_ref(data_sources: &common::DataSourceRegistry, table_reference: &TableReference) -> ParseResult<()> {
+fn check_env_ref(
+    data_sources: &common::DataSourceRegistry,
+    ctes: &HashMap<String, types::Node>,
+    table_reference: &TableReference,
+) -> ParseResult<()> {
     let path_expr = &table_reference.path_expr;
     if path_expr.path_segments.is_empty() {
         return Err(ParseError::FromClausePathInvalidTableReference);
@@ -609,9 +739,16 @@ fn check_env_ref(data_sources: &common::DataSourceRegistry, table_reference: &Ta
 
     match &path_expr.path_segments[0] {
         PathSegment::AttrName(s) => {
+            if ctes.contains_key(s) {
+                if path_expr.path_segments.len() > 1 {
+                    return Err(ParseError::FromClausePathInvalidTableReference);
+                }
+                return Ok(());
+            }
             if !data_sources.contains_key(s) {
-                let mut available: Vec<_> = data_sources.keys().cloned().collect();
+                let mut available: Vec<_> = data_sources.keys().chain(ctes.keys()).cloned().collect();
                 available.sort();
+                available.dedup();
                 return Err(ParseError::UnknownTable(s.clone(), available.join(", ")));
             }
         }
@@ -624,10 +761,14 @@ fn check_env_ref(data_sources: &common::DataSourceRegistry, table_reference: &Ta
     Ok(())
 }
 
-fn check_env(data_sources: &common::DataSourceRegistry, from_clause: &FromClause) -> ParseResult<()> {
+fn check_env(
+    data_sources: &common::DataSourceRegistry,
+    ctes: &HashMap<String, types::Node>,
+    from_clause: &FromClause,
+) -> ParseResult<()> {
     let refs = from_clause.collect_table_references();
     for table_reference in refs {
-        check_env_ref(data_sources, table_reference)?;
+        check_env_ref(data_sources, ctes, table_reference)?;
     }
     Ok(())
 }
@@ -819,8 +960,51 @@ fn rebuild_and_tree(conjuncts: Vec<ast::Expression>) -> Option<ast::Expression> 
     }
 }
 
+fn node_reads_stdin(node: &types::Node) -> bool {
+    match node {
+        types::Node::DataSource(ds, _) => matches!(ds, common::DataSource::Stdin(..)),
+        types::Node::Filter(_, child)
+        | types::Node::Map(_, child)
+        | types::Node::GroupBy(_, _, child)
+        | types::Node::Limit(_, child)
+        | types::Node::Offset(_, child)
+        | types::Node::OrderBy(_, _, child)
+        | types::Node::Distinct(child)
+        | types::Node::Alias(_, _, child) => node_reads_stdin(child),
+        types::Node::CrossJoin(l, r)
+        | types::Node::LeftJoin(l, r, _)
+        | types::Node::HashJoin { left: l, right: r, .. }
+        | types::Node::Union(l, r)
+        | types::Node::Intersect(l, r, _)
+        | types::Node::Except(l, r, _) => node_reads_stdin(l) || node_reads_stdin(r),
+    }
+}
+
+fn build_table_ref_node(
+    ctx: &PlanCtx<'_>,
+    table_ref: &TableReference,
+    include_table_scopes: bool,
+) -> ParseResult<types::Node> {
+    if let PathSegment::AttrName(name) = &table_ref.path_expr.path_segments[0] {
+        if let Some(cte_node) = ctx.ctes.get(name) {
+            if table_ref.path_expr.path_segments.len() > 1 {
+                return Err(ParseError::FromClausePathInvalidTableReference);
+            }
+            if include_table_scopes || table_ref.as_clause.is_some() {
+                let alias = get_alias_for_ref(table_ref);
+                let preserve_bare = table_ref.as_clause.is_none();
+                return Ok(types::Node::Alias(alias, preserve_bare, Box::new(cte_node.clone())));
+            }
+            return Ok(cte_node.clone());
+        }
+    }
+    let ds = lookup_data_source(&ctx.parsing.data_sources, table_ref)?;
+    let bindings = to_bindings_for_ref(&ctx.parsing.data_sources, table_ref, include_table_scopes);
+    Ok(types::Node::DataSource(ds, bindings))
+}
+
 fn build_from_node(
-    ctx: &common::ParsingContext,
+    ctx: &PlanCtx<'_>,
     from_clause: &FromClause,
     include_table_scopes: bool,
 ) -> ParseResult<types::Node> {
@@ -828,21 +1012,15 @@ fn build_from_node(
         FromClause::Tables(table_references) => {
             if table_references.len() == 1 {
                 let ref0 = &table_references[0];
-                let ds = lookup_data_source(&ctx.data_sources, ref0)?;
-                let bindings = to_bindings_for_ref(&ctx.data_sources, ref0, include_table_scopes);
-                Ok(types::Node::DataSource(ds, bindings))
+                build_table_ref_node(ctx, ref0, include_table_scopes)
             } else {
                 let ref0 = &table_references[0];
-                let ds0 = lookup_data_source(&ctx.data_sources, ref0)?;
-                let first_bindings = to_bindings_for_ref(&ctx.data_sources, ref0, true);
-                let mut node = types::Node::DataSource(ds0, first_bindings);
+                let mut node = build_table_ref_node(ctx, ref0, true)?;
                 for table_ref in table_references.iter().skip(1) {
-                    let ds = lookup_data_source(&ctx.data_sources, table_ref)?;
-                    if matches!(&ds, common::DataSource::Stdin(..)) {
+                    let right = build_table_ref_node(ctx, table_ref, true)?;
+                    if node_reads_stdin(&right) {
                         return Err(ParseError::StdinInJoinRightSide);
                     }
-                    let ref_bindings = to_bindings_for_ref(&ctx.data_sources, table_ref, true);
-                    let right = types::Node::DataSource(ds, ref_bindings);
                     node = types::Node::CrossJoin(Box::new(node), Box::new(right));
                 }
                 Ok(node)
@@ -855,12 +1033,10 @@ fn build_from_node(
             condition,
         } => {
             let left_node = build_from_node(ctx, left, true)?;
-            let ds_right = lookup_data_source(&ctx.data_sources, right)?;
-            if matches!(&ds_right, common::DataSource::Stdin(..)) {
+            let right_node = build_table_ref_node(ctx, right, true)?;
+            if node_reads_stdin(&right_node) {
                 return Err(ParseError::StdinInJoinRightSide);
             }
-            let right_bindings = to_bindings_for_ref(&ctx.data_sources, right, true);
-            let right_node = types::Node::DataSource(ds_right, right_bindings);
             match join_type {
                 JoinType::Left | JoinType::Inner | JoinType::Right => {
                     let on_expr = condition.as_ref().expect("JOIN requires ON condition");
@@ -879,7 +1055,7 @@ fn build_from_node(
 
                     if equi_keys.is_empty() {
                         // No equi-predicates found; fall back to nested-loop
-                        let formula = parse_logic(ctx, on_expr)?;
+                        let formula = parse_logic_ctx(ctx, on_expr)?;
                         match logical_join_type {
                             types::LogicalJoinType::Left => Ok(types::Node::LeftJoin(
                                 Box::new(left_node),
@@ -896,7 +1072,7 @@ fn build_from_node(
                             )),
                         }
                     } else {
-                        let residual_formula = residual.map(|r| parse_logic(ctx, &r)).transpose()?;
+                        let residual_formula = residual.map(|r| parse_logic_ctx(ctx, &r)).transpose()?;
 
                         // RIGHT JOIN: swap left/right and run as LEFT JOIN
                         if logical_join_type == types::LogicalJoinType::Right {
@@ -930,11 +1106,37 @@ pub(crate) fn parse_query_top(
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
 ) -> ParseResult<types::Node> {
+    let empty_ctes = HashMap::new();
+    parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes)
+}
+
+fn parse_query_top_with_ctes(
+    q: ast::Query,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    outer_ctes: &HashMap<String, types::Node>,
+) -> ParseResult<types::Node> {
     match q {
-        ast::Query::Select(stmt) => parse_query(*stmt, data_sources, registry),
+        ast::Query::With { ctes, body } => {
+            let mut scoped_ctes = outer_ctes.clone();
+            let mut local_names = HashSet::new();
+            for cte in ctes {
+                if !local_names.insert(cte.name.clone()) {
+                    return Err(ParseError::InvalidArguments(format!(
+                        "duplicate CTE name '{}'",
+                        cte.name
+                    )));
+                }
+                let cte_node =
+                    parse_query_top_with_ctes(*cte.query, data_sources.clone(), registry.clone(), &scoped_ctes)?;
+                scoped_ctes.insert(cte.name, cte_node);
+            }
+            parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes)
+        }
+        ast::Query::Select(stmt) => parse_query_with_ctes(*stmt, data_sources, registry, outer_ctes),
         ast::Query::SetOp { op, all, left, right } => {
-            let left_node = parse_query_top(*left, data_sources.clone(), registry.clone())?;
-            let right_node = parse_query_top(*right, data_sources, registry)?;
+            let left_node = parse_query_top_with_ctes(*left, data_sources.clone(), registry.clone(), outer_ctes)?;
+            let right_node = parse_query_top_with_ctes(*right, data_sources, registry, outer_ctes)?;
             match op {
                 ast::SetOperator::Union => {
                     let union_node = types::Node::Union(Box::new(left_node), Box::new(right_node));
@@ -953,16 +1155,34 @@ pub(crate) fn parse_query_top(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_query(
+    query: ast::SelectStatement,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+) -> ParseResult<types::Node> {
+    let empty_ctes = HashMap::new();
+    parse_query_with_ctes(query, data_sources, registry, &empty_ctes)
+}
+
+fn parse_query_with_ctes(
     mut query: ast::SelectStatement,
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
+    ctes: &HashMap<String, types::Node>,
 ) -> ParseResult<types::Node> {
     let having_rewrite = super::having::rewrite(&mut query)?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
     let from_clause = &query.from_clause;
 
-    check_env(&data_sources, from_clause)?;
+    check_env(&data_sources, ctes, from_clause)?;
+
+    let uses_cte_source = from_clause.collect_table_references().iter().any(|table_ref| {
+        matches!(
+            table_ref.path_expr.path_segments.first(),
+            Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
+        )
+    });
 
     // Extract file_format from the primary (leftmost) table
     let primary_table_name = {
@@ -974,11 +1194,15 @@ pub(crate) fn parse_query(
         }
         leftmost_name(from_clause)?
     };
-    let primary_ds = data_sources.get(&primary_table_name).unwrap();
-    let file_format = match primary_ds {
-        common::DataSource::File(_, fmt, _) => fmt.clone(),
-        common::DataSource::Files(_, fmt, _) => fmt.clone(),
-        common::DataSource::Stdin(fmt, _) => fmt.clone(),
+    let file_format = if ctes.contains_key(&primary_table_name) {
+        "jsonl".to_string()
+    } else {
+        let primary_ds = data_sources.get(&primary_table_name).unwrap();
+        match primary_ds {
+            common::DataSource::File(_, fmt, _) => fmt.clone(),
+            common::DataSource::Files(_, fmt, _) => fmt.clone(),
+            common::DataSource::Stdin(fmt, _) => fmt.clone(),
+        }
     };
 
     let mut query_aliases: std::collections::HashSet<_> = having_rewrite.referenced.into_iter().collect();
@@ -1005,8 +1229,13 @@ pub(crate) fn parse_query(
         registry: registry.clone(),
         query_aliases,
     };
+    let plan_ctx = PlanCtx {
+        parsing: &parsing_context,
+        ctes,
+        uses_cte_source,
+    };
 
-    let mut root = build_from_node(&parsing_context, from_clause, false)?;
+    let mut root = build_from_node(&plan_ctx, from_clause, false)?;
     let mut named_aggregates = Vec::new();
     let mut named_list: Vec<types::Named> = Vec::new();
     let mut non_aggregates: Vec<types::Named> = Vec::new();
@@ -1020,14 +1249,13 @@ pub(crate) fn parse_query(
         let mut select_expr_to_alias: Vec<(types::Expression, String)> = Vec::new();
         if let ast::SelectClause::SelectExpressions(select_exprs) = &query.select_clause {
             for select_expr in select_exprs {
-                let is_agg = match parse_aggregate(&parsing_context, select_expr) {
+                let is_agg = match parse_aggregate_ctx(&plan_ctx, select_expr) {
                     Ok(_) => true,
                     Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => false,
                     Err(error) => return Err(error),
                 };
                 if !is_agg {
-                    if let types::Named::Expression(expr, Some(alias)) =
-                        *parse_expression(&parsing_context, select_expr)?
+                    if let types::Named::Expression(expr, Some(alias)) = *parse_expression_ctx(&plan_ctx, select_expr)?
                     {
                         select_alias_to_expr
                             .entry(alias.clone())
@@ -1039,7 +1267,7 @@ pub(crate) fn parse_query(
         }
 
         for (position, r) in group_by.exprs.iter().enumerate() {
-            let mut expr = *parse_value_expression(&parsing_context, &r.column_expr)?;
+            let mut expr = *parse_value_expression_ctx(&plan_ctx, &r.column_expr)?;
             let mut substituted_alias: Option<String> = None;
             if r.as_clause.is_none() {
                 if let types::Expression::Variable(path_expr) = &expr {
@@ -1096,7 +1324,7 @@ pub(crate) fn parse_query(
                     extract_equi_predicates_from_ast(&where_expr.expr, &left_alias, &right_alias);
 
                 if !equi_keys.is_empty() {
-                    let residual_formula = residual.map(|r| parse_logic(&parsing_context, &r)).transpose()?;
+                    let residual_formula = residual.map(|r| parse_logic_ctx(&plan_ctx, &r)).transpose()?;
 
                     // Destructure CrossJoin to get owned left/right
                     if let types::Node::CrossJoin(cross_left, cross_right) = root {
@@ -1116,7 +1344,7 @@ pub(crate) fn parse_query(
 
     if !where_consumed {
         if let Some(where_expr) = query.where_expr_opt {
-            let filter_formula = parse_logic(&parsing_context, &where_expr.expr)?;
+            let filter_formula = parse_logic_ctx(&plan_ctx, &where_expr.expr)?;
             root = types::Node::Filter(filter_formula, Box::new(root));
         }
     }
@@ -1125,7 +1353,7 @@ pub(crate) fn parse_query(
         ast::SelectClause::SelectExpressions(select_exprs) => {
             if !select_exprs.is_empty() {
                 for (offset, select_expr) in select_exprs.iter().enumerate() {
-                    let aggregate = match parse_aggregate(&parsing_context, select_expr) {
+                    let aggregate = match parse_aggregate_ctx(&plan_ctx, select_expr) {
                         Ok(aggregate) => Some(aggregate),
                         Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => None,
                         Err(error) => return Err(error),
@@ -1260,7 +1488,7 @@ pub(crate) fn parse_query(
                             }
                         }
                     } else {
-                        let named = *parse_expression(&parsing_context, select_expr)?;
+                        let named = *parse_expression_ctx(&plan_ctx, select_expr)?;
 
                         if let Some(group_by) = &query.group_by_exprs_opt {
                             if let Some(group_as_clause) = &group_by.group_as_clause {
@@ -1288,7 +1516,7 @@ pub(crate) fn parse_query(
         }
         ast::SelectClause::ValueConstructor(vc) => match vc {
             ast::ValueConstructor::Expression(expr) => {
-                let e = parse_value_expression(&parsing_context, &expr)?;
+                let e = parse_value_expression_ctx(&plan_ctx, &expr)?;
                 let name = match &*e {
                     types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
                         ast::PathSegment::AttrName(s) => Some(s.clone()),
@@ -1301,14 +1529,14 @@ pub(crate) fn parse_query(
             }
             ast::ValueConstructor::TupleConstructor(tc) => {
                 for (key, val_expr) in tc.key_values.iter() {
-                    let e = parse_value_expression(&parsing_context, val_expr)?;
+                    let e = parse_value_expression_ctx(&plan_ctx, val_expr)?;
                     named_list.push(types::Named::Expression(*e, Some(key.clone())));
                 }
                 root = types::Node::Map(named_list.clone(), Box::new(root));
             }
             ast::ValueConstructor::ArrayConstructor(ac) => {
                 for (idx, val_expr) in ac.values.iter().enumerate() {
-                    let e = parse_value_expression(&parsing_context, val_expr)?;
+                    let e = parse_value_expression_ctx(&plan_ctx, val_expr)?;
                     let name = match &*e {
                         types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
                             ast::PathSegment::AttrName(s) => Some(s.clone()),
@@ -1357,7 +1585,7 @@ pub(crate) fn parse_query(
         let visible_output =
             (!having_rewrite.hidden.is_empty()).then(|| super::having::visible_output(&root, &having_rewrite.hidden));
         if let Some(having_expr) = query.having_expr_opt {
-            let filter_formula = parse_logic(&parsing_context, &having_expr.expr)?;
+            let filter_formula = parse_logic_ctx(&plan_ctx, &having_expr.expr)?;
             root = types::Node::Filter(filter_formula, Box::new(root));
         }
         if let Some(visible_output) = visible_output {

@@ -58,6 +58,7 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
         Formula::Like(_, _) | Formula::NotLike(_, _) => 50,
 
         Formula::In(_, _) | Formula::NotIn(_, _) => 40,
+        Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => 80,
 
         Formula::PrefixOperator(_, inner) => predicate_cost(inner),
 
@@ -129,6 +130,7 @@ fn collect_join_aliases(node: &Node, out: &mut HashSet<String>) -> bool {
             }
             out.insert(b.name.clone())
         }
+        Node::Alias(alias, _, _) => out.insert(alias.clone()),
         Node::Filter(_, source) => collect_join_aliases(source, out),
         Node::HashJoin { left, right, .. } => collect_join_aliases(left, out) && collect_join_aliases(right, out),
         _ => false,
@@ -163,6 +165,8 @@ fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) 
             collect_formula_paths(r, out);
         }
         Formula::ExpressionPredicate(e) => collect_expr(e, out),
+        Formula::InSubquery(e, _) | Formula::NotInSubquery(e, _) => collect_expr(e, out),
+        Formula::Exists(_) => {}
     }
 }
 
@@ -334,6 +338,9 @@ pub(crate) fn push_filters_below_joins(node: Node) -> Node {
             Box::new(push_filters_below_joins(*r)),
             all,
         ),
+        Node::Alias(alias, preserve_bare, child) => {
+            Node::Alias(alias, preserve_bare, Box::new(push_filters_below_joins(*child)))
+        }
         leaf @ Node::DataSource(..) => leaf,
     }
 }
@@ -413,12 +420,91 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
             Box::new(dedup_groupby_map_projections(*r)),
             all,
         ),
+        Node::Alias(alias, preserve_bare, child) => {
+            Node::Alias(alias, preserve_bare, Box::new(dedup_groupby_map_projections(*child)))
+        }
+        leaf @ Node::DataSource(..) => leaf,
+    }
+}
+
+/// Strip redundant inner `Map([Named::Star], child)` nodes that sit beneath an outer
+/// projection or filter (common with `WITH c AS (SELECT * FROM t WHERE ...) SELECT col FROM c`).
+/// Top-level `Map([Named::Star], child)` is preserved for star-scan dispatch.
+fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node {
+    match node {
+        Node::Map(named, child) => {
+            let is_pure_star = named.len() == 1 && matches!(&named[0], Named::Star);
+            let child = eliminate_redundant_star_maps(*child, true);
+            if is_pure_star && has_outer_projection {
+                child
+            } else {
+                Node::Map(named, Box::new(child))
+            }
+        }
+        Node::Filter(f, child) => {
+            Node::Filter(f, Box::new(eliminate_redundant_star_maps(*child, has_outer_projection)))
+        }
+        Node::GroupBy(keys, aggs, child) => {
+            Node::GroupBy(keys, aggs, Box::new(eliminate_redundant_star_maps(*child, true)))
+        }
+        Node::Limit(n, child) => Node::Limit(n, Box::new(eliminate_redundant_star_maps(*child, has_outer_projection))),
+        Node::Offset(n, child) => {
+            Node::Offset(n, Box::new(eliminate_redundant_star_maps(*child, has_outer_projection)))
+        }
+        Node::OrderBy(cols, ords, child) => Node::OrderBy(
+            cols,
+            ords,
+            Box::new(eliminate_redundant_star_maps(*child, has_outer_projection)),
+        ),
+        Node::Distinct(child) => Node::Distinct(Box::new(eliminate_redundant_star_maps(*child, has_outer_projection))),
+        Node::CrossJoin(l, r) => Node::CrossJoin(
+            Box::new(eliminate_redundant_star_maps(*l, false)),
+            Box::new(eliminate_redundant_star_maps(*r, false)),
+        ),
+        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
+            Box::new(eliminate_redundant_star_maps(*l, false)),
+            Box::new(eliminate_redundant_star_maps(*r, false)),
+            cond,
+        ),
+        Node::HashJoin {
+            left,
+            right,
+            equi_keys,
+            residual,
+            join_type,
+        } => Node::HashJoin {
+            left: Box::new(eliminate_redundant_star_maps(*left, false)),
+            right: Box::new(eliminate_redundant_star_maps(*right, false)),
+            equi_keys,
+            residual,
+            join_type,
+        },
+        Node::Union(l, r) => Node::Union(
+            Box::new(eliminate_redundant_star_maps(*l, false)),
+            Box::new(eliminate_redundant_star_maps(*r, false)),
+        ),
+        Node::Intersect(l, r, all) => Node::Intersect(
+            Box::new(eliminate_redundant_star_maps(*l, false)),
+            Box::new(eliminate_redundant_star_maps(*r, false)),
+            all,
+        ),
+        Node::Except(l, r, all) => Node::Except(
+            Box::new(eliminate_redundant_star_maps(*l, false)),
+            Box::new(eliminate_redundant_star_maps(*r, false)),
+            all,
+        ),
+        Node::Alias(alias, preserve_bare, child) => Node::Alias(
+            alias,
+            preserve_bare,
+            Box::new(eliminate_redundant_star_maps(*child, false)),
+        ),
         leaf @ Node::DataSource(..) => leaf,
     }
 }
 
 /// Apply all semantics-preserving logical optimizations to a query plan.
 pub(crate) fn optimize_plan(node: Node) -> Node {
+    let node = eliminate_redundant_star_maps(node, false);
     let node = push_filters_below_joins(node);
     dedup_groupby_map_projections(node)
 }

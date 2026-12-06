@@ -63,7 +63,8 @@ fn parser_benchmarks_require_complete_successful_queries() {
         assert!(logq::bench_internals::parse_query(query), "invalid benchmark: {query}");
     }
     assert!(!logq::bench_internals::parse_query("SELECT a FROM t WHERE"));
-    assert!(!logq::bench_internals::parse_query("SELECT a FROM t ORDER BY a"));
+    assert!(!logq::bench_internals::parse_query("SELECT a FROM t ORDER BY a BOGUS"));
+    assert!(logq::bench_internals::parse_query("SELECT a FROM t ORDER BY a"));
 }
 
 #[test]

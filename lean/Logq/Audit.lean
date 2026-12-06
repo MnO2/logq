@@ -90,6 +90,10 @@ assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable
   Join.joinSpec_inner_pure Join.flatMap_filter_swap_perm Join.joinSpec_swap_perm
   Join.joinSpec_swap_count Join.swap_changes_order Join.swap_changes_first
 
+-- Semi-join / anti-join (`[NOT] IN (SELECT ...)`) and `EXISTS` short-circuiting.
+assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquery
+  Join.antiJoin_naive_null_counterexample Join.exists_eq_limit_one
+
 -- Set operations: UNION, INTERSECT, EXCEPT (batch streaming and multiplicities).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count

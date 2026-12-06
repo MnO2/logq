@@ -41,6 +41,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
 | `src/app/batch_output.rs` | Batch-native NDJSON/JSON/CSV formatting, parallel for large results |
 | `src/execution/star_scan.rs` | `SELECT *` over JSONL files: records decoded from their lines after the batch stages |
+| `src/execution/semi_join.rs` | Immutable `SemiJoinSet` (`DenseInt64` bitset / `Int64` / `Str` / `Generic`) and `LIMIT 1` `EXISTS` evaluation for batch/parallel semi-join and anti-join predicates |
 | `src/functions/` | Registered scalar functions and shared function handles |
 | `src/simd/` | Typed kernels, bitmaps, selection vectors, padded storage |
 
@@ -48,12 +49,15 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 
 ### 1. Parsing (`syntax/parser.rs`)
 
-The nom parser turns the query into `ast::Query`: either a boxed
-`SelectStatement` or a `SetOp` with left/right queries. SELECT statements contain
-projection, FROM, and optional filtering, grouping, HAVING, ordering, and LIMIT
-clauses. Keywords are case-insensitive. Expressions include nested paths, array
-indices, literals, arithmetic, boolean operators, casts, function calls, CASE,
-and subqueries. The application rejects unconsumed query text.
+The nom parser turns the query into `ast::Query`: a `With { ctes, body }` wrapper for
+non-recursive CTEs, a boxed `SelectStatement`, or a `SetOp` with left/right queries.
+SELECT statements contain projection, FROM, and optional filtering, grouping
+(including arbitrary expressions and SELECT aliases, with or without aggregates),
+HAVING, ordering (defaulting to `ASC`), LIMIT, and OFFSET clauses. Keywords are
+case-insensitive. Expressions include nested paths, array indices, literals,
+arithmetic, comparisons (`!=` and `<>`), boolean operators, casts, function calls,
+`COUNT/SUM/AVG(DISTINCT expr)`, CASE, scalar subqueries, `[NOT] IN (SELECT ...)`,
+and `[NOT] EXISTS (SELECT ...)`. The application rejects unconsumed query text.
 
 The AST types in `syntax/ast.rs` are the source of truth for supported syntax;
 `tests/conformance/` records selected PartiQL examples and explicit exclusions.
@@ -81,13 +85,27 @@ deduplication, ordering, and limits are placed according to query semantics;
 they are not interchangeable passes.
 
 Plans include `DataSource`, `Filter`, `Map`, `GroupBy`, `Distinct`, `OrderBy`,
-`Limit`, cross/outer/hash joins, and set operations. Equality join keys can use a
-hash join with an optional residual predicate; other joins use nested loops.
-Non-correlated subqueries are planned recursively with the same source registry.
+`Offset`, `Limit`, `Alias` (for scoped/aliased CTEs), cross/outer/hash joins, and
+set operations. Equality join keys can use a hash join with an optional residual
+predicate; other joins use nested loops. Non-recursive `WITH` CTEs are resolved
+sequentially into a CTE scope map: an unaliased single-table CTE reference inlines
+its logical subtree directly (preserving morsel-parallel batch execution), while
+aliased or joined CTEs wrap their subtree in `Node::Alias` (backed by
+`ScopedBatchStream` on the batch pipeline and `ProjectionStream` on rows).
+Non-correlated subqueries (`IN (SELECT ...)`, `NOT IN (SELECT ...)`, `EXISTS`,
+scalar subqueries) are planned recursively with both the source registry and any
+visible CTE bindings.
 
 The logical layer distinguishes value-producing `Expression` from boolean
 `Formula`. Physical conversion in `logical/types.rs` builds execution nodes and
 keeps literals as constant values, so JSON fields cannot shadow SQL constants.
+Before stream creation (after `LIMIT 0` short-circuiting), `Node::materialize_subqueries`
+builds each `[NOT] IN (SELECT ...)` once into an immutable `Arc<SemiJoinSet>`
+(`src/execution/semi_join.rs`, specialized to `DenseInt64` bitsets for small integer
+spans, `HashSet<i64>`, `HashSet<Box<str>>`, or unified `HashSet<Value>` with
+`has_absent` / `is_empty` tracking) and evaluates each `EXISTS (SELECT ...)` via
+`LIMIT 1` into `Formula::Constant(bool)`, keeping `BatchFilterOperator`,
+`BatchExpressionOperator`, and parallel morsel workers lock-free and vectorized.
 
 `logical/having.rs` binds aggregate calls in HAVING to aggregate outputs before
 ordinary planning. It reuses unambiguous SELECT aggregates or adds collision-free
@@ -96,16 +114,20 @@ DISTINCT/ORDER/LIMIT. Nested aggregate calls are rejected. HAVING-only aggregate
 require explicit GROUP BY when SELECT contains no aggregate, matching the current
 grouped-projection subset rather than silently discarding SELECT expressions.
 
-`logical/optimizer.rs` runs two semantic-preserving logical passes (`optimize_plan`)
+`logical/optimizer.rs` runs three semantic-preserving logical passes (`optimize_plan`)
 after logical planning:
-1. **Error-free join predicate pushdown** (`push_filters_below_joins`): pushes
+1. **Redundant star-projection elimination** (`eliminate_redundant_star_maps`): strips
+   inner `Map([Named::Star], child)` wrappers beneath outer projections (such as
+   `WITH c AS (SELECT * FROM it WHERE ...) SELECT col FROM c`) so column pruning and
+   parallel batch execution apply across CTE boundaries.
+2. **Error-free join predicate pushdown** (`push_filters_below_joins`): pushes
    single-side conjuncts below `INNER` joins (left or right) and `LEFT` joins
    (left side only) when every conjunct and any join residual predicate is statically
    error-free (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`,
    `join_push_left_filter_pure`, `join_push_left_filter_left_pure`,
    `join_push_right_filter_pure`, and `join_push_right_filter_left_unsound` in `lean/`).
    Error-raising conjuncts stay in written order above the join.
-2. **GroupBy projection deduplication** (`dedup_groupby_map_projections`): collapses
+3. **GroupBy projection deduplication** (`dedup_groupby_map_projections`): collapses
    identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
    so each referenced column is materialized once.
 

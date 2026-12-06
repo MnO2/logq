@@ -1806,6 +1806,299 @@ impl Gen<'_> {
             compare: Compare::Exact,
         }
     }
+
+    /// Generate a random CTE (`WITH ...`) query: filtered scan CTE, aggregated CTE,
+    /// or two CTEs joined together.
+    fn cte_query(&mut self) -> Query {
+        const BARE_COLS: [&str; 5] = ["k", "x", "y", "s", "b"];
+        match self.rng.below(3) {
+            0 => {
+                // Single filtered scan CTE -> outer filtered/ordered scan.
+                let w2 = self.rng.chance(60).then(|| self.pure_side_cond(&["k", "x", "s"]));
+                let distinct = self.rng.chance(25);
+                let order = if self.rng.chance(55) {
+                    vec![("c0".to_string(), self.rng.chance(50))]
+                } else {
+                    Vec::new()
+                };
+                let limit = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+                let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
+                // Rust inlines non-materialized CTEs lazily, so an unordered positive LIMIT
+                // stops pulling from `defQ` once satisfied; keep `w1` error-free in that case,
+                // while still fuzzing failing `w1` for LIMIT 0, unbounded, and ordered queries.
+                let w1 = if order.is_empty() && matches!(limit, Some(n) if n > 0) {
+                    self.rng.chance(60).then(|| self.pure_side_cond(&BARE_COLS))
+                } else {
+                    self.rng.chance(60).then(|| self.cond(1))
+                };
+                let rng = &mut *self.rng;
+                let mut def_sql = String::from("select k, x, s from a");
+                if let Some(w) = &w1 {
+                    write!(def_sql, " where {}", w.sql(rng)).unwrap();
+                }
+                let mut body_sql = format!(
+                    "select {}k as c0, x as c1, s as c2 from c",
+                    if distinct { "distinct " } else { "" }
+                );
+                if let Some(w) = &w2 {
+                    write!(body_sql, " where {}", w.sql(rng)).unwrap();
+                }
+                push_order_limit(&mut body_sql, rng, &order, limit, offset);
+                let sql = format!("with c as ({def_sql}) {body_sql}");
+                let def_model = format!(
+                    "(from a (scan 0 (proj (k (col k)) (x (col x)) (s (col s))) {} (order) (limit) (offset)))",
+                    where_model(&w1)
+                );
+                let body_model = format!(
+                    "(from c (scan {} (proj (c0 (col k)) (c1 (col x)) (c2 (col s))) {} {} {} {}))",
+                    u8::from(distinct),
+                    where_model(&w2),
+                    order_model(&order),
+                    limit_model(limit),
+                    offset_model(offset)
+                );
+                Query {
+                    sql,
+                    model: format!("(cte c {def_model} {body_model})"),
+                    compare: Compare::Exact,
+                }
+            }
+            1 => {
+                // Aggregated CTE (`GROUP BY k` with COUNT(*) + COUNT(DISTINCT x)) -> outer query.
+                let w1 = self.rng.chance(50).then(|| self.pure_side_cond(&BARE_COLS));
+                let w2 = self.rng.chance(50).then(|| {
+                    C::Cmp(
+                        self.rng.pick(&["=", "!=", ">", ">="]),
+                        E::Col("cnt"),
+                        E::Lit(V::Int(self.rng.below(4) as i64)),
+                    )
+                });
+                let limit = self.rng.chance(40).then(|| self.rng.pick(&[0usize, 1, 2, 5]));
+                let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
+                let order = vec![("k".to_string(), self.rng.chance(50))];
+                let rng = &mut *self.rng;
+                let mut def_sql = String::from("select k, count(*) as cnt, count(distinct x) as dc from a");
+                if let Some(w) = &w1 {
+                    write!(def_sql, " where {}", w.sql(rng)).unwrap();
+                }
+                def_sql.push_str(" group by k");
+                let mut body_sql = String::from("select k, cnt, dc from c");
+                if let Some(w) = &w2 {
+                    write!(body_sql, " where {}", w.sql(rng)).unwrap();
+                }
+                push_order_limit(&mut body_sql, rng, &order, limit, offset);
+                let sql = format!("with c as ({def_sql}) {body_sql}");
+                let def_model = format!(
+                    "(from a (agg (keys k) (aggs (cnt countstar) (dc countdistinct (col x))) {} (order) (limit) (offset)))",
+                    where_model(&w1)
+                );
+                let body_model = format!(
+                    "(from c (scan 0 (proj (k (col k)) (cnt (col cnt)) (dc (col dc))) {} {} {} {}))",
+                    where_model(&w2),
+                    order_model(&order),
+                    limit_model(limit),
+                    offset_model(offset)
+                );
+                Query {
+                    sql,
+                    model: format!("(cte c {def_model} {body_model})"),
+                    compare: Compare::Exact,
+                }
+            }
+            _ => {
+                // Two CTEs joined together (`ca INNER/LEFT JOIN cb`).
+                let wa = self.rng.chance(55).then(|| self.pure_side_cond(&BARE_COLS));
+                let wb = self.rng.chance(55).then(|| self.pure_side_cond(&BARE_COLS));
+                let is_left = self.rng.chance(45);
+                let (sql_join, model_join) = if is_left {
+                    ("left join", "left")
+                } else {
+                    ("inner join", "inner")
+                };
+                let order = vec![
+                    ("c0".to_string(), true),
+                    ("c1".to_string(), true),
+                    ("c2".to_string(), true),
+                ];
+                let limit = self.rng.chance(40).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+                let rng = &mut *self.rng;
+                let mut def_a = String::from("select k, x from a");
+                if let Some(w) = &wa {
+                    write!(def_a, " where {}", w.sql(rng)).unwrap();
+                }
+                let mut def_b = String::from("select k, x from b");
+                if let Some(w) = &wb {
+                    write!(def_b, " where {}", w.sql(rng)).unwrap();
+                }
+                let mut body_sql =
+                    format!("select ca.k as c0, cb.k as c1, ca.x as c2 from ca {sql_join} cb on ca.k = cb.k");
+                push_order_limit(&mut body_sql, rng, &order, limit, None);
+                let sql = format!("with ca as ({def_a}), cb as ({def_b}) {body_sql}");
+                let ma = format!(
+                    "(from a (scan 0 (proj (k (col k)) (x (col x))) {} (order) (limit) (offset)))",
+                    where_model(&wa)
+                );
+                let mb = format!(
+                    "(from b (scan 0 (proj (k (col k)) (x (col x))) {} (order) (limit) (offset)))",
+                    where_model(&wb)
+                );
+                let join_model = format!(
+                    "(join {model_join} ca cb (keys (k k)) (res) (scan 0 (proj (c0 (col ca.k)) (c1 (col cb.k)) (c2 (col ca.x))) (where) {} {} (offset)))",
+                    order_model(&order),
+                    limit_model(limit)
+                );
+                Query {
+                    sql,
+                    model: format!("(cte ca {ma} (cte cb {mb} {join_model}))"),
+                    compare: Compare::Exact,
+                }
+            }
+        }
+    }
+
+    /// Generate a random `WHERE col [NOT] IN (SELECT ...)` query against `b`, exercising
+    /// empty subqueries, NULL/MISSING 3-valued logic, Int/Float/String matching, and LIMIT 0.
+    fn in_subquery_query(&mut self, negated: bool) -> Query {
+        const BARE_COLS: [&str; 5] = ["k", "x", "y", "s", "b"];
+        let outer_col = self.rng.pick(&BARE_COLS);
+        let sub_col = if self.rng.chance(70) {
+            outer_col
+        } else {
+            self.rng.pick(&BARE_COLS)
+        };
+        let sub_distinct = self.rng.chance(30);
+        // Deliberately include always-false filters (`k = -999`) to fuzz empty-subquery 3VL
+        // (`NULL NOT IN () = TRUE`, `NULL IN () = FALSE`).
+        let sub_where: Option<C> = match self.rng.below(4) {
+            0 => None,
+            1 => Some(C::Cmp("=", E::Col("k"), E::Lit(V::Int(-999)))),
+            2 => {
+                // Filter out both NULL and MISSING on `sub_col` so NOT IN exercises the
+                // non-null subquery path as well as the null/missing subquery path.
+                Some(C::And(
+                    Box::new(C::IsNull(E::Col(sub_col), true)),
+                    Box::new(C::IsMissing(E::Col(sub_col), true)),
+                ))
+            }
+            _ => Some(self.pure_side_cond(&BARE_COLS)),
+        };
+        let extra_where: Option<C> = self.rng.chance(45).then(|| self.pure_side_cond(&BARE_COLS));
+        let is_agg = self.rng.chance(35);
+        let op = if negated { "not in" } else { "in" };
+        let neg01 = u8::from(negated);
+
+        let rng = &mut *self.rng;
+        let mut sub_sql = format!(
+            "select {}{sub_col} as v from b",
+            if sub_distinct { "distinct " } else { "" }
+        );
+        if let Some(w) = &sub_where {
+            write!(sub_sql, " where {}", w.sql(rng)).unwrap();
+        }
+        let sub_model = format!(
+            "(from b (scan {} (proj (v (col {sub_col}))) {} (order) (limit) (offset)))",
+            u8::from(sub_distinct),
+            where_model(&sub_where)
+        );
+
+        let where_sql = match &extra_where {
+            Some(w) => format!("{outer_col} {op} ({sub_sql}) and ({})", w.sql(rng)),
+            None => format!("{outer_col} {op} ({sub_sql})"),
+        };
+
+        if !is_agg {
+            let order = if self.rng.chance(55) {
+                vec![("c0".to_string(), self.rng.chance(50))]
+            } else {
+                Vec::new()
+            };
+            let limit = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+            let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
+            let rng = &mut *self.rng;
+            let mut sql = format!("select k as c0, x as c1, s as c2 from a where {where_sql}");
+            push_order_limit(&mut sql, rng, &order, limit, offset);
+            let body_model = format!(
+                "(scan 0 (proj (c0 (col k)) (c1 (col x)) (c2 (col s))) {} {} {} {})",
+                where_model(&extra_where),
+                order_model(&order),
+                limit_model(limit),
+                offset_model(offset)
+            );
+            Query {
+                sql,
+                model: format!("(in-sub {neg01} a {outer_col} {sub_model} {body_model})"),
+                compare: Compare::Exact,
+            }
+        } else {
+            let order = vec![("k".to_string(), true)];
+            let limit = self.rng.chance(40).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+            let rng = &mut *self.rng;
+            let mut sql =
+                format!("select k, count(*) as cnt, count(distinct x) as dc from a where {where_sql} group by k");
+            push_order_limit(&mut sql, rng, &order, limit, None);
+            let body_model = format!(
+                "(agg (keys k) (aggs (cnt countstar) (dc countdistinct (col x))) {} {} {} (offset))",
+                where_model(&extra_where),
+                order_model(&order),
+                limit_model(limit)
+            );
+            Query {
+                sql,
+                model: format!("(in-sub {neg01} a {outer_col} {sub_model} {body_model})"),
+                compare: Compare::Exact,
+            }
+        }
+    }
+
+    /// Generate a random `WHERE [NOT] EXISTS (SELECT ...)` query against `b`.
+    fn exists_subquery_query(&mut self, negated: bool) -> Query {
+        const BARE_COLS: [&str; 5] = ["k", "x", "y", "s", "b"];
+        let sub_where: Option<C> = match self.rng.below(3) {
+            0 => None,
+            1 => Some(C::Cmp("=", E::Col("k"), E::Lit(V::Int(-999)))),
+            _ => Some(self.pure_side_cond(&BARE_COLS)),
+        };
+        let extra_where: Option<C> = self.rng.chance(50).then(|| self.cond(1));
+        let order = if self.rng.chance(55) {
+            vec![("c0".to_string(), self.rng.chance(50))]
+        } else {
+            Vec::new()
+        };
+        let limit = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+        let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
+        let rng = &mut *self.rng;
+        let mut sub_sql = String::from("select k from b");
+        if let Some(w) = &sub_where {
+            write!(sub_sql, " where {}", w.sql(rng)).unwrap();
+        }
+        let exists_sql = if negated {
+            format!("not exists ({sub_sql})")
+        } else {
+            format!("exists ({sub_sql})")
+        };
+        let where_sql = match &extra_where {
+            Some(w) => format!("{exists_sql} and ({})", w.sql(rng)),
+            None => exists_sql,
+        };
+        let mut sql = format!("select k as c0, x as c1 from a where {where_sql}");
+        push_order_limit(&mut sql, rng, &order, limit, offset);
+        let sub_model = format!(
+            "(from b (scan 0 (proj (k (col k))) {} (order) (limit) (offset)))",
+            where_model(&sub_where)
+        );
+        let body_model = format!(
+            "(scan 0 (proj (c0 (col k)) (c1 (col x))) {} {} {} {})",
+            where_model(&extra_where),
+            order_model(&order),
+            limit_model(limit),
+            offset_model(offset)
+        );
+        Query {
+            sql,
+            model: format!("(exists-sub {} a {sub_model} {body_model})", u8::from(negated)),
+            compare: Compare::Exact,
+        }
+    }
 }
 
 fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> {
@@ -1923,7 +2216,7 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
 
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
-        let mut qs = Vec::with_capacity(12);
+        let mut qs = Vec::with_capacity(16);
         for kind in ["inner", "inner", "left", "left", "right", "right"] {
             qs.push(generator.join_query(kind));
         }
@@ -1937,6 +2230,11 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         ] {
             qs.push(generator.setop_query(op));
         }
+        qs.push(generator.cte_query());
+        qs.push(generator.in_subquery_query(false));
+        qs.push(generator.in_subquery_query(true));
+        let neg_exists = generator.rng.chance(50);
+        qs.push(generator.exists_subquery_query(neg_exists));
         qs
     };
 
@@ -2071,8 +2369,8 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     eprintln!(
-        "lean multi-table differential: {scenarios} table pairs, {} join/setop queries, 3 pipelines each (5 for INNER joins: both build sides), {} divergences",
-        scenarios * 12,
+        "lean multi-table differential: {scenarios} table pairs, {} join/setop/CTE/subquery queries, 3 pipelines each (5 for INNER joins: both build sides), {} divergences",
+        scenarios * 16,
         failures.len()
     );
     assert!(

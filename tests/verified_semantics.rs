@@ -1810,3 +1810,496 @@ fn milestone3_distinct_aggregates_semantics_and_memory() {
         assert!(!out.status.success(), "`{bad_sql}` should fail");
     }
 }
+
+/// Run a two-table JSONL query (`a`, `b`) on row (a=stdin), batch (1t), and parallel (4t, 3 shards
+/// each) and assert every pipeline matches `expected`.
+fn assert_two_table_pipelines_match_expected(rows_a: &[&str], rows_b: &[&str], sql: &str, expected: serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let write_table = |name: &str, rows: &[&str]| -> (std::path::PathBuf, Vec<String>, String) {
+        let mut full_body = String::new();
+        for row in rows {
+            full_body.push_str(row);
+            full_body.push('\n');
+        }
+        let full = dir.path().join(format!("{name}.jsonl"));
+        std::fs::write(&full, &full_body).unwrap();
+        let mut shard_paths = Vec::new();
+        let chunk_size = rows.len().div_ceil(3).max(1);
+        for shard_idx in 0..3 {
+            let start = (shard_idx * chunk_size).min(rows.len());
+            let end = ((shard_idx + 1) * chunk_size).min(rows.len());
+            let mut shard_body = String::new();
+            for row in &rows[start..end] {
+                shard_body.push_str(row);
+                shard_body.push('\n');
+            }
+            let shard = dir.path().join(format!("{name}-{shard_idx}.jsonl"));
+            std::fs::write(&shard, &shard_body).unwrap();
+            shard_paths.push(shard.display().to_string());
+        }
+        (full, shard_paths, full_body)
+    };
+    let (full_a, shards_a, _) = write_table("a", rows_a);
+    let (full_b, shards_b, _) = write_table("b", rows_b);
+
+    // Row (a=stdin, b=file)
+    let row_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            "a:jsonl=stdin",
+            "--table",
+            &format!("b:jsonl={}", full_b.display()),
+            sql,
+        ])
+        .stdin(Stdio::from(std::fs::File::open(&full_a).unwrap()))
+        .output()
+        .unwrap();
+    assert!(
+        row_out.status.success(),
+        "row failed for `{sql}`: {}",
+        String::from_utf8_lossy(&row_out.stderr)
+    );
+    let row_json: serde_json::Value = serde_json::from_slice(&row_out.stdout).unwrap();
+    assert_eq!(row_json, expected, "row mismatch for `{sql}`");
+
+    // Batch (1t)
+    let batch_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &format!("a:jsonl={}", full_a.display()),
+            "--table",
+            &format!("b:jsonl={}", full_b.display()),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        batch_out.status.success(),
+        "batch (1t) failed for `{sql}`: {}",
+        String::from_utf8_lossy(&batch_out.stderr)
+    );
+    let batch_json: serde_json::Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(batch_json, expected, "batch (1t) mismatch for `{sql}`");
+
+    // Parallel (4t)
+    let par_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "4",
+            "--table",
+            &format!("a:jsonl={}", shards_a.join(",")),
+            "--table",
+            &format!("b:jsonl={}", shards_b.join(",")),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        par_out.status.success(),
+        "parallel (4t) failed for `{sql}`: {}",
+        String::from_utf8_lossy(&par_out.stderr)
+    );
+    let par_json: serde_json::Value = serde_json::from_slice(&par_out.stdout).unwrap();
+    assert_eq!(par_json, expected, "parallel (4t) mismatch for `{sql}`");
+}
+
+#[test]
+fn milestone4_with_ctes_across_pipelines_joins_setops_and_elb() {
+    let rows_a = [
+        r#"{"k": "a", "x": 10}"#,
+        r#"{"k": "a", "x": 20}"#,
+        r#"{"k": "b", "x": 5}"#,
+        r#"{"k": "c", "x": 30}"#,
+    ];
+    let rows_b = [
+        r#"{"k": "a", "w": 100}"#,
+        r#"{"k": "c", "w": 300}"#,
+        r#"{"k": "d", "w": 400}"#,
+    ];
+
+    // Single CTE with filter + GROUP BY in outer query.
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH big AS (SELECT k, x FROM a WHERE x >= 10) SELECT k, SUM(x) AS total FROM big GROUP BY k ORDER BY k",
+        serde_json::json!([{"k": "a", "total": 30}, {"k": "c", "total": 30}]),
+    );
+
+    // Chained CTEs (b references a) + CTE shadowing base table `a`.
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH a AS (SELECT k, x FROM a WHERE x > 5), agg AS (SELECT k, COUNT(*) AS cnt FROM a GROUP BY k) SELECT k, cnt FROM agg ORDER BY k",
+        serde_json::json!([{"k": "a", "cnt": 2}, {"k": "c", "cnt": 1}]),
+    );
+
+    // SELECT * inside CTE + SELECT * over CTE.
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH filtered AS (SELECT * FROM a WHERE x >= 20), projected AS (SELECT k, x + 1 AS y FROM filtered) SELECT * FROM projected ORDER BY k",
+        serde_json::json!([{"k": "a", "y": 21}, {"k": "c", "y": 31}]),
+    );
+
+    // CTEs participating in JOIN (including aggregated CTE joined with filtered CTE).
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH totals AS (SELECT k, SUM(x) AS sx FROM a GROUP BY k), weights AS (SELECT k, w FROM b WHERE w >= 100) SELECT t.k, t.sx, w.w FROM totals AS t JOIN weights AS w ON t.k = w.k ORDER BY t.k",
+        serde_json::json!([
+            {"k": "a", "sx": 30, "w": 100},
+            {"k": "c", "sx": 30, "w": 300},
+        ]),
+    );
+
+    // CTEs inside set operations (UNION / EXCEPT).
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH ca AS (SELECT k FROM a WHERE x >= 10), cb AS (SELECT k FROM b WHERE w >= 300) SELECT k FROM ca EXCEPT SELECT k FROM cb",
+        serde_json::json!([{"k": "a"}, {"k": "a"}]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH ca AS (SELECT k FROM a WHERE x >= 20), cb AS (SELECT k FROM b WHERE w >= 300) SELECT k FROM ca UNION SELECT k FROM cb",
+        serde_json::json!([{"k": "a"}, {"k": "c"}, {"k": "d"}]),
+    );
+
+    // Verify `explain` reports `Execution pipeline: batch` for CTE queries and CTE joins.
+    let dir = tempfile::tempdir().unwrap();
+    let pa = dir.path().join("a.jsonl");
+    let pb = dir.path().join("b.jsonl");
+    std::fs::write(&pa, rows_a.join("\n") + "\n").unwrap();
+    std::fs::write(&pb, rows_b.join("\n") + "\n").unwrap();
+    for sql in [
+        "WITH big AS (SELECT k, x FROM a WHERE x >= 10) SELECT k, SUM(x) AS total FROM big GROUP BY k",
+        "WITH c AS (SELECT * FROM a WHERE x >= 10) SELECT k FROM c",
+        "WITH totals AS (SELECT k, SUM(x) AS sx FROM a GROUP BY k), weights AS (SELECT k, w FROM b) SELECT t.k, t.sx, w.w FROM totals AS t JOIN weights AS w ON t.k = w.k",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "explain",
+                "--table",
+                &format!("a:jsonl={}", pa.display()),
+                "--table",
+                &format!("b:jsonl={}", pb.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "explain failed for `{sql}`");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Execution pipeline: batch"),
+            "expected batch pipeline for `{sql}`, got:\n{stdout}"
+        );
+    }
+
+    // Duplicate CTE name in the same WITH clause is rejected cleanly.
+    let dup = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("a:jsonl={}", pa.display()),
+            "WITH c AS (SELECT k FROM a), c AS (SELECT x FROM a) SELECT * FROM c",
+        ])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success(), "duplicate CTE name should be rejected");
+
+    // CTE over fixed-format ELB logs: renaming an ELB column to another ELB column name
+    // must NOT touch the unreferenced raw column.
+    let elb = dir.path().join("sample.elb");
+    std::fs::write(
+        &elb,
+        "2019-06-07T18:45:33.559871Z my-elb 1.2.3.4:1234 5.6.7.8:80 0.001 0.002 0.003 200 200 100 500 \"GET http://example.com:80/ HTTP/1.1\" \"curl/7.64\" - -\n",
+    )
+    .unwrap();
+    let elb_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:elb={}", elb.display()),
+            "WITH codes AS (SELECT elb_status_code AS code, sent_bytes FROM it) SELECT code, SUM(sent_bytes) AS total FROM codes GROUP BY code",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        elb_out.status.success(),
+        "ELB CTE failed: {}",
+        String::from_utf8_lossy(&elb_out.stderr)
+    );
+    let elb_json: serde_json::Value = serde_json::from_slice(&elb_out.stdout).unwrap();
+    assert_eq!(elb_json, serde_json::json!([{"code": "200", "total": 500}]));
+}
+
+#[test]
+fn milestone4_in_subquery_and_exists_verified_three_valued_logic_and_batch() {
+    let rows_a = [
+        r#"{"id": 1, "k": 1, "s": "alpha"}"#,
+        r#"{"id": 2, "k": 2, "s": "beta"}"#,
+        r#"{"id": 3, "k": 3, "s": "gamma"}"#,
+        r#"{"id": 4, "k": null, "s": null}"#,
+        r#"{"id": 5}"#,
+        r#"{"id": 6, "k": 9007199254740993, "s": "big"}"#,
+    ];
+    let rows_b_no_null = [
+        r#"{"k": 1.0, "s": "alpha"}"#,
+        r#"{"k": 9007199254740992, "s": "gamma"}"#,
+    ];
+    let rows_b_with_null = [r#"{"k": 2, "s": "beta"}"#, r#"{"k": null}"#];
+
+    // IN (SELECT ...) with unified Int64/Float64 (`1` matches `1.0`) and exact 2^53+1 != 2^53.
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b) ORDER BY id",
+        serde_json::json!([{"id": 1}]),
+    );
+
+    // NOT IN (SELECT ...) without NULL in subquery excludes NULL/MISSING outer rows and matching rows.
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b) ORDER BY id",
+        serde_json::json!([{"id": 2}, {"id": 3}, {"id": 6}]),
+    );
+
+    // CRITICAL SQL 3VL (`Join.antiJoin_naive_null_counterexample`):
+    // With NULL/MISSING in subquery, `IN` still returns matches (`id=2`),
+    // while `NOT IN` returns NO rows (every non-match is UNKNOWN, never TRUE).
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_with_null,
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b) ORDER BY id",
+        serde_json::json!([{"id": 2}]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_with_null,
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b) ORDER BY id",
+        serde_json::json!([]),
+    );
+
+    // CRITICAL SQL 3VL for empty subquery:
+    // `NULL IN ()` -> FALSE (0 rows), `NULL NOT IN ()` -> TRUE (ALL rows, including id 4 & 5!).
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b WHERE k = -999) ORDER BY id",
+        serde_json::json!([]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE k = -999) ORDER BY id",
+        serde_json::json!([
+            {"id": 1},
+            {"id": 2},
+            {"id": 3},
+            {"id": 4},
+            {"id": 5},
+            {"id": 6},
+        ]),
+    );
+
+    // String IN/NOT IN, computed probe expression, CASE WHEN + SELECT projection, and CTE inside IN.
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id, CASE WHEN s IN (SELECT s FROM b) THEN 1 ELSE 0 END AS hit FROM a WHERE id <= 4 ORDER BY id",
+        serde_json::json!([
+            {"id": 1, "hit": 1},
+            {"id": 2, "hit": 0},
+            {"id": 3, "hit": 1},
+            {"id": 4, "hit": 0},
+        ]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "WITH targets AS (SELECT k FROM b WHERE k < 10) SELECT id FROM a WHERE k - 1 IN (SELECT k FROM targets) ORDER BY id",
+        serde_json::json!([{"id": 2}]),
+    );
+
+    // EXISTS and NOT EXISTS (non-empty and empty).
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE EXISTS (SELECT k FROM b WHERE k = 1.0) AND id <= 2 ORDER BY id",
+        serde_json::json!([{"id": 1}, {"id": 2}]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT k FROM b WHERE k = -999) AND id <= 2 ORDER BY id",
+        serde_json::json!([{"id": 1}, {"id": 2}]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b_no_null,
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT k FROM b) ORDER BY id",
+        serde_json::json!([]),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let pa = dir.path().join("a.jsonl");
+    let pb = dir.path().join("b.jsonl");
+    let empty = dir.path().join("empty.jsonl");
+    let corrupt_row2 = dir.path().join("corrupt2.jsonl");
+    let corrupt_all = dir.path().join("corrupt_all.jsonl");
+    std::fs::write(&pa, rows_a.join("\n") + "\n").unwrap();
+    std::fs::write(&pb, rows_b_no_null.join("\n") + "\n").unwrap();
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(&corrupt_row2, "{\"k\": 1}\n{bad json\n").unwrap();
+    std::fs::write(&corrupt_all, "{bad json\n").unwrap();
+
+    // `EXISTS` short-circuits via `LIMIT 1` (`Join.exists_eq_limit_one`), never reading corrupt row 2!
+    let exists_sc = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("a:jsonl={}", pa.display()),
+            "--table",
+            &format!("b:jsonl={}", corrupt_row2.display()),
+            "SELECT id FROM a WHERE EXISTS (SELECT k FROM b) AND id = 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exists_sc.status.success(),
+        "EXISTS should short-circuit on row 1, got: {}",
+        String::from_utf8_lossy(&exists_sc.stderr)
+    );
+    let exists_json: serde_json::Value = serde_json::from_slice(&exists_sc.stdout).unwrap();
+    assert_eq!(exists_json, serde_json::json!([{"id": 1}]));
+
+    // `LIMIT 0` short-circuits before evaluating corrupt IN / EXISTS subqueries.
+    for sql in [
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b) LIMIT 0",
+        "SELECT id FROM a WHERE EXISTS (SELECT k FROM b) LIMIT 0",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &format!("a:jsonl={}", pa.display()),
+                "--table",
+                &format!("b:jsonl={}", corrupt_all.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` should short-circuit before reading corrupt subquery: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json, serde_json::json!([]));
+    }
+
+    // Multi-column IN subquery rejected cleanly on both non-empty and empty tables, row and batch.
+    for (label, tbl_b) in [("non-empty", &pb), ("empty", &empty)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &format!("a:jsonl={}", pa.display()),
+                "--table",
+                &format!("b:jsonl={}", tbl_b.display()),
+                "SELECT id FROM a WHERE k IN (SELECT k, s FROM b)",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "multi-column IN ({label}) should fail");
+    }
+
+    // `--max-memory` rejects unbounded IN (SELECT ...) build set on both row and batch.
+    let big_sub = dir.path().join("big_sub.jsonl");
+    let mut big_body = String::new();
+    for i in 0..4_000 {
+        big_body.push_str(&format!("{{\"s\":\"semi-join-padding-{i:06}\"}}\n"));
+    }
+    std::fs::write(&big_sub, &big_body).unwrap();
+    for (label, table_a, use_stdin) in [
+        ("row", "a:jsonl=stdin".to_string(), true),
+        ("batch", format!("a:jsonl={}", pa.display()), false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "32KB",
+            "--table",
+            &table_a,
+            "--table",
+            &format!("b:jsonl={}", big_sub.display()),
+            "SELECT id FROM a WHERE s IN (SELECT s FROM b)",
+        ]);
+        let out = if use_stdin {
+            cmd.stdin(Stdio::from(std::fs::File::open(&pa).unwrap()))
+                .output()
+                .unwrap()
+        } else {
+            cmd.output().unwrap()
+        };
+        assert!(!out.status.success(), "{label} IN subquery should exceed --max-memory");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("memory"),
+            "{label} expected memory error, got: {stderr}"
+        );
+    }
+
+    // `explain` confirms batch pipeline for IN, NOT IN, and EXISTS!
+    for sql in [
+        "SELECT id FROM a WHERE k IN (SELECT k FROM b)",
+        "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)",
+        "SELECT id FROM a WHERE EXISTS (SELECT k FROM b)",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "explain",
+                "--table",
+                &format!("a:jsonl={}", pa.display()),
+                "--table",
+                &format!("b:jsonl={}", pb.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "explain failed for `{sql}`");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Execution pipeline: batch"),
+            "expected batch pipeline for `{sql}`, got:\n{stdout}"
+        );
+    }
+}

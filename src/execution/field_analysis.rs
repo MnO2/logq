@@ -239,6 +239,12 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
                 collect_expr_fields(item, out);
             }
         }
+        Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) | Formula::InSet { expr, .. } => {
+            // Subqueries have their own independent projections; only the outer probe expression
+            // reads fields from the outer table.
+            collect_expr_fields(expr, out);
+        }
+        Formula::Exists(_) => {}
     }
 }
 
@@ -254,39 +260,73 @@ fn collect_named_fields(named: &Named, out: &mut impl FieldCollector) {
     }
 }
 
-/// Walk a plan tree Node, collecting all field names referenced.
+/// Whether `node` contains a closed projection boundary (`Map` without `Named::Star`,
+/// or `GroupBy`) above its leaf data source(s), meaning operators above `node` refer
+/// only to `node`'s output columns rather than raw leaf columns.
+fn has_closed_projection(node: &Node) -> bool {
+    match node {
+        Node::Map(named_list, source) => {
+            !named_list.iter().any(|n| matches!(n, Named::Star)) || has_closed_projection(source)
+        }
+        Node::GroupBy(..) => true,
+        Node::Filter(source, _)
+        | Node::Limit(_, source)
+        | Node::Offset(_, source)
+        | Node::OrderBy(_, _, source)
+        | Node::Distinct(source) => has_closed_projection(source),
+        _ => false,
+    }
+}
+
+/// Walk a plan tree Node, collecting all leaf-table field names referenced.
 fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
     match node {
         Node::Map(named_list, source) => {
-            for named in named_list {
-                collect_named_fields(named, out);
+            if has_closed_projection(source) {
+                collect_node_fields(source, out);
+            } else {
+                for named in named_list {
+                    collect_named_fields(named, out);
+                }
+                collect_node_fields(source, out);
             }
-            collect_node_fields(source, out);
         }
         Node::Filter(source, formula) => {
-            collect_formula_fields(formula, out);
+            if !has_closed_projection(source) {
+                collect_formula_fields(formula, out);
+            }
             collect_node_fields(source, out);
         }
         Node::GroupBy(keys, aggregates, source) => {
-            // Collect key path names
-            for key_path in keys {
-                out.path(key_path);
+            if aggregates
+                .iter()
+                .any(|na| matches!(na.aggregate, Aggregate::GroupAs(_, Named::Star)))
+            {
+                out.all();
             }
-            // Collect aggregate field references
-            collect_aggregate_fields(aggregates, out);
+            if !has_closed_projection(source) {
+                // Collect key path names
+                for key_path in keys {
+                    out.path(key_path);
+                }
+                // Collect aggregate field references
+                collect_aggregate_fields(aggregates, out);
+            }
             collect_node_fields(source, out);
         }
         Node::Limit(_, source) | Node::Offset(_, source) | Node::Distinct(source) => {
             collect_node_fields(source, out);
         }
         Node::OrderBy(columns, _, source) => {
-            for col_path in columns {
-                out.path(col_path);
+            if !has_closed_projection(source) {
+                for col_path in columns {
+                    out.path(col_path);
+                }
             }
             collect_node_fields(source, out);
         }
-        Node::DataSource(_, _) => {
-            // Base case — no further recursion
+        Node::DataSource(_, _) | Node::Alias(_, _, _) => {
+            // Base / scope boundary — `Alias` computes its own independent projection for its child.
         }
         Node::CrossJoin(left, right) | Node::Union(left, right) => {
             collect_node_fields(left, out);
@@ -619,6 +659,13 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                     return false;
                 }
                 out.push((b.name.clone(), b.preserve_source));
+                true
+            }
+            Node::Alias(alias, preserve_bare, _) => {
+                if out.iter().any(|(a, _)| a == alias) {
+                    return false;
+                }
+                out.push((alias.clone(), *preserve_bare));
                 true
             }
             Node::Filter(source, _)

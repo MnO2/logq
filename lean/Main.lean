@@ -279,7 +279,7 @@ def parseResidual : SExp → Except String (Option Cond)
   | .list [.atom "res", c] => some <$> parseCond c
   | _ => .error "malformed residual predicate"
 
-def parseMultiQuery : SExp → Except String MultiQuery
+partial def parseMultiQuery : SExp → Except String MultiQuery
   | .list [.atom "from", .atom tbl, q] => return .single tbl (← parseQuery q)
   | .list [.atom "join", .atom k, .atom lt, .atom rt, .list (.atom "keys" :: ks), res, body] => do
     let kind ← parseJoinKind k
@@ -289,6 +289,12 @@ def parseMultiQuery : SExp → Except String MultiQuery
     return .join kind lt rt keys (← parseResidual res) (← parseQuery body)
   | .list [.atom "setop", .atom op, .atom lt, lq, .atom rt, rq] => do
     return .setOp (← parseSetOpKind op) lt (← parseQuery lq) rt (← parseQuery rq)
+  | .list [.atom "cte", .atom name, defQ, body] => do
+    return .cte name (← parseMultiQuery defQ) (← parseMultiQuery body)
+  | .list [.atom "in-sub", .atom neg, .atom tbl, .atom col, sub, body] => do
+    return .inSubquery (← parseBool01 neg) tbl col (← parseMultiQuery sub) (← parseQuery body)
+  | .list [.atom "exists-sub", .atom neg, .atom tbl, sub, body] => do
+    return .existsSubquery (← parseBool01 neg) tbl (← parseMultiQuery sub) (← parseQuery body)
   | other => return .single "it" (← parseQuery other)
 
 def parseRow : SExp → Except String Row
