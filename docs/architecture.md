@@ -417,7 +417,9 @@ group whose `x` are all absent still counts 0 (`countDistinct_eq_count_of_dedup`
 `PERCENTILE_DISC` aggregates in the workers too: a state holds its chunk's values in input
 order, and the states concatenate in task order into the sequential list. The rank is then
 selected in linear time under (value, input position), which returns the element the stable
-sort put there (`stableSort_get_eq_ranked`).
+sort put there (`stableSort_get_eq_ranked`). `APPROX_COUNT_DISTINCT` aggregates in the workers
+as well: its HyperLogLog sketches hash with a fixed key and merge register by register, which
+gives the registers of one sketch over every value.
 
 Eligible COUNT/SUM/AVG/MIN/MAX/FIRST/LAST plans accumulate groups locally in workers and merge
 partial states in task order (integer-only `SUM` uses checked 2-limb `i128` accumulation with checked `Int64` finalization; `MIN`/`MAX` use family-partitioned `ExtremumState`). A state keeps its groups flat, in first-occurrence

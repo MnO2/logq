@@ -978,6 +978,9 @@ pub(super) fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorS
         (AccumulatorState::PercentileDisc(a), AccumulatorState::PercentileDisc(b)) => {
             a.values.extend(b.values);
         }
+        (AccumulatorState::ApproxCountDistinct(a), AccumulatorState::ApproxCountDistinct(b)) => {
+            a.merge(&b);
+        }
         _ => unreachable!("parallel and spill planning only permit mergeable aggregates"),
     }
     Ok(())

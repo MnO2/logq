@@ -101,7 +101,8 @@ impl BatchGroupByOperator {
     /// Supports parallel worker-local partial aggregation for all eleven verified
     /// mergeable aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, family-partitioned
     /// `MIN`/`MAX`, `FIRST`, `LAST`, and `COUNT`/`SUM`/`AVG(DISTINCT)`; see `groupAcc_chunks`
-    /// in `lean/Logq/GroupMerge.lean`), and `PERCENTILE_DISC`, whose states concatenate.
+    /// in `lean/Logq/GroupMerge.lean`), `PERCENTILE_DISC`, whose states concatenate, and
+    /// `APPROX_COUNT_DISTINCT`, whose sketches merge register by register.
     pub(crate) fn supports_parallel(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> bool {
         keys.iter().all(|path| simple_name(path).is_some())
             && aggregates.iter().all(|aggregate| {
@@ -122,6 +123,9 @@ impl BatchGroupByOperator {
                         // Worker states hold their chunk's values in input order and merge by
                         // concatenation in task order: the sequential list.
                         | AccumulatorKind::PercentileDisc { .. }
+                        // HyperLogLog sketches hash with a fixed key and merge register by
+                        // register (maximum): the registers of one sketch over every value.
+                        | AccumulatorKind::ApproxCountDistinct
                 ) && match &def.extraction {
                     ExtractionStrategy::None => true,
                     ExtractionStrategy::Expression(Expression::Variable(path)) => simple_name(path).is_some(),

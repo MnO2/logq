@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds; `explain --analyze`; parallel `COUNT(DISTINCT)` and `PERCENTILE_DISC` (2026-12-06)
+## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds; `explain --analyze`; parallel `COUNT(DISTINCT)`, `PERCENTILE_DISC` and `APPROX_COUNT_DISTINCT` (2026-12-06)
 
 ### Fixed
 
@@ -21,6 +21,8 @@
 
 - **`COUNT(DISTINCT x)` runs as two groupings (`rewrite_count_distinct`, `src/logical/optimizer.rs`)**: when every aggregate of a GROUP BY is `COUNT(DISTINCT x)` of one plain column that is not a key, the plan is `GROUP BY keys, x` with no aggregate, then `COUNT(x)` per `keys`. The first grouping takes the parallel aggregation path with its partitioned merge, where each group's distinct-value set used to be merged on one thread; NULL and MISSING `x` are kept there and skipped by the count, so a group whose values are all absent still counts 0. 1 GB JSONL (4.68M distinct `request_id`): ungrouped 562 → 168 ms (DuckDB 2.0.1: 148 ms), grouped by status 499 → 249 ms (162 ms), one thread 1,074 → 926 ms (948 ms); low-cardinality `count(distinct path)` unchanged (120 → 118 ms).
 - **`PERCENTILE_DISC` aggregates in parallel and selects its rank in linear time (`src/execution/batch_groupby/mod.rs`, `src/execution/types/accumulator.rs`)**: worker states hold their chunk's values in input order and concatenate in task order, the sequential list, so the aggregate joins the parallel path; finalization selects the rank under (value, input position) instead of sorting every value, which returns the same element (`1` or `1.0` included). 1 GB: ungrouped p95 419 → 143 ms (DuckDB: 127 ms), grouped by status 390 → 151 ms (132 ms), one thread 896 → 623 ms (734 ms). Answers identical.
+
+- **`APPROX_COUNT_DISTINCT` aggregates in parallel**: its HyperLogLog sketches (`pdatastructs`, dense registers, a fixed-key hasher) merge register by register, which gives the registers of one sketch over every value, so the estimate equals the one-thread estimate. It still cannot spill, so a high-cardinality grouping under `--max-memory` stops with the budget error as before. 1 GB, grouped by status over 4.68M `request_id`: 269 → 118 ms (DuckDB 2.0.1: 125 ms).
 
 ### Verification
 

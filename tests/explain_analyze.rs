@@ -160,3 +160,31 @@ fn analyze_shows_percentile_disc_aggregating_in_parallel() {
         assert_eq!(answers(4), answers(1), "{sql}");
     }
 }
+
+/// `APPROX_COUNT_DISTINCT` aggregates in the parallel workers: its HyperLogLog sketches hash
+/// with a fixed key and merge register by register, which gives the registers one sketch over
+/// every value would have, so the estimate equals the one-thread estimate.
+#[test]
+fn analyze_shows_approx_count_distinct_aggregating_in_parallel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = large_jsonl(dir.path());
+    let spec = format!("jsonl={}", path.display());
+    for sql in [
+        "select approx_count_distinct(pad) as a, approx_count_distinct(k) as b from it",
+        "select s, approx_count_distinct(k) as a from it group by s",
+    ] {
+        let parallel = explain_analyze(&[("it", &spec)], sql, 4, None);
+        assert!(parallel.contains("MorselAggregateStream"), "{parallel}");
+        assert!(parallel.contains("ApproxCountDistinct"), "{parallel}");
+        let answers = |threads: usize| {
+            let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "csv", "--threads", &threads.to_string()])
+                .args(["--table", &format!("it:{spec}"), sql])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        assert_eq!(answers(4), answers(1), "{sql}");
+    }
+}
