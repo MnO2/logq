@@ -91,7 +91,7 @@ const SPACES: u64 = ONES * 0x20;
 /// span up to the stop is then pure ASCII, so it is valid UTF-8 without
 /// looking again. Word-at-a-time; a borrow can only flag a byte after a
 /// genuinely special one, so the lowest flagged byte is always genuine.
-fn find_special(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
+pub(crate) fn find_special(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
     let mut seen = 0u64;
     while let Some(chunk) = bytes.get(pos..pos + 8) {
         let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));

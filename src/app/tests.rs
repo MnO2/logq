@@ -2420,3 +2420,73 @@ fn test_mixed_plain_and_gzip_files() {
     let rows = run_to_vec("select count(*) as n from it", sources, 2).unwrap();
     assert_eq!(rows[0][0].1, common::types::Value::Int(3));
 }
+
+#[test]
+fn star_zero_dom_clean_and_dirty_lines_match_row_oracle_byte_for_byte() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mixed.jsonl");
+    let lines = [
+        r#"{"id":1,"status":200,"latency":0.008035,"msg":"ok","nested":{"a":[1,2.5,null,true,false]}}"#,
+        r#"{"id":2, "status": 500, "latency": 1.00, "msg": "spaced"}"#,
+        r#"{"id":3,"status":500,"latency":1e2,"dup":1,"dup":2}"#,
+        r#"{"id":4,"status":500,"latency":-0,"esc":"a\/b\u0041"}"#,
+        r#"{"id":5,"status":503,"latency":-0.0,"msg":"clean \"quoted\" 日本語"}"#,
+    ];
+    let mut content = String::new();
+    for line in lines {
+        content.push_str(line);
+        content.push('\n');
+    }
+    std::fs::write(&path, &content).unwrap();
+
+    let queries = [
+        "select * from it",
+        "select * from it where status >= 500",
+        "select * from it where status >= 200 order by id desc",
+        "select * from it order by id desc limit 3 offset 1",
+    ];
+    let registry = Arc::new(functions::register_all().unwrap());
+    for query in queries {
+        for array in [false, true] {
+            let sources: common::types::DataSourceRegistry = [(
+                "it".to_string(),
+                common::types::DataSource::File(path.clone(), "jsonl".to_string(), "it".to_string()),
+            )]
+            .into_iter()
+            .collect();
+            let q = parse_query_input(query).unwrap();
+            let node = plan_query(query, q, sources, registry.clone()).unwrap();
+            let mut creator = logical::types::PhysicalPlanCreator::new();
+            let (physical_plan, variables) = node.physical(&mut creator).unwrap();
+
+            let star_stream = physical_plan
+                .get_output_with_memory_limit(variables.clone(), registry.clone(), 2, None)
+                .unwrap();
+            assert!(
+                matches!(star_stream, execution::types::ExecutionStream::StarLines(_)),
+                "expected StarLines for `{query}`"
+            );
+            let mut batch_out = Vec::new();
+            write_json_stream_threaded(&mut batch_out, star_stream, array, query, 2).unwrap();
+
+            let row_stream = physical_plan
+                .get_with_memory_limit(variables, registry.clone(), 1, None)
+                .unwrap();
+            let mut row_out = Vec::new();
+            write_json_stream_threaded(
+                &mut row_out,
+                execution::types::ExecutionStream::Rows(row_stream),
+                array,
+                query,
+                1,
+            )
+            .unwrap();
+
+            assert_eq!(
+                String::from_utf8(batch_out).unwrap(),
+                String::from_utf8(row_out).unwrap(),
+                "mismatch for query=`{query}` array={array}"
+            );
+        }
+    }
+}

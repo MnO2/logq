@@ -102,7 +102,7 @@ impl BatchFormat {
         }
         match self {
             BatchFormat::StarNdjson | BatchFormat::StarJsonArray => {
-                let mut decoder = star_scan::record_decoder();
+                let mut decoder = None;
                 let mut first = true;
                 for row in 0..batch.len {
                     if !batch.selection.is_active(row, batch.len) {
@@ -112,8 +112,15 @@ impl BatchFormat {
                         out.push(b',');
                     }
                     first = false;
-                    let record = star_scan::decode_row(&mut decoder, batch, row).map_err(FormatError::Stream)?;
-                    super::write_json_record(&mut *out, &record).map_err(FormatError::Json)?;
+                    let cell = star_scan::line_cell(batch, row).map_err(FormatError::Stream)?;
+                    let line = star_scan::line_str(&cell).map_err(FormatError::Stream)?;
+                    if let Some(canonical) = star_scan::canonical_json_bytes(line) {
+                        out.extend_from_slice(canonical);
+                    } else {
+                        let decoder = decoder.get_or_insert_with(star_scan::record_decoder);
+                        let record = star_scan::decode_line(decoder, line).map_err(FormatError::Stream)?;
+                        super::write_json_record(&mut *out, &record).map_err(FormatError::Json)?;
+                    }
                     if !self.is_array() {
                         out.push(b'\n');
                     }
