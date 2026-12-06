@@ -81,9 +81,10 @@ pub mod bench_internals {
                     names
                         .iter()
                         .map(|name| {
-                            let path = crate::syntax::ast::PathExpr::new(vec![crate::syntax::ast::PathSegment::AttrName(
-                                name.clone(),
-                            )]);
+                            let path =
+                                crate::syntax::ast::PathExpr::new(vec![crate::syntax::ast::PathSegment::AttrName(
+                                    name.clone(),
+                                )]);
                             format!("{:?}", record.get(&path))
                         })
                         .collect(),
@@ -94,7 +95,10 @@ pub mod bench_internals {
         };
 
         let mut scan = crate::execution::json_batch_scan::JsonBatchScanOperator::new(
-            Box::new(std::io::BufReader::with_capacity(64, std::io::Cursor::new(input.to_vec()))),
+            Box::new(std::io::BufReader::with_capacity(
+                64,
+                std::io::Cursor::new(input.to_vec()),
+            )),
             names.clone(),
         )
         .with_dictionary_encoding(dictionary);
@@ -135,9 +139,17 @@ pub mod bench_internals {
         }
         // A failing batch may withhold the rows of its own batch before the bad line; it must
         // never invent rows, and every row it returns must be the row reader's.
-        let comparable = if batch_failed { actual.len() } else { expected.len().max(actual.len()) };
+        let comparable = if batch_failed {
+            actual.len()
+        } else {
+            expected.len().max(actual.len())
+        };
         if batch_failed && actual.len() > expected.len() {
-            return Err(format!("batch scan returned {} rows, row reader {} before failing", actual.len(), expected.len()));
+            return Err(format!(
+                "batch scan returned {} rows, row reader {} before failing",
+                actual.len(),
+                expected.len()
+            ));
         }
         for row in 0..comparable {
             if expected.get(row) != actual.get(row) {
