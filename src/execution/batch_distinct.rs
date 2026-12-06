@@ -6,7 +6,7 @@
 //! `Value`s (`Eq`/`Hash`, as the row pipeline compares them), whatever the column
 //! representation. NULL and MISSING stay apart, 1 and 1.0 differ, -0.0 equals 0.0, every NaN
 //! is one value, datetimes compare as instants with their nanoseconds, and objects keep their
-//! field order. The worker-local DISTINCT of `ParallelAggregateStream` groups by the same
+//! field order. The worker-local DISTINCT of `MorselAggregateStream` groups by the same
 //! encoding, so one-thread and parallel runs agree on duplicates.
 //!
 //! The key is encoded from the borrowed column values into a reused buffer; only a row not seen

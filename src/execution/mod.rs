@@ -24,6 +24,7 @@ pub mod field_parser;
 pub(crate) mod join_build;
 pub(crate) mod json_batch_scan;
 pub(crate) mod json_column_builder;
+pub(crate) mod json_gzip;
 pub(crate) mod json_reader;
 pub(crate) mod json_tokenizer;
 pub mod log_schema;

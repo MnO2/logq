@@ -1,7 +1,5 @@
 //! Bounded full-scan gzip decoding and worker-local JSON aggregation.
 #[cfg(feature = "bench-internals")]
-use super::{WorkerTiming, probe::WorkerProbeReport};
-#[cfg(feature = "bench-internals")]
 use crate::common::types::Value;
 use crate::common::types::Variables;
 #[cfg(feature = "bench-internals")]
@@ -350,6 +348,26 @@ impl BatchStream for GzipAggregateStream {
     fn close(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+}
+
+/// One worker's counters in a probe run.
+#[cfg(feature = "bench-internals")]
+#[derive(Default)]
+struct WorkerTiming {
+    tasks: AtomicU64,
+    elapsed_ns: AtomicU64,
+    send_wait_ns: AtomicU64,
+    input_wait_ns: AtomicU64,
+}
+
+#[cfg(feature = "bench-internals")]
+#[derive(Debug, serde::Serialize)]
+pub struct WorkerProbeReport {
+    pub worker: usize,
+    pub tasks: u64,
+    pub busy_ns: u64,
+    pub send_wait_ns: u64,
+    pub input_wait_ns: u64,
 }
 
 #[cfg(feature = "bench-internals")]

@@ -68,9 +68,8 @@ pub mod bench_internals {
     pub use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};
     pub use crate::execution::batch_groupby::probe::{GroupProbeConfig, GroupProbeReport, profile_group_phases};
     pub use crate::execution::expression_probe::{ExpressionProbeConfig, ExpressionProbeReport, profile_expressions};
-    pub use crate::execution::parallel::gzip_probe::{JsonGzipProbeConfig, JsonGzipProbeReport, profile_json_gzip};
-    pub use crate::execution::parallel::probe::{
-        JsonParallelProbeConfig, JsonParallelProbeReport, WorkerProbeReport, profile_json_parallel,
+    pub use crate::execution::json_gzip::{
+        JsonGzipProbeConfig, JsonGzipProbeReport, WorkerProbeReport, profile_json_gzip,
     };
 
     /// Exercise the same JSON scanner with controlled reader and dictionary choices.

@@ -15,7 +15,6 @@
 use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
 use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
-use crate::execution::parallel::TopNPruneSpec;
 use crate::execution::prefix_sort::{BoundedTopN, compare_values};
 use crate::execution::stream::Record;
 use crate::execution::types::{
@@ -851,6 +850,15 @@ impl PartialAggregateState {
         }
         Ok(Some((batch, reservation)))
     }
+}
+
+/// With an `ORDER BY … LIMIT` consumer directly above, prune each merged GROUP BY output
+/// batch to the first `limit` rows of the batch's own stable sort, in parallel
+/// ([`PartialAggregateState::finish_merged_with_top_n`], the pipeline's aggregate sink).
+pub(crate) struct TopNPruneSpec {
+    pub(crate) sort_columns: Vec<PathExpr>,
+    pub(crate) orderings: Vec<crate::execution::types::Ordering>,
+    pub(crate) limit: usize,
 }
 
 /// From this many groups in all chunk states, `finish_merged` merges partitions in parallel.

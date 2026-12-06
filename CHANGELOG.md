@@ -1,5 +1,23 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Structural cleanup: the legacy parallel scan removed (2026-12-05)
+
+No query changes its answer, its errors or the pipeline it runs on.
+
+### Removed
+
+- **The legacy parallel scan of `src/execution/parallel.rs` (2,762 → 322 lines)**. Since the morsel pipeline (`src/execution/pipeline/`) took over the parallel plans, `ParallelBatchStream` and `ParallelAggregateStream` ran one query shape in production: an ungrouped `COUNT(*)`, with or without a WHERE, over an ELB, ALB, S3 or Squid file of at least 16 MiB. Everything else in the file — batch-message workers, `map_workers`, the multi-file JSON scan, `split_chunks`, `parallel_scan_chunks*`, `merge_count` … `merge_max`, `kway_merge`, a second copy of `aligned_range`, and the tests of all of these — was reachable only from its own tests and from one benchmark probe. That `COUNT(*)` now runs on `ParallelCountStream`: each worker frames one contiguous range, the workers are joined in range order and cancelled after the first error, and the counts are merged by the same `PartialAggregateState` code, so the count, the error and the memory charged are those of the stream it replaces.
+- **The `json_parallel_probe` example and `logq::bench_internals::profile_json_parallel`** (`--features bench-internals`). It timed the legacy JSON scan, not the morsel pipeline production uses; its README entry still said `range` "uses the production task policy". `WorkerProbeReport` stays, exported from `json_gzip.rs` for `json_gzip_pipeline_probe`.
+
+### Changed (internal)
+
+- `json_gzip.rs` is mounted as `execution::json_gzip` instead of `parallel::gzip_probe`, and `TopNPruneSpec` moved to `batch_groupby.rs`, beside the merge that applies it.
+
+### Verification
+
+- **`parallel_count_star_over_a_fixed_format_matches_one_thread_and_the_row_reader` (`tests/pipeline_execution.rs`)**: a 17 MiB ELB file counted with no WHERE, an equality and a `LIKE` conjunction at 1, 4 and all threads gives the stdin row reader's output, and a line that is not UTF-8 halfway through fails 4 and all threads with the exit code, stdout and stderr of one thread. Before, only the error cases of `an_unparseable_fixed_format_field_fails_the_parallel_scan_at_its_row` (`tests/verified_semantics.rs`) reached the parallel `COUNT(*)` from the CLI, where the earlier of two failing rows must win at 4 threads; no test checked a count it returned. Making the workers count one row too many fails the new test.
+- Unit tests of `ParallelCountStream`: blank lines and an unterminated last line, an empty input, invalid UTF-8 and a budget error (with the memory released afterwards), a pushed predicate in every worker, and which files are parallel inputs. The exhaustive newline-layout test of `aligned_range` moved to `pipeline/source.rs`, beside the range reader it specifies. The merge, partitioned merge and fused Top-N that the removed driver tests reached are tested directly in `batch_groupby.rs`.
+
 ## Unreleased — An INNER join builds its hash table on the smaller input (2026-12-05)
 
 Measurements, method, the threshold sweep and what remains:

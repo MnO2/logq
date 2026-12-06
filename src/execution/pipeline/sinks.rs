@@ -7,11 +7,10 @@
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope, PrecomputedBatchStream};
 use crate::execution::batch_groupby::{
-    BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, output_names, run_parallel,
+    BatchGroupByOperator, PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, TopNPruneSpec, output_names, run_parallel,
 };
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
-use crate::execution::parallel::TopNPruneSpec;
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::types::{NamedAggregate, StreamError, StreamResult};

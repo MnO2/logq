@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// The parallel scan memory-maps plain files of at least 16 MiB (`PARALLEL_THRESHOLD`).
+/// The parallel scan takes plain files of at least 16 MiB (`PARALLEL_THRESHOLD`).
 const PARALLEL_BYTES: usize = 17 * 1024 * 1024;
 
 /// SplitMix64: small and reproducible.

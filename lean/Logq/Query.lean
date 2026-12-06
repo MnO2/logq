@@ -515,7 +515,7 @@ pipeline returns before reading the input). -/
 def runQuery (rows : List Row) (q : Query) : Except EvalError Result :=
   if q.limit == some 0 then .ok ⟨q.columns, []⟩ else runQueryRows rows q
 
-/-- Chunked parallel aggregation matching `ParallelAggregateStream`: build one partial group
+/-- Chunked parallel aggregation matching `MorselAggregateStream`: build one partial group
 state per shard in task order, merge partial states in task order with `Group.merge`, then
 finalize. For every aggregate except IEEE-754 float `SUM`/`AVG`, `Group.groupAcc_chunks` proves
 this equals `aggregate` bit-for-bit; for float `SUM`/`AVG`, it models the exact task-order

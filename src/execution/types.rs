@@ -1439,20 +1439,15 @@ impl Node {
 
         if threads > 1 {
             if let Some(input) = parallel::open_parallel_input(path) {
-                return Some(
-                    parallel::ParallelBatchStream::new_count(
-                        input,
-                        threads,
-                        schema,
-                        filter_fields,
-                        pushed_pred,
-                        agg_name,
-                        registry.clone(),
-                        memory.clone(),
-                    )
-                    .map(|stream| Box::new(stream) as Box<dyn BatchStream>)
-                    .map_err(|_| CreateStreamError::Io),
-                );
+                return Some(Ok(Box::new(parallel::ParallelCountStream::new(
+                    input,
+                    threads,
+                    schema,
+                    filter_fields,
+                    pushed_pred,
+                    agg_name,
+                    memory.clone(),
+                ))));
             }
         }
         match crate::execution::datasource::open_path(path) {
