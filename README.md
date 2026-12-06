@@ -8,13 +8,15 @@
 
 Answer-checked end-to-end CLI benchmarks on 1,200,000 log rows (Apple M4 Pro 12-core, warm filesystem cache, median of 5 runs after warmup; identical answers verified against DuckDB 2.0.1; lower is better):
 
-| Dataset (`WHERE status >= 400` + `GROUP BY service, region` + Top-10) | logq (1T) | logq (default) | DuckDB 2.0.1 | logq vs DuckDB |
+| Workload (1,200,000 rows) | logq (1T) | logq (default) | DuckDB 2.0.1 | logq vs DuckDB |
 | --- | ---: | ---: | ---: | ---: |
-| JSONL plain (213.5 MiB) | 209.2 ms | **38.7 ms** | 81.4 ms | **2.10× faster** |
-| JSONL `.gz` (24.8 MiB) | 293.7 ms | **114.2 ms** | 429.4 ms | **3.76× faster** |
-| JSONL `.zst` (17.3 MiB) | 283.5 ms | **102.9 ms** | 319.8 ms | **3.11× faster** |
-| CSV plain (108.2 MiB) | 105.0 ms | **26.3 ms** | 73.5 ms | **2.80× faster** |
-| CSV `.zst` (15.8 MiB) | 155.4 ms | **76.8 ms** | 175.1 ms | **2.28× faster** |
+| JSONL plain (219 MiB): `WHERE status >= 400` + `GROUP BY` + Top-10 | 178.1 ms | **31.0 ms** | 83.5 ms | **2.69× faster** |
+| JSONL plain (219 MiB): `SELECT * WHERE status >= 500` (225K NDJSON rows) | 208.4 ms | **52.0 ms** | 397.2 ms | **7.64× faster** |
+| `small (5K) LEFT JOIN large (1.2M)` + `GROUP BY` (left-build `BucketJoin`) | 148.5 ms | **30.3 ms** | 88.4 ms | **2.92× faster** |
+| JSONL `.gz` (24.8 MiB): `WHERE status >= 400` + `GROUP BY` + Top-10 | 293.7 ms | **114.2 ms** | 429.4 ms | **3.76× faster** |
+| JSONL `.zst` (17.3 MiB): `WHERE status >= 400` + `GROUP BY` + Top-10 | 283.5 ms | **102.9 ms** | 319.8 ms | **3.11× faster** |
+| CSV plain (108.2 MiB): `WHERE status >= 400` + `GROUP BY` + Top-10 | 105.0 ms | **26.3 ms** | 73.5 ms | **2.80× faster** |
+| CSV `.zst` (15.8 MiB): `WHERE status >= 400` + `GROUP BY` + Top-10 | 155.4 ms | **76.8 ms** | 175.1 ms | **2.28× faster** |
 
 Streaming queries use ~8–9 MiB peak RSS on one thread, and `--max-memory` keeps high-cardinality `ORDER BY`, `GROUP BY`, `DISTINCT`, `JOIN`, `INTERSECT`, and `EXCEPT` bounded via LZ4-compressed external spill. See the [benchmark guide](docs/benchmarks.md) and [dated performance reports](docs/README.md#performance-reports) for methodology, historical baselines, and full 1 GiB measurements.
 
@@ -301,12 +303,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **285 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `DISTINCT`, stable sorting & top-N, left-build and Grace Hash Join, set operations, and optimizer rewrite soundness.
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **311 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting & top-N, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
-The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
+The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table, `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join, CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (285 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (311 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

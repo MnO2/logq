@@ -1,5 +1,52 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Direction 3 & Direction 5: Final Performance Polish (SIMD JSON, Zero-DOM `SELECT *`, Left-Build `LEFT JOIN`, Expanded Kernels & `RegexPrefilter`) and Deep Formal Verification (311 Lean 4 Theorems + Verified Optimizer Passes) (2026-12-05)
+
+### Added
+
+- **Zero-DOM clean-line fast path for `SELECT *` (`src/execution/star_scan.rs`, `src/app/batch_output.rs`)**:
+  - `canonical_json_bytes` validates in one zero-allocation pass whether a JSONL line is already byte-for-byte identical to `serde_json` output (compact spacing, distinct keys up to 64/object and depth 32, canonical escapes, exact `i64` range excluding `-0`, and stack-buffered `serde_json::to_writer` float canonicality). Clean lines copy straight to the output buffer; non-canonical lines fall back transparently to full DOM decode.
+- **SIMD JSON tokenizer & scanner fast paths (`src/execution/json_tokenizer.rs`, `src/execution/json_reader.rs`)**:
+  - 16-byte SIMD `find_special` (`aarch64` NEON nibble-mask via `vshrn_n_u16`/`vmaxvq_u8`, `x86_64` SSE2 `pmovmskb`) for string scanning, predicted raw `"key"` matching (`KeyResolver::match_predicted_quoted`), and zero-multiply `Scanner::skip_number`.
+- **Left-side bucketed build (`BucketJoin`) for `LEFT JOIN` and desugared `RIGHT JOIN` (`src/execution/join_build.rs`, `batch_hash_join/{table,left_build}.rs`, `pipeline/{operators,planner}.rs`)**:
+  - Unlocks left-side bucketed hash builds when `left_bytes <= right_bytes / 2` for `LEFT JOIN` (and `RIGHT JOIN`, desugared to swapped `LEFT JOIN`), retaining absent-key left rows via `build_in_with_unmatched`, capturing right row 0 presence metadata via a `-1` bucket sentinel in `JoinKeyTagOperator`, weighting unmatched left rows in `BucketJoinSource::pairs_before`, and batching reservation charging per batch.
+- **Expanded vectorized column kernels & `RegexPrefilter` pushdown (`src/execution/batch_kernels.rs`, `batch_project.rs`, `regex_batch_scan.rs`, `pipeline/planner.rs`)**:
+  - Added vectorized kernels for `concat` (`||`), `trim`/`ltrim`/`rtrim`, `substring`, `char_length`, `date_part`, and `time_bucket` (preserving `DictUtf8` dictionary pushdown).
+  - Enabled vectorized kernels under `--max-memory` (guarding uncompacted passthrough/borrowed moves on sparse selections so `estimate_batch` accounting stays exact).
+  - Added `RegexPrefilter` `WHERE` pushdown into `RegexBatchScanOperator` (skipping column materialization for rejected rows while keeping full line/capture validation) across `FileRegex`, `RegexFiles`, `ChunkedStream::Regex`, and sequential scans.
+- **Two new Lean-verified logical optimizer passes (`src/logical/optimizer.rs`)**:
+  - `push_having_below_groupby`: pushes error-free `HAVING` group-key conjuncts below `GroupBy` (and below error-free `Map`s, composing with `push_filters_below_joins`) when grouping has explicit non-empty keys and every aggregate is total (`COUNT(*)`, `COUNT`, `MIN`, `MAX`, `FIRST`, `LAST`, `COUNT(DISTINCT)`), refusing ungrouped `HAVING`, fallible aggregates (`SUM`/`AVG`), fallible `HAVING` siblings, and shadowed key aliases.
+  - `push_limit_into_union_all`: pushes `LIMIT k` and `LIMIT k OFFSET m` through 1-to-1 `Map`/`Alias` wrappers into `UNION ALL` branches (enabling bounded Top-N heaps and tightening existing limits) while refusing `UNION` distinct, `Filter`, `OrderBy`, `GroupBy`, and `LIMIT 0`.
+
+### Fixed
+
+- **Row-pipeline 3-table chained outer-join key alias stripping (Lean differential finding #19)**: `HashJoinStream` (`src/execution/stream.rs`, `src/execution/types/row_build.rs`) no longer strips table prefixes in `join_value` (or fabricates alias scopes in `add_join_scopes`) when a qualified key references a known left or right table alias that is unmatched (`Value::Null`), empty, or missing that field, and `restore_left_scopes` now preserves unmatched `Value::Null` alias markers as well as `Value::Object`. Regression-tested in `tests/verified_semantics.rs`.
+- **Spilled Grace Hash Join pipelined error precedence & `LIMIT` preservation (Lean differential finding #20)**: `GraceHashJoinOperator::execute_grace` (`src/execution/batch_hash_join/grace_spill.rs`) now defers upstream `left.next_batch()` errors (other than `MemoryBudgetExceeded`) at `left_seq` until all already-received left rows `0..left_seq` have been probed and drained downstream, so earlier residual errors, downstream aggregate errors on earlier rows in chained joins, and `LIMIT` short-circuits take exact pipelined precedence. Regression-tested in `tests/verified_semantics.rs`.
+- **Parallel sort-spill memory headroom under compressed `ChunkedStream` (`src/execution/batch_orderby.rs`, `src/execution/pipeline/chunked.rs`)**: Capped budgeted `ChunkedStream` in-flight raw chunk memory to `<= 1/8` of `--max-memory` and bounded parallel `BatchOrderByOperator` retained sort state to `<= limit / 2` (accounting for uncompacted upstream batch sizes), preventing background framer/worker threads from racing past `--max-memory` during run spills.
+
+### Performance
+
+Paired release benchmarks (Apple M4 Pro, median of 5 runs after warmup, identical results verified against DuckDB 2.0.1; 1,200,000-row 219 MiB JSONL, 5,000-row dim table, 1,000,000-row 101.6 MiB `combined` log):
+
+| Workload | logq 1T (ms) | logq MT (ms) | DuckDB 2.0.1 (ms) | logq MT vs DuckDB |
+| --- | ---: | ---: | ---: | ---: |
+| JSONL 1.2M `WHERE status >= 400` + `GROUP BY service, region` + Top-10 | 178.1 | **31.0** | 83.5 | **2.69× faster** |
+| JSONL 1.2M `SELECT * WHERE status >= 500` NDJSON (225K output rows) | 208.4 | **52.0** | 397.2 | **7.64× faster** |
+| `small (5K) LEFT JOIN large (1.2M)` + `GROUP BY tier` (`BucketJoin` left-build) | 148.5 | **30.3** (vs 41.3 right-build) | 88.4 | **2.92× faster** |
+| `combined` 1M `WHERE status >= 500` + `GROUP BY status` (`RegexPrefilter`) | 80.5 | **18.8** | — | — |
+| Vectorized string kernels (`\|\|`, `trim`, `char_length`, `substring`, 225K rows) | 209.0 | **38.4** (43.4 at `--max-memory 64MiB`) | — | — |
+
+### Verification
+
+- **Lean 4 proofs (`lean/Logq/Audit.lean` checks 311 theorems, up from 285 — standard axioms only, 0 new warnings)**:
+  - `GroupMerge.lean` (+6): `Acc.step_total`, `Group.stepAll_total`, `Group.insertRow_total`, `Group.insertRow_filter_keyPred_false`, `Group.insertRow_filter_keyPred_true`, `groupAcc_filter_keyPred`.
+  - `Query.lean` (+7): `having_hiddenAgg_rewrite`, `having_pushdown_ungrouped_unsound`, `having_pushdown_sum_error_unsound`, `pruneJson_all_id`, `pruneJson_lookup_eq`, `decodePruned_isSome_iff`, `decodePruned_lookup_eq`.
+  - `Join.lean` (+6): `ColumnScope` resolution (`Join.scopedJoin_preserves_left_alias`, `Join.scopedJoin_bare_right_shadows`, `Join.scopedJoin_qualifiedOnly_never_shadows_bare`) and pipelined 3-table chained hash joins (`Join.chainedHashJoin_eq_chainedJoinSpec`, `Join.chainedHashJoin_chunks`, `Join.chainedJoin_eq_materialized_of_ok`).
+  - `SetOp.lean` (+3): `SetOp.unionAll_take_pushdown`, `SetOp.unionAll_offset_limit_pushdown`, `SetOp.union_distinct_take_pushdown_unsound`.
+  - `Kernel.lean` (+4): `Kernel.dictMap_eq_utf8Map`, `Kernel.castColumn_spec`, `Kernel.mergeBranches_spec`, `Kernel.mergePieces_disjoint_perm`.
+- **Differential testing (`tests/lean_differential.rs` + `lean/Main.lean`)**:
+  - Extended `logq-model` and `tests/lean_differential.rs` with randomized `GROUP BY ... HAVING ...` (visible & hidden aggregates, ungrouped/fallible refusal, verified pushdown), left-side bucketed `LEFT`/`RIGHT` joins, 3-table chained joins (`join3`) with colliding field names across `row`, `batch`, `parallel`, `-left`, and `-jspill`, and a dedicated `SELECT *` differential suite over mixed clean canonical + dirty non-canonical JSONL lines asserting both Lean `NULL` vs `MISSING` parity and byte-for-byte stdout equality against the row oracle in `json` and `ndjson` modes.
+
 ## Unreleased — Architecture Cleanup, Module Decomposition & Documentation Overhaul (2026-12-05)
 
 ### Changed
