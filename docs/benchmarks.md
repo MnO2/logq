@@ -22,6 +22,9 @@ input is no longer memory-mapped.
 Combined logs (`clf`, `combined` and `--format-file` tables) were measured the same day, at
 100 MB and 1 GB against the previous binary: see
 [the regex-format batch scan report](performance/2026-12-05-regex-format-batch-scan.md).
+Joins of a small table with the 1 GB corpus, in both spellings, were measured the same day
+against the previous binary and DuckDB: see
+[the join build-side report](performance/2026-12-05-join-build-side.md).
 The first section below is the current measurement and the two sections after it are the
 previous measurement rounds; the remaining sections are the historical 0.2.0 development
 baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not
