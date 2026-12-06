@@ -2827,3 +2827,58 @@ fn top_n_worker_heaps_break_ties_by_input_position_across_chunks() {
         }
     }
 }
+
+/// `countDistinct_eq_sum_partition_counts`: the parallel grouping on `(g, x)` leaves each
+/// distinct pair in one partition, and adding the partitions' counts of present `x` per `g`
+/// is `COUNT(DISTINCT x)`. Over a compressed table (chunks dealt to workers as they come) with
+/// more than 65,536 distinct pairs (the partitioned merge), each `x` repeated chunks apart and
+/// once as a float spelling, and a group whose `x` is always absent: the exact counts, in
+/// first-occurrence order, at every thread count.
+#[test]
+fn count_distinct_adds_partition_counts_across_chunks() {
+    use std::io::Write as _;
+    let mut text = String::new();
+    for i in 0..300_000u64 {
+        let g = ["b", "a", "c", "n"][(i % 4) as usize];
+        let x = match (g, i % 8) {
+            ("n", 3) => ",\"x\":null".to_string(),
+            ("n", _) => String::new(),
+            _ if i >= 200_000 => format!(",\"x\":{}.0", i % 100_000),
+            _ => format!(",\"x\":{}", i % 100_000),
+        };
+        text.push_str(&format!("{{\"g\":\"{g}\"{x}}}\n"));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("t.jsonl.gz");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(text.as_bytes()).unwrap();
+    std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+    for (sql, expected) in [
+        (
+            "select g, count(distinct x) as n from it group by g",
+            serde_json::json!([
+                {"g": "b", "n": 25_000},
+                {"g": "a", "n": 25_000},
+                {"g": "c", "n": 25_000},
+                {"g": "n", "n": 0},
+            ]),
+        ),
+        (
+            "select count(distinct x) as n from it",
+            serde_json::json!([{"n": 75_000}]),
+        ),
+    ] {
+        for threads in [1, 2, 4, 8] {
+            let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "json", "--threads", &threads.to_string()])
+                .arg("--table")
+                .arg(format!("it:jsonl={}", path.display()))
+                .arg(sql)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(actual, expected, "{sql} at --threads {threads}");
+        }
+    }
+}

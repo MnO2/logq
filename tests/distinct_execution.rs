@@ -450,3 +450,116 @@ fn high_cardinality_distinct_and_groupby_spill_under_tight_max_memory_at_every_t
         }
     }
 }
+
+/// About 18 MiB of rows for `COUNT(DISTINCT x)`: over 65,536 distinct `(g, x)` pairs (the
+/// partitioned parallel merge), `x` repeating across tasks with Int/Float spellings of one
+/// value, NULL and MISSING `x`, a group whose `x` is always absent, keys whose first
+/// occurrence is a float spelling (`1.0` before `1`), NULL and MISSING keys, and a
+/// high-cardinality key `h` (one group per three rows).
+fn count_distinct_table() -> Vec<String> {
+    let mut rng = Rng(20_261_206);
+    let mut lines = Vec::new();
+    let mut bytes = 0;
+    let mut row = 0u64;
+    while bytes < PARALLEL_BYTES {
+        let choice = if row == 0 { 0 } else { rng.below(9) };
+        let g = match choice {
+            0 if row > 0 => "1".to_string(),
+            0 => "1.0".to_string(),
+            1 => "\"1\"".to_string(),
+            2 => "null".to_string(),
+            3 => "\"empty\"".to_string(),
+            4 => String::new(),
+            choice => format!("\"g{}\"", choice.min(1 + row / 50_000)),
+        };
+        let x = match (g.as_str(), row % 13) {
+            ("\"empty\"", 0) => String::new(),
+            ("\"empty\"", _) => "null".to_string(),
+            (_, 0) => "null".to_string(),
+            (_, 1) => String::new(),
+            (_, 2) => format!("{}.0", row / 2),
+            _ => (row / 2).to_string(),
+        };
+        let mut line = String::from("{");
+        if !g.is_empty() {
+            line.push_str(&format!("\"g\":{g},"));
+        }
+        if !x.is_empty() {
+            line.push_str(&format!("\"x\":{x},"));
+        }
+        line.push_str(&format!(
+            "\"h\":{},\"pad\":\"{}\"}}\n",
+            row / 3,
+            "p".repeat(24 + (row % 5) as usize)
+        ));
+        bytes += line.len();
+        lines.push(line);
+        row += 1;
+    }
+    lines
+}
+
+/// `COUNT(DISTINCT x)` counts each group's distinct `(keys, x)` pairs where the parallel
+/// grouping merges them, partition by partition, instead of materializing every pair for a
+/// second grouping on one thread. Every layout and thread count returns the row pipeline's
+/// answer: the same counts (a group whose `x` is always absent counts 0), the same key values
+/// (the first occurrence's spelling) and the same first-occurrence group order.
+#[test]
+fn grouped_count_distinct_counts_in_the_parallel_merge_at_every_thread_count() {
+    let lines = count_distinct_table();
+    let layouts = layouts(&lines, 5);
+    for sql in [
+        "select g, count(distinct x) as n from it group by g",
+        "select g, count(distinct x) as n, count(distinct x) as m from it group by g",
+        "select count(distinct x) as n from it",
+        "select count(distinct x) as n from it where pad = 'none'",
+        "select g, count(distinct x) as n from it where pad = 'none' group by g",
+        "select h, count(distinct x) as n from it group by h",
+        "select g, count(distinct x) as n from it group by g having count(distinct x) > 1 order by n desc limit 3",
+    ] {
+        let reference = assert_same_everywhere(&layouts, sql);
+        assert!(sql.contains("'none'") || !reference.is_empty(), "{sql}");
+    }
+    let reference = assert_same_everywhere(&layouts, "select g, count(distinct x) as n from it group by g");
+    assert!(
+        reference.contains(&r#"{"g":"empty","n":0}"#.to_string()),
+        "a group whose x is always absent counts 0: {reference:?}"
+    );
+    assert!(
+        reference[0].starts_with(r#"{"g":1.0,"#),
+        "the first occurrence's spelling: {reference:?}"
+    );
+
+    // Under a budget, or forced by the test hook, the grouping spills to disk and an outer
+    // grouping counts the rows it reads back; the counts come out the same.
+    let plain = layouts.plain.display().to_string();
+    let sql = "select g, count(distinct x) as n from it group by g";
+    for threads in ["1", "4"] {
+        let output = logq(
+            "jsonl",
+            Some(plain.as_str()),
+            None,
+            sql,
+            &["--threads", threads, "--max-memory", "4MiB"],
+        );
+        assert_eq!(
+            rows(&output, sql),
+            reference,
+            "{sql} with a budget at --threads {threads}"
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .env("LOGQ_SPILL_GROUP_ROWS", "5000")
+            .env("LOGQ_SPILL_DISTINCT_ROWS", "5000")
+            .args(["query", "--output", "ndjson", "--threads", threads, "--table"])
+            .arg(format!("it:jsonl={plain}"))
+            .arg(sql)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            rows(&output, sql),
+            reference,
+            "{sql} forced to spill at --threads {threads}"
+        );
+    }
+}

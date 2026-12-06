@@ -1884,3 +1884,106 @@ fn batch_groupby_spills_under_tight_budget_and_preserves_first_occurrence_order(
     assert_eq!(actual, expected);
     assert_eq!(tracker.used(), 0);
 }
+
+/// `finish_distinct_counts` returns what the plan of `COUNT(DISTINCT v)` returned before it:
+/// the `(k, v)` groups merged and finished, then grouped again by `k` (or by nothing) with
+/// `COUNT(v)`. Serially and partitioned, with keys of every encoded kind before `v` (whose
+/// leading columns are skipped in the encoded key) and as `v`, NULL and MISSING `v`, groups
+/// whose `v` is always absent, and keys whose representation the encoding loses.
+#[test]
+fn test_distinct_counts_equal_counting_the_merged_pairs_again() {
+    use crate::execution::batch::PrecomputedBatchStream;
+    let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+    let count = |name: &str, column: &str| {
+        NamedAggregate::new(
+            Aggregate::Count(
+                CountAggregate::new(),
+                Named::Expression(crate::execution::types::Expression::Variable(path(column)), None),
+            ),
+            Some(name.into()),
+        )
+    };
+    let mut rng = Lcg(0x0d15_71c7);
+    for case in 0..40 {
+        let rows = random_rows(&mut rng);
+        let cuts = random_cuts(&mut rng, rows.len());
+        for swapped in [false, true] {
+            // (k, v) rows, or (v, k): composite values as the counted column.
+            let rows: Vec<(Value, Value)> = if swapped {
+                rows.iter().map(|(k, v)| (v.clone(), k.clone())).collect()
+            } else {
+                rows.clone()
+            };
+            for outer_keys in [0, 1] {
+                // The grouping on `keys ++ [v]`.
+                let keys = if outer_keys == 1 { vec![path("k")] } else { vec![] };
+                let pair_keys: Vec<PathExpr> = keys.iter().cloned().chain([path("v")]).collect();
+                let states = || -> Vec<PartialAggregateState> {
+                    cuts.windows(2)
+                        .map(|chunk| {
+                            BatchGroupByOperator::new(
+                                keyed(&rows[chunk[0]..chunk[1]]),
+                                pair_keys.clone(),
+                                vec![],
+                                Variables::new(),
+                                Arc::new(FunctionRegistry::new()),
+                            )
+                            .consume_partial()
+                            .unwrap()
+                        })
+                        .collect()
+                };
+                let counts = vec![count("n", "v"), count("m", "v")];
+                let pairs = PartialAggregateState::finish_merged(states(), 1, usize::MAX).unwrap();
+                let schema = BatchSchema {
+                    names: output_names(&pair_keys, &[]),
+                    types: vec![ColumnType::Mixed; pair_keys.len()],
+                };
+                let pairs = PrecomputedBatchStream::new(pairs.into_iter().map(|(batch, _)| batch).collect(), schema);
+                let mut outer = BatchGroupByOperator::new(
+                    Box::new(pairs),
+                    keys.clone(),
+                    counts.clone(),
+                    Variables::new(),
+                    Arc::new(FunctionRegistry::new()),
+                );
+                let mut expected: Vec<Vec<Value>> = Vec::new();
+                while let Some(batch) = outer.next_batch().unwrap() {
+                    for row in 0..batch.len {
+                        expected.push(
+                            batch
+                                .columns
+                                .iter()
+                                .map(|column| BatchToRowAdapter::extract_value(column, row))
+                                .collect(),
+                        );
+                    }
+                }
+                let names = output_names(&keys, &counts);
+                for threads in [1, 2, 5] {
+                    let context = format!("case {case}, swapped {swapped}, outer keys {outer_keys}, threads {threads}");
+                    let memory = MemoryTracker::new(Some(usize::MAX / 2));
+                    let batches = PartialAggregateState::finish_distinct_counts(
+                        states(),
+                        threads,
+                        0,
+                        outer_keys,
+                        &names,
+                        &memory,
+                    )
+                    .unwrap();
+                    let got = rows_of(&batches);
+                    assert_eq!(got.len(), expected.len(), "{context}: {got:?} != {expected:?}");
+                    for (row, (got, want)) in got.iter().zip(&expected).enumerate() {
+                        assert!(
+                            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| same_representation(g, w)),
+                            "{context}: row {row}: {got:?} != {want:?}"
+                        );
+                    }
+                    drop(batches);
+                    assert_eq!(memory.used(), 0, "{context}");
+                }
+            }
+        }
+    }
+}

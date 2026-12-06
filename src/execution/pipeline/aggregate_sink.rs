@@ -148,6 +148,17 @@ impl AggFeeder {
     }
 }
 
+/// `COUNT(x)` per leading keys over a grouping on `keys ++ [x]` with no aggregate, the plan of
+/// `COUNT(DISTINCT x)` (`rewrite_count_distinct`): the outer grouping's keys and aggregates.
+/// The aggregate stream then emits the outer grouping's rows, counted where it merges its
+/// states (`PartialAggregateState::finish_distinct_counts`), instead of the `(keys, x)` rows.
+pub(crate) struct DistinctCountSpec {
+    /// The outer keys, the leading keys of the grouping.
+    pub(crate) keys: Vec<PathExpr>,
+    /// The outer aggregates, every one `COUNT(x)`.
+    pub(crate) counts: Vec<NamedAggregate>,
+}
+
 /// Worker-local partial aggregation / DISTINCT sink over a [`PipelineSource`] and [`WorkerOp`]
 /// chain, merging partial states in exact morsel order via [`PartialAggregateState::finish_merged`].
 pub(crate) struct MorselAggregateStream {
@@ -162,10 +173,12 @@ pub(crate) struct MorselAggregateStream {
     input_schema: BatchSchema,
     schema: BatchSchema,
     top_n_prune: Option<TopNPruneSpec>,
+    distinct_counts: Option<DistinctCountSpec>,
     consumed: bool,
     output_memory: MemoryReservation,
     pending: VecDeque<(ColumnBatch, MemoryReservation)>,
-    spilled: Option<SpilledGroupOutputStream>,
+    /// The output of a grouping that spilled (counted by an outer grouping for `distinct_counts`).
+    spilled: Option<Box<dyn BatchStream>>,
     /// What the stream was built with, for `explain --analyze` (the source is consumed).
     plan: String,
 }
@@ -216,12 +229,66 @@ impl MorselAggregateStream {
             input_schema,
             schema,
             top_n_prune,
+            distinct_counts: None,
             consumed: false,
             output_memory: MemoryReservation::default(),
             pending: VecDeque::new(),
             spilled: None,
             plan,
         }
+    }
+
+    /// Emit `COUNT(x)` per `spec.keys` instead of this grouping's `(keys, x)` rows, where
+    /// `spec.keys` are this grouping's keys but the last, `x`, and no aggregate is computed.
+    pub(crate) fn with_distinct_counts(mut self, spec: DistinctCountSpec) -> Self {
+        debug_assert!(self.aggregates.is_empty() && spec.keys.len() + 1 == self.keys.len());
+        let names = output_names(&spec.keys, &spec.counts);
+        self.schema = BatchSchema {
+            types: vec![crate::execution::batch::ColumnType::Mixed; names.len()],
+            names,
+        };
+        self.plan.pop();
+        self.plan
+            .push_str(&format!(", distinct counts by {} keys]", spec.keys.len()));
+        self.distinct_counts = Some(spec);
+        self
+    }
+
+    /// The output stream of a spilled grouping: its rows, or for `distinct_counts` the outer
+    /// grouping counting them.
+    fn spilled_output(&self, stream: SpilledGroupOutputStream) -> Box<dyn BatchStream> {
+        match &self.distinct_counts {
+            Some(spec) => Box::new(
+                BatchGroupByOperator::new(
+                    Box::new(stream),
+                    spec.keys.clone(),
+                    spec.counts.clone(),
+                    self.variables.clone(),
+                    self.registry.clone(),
+                )
+                .with_memory_tracker(self.memory.clone()),
+            ),
+            None => Box::new(stream),
+        }
+    }
+
+    /// Finish the merged chunk states: the grouping's rows, or the distinct counts.
+    fn finish_states(
+        &self,
+        states: Vec<PartialAggregateState>,
+        workers: usize,
+    ) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
+        let Some(spec) = &self.distinct_counts else {
+            return PartialAggregateState::finish_merged(states, workers, PARALLEL_MERGE_MIN_GROUPS);
+        };
+        PartialAggregateState::finish_distinct_counts(
+            states,
+            workers,
+            PARALLEL_MERGE_MIN_GROUPS,
+            spec.keys.len(),
+            &self.schema.names,
+            &self.memory,
+        )
     }
 
     fn prune_top_n(
@@ -276,7 +343,7 @@ impl MorselAggregateStream {
             )
             .with_memory_tracker(self.memory.clone())
             .consume_partial()?;
-            return PartialAggregateState::finish_merged(vec![empty_state], 1, PARALLEL_MERGE_MIN_GROUPS);
+            return self.finish_states(vec![empty_state], 1);
         }
 
         let is_chunked = matches!(source, PipelineSource::ChunkedStream(_));
@@ -643,12 +710,13 @@ impl MorselAggregateStream {
         }
 
         if let Some((part_lists, _)) = spilled_collector {
-            let names = self.schema.names.clone();
+            // The grouping's own columns, which the outer grouping of `distinct_counts` reads.
+            let names = output_names(&self.keys, &self.aggregates);
             let stride = self.aggregates.len();
             let key_columns = names.len().saturating_sub(stride);
             let stream =
                 SpilledGroupOutputStream::from_partitions(part_lists, names, key_columns, stride, self.memory.clone())?;
-            self.spilled = Some(stream);
+            self.spilled = Some(self.spilled_output(stream));
             return Ok(Vec::new());
         }
 
@@ -672,15 +740,19 @@ impl MorselAggregateStream {
         if can_spill && budget.is_some_and(|b| total_retained * 2 + 16 * 1024 > b) {
             flush_in_memory_into_collector(&mut states, &mut merged, None, &mut spilled_collector)?;
             let (part_lists, _) = spilled_collector.unwrap();
-            let names = self.schema.names.clone();
+            // The grouping's own columns, which the outer grouping of `distinct_counts` reads.
+            let names = output_names(&self.keys, &self.aggregates);
             let stride = self.aggregates.len();
             let key_columns = names.len().saturating_sub(stride);
             let stream =
                 SpilledGroupOutputStream::from_partitions(part_lists, names, key_columns, stride, self.memory.clone())?;
-            self.spilled = Some(stream);
+            self.spilled = Some(self.spilled_output(stream));
             return Ok(Vec::new());
         }
 
+        if self.distinct_counts.is_some() {
+            return self.finish_states(states, workers);
+        }
         let (batches, top_n_fused) = PartialAggregateState::finish_merged_with_top_n(
             states,
             workers,

@@ -109,7 +109,7 @@ assert_standard_axioms Logq.scalarValue_no_row Logq.scalarValue_two_rows Logq.sc
   Logq.bindScalar_eq_perRow
 
 -- `COUNT(DISTINCT x)` planned as two groupings (`rewrite_count_distinct`).
-assert_standard_axioms Logq.countDistinct_eq_count_of_dedup
+assert_standard_axioms Logq.countDistinct_eq_count_of_dedup Logq.countDistinct_eq_sum_partition_counts
 
 -- `PERCENTILE_DISC` by selection under (value, input position).
 assert_standard_axioms Sort.stableSort_get_eq_ranked

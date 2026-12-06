@@ -573,6 +573,17 @@ impl Node {
                     }
                 }
 
+                if let Some(result) = Self::try_build_parallel_distinct_counts(
+                    keys,
+                    aggregates,
+                    source,
+                    variables,
+                    registry,
+                    required_fields,
+                    options,
+                ) {
+                    return Some(result);
+                }
                 if let Some(result) = Self::try_build_parallel_aggregation(
                     keys,
                     aggregates,

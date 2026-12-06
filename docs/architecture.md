@@ -435,7 +435,21 @@ scan operator:
 `logical/optimizer.rs`): `GROUP BY keys, x` with no aggregate, then `COUNT(x)` per `keys`.
 The first grouping keeps one row per distinct `(keys, x)`, NULL and MISSING `x` included, and
 takes the parallel path with its partitioned merge; `COUNT(x)` skips the absent rows, so a
-group whose `x` are all absent still counts 0 (`countDistinct_eq_count_of_dedup`).
+group whose `x` are all absent still counts 0 (`countDistinct_eq_count_of_dedup`). When the
+first grouping runs in parallel, the second is not a separate operator: the planner
+(`try_build_parallel_distinct_counts`) gives the `MorselAggregateStream` of the first grouping
+the outer keys and counts (`with_distinct_counts`), and it counts where it merges its states
+(`PartialAggregateState::finish_distinct_counts`). The merge leaves one owner per distinct
+`(keys, x)` — the first in task and group order — in one of its partitions, chosen by the
+pair's hash; each partition walks its owners, splits each encoded key into the outer key and
+`x` (`skip_any_encoded_value`), and counts the owners whose `x` is present per outer key;
+the partitions' tables are added up in parallel shards of the outer keys
+(`countDistinct_eq_sum_partition_counts`); and each outer group is emitted where its first
+owner stands, with that owner's key values. That owner is the outer key's first row, so the
+groups come out in first-occurrence order with the first row's spellings, as the second
+grouping emitted them. No `(keys, x)` row is built, and nothing runs on one thread over all
+pairs. Under `--max-memory` a first grouping that spills is read back from disk and counted by
+an outer `BatchGroupByOperator`, as before.
 `PERCENTILE_DISC` aggregates in the workers too: a state holds its chunk's values in input
 order, and the states concatenate in task order into the sequential list. The rank is then
 selected in linear time under (value, input position), which returns the element the stable

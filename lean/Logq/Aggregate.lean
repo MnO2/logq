@@ -567,6 +567,17 @@ theorem countDistinct_eq_count_of_dedup (vs : List Value) :
   simp only [key]
   rfl
 
+/-- **Counting by partition (`finish_distinct_counts`).** The parallel grouping on `keys, x`
+leaves every distinct `(keys, x)` once, in one of its partitions (by the pair's hash, so one
+group's pairs are spread over many). Each partition counts its pairs whose `x` is present, per
+outer group, and the partitions' counts are added up: that is `COUNT(DISTINCT x)` for every
+way the distinct keys are dealt to partitions — absent keys still counted 0. -/
+theorem countDistinct_eq_sum_partition_counts (vs : List Value) (parts : List (List GKey))
+    (hperm : parts.flatten.Perm ((vs.map gkey).foldl insertDistinctKey [])) :
+    (distinctPresentKeys vs).length =
+      (parts.map fun part => part.countP fun k => !k.isAbsent).sum := by
+  rw [countDistinct_eq_count_of_dedup, ← hperm.countP_eq, List.countP_flatten]
+
 /-! ## Accumulators -/
 
 /-- The aggregate functions of the reference fragment. -/

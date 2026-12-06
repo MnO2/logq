@@ -227,6 +227,28 @@ impl Node {
         )
     }
 
+    /// `COUNT(x)` per `keys` over a grouping on `keys ++ [x]` (the plan of `COUNT(DISTINCT x)`):
+    /// counted where the parallel grouping merges its states.
+    pub(super) fn try_build_parallel_distinct_counts(
+        keys: &[PathExpr],
+        aggregates: &[NamedAggregate],
+        source: &Node,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        required_fields: &[usize],
+        options: BatchOptions<'_>,
+    ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+        crate::execution::pipeline::planner::try_build_parallel_distinct_counts(
+            keys,
+            aggregates,
+            source,
+            variables,
+            registry,
+            required_fields,
+            options,
+        )
+    }
+
     /// `ORDER BY … LIMIT k`: keep a bounded heap of `k` candidates per parallel task instead
     /// of sending every row to the consumer.
     #[allow(clippy::too_many_arguments)]

@@ -9,7 +9,7 @@ use super::state::{
 };
 use super::{SPILL_OUTPUT_BATCH_ROWS, estimate_accumulator, estimate_group, update_charge};
 use crate::common::types::Value;
-use crate::execution::batch::ColumnBatch;
+use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
@@ -334,6 +334,7 @@ fn merge_spilled_group_partition(
 pub(crate) struct SpilledGroupOutputStream {
     merge: Option<RunMerge<(u64, Vec<Value>)>>,
     names: Vec<String>,
+    schema: BatchSchema,
     max_batch_bytes: usize,
     done: bool,
 }
@@ -366,6 +367,10 @@ impl SpilledGroupOutputStream {
         Ok(Self {
             done: merge.is_none(),
             merge,
+            schema: BatchSchema {
+                types: vec![ColumnType::Mixed; names.len()],
+                names: names.clone(),
+            },
             names,
             max_batch_bytes,
         })
@@ -411,4 +416,18 @@ impl SpilledGroupOutputStream {
             len: row_count,
         }))
     }
+}
+
+/// A spilled grouping's rows as a batch stream, for an operator above it (the outer grouping
+/// of `COUNT(DISTINCT x)`).
+impl BatchStream for SpilledGroupOutputStream {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        SpilledGroupOutputStream::next_batch(self)
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn close(&self) {}
 }

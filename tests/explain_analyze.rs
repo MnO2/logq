@@ -106,22 +106,25 @@ fn plain_explain_predicts_batch_for_scalar_subqueries() {
     assert!(stdout.contains("Execution pipeline: batch"), "{stdout}");
 }
 
-/// `COUNT(DISTINCT x)` runs as a parallel grouping on `(keys, x)` with no aggregate, counted
-/// per group above it, instead of one distinct-value set per group merged on one thread.
+/// `COUNT(DISTINCT x)` runs as a parallel grouping on `(keys, x)` with no aggregate, and the
+/// distinct pairs are counted per group where the grouping merges them, partition by
+/// partition, instead of one distinct-value set per group merged on one thread, or a second
+/// grouping over every pair on one thread.
 #[test]
-fn analyze_shows_count_distinct_as_two_groupings() {
+fn analyze_shows_count_distinct_counted_in_the_parallel_grouping() {
     let dir = tempfile::tempdir().unwrap();
     let path = large_jsonl(dir.path());
     let spec = format!("jsonl={}", path.display());
 
     let output = explain_analyze(&[("it", &spec)], "select count(distinct s) as n from it", 4, None);
-    assert!(output.contains("batch BatchGroupByOperator"), "{output}");
     assert!(
         output.contains(
-            "MorselAggregateStream [source FileJson, 4 workers, stages [SimpleProject], 1 keys, aggregates []"
+            "MorselAggregateStream [source FileJson, 4 workers, stages [SimpleProject], 1 keys, aggregates [], \
+             distinct counts by 0 keys]"
         ),
         "{output}"
     );
+    assert!(!output.contains("BatchGroupByOperator"), "{output}");
     assert!(output.contains("Rows: 1"), "{output}");
 
     let output = explain_analyze(
@@ -130,7 +133,21 @@ fn analyze_shows_count_distinct_as_two_groupings() {
         4,
         None,
     );
-    assert!(output.contains("2 keys, aggregates []"), "{output}");
+    assert!(
+        output.contains("2 keys, aggregates [], distinct counts by 1 keys]"),
+        "{output}"
+    );
+    assert!(!output.contains("BatchGroupByOperator"), "{output}");
+    assert!(output.contains("Rows: 7"), "{output}");
+
+    // One thread keeps the two groupings.
+    let output = explain_analyze(
+        &[("it", &spec)],
+        "select k, count(distinct s) as n from it group by k",
+        1,
+        None,
+    );
+    assert!(output.contains("BatchGroupByOperator"), "{output}");
     assert!(output.contains("Rows: 7"), "{output}");
 }
 

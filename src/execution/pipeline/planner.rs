@@ -16,6 +16,7 @@ use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel;
+use crate::execution::pipeline::aggregate_sink::DistinctCountSpec;
 use crate::execution::pipeline::chunked::{
     ChunkFormat, ChunkInput, ChunkedStreamSource, MIN_CHUNKED_STREAM_BUDGET, csv_parallel_threshold,
 };
@@ -24,8 +25,8 @@ use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingSt
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{
-    BatchOptions, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType, Named, NamedAggregate,
-    Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
+    Aggregate, BatchOptions, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType, Named,
+    NamedAggregate, Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -820,6 +821,30 @@ pub(crate) fn try_build_parallel_aggregation(
     options: BatchOptions<'_>,
     top_n_prune: Option<TopNPruneSpec>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    let stream = parallel_aggregation_stream(
+        keys,
+        aggregates,
+        source_node,
+        variables,
+        registry,
+        required_fields,
+        options,
+        top_n_prune,
+    )?;
+    Some(stream.map(|stream| Box::new(stream) as Box<dyn BatchStream>))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_aggregation_stream(
+    keys: &[PathExpr],
+    aggregates: &[NamedAggregate],
+    source_node: &Node,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    required_fields: &[usize],
+    options: BatchOptions<'_>,
+    top_n_prune: Option<TopNPruneSpec>,
+) -> Option<CreateStreamResult<MorselAggregateStream>> {
     if options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
         return None;
     }
@@ -842,7 +867,7 @@ pub(crate) fn try_build_parallel_aggregation(
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    let stream: Box<dyn BatchStream> = Box::new(MorselAggregateStream::new(
+    Some(Ok(MorselAggregateStream::new(
         source,
         ops,
         keys.to_vec(),
@@ -852,8 +877,52 @@ pub(crate) fn try_build_parallel_aggregation(
         options.memory.clone(),
         options.threads,
         top_n_prune,
-    ));
-    Some(Ok(stream))
+    )))
+}
+
+/// `COUNT(x)` per `keys` over a grouping on `keys ++ [x]` with no aggregate — the plan of
+/// `COUNT(DISTINCT x)` (`rewrite_count_distinct`) — run as that grouping in parallel, counting
+/// its distinct `(keys, x)` pairs where it merges its states (`finish_distinct_counts`), so
+/// the pairs are never emitted and grouped again on one thread. `None` for any other plan, or
+/// when the inner grouping does not run in parallel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_parallel_distinct_counts(
+    keys: &[PathExpr],
+    aggregates: &[NamedAggregate],
+    source_node: &Node,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    required_fields: &[usize],
+    options: BatchOptions<'_>,
+) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    let Node::GroupBy(pair_keys, inner_aggregates, inner_source) = source_node else {
+        return None;
+    };
+    let (outer, [x]) = pair_keys.split_at_checked(keys.len())? else {
+        return None;
+    };
+    let counts_x = |named: &NamedAggregate| matches!(&named.aggregate, Aggregate::Count(_, Named::Expression(Expression::Variable(path), _)) if path == x);
+    if !inner_aggregates.is_empty() || outer != keys || aggregates.is_empty() || !aggregates.iter().all(counts_x) {
+        return None;
+    }
+    let stream = match parallel_aggregation_stream(
+        pair_keys,
+        inner_aggregates,
+        inner_source,
+        variables,
+        registry,
+        required_fields,
+        options,
+        None,
+    )? {
+        Ok(stream) => stream,
+        Err(error) => return Some(Err(error)),
+    };
+    let spec = DistinctCountSpec {
+        keys: keys.to_vec(),
+        counts: aggregates.to_vec(),
+    };
+    Some(Ok(Box::new(stream.with_distinct_counts(spec)) as Box<dyn BatchStream>))
 }
 
 /// Build worker-local `SELECT DISTINCT` as grouping by all projected output columns with

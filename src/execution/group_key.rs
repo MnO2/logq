@@ -222,6 +222,43 @@ pub(crate) fn skip_encoded_value(bytes: &mut &[u8]) -> Option<()> {
     }
 }
 
+/// Skip one encoded value of any kind, the composite ones (`HttpRequest`, `Host`, objects and
+/// arrays) included: where a key's leading columns end inside the key.
+pub(crate) fn skip_any_encoded_value(bytes: &mut &[u8]) -> Option<()> {
+    fn skip_bytes(bytes: &mut &[u8]) -> Option<()> {
+        let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+        let (_, rest) = bytes.split_at_checked(len)?;
+        *bytes = rest;
+        Some(())
+    }
+    let (&tag, rest) = bytes.split_first()?;
+    match tag {
+        6 => {
+            *bytes = rest;
+            for _ in 0..3 {
+                skip_bytes(bytes)?;
+            }
+        }
+        7 => {
+            *bytes = rest;
+            skip_bytes(bytes)?;
+            take::<2>(bytes)?;
+        }
+        9 | 10 => {
+            *bytes = rest;
+            let count = u64::from_le_bytes(take(bytes)?);
+            for _ in 0..count {
+                if tag == 9 {
+                    skip_bytes(bytes)?;
+                }
+                skip_any_encoded_value(bytes)?;
+            }
+        }
+        _ => skip_encoded_value(bytes)?,
+    }
+    Some(())
+}
+
 /// Compare one exact-encoded value directly against `other` with zero heap allocations.
 /// Produces the exact ordering of `compare_values(&decode_value(..), other)`.
 #[inline]
@@ -263,4 +300,63 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
     let (head, rest) = bytes.split_first_chunk::<N>()?;
     *bytes = rest;
     Some(*head)
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+    use crate::common::types::{Host, HttpRequest};
+    use linked_hash_map::LinkedHashMap;
+
+    /// Every kind of value, nested ones included: skipping one encoded value leaves exactly the
+    /// bytes after it.
+    #[test]
+    fn skipping_any_value_stops_where_the_next_begins() {
+        let mut object = LinkedHashMap::new();
+        object.insert("a".to_string(), Value::Int(1));
+        object.insert(
+            "b".to_string(),
+            Value::Array(vec![Value::Null, Value::String("x".into())]),
+        );
+        let values = vec![
+            Value::Int(-7),
+            Value::Float(OrderedFloat(1.5)),
+            Value::Float(OrderedFloat(2.0)),
+            Value::Boolean(true),
+            Value::String("β, text".into()),
+            Value::Null,
+            Value::Missing,
+            Value::DateTime(
+                chrono::DateTime::from_timestamp(1_700_000_000, 5)
+                    .unwrap()
+                    .fixed_offset(),
+            ),
+            Value::Host(Box::new(Host {
+                hostname: "example.test".into(),
+                port: 8080,
+            })),
+            Value::HttpRequest(Box::new(HttpRequest {
+                http_method: "GET",
+                url_raw: "https://example.test/p?q=1".into(),
+                http_version: "HTTP/1.1",
+            })),
+            Value::Object(Box::new(object)),
+            Value::Array(vec![Value::Int(1), Value::Array(vec![]), Value::Missing]),
+        ];
+        for first in &values {
+            for second in &values {
+                let mut encoded = Vec::new();
+                encode_value(first, &mut encoded);
+                let first_len = encoded.len();
+                encode_value(second, &mut encoded);
+                let mut rest = encoded.as_slice();
+                assert_eq!(skip_any_encoded_value(&mut rest), Some(()), "{first:?}");
+                assert_eq!(encoded.len() - rest.len(), first_len, "{first:?}");
+                assert_eq!(skip_any_encoded_value(&mut rest), Some(()), "{second:?}");
+                assert!(rest.is_empty(), "{second:?}");
+            }
+        }
+        let mut truncated: &[u8] = &[3, 9, 0, 0, 0, 0, 0, 0, 0, b'a'];
+        assert_eq!(skip_any_encoded_value(&mut truncated), None);
+    }
 }

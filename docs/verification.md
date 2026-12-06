@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 319 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 320 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -272,6 +272,16 @@ found so far (the frontier).
   whose values are all absent counts 0; deduplicating only the present values first would drop
   it. The order of the groups (a group's first `(keys, x)` row is its first row) is tested by
   `count_distinct_keeps_all_absent_groups_and_first_occurrence_order` and the differential test.
+* `countDistinct_eq_sum_partition_counts`: dealing the distinct `(keys, x)` to partitions in any
+  way, counting each partition's present `x` and adding the counts gives `COUNT(DISTINCT x)` —
+  how the parallel grouping counts without emitting its pairs
+  (`PartialAggregateState::finish_distinct_counts`). That each outer group is emitted at its
+  first owner, in first-occurrence order and with the first row's key values, rests on the
+  partitioned merge keeping a pair's first occurrence as its owner (`GroupMerge`); it is tested
+  against the two groupings on every encoded key kind
+  (`test_distinct_counts_equal_counting_the_merged_pairs_again`), on a compressed table
+  (`count_distinct_adds_partition_counts_across_chunks`) and on every layout and thread count
+  (`grouped_count_distinct_counts_in_the_parallel_merge_at_every_thread_count`).
 * `Sort.stableSort_get_eq_ranked`: the element at rank `k` of any permutation of the indexed
   input sorted by `compare_ranked` is the stable sort's element at `k`, so `PERCENTILE_DISC`
   selects its rank under (value, input position) in linear time and returns what sorting
@@ -435,7 +445,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 319 headline theorems depends on anything other than Lean's three standard
+build if any of the 320 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -909,6 +919,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |
 | `rewrite_count_distinct` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup` |
+| `PartialAggregateState::finish_distinct_counts`, `MorselAggregateStream::with_distinct_counts` | `countDistinct_eq_sum_partition_counts`, `countDistinct_eq_count_of_dedup` |
 | `select_discrete_percentile` (`types/accumulator.rs`) | `Sort.stableSort_get_eq_ranked`, `Sort.map_fst_eq_stableSort` |
 | `HashJoinTable::build_int64_index`, `build_utf8_index`, `build_generic_index` | `Join.prepend_chains` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
