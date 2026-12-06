@@ -1,0 +1,800 @@
+//! Query orchestration: parse, desugar, plan and execute a query, then write the result as a
+//! table, CSV, JSON or NDJSON. Errors become [`AppError`]s; runtime errors are rendered as
+//! diagnostics that point into the query text.
+
+use csv::Writer;
+use prettytable::{Row, Table};
+use std::io::Write;
+use std::result;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use crate::common;
+use crate::execution;
+use crate::functions;
+use crate::logical;
+use crate::syntax;
+
+mod batch_output;
+#[cfg(any(test, feature = "bench-internals"))]
+pub mod lifecycle_probe;
+
+pub type AppResult<T> = result::Result<T, AppError>;
+
+#[derive(thiserror::Error, Debug)]
+pub enum AppError {
+    #[error("{0}")]
+    Syntax(String),
+    #[error("{0}")]
+    InputNotAllConsumed(String),
+    #[error("{0}")]
+    Parse(#[from] logical::parser::ParseError),
+    #[error("{0}")]
+    Planning(String),
+    #[error("{0}")]
+    Runtime(String),
+    #[error("{0}")]
+    PhysicalPlan(#[from] logical::types::PhysicalPlanError),
+    #[error("{0}")]
+    CreateStream(#[from] execution::types::CreateStreamError),
+    #[error("{0}")]
+    Stream(#[from] execution::types::StreamError),
+    #[error("Invalid Log File Format")]
+    InvalidLogFileFormat,
+    #[error("--format-file is required for regex tables")]
+    RegexFormatFileRequired,
+    #[error("Invalid Table Spec String")]
+    InvalidTableSpecString,
+    #[error("No files matched pattern: {0}")]
+    NoFilesMatched(String),
+    #[error("Invalid glob pattern: {0}")]
+    InvalidGlobPattern(String),
+    #[error("Duplicate table name: {0}")]
+    DuplicateTableName(String),
+    #[error("{0}")]
+    WriteCsv(#[from] csv::Error),
+    #[error("{0}")]
+    WriteJson(#[from] serde_json::Error),
+    #[error("{0}")]
+    WriteIo(#[from] std::io::Error),
+    #[error("{0}")]
+    Registry(#[from] functions::RegistryError),
+}
+
+impl PartialEq for AppError {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (AppError::Syntax(_), AppError::Syntax(_))
+                | (AppError::InputNotAllConsumed(_), AppError::InputNotAllConsumed(_))
+                | (AppError::Parse(_), AppError::Parse(_))
+                | (AppError::Planning(_), AppError::Planning(_))
+                | (AppError::Runtime(_), AppError::Runtime(_))
+                | (AppError::PhysicalPlan(_), AppError::PhysicalPlan(_))
+                | (AppError::CreateStream(_), AppError::CreateStream(_))
+                | (AppError::Stream(_), AppError::Stream(_))
+                | (AppError::InvalidLogFileFormat, AppError::InvalidLogFileFormat)
+                | (AppError::RegexFormatFileRequired, AppError::RegexFormatFileRequired)
+                | (AppError::InvalidTableSpecString, AppError::InvalidTableSpecString)
+                | (AppError::WriteCsv(_), AppError::WriteCsv(_))
+                | (AppError::WriteJson(_), AppError::WriteJson(_))
+                | (AppError::WriteIo(_), AppError::WriteIo(_))
+                | (AppError::Registry(_), AppError::Registry(_))
+        ) || matches!((self, other),
+            (AppError::NoFilesMatched(a), AppError::NoFilesMatched(b)) if a == b
+        ) || matches!((self, other),
+            (AppError::InvalidGlobPattern(a), AppError::InvalidGlobPattern(b)) if a == b
+        ) || matches!((self, other),
+            (AppError::DuplicateTableName(a), AppError::DuplicateTableName(b)) if a == b
+        )
+    }
+}
+
+impl Eq for AppError {}
+
+pub enum OutputMode {
+    Table,
+    Csv,
+    Json,
+    Ndjson,
+}
+
+fn parse_query_input(query_str: &str) -> AppResult<syntax::ast::Query> {
+    match syntax::parser::query(query_str) {
+        Ok((remaining, query)) if remaining.trim().is_empty() => Ok(syntax::desugar::desugar_query(query)),
+        Ok((remaining, _)) => {
+            let leading_whitespace = remaining.len() - remaining.trim_start().len();
+            let offset = refine_syntax_offset(query_str, query_str.len() - remaining.len() + leading_whitespace);
+            let hint = syntax_hint(query_str, offset);
+            Err(AppError::InputNotAllConsumed(crate::diagnostic::render(
+                query_str,
+                offset,
+                "unexpected input",
+                "query parsing stopped here",
+                hint.as_deref(),
+            )))
+        }
+        Err(error) => {
+            let remaining = match &error {
+                nom::Err::Failure(error) | nom::Err::Error(error) => error.input,
+                nom::Err::Incomplete(_) => "",
+            };
+            let leading_whitespace = remaining.len() - remaining.trim_start().len();
+            let offset = query_str.len() - remaining.len() + leading_whitespace;
+            let hint = syntax_hint(query_str, offset);
+            Err(AppError::Syntax(crate::diagnostic::render(
+                query_str,
+                offset,
+                "could not parse query",
+                "expected valid PartiQL syntax",
+                hint.as_deref(),
+            )))
+        }
+    }
+}
+
+fn refine_syntax_offset(query: &str, offset: usize) -> usize {
+    for invalid_operator in ["===", "!==", "=="] {
+        if let Some(position) = query[offset..].find(invalid_operator) {
+            return offset + position;
+        }
+    }
+    offset
+}
+
+fn syntax_hint(query: &str, offset: usize) -> Option<String> {
+    let remaining = &query[offset.min(query.len())..];
+    let token: String = remaining
+        .chars()
+        .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || "=<>!".contains(*ch))
+        .collect();
+    let lowered_query = query.to_ascii_lowercase();
+    let lowered_token = token.to_ascii_lowercase();
+
+    if lowered_query.starts_with("select from ") {
+        return Some("add an expression between `select` and `from`".to_string());
+    }
+    if lowered_query.starts_with("select ") && !lowered_query.contains(" from ") {
+        return Some("add `from <table>` after the select list".to_string());
+    }
+    match lowered_token.as_str() {
+        "where" => return Some("add a boolean expression after `where`".to_string()),
+        "order" | "by" => return Some("complete `order by` with a column or expression".to_string()),
+        "limit" => return Some("provide a LIMIT value between 0 and 4294967295".to_string()),
+        "===" | "==" => return Some("use `=` for equality comparisons".to_string()),
+        "!==" => return Some("use `!=` for inequality comparisons".to_string()),
+        _ => {}
+    }
+    if remaining.starts_with('(') || query[..offset.min(query.len())].matches('(').count() > query.matches(')').count()
+    {
+        return Some("check for an unmatched parenthesis".to_string());
+    }
+
+    const KEYWORDS: &[&str] = &[
+        "select",
+        "from",
+        "where",
+        "group",
+        "having",
+        "order",
+        "limit",
+        "join",
+        "union",
+        "intersect",
+        "except",
+    ];
+    crate::diagnostic::suggestion(&lowered_token, KEYWORDS.iter().copied())
+        .map(|candidate| format!("did you mean `{candidate}`?"))
+}
+
+fn find_identifier(query: &str, identifier: &str) -> usize {
+    query
+        .to_ascii_lowercase()
+        .find(&identifier.to_ascii_lowercase())
+        .unwrap_or(0)
+}
+
+fn render_planning_error(
+    query: &str,
+    error: &logical::parser::ParseError,
+    table_names: &[String],
+    registry: &functions::FunctionRegistry,
+) -> String {
+    use logical::parser::ParseError;
+
+    let (offset, label, hint) = match error {
+        ParseError::UnknownFunction(name) => {
+            let hint = crate::diagnostic::suggestion(name, registry.function_names())
+                .map(|candidate| format!("did you mean `{candidate}`?"));
+            (find_identifier(query, name), "unknown function", hint)
+        }
+        ParseError::UnknownTable(name, _) => {
+            let hint = crate::diagnostic::suggestion(name, table_names.iter().map(String::as_str))
+                .map(|candidate| format!("did you mean `{candidate}`?"));
+            (find_identifier(query, name), "unknown table", hint)
+        }
+        ParseError::UnknownColumn(name, available) => {
+            let hint = crate::diagnostic::suggestion(name, available.split(", "))
+                .map(|candidate| format!("did you mean `{candidate}`?"));
+            (find_identifier(query, name), "unknown column", hint)
+        }
+        ParseError::InvalidArguments(details) => {
+            let name = details.split_whitespace().next().unwrap_or("");
+            (
+                find_identifier(query, name),
+                "invalid function arguments",
+                Some("check the function's argument count and types".to_string()),
+            )
+        }
+        ParseError::HavingClauseWithoutGroupBy => (
+            find_identifier(query, "having"),
+            "HAVING requires GROUP BY",
+            Some("add a `group by` clause before `having`".to_string()),
+        ),
+        ParseError::GroupByWithoutAggregateFunction => (
+            find_identifier(query, "group"),
+            "GROUP BY has no aggregate",
+            Some("add an aggregate function such as `count(*)`".to_string()),
+        ),
+        ParseError::GroupByFieldsMismatch | ParseError::StarGroupByUnsupported => (
+            find_identifier(query, "group"),
+            "invalid GROUP BY projection",
+            Some("select only grouped fields and aggregate expressions".to_string()),
+        ),
+        ParseError::FromClausePathInvalidTableReference | ParseError::FromClauseMissingAsForPathExpr => (
+            find_identifier(query, "from"),
+            "invalid FROM clause",
+            Some("check the table name and alias".to_string()),
+        ),
+        ParseError::StdinInJoinRightSide | ParseError::UnsupportedJoinType(_) => (
+            find_identifier(query, "join"),
+            "invalid JOIN",
+            Some("check the join type and input tables".to_string()),
+        ),
+        ParseError::TypeMismatch | ParseError::NotAggregateFunction => (
+            0,
+            "query type mismatch",
+            Some("check expression and aggregate types".to_string()),
+        ),
+    };
+
+    crate::diagnostic::render(query, offset, &error.to_string(), label, hint.as_deref())
+}
+
+fn expression_error(error: &execution::types::StreamError) -> Option<&execution::types::ExpressionError> {
+    use execution::types::{EvaluateError, StreamError};
+    match error {
+        StreamError::Evaluate(EvaluateError::Expression(error)) | StreamError::Expression(error) => Some(error),
+        _ => None,
+    }
+}
+
+fn expression_offset(query: &str) -> usize {
+    let lowered = query.to_ascii_lowercase();
+    if let Some(offset) = lowered.find("cast") {
+        return offset;
+    }
+    ["||", "+", "-", "*", "/"]
+        .into_iter()
+        .filter_map(|operator| query.find(operator))
+        .min()
+        .unwrap_or(0)
+}
+
+/// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`).
+fn aggregate_offset(query: &str) -> usize {
+    let lowered = query.to_ascii_lowercase();
+    ["sum", "avg", "approx_percentile"]
+        .into_iter()
+        .filter_map(|name| {
+            lowered.match_indices(name).map(|(offset, _)| offset).find(|&offset| {
+                let word_start = !lowered[..offset]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+                word_start && lowered[offset + name.len()..].trim_start().starts_with('(')
+            })
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+fn render_runtime_error(query: &str, error: execution::types::StreamError) -> AppError {
+    use execution::types::{AggregateError, ExpressionError, StreamError};
+
+    if matches!(error, StreamError::Aggregate(AggregateError::InvalidType)) {
+        return AppError::Runtime(crate::diagnostic::render(
+            query,
+            aggregate_offset(query),
+            &error.to_string(),
+            "aggregate input is not a number",
+            Some("SUM, AVG and approx_percentile take numeric arguments"),
+        ));
+    }
+    let (offset, label, hint) = match expression_error(&error) {
+        Some(ExpressionError::InvalidArguments) => (
+            expression_offset(query),
+            "invalid expression arguments",
+            Some("check the operand and function argument types"),
+        ),
+        Some(ExpressionError::TypeMismatch) => (
+            expression_offset(query),
+            "expression type mismatch",
+            Some("check the value and target types"),
+        ),
+        Some(ExpressionError::NumericOverflow) => (
+            expression_offset(query),
+            "integer overflow",
+            Some("integer results must fit in the signed 32-bit range"),
+        ),
+        Some(ExpressionError::UnknownFunction) => (
+            expression_offset(query),
+            "unknown function",
+            Some("check the function name"),
+        ),
+        Some(ExpressionError::KeyNotFound) => (
+            expression_offset(query),
+            "unknown column",
+            Some("check the column name"),
+        ),
+        _ => (
+            0,
+            "query execution failed",
+            Some("check the input data and expression types"),
+        ),
+    };
+    AppError::Runtime(crate::diagnostic::render(
+        query,
+        offset,
+        &error.to_string(),
+        label,
+        hint,
+    ))
+}
+
+fn plan_query(
+    query_str: &str,
+    query: syntax::ast::Query,
+    data_sources: common::types::DataSourceRegistry,
+    registry: Arc<functions::FunctionRegistry>,
+) -> AppResult<logical::types::Node> {
+    let mut table_names: Vec<String> = data_sources.keys().cloned().collect();
+    table_names.sort();
+    logical::parser::parse_query_top(query, data_sources, registry.clone()).map_err(|error| {
+        AppError::Planning(render_planning_error(
+            query_str,
+            &error,
+            &table_names,
+            registry.as_ref(),
+        ))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn value_to_json(value: common::types::Value) -> serde_json::Value {
+    use common::types::Value;
+    match value {
+        Value::Boolean(value) => value.into(),
+        Value::DateTime(value) => value.to_string().into(),
+        Value::Float(value) => serde_json::Number::from_f64(value.into_inner())
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::Host(value) => value.to_string().into(),
+        Value::HttpRequest(value) => value.to_string().into(),
+        Value::Int(value) => value.into(),
+        Value::Null | Value::Missing => serde_json::Value::Null,
+        Value::String(value) => value.to_string().into(),
+        Value::Object(value) => serde_json::Value::Object(
+            value
+                .into_iter()
+                .map(|(key, value)| (key, value_to_json(value)))
+                .collect(),
+        ),
+        Value::Array(value) => serde_json::Value::Array(value.into_iter().map(value_to_json).collect()),
+    }
+}
+
+/// Serialize borrowed execution values without rebuilding a JSON object tree.
+/// Float conversion deliberately retains the existing public decimal spelling.
+struct JsonValue<'a>(&'a common::types::Value);
+
+impl serde::Serialize for JsonValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use common::types::Value;
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Boolean(value) => serializer.serialize_bool(*value),
+            Value::Int(value) => serializer.serialize_i64(*value),
+            Value::Float(value) => {
+                let f = value.into_inner();
+                if f.is_finite() {
+                    serializer.serialize_f64(f)
+                } else {
+                    serializer.serialize_none()
+                }
+            }
+            Value::Null | Value::Missing => serializer.serialize_none(),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::DateTime(value) => serializer.collect_str(value),
+            Value::Host(value) => serializer.collect_str(value),
+            Value::HttpRequest(value) => serializer.collect_str(value),
+            Value::Object(values) => {
+                let mut map = serializer.serialize_map(Some(values.len()))?;
+                for (key, value) in values.iter() {
+                    map.serialize_entry(key, &JsonValue(value))?;
+                }
+                map.end()
+            }
+            Value::Array(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(&JsonValue(value))?;
+                }
+                sequence.end()
+            }
+        }
+    }
+}
+
+struct JsonRecord<'a>(&'a execution::stream::Record);
+
+impl serde::Serialize for JsonRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let values = self.0.to_variables();
+        let mut map = serializer.serialize_map(Some(values.len()))?;
+        for (key, value) in values {
+            map.serialize_entry(key, &JsonValue(value))?;
+        }
+        map.end()
+    }
+}
+
+pub(crate) fn write_json_record<W: Write>(writer: W, record: &execution::stream::Record) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &JsonRecord(record))
+}
+
+struct JsonColumnValue<'a>(execution::batch::ColumnValueRef<'a>);
+
+impl serde::Serialize for JsonColumnValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use execution::batch::ColumnValueRef;
+        match &self.0 {
+            ColumnValueRef::Owned(value) => JsonValue(value).serialize(serializer),
+            ColumnValueRef::Borrowed(value) => JsonValue(value).serialize(serializer),
+            ColumnValueRef::Utf8(value) => serializer.serialize_str(value),
+        }
+    }
+}
+
+/// LinkedHashMap insertion moves an overwritten alias to the end. Keep only
+/// each name's last column, in last-occurrence order, once for the whole batch.
+fn json_output_columns(batch: &execution::batch::ColumnBatch) -> Vec<usize> {
+    let mut seen = hashbrown::HashSet::with_capacity(batch.columns.len());
+    let mut columns: Vec<_> = (0..batch.columns.len())
+        .rev()
+        .filter(|&index| seen.insert(batch.names[index].as_str()))
+        .collect();
+    columns.reverse();
+    columns
+}
+
+struct JsonBatchRecord<'a> {
+    batch: &'a execution::batch::ColumnBatch,
+    row: usize,
+    columns: &'a [usize],
+}
+
+impl serde::Serialize for JsonBatchRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.columns.len()))?;
+        for &index in self.columns {
+            let value = JsonColumnValue(self.batch.columns[index].value_ref(self.row));
+            map.serialize_entry(&self.batch.names[index], &value)?;
+        }
+        map.end()
+    }
+}
+
+#[cfg(test)]
+fn write_json_batch_record<W: Write>(
+    writer: W,
+    batch: &execution::batch::ColumnBatch,
+    row: usize,
+    columns: &[usize],
+) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &JsonBatchRecord { batch, row, columns })
+}
+
+#[cfg(test)]
+fn write_json_stream<W: Write>(
+    writer: W,
+    stream: execution::types::ExecutionStream,
+    array: bool,
+    query: &str,
+) -> AppResult<()> {
+    write_json_stream_threaded(writer, stream, array, query, 1)
+}
+
+/// Writes the result as NDJSON or as one JSON array. Batches are formatted natively, on up to
+/// `threads` threads once the result is large (`batch_output`).
+fn write_json_stream_threaded<W: Write>(
+    mut writer: W,
+    stream: execution::types::ExecutionStream,
+    array: bool,
+    query: &str,
+    threads: usize,
+) -> AppResult<()> {
+    if array {
+        writer.write_all(b"[")?;
+    }
+    match stream {
+        execution::types::ExecutionStream::Rows(mut rows) => {
+            let mut first = true;
+            while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                if array && !first {
+                    writer.write_all(b",")?;
+                }
+                write_json_record(&mut writer, &record)?;
+                if !array {
+                    writer.write_all(b"\n")?;
+                }
+                first = false;
+            }
+        }
+        execution::types::ExecutionStream::Batches(batches) => {
+            let format = if array {
+                batch_output::BatchFormat::JsonArray
+            } else {
+                batch_output::BatchFormat::Ndjson
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
+        }
+        execution::types::ExecutionStream::StarLines(batches) => {
+            let format = if array {
+                batch_output::BatchFormat::StarJsonArray
+            } else {
+                batch_output::BatchFormat::StarNdjson
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
+        }
+    }
+    if array {
+        writer.write_all(b"]\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+/// Writes the result as CSV: rows through one `csv` writer, batches formatted natively
+/// (`batch_output`) with the same cell text and quoting.
+fn write_csv_stream<W: Write>(
+    writer: W,
+    stream: execution::types::ExecutionStream,
+    query: &str,
+    threads: usize,
+) -> AppResult<()> {
+    match stream {
+        execution::types::ExecutionStream::Batches(batches) => {
+            let mut writer = std::io::BufWriter::new(writer);
+            batch_output::write_batches(&mut writer, batches, batch_output::BatchFormat::Csv, threads, query)?;
+            writer.flush()?;
+        }
+        // Records, also those of a `SELECT *`: one writer checks that every record has as many
+        // fields as the first.
+        rows => {
+            let mut rows = rows.into_rows();
+            let mut writer = Writer::from_writer(writer);
+            while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                writer.write_record(record.to_csv_record())?;
+            }
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+impl FromStr for OutputMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        match s {
+            "table" => Ok(OutputMode::Table),
+            "csv" => Ok(OutputMode::Csv),
+            "json" => Ok(OutputMode::Json),
+            "ndjson" => Ok(OutputMode::Ndjson),
+            _ => Err("unknown output mode".to_string()),
+        }
+    }
+}
+
+pub fn explain(query_str: &str, data_sources: common::types::DataSourceRegistry) -> AppResult<()> {
+    explain_with_options(query_str, data_sources, 0, None)
+}
+
+pub fn explain_with_options(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    threads: usize,
+    max_memory: Option<usize>,
+) -> AppResult<()> {
+    let q = parse_query_input(query_str)?;
+
+    let registry = Arc::new(functions::register_all()?);
+    let node = plan_query(query_str, q, data_sources, registry)?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+
+    let pipeline = physical_plan.execution_pipeline_with_variables(&variables);
+    let batch = matches!(pipeline, execution::types::ExecutionPipeline::Batch);
+    match pipeline {
+        execution::types::ExecutionPipeline::Batch => println!("Execution pipeline: batch"),
+        execution::types::ExecutionPipeline::Row(fallback) => {
+            println!("Execution pipeline: row");
+            println!("Batch fallback: {} ({})", fallback.node, fallback.reason);
+        }
+    }
+    for line in execution::join_build::explain_lines(&physical_plan, batch) {
+        println!("{line}");
+    }
+    println!("Requested threads: {threads} (0 = auto)");
+    println!("Resolved thread limit: {}", execution::types::resolve_threads(threads));
+    if let Some(limit) = max_memory {
+        println!("Memory limit: {limit} bytes (retained execution state)");
+    }
+    println!("Query Plan:");
+    println!("{:?}", physical_plan);
+    Ok(())
+}
+
+pub fn run(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    output_mode: OutputMode,
+    threads: usize,
+) -> AppResult<()> {
+    run_with_memory_limit(query_str, data_sources, output_mode, threads, None)
+}
+
+pub fn run_with_memory_limit(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    output_mode: OutputMode,
+    threads: usize,
+    max_memory: Option<usize>,
+) -> AppResult<()> {
+    let q = parse_query_input(query_str)?;
+
+    let registry = Arc::new(functions::register_all()?);
+    let node = plan_query(query_str, q, data_sources, registry.clone())?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+
+    // A blocking operator can fail while it consumes its input during construction; render
+    // that row error exactly like one raised later by `next()`.
+    let creation_error = |error: execution::types::CreateStreamError| match error {
+        execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
+        error => AppError::CreateStream(error),
+    };
+    if matches!(output_mode, OutputMode::Json | OutputMode::Ndjson) {
+        let stream = physical_plan
+            .get_output_with_memory_limit(variables, registry, threads, max_memory)
+            .map_err(creation_error)?;
+        let stdout = std::io::stdout();
+        let writer = std::io::BufWriter::new(stdout.lock());
+        return write_json_stream_threaded(
+            writer,
+            stream,
+            matches!(output_mode, OutputMode::Json),
+            query_str,
+            execution::types::resolve_threads(threads),
+        );
+    }
+    if matches!(output_mode, OutputMode::Csv) {
+        let stream = physical_plan
+            .get_output_with_memory_limit(variables, registry, threads, max_memory)
+            .map_err(creation_error)?;
+        let stdout = std::io::stdout();
+        return write_csv_stream(
+            stdout.lock(),
+            stream,
+            query_str,
+            execution::types::resolve_threads(threads),
+        );
+    }
+    let mut stream = physical_plan
+        .get_with_memory_limit(variables, registry, threads, max_memory)
+        .map_err(creation_error)?;
+
+    match output_mode {
+        OutputMode::Table => {
+            let mut table = Table::new();
+
+            while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
+                table.add_row(Row::new(record.to_row()));
+            }
+            let stdout = std::io::stdout();
+            let mut writer = stdout.lock();
+            table.print(&mut writer)?;
+            writer.flush()?;
+        }
+        OutputMode::Csv | OutputMode::Json | OutputMode::Ndjson => {
+            unreachable!("CSV and JSON output were handled above")
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn run_to_vec(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    threads: usize,
+) -> AppResult<Vec<Vec<(String, common::types::Value)>>> {
+    let q = parse_query_input(query_str)?;
+
+    let registry = Arc::new(functions::register_all()?);
+    let node = plan_query(query_str, q, data_sources, registry.clone())?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+
+    let mut stream = physical_plan.get(variables, registry, threads)?;
+    let mut results = Vec::new();
+
+    while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
+        results.push(record.to_tuples());
+    }
+
+    Ok(results)
+}
+
+#[cfg(feature = "bench-internals")]
+pub fn run_to_records(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    threads: usize,
+) -> AppResult<Vec<Vec<(String, common::types::Value)>>> {
+    let q = parse_query_input(query_str)?;
+
+    let registry = Arc::new(functions::register_all()?);
+    let node = plan_query(query_str, q, data_sources, registry.clone())?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+
+    let mut stream = physical_plan.get(variables, registry, threads)?;
+    let mut results = Vec::new();
+
+    while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
+        results.push(record.to_tuples());
+    }
+
+    Ok(results)
+}
+
+#[cfg(feature = "bench-internals")]
+pub fn run_to_records_with_registry(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    registry: Arc<functions::FunctionRegistry>,
+    threads: usize,
+) -> AppResult<Vec<Vec<(String, common::types::Value)>>> {
+    let q = parse_query_input(query_str)?;
+
+    let node = plan_query(query_str, q, data_sources, registry.clone())?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+
+    let mut stream = physical_plan.get(variables, registry, threads)?;
+    let mut results = Vec::new();
+
+    while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
+        results.push(record.into_tuples());
+    }
+
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests;
