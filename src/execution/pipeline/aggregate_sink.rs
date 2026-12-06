@@ -341,6 +341,7 @@ impl MorselAggregateStream {
                 let (rx, framer) = spawn_chunked_feeder(
                     chunked_source.clone(),
                     chunk_bytes,
+                    crate::execution::pipeline::chunked::max_chunk_bytes(chunk_bytes, &self.memory),
                     chan_cap,
                     self.memory.clone(),
                     shared.cancelled_atomic.clone(),
@@ -443,6 +444,9 @@ impl MorselAggregateStream {
         type SpilledCollector = (Vec<Vec<(SpillSegment, u64)>>, u64);
         let mut merged: Option<PartialAggregateState> = None;
         let mut states: Vec<PartialAggregateState> = Vec::new();
+        // Chunk states after `merged`, kept unmerged for the partitioned parallel merge once
+        // the keys turn out to be mostly new in every chunk ([`HighCardinalityTail`]).
+        let mut tail = HighCardinalityTail::new(budget.is_none() && workers > 1);
         let mut spilled_collector: Option<SpilledCollector> = None;
         let mut consumer_error: Option<StreamError> = None;
         let mut float_sum = false;
@@ -569,7 +573,7 @@ impl MorselAggregateStream {
                                 consumer_error = Some(err);
                                 break;
                             }
-                        } else if let Err(err) = acc.merge(*state) {
+                        } else if let Err(err) = tail.take(acc, *state) {
                             consumer_error = Some(err);
                             break;
                         }
@@ -613,6 +617,7 @@ impl MorselAggregateStream {
             if let Some(rows) = source.reopen_whole() {
                 states.clear();
                 merged = None;
+                tail.states.clear();
                 spilled_collector = None;
                 match BatchGroupByOperator::new(
                     wrap_chain(rows, &ops),
@@ -648,6 +653,7 @@ impl MorselAggregateStream {
         }
 
         states.extend(merged.take());
+        states.append(&mut tail.states);
         if states.is_empty() {
             states.push(
                 BatchGroupByOperator::new(
@@ -689,6 +695,94 @@ impl MorselAggregateStream {
     }
 }
 
+/// The chunk states of a stream source (`ChunkedStream`) arrive one after another, and the
+/// consumer merges each into the states before it, so that grouping keys that recur in many
+/// chunks are held once. When the keys are mostly new in a chunk (high cardinality), those
+/// serial merges are the whole cost and save no memory; the states that follow are then kept
+/// as they are and merged at the end by the partitioned parallel merge
+/// (`PartialAggregateState::finish_merged_with_top_n`), in chunk order, which gives the same
+/// groups, values and order. A sample of the held groups' hashes ([`RepeatProbe`]) tells which
+/// share of each new chunk's groups were held already; as soon as one chunk repeats more than
+/// half of its groups, the keys do recur, and the held states are merged serially again, so
+/// the tail never holds much more than one chunk of repeated groups.
+struct HighCardinalityTail {
+    /// Whether the tail may start (no memory budget, several workers).
+    enabled: bool,
+    /// Whether chunk states now go to the tail.
+    active: bool,
+    states: Vec<PartialAggregateState>,
+    probe: RepeatProbe,
+}
+
+/// A chunk state must hold at least this many groups for the tail to start.
+const TAIL_MIN_STATE_GROUPS: usize = 4096;
+
+impl HighCardinalityTail {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            active: false,
+            states: Vec::new(),
+            probe: RepeatProbe::default(),
+        }
+    }
+
+    /// Merge `state`, the next chunk's, into `merged`, or keep it in the tail.
+    fn take(&mut self, merged: &mut PartialAggregateState, state: PartialAggregateState) -> StreamResult<()> {
+        if self.active {
+            let repeated = self.probe.repeated_share(state.group_hashes());
+            self.states.push(state);
+            if repeated.is_some_and(|share| share > 0.5) {
+                for state in self.states.drain(..) {
+                    merged.merge(state)?;
+                }
+                self.active = false;
+                self.enabled = false;
+                self.probe = RepeatProbe::default();
+            }
+            return Ok(());
+        }
+        let incoming = state.len();
+        let before = merged.len();
+        merged.merge(state)?;
+        // A chunk whose groups were mostly new: the keys hardly recur.
+        if self.enabled && incoming >= TAIL_MIN_STATE_GROUPS && (merged.len() - before).saturating_mul(2) > incoming {
+            self.active = true;
+            self.probe.repeated_share(merged.group_hashes());
+        }
+        Ok(())
+    }
+}
+
+/// The exact set of a 1-in-64 sample of group key hashes (picked by hash bits, so a key is
+/// sampled in every chunk or in none): the share of a chunk's sampled groups already in the set
+/// estimates the share of its groups seen in earlier chunks.
+#[derive(Default)]
+struct RepeatProbe {
+    seen: hashbrown::HashSet<u64>,
+}
+
+impl RepeatProbe {
+    const SAMPLE_BITS: u32 = 6;
+    /// Fewer sampled groups than this make no estimate.
+    const MIN_SAMPLE: usize = 32;
+
+    /// Record `hashes` and return the share of the sampled ones that were recorded before.
+    fn repeated_share(&mut self, hashes: &[u64]) -> Option<f64> {
+        let mask = (1u64 << Self::SAMPLE_BITS) - 1;
+        let (mut sampled, mut repeated) = (0usize, 0usize);
+        for &hash in hashes {
+            if (hash >> 40) & mask == 0 {
+                sampled += 1;
+                if !self.seen.insert(hash) {
+                    repeated += 1;
+                }
+            }
+        }
+        (sampled >= Self::MIN_SAMPLE).then(|| repeated as f64 / sampled as f64)
+    }
+}
+
 impl BatchStream for MorselAggregateStream {
     fn describe(&self) -> String {
         self.plan.clone()
@@ -723,4 +817,30 @@ impl BatchStream for MorselAggregateStream {
     }
 
     fn close(&self) {}
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::RepeatProbe;
+
+    fn mix(mut x: u64) -> u64 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    }
+
+    #[test]
+    fn the_probe_tells_new_chunks_from_repeated_ones() {
+        let mut probe = RepeatProbe::default();
+        let chunk = |range: std::ops::Range<u64>| range.map(mix).collect::<Vec<_>>();
+        probe.repeated_share(&chunk(0..20_000));
+        let fresh = probe.repeated_share(&chunk(20_000..40_000)).unwrap();
+        assert!(fresh < 0.05, "{fresh}");
+        let again = probe.repeated_share(&chunk(5_000..25_000)).unwrap();
+        assert!(again > 0.9, "{again}");
+        // Too few sampled groups to judge.
+        assert_eq!(RepeatProbe::default().repeated_share(&chunk(0..100)), None);
+    }
 }

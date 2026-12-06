@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds; `explain --analyze`; parallel `COUNT(DISTINCT)`, `PERCENTILE_DISC` and `APPROX_COUNT_DISTINCT` (2026-12-06)
+## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds; `explain --analyze`; parallel `COUNT(DISTINCT)`, `PERCENTILE_DISC` and `APPROX_COUNT_DISTINCT`; faster CSV/compressed aggregation and top-N (2026-12-06)
 
 ### Fixed
 
@@ -23,6 +23,8 @@
 - **`PERCENTILE_DISC` aggregates in parallel and selects its rank in linear time (`src/execution/batch_groupby/mod.rs`, `src/execution/types/accumulator.rs`)**: worker states hold their chunk's values in input order and concatenate in task order, the sequential list, so the aggregate joins the parallel path; finalization selects the rank under (value, input position) instead of sorting every value, which returns the same element (`1` or `1.0` included). 1 GB: ungrouped p95 419 → 143 ms (DuckDB: 127 ms), grouped by status 390 → 151 ms (132 ms), one thread 896 → 623 ms (734 ms). Answers identical.
 
 - **`APPROX_COUNT_DISTINCT` aggregates in parallel**: its HyperLogLog sketches (`pdatastructs`, dense registers, a fixed-key hasher) merge register by register, which gives the registers of one sketch over every value, so the estimate equals the one-thread estimate. It still cannot spill, so a high-cardinality grouping under `--max-memory` stops with the budget error as before. 1 GB, grouped by status over 4.68M `request_id`: 269 → 118 ms (DuckDB 2.0.1: 125 ms).
+
+- **Compressed and CSV inputs: larger chunks for stateful pipelines, and a parallel merge for high-cardinality grouping (`src/execution/pipeline/chunked.rs`, `aggregate_sink.rs`)**: a `ChunkedStream` source (single `.gz`/`.zst` files of every format, plain CSV/TSV) cut 512 KiB chunks for aggregation, DISTINCT and top-N, and each chunk cost a partial state or a heap of top-N candidates built as row records (about 1,100 heaps of 1,000 records for a top-1000 over the 563 MB CSV, 4.1 s of CPU). Without a memory budget the chunks now double every 8 chunks up to 2 MiB (`ramped_chunk_bytes`; sizes depend on the chunk index only, so results are the same at every `--threads`; float `SUM`/`AVG` of these inputs change in their last bits because the chunks end elsewhere). And when a chunk's grouping keys turn out mostly new, the following chunk states are kept and merged at the end by the partitioned parallel merge instead of one by one on the consumer thread; a 1-in-64 sample of the held key hashes notices as soon as a chunk repeats more than half of its keys and goes back to merging one by one. 1 GB as CSV (563 MB), default threads: `ORDER BY bytes DESC LIMIT 1000` 383 → 222 ms (DuckDB 2.0.1: 128 ms), `GROUP BY request_id` top-5 320 → 151 ms (170 ms); `.zst` JSONL top-1000 128 → 103 ms; low-cardinality groupings unchanged. Trade-off: keys that are all new for a long stretch and then recur (the 1 GB CSV concatenated 4 times) take 1.49 → 1.83 s and 596 MB → 1.28 GB peak, because the first stretch's chunk states are held before the merge resumes.
 
 ### Verification
 

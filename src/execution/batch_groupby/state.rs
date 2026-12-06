@@ -169,6 +169,11 @@ impl PartialAggregateState {
         self.hashes.len()
     }
 
+    /// Each group's key hash, in group order.
+    pub(crate) fn group_hashes(&self) -> &[u64] {
+        &self.hashes
+    }
+
     pub(crate) fn reservation_bytes(&self) -> usize {
         self.reservation.bytes()
     }

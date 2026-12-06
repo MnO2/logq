@@ -313,6 +313,7 @@ impl MorselStreamingStream {
                 let (rx, framer_handle) = spawn_chunked_feeder(
                     chunked_source.clone(),
                     chunk_bytes,
+                    crate::execution::pipeline::chunked::max_chunk_bytes(chunk_bytes, &pending.memory),
                     chan_cap,
                     pending.memory.clone(),
                     self.shared.cancelled_atomic.clone(),

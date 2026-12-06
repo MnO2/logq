@@ -210,6 +210,34 @@ impl BufRead for ChunkReader {
 }
 
 /// Choose target chunk byte size and channel depth based on mode and `--max-memory`.
+/// Largest chunk for aggregation, DISTINCT and top-N without a memory budget
+/// ([`ramped_chunk_bytes`]).
+pub(crate) const CHUNKED_AGGREGATE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Chunks of one size grow by doubling every this many chunks.
+const CHUNK_RAMP_STEP: usize = 8;
+
+/// The largest chunk the framer may cut for a pipeline whose first chunks are `chunk_bytes`:
+/// stateful sinks (aggregation, DISTINCT, top-N) without a memory budget let chunks grow, since
+/// every chunk costs them a partial state or a heap of candidates; streaming pipelines and
+/// budgeted runs keep the size they start with.
+pub(crate) fn max_chunk_bytes(chunk_bytes: usize, memory: &MemoryTracker) -> usize {
+    if memory.limit().is_none() && chunk_bytes == CHUNKED_AGGREGATE_BYTES {
+        CHUNKED_AGGREGATE_MAX_BYTES
+    } else {
+        chunk_bytes
+    }
+}
+
+/// The target size of chunk `index`: `first`, doubling every [`CHUNK_RAMP_STEP`] chunks up to
+/// `max`. Small inputs still split into many chunks; large ones into fewer, larger ones. The
+/// sizes depend on the chunk index only, never on the thread count, so where the chunks of an
+/// input end — and so the order in which float sums add up — is the same at every `--threads`.
+pub(crate) fn ramped_chunk_bytes(first: usize, max: usize, index: usize) -> usize {
+    let doublings = (index / CHUNK_RAMP_STEP).min(usize::BITS as usize - 1) as u32;
+    first.saturating_mul(1usize << doublings.min(20)).min(max.max(first))
+}
+
 pub(crate) fn chunk_params(base_bytes: usize, workers: usize, memory: &MemoryTracker) -> (usize, usize) {
     match memory.limit() {
         None => (base_bytes, (workers.saturating_mul(2)).max(2)),
@@ -422,6 +450,7 @@ impl Drop for EofGuard {
 pub(crate) fn spawn_chunked_feeder(
     source: ChunkedStreamSource,
     target_chunk_bytes: usize,
+    max_chunk_bytes: usize,
     channel_capacity: usize,
     memory: MemoryTracker,
     cancelled: Arc<AtomicBool>,
@@ -465,9 +494,10 @@ pub(crate) fn spawn_chunked_feeder(
                     if cancelled.load(AtomicOrdering::Relaxed) {
                         break;
                     }
+                    let target = ramped_chunk_bytes(target_chunk_bytes, max_chunk_bytes, guard.produced);
                     let next = match csv_delim {
-                        Some(delim) => read_csv_chunk(&mut reader, delim, target_chunk_bytes, &memory, &cancelled),
-                        None => read_line_chunk(&mut reader, target_chunk_bytes, &memory, &cancelled),
+                        Some(delim) => read_csv_chunk(&mut reader, delim, target, &memory, &cancelled),
+                        None => read_line_chunk(&mut reader, target, &memory, &cancelled),
                     };
                     match next {
                         Ok(Some((data, reservation, terminal_read_error))) => {
@@ -648,5 +678,35 @@ mod tests {
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 2);
         assert!(scan.next_batch().is_err());
+    }
+}
+
+#[cfg(test)]
+mod ramp_tests {
+    use super::*;
+
+    #[test]
+    fn chunks_double_every_ramp_step_up_to_the_maximum() {
+        let first = CHUNKED_AGGREGATE_BYTES;
+        let sizes: Vec<usize> = (0..40)
+            .map(|index| ramped_chunk_bytes(first, CHUNKED_AGGREGATE_MAX_BYTES, index))
+            .collect();
+        assert!(sizes[..8].iter().all(|&size| size == first));
+        assert!(sizes[8..16].iter().all(|&size| size == 2 * first));
+        assert_eq!(sizes[24], CHUNKED_AGGREGATE_MAX_BYTES);
+        assert_eq!(sizes[39], CHUNKED_AGGREGATE_MAX_BYTES);
+        // Streaming and budgeted pipelines keep one size.
+        assert!((0..100).all(|index| ramped_chunk_bytes(1000, 1000, index) == 1000));
+        assert_eq!(
+            ramped_chunk_bytes(first, CHUNKED_AGGREGATE_MAX_BYTES, usize::MAX),
+            CHUNKED_AGGREGATE_MAX_BYTES
+        );
+        let unbudgeted = MemoryTracker::new(None);
+        assert_eq!(max_chunk_bytes(first, &unbudgeted), CHUNKED_AGGREGATE_MAX_BYTES);
+        assert_eq!(
+            max_chunk_bytes(CHUNKED_STREAMING_BYTES, &unbudgeted),
+            CHUNKED_STREAMING_BYTES
+        );
+        assert_eq!(max_chunk_bytes(first, &MemoryTracker::new(Some(64 << 20))), first);
     }
 }

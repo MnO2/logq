@@ -403,6 +403,15 @@ scan operator:
   thread that stores and chains them (the one sequential step); the join is then a
   `PipelineSource::BucketJoin`, whose morsels are ranges of left rows, and the same
   workers emit it and run the stages above it.
+- **Chunk sizes and high-cardinality merging of a `ChunkedStream`**: streaming pipelines cut
+  256 KiB chunks; aggregation, DISTINCT and top-N start at 512 KiB and, without a memory budget,
+  double every 8 chunks up to 2 MiB (`ramped_chunk_bytes`), since every chunk costs them a
+  partial state or a heap of candidates. The sizes depend on the chunk index only, so the chunk
+  boundaries — and the order of float additions — are the same at every thread count. The
+  consumer merges each chunk's partial state into the states before it; once a chunk's keys are
+  mostly new, the following states are held unmerged and merged at the end by the partitioned
+  parallel merge, until a 1-in-64 sample of the held key hashes (`RepeatProbe`) shows a chunk
+  repeating more than half of its keys, which returns to merging one by one.
 - **`MorselAggregateStream`** (`aggregate_sink.rs`): schedules one contiguous file range
   per worker (or lazy per-file shards, or `ChunkedStream` segments), runs the
   worker operator chain directly into worker-local `PartialAggregateState`s, and
