@@ -375,7 +375,8 @@ impl C {
                 } else {
                     level::RELATIONAL
                 };
-                let text = format!("{} {op} {}", a.sql_at(rng, strength), b.sql_at(rng, strength + 1));
+                let printed = if *op == "!=" && rng.chance(50) { "<>" } else { *op };
+                let text = format!("{} {printed} {}", a.sql_at(rng, strength), b.sql_at(rng, strength + 1));
                 (text, strength)
             }
             C::IsNull(e, neg) => (format!("{} is {}null", e.sql_at(rng, p), not(*neg)), p),
@@ -689,6 +690,10 @@ impl Gen<'_> {
         self.rng.chance(35).then(|| self.rng.below(5))
     }
 
+    fn offset(&mut self) -> Option<usize> {
+        self.rng.chance(30).then(|| self.rng.below(5))
+    }
+
     fn query(&mut self) -> Query {
         if self.rng.chance(55) {
             self.scan_query()
@@ -707,12 +712,12 @@ impl Gen<'_> {
         // row in that order (the model's `dedup`), so results are compared exactly. DISTINCT
         // gets a LIMIT only under an ORDER BY over every output column: the model reads the
         // whole input for DISTINCT, whereas logq stops reading once LIMIT is satisfied.
-        let (order, limit) = if distinct {
+        let (order, limit, offset) = if distinct {
             if self.rng.chance(60) {
                 let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
-                (order, self.limit())
+                (order, self.limit(), self.offset())
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, self.offset())
             }
         } else {
             let mut order = Vec::new();
@@ -723,9 +728,9 @@ impl Gen<'_> {
                     }
                 }
             }
-            (order, self.limit())
+            (order, self.limit(), self.offset())
         };
-        self.scan_sql(distinct, &columns, &filter, &order, limit)
+        self.scan_sql(distinct, &columns, &filter, &order, limit, offset)
     }
 
     /// `SELECT DISTINCT` over mostly plain columns, the shape whose parallel pipeline groups
@@ -742,13 +747,13 @@ impl Gen<'_> {
             })
             .collect();
         let filter = self.rng.chance(50).then(|| self.cond(1));
-        let (order, limit) = if self.rng.chance(30) {
+        let (order, limit, offset) = if self.rng.chance(30) {
             let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
-            (order, self.limit())
+            (order, self.limit(), self.offset())
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, self.offset())
         };
-        self.scan_sql(true, &columns, &filter, &order, limit)
+        self.scan_sql(true, &columns, &filter, &order, limit, offset)
     }
 
     fn scan_sql(
@@ -758,6 +763,7 @@ impl Gen<'_> {
         filter: &Option<C>,
         order: &[(String, bool)],
         limit: Option<usize>,
+        offset: Option<usize>,
     ) -> Query {
         let rng = &mut *self.rng;
         let mut sql = String::from("select ");
@@ -770,15 +776,16 @@ impl Gen<'_> {
         if let Some(c) = filter {
             write!(sql, " where {}", c.sql(rng)).unwrap();
         }
-        push_order_limit(&mut sql, order, limit);
+        push_order_limit(&mut sql, rng, order, limit, offset);
         let proj: Vec<_> = columns.iter().map(|(c, e)| format!("({c} {})", e.model())).collect();
         let model = format!(
-            "(scan {} (proj {}) {} {} {})",
+            "(scan {} (proj {}) {} {} {} {})",
             u8::from(distinct),
             proj.join(" "),
             where_model(filter),
             order_model(order),
-            limit_model(limit)
+            limit_model(limit),
+            offset_model(offset)
         );
         Query {
             sql,
@@ -787,11 +794,9 @@ impl Gen<'_> {
         }
     }
 
-    /// `ORDER BY … LIMIT k` over duplicate-heavy keys: the shape whose parallel pipeline keeps
-    /// a bounded top-N heap per scan task and merges at most `k` candidates per task on the
-    /// consumer. The order keys are a nonempty prefix of the output columns, so ties are
-    /// common and must be broken by input order exactly (`topN_merge`); `k` includes `0` and
-    /// values above the table size.
+    /// `ORDER BY … LIMIT k [OFFSET m]` over duplicate-heavy keys: the shape whose parallel
+    /// pipeline keeps a bounded top-N heap per scan task (`m + k`) and merges at most `m + k`
+    /// candidates per task on the consumer (`topN_merge` / `topN_offset_eq`).
     fn topn_query(&mut self) -> Query {
         if self.rng.chance(30) {
             return self.aggregate_topn_query();
@@ -814,14 +819,13 @@ impl Gen<'_> {
             .map(|(c, _)| (c.clone(), self.rng.chance(50)))
             .collect();
         let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 4, 5, 7, 50]));
-        self.scan_sql(false, &columns, &filter, &order, limit)
+        let offset = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 2, 3, 5, 50]));
+        self.scan_sql(false, &columns, &filter, &order, limit, offset)
     }
 
-    /// GROUP BY whose output is ordered by an aggregate with a LIMIT: the parallel pipeline
-    /// prunes each merged output batch to its top `k` before the consumer's heap. The order
-    /// keys are a nonempty prefix of the output columns — aggregates first, so the leading
-    /// key has heavy ties — and every pipeline must break ties at the LIMIT cut by
-    /// first-occurrence group order, the model's emission order.
+    /// GROUP BY whose output is ordered by an aggregate with a LIMIT (and optional OFFSET): the
+    /// parallel pipeline prunes each merged output batch to its top `m + k` before the consumer's
+    /// heap (`topN_offset_eq`).
     fn aggregate_topn_query(&mut self) -> Query {
         let keys: Vec<&'static str> = if self.rng.chance(50) { vec!["k"] } else { vec!["k", "b"] };
         let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(2))
@@ -845,6 +849,7 @@ impl Gen<'_> {
             .map(|c| (c.clone(), self.rng.chance(50)))
             .collect();
         let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 5, 50]));
+        let offset = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 2, 3, 50]));
         let rng = &mut *self.rng;
         let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
         for (name, agg) in &aggs {
@@ -859,7 +864,7 @@ impl Gen<'_> {
             write!(sql, " where {}", c.sql(rng)).unwrap();
         }
         write!(sql, " group by {}", keys.join(", ")).unwrap();
-        push_order_limit(&mut sql, &order, limit);
+        push_order_limit(&mut sql, rng, &order, limit, offset);
         let aggs_model: Vec<_> = aggs
             .iter()
             .map(|(name, agg)| match &agg.arg {
@@ -868,12 +873,13 @@ impl Gen<'_> {
             })
             .collect();
         let model = format!(
-            "(agg (keys {}) (aggs {}) {} {} {})",
+            "(agg (keys {}) (aggs {}) {} {} {} {})",
             keys.join(" "),
             aggs_model.join(" "),
             where_model(&filter),
             order_model(&order),
-            limit_model(limit)
+            limit_model(limit),
+            offset_model(offset)
         );
         Query {
             sql,
@@ -888,7 +894,12 @@ impl Gen<'_> {
             1 | 2 => vec!["k"],
             _ => vec!["k", "b"],
         };
-        let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(4))
+        let agg_count = if !keys.is_empty() && self.rng.chance(15) {
+            0
+        } else {
+            1 + self.rng.below(4)
+        };
+        let aggs: Vec<(String, Agg)> = (0..agg_count)
             .map(|i| {
                 let func = self
                     .rng
@@ -903,13 +914,13 @@ impl Gen<'_> {
         let filter = self.where_clause();
         let mut columns: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
         columns.extend(aggs.iter().map(|(name, _)| name.clone()));
-        let (order, limit, compare) = if keys.is_empty() {
-            (Vec::new(), None, Compare::Exact)
+        let (order, limit, offset, compare) = if keys.is_empty() {
+            (Vec::new(), None, None, Compare::Exact)
         } else if self.rng.chance(50) {
             let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
-            (order, self.limit(), Compare::Exact)
+            (order, self.limit(), self.offset(), Compare::Exact)
         } else {
-            (Vec::new(), None, Compare::Multiset)
+            (Vec::new(), None, None, Compare::Multiset)
         };
         let rng = &mut *self.rng;
         let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
@@ -927,7 +938,7 @@ impl Gen<'_> {
         if !keys.is_empty() {
             write!(sql, " group by {}", keys.join(", ")).unwrap();
         }
-        push_order_limit(&mut sql, &order, limit);
+        push_order_limit(&mut sql, rng, &order, limit, offset);
         let aggs_model: Vec<_> = aggs
             .iter()
             .map(|(name, agg)| match &agg.arg {
@@ -936,27 +947,51 @@ impl Gen<'_> {
             })
             .collect();
         let model = format!(
-            "(agg (keys {}) (aggs {}) {} {} {})",
+            "(agg (keys {}) (aggs {}) {} {} {} {})",
             keys.join(" "),
             aggs_model.join(" "),
             where_model(&filter),
             order_model(&order),
-            limit_model(limit)
+            limit_model(limit),
+            offset_model(offset)
         );
         Query { sql, model, compare }
     }
 }
 
-fn push_order_limit(sql: &mut String, order: &[(String, bool)], limit: Option<usize>) {
+fn push_order_limit(
+    sql: &mut String,
+    rng: &mut Rng,
+    order: &[(String, bool)],
+    limit: Option<usize>,
+    offset: Option<usize>,
+) {
     if !order.is_empty() {
         let items: Vec<_> = order
             .iter()
-            .map(|(c, desc)| format!("{c} {}", if *desc { "desc" } else { "asc" }))
+            .map(|(c, desc)| {
+                if *desc {
+                    format!("{c} desc")
+                } else if rng.chance(50) {
+                    c.clone()
+                } else {
+                    format!("{c} asc")
+                }
+            })
             .collect();
         write!(sql, " order by {}", items.join(", ")).unwrap();
     }
-    if let Some(n) = limit {
-        write!(sql, " limit {n}").unwrap();
+    match (limit, offset) {
+        (Some(n), Some(m)) => {
+            if rng.chance(50) {
+                write!(sql, " limit {n} offset {m}").unwrap();
+            } else {
+                write!(sql, " offset {m} limit {n}").unwrap();
+            }
+        }
+        (Some(n), None) => write!(sql, " limit {n}").unwrap(),
+        (None, Some(m)) => write!(sql, " offset {m}").unwrap(),
+        (None, None) => {}
     }
 }
 
@@ -979,6 +1014,13 @@ fn limit_model(limit: Option<usize>) -> String {
     match limit {
         Some(n) => format!("(limit {n})"),
         None => "(limit)".into(),
+    }
+}
+
+fn offset_model(offset: Option<usize>) -> String {
+    match offset {
+        Some(n) => format!("(offset {n})"),
+        None => "(offset)".into(),
     }
 }
 
@@ -1586,6 +1628,11 @@ impl Gen<'_> {
             } else {
                 None
             };
+            let offset: Option<usize> = if self.rng.chance(30) {
+                Some(self.rng.pick(&[0usize, 1, 2, 4, 20]))
+            } else {
+                None
+            };
             let rng = &mut *self.rng;
             let items: Vec<String> = proj.iter().map(|(n, e)| format!("{} as {n}", e.sql(rng))).collect();
             let mut sql = format!(
@@ -1596,15 +1643,16 @@ impl Gen<'_> {
             if let Some(w) = &post_where {
                 write!(sql, " where {}", w.sql(rng)).unwrap();
             }
-            push_order_limit(&mut sql, &order, limit);
+            push_order_limit(&mut sql, rng, &order, limit, offset);
             let proj_model: Vec<String> = proj.iter().map(|(n, e)| format!("({n} {})", e.model())).collect();
             let body_model = format!(
-                "(scan {} (proj {}) {} {} {})",
+                "(scan {} (proj {}) {} {} {} {})",
                 u8::from(distinct),
                 proj_model.join(" "),
                 where_model(&post_where),
                 order_model(&order),
-                limit_model(limit)
+                limit_model(limit),
+                offset_model(offset)
             );
             let model = format!("(join {model_kind} a b (keys {keys_model}) {res_model} {body_model})");
             Query {
@@ -1630,7 +1678,7 @@ impl Gen<'_> {
                 .collect();
             let mut out_cols: Vec<String> = aggs.iter().map(|(n, _)| n.clone()).collect();
             out_cols.extend(group_keys.iter().map(|(_, alias)| (*alias).to_string()));
-            let (order, limit, compare) = if self.rng.chance(60) {
+            let (order, limit, offset, compare) = if self.rng.chance(60) {
                 let n = 1 + self.rng.below(out_cols.len());
                 let order: Vec<_> = out_cols
                     .iter()
@@ -1638,9 +1686,10 @@ impl Gen<'_> {
                     .map(|c| (c.clone(), self.rng.chance(50)))
                     .collect();
                 let limit = self.rng.chance(55).then(|| self.rng.pick(&[0usize, 1, 2, 4, 20]));
-                (order, limit, Compare::Exact)
+                let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2, 10]));
+                (order, limit, offset, Compare::Exact)
             } else {
-                (Vec::new(), None, Compare::Multiset)
+                (Vec::new(), None, None, Compare::Multiset)
             };
             let rng = &mut *self.rng;
             let mut items: Vec<String> = group_keys.iter().map(|(k, _)| (*k).to_string()).collect();
@@ -1657,7 +1706,7 @@ impl Gen<'_> {
                 write!(sql, " where {}", w.sql(rng)).unwrap();
             }
             write!(sql, " group by {}", gk_sql.join(", ")).unwrap();
-            push_order_limit(&mut sql, &order, limit);
+            push_order_limit(&mut sql, rng, &order, limit, offset);
             let aggs_model: Vec<String> = aggs
                 .iter()
                 .map(|(name, agg)| match &agg.arg {
@@ -1666,12 +1715,13 @@ impl Gen<'_> {
                 })
                 .collect();
             let body_model = format!(
-                "(agg (keys {}) (aggs {}) {} {} {})",
+                "(agg (keys {}) (aggs {}) {} {} {} {})",
                 gk_sql.join(" "),
                 aggs_model.join(" "),
                 where_model(&post_where),
                 order_model(&order),
-                limit_model(limit)
+                limit_model(limit),
+                offset_model(offset)
             );
             let model = format!("(join {model_kind} a b (keys {keys_model}) {res_model} {body_model})");
             Query { sql, model, compare }
@@ -1709,12 +1759,13 @@ impl Gen<'_> {
                 })
                 .collect();
             let filter = g.rng.chance(40).then(|| g.cond(1));
-            let (order, limit) = if allow_order_limit && g.rng.chance(30) {
+            let (order, limit, offset) = if allow_order_limit && g.rng.chance(30) {
                 let order = vec![("c0".to_string(), g.rng.chance(50))];
                 let limit = g.rng.chance(60).then(|| g.rng.pick(&[0usize, 1, 3, 10]));
-                (order, limit)
+                let offset = g.rng.chance(30).then(|| g.rng.pick(&[0usize, 1, 2]));
+                (order, limit, offset)
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, None)
             };
             let rng = &mut *g.rng;
             let items: Vec<String> = proj.iter().map(|(n, e)| format!("{} as {n}", e.sql(rng))).collect();
@@ -1726,15 +1777,16 @@ impl Gen<'_> {
             if let Some(w) = &filter {
                 write!(sql, " where {}", w.sql(rng)).unwrap();
             }
-            push_order_limit(&mut sql, &order, limit);
+            push_order_limit(&mut sql, rng, &order, limit, offset);
             let proj_model: Vec<String> = proj.iter().map(|(n, e)| format!("({n} {})", e.model())).collect();
             let model = format!(
-                "(scan {} (proj {}) {} {} {})",
+                "(scan {} (proj {}) {} {} {} {})",
                 u8::from(distinct),
                 proj_model.join(" "),
                 where_model(&filter),
                 order_model(&order),
-                limit_model(limit)
+                limit_model(limit),
+                offset_model(offset)
             );
             (sql, model)
         };

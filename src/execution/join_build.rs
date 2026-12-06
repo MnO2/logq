@@ -156,6 +156,7 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
             | Node::Map(_, source)
             | Node::GroupBy(_, _, source)
             | Node::Limit(_, source)
+            | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::Distinct(source) => walk(source, batch, lines),
             Node::CrossJoin(left, right)

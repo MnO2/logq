@@ -12,14 +12,14 @@ pub(crate) struct BatchLimitOperator {
 }
 
 impl BatchLimitOperator {
-    pub fn new(child: Box<dyn BatchStream>, limit: u32) -> Self {
+    pub fn new(child: Box<dyn BatchStream>, limit: usize) -> Self {
         let schema = BatchSchema {
             names: child.schema().names.clone(),
             types: child.schema().types.clone(),
         };
         Self {
             child,
-            remaining: limit as usize,
+            remaining: limit,
             schema,
         }
     }
@@ -57,6 +57,72 @@ impl BatchStream for BatchLimitOperator {
                 }
             }
             None => Ok(None),
+        }
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        self.child.scopes()
+    }
+
+    fn close(&self) {
+        self.child.close();
+    }
+}
+
+/// Batch OFFSET: drops the first `remaining` active rows across incoming batches while
+/// propagating errors encountered while skipping.
+pub(crate) struct BatchOffsetOperator {
+    child: Box<dyn BatchStream>,
+    remaining: usize,
+    schema: BatchSchema,
+}
+
+impl BatchOffsetOperator {
+    pub fn new(child: Box<dyn BatchStream>, offset: u32) -> Self {
+        let schema = BatchSchema {
+            names: child.schema().names.clone(),
+            types: child.schema().types.clone(),
+        };
+        Self {
+            child,
+            remaining: offset as usize,
+            schema,
+        }
+    }
+}
+
+impl BatchStream for BatchOffsetOperator {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        loop {
+            let Some(mut batch) = self.child.next_batch()? else {
+                return Ok(None);
+            };
+            if self.remaining == 0 {
+                return Ok(Some(batch));
+            }
+            let active = batch.selection.count_active(batch.len);
+            if active <= self.remaining {
+                self.remaining -= active;
+                continue;
+            }
+            let mut skip = self.remaining;
+            let mut bm = batch.selection.to_bitmap(batch.len);
+            for row in 0..batch.len {
+                if bm.is_set(row) {
+                    bm.unset(row);
+                    skip -= 1;
+                    if skip == 0 {
+                        break;
+                    }
+                }
+            }
+            batch.selection = SelectionVector::Bitmap(bm);
+            self.remaining = 0;
+            return Ok(Some(batch));
         }
     }
 
@@ -223,5 +289,74 @@ mod tests {
         assert!(b.selection.is_active(0, b.len));
         assert!(b.selection.is_active(2, b.len));
         assert!(!b.selection.is_active(4, b.len));
+    }
+
+    #[test]
+    fn test_offset_drops_across_batches_and_preserves_selection() {
+        let mut sel1 = Bitmap::all_unset(4);
+        sel1.set(0);
+        sel1.set(2); // 2 active rows: 10, 30
+        let b1 = ColumnBatch {
+            columns: vec![TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![10, 20, 30, 40]),
+                null: Bitmap::all_set(4),
+                missing: Bitmap::all_set(4),
+            }],
+            names: vec!["x".to_string()],
+            selection: SelectionVector::Bitmap(sel1),
+            len: 4,
+        };
+        let mut sel2 = Bitmap::all_unset(4);
+        sel2.set(1);
+        sel2.set(2);
+        sel2.set(3); // 3 active rows: 60, 70, 80
+        let b2 = ColumnBatch {
+            columns: vec![TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![50, 60, 70, 80]),
+                null: Bitmap::all_set(4),
+                missing: Bitmap::all_set(4),
+            }],
+            names: vec!["x".to_string()],
+            selection: SelectionVector::Bitmap(sel2),
+            len: 4,
+        };
+
+        struct MultiBatch {
+            batches: Vec<ColumnBatch>,
+            schema: BatchSchema,
+        }
+        impl BatchStream for MultiBatch {
+            fn next_batch(&mut self) -> crate::execution::types::StreamResult<Option<ColumnBatch>> {
+                if !self.batches.is_empty() {
+                    Ok(Some(self.batches.remove(0)))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn schema(&self) -> &BatchSchema {
+                &self.schema
+            }
+            fn close(&self) {}
+        }
+
+        let schema = BatchSchema {
+            names: vec!["x".to_string()],
+            types: vec![ColumnType::Int64],
+        };
+        // Skip 3 active rows: both from b1 (10, 30) and the first active row from b2 (60).
+        let mut offset = BatchOffsetOperator::new(
+            Box::new(MultiBatch {
+                batches: vec![b1, b2],
+                schema,
+            }),
+            3,
+        );
+        let out = offset.next_batch().unwrap().unwrap();
+        assert_eq!(out.selection.count_active(out.len), 2);
+        assert!(!out.selection.is_active(0, out.len));
+        assert!(!out.selection.is_active(1, out.len));
+        assert!(out.selection.is_active(2, out.len));
+        assert!(out.selection.is_active(3, out.len));
+        assert!(offset.next_batch().unwrap().is_none());
     }
 }

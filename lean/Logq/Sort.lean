@@ -2344,6 +2344,29 @@ theorem lateFilterTopN (decode : α → β) {p : β → Bool} {q : α → Bool}
 
 end LateMaterialization
 
+/-! ## OFFSET with Top-N -/
+
+private theorem drop_take_add {α : Type u} :
+    ∀ (m k : Nat) (l : List α), (l.take (m + k)).drop m = (l.drop m).take k
+  | 0, k, l => by simp
+  | m + 1, k, [] => by simp
+  | m + 1, k, _ :: xs => by
+    simp only [Nat.succ_add, List.take_succ_cons, List.drop_succ_cons]
+    exact drop_take_add m k xs
+
+/-- `ORDER BY … LIMIT k OFFSET m` computed via a bounded top-`(m + k)` heap followed by dropping
+`m` rows equals sorting stably, dropping `m`, and taking `k` (keeping exact tie-break order). -/
+theorem topN_offset_eq {α : Type u} {cmp : α → α → Ordering} (h : Lawful cmp)
+    (offset k : Nat) (xs : List α) :
+    (topN cmp (offset + k) xs).drop offset = ((stableSort cmp xs).drop offset).take k := by
+  rw [topN_eq_take h]
+  exact drop_take_add offset k (stableSort cmp xs)
+
+/-- `ORDER BY … LIMIT 0 OFFSET m` returns no rows for any `m`. -/
+theorem topN_offset_zero {α : Type u} (cmp : α → α → Ordering) (offset : Nat) (xs : List α) :
+    ((stableSort cmp xs).drop offset).take 0 = [] := by
+  simp
+
 /-! ## Examples -/
 
 namespace Examples

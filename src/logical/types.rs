@@ -32,6 +32,7 @@ pub(crate) enum Node {
     Map(Vec<Named>, Box<Node>),
     GroupBy(Vec<ast::PathExpr>, Vec<NamedAggregate>, Box<Node>),
     Limit(u32, Box<Node>),
+    Offset(u32, Box<Node>),
     OrderBy(Vec<PathExpr>, Vec<Ordering>, Box<Node>),
     Distinct(Box<Node>),
     CrossJoin(Box<Node>, Box<Node>),
@@ -106,6 +107,13 @@ impl Node {
                 let (child, child_variables) = source.physical(physical_plan_creator)?;
                 let return_variables = common::merge(&variables, &child_variables);
                 let node = execution::Node::Limit(*row_count, child);
+                Ok((Box::new(node), return_variables))
+            }
+            Node::Offset(row_count, source) => {
+                let variables = common::empty_variables();
+                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let return_variables = common::merge(&variables, &child_variables);
+                let node = execution::Node::Offset(*row_count, child);
                 Ok((Box::new(node), return_variables))
             }
             Node::OrderBy(column_names, orderings, source) => {

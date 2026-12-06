@@ -32,6 +32,7 @@ pub(crate) fn desugar_statement(stmt: SelectStatement) -> SelectStatement {
         having_expr_opt: stmt.having_expr_opt.map(|h| WhereExpression::new(desugar_expr(h.expr))),
         order_by_expr_opt: stmt.order_by_expr_opt,
         limit_expr_opt: stmt.limit_expr_opt,
+        offset_expr_opt: stmt.offset_expr_opt,
     }
 }
 

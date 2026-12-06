@@ -5,7 +5,7 @@ use super::*;
 use crate::common::types::{DataSource, Variables};
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
 use crate::execution::batch_filter::BatchFilterOperator;
-use crate::execution::batch_limit::BatchLimitOperator;
+use crate::execution::batch_limit::{BatchLimitOperator, BatchOffsetOperator};
 use crate::execution::batch_project::{BatchExpressionOperator, BatchProjectOperator};
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::field_analysis::JsonProjection;
@@ -390,8 +390,25 @@ impl Node {
                 };
                 match source.try_get_batch_limited(variables, registry, required_fields, effective_limit, options) {
                     Some(Ok(batch_stream)) => {
-                        let limit = BatchLimitOperator::new(batch_stream, *count);
+                        let limit = BatchLimitOperator::new(batch_stream, *count as usize);
                         Some(Ok(Box::new(limit) as Box<dyn BatchStream>))
+                    }
+                    Some(Err(e)) => Some(Err(e)),
+                    None => None,
+                }
+            }
+            Node::Offset(offset, source) => {
+                // Propagate `offset + limit` down so `ORDER BY ... LIMIT k OFFSET m` can
+                // run bounded top-N of size `m + k` and drop the first `m` (`Sort.topN_offset_eq`).
+                let child_limit = row_limit.map(|k| k.saturating_add(*offset as usize));
+                match source.try_get_batch_limited(variables, registry, required_fields, child_limit, options) {
+                    Some(Ok(batch_stream)) => {
+                        if *offset == 0 {
+                            Some(Ok(batch_stream))
+                        } else {
+                            let op = BatchOffsetOperator::new(batch_stream, *offset);
+                            Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+                        }
                     }
                     Some(Err(e)) => Some(Err(e)),
                     None => None,
@@ -426,7 +443,7 @@ impl Node {
                             // requested active rows. Scan limits are hints and
                             // sequential scans can return a larger batch.
                             let batch_stream: Box<dyn BatchStream> = match row_limit {
-                                Some(limit) => Box::new(BatchLimitOperator::new(batch_stream, limit as u32)),
+                                Some(limit) => Box::new(BatchLimitOperator::new(batch_stream, limit)),
                                 None => batch_stream,
                             };
                             return Some(Ok(Box::new(

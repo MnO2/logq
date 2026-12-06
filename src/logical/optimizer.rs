@@ -295,6 +295,7 @@ pub(crate) fn push_filters_below_joins(node: Node) -> Node {
         Node::Map(named, child) => Node::Map(named, Box::new(push_filters_below_joins(*child))),
         Node::GroupBy(keys, aggs, child) => Node::GroupBy(keys, aggs, Box::new(push_filters_below_joins(*child))),
         Node::Limit(n, child) => Node::Limit(n, Box::new(push_filters_below_joins(*child))),
+        Node::Offset(n, child) => Node::Offset(n, Box::new(push_filters_below_joins(*child))),
         Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(push_filters_below_joins(*child))),
         Node::Distinct(child) => Node::Distinct(Box::new(push_filters_below_joins(*child))),
         Node::CrossJoin(l, r) => Node::CrossJoin(
@@ -373,6 +374,7 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
         Node::Filter(f, child) => Node::Filter(f, Box::new(dedup_groupby_map_projections(*child))),
         Node::Map(named, child) => Node::Map(named, Box::new(dedup_groupby_map_projections(*child))),
         Node::Limit(n, child) => Node::Limit(n, Box::new(dedup_groupby_map_projections(*child))),
+        Node::Offset(n, child) => Node::Offset(n, Box::new(dedup_groupby_map_projections(*child))),
         Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(dedup_groupby_map_projections(*child))),
         Node::Distinct(child) => Node::Distinct(Box::new(dedup_groupby_map_projections(*child))),
         Node::CrossJoin(l, r) => Node::CrossJoin(

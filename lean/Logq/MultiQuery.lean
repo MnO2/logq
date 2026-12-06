@@ -57,8 +57,8 @@ def lastSegment (s : String) : String :=
 
 /-- Output column names of a query running over joined rows. -/
 def joinBodyColumns : Query → List String
-  | .scan _ proj _ _ _ => proj.map (·.1)
-  | .agg keys aggs _ _ _ => keys.map lastSegment ++ aggs.map (·.1)
+  | .scan _ proj _ _ _ _ => proj.map (·.1)
+  | .agg keys aggs _ _ _ _ => keys.map lastSegment ++ aggs.map (·.1)
 
 /-- Demand-driven streaming scan (with optional streaming `DISTINCT`) over a row-by-row join
 probe (`Limit([Distinct](Map(Filter(HashJoin))))`), matching `HashJoinStream`, `DistinctStream`,
@@ -172,20 +172,21 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
     let probeOne : Row → Except EvalError (List Row) :=
       Join.probeRow probeKey merge nullPad resFn jt table
     match body with
-    | .scan distinct proj w order lim => do
+    | .scan distinct proj w order lim off => do
       let cols := proj.map Prod.fst
       if order.isEmpty then
-        let out ← scanJoinList probeOne distinct proj w lim [] probeRows
-        return ⟨cols, applyLimit lim out⟩
+        let budget := lim.map (fun k => off.getD 0 + k)
+        let out ← scanJoinList probeOne distinct proj w budget [] probeRows
+        return ⟨cols, applyOffsetLimit off lim out⟩
       else
         let out ← scanJoinList probeOne distinct proj w none [] probeRows
         let out := orderRows cols order out
-        return ⟨cols, applyLimit lim out⟩
-    | .agg keys aggs w order lim => do
+        return ⟨cols, applyOffsetLimit off lim out⟩
+    | .agg keys aggs w order lim off => do
       let cols := keys.map lastSegment ++ aggs.map Prod.fst
       let out ← aggJoinList probeOne keys aggs w probeRows
       let out := if order.isEmpty then out else orderRows cols order out
-      return ⟨cols, applyLimit lim out⟩
+      return ⟨cols, applyOffsetLimit off lim out⟩
 
 /-- Deduplicate named rows by `SetOp.namedRowKey`, preserving first-occurrence order. -/
 def dedupNamedRows (rows : List Row) : List Row :=
@@ -274,7 +275,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
       .ok ⟨joinBodyColumns body, []⟩
     else match body with
     | .scan .. => runJoin env kind leftTbl rightTbl equiKeys residual body
-    | .agg keys aggs w order lim =>
+    | .agg keys aggs w order lim off =>
       let (jt, probeChunks, buildRows, probeKey, buildKey, merge, nullPad) :
           Join.JoinType × List (List Row) × List Row × (Row → List Value) × (Row → List Value) ×
             (Row → Row → Row) × (Row → Row) :=
@@ -314,7 +315,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
         let cols := keys.map lastSegment ++ aggs.map Prod.fst
         let out ← aggJoinChunked probeOne keys aggs w probeChunks
         let out := if order.isEmpty then out else orderRows cols order out
-        return ⟨cols, applyLimit lim out⟩
+        return ⟨cols, applyOffsetLimit off lim out⟩
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
 
 /-- Run any single-table or multi-table query over `env`. -/

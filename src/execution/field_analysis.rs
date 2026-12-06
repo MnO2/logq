@@ -276,7 +276,7 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
             collect_aggregate_fields(aggregates, out);
             collect_node_fields(source, out);
         }
-        Node::Limit(_, source) | Node::Distinct(source) => {
+        Node::Limit(_, source) | Node::Offset(_, source) | Node::Distinct(source) => {
             collect_node_fields(source, out);
         }
         Node::OrderBy(columns, _, source) => {
@@ -377,9 +377,11 @@ pub(crate) fn extract_required_json_fields(node: &Node) -> Option<JsonProjection
     fn has_output_projection(node: &Node) -> bool {
         match node {
             Node::Map(..) | Node::GroupBy(..) => true,
-            Node::Filter(source, _) | Node::Limit(_, source) | Node::OrderBy(_, _, source) | Node::Distinct(source) => {
-                has_output_projection(source)
-            }
+            Node::Filter(source, _)
+            | Node::Limit(_, source)
+            | Node::Offset(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::Distinct(source) => has_output_projection(source),
             _ => false,
         }
     }
@@ -394,6 +396,7 @@ pub(crate) fn extract_required_json_fields(node: &Node) -> Option<JsonProjection
             | Node::Filter(source, _)
             | Node::GroupBy(_, _, source)
             | Node::Limit(_, source)
+            | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::Distinct(source) => has_scoped_source(source),
             _ => true,
@@ -558,9 +561,11 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
     fn has_output_projection(node: &Node) -> bool {
         match node {
             Node::Map(..) | Node::GroupBy(..) => true,
-            Node::Filter(source, _) | Node::Limit(_, source) | Node::OrderBy(_, _, source) | Node::Distinct(source) => {
-                has_output_projection(source)
-            }
+            Node::Filter(source, _)
+            | Node::Limit(_, source)
+            | Node::Offset(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::Distinct(source) => has_output_projection(source),
             _ => false,
         }
     }
@@ -586,9 +591,11 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                     Some(node)
                 }
             }
-            Node::Filter(source, _) | Node::Limit(_, source) | Node::OrderBy(_, _, source) | Node::Distinct(source) => {
-                find_scoped_root(source)
-            }
+            Node::Filter(source, _)
+            | Node::Limit(_, source)
+            | Node::Offset(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::Distinct(source) => find_scoped_root(source),
             _ => None,
         }
     }
@@ -615,6 +622,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
             | Node::Map(_, source)
             | Node::GroupBy(_, _, source)
             | Node::Limit(_, source)
+            | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::Distinct(source) => collect_aliases(source, out),
             Node::HashJoin { left, right, .. } => collect_aliases(left, out) && collect_aliases(right, out),

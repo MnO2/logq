@@ -69,6 +69,7 @@ pub(crate) struct SelectStatement {
     pub(crate) having_expr_opt: Option<WhereExpression>,
     pub(crate) order_by_expr_opt: Option<OrderByExpression>,
     pub(crate) limit_expr_opt: Option<LimitExpression>,
+    pub(crate) offset_expr_opt: Option<OffsetExpression>,
 }
 
 impl SelectStatement {
@@ -93,7 +94,13 @@ impl SelectStatement {
             having_expr_opt,
             order_by_expr_opt,
             limit_expr_opt,
+            offset_expr_opt: None,
         }
+    }
+
+    pub(crate) fn with_offset(mut self, offset_expr_opt: Option<OffsetExpression>) -> Self {
+        self.offset_expr_opt = offset_expr_opt;
+        self
     }
 }
 
@@ -257,7 +264,7 @@ impl FromStr for BinaryOperator {
             "*" => Ok(BinaryOperator::Times),
             "/" => Ok(BinaryOperator::Divide),
             "=" => Ok(BinaryOperator::Equal),
-            "!=" => Ok(BinaryOperator::NotEqual),
+            "!=" | "<>" => Ok(BinaryOperator::NotEqual),
             ">" => Ok(BinaryOperator::MoreThan),
             "<" => Ok(BinaryOperator::LessThan),
             ">=" => Ok(BinaryOperator::GreaterEqual),
@@ -340,6 +347,17 @@ pub(crate) struct LimitExpression {
 impl LimitExpression {
     pub(crate) fn new(row_count: u32) -> Self {
         LimitExpression { row_count }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct OffsetExpression {
+    pub(crate) row_count: u32,
+}
+
+impl OffsetExpression {
+    pub(crate) fn new(row_count: u32) -> Self {
+        OffsetExpression { row_count }
     }
 }
 

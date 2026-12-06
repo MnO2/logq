@@ -382,6 +382,38 @@ impl RecordStream for LimitStream {
     }
 }
 
+/// Drops the first `remaining` records from `source`, propagating any error encountered while
+/// skipping (`Logq.scanRows_offset_prefix`).
+pub struct OffsetStream {
+    remaining: u32,
+    source: Box<dyn RecordStream>,
+}
+
+impl OffsetStream {
+    pub fn new(offset: u32, source: Box<dyn RecordStream>) -> Self {
+        OffsetStream {
+            remaining: offset,
+            source,
+        }
+    }
+}
+
+impl RecordStream for OffsetStream {
+    fn next(&mut self) -> StreamResult<Option<Record>> {
+        while self.remaining > 0 {
+            match self.source.next()? {
+                Some(_) => self.remaining -= 1,
+                None => return Ok(None),
+            }
+        }
+        self.source.next()
+    }
+
+    fn close(&self) {
+        self.source.close();
+    }
+}
+
 /// Row filter for WHERE and HAVING.
 ///
 /// An AND tree is flattened into its conjuncts, which are evaluated in written order with

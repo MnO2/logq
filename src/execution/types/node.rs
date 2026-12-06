@@ -24,6 +24,7 @@ pub enum Node {
     Map(Vec<Named>, Box<Node>),
     GroupBy(Vec<PathExpr>, Vec<NamedAggregate>, Box<Node>),
     Limit(u32, Box<Node>),
+    Offset(u32, Box<Node>),
     OrderBy(Vec<PathExpr>, Vec<Ordering>, Box<Node>),
     Distinct(Box<Node>),
     CrossJoin(Box<Node>, Box<Node>),

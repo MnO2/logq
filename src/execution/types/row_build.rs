@@ -7,8 +7,8 @@ use crate::execution::datasource::ReaderBuilder;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::stream::{
     CrossJoinStream, DistinctStream, ExceptStream, FilterStream, GroupByStream, HashJoinStream, InMemoryStream,
-    IntersectStream, LeftJoinStream, LimitStream, LogFileStream, MapStream, ProjectionStream, RecordStream,
-    UnionStream,
+    IntersectStream, LeftJoinStream, LimitStream, LogFileStream, MapStream, OffsetStream, ProjectionStream,
+    RecordStream, UnionStream,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
@@ -84,6 +84,10 @@ impl Node {
                 }
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 Ok(Box::new(LimitStream::new(*count, child)))
+            }
+            Node::Offset(count, source) => {
+                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                Ok(Box::new(OffsetStream::new(*count, child)))
             }
             _ => self.get_with_context(variables, registry, threads, memory, required_roots),
         }
@@ -313,10 +317,41 @@ impl Node {
                     }
                     return Ok(Box::new(InMemoryStream::new(top_n.finish())));
                 }
+                if let Node::Offset(offset, offset_source) = source.as_ref() {
+                    if let Node::OrderBy(column_names, orderings, order_source) = offset_source.as_ref() {
+                        if let Some(bound) = (*offset as usize).checked_add(*row_count as usize) {
+                            let mut record_stream = order_source.get_with_context(
+                                variables,
+                                registry,
+                                threads,
+                                memory.clone(),
+                                required_roots,
+                            )?;
+                            let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
+                                bound,
+                                column_names.clone(),
+                                orderings.clone(),
+                                memory,
+                            );
+                            while let Some(record) = record_stream.next()? {
+                                top_n.try_push(record)?;
+                            }
+                            let mut rows = top_n.finish();
+                            let drop_count = (*offset as usize).min(rows.len());
+                            rows.drain(..drop_count);
+                            return Ok(Box::new(InMemoryStream::new(rows)));
+                        }
+                    }
+                }
                 let record_stream =
                     source.get_with_context(variables.clone(), registry, threads, memory, required_roots)?;
                 let stream = LimitStream::new(*row_count, record_stream);
                 Ok(Box::new(stream))
+            }
+            Node::Offset(offset, source) => {
+                let record_stream =
+                    source.get_with_context(variables.clone(), registry, threads, memory, required_roots)?;
+                Ok(Box::new(OffsetStream::new(*offset, record_stream)))
             }
             Node::OrderBy(column_names, orderings, source) => {
                 let record_stream =
@@ -508,6 +543,7 @@ fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
         | Node::Map(_, child)
         | Node::GroupBy(_, _, child)
         | Node::Limit(_, child)
+        | Node::Offset(_, child)
         | Node::OrderBy(_, _, child)
         | Node::Distinct(child) => collect_table_aliases(child, out),
         Node::CrossJoin(left, right)

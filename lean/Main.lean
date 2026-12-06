@@ -228,17 +228,32 @@ def parseAgg : SExp → Except String (String × AggCall)
   | .list [.atom n, .atom "last", e] => return (n, .last (← parseExpr e))
   | _ => .error "malformed aggregate"
 
+def parseOffset : SExp → Except String (Option Nat)
+  | .list [.atom "offset"] => .ok none
+  | .list [.atom "offset", .atom n] => some <$> parseNat n
+  | _ => .error "malformed OFFSET"
+
 def parseQuery : SExp → Except String Query
   | .list [.atom "scan", .atom d, .list (.atom "proj" :: items), w, o, l] => do
     let proj ← items.mapM fun
       | .list [.atom n, e] => return (n, ← parseExpr e)
       | _ => throw "malformed projection"
-    return .scan (← parseBool01 d) proj (← parseWhere w) (← parseOrder o) (← parseLimit l)
+    return .scan (← parseBool01 d) proj (← parseWhere w) (← parseOrder o) (← parseLimit l) none
+  | .list [.atom "scan", .atom d, .list (.atom "proj" :: items), w, o, l, off] => do
+    let proj ← items.mapM fun
+      | .list [.atom n, e] => return (n, ← parseExpr e)
+      | _ => throw "malformed projection"
+    return .scan (← parseBool01 d) proj (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
   | .list [.atom "agg", .list (.atom "keys" :: ks), .list (.atom "aggs" :: as), w, o, l] => do
     let keys ← ks.mapM fun
       | .atom n => .ok n
       | _ => .error "malformed key"
-    return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l)
+    return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) none
+  | .list [.atom "agg", .list (.atom "keys" :: ks), .list (.atom "aggs" :: as), w, o, l, off] => do
+    let keys ← ks.mapM fun
+      | .atom n => .ok n
+      | _ => .error "malformed key"
+    return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
   | _ => .error "malformed query"
 
 def parseJoinKind : String → Except String JoinKind

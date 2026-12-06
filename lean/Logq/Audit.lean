@@ -106,7 +106,7 @@ assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f
 
 -- The reference interpreter.
 assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
-  runQuery_limit_zero
+  scanRows_offset_prefix runQuery_limit_zero
 
 -- LIKE.
 assert_standard_axioms Like.likeMatch_iff Like.regex_dotAll_iff Like.regex_default_iff
@@ -132,9 +132,9 @@ assert_standard_axioms Sort.stableSort_cons_min Sort.stableSort_flatten_map_stab
   Sort.kWayMerge_pass Sort.kWayMerge_multiPass Sort.kWayMerge_passes Sort.sortedRun_eq_stableSort
   Sort.externalSort_eq_stableSort Sort.externalSort_passes Sort.kWayMerge_heap_unique
 
--- Late materialization: filtering, sorting and top-N before decoding the records of SELECT *.
+-- Late materialization: filtering, sorting and top-N before decoding the records of SELECT *, plus OFFSET.
 assert_standard_axioms Sort.lateFilter Sort.lateSort Sort.lateTopN Sort.lateFilterSort
-  Sort.lateFilterTopN
+  Sort.lateFilterTopN Sort.topN_offset_eq Sort.topN_offset_zero
 
 -- Bitmaps, selection vectors and byte kernels.
 assert_standard_axioms Bitmap.Bitmap.allSet_spec Bitmap.Bitmap.allUnset_spec Bitmap.Bitmap.allSet_zero

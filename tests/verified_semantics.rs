@@ -1367,3 +1367,263 @@ fn limit_zero_over_join_does_not_evaluate_corrupt_build_input() {
         assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
     }
 }
+
+/// Helper: run a query over one JSONL table across row (stdin), batch (1t), and parallel (4t, 3 shards)
+/// and assert that all three succeed and return the exact same JSON array (or match `expected`).
+fn assert_jsonl_pipelines_match_expected(rows: &[&str], sql: &str, expected: serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let full = dir.path().join("all.jsonl");
+    let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(&full, &body).unwrap();
+    let mut shard_paths = Vec::new();
+    let chunk = rows.len().div_ceil(3).max(1);
+    for (idx, part) in rows.chunks(chunk).enumerate() {
+        let p = dir.path().join(format!("part-{idx}.jsonl"));
+        std::fs::write(&p, part.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        shard_paths.push(p.display().to_string());
+    }
+    if shard_paths.is_empty() {
+        shard_paths.push(full.display().to_string());
+    }
+
+    // Row (stdin)
+    let row_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            "it:jsonl=stdin",
+            sql,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(body.as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(
+        row_out.status.success(),
+        "row failed for `{sql}`: {}",
+        String::from_utf8_lossy(&row_out.stderr)
+    );
+    let row_json: serde_json::Value = serde_json::from_slice(&row_out.stdout).unwrap();
+    assert_eq!(row_json, expected, "row mismatch for `{sql}`");
+
+    // Batch (1t)
+    let batch_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &format!("it:jsonl={}", full.display()),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        batch_out.status.success(),
+        "batch (1t) failed for `{sql}`: {}",
+        String::from_utf8_lossy(&batch_out.stderr)
+    );
+    let batch_json: serde_json::Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(batch_json, expected, "batch (1t) mismatch for `{sql}`");
+
+    // Parallel (4t)
+    let par_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "4",
+            "--table",
+            &format!("it:jsonl={}", shard_paths.join(",")),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        par_out.status.success(),
+        "parallel (4t) failed for `{sql}`: {}",
+        String::from_utf8_lossy(&par_out.stderr)
+    );
+    let par_json: serde_json::Value = serde_json::from_slice(&par_out.stdout).unwrap();
+    assert_eq!(par_json, expected, "parallel (4t) mismatch for `{sql}`");
+}
+
+#[test]
+fn milestone2_sql_ergonomics_not_equal_order_default_offset_and_groupby() {
+    let rows = [
+        r#"{"k": "b", "x": 30, "offset": 3}"#,
+        r#"{"k": "a", "x": 10, "offset": 1}"#,
+        r#"{"k": "b", "x": 20, "offset": 2}"#,
+        r#"{"k": "c", "x": 40, "offset": 4}"#,
+        r#"{"k": "a", "x": null, "offset": 5}"#,
+        r#"{"k": "a", "x": 10.0, "offset": 6}"#,
+    ];
+
+    // `<>` matches `!=` including Int/Float equality and NULL three-valued logic.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select x from it where x <> 10 order by x",
+        serde_json::json!([{"x": 20}, {"x": 30}, {"x": 40}]),
+    );
+
+    // Optional ASC default in ORDER BY + mixed directions.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k, offset from it order by k, offset desc",
+        serde_json::json!([
+            {"k": "a", "offset": 6},
+            {"k": "a", "offset": 5},
+            {"k": "a", "offset": 1},
+            {"k": "b", "offset": 3},
+            {"k": "b", "offset": 2},
+            {"k": "c", "offset": 4},
+        ]),
+    );
+
+    // LIMIT n OFFSET m, OFFSET m LIMIT n, standalone OFFSET m, OFFSET 0, OFFSET > len.
+    let expected_slice = serde_json::json!([
+        {"offset": 3},
+        {"offset": 4},
+    ]);
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select offset from it order by offset limit 2 offset 2",
+        expected_slice.clone(),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select offset from it order by offset offset 2 limit 2",
+        expected_slice,
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select offset from it order by offset offset 4",
+        serde_json::json!([{"offset": 5}, {"offset": 6}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select offset from it order by offset offset 0 limit 2",
+        serde_json::json!([{"offset": 1}, {"offset": 2}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select offset from it order by offset limit 5 offset 100",
+        serde_json::json!([]),
+    );
+
+    // SELECT * with ORDER BY + LIMIT + OFFSET and standalone OFFSET (exercises star_scan).
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select * from it order by offset limit 2 offset 3",
+        serde_json::json!([
+            {"k": "c", "x": 40, "offset": 4},
+            {"k": "a", "x": null, "offset": 5},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select * from it order by offset offset 4",
+        serde_json::json!([
+            {"k": "a", "x": null, "offset": 5},
+            {"k": "a", "x": 10.0, "offset": 6},
+        ]),
+    );
+
+    // No-aggregate GROUP BY (deduplicates keys in first-occurrence order; empty input -> []).
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k from it group by k order by k",
+        serde_json::json!([{"k": "a"}, {"k": "b"}, {"k": "c"}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k from it where x <> 10 group by k order by k desc limit 1 offset 1",
+        serde_json::json!([{"k": "b"}]),
+    );
+    assert_jsonl_pipelines_match_expected(&[], "select k from it group by k", serde_json::json!([]));
+}
+
+/// Demand-driven `LIMIT k OFFSET m` without ORDER BY stops reading after row `m + k`,
+/// and `LIMIT 0 OFFSET m` reads nothing at all (`Logq.scanRows_offset_prefix`).
+#[test]
+fn limit_offset_is_demand_driven_and_limit_zero_offset_reads_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("corrupt_tail.jsonl");
+    let data = "{\"x\": 1}\n{\"x\": 2}\n{\"x\": 3}\n{\"x\": 4}\n{bad json\n";
+    std::fs::write(&path, data).unwrap();
+
+    // LIMIT 2 OFFSET 2 reads rows 1..=4, returns [3, 4], and never reads corrupt row 5.
+    for (label, table_arg, use_stdin) in [
+        ("row", "it:jsonl=stdin".to_string(), true),
+        ("batch-1t", format!("it:jsonl={}", path.display()), false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &table_arg,
+            "select x from it limit 2 offset 2",
+        ]);
+        let out = if use_stdin {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    child.stdin.take().unwrap().write_all(data.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .unwrap()
+        } else {
+            cmd.output().unwrap()
+        };
+        assert!(
+            out.status.success(),
+            "{label} LIMIT 2 OFFSET 2 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(actual, serde_json::json!([{"x": 3}, {"x": 4}]), "{label}");
+    }
+
+    // LIMIT 0 OFFSET 10 must not read row 1 even when row 1 is corrupt.
+    let bad_first = dir.path().join("bad_first.jsonl");
+    std::fs::write(&bad_first, "{bad first\n").unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("it:jsonl={}", bad_first.display()),
+                "select x from it order by x limit 0 offset 10",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "LIMIT 0 OFFSET 10 ({threads}t) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
+    }
+}

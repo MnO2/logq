@@ -1259,8 +1259,15 @@ pub(crate) fn parse_query(
         },
     }
 
-    if !named_aggregates.is_empty() {
+    if !named_aggregates.is_empty() || query.group_by_exprs_opt.is_some() {
         if let Some(group_by) = query.group_by_exprs_opt {
+            if named_aggregates.is_empty() {
+                if let Some(group_as_clause) = &group_by.group_as_clause {
+                    if !check_contains_group_as_var(&named_list, group_as_clause) {
+                        return Err(ParseError::GroupByWithoutAggregateFunction);
+                    }
+                }
+            }
             let fields: Vec<PathExpr> = group_by
                 .exprs
                 .iter()
@@ -1322,21 +1329,8 @@ pub(crate) fn parse_query(
         if let Some(visible_output) = visible_output {
             root = types::Node::Map(visible_output, Box::new(root));
         }
-    } else {
-        //sanity check if there is a group by statement
-        if let Some(group_by_exprs) = query.group_by_exprs_opt {
-            if let Some(group_as_clause) = group_by_exprs.group_as_clause {
-                if !check_contains_group_as_var(&named_list, &group_as_clause) {
-                    return Err(ParseError::GroupByWithoutAggregateFunction);
-                }
-            } else {
-                return Err(ParseError::GroupByWithoutAggregateFunction);
-            }
-        }
-
-        if query.having_expr_opt.is_some() {
-            return Err(ParseError::HavingClauseWithoutGroupBy);
-        }
+    } else if query.having_expr_opt.is_some() {
+        return Err(ParseError::HavingClauseWithoutGroupBy);
     }
 
     if query.distinct {
@@ -1353,6 +1347,12 @@ pub(crate) fn parse_query(
         }
 
         root = types::Node::OrderBy(column_names, orderings, Box::new(root));
+    }
+
+    if let Some(offset_expr) = query.offset_expr_opt {
+        if offset_expr.row_count > 0 {
+            root = types::Node::Offset(offset_expr.row_count, Box::new(root));
+        }
     }
 
     if let Some(limit_expr) = query.limit_expr_opt {

@@ -454,7 +454,7 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
             .unwrap()
             .unwrap();
         let stream: Box<dyn BatchStream> = match limit {
-            Some(limit) => Box::new(BatchLimitOperator::new(stream, limit as u32)),
+            Some(limit) => Box::new(BatchLimitOperator::new(stream, limit)),
             None => stream,
         };
         let mut rows = BatchToRowAdapter::new(stream);

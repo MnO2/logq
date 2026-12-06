@@ -377,13 +377,13 @@ inductive AggCall where
 
 /-- A query of the fragment. -/
 inductive Query where
-  /-- `SELECT [DISTINCT] e AS c, … FROM it [WHERE p] [ORDER BY …] [LIMIT n]` -/
+  /-- `SELECT [DISTINCT] e AS c, … FROM it [WHERE p] [ORDER BY …] [LIMIT n] [OFFSET m]` -/
   | scan (distinct : Bool) (proj : List (String × Expr)) (where_ : Option Cond)
-      (order : List (String × Dir)) (limit : Option Nat)
-  /-- `SELECT k, …, agg AS c, … FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …] [LIMIT n]`;
+      (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
+  /-- `SELECT k, …, agg AS c, … FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …] [LIMIT n] [OFFSET m]`;
   no keys is a global aggregate, which yields one row even for an empty input. -/
   | agg (keys : List String) (aggs : List (String × AggCall)) (where_ : Option Cond)
-      (order : List (String × Dir)) (limit : Option Nat)
+      (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
   deriving Inhabited
 
 /-- A result: column names and rows. -/
@@ -434,11 +434,18 @@ def orderRows (cols : List String) (order : List (String × Dir)) (rows : List (
   let dirs : List Dir := order.map (·.2)
   Sort.directSort sortCmp keys dirs rows
 
-/-- `take` for an optional LIMIT. -/
-def applyLimit (lim : Option Nat) (rows : List (List Value)) : List (List Value) :=
+/-- `drop` for an optional OFFSET followed by `take` for an optional LIMIT. -/
+def applyOffsetLimit (off lim : Option Nat) (rows : List (List Value)) : List (List Value) :=
+  let rows := match off with
+    | none => rows
+    | some m => rows.drop m
   match lim with
   | none => rows
   | some n => rows.take n
+
+/-- `take` for an optional LIMIT. -/
+def applyLimit (lim : Option Nat) (rows : List (List Value)) : List (List Value) :=
+  applyOffsetLimit none lim rows
 
 /-- The aggregate kind and argument expression of a call. -/
 def AggCall.kind : AggCall → AggKind
@@ -487,31 +494,32 @@ def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option
 
 /-- The output columns of a query. -/
 def Query.columns : Query → List String
-  | .scan _ proj _ _ _ => proj.map (·.1)
-  | .agg keys aggs _ _ _ => keys ++ aggs.map (·.1)
+  | .scan _ proj _ _ _ _ => proj.map (·.1)
+  | .agg keys aggs _ _ _ _ => keys ++ aggs.map (·.1)
 
 /-- The LIMIT of a query. -/
 def Query.limit : Query → Option Nat
-  | .scan _ _ _ _ lim | .agg _ _ _ _ lim => lim
+  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ => lim
 
 /-- Run a query whose LIMIT is not 0. -/
 def runQueryRows (rows : List Row) : Query → Except EvalError Result
-  | .scan distinct proj w order lim => do
+  | .scan distinct proj w order lim off => do
     let cols := proj.map (·.1)
-    -- demand-driven LIMIT only when nothing after the scan needs the whole input
+    -- demand-driven LIMIT+OFFSET only when nothing after the scan needs the whole input
     let streaming := !distinct && order.isEmpty
-    let out ← scanRows proj w (if streaming then lim else none) rows
+    let budget := if streaming then lim.map (fun k => off.getD 0 + k) else none
+    let out ← scanRows proj w budget rows
     let out := if distinct then dedup out else out
     let out := if order.isEmpty then out else orderRows cols order out
-    return ⟨cols, applyLimit lim out⟩
-  | .agg keys aggs w order lim => do
+    return ⟨cols, applyOffsetLimit off lim out⟩
+  | .agg keys aggs w order lim off => do
     let cols := keys ++ aggs.map (·.1)
     let out ← aggregate keys aggs w rows
     let out := if order.isEmpty then out else orderRows cols order out
-    return ⟨cols, applyLimit lim out⟩
+    return ⟨cols, applyOffsetLimit off lim out⟩
 
-/-- Run a query on a table. `LIMIT 0` needs no input row, so nothing is evaluated (every
-pipeline returns before reading the input). -/
+/-- Run a query on a table. `LIMIT 0` (with any OFFSET) needs no input row, so nothing is
+evaluated (every pipeline returns before reading the input). -/
 def runQuery (rows : List Row) (q : Query) : Except EvalError Result :=
   if q.limit == some 0 then .ok ⟨q.columns, []⟩ else runQueryRows rows q
 
@@ -544,11 +552,11 @@ def runQueryChunked (chunks : List (List Row)) (q : Query) : Except EvalError Re
   if q.limit == some 0 then .ok ⟨q.columns, []⟩
   else match q with
   | .scan .. => runQueryRows chunks.flatten q
-  | .agg keys aggs w order lim => do
+  | .agg keys aggs w order lim off => do
     let cols := keys ++ aggs.map (·.1)
     let out ← aggregateChunked keys aggs w chunks
     let out := if order.isEmpty then out else orderRows cols order out
-    return ⟨cols, applyLimit lim out⟩
+    return ⟨cols, applyOffsetLimit off lim out⟩
 
 /-- `LIMIT 0` never fails and returns no rows, whatever the input. -/
 theorem runQuery_limit_zero (rows : List Row) (q : Query) (h : q.limit = some 0) :
@@ -595,5 +603,15 @@ theorem scanRows_prefix (proj : List (String × Expr)) (w : Option Cond) (n : Na
             simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
             simp only [Option.map_some, Nat.add_sub_cancel] at hrest ⊢
             rw [ih n rest hrest hlen]
+
+/-- A streaming scan with `LIMIT k OFFSET m` stops after `m + k` passing rows and never evaluates
+any later row. -/
+theorem scanRows_offset_prefix (proj : List (String × Expr)) (w : Option Cond) (m k : Nat)
+    (xs ys : List Row) (out : List (List Value))
+    (h : scanRows proj w (some (m + k)) xs = .ok out) (hlen : out.length = m + k) :
+    (scanRows proj w (some (m + k)) (xs ++ ys)).map (applyOffsetLimit (some m) (some k)) =
+      .ok (applyOffsetLimit (some m) (some k) out) := by
+  rw [scanRows_prefix proj w (m + k) xs ys out h hlen]
+  rfl
 
 end Logq

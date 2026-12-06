@@ -340,6 +340,7 @@ lazy_static! {
         }
         m.insert("=", (EQUALITY_PRECEDENCE, true));
         m.insert("!=", (EQUALITY_PRECEDENCE, true));
+        m.insert("<>", (EQUALITY_PRECEDENCE, true));
         m.insert("and", (2, true));
         m.insert("or", (1, true));
         m
@@ -656,8 +657,23 @@ fn group_by_expression(i: &str) -> IResult<&str, ast::GroupByExpression, nom::er
 
 fn limit_expression(i: &str) -> IResult<&str, ast::LimitExpression, nom::error::Error<&str>> {
     map_res(
-        preceded(tuple((tag_no_case("limit"), space1)), digit1),
+        delimited(
+            multispace0,
+            preceded(tuple((tag_no_case("limit"), multispace1)), digit1),
+            multispace0,
+        ),
         |limit: &str| limit.parse::<u32>().map(ast::LimitExpression::new),
+    )(i)
+}
+
+fn offset_expression(i: &str) -> IResult<&str, ast::OffsetExpression, nom::error::Error<&str>> {
+    map_res(
+        delimited(
+            multispace0,
+            preceded(tuple((tag_no_case("offset"), multispace1)), digit1),
+            multispace0,
+        ),
+        |offset: &str| offset.parse::<u32>().map(ast::OffsetExpression::new),
     )(i)
 }
 
@@ -665,9 +681,12 @@ fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<
     map(
         pair(
             column_name_in_group_by,
-            preceded(space1, alt((tag_no_case("asc"), tag_no_case("desc")))),
+            opt(preceded(
+                multispace1,
+                terminated(alt((tag_no_case("asc"), tag_no_case("desc"))), literal_boundary),
+            )),
         ),
-        |(column_name, ordering)| ast::OrderingTerm::new(column_name, ordering),
+        |(column_name, ordering)| ast::OrderingTerm::new(column_name, ordering.unwrap_or("asc")),
     )(i)
 }
 
@@ -776,6 +795,7 @@ fn parse_expression_op(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> 
         tag("/"),
         tag("="),
         tag("!="),
+        tag("<>"),
         tag(">="),
         tag("<="),
         tag(">"),
@@ -1104,15 +1124,30 @@ pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::
     })(i)?;
     let distinct = distinct.unwrap_or(false);
 
-    let (i, (select_clause, from_cl, where_expr, group_by_expr, having_expr, order_by_expr, limit_expr)) = tuple((
+    let (i, (select_clause, from_cl, where_expr, group_by_expr, having_expr, order_by_expr)) = tuple((
         alt((value_constructor, select_clause_expression_list)),
         from_clause,
         opt(where_expression),
         opt(group_by_expression),
         opt(having_expression),
         opt(order_by_clause),
-        opt(limit_expression),
     ))(i)?;
+
+    let (i, (limit_expr, offset_expr)) = match opt(limit_expression)(i)? {
+        (i, Some(lim)) => {
+            let (i, off) = opt(offset_expression)(i)?;
+            (i, (Some(lim), off))
+        }
+        (i, None) => {
+            let (i, off) = opt(offset_expression)(i)?;
+            let (i, lim) = if off.is_some() {
+                opt(limit_expression)(i)?
+            } else {
+                (i, None)
+            };
+            (i, (lim, off))
+        }
+    };
 
     Ok((
         i,
@@ -1125,7 +1160,8 @@ pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::
             having_expr,
             order_by_expr,
             limit_expr,
-        ),
+        )
+        .with_offset(offset_expr),
     ))
 }
 
@@ -2863,5 +2899,47 @@ mod test {
         let input = "SELECT a.x, b.y FROM a RIGHT OUTER JOIN b ON a.id = b.id";
         let result = query(input);
         assert!(result.is_ok(), "RIGHT OUTER JOIN should parse, got: {:?}", result);
+    }
+
+    #[test]
+    fn test_parse_not_equal_diamond_operator() {
+        let parsed = select_query("select a from it where a <> 1 and b <> 'x'").unwrap();
+        assert_eq!(parsed.0, "");
+        let expected = select_query("select a from it where a != 1 and b != 'x'").unwrap();
+        assert_eq!(parsed.1, expected.1);
+    }
+
+    #[test]
+    fn test_parse_order_by_optional_asc_default() {
+        let parsed = select_query("select a, b from it order by a, b desc, c").unwrap();
+        assert_eq!(parsed.0, "");
+        let expected = select_query("select a, b from it order by a asc, b desc, c asc").unwrap();
+        assert_eq!(parsed.1, expected.1);
+
+        let wg_default = select_query("select percentile_disc(0.5) within group (order by a) from it").unwrap();
+        let wg_asc = select_query("select percentile_disc(0.5) within group (order by a asc) from it").unwrap();
+        assert_eq!(wg_default.1, wg_asc.1);
+    }
+
+    #[test]
+    fn test_parse_limit_and_offset_variants() {
+        let lim_off = select_query("select a from it limit 10 offset 5").unwrap();
+        assert_eq!(lim_off.0, "");
+        let off_lim = select_query("select a from it offset 5 limit 10").unwrap();
+        assert_eq!(off_lim.0, "");
+        assert_eq!(lim_off.1, off_lim.1);
+        assert_eq!(lim_off.1.limit_expr_opt, Some(ast::LimitExpression::new(10)));
+        assert_eq!(lim_off.1.offset_expr_opt, Some(ast::OffsetExpression::new(5)));
+
+        let standalone = select_query("select a from it offset 7").unwrap();
+        assert_eq!(standalone.0, "");
+        assert_eq!(standalone.1.limit_expr_opt, None);
+        assert_eq!(standalone.1.offset_expr_opt, Some(ast::OffsetExpression::new(7)));
+
+        // Column literally named `offset` remains parseable alongside an OFFSET clause.
+        let col_named_offset = select_query("select offset from it order by offset limit 3 offset 1").unwrap();
+        assert_eq!(col_named_offset.0, "");
+        assert_eq!(col_named_offset.1.limit_expr_opt, Some(ast::LimitExpression::new(3)));
+        assert_eq!(col_named_offset.1.offset_expr_opt, Some(ast::OffsetExpression::new(1)));
     }
 }
