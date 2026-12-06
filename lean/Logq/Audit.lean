@@ -91,14 +91,15 @@ assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable
   Join.joinSpec_inner_pure Join.flatMap_filter_swap_perm Join.joinSpec_swap_perm
   Join.joinSpec_swap_count Join.swap_changes_order Join.swap_changes_first
 
--- Semi-join / anti-join (`[NOT] IN (SELECT ...)`) and `EXISTS` short-circuiting.
+-- Semi-join / anti-join (`[NOT] IN (SELECT ...)`) and `EXISTS` short-circuiting, plus Grace Hash Join external spill.
 assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquery
   Join.antiJoin_naive_null_counterexample Join.exists_eq_limit_one
+  Join.lexPairCmp_lawful Join.sortByLexPair_eq_of_perm_strict Join.graceHashJoin_eq_joinSpec
 
--- Set operations: UNION, INTERSECT, EXCEPT (batch streaming and multiplicities).
+-- Set operations: UNION, INTERSECT, EXCEPT (batch streaming, multiplicities, and partitioned hash spill).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count
-  SetOp.except_distinct_spec
+  SetOp.except_distinct_spec SetOp.partitionedIntersect_eq_intersect SetOp.partitionedExcept_eq_except
 
 -- Partitioned parallel merging, fused per-segment / per-partition lazy top-N pruning, and partitioned hash-spill GROUP BY.
 assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq

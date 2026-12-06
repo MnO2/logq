@@ -8,6 +8,7 @@ use crate::execution::batch::{
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillBlockWriter, choose_hash_partitions, spill_row_threshold};
 use crate::execution::types::{LogicalJoinType, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::syntax::ast::PathExpr;
@@ -76,6 +77,331 @@ pub(crate) struct HashJoinTable {
 }
 
 impl HashJoinTable {
+    /// Build an empty [`HashJoinTable`] carrying global build-side metadata (`first_row_present`,
+    /// `saw_any_row`) so empty Grace Hash Join partitions and the absent-key LEFT JOIN lane
+    /// produce identical bare-column NULL padding.
+    pub(super) fn empty_with_metadata(
+        names: Vec<String>,
+        scopes: Vec<ColumnScope>,
+        first_row_present: Vec<bool>,
+        saw_any_row: bool,
+    ) -> Arc<Self> {
+        let num_cols = names.len();
+        Arc::new(Self {
+            columns: (0..num_cols).map(|_| BuildColumn::new()).collect(),
+            names,
+            scopes,
+            first_row_present,
+            saw_any_row,
+            rows: 0,
+            index: JoinHashIndex::Empty,
+            _memory: MemoryReservation::default(),
+        })
+    }
+
+    /// Build an in-memory [`HashJoinTable`] for one Grace Hash Join partition, overriding
+    /// `(first_row_present, saw_any_row)` with the global build-side metadata.
+    pub(super) fn build_partition_in(
+        right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        first_row_present: Vec<bool>,
+        saw_any_row: bool,
+        tracker: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        let mut table = Arc::try_unwrap(Self::build_in(right, right_key_fields, tracker)?)
+            .unwrap_or_else(|_| unreachable!("fresh Arc has refcount 1"));
+        table.first_row_present = first_row_present;
+        table.saw_any_row = saw_any_row;
+        Ok(Arc::new(table))
+    }
+
+    /// Build the right side of a hash join either in-memory (`JoinBuildResult::InMemory`) or,
+    /// when `--max-memory` (`>= MIN_HASH_SPILL_BUDGET`) fills or `LOGQ_SPILL_JOIN_ROWS` fires,
+    /// hash-partitioned into LZ4-compressed columnar spill files (`JoinBuildResult::Spilled`).
+    pub(crate) fn build_or_spill(
+        mut right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        memory: MemoryTracker,
+    ) -> StreamResult<JoinBuildResult> {
+        let spill_hook = spill_row_threshold("LOGQ_SPILL_JOIN_ROWS");
+        let can_spill = spill_hook.is_some() || memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
+        let tracker = Self::build_tracker(memory.clone());
+        if !can_spill {
+            return Ok(JoinBuildResult::InMemory(Self::build_in(
+                right,
+                right_key_fields,
+                tracker,
+            )?));
+        }
+
+        let names = right.schema().names.clone();
+        let scopes = right.scopes().to_vec();
+        let num_cols = names.len();
+        let mut columns: Vec<BuildColumn> = (0..num_cols).map(|_| BuildColumn::new()).collect();
+        let mut first_row_present = vec![false; num_cols];
+        let mut saw_any_row = false;
+        let mut reservation = MemoryReservation::new(tracker.clone());
+
+        let resolved_keys: Vec<Option<(usize, usize)>> = right_key_fields
+            .iter()
+            .map(|p| resolve_column_path(&names, &scopes, p))
+            .collect();
+        let direct_single_key = if right_key_fields.len() == 1 {
+            resolved_keys[0]
+                .filter(|&(_, next)| next >= right_key_fields[0].path_segments.len())
+                .map(|(col_idx, _)| col_idx)
+        } else {
+            None
+        };
+
+        let mut generic_key_arena: Vec<u8> = Vec::new();
+        let mut generic_key_spans: Vec<(u32, u32)> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut num_indexed: usize = 0;
+
+        let spill_all_and_drain = |columns: Vec<BuildColumn>,
+                                   num_indexed: usize,
+                                   current: Option<(&ColumnBatch, usize)>,
+                                   right: &mut Box<dyn BatchStream>,
+                                   first_row_present: &mut [bool],
+                                   saw_any_row: &mut bool,
+                                   reservation: &mut MemoryReservation|
+         -> StreamResult<SpilledRightJoinTable> {
+            let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
+            let mut writers = Vec::with_capacity(num_parts);
+            for _ in 0..num_parts {
+                writers.push(SpillBlockWriter::create(flush_bytes)?);
+            }
+            if num_indexed > 0 {
+                flush_build_columns_to_partitions(
+                    &columns,
+                    &names,
+                    num_indexed,
+                    right_key_fields,
+                    &resolved_keys,
+                    0,
+                    &mut writers,
+                )?;
+            }
+            drop(columns);
+            reservation.resize(0)?;
+
+            let mut part_rows: Vec<Vec<usize>> = (0..num_parts).map(|_| Vec::new()).collect();
+            let mut key_buf = Vec::new();
+            if let Some((batch, start_row)) = current {
+                scatter_right_batch(
+                    batch,
+                    start_row,
+                    right_key_fields,
+                    &resolved_keys,
+                    0,
+                    &mut writers,
+                    &mut part_rows,
+                    &mut key_buf,
+                )?;
+            }
+            while let Some(batch) = right.next_batch()? {
+                if !*saw_any_row {
+                    for row in 0..batch.len {
+                        if batch.selection.is_active(row, batch.len) {
+                            *saw_any_row = true;
+                            for (c, col) in batch.columns.iter().enumerate() {
+                                first_row_present[c] = !is_column_missing(col, row);
+                            }
+                            break;
+                        }
+                    }
+                }
+                scatter_right_batch(
+                    &batch,
+                    0,
+                    right_key_fields,
+                    &resolved_keys,
+                    0,
+                    &mut writers,
+                    &mut part_rows,
+                    &mut key_buf,
+                )?;
+            }
+            right.close();
+            let mut segments = Vec::with_capacity(num_parts);
+            for w in writers {
+                segments.push(w.finish()?);
+            }
+            Ok(SpilledRightJoinTable {
+                names: names.clone(),
+                scopes: scopes.clone(),
+                first_row_present: first_row_present.to_vec(),
+                saw_any_row: *saw_any_row,
+                segments,
+                right_key_fields: right_key_fields.to_vec(),
+                tracker: tracker.clone(),
+            })
+        };
+
+        while let Some(batch) = right.next_batch()? {
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                if !saw_any_row {
+                    saw_any_row = true;
+                    for (c, col) in batch.columns.iter().enumerate() {
+                        first_row_present[c] = !is_column_missing(col, row);
+                    }
+                }
+
+                let mut key_absent = false;
+                for (k_idx, key_path) in right_key_fields.iter().enumerate() {
+                    let Some((col_idx, next_seg)) = resolved_keys[k_idx] else {
+                        key_absent = true;
+                        break;
+                    };
+                    if next_seg >= key_path.path_segments.len() {
+                        if is_column_absent(&batch.columns[col_idx], row) {
+                            key_absent = true;
+                            break;
+                        }
+                    } else {
+                        let v = extract_path_value(&batch, row, key_path, col_idx, next_seg);
+                        if matches!(v, Value::Null | Value::Missing) {
+                            key_absent = true;
+                            break;
+                        }
+                    }
+                }
+                if key_absent {
+                    continue;
+                }
+
+                if spill_hook.is_some_and(|n| num_indexed >= n) {
+                    let spilled = spill_all_and_drain(
+                        columns,
+                        num_indexed,
+                        Some((&batch, row)),
+                        &mut right,
+                        &mut first_row_present,
+                        &mut saw_any_row,
+                        &mut reservation,
+                    )?;
+                    return Ok(JoinBuildResult::Spilled(spilled));
+                }
+
+                let mut row_bytes: usize = 16;
+                for (c, col) in batch.columns.iter().enumerate() {
+                    row_bytes = row_bytes.saturating_add(columns[c].append_from(col, row));
+                }
+
+                if direct_single_key.is_none() {
+                    key_buf.clear();
+                    for (k_idx, key_path) in right_key_fields.iter().enumerate() {
+                        let (col_idx, next_seg) = resolved_keys[k_idx].expect("checked non-absent");
+                        if next_seg >= key_path.path_segments.len() {
+                            encode_column(&batch.columns[col_idx], row, &mut key_buf);
+                        } else {
+                            let val = extract_path_value(&batch, row, key_path, col_idx, next_seg);
+                            let tmp = TypedColumn::Mixed {
+                                data: vec![val],
+                                null: Bitmap::all_set(1),
+                                missing: Bitmap::all_set(1),
+                            };
+                            encode_column(&tmp, 0, &mut key_buf);
+                        }
+                    }
+                    let start = generic_key_arena.len() as u32;
+                    generic_key_arena.extend_from_slice(&key_buf);
+                    let end = generic_key_arena.len() as u32;
+                    generic_key_spans.push((start, end));
+                    row_bytes = row_bytes.saturating_add(key_buf.len() + 8);
+                }
+
+                let soft_limit = memory.limit().map(|b| b / 3);
+                num_indexed += 1;
+                let add_res = reservation.add(row_bytes);
+                let over_soft = soft_limit.is_some_and(|s| reservation.bytes() >= s);
+                if matches!(add_res, Err(StreamError::MemoryBudgetExceeded)) || (over_soft && num_indexed > 1) {
+                    if matches!(add_res, Err(StreamError::MemoryBudgetExceeded)) && num_indexed <= 1 {
+                        right.close();
+                        return Err(StreamError::MemoryBudgetExceeded);
+                    }
+                    // Current row was already appended into `columns` (`num_indexed` includes it),
+                    // so continue scattering `batch` from `row + 1`.
+                    let spilled = spill_all_and_drain(
+                        columns,
+                        num_indexed,
+                        Some((&batch, row + 1)),
+                        &mut right,
+                        &mut first_row_present,
+                        &mut saw_any_row,
+                        &mut reservation,
+                    )?;
+                    return Ok(JoinBuildResult::Spilled(spilled));
+                }
+                add_res?;
+            }
+        }
+        right.close();
+
+        let index_res = if num_indexed == 0 {
+            Ok(JoinHashIndex::Empty)
+        } else if let Some(key_col) = direct_single_key {
+            match &columns[key_col] {
+                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, &mut reservation),
+                BuildColumn::Utf8 { data, offsets, .. } => Self::build_utf8_index(data, offsets, &mut reservation),
+                other => Self::build_generic_single_col_index(other, num_indexed, &mut reservation),
+            }
+        } else {
+            Self::build_generic_index(generic_key_arena, &generic_key_spans, &mut reservation)
+        };
+
+        let index = match index_res {
+            Ok(idx) => idx,
+            Err(StreamError::MemoryBudgetExceeded) if num_indexed > 1 => {
+                let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
+                let mut writers = Vec::with_capacity(num_parts);
+                for _ in 0..num_parts {
+                    writers.push(SpillBlockWriter::create(flush_bytes)?);
+                }
+                flush_build_columns_to_partitions(
+                    &columns,
+                    &names,
+                    num_indexed,
+                    right_key_fields,
+                    &resolved_keys,
+                    0,
+                    &mut writers,
+                )?;
+                drop(columns);
+                reservation.resize(0)?;
+                let mut segments = Vec::with_capacity(num_parts);
+                for w in writers {
+                    segments.push(w.finish()?);
+                }
+                return Ok(JoinBuildResult::Spilled(SpilledRightJoinTable {
+                    names,
+                    scopes,
+                    first_row_present,
+                    saw_any_row,
+                    segments,
+                    right_key_fields: right_key_fields.to_vec(),
+                    tracker,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
+
+        Ok(JoinBuildResult::InMemory(Arc::new(Self {
+            columns,
+            names,
+            scopes,
+            first_row_present,
+            saw_any_row,
+            rows: num_indexed,
+            index,
+            _memory: reservation,
+        })))
+    }
+
     /// Materialize `right` into compact columnar storage and build the most specialized
     /// hash index for `right_key_fields`. Closes `right` before returning.
     pub(crate) fn build(

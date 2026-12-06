@@ -9,10 +9,17 @@
 //! column-name identity via a per-batch schema id): NULL and MISSING stay distinct,
 //! `Int(1) == Float(1.0)`, `-0.0 == 0.0`, and every NaN equals every NaN.
 
-use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch};
+use crate::common::types::Value;
+use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, TypedColumn};
 use crate::execution::group_key::encode_column;
-use crate::execution::memory::{MemoryReservation, MemoryTracker};
-use crate::execution::types::StreamResult;
+use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::spill::{
+    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, SpillBlockReader, SpillBlockWriter, SpillSegment,
+    choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error, spill_output_batch_bytes,
+    spill_row_threshold,
+};
+use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use hashbrown::HashMap;
@@ -20,6 +27,7 @@ use hashbrown::hash_map::EntryRef;
 
 /// Retained bytes per unique key stored in the right-side multiset, beyond the encoded bytes.
 const KEY_OVERHEAD: usize = 64;
+const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
 
 type RightStreamFactory = Box<dyn FnOnce() -> StreamResult<Box<dyn BatchStream>>>;
 
@@ -78,6 +86,29 @@ impl BatchStream for BatchUnionOperator {
     }
 }
 
+/// Shared right-side multiplicity index for `INTERSECT` and `EXCEPT`: either in-memory
+/// (`RightRowBag`) or LZ4-compressed hash-partitioned spill (`SpilledRightRowBag`, verified
+/// by `SetOp.partitionedIntersect_eq_intersect` / `SetOp.partitionedExcept_eq_except`).
+pub(crate) enum RightRowIndex {
+    InMemory(RightRowBag),
+    Spilled(SpilledRightRowBag),
+}
+
+pub(crate) struct SpilledRightRowBag {
+    schemas: Vec<Vec<String>>,
+    segments: Vec<Option<SpillSegment>>,
+    memory: MemoryTracker,
+}
+
+impl SpilledRightRowBag {
+    fn schema_id(&self, names: &[String]) -> Option<u32> {
+        self.schemas
+            .iter()
+            .position(|s| s.as_slice() == names)
+            .map(|i| i as u32)
+    }
+}
+
 /// Shared right-side multiplicity index for `INTERSECT` and `EXCEPT`.
 pub(crate) struct RightRowBag {
     /// Distinct column-name vectors seen on the right side (almost always 1 entry).
@@ -88,10 +119,17 @@ pub(crate) struct RightRowBag {
 }
 
 impl RightRowBag {
-    pub(crate) fn build(mut right: Box<dyn BatchStream>, memory: MemoryTracker) -> StreamResult<Self> {
+    pub(crate) fn build_or_spill(
+        mut right: Box<dyn BatchStream>,
+        memory: MemoryTracker,
+    ) -> StreamResult<RightRowIndex> {
+        let spill_hook = spill_row_threshold("LOGQ_SPILL_SETOP_ROWS");
+        let can_spill = spill_hook.is_some() || memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
+
         let mut schemas: Vec<Vec<String>> = Vec::new();
         let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut reservation = MemoryReservation::new(memory);
+        let mut reservation = MemoryReservation::new(memory.clone());
+        let mut writers: Option<Vec<SpillBlockWriter>> = None;
         let mut key = Vec::new();
 
         while let Some(batch) = right.next_batch()? {
@@ -113,25 +151,83 @@ impl RightRowBag {
                 for column in &batch.columns {
                     encode_column(column, row, &mut key);
                 }
+                if let Some(ws) = writers.as_mut() {
+                    let p = (partition_hash(&key, 0) as usize) % ws.len();
+                    let buf = ws[p].buf();
+                    put_bytes(buf, &key);
+                    buf.extend_from_slice(&1u64.to_le_bytes());
+                    ws[p].maybe_flush()?;
+                    continue;
+                }
+                let hook_hit = spill_hook.is_some_and(|n| counts.len() >= n);
+                let can_spill_now = can_spill && !counts.is_empty();
+                let soft_limit = memory.limit().map(|b| b / 3);
+                let over_soft = can_spill_now && soft_limit.is_some_and(|s| reservation.bytes() >= s);
                 match counts.entry_ref(key.as_slice()) {
                     EntryRef::Occupied(mut entry) => {
                         *entry.get_mut() += 1;
                     }
                     EntryRef::Vacant(entry) => {
-                        if reservation.is_enabled() {
-                            reservation.add(KEY_OVERHEAD.saturating_add(key.len()))?;
+                        let need_spill = if hook_hit || over_soft {
+                            true
+                        } else if reservation.is_enabled() {
+                            match reservation.add(KEY_OVERHEAD.saturating_add(key.len())) {
+                                Ok(()) => false,
+                                Err(StreamError::MemoryBudgetExceeded) if can_spill_now => true,
+                                Err(error) => {
+                                    right.close();
+                                    return Err(error);
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if need_spill {
+                            let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
+                            let mut ws = Vec::with_capacity(num_parts);
+                            for _ in 0..num_parts {
+                                ws.push(SpillBlockWriter::create(flush_bytes)?);
+                            }
+                            for (k, c) in counts.drain() {
+                                let p = (partition_hash(&k, 0) as usize) % num_parts;
+                                let buf = ws[p].buf();
+                                put_bytes(buf, &k);
+                                buf.extend_from_slice(&(c as u64).to_le_bytes());
+                                ws[p].maybe_flush()?;
+                            }
+                            counts = HashMap::new();
+                            reservation.resize(0)?;
+                            let p = (partition_hash(&key, 0) as usize) % num_parts;
+                            let buf = ws[p].buf();
+                            put_bytes(buf, &key);
+                            buf.extend_from_slice(&1u64.to_le_bytes());
+                            ws[p].maybe_flush()?;
+                            writers = Some(ws);
+                        } else {
+                            entry.insert(1);
                         }
-                        entry.insert(1);
                     }
                 }
             }
         }
         right.close();
-        Ok(Self {
-            schemas,
-            counts,
-            memory: reservation,
-        })
+        if let Some(ws) = writers {
+            let mut segments = Vec::with_capacity(ws.len());
+            for w in ws {
+                segments.push(w.finish()?);
+            }
+            Ok(RightRowIndex::Spilled(SpilledRightRowBag {
+                schemas,
+                segments,
+                memory,
+            }))
+        } else {
+            Ok(RightRowIndex::InMemory(Self {
+                schemas,
+                counts,
+                memory: reservation,
+            }))
+        }
     }
 
     fn schema_id(&self, names: &[String]) -> Option<u32> {
@@ -149,121 +245,525 @@ enum SetFilterMode {
     Except { all: bool },
 }
 
+struct SpilledSetFilterStream {
+    merge: Option<RunMerge<(u64, u32, Vec<Value>)>>,
+    left_schemas: Vec<Vec<String>>,
+    peeked: Option<(u64, u32, Vec<Value>)>,
+    max_batch_bytes: usize,
+    done: bool,
+}
+
+enum SetFilterState {
+    InMemory {
+        left: Box<dyn BatchStream>,
+        bag: RightRowBag,
+        key: Vec<u8>,
+    },
+    SpilledPending {
+        left: Box<dyn BatchStream>,
+        spilled_right: SpilledRightRowBag,
+    },
+    SpilledDraining(SpilledSetFilterStream),
+}
+
 /// Batch-native `INTERSECT [ALL]` and `EXCEPT [ALL]` operator.
 ///
-/// Consumes a pre-built right-side multiplicity bag (built before opening `left` so the two
-/// branches never contend for parallel workers), then streams left batches zero-copy by
-/// narrowing each batch's selection bitmap.
+/// Consumes a pre-built right-side multiplicity index (in-memory [`RightRowBag`] or
+/// LZ4-compressed hash-partitioned [`SpilledRightRowBag`]), preserving exact left arrival
+/// order in both modes.
 pub(crate) struct BatchSetFilterOperator {
-    left: Box<dyn BatchStream>,
-    bag: RightRowBag,
+    state: SetFilterState,
     mode: SetFilterMode,
     schema: BatchSchema,
-    key: Vec<u8>,
 }
 
 impl BatchSetFilterOperator {
-    pub(crate) fn new_intersect(left: Box<dyn BatchStream>, bag: RightRowBag, all: bool) -> Self {
+    pub(crate) fn new_intersect(left: Box<dyn BatchStream>, index: RightRowIndex, all: bool) -> Self {
         let schema = left.schema().clone();
+        let state = match index {
+            RightRowIndex::InMemory(bag) => SetFilterState::InMemory {
+                left,
+                bag,
+                key: Vec::new(),
+            },
+            RightRowIndex::Spilled(spilled_right) => SetFilterState::SpilledPending { left, spilled_right },
+        };
         Self {
-            left,
-            bag,
+            state,
             mode: SetFilterMode::Intersect { all },
             schema,
-            key: Vec::new(),
         }
     }
 
-    pub(crate) fn new_except(left: Box<dyn BatchStream>, bag: RightRowBag, all: bool) -> Self {
+    pub(crate) fn new_except(left: Box<dyn BatchStream>, index: RightRowIndex, all: bool) -> Self {
         let schema = left.schema().clone();
+        let state = match index {
+            RightRowIndex::InMemory(bag) => SetFilterState::InMemory {
+                left,
+                bag,
+                key: Vec::new(),
+            },
+            RightRowIndex::Spilled(spilled_right) => SetFilterState::SpilledPending { left, spilled_right },
+        };
         Self {
-            left,
-            bag,
+            state,
             mode: SetFilterMode::Except { all },
             schema,
-            key: Vec::new(),
         }
+    }
+
+    fn run_spilled(
+        mut left: Box<dyn BatchStream>,
+        spilled_right: SpilledRightRowBag,
+        mode: SetFilterMode,
+    ) -> StreamResult<SpilledSetFilterStream> {
+        let tracker = spilled_right.memory.clone();
+        let num_parts = spilled_right.segments.len();
+        let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
+        let mut left_writers = Vec::with_capacity(num_parts);
+        for _ in 0..num_parts {
+            left_writers.push(SpillBlockWriter::create(flush_bytes)?);
+        }
+        let mut unmatched_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut left_schemas: Vec<Vec<String>> = Vec::new();
+        let mut key_buf = Vec::new();
+        let mut seq: u64 = 0;
+
+        while let Some(batch) = left.next_batch()? {
+            let left_sid = match left_schemas.iter().position(|s| *s == batch.names) {
+                Some(idx) => idx as u32,
+                None => {
+                    let idx = left_schemas.len() as u32;
+                    left_schemas.push(batch.names.clone());
+                    idx
+                }
+            };
+            let right_sid = spilled_right.schema_id(&batch.names);
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                let cur_seq = seq;
+                seq += 1;
+                match right_sid {
+                    None => match mode {
+                        SetFilterMode::Intersect { .. } => continue,
+                        SetFilterMode::Except { .. } => {
+                            let values: Vec<Value> = batch
+                                .columns
+                                .iter()
+                                .map(|c| BatchToRowAdapter::extract_value(c, row))
+                                .collect();
+                            (cur_seq, left_sid, values).encode(unmatched_writer.buf());
+                            unmatched_writer.maybe_flush()?;
+                        }
+                    },
+                    Some(rsid) => {
+                        key_buf.clear();
+                        key_buf.extend_from_slice(&rsid.to_le_bytes());
+                        for col in &batch.columns {
+                            encode_column(col, row, &mut key_buf);
+                        }
+                        let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
+                        let buf = left_writers[p].buf();
+                        buf.extend_from_slice(&cur_seq.to_le_bytes());
+                        buf.extend_from_slice(&left_sid.to_le_bytes());
+                        put_bytes(buf, &key_buf);
+                        put_len(buf, batch.columns.len());
+                        for col in &batch.columns {
+                            let val = BatchToRowAdapter::extract_value(col, row);
+                            encode_value(&val, buf);
+                        }
+                        left_writers[p].maybe_flush()?;
+                    }
+                }
+            }
+        }
+        left.close();
+
+        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        if let Some(unmatched_seg) = unmatched_writer.finish()? {
+            runs.push_segment(unmatched_seg);
+        }
+        let mut left_segs = Vec::with_capacity(num_parts);
+        for w in left_writers {
+            left_segs.push(w.finish()?);
+        }
+        for (right_seg, left_seg) in spilled_right.segments.into_iter().zip(left_segs) {
+            if let Some(left_seg) = left_seg {
+                eval_spilled_setop_partition(right_seg, left_seg, mode, 0, 0, &mut runs, &tracker)?;
+            }
+        }
+
+        let max_batch_bytes = spill_output_batch_bytes(tracker.limit());
+        let merge = if runs.is_empty() {
+            None
+        } else {
+            Some(runs.into_merge(&tracker, Box::new(|a: &(u64, u32, Vec<Value>), b| a.0.cmp(&b.0)))?)
+        };
+        Ok(SpilledSetFilterStream {
+            done: merge.is_none(),
+            merge,
+            left_schemas,
+            peeked: None,
+            max_batch_bytes,
+        })
+    }
+}
+
+fn decode_spilled_setop_left(reader: &mut SpillBlockReader) -> std::io::Result<(u64, u32, Vec<u8>, Vec<Value>)> {
+    let seq = u64::from_le_bytes(reader.fixed()?);
+    let left_sid = u32::from_le_bytes(reader.fixed()?);
+    let key = reader.bytes()?;
+    let col_count = reader.len()?;
+    let mut values = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        values.push(reader.value()?);
+    }
+    Ok((seq, left_sid, key, values))
+}
+
+fn eval_spilled_setop_partition(
+    right_seg: Option<SpillSegment>,
+    left_seg: SpillSegment,
+    mode: SetFilterMode,
+    seed: u64,
+    depth: usize,
+    runs: &mut SpilledRuns,
+    tracker: &MemoryTracker,
+) -> StreamResult<()> {
+    let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
+    // Fast path when the right partition is empty:
+    // - INTERSECT drops all left rows immediately
+    // - EXCEPT emits all left rows directly as one sorted run
+    if right_seg.is_none() {
+        if matches!(mode, SetFilterMode::Except { .. }) {
+            let mut reader = SpillBlockReader::open(left_seg);
+            let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+            while !reader.is_exhausted() {
+                let (seq, left_sid, _, values) = decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
+                (seq, left_sid, values).encode(run_writer.buf());
+                run_writer.maybe_flush()?;
+            }
+            if let Some(seg) = run_writer.finish()? {
+                runs.push_segment(seg);
+            }
+        }
+        return Ok(());
+    }
+
+    let rseg = right_seg.unwrap();
+    let attempt: StreamResult<Option<(Option<SpillSegment>, usize)>> = (|| {
+        let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut part_mem = MemoryReservation::new(tracker.clone());
+        let mut r_reader = SpillBlockReader::open(rseg.clone());
+        while !r_reader.is_exhausted() {
+            let key = r_reader.bytes().map_err(spill_io_error)?;
+            let count = u64::from_le_bytes(r_reader.fixed().map_err(spill_io_error)?) as usize;
+            match counts.entry_ref(key.as_slice()) {
+                EntryRef::Occupied(mut entry) => {
+                    *entry.get_mut() = entry.get().saturating_add(count);
+                }
+                EntryRef::Vacant(entry) => {
+                    if part_mem.is_enabled() && part_mem.add(KEY_OVERHEAD.saturating_add(key.len())).is_err() {
+                        return Ok(None);
+                    }
+                    entry.insert(count);
+                }
+            }
+        }
+
+        let mut l_reader = SpillBlockReader::open(left_seg.clone());
+        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut prev_seq: Option<u64> = None;
+        while !l_reader.is_exhausted() {
+            let (seq, left_sid, key, values) = decode_spilled_setop_left(&mut l_reader).map_err(spill_io_error)?;
+            debug_assert!(prev_seq.is_none_or(|p| p < seq));
+            prev_seq = Some(seq);
+            let keep = match mode {
+                SetFilterMode::Intersect { all } => {
+                    if let Some(c) = counts.get_mut(key.as_slice()) {
+                        if *c > 0 {
+                            if all {
+                                *c -= 1;
+                            } else {
+                                *c = 0;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                SetFilterMode::Except { all } => {
+                    if let Some(c) = counts.get_mut(key.as_slice()) {
+                        if *c > 0 {
+                            if all {
+                                *c -= 1;
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                }
+            };
+            if keep {
+                (seq, left_sid, values).encode(run_writer.buf());
+                run_writer.maybe_flush()?;
+            }
+        }
+        Ok(Some((run_writer.finish()?, counts.len())))
+    })();
+
+    match attempt? {
+        Some((maybe_run, _)) => {
+            if let Some(seg) = maybe_run {
+                runs.push_segment(seg);
+            }
+            Ok(())
+        }
+        None => {
+            if depth >= MAX_SPILL_RECURSION_DEPTH {
+                return Err(StreamError::MemoryBudgetExceeded);
+            }
+            let next_seed = seed + 1;
+            let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
+            let mut sub_r = Vec::with_capacity(sub_parts);
+            let mut sub_l = Vec::with_capacity(sub_parts);
+            for _ in 0..sub_parts {
+                sub_r.push(SpillBlockWriter::create(sub_flush)?);
+                sub_l.push(SpillBlockWriter::create(sub_flush)?);
+            }
+            {
+                let mut reader = SpillBlockReader::open(rseg);
+                while !reader.is_exhausted() {
+                    let key = reader.bytes().map_err(spill_io_error)?;
+                    let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
+                    let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
+                    let buf = sub_r[q].buf();
+                    put_bytes(buf, &key);
+                    buf.extend_from_slice(&count.to_le_bytes());
+                    sub_r[q].maybe_flush()?;
+                }
+            }
+            {
+                let mut reader = SpillBlockReader::open(left_seg);
+                while !reader.is_exhausted() {
+                    let (seq, left_sid, key, values) =
+                        decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
+                    let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
+                    let buf = sub_l[q].buf();
+                    buf.extend_from_slice(&seq.to_le_bytes());
+                    buf.extend_from_slice(&left_sid.to_le_bytes());
+                    put_bytes(buf, &key);
+                    put_len(buf, values.len());
+                    for val in &values {
+                        encode_value(val, buf);
+                    }
+                    sub_l[q].maybe_flush()?;
+                }
+            }
+            let mut sub_r_segs = Vec::with_capacity(sub_parts);
+            for w in sub_r {
+                sub_r_segs.push(w.finish()?);
+            }
+            let mut sub_l_segs = Vec::with_capacity(sub_parts);
+            for w in sub_l {
+                sub_l_segs.push(w.finish()?);
+            }
+            for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
+                if let Some(sl) = sl {
+                    eval_spilled_setop_partition(sr, sl, mode, next_seed, depth + 1, runs, tracker)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+impl SpilledSetFilterStream {
+    fn next_batch(&mut self, default_names: &[String]) -> StreamResult<Option<ColumnBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let Some(merge) = self.merge.as_mut() else {
+            self.done = true;
+            return Ok(None);
+        };
+        let first = match self.peeked.take() {
+            Some(row) => row,
+            None => match merge.next()? {
+                Some(row) => row,
+                None => {
+                    self.done = true;
+                    self.merge = None;
+                    return Ok(None);
+                }
+            },
+        };
+        let target_sid = first.1;
+        let num_cols = first.2.len();
+        let mut batch_bytes: usize = first
+            .2
+            .iter()
+            .map(|v| std::mem::size_of::<Value>() + estimate_value(v))
+            .sum();
+        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
+        for (col, val) in cols.iter_mut().zip(first.2) {
+            col.push(val);
+        }
+        let mut row_count = 1usize;
+        while row_count < SPILL_OUTPUT_BATCH_ROWS && batch_bytes < self.max_batch_bytes {
+            match merge.next()? {
+                Some(row) if row.1 == target_sid && row.2.len() == num_cols => {
+                    for val in &row.2 {
+                        batch_bytes = batch_bytes.saturating_add(std::mem::size_of::<Value>() + estimate_value(val));
+                    }
+                    for (col, val) in cols.iter_mut().zip(row.2) {
+                        col.push(val);
+                    }
+                    row_count += 1;
+                }
+                Some(other) => {
+                    self.peeked = Some(other);
+                    break;
+                }
+                None => {
+                    self.done = true;
+                    self.merge = None;
+                    break;
+                }
+            }
+        }
+        let names = self
+            .left_schemas
+            .get(target_sid as usize)
+            .cloned()
+            .unwrap_or_else(|| default_names.to_vec());
+        let columns = cols
+            .into_iter()
+            .map(|data| {
+                let mut null = Bitmap::all_set(row_count);
+                let mut missing = Bitmap::all_set(row_count);
+                for (i, v) in data.iter().enumerate() {
+                    match v {
+                        Value::Missing => missing.unset(i),
+                        Value::Null => null.unset(i),
+                        _ => {}
+                    }
+                }
+                TypedColumn::Mixed { data, null, missing }
+            })
+            .collect();
+        Ok(Some(ColumnBatch {
+            columns,
+            names,
+            selection: SelectionVector::All,
+            len: row_count,
+        }))
     }
 }
 
 impl BatchStream for BatchSetFilterOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        let bag = &mut self.bag;
-
-        while let Some(mut batch) = self.left.next_batch()? {
-            let Some(sid) = bag.schema_id(&batch.names) else {
-                match self.mode {
-                    // Column names never appeared on right: no row can match.
-                    SetFilterMode::Intersect { .. } => continue,
-                    // No row matches right: every active left row survives.
-                    SetFilterMode::Except { .. } => {
-                        if batch.selection.any_active(batch.len) {
-                            return Ok(Some(batch));
-                        }
-                        continue;
-                    }
-                }
+        if matches!(self.state, SetFilterState::SpilledPending { .. }) {
+            let dummy = SpilledSetFilterStream {
+                merge: None,
+                left_schemas: Vec::new(),
+                peeked: None,
+                max_batch_bytes: 0,
+                done: true,
             };
+            let prev = std::mem::replace(&mut self.state, SetFilterState::SpilledDraining(dummy));
+            let SetFilterState::SpilledPending { left, spilled_right } = prev else {
+                unreachable!();
+            };
+            let stream = Self::run_spilled(left, spilled_right, self.mode)?;
+            self.state = SetFilterState::SpilledDraining(stream);
+        }
+        match &mut self.state {
+            SetFilterState::SpilledDraining(stream) => stream.next_batch(&self.schema.names),
+            SetFilterState::SpilledPending { .. } => unreachable!(),
+            SetFilterState::InMemory { left, bag, key } => {
+                while let Some(mut batch) = left.next_batch()? {
+                    let Some(sid) = bag.schema_id(&batch.names) else {
+                        match self.mode {
+                            SetFilterMode::Intersect { .. } => continue,
+                            SetFilterMode::Except { .. } => {
+                                if batch.selection.any_active(batch.len) {
+                                    return Ok(Some(batch));
+                                }
+                                continue;
+                            }
+                        }
+                    };
 
-            let sid_bytes = sid.to_le_bytes();
-            let mut selected: Option<Bitmap> = None;
+                    let sid_bytes = sid.to_le_bytes();
+                    let mut selected: Option<Bitmap> = None;
 
-            for row in 0..batch.len {
-                if !batch.selection.is_active(row, batch.len) {
-                    continue;
-                }
-                self.key.clear();
-                self.key.extend_from_slice(&sid_bytes);
-                for column in &batch.columns {
-                    encode_column(column, row, &mut self.key);
-                }
+                    for row in 0..batch.len {
+                        if !batch.selection.is_active(row, batch.len) {
+                            continue;
+                        }
+                        key.clear();
+                        key.extend_from_slice(&sid_bytes);
+                        for column in &batch.columns {
+                            encode_column(column, row, key);
+                        }
 
-                let keep = match self.mode {
-                    SetFilterMode::Intersect { all } => {
-                        if let Some(count) = bag.counts.get_mut(self.key.as_slice()) {
-                            if *count > 0 {
-                                if all {
-                                    *count -= 1;
+                        let keep = match self.mode {
+                            SetFilterMode::Intersect { all } => {
+                                if let Some(count) = bag.counts.get_mut(key.as_slice()) {
+                                    if *count > 0 {
+                                        if all {
+                                            *count -= 1;
+                                        } else {
+                                            *count = 0;
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 } else {
-                                    *count = 0;
+                                    false
                                 }
-                                true
-                            } else {
-                                false
                             }
-                        } else {
-                            false
-                        }
-                    }
-                    SetFilterMode::Except { all } => {
-                        if let Some(count) = bag.counts.get_mut(self.key.as_slice()) {
-                            if *count > 0 {
-                                if all {
-                                    *count -= 1;
+                            SetFilterMode::Except { all } => {
+                                if let Some(count) = bag.counts.get_mut(key.as_slice()) {
+                                    if *count > 0 {
+                                        if all {
+                                            *count -= 1;
+                                        }
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    true
                                 }
-                                false
-                            } else {
-                                true
                             }
-                        } else {
-                            true
-                        }
-                    }
-                };
+                        };
 
-                if keep {
-                    selected.get_or_insert_with(|| Bitmap::all_unset(batch.len)).set(row);
+                        if keep {
+                            selected.get_or_insert_with(|| Bitmap::all_unset(batch.len)).set(row);
+                        }
+                    }
+
+                    if let Some(bitmap) = selected {
+                        batch.selection = SelectionVector::Bitmap(bitmap);
+                        return Ok(Some(batch));
+                    }
                 }
-            }
-
-            if let Some(bitmap) = selected {
-                batch.selection = SelectionVector::Bitmap(bitmap);
-                return Ok(Some(batch));
+                // Release right-side memory reservation once left is exhausted.
+                let _ = bag.memory.resize(0);
+                Ok(None)
             }
         }
-        // Release right-side memory reservation once left is exhausted.
-        let _ = self.bag.memory.resize(0);
-        Ok(None)
     }
 
     fn schema(&self) -> &BatchSchema {
@@ -271,7 +771,10 @@ impl BatchStream for BatchSetFilterOperator {
     }
 
     fn close(&self) {
-        self.left.close();
+        match &self.state {
+            SetFilterState::InMemory { left, .. } | SetFilterState::SpilledPending { left, .. } => left.close(),
+            SetFilterState::SpilledDraining(_) => {}
+        }
     }
 }
 

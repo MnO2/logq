@@ -649,6 +649,7 @@ impl Node {
                 // right-side build.
                 if threads <= 1
                     && join_build == crate::execution::join_build::JoinBuild::Choose
+                    && crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_none()
                     && crate::execution::join_build::planned_build_side(left, right, *join_type)
                         == crate::execution::join_build::BuildSide::Left
                 {
@@ -686,17 +687,29 @@ impl Node {
                     return Some(stream);
                 }
                 // Build right hash table first (closing right before opening left to avoid
-                // overlapping thread pools).
-                let right_fields = right.compute_required_fields_for_batch();
-                let right_stream = match right.try_get_batch_limited(variables, registry, &right_fields, None, options)
-                {
-                    Some(Ok(stream)) => stream,
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => return None,
+                // overlapping thread pools). When a tight `--max-memory` budget (`>= 128 KiB`)
+                // already fell back from the parallel pipeline above, stream inputs on 1 thread
+                // so `MorselStreamingStream`'s reorder buffer does not consume the Grace spill
+                // budget.
+                let spill_single_thread = threads > 1
+                    && memory
+                        .limit()
+                        .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET);
+                let join_side_options = if spill_single_thread {
+                    BatchOptions { threads: 1, ..options }
+                } else {
+                    options
                 };
+                let right_fields = right.compute_required_fields_for_batch();
+                let right_stream =
+                    match right.try_get_batch_limited(variables, registry, &right_fields, None, join_side_options) {
+                        Some(Ok(stream)) => stream,
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => return None,
+                    };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-                let table = match crate::execution::batch_hash_join::HashJoinTable::build(
+                let built = match crate::execution::batch_hash_join::HashJoinTable::build_or_spill(
                     right_stream,
                     &right_keys,
                     memory.clone(),
@@ -705,22 +718,40 @@ impl Node {
                     Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
                 };
                 let left_fields = left.compute_required_fields_for_batch();
-                let left_stream = match left.try_get_batch_limited(variables, registry, &left_fields, None, options) {
-                    Some(Ok(stream)) => stream,
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => return None,
-                };
-                let op = crate::execution::batch_hash_join::BatchHashJoinOperator::new(
-                    left_stream,
-                    table,
-                    left_keys,
-                    residual.as_deref().cloned(),
-                    *join_type,
-                    scoped_projections,
-                    variables.clone(),
-                    registry.clone(),
-                );
-                Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+                let left_stream =
+                    match left.try_get_batch_limited(variables, registry, &left_fields, None, join_side_options) {
+                        Some(Ok(stream)) => stream,
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => return None,
+                    };
+                match built {
+                    crate::execution::batch_hash_join::JoinBuildResult::InMemory(table) => {
+                        let op = crate::execution::batch_hash_join::BatchHashJoinOperator::new(
+                            left_stream,
+                            table,
+                            left_keys,
+                            residual.as_deref().cloned(),
+                            *join_type,
+                            scoped_projections,
+                            variables.clone(),
+                            registry.clone(),
+                        );
+                        Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+                    }
+                    crate::execution::batch_hash_join::JoinBuildResult::Spilled(spilled_right) => {
+                        let op = crate::execution::batch_hash_join::GraceHashJoinOperator::new(
+                            left_stream,
+                            spilled_right,
+                            left_keys,
+                            residual.as_deref().cloned(),
+                            *join_type,
+                            scoped_projections,
+                            variables.clone(),
+                            registry.clone(),
+                        );
+                        Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+                    }
+                }
             }
             Node::Union(left, right) => {
                 let left_json = left.required_json_projection(variables);
@@ -819,7 +850,8 @@ impl Node {
                     Some(Err(e)) => return Some(Err(e)),
                     None => return None,
                 };
-                let bag = match crate::execution::batch_setop::RightRowBag::build(right_stream, memory.clone()) {
+                let bag = match crate::execution::batch_setop::RightRowBag::build_or_spill(right_stream, memory.clone())
+                {
                     Ok(bag) => bag,
                     Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
                 };
@@ -878,7 +910,8 @@ impl Node {
                     Some(Err(e)) => return Some(Err(e)),
                     None => return None,
                 };
-                let bag = match crate::execution::batch_setop::RightRowBag::build(right_stream, memory.clone()) {
+                let bag = match crate::execution::batch_setop::RightRowBag::build_or_spill(right_stream, memory.clone())
+                {
                     Ok(bag) => bag,
                     Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
                 };

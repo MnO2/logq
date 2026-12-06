@@ -331,4 +331,258 @@ theorem except_distinct_spec (left right : List Row) :
     except false left right = left.filter (fun r => countKey (namedRowKey r) right == 0) :=
   exceptLoop_false_eq_filter (buildBag right) left
 
+/-! ## Partitioned hash spill for INTERSECT and EXCEPT -/
+
+/-- Sequence-tagged `INTERSECT [ALL]` over a partition of left rows. -/
+def intersectTaggedLoop (all : Bool) (bag : Bag) : List (Row × Nat) → List (Row × Nat) × Bag
+  | [] => ([], bag)
+  | e :: es =>
+    let k := namedRowKey e.1
+    if bag k > 0 then
+      let bag' := if all then decBag bag k else clearBag bag k
+      let (out, bag'') := intersectTaggedLoop all bag' es
+      (e :: out, bag'')
+    else
+      intersectTaggedLoop all bag es
+
+/-- Sequence-tagged `EXCEPT [ALL]` over a partition of left rows. -/
+def exceptTaggedLoop (all : Bool) (bag : Bag) : List (Row × Nat) → List (Row × Nat) × Bag
+  | [] => ([], bag)
+  | e :: es =>
+    let k := namedRowKey e.1
+    if all then
+      if bag k > 0 then
+        exceptTaggedLoop all (decBag bag k) es
+      else
+        let (out, bag') := exceptTaggedLoop all bag es
+        (e :: out, bag')
+    else
+      if bag k > 0 then
+        exceptTaggedLoop all bag es
+      else
+        let (out, bag') := exceptTaggedLoop all bag es
+        (e :: out, bag')
+
+private theorem intersectTaggedLoop_map_fst (all : Bool) (bag : Bag) (tagged : List (Row × Nat)) :
+    (intersectTaggedLoop all bag tagged).1.map Prod.fst =
+      (intersectLoop all bag (tagged.map Prod.fst)).1 := by
+  induction tagged generalizing bag with
+  | nil => rfl
+  | cons e es ih =>
+    simp only [intersectTaggedLoop, intersectLoop, List.map_cons]
+    split
+    · simp only [List.map_cons]
+      exact congrArg (e.1 :: ·) (ih _)
+    · exact ih bag
+
+private theorem exceptTaggedLoop_map_fst (all : Bool) (bag : Bag) (tagged : List (Row × Nat)) :
+    (exceptTaggedLoop all bag tagged).1.map Prod.fst =
+      (exceptLoop all bag (tagged.map Prod.fst)).1 := by
+  cases all with
+  | true =>
+    induction tagged generalizing bag with
+    | nil => rfl
+    | cons e es ih =>
+      simp only [exceptTaggedLoop, exceptLoop, List.map_cons, ite_true]
+      split
+      · exact ih _
+      · simp only [List.map_cons]
+        exact congrArg (e.1 :: ·) (ih bag)
+  | false =>
+    induction tagged generalizing bag with
+    | nil => rfl
+    | cons e es ih =>
+      simp only [exceptTaggedLoop, exceptLoop, List.map_cons, Bool.false_eq_true, ite_false]
+      split
+      · exact ih bag
+      · simp only [List.map_cons]
+        exact congrArg (e.1 :: ·) (ih bag)
+
+private theorem intersectTaggedLoop_sublist (all : Bool) (bag : Bag) (tagged : List (Row × Nat)) :
+    (intersectTaggedLoop all bag tagged).1.Sublist tagged := by
+  induction tagged generalizing bag with
+  | nil => exact List.Sublist.slnil
+  | cons e es ih =>
+    simp only [intersectTaggedLoop]
+    split
+    · exact List.Sublist.cons_cons e (ih _)
+    · exact List.Sublist.cons e (ih bag)
+
+private theorem exceptTaggedLoop_sublist (all : Bool) (bag : Bag) (tagged : List (Row × Nat)) :
+    (exceptTaggedLoop all bag tagged).1.Sublist tagged := by
+  cases all with
+  | true =>
+    induction tagged generalizing bag with
+    | nil => exact List.Sublist.slnil
+    | cons e es ih =>
+      simp only [exceptTaggedLoop, ite_true]
+      split
+      · exact List.Sublist.cons e (ih _)
+      · exact List.Sublist.cons_cons e (ih bag)
+  | false =>
+    induction tagged generalizing bag with
+    | nil => exact List.Sublist.slnil
+    | cons e es ih =>
+      simp only [exceptTaggedLoop, Bool.false_eq_true, ite_false]
+      split
+      · exact List.Sublist.cons e (ih bag)
+      · exact List.Sublist.cons_cons e (ih bag)
+
+private theorem buildBag_filter_eq (q : NamedKey → Bool) (right : List Row) (k : NamedKey)
+    (hq : q k = true) :
+    buildBag (right.filter fun r => q (namedRowKey r)) k = buildBag right k := by
+  unfold buildBag countKey
+  rw [List.filter_filter]
+  congr 1
+  apply List.filter_congr
+  intro r _
+  cases hkr : (namedRowKey r == k) with
+  | false => simp
+  | true =>
+    have heq : namedRowKey r = k := by simpa using hkr
+    simp [heq, hq]
+
+private theorem intersectTaggedLoop_filter_comm (all : Bool) (q : NamedKey → Bool) :
+    ∀ (tagged : List (Row × Nat)) (bag₁ bag₂ : Bag),
+      (∀ k, q k = true → bag₁ k = bag₂ k) →
+      (intersectTaggedLoop all bag₁ (tagged.filter fun e => q (namedRowKey e.1))).1 =
+        (intersectTaggedLoop all bag₂ tagged).1.filter fun e => q (namedRowKey e.1)
+  | [], _, _, _ => rfl
+  | e :: es, bag₁, bag₂, hbag => by
+    simp only [List.filter_cons, intersectTaggedLoop]
+    cases hqe : q (namedRowKey e.1) with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      split
+      · simp only [List.filter_cons, hqe, Bool.false_eq_true, ↓reduceIte]
+        apply intersectTaggedLoop_filter_comm all q es bag₁ _
+        intro k hqk
+        have hne : k ≠ namedRowKey e.1 := fun h => by rw [h, hqe] at hqk; cases hqk
+        cases all <;> simp [decBag, clearBag, hne, hbag k hqk]
+      · exact intersectTaggedLoop_filter_comm all q es bag₁ bag₂ hbag
+    | true =>
+      simp only [↓reduceIte, intersectTaggedLoop, hbag (namedRowKey e.1) hqe]
+      split
+      · simp only [List.filter_cons, hqe, ↓reduceIte]
+        congr 1
+        apply intersectTaggedLoop_filter_comm all q es _ _
+        intro k hqk
+        by_cases hk : k = namedRowKey e.1
+        · subst hk; cases all <;> simp [decBag, clearBag, hbag _ hqk]
+        · cases all <;> simp [decBag, clearBag, hk, hbag k hqk]
+      · exact intersectTaggedLoop_filter_comm all q es bag₁ bag₂ hbag
+
+private theorem exceptTaggedLoop_filter_comm (all : Bool) (q : NamedKey → Bool) :
+    ∀ (tagged : List (Row × Nat)) (bag₁ bag₂ : Bag),
+      (∀ k, q k = true → bag₁ k = bag₂ k) →
+      (exceptTaggedLoop all bag₁ (tagged.filter fun e => q (namedRowKey e.1))).1 =
+        (exceptTaggedLoop all bag₂ tagged).1.filter fun e => q (namedRowKey e.1)
+  | [], _, _, _ => rfl
+  | e :: es, bag₁, bag₂, hbag => by
+    cases all with
+    | true =>
+      simp only [List.filter_cons, exceptTaggedLoop, ite_true]
+      cases hqe : q (namedRowKey e.1) with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        split
+        · apply exceptTaggedLoop_filter_comm true q es bag₁ _
+          intro k hqk
+          have hne : k ≠ namedRowKey e.1 := fun h => by rw [h, hqe] at hqk; cases hqk
+          simp [decBag, hne, hbag k hqk]
+        · simp only [List.filter_cons, hqe, Bool.false_eq_true, ↓reduceIte]
+          exact exceptTaggedLoop_filter_comm true q es bag₁ bag₂ hbag
+      | true =>
+        simp only [↓reduceIte, exceptTaggedLoop, hbag (namedRowKey e.1) hqe]
+        split
+        · apply exceptTaggedLoop_filter_comm true q es _ _
+          intro k hqk
+          by_cases hk : k = namedRowKey e.1
+          · subst hk; simp [decBag, hbag _ hqk]
+          · simp [decBag, hk, hbag k hqk]
+        · simp only [List.filter_cons, hqe, ↓reduceIte]
+          congr 1
+          exact exceptTaggedLoop_filter_comm true q es bag₁ bag₂ hbag
+    | false =>
+      simp only [List.filter_cons, exceptTaggedLoop, Bool.false_eq_true, ite_false]
+      cases hqe : q (namedRowKey e.1) with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        split
+        · exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
+        · simp only [List.filter_cons, hqe, Bool.false_eq_true, ↓reduceIte]
+          exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
+      | true =>
+        simp only [↓reduceIte, exceptTaggedLoop, Bool.false_eq_true,
+          hbag (namedRowKey e.1) hqe]
+        split
+        · exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
+        · simp only [List.filter_cons, hqe, ↓reduceIte]
+          congr 1
+          exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
+
+/-- **Partitioned hash spill for `INTERSECT [ALL]` equals sequential `INTERSECT [ALL]`.**
+Hash-partitioning `right` and sequence-tagged `left` (`left.zipIdx 0`) into `numParts` buckets
+via `part`, evaluating `INTERSECT [ALL]` independently inside each partition, and restoring
+left arrival order by `seq` yields exact `SetOp.intersect all left right`. -/
+theorem partitionedIntersect_eq_intersect (all : Bool) (numParts : Nat) (part : NamedKey → Nat)
+    (hpart : ∀ k, part k < numParts) (left right : List Row) :
+    (Sort.stableSort (fun a b => compare a.2 b.2)
+      (((List.range numParts).map fun p =>
+        let rightP := right.filter fun r => part (namedRowKey r) == p
+        let leftP := (left.zipIdx 0).filter fun e => part (namedRowKey e.1) == p
+        (intersectTaggedLoop all (buildBag rightP) leftP).1).flatten)).map Prod.fst
+      = intersect all left right := by
+  let target := (intersectTaggedLoop all (buildBag right) (left.zipIdx 0)).1
+  have hmap :
+      ((List.range numParts).map fun p =>
+        (intersectTaggedLoop all (buildBag (right.filter fun r => part (namedRowKey r) == p))
+          ((left.zipIdx 0).filter fun e => part (namedRowKey e.1) == p)).1) =
+      ((List.range numParts).map fun p => target.filter fun e => part (namedRowKey e.1) == p) := by
+    apply List.map_congr_left
+    intro p _
+    exact intersectTaggedLoop_filter_comm all (fun k => part k == p) (left.zipIdx 0)
+      (buildBag (right.filter fun r => part (namedRowKey r) == p)) (buildBag right)
+      (fun k hqk => buildBag_filter_eq (fun k => part k == p) right k hqk)
+  rw [hmap]
+  have hperm := range_filter_flatten_perm (fun e : Row × Nat => part (namedRowKey e.1))
+    numParts target (fun e _ => hpart (namedRowKey e.1))
+  have hstrict : target.Pairwise (fun a b => a.2 < b.2) :=
+    (Sort.zipIdx_pairwise_snd_lt left 0).sublist (intersectTaggedLoop_sublist all _ _)
+  rw [sortBySeq_eq_of_perm_strict hperm hstrict]
+  rw [intersectTaggedLoop_map_fst, List.zipIdx_map_fst]
+  rfl
+
+/-- **Partitioned hash spill for `EXCEPT [ALL]` equals sequential `EXCEPT [ALL]`.**
+Hash-partitioning `right` and sequence-tagged `left` (`left.zipIdx 0`) into `numParts` buckets
+via `part`, evaluating `EXCEPT [ALL]` independently inside each partition, and restoring
+left arrival order by `seq` yields exact `SetOp.except all left right`. -/
+theorem partitionedExcept_eq_except (all : Bool) (numParts : Nat) (part : NamedKey → Nat)
+    (hpart : ∀ k, part k < numParts) (left right : List Row) :
+    (Sort.stableSort (fun a b => compare a.2 b.2)
+      (((List.range numParts).map fun p =>
+        let rightP := right.filter fun r => part (namedRowKey r) == p
+        let leftP := (left.zipIdx 0).filter fun e => part (namedRowKey e.1) == p
+        (exceptTaggedLoop all (buildBag rightP) leftP).1).flatten)).map Prod.fst
+      = except all left right := by
+  let target := (exceptTaggedLoop all (buildBag right) (left.zipIdx 0)).1
+  have hmap :
+      ((List.range numParts).map fun p =>
+        (exceptTaggedLoop all (buildBag (right.filter fun r => part (namedRowKey r) == p))
+          ((left.zipIdx 0).filter fun e => part (namedRowKey e.1) == p)).1) =
+      ((List.range numParts).map fun p => target.filter fun e => part (namedRowKey e.1) == p) := by
+    apply List.map_congr_left
+    intro p _
+    exact exceptTaggedLoop_filter_comm all (fun k => part k == p) (left.zipIdx 0)
+      (buildBag (right.filter fun r => part (namedRowKey r) == p)) (buildBag right)
+      (fun k hqk => buildBag_filter_eq (fun k => part k == p) right k hqk)
+  rw [hmap]
+  have hperm := range_filter_flatten_perm (fun e : Row × Nat => part (namedRowKey e.1))
+    numParts target (fun e _ => hpart (namedRowKey e.1))
+  have hstrict : target.Pairwise (fun a b => a.2 < b.2) :=
+    (Sort.zipIdx_pairwise_snd_lt left 0).sublist (exceptTaggedLoop_sublist all _ _)
+  rw [sortBySeq_eq_of_perm_strict hperm hstrict]
+  rw [exceptTaggedLoop_map_fst, List.zipIdx_map_fst]
+  rfl
+
 end Logq.SetOp

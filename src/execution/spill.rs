@@ -79,20 +79,13 @@ const TAG_HTTP_REQUEST: u8 = 9;
 const TAG_OBJECT: u8 = 10;
 const TAG_ARRAY: u8 = 11;
 
-// Columnar TypedColumn tags (consumed by Grace Hash Join / columnar spill in Milestones 1.2-1.3).
-#[allow(dead_code)]
+// Columnar TypedColumn tags.
 const COL_INT64: u8 = 0;
-#[allow(dead_code)]
 const COL_FLOAT64: u8 = 1;
-#[allow(dead_code)]
 const COL_BOOLEAN: u8 = 2;
-#[allow(dead_code)]
 const COL_UTF8: u8 = 3;
-#[allow(dead_code)]
 const COL_DICT_UTF8: u8 = 4;
-#[allow(dead_code)]
 const COL_DATETIME: u8 = 5;
-#[allow(dead_code)]
 const COL_MIXED: u8 = 6;
 
 pub(crate) fn spill_io_error(error: io::Error) -> StreamError {
@@ -766,7 +759,6 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
 // Columnar ColumnBatch codec (compacts active rows; preserves TypedColumns lossless)
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 fn encode_bitmap(bm: &Bitmap, len: usize, out: &mut Vec<u8>) {
     let words = len.div_ceil(64);
     for w in 0..words {
@@ -775,7 +767,6 @@ fn encode_bitmap(bm: &Bitmap, len: usize, out: &mut Vec<u8>) {
     }
 }
 
-#[allow(dead_code)]
 fn decode_bitmap(reader: &mut SpillBlockReader, len: usize) -> io::Result<Bitmap> {
     let word_count = len.div_ceil(64);
     let mut words = Vec::with_capacity(word_count);
@@ -790,7 +781,6 @@ fn decode_bitmap(reader: &mut SpillBlockReader, len: usize) -> io::Result<Bitmap
     Ok(Bitmap { words })
 }
 
-#[allow(dead_code)]
 fn compact_bitmap(src: &Bitmap, active_rows: &[usize]) -> Bitmap {
     let mut bm = Bitmap::all_unset(active_rows.len());
     for (dst_idx, &src_row) in active_rows.iter().enumerate() {
@@ -804,7 +794,6 @@ fn compact_bitmap(src: &Bitmap, active_rows: &[usize]) -> Bitmap {
 /// Encode the selected rows of `batch` into `out` in a compact columnar format.
 /// If `rows` is `None`, encodes every active row according to `batch.selection`; if `Some(slice)`,
 /// encodes only those row indices (used when scattering a batch across hash partitions).
-#[allow(dead_code)]
 pub(crate) fn encode_batch_rows(batch: &ColumnBatch, rows: Option<&[usize]>, out: &mut Vec<u8>) {
     let owned_active: Vec<usize>;
     let active: &[usize] = match rows {
@@ -923,7 +912,6 @@ pub(crate) fn encode_batch_rows(batch: &ColumnBatch, rows: Option<&[usize]>, out
     }
 }
 
-#[allow(dead_code)]
 fn encode_full_batch(batch: &ColumnBatch, out: &mut Vec<u8>) {
     let n = batch.len;
     put_len(out, n);
@@ -1014,7 +1002,6 @@ fn encode_full_batch(batch: &ColumnBatch, out: &mut Vec<u8>) {
 }
 
 /// Decode one columnar [`ColumnBatch`] written by [`encode_batch_rows`].
-#[allow(dead_code)]
 pub(crate) fn decode_batch(reader: &mut SpillBlockReader, names: Vec<String>) -> io::Result<ColumnBatch> {
     let n = reader.len()?;
     let num_cols = reader.len()?;

@@ -1196,18 +1196,24 @@ fn error_kind(stderr: &str) -> Option<&'static str> {
 static SPILL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Runs made on a `-hspill` pipeline (forced partitioned hash spill for GROUP BY & DISTINCT).
 static HASH_SPILL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Runs made on a `-jspill` pipeline (forced Grace Hash Join & partitioned SetOp spill).
+static JOIN_SPILL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A pipeline named `<base>-spill` is `<base>` with the full sort forced through the external
 /// merge sort: `LOGQ_SORT_RUN_ROWS` cuts a sorted run every one to three rows and
 /// `LOGQ_SORT_FAN_IN=2` makes the merge take several passes (`kWayMerge_passes`).
 /// A pipeline named `<base>-hspill` forces partitioned hash spill on GROUP BY and DISTINCT
 /// (`LOGQ_SPILL_GROUP_ROWS=2`, `LOGQ_SPILL_DISTINCT_ROWS=2`, `LOGQ_SORT_FAN_IN=2`).
+/// A pipeline named `<base>-jspill` forces Grace Hash Join and partitioned SetOp spill
+/// (`LOGQ_SPILL_JOIN_ROWS=2`, `LOGQ_SPILL_SETOP_ROWS=2`, `LOGQ_SORT_FAN_IN=2`).
 fn spill_base<'a>(command: &mut Command, sql: &str, pipeline: &'a str) -> &'a str {
     command
         .env_remove("LOGQ_SORT_RUN_ROWS")
         .env_remove("LOGQ_SORT_FAN_IN")
         .env_remove("LOGQ_SPILL_GROUP_ROWS")
-        .env_remove("LOGQ_SPILL_DISTINCT_ROWS");
+        .env_remove("LOGQ_SPILL_DISTINCT_ROWS")
+        .env_remove("LOGQ_SPILL_JOIN_ROWS")
+        .env_remove("LOGQ_SPILL_SETOP_ROWS");
     if let Some(base) = pipeline.strip_suffix("-spill") {
         SPILL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         command
@@ -1219,6 +1225,13 @@ fn spill_base<'a>(command: &mut Command, sql: &str, pipeline: &'a str) -> &'a st
         command
             .env("LOGQ_SPILL_GROUP_ROWS", "2")
             .env("LOGQ_SPILL_DISTINCT_ROWS", "2")
+            .env("LOGQ_SORT_FAN_IN", "2");
+        base
+    } else if let Some(base) = pipeline.strip_suffix("-jspill") {
+        JOIN_SPILL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        command
+            .env("LOGQ_SPILL_JOIN_ROWS", "2")
+            .env("LOGQ_SPILL_SETOP_ROWS", "2")
             .env("LOGQ_SORT_FAN_IN", "2");
         base
     } else {
@@ -2324,14 +2337,20 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         if q.sql.contains(" inner join ") {
             pipelines.extend(["batch-left", "parallel-left"]);
         }
+        // `Join.graceHashJoin_eq_joinSpec` & `SetOp.partitioned{Intersect,Except}_eq_*`:
+        // force Grace Hash Join and partitioned SetOp spill on every join/intersect/except query.
+        if q.sql.contains(" join ") || q.sql.contains(" intersect") || q.sql.contains(" except") {
+            pipelines.extend(["batch-jspill", "parallel-jspill"]);
+        }
         for pipeline in pipelines {
             // The parallel pipeline aggregates a join shard by shard of its left table, which
             // is the model's chunked answer (float sums are added per chunk, then merged). A
-            // join built on its left input is emitted in the left table's order and keeps
-            // the sums of that order at every thread count: the sequential answer.
-            let left_built = pipeline.ends_with("-left")
+            // join built on its left input or spilled via Grace Hash Join is emitted in the
+            // left table's sequential order and keeps the sums of that order at every thread count.
+            let seq_join = pipeline.ends_with("-left")
+                || pipeline.ends_with("-jspill")
                 || (q.sql.contains(" inner join ") && 2 * shard_bytes(dir.path(), "a") <= shard_bytes(dir.path(), "b"));
-            let answer = if pipeline.starts_with("parallel") && !left_built {
+            let answer = if pipeline.starts_with("parallel") && !seq_join {
                 chunked_answer
             } else {
                 seq_answer
@@ -2402,10 +2421,16 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
+    let join_spill_runs = JOIN_SPILL_RUNS.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "lean multi-table differential: {scenarios} table pairs, {} join/setop/CTE/subquery queries, 3 pipelines each (5 for INNER joins: both build sides), {} divergences",
+        "lean multi-table differential: {scenarios} table pairs, {} join/setop/CTE/subquery queries, \
+         {join_spill_runs} forced-jspill runs (Grace Hash Join + SetOp spill), {} divergences",
         scenarios * 16,
         failures.len()
+    );
+    assert!(
+        scenarios < 48 || join_spill_runs > 0,
+        "no generated multi-table query ran forced Grace Hash Join / SetOp spill"
     );
     assert!(
         failures.is_empty(),

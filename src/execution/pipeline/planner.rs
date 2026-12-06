@@ -295,7 +295,10 @@ fn extract_pipeline(
                 // A join built on its left input is not a stage over its left leaf: both of
                 // its inputs are read to build its tables, and the join is the pipeline's
                 // source, emitted in ranges of left rows (`join_build.rs`).
-                if join_build == JoinBuild::Choose && planned_build_side(left, right, *join_type) == BuildSide::Left {
+                if join_build == JoinBuild::Choose
+                    && crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_none()
+                    && planned_build_side(left, right, *join_type) == BuildSide::Left
+                {
                     break;
                 }
                 stages_top_down.push(RawStage::HashJoin {
@@ -405,6 +408,9 @@ fn extract_pipeline(
                 join_type,
                 fixed_scan,
             } => {
+                if crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some() {
+                    return None;
+                }
                 let right_fields = right.compute_required_fields_for_batch();
                 let join_options = BatchOptions {
                     fixed_scan: *fixed_scan,
@@ -420,6 +426,14 @@ fn extract_pipeline(
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
                 let table = match HashJoinTable::build(right_stream, &right_keys, memory.clone()) {
                     Ok(t) => t,
+                    Err(crate::execution::types::StreamError::MemoryBudgetExceeded)
+                        if memory
+                            .limit()
+                            .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET) =>
+                    {
+                        // Let `batch_build.rs` handle external Grace Hash Join spill cleanly.
+                        return None;
+                    }
                     Err(err) => return Some(Err(CreateStreamError::Stream(Box::new(err)))),
                 };
                 WorkerOp::HashJoinProbe {
@@ -491,7 +505,9 @@ fn leaf_is_left_built_join(node: &Node, options: BatchOptions<'_>) -> bool {
         Node::HashJoin {
             left, right, join_type, ..
         } => {
-            options.join_build == JoinBuild::Choose && planned_build_side(left, right, *join_type) == BuildSide::Left
+            (options.join_build == JoinBuild::Choose
+                && crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_none()
+                && planned_build_side(left, right, *join_type) == BuildSide::Left)
                 || leaf_is_left_built_join(left, options)
         }
         _ => false,

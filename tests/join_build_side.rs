@@ -1046,8 +1046,10 @@ fn a_memory_budget_is_charged_for_the_side_that_is_built() {
     let unbudgeted = outcome(&tables.files(selective, 4, Build::Right, &[]));
     assert!(unbudgeted.success);
     for threads in [1, 4] {
+        // Under Grace Hash Join spill, even forcing the build onto the large right input at 2MiB
+        // spills hash-partitioned runs and matches the unbudgeted answer byte-for-byte.
         let right = outcome(&tables.files(selective, threads, Build::Right, &["--max-memory", "2MiB"]));
-        assert!(!right.success && right.stderr.contains("memory budget"), "{right:?}");
+        assert_eq!(right, unbudgeted, "{threads} thread(s), build side Right (Grace spill)");
         for build in [Build::Auto, Build::RequireLeft] {
             let left = outcome(&tables.files(selective, threads, build, &["--max-memory", "2MiB"]));
             assert_eq!(left, unbudgeted, "{threads} thread(s), build side {build:?}");

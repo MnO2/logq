@@ -270,3 +270,62 @@ fn set_operations_respect_max_memory_budget() {
         );
     }
 }
+
+#[test]
+fn high_cardinality_set_operations_spill_under_tight_max_memory() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let mut a_buf = String::new();
+    let mut b_buf = String::new();
+    for i in 0..4500usize {
+        let k = (i * 29) % 3500;
+        a_buf.push_str(&format!("{{\"x\":\"setop-key-{k:05}-padding-0123456789abcdef\"}}\n"));
+    }
+    for i in 0..4500usize {
+        let k = (i * 17) % 3500 + 500;
+        b_buf.push_str(&format!("{{\"x\":\"setop-key-{k:05}-padding-0123456789abcdef\"}}\n"));
+    }
+    fs::write(&a_path, a_buf.as_bytes()).unwrap();
+    fs::write(&b_path, b_buf.as_bytes()).unwrap();
+
+    let a_arg = format!("a:jsonl={}", a_path.display());
+    let b_arg = format!("b:jsonl={}", b_path.display());
+    for sql in [
+        "select x from a intersect select x from b",
+        "select x from a intersect all select x from b",
+        "select x from a except select x from b",
+        "select x from a except all select x from b",
+    ] {
+        let unbudgeted = run_setop(&a_path, &b_path, sql, 1, "csv");
+        assert!(unbudgeted.status.success());
+        for threads in ["1", "4"] {
+            let spilled = run_cli(
+                &[
+                    "query",
+                    "--output",
+                    "csv",
+                    "--threads",
+                    threads,
+                    "--max-memory",
+                    "256KiB",
+                    "--table",
+                    &a_arg,
+                    "--table",
+                    &b_arg,
+                    sql,
+                ],
+                None,
+            );
+            assert!(
+                spilled.status.success(),
+                "`{sql}` (threads={threads}) failed at 256KiB: {}",
+                String::from_utf8_lossy(&spilled.stderr)
+            );
+            assert_eq!(
+                spilled.stdout, unbudgeted.stdout,
+                "`{sql}` (threads={threads}) diverged from unbudgeted"
+            );
+        }
+    }
+}

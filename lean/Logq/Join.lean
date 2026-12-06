@@ -1,5 +1,6 @@
 import Logq.Query
 import Logq.Aggregate
+import Logq.GroupMerge
 
 /-!
 # Hash join and morsel-parallel probing
@@ -1030,5 +1031,673 @@ exists is equivalent to checking whether the full subquery result is non-empty. 
 theorem exists_eq_limit_one {α : Type} (rows : List α) :
     !(rows.take 1).isEmpty = !rows.isEmpty := by
   cases rows <;> rfl
+
+/-! ## Grace Hash Join external spill (`graceHashJoin_eq_joinSpec`) -/
+
+section GraceSpill
+
+variable {α β γ ε : Type}
+
+/-- Lexicographic comparator on `(left_seq, match_idx)`. -/
+def lexPairCmp (a b : Nat × Nat) : Ordering :=
+  (compare a.1 b.1).then (compare a.2 b.2)
+
+/-- Strict lexicographic order on `(left_seq, match_idx)`. -/
+def lexPairLt (a b : Nat × Nat) : Prop :=
+  a.1 < b.1 ∨ (a.1 = b.1 ∧ a.2 < b.2)
+
+theorem lexPairCmp_lawful : Sort.Lawful lexPairCmp :=
+  (Sort.Lawful.nat.comap Prod.fst).then (Sort.Lawful.nat.comap Prod.snd)
+
+private theorem lexPairLt_ne_gt {a b : Nat × Nat} (h : lexPairLt a b) :
+    lexPairCmp a b ≠ .gt := by
+  unfold lexPairCmp lexPairLt at *
+  rcases h with h1 | ⟨h1, h2⟩
+  · have : compare a.1 b.1 = .lt := Nat.compare_eq_lt.mpr h1
+    simp [this, Ordering.then]
+  · have hc1 : compare a.1 b.1 = .eq := Nat.compare_eq_eq.mpr h1
+    have hc2 : compare a.2 b.2 = .lt := Nat.compare_eq_lt.mpr h2
+    simp [hc1, hc2, Ordering.then]
+
+private theorem lexPairCmp_eq_iff {a b : Nat × Nat} : lexPairCmp a b = .eq ↔ a = b := by
+  unfold lexPairCmp
+  cases hc1 : compare a.1 b.1 with
+  | lt =>
+    have hlt : a.1 < b.1 := Nat.compare_eq_lt.mp hc1
+    simp only [Ordering.then, reduceCtorEq, false_iff]
+    intro heq; cases heq; omega
+  | gt =>
+    have hgt : b.1 < a.1 := Nat.compare_eq_gt.mp hc1
+    simp only [Ordering.then, reduceCtorEq, false_iff]
+    intro heq; cases heq; omega
+  | eq =>
+    have h1 : a.1 = b.1 := Nat.compare_eq_eq.mp hc1
+    simp only [Ordering.then, Nat.compare_eq_eq]
+    cases a; cases b
+    simp only at h1 ⊢
+    constructor
+    · intro h2; subst h1; subst h2; rfl
+    · intro h; cases h; rfl
+
+private theorem pairwise_lexPairLt_inj :
+    ∀ {l : List (γ × (Nat × Nat))}, l.Pairwise (fun a b => lexPairLt a.2 b.2) →
+      ∀ a ∈ l, ∀ b ∈ l, a.2 = b.2 → a = b
+  | [], _, _, ha, _, _, _ => nomatch ha
+  | x :: xs, hp, a, ha, b, hb, heq => by
+    obtain ⟨hhead, htail⟩ := List.pairwise_cons.mp hp
+    rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+    · rfl
+    · have hlt := hhead b hb'
+      rw [heq] at hlt
+      rcases hlt with h1 | ⟨_, h2⟩ <;> omega
+    · have hlt := hhead a ha'
+      rw [← heq] at hlt
+      rcases hlt with h1 | ⟨_, h2⟩ <;> omega
+    · exact pairwise_lexPairLt_inj htail a ha' b hb' heq
+
+/-- Sorting any permutation of a list whose `(left_seq, match_idx)` pairs strictly increase
+lexicographically recovers the exact original list. -/
+theorem sortByLexPair_eq_of_perm_strict {l m : List (γ × (Nat × Nat))}
+    (hp : m.Perm l) (hstrict : l.Pairwise (fun a b => lexPairLt a.2 b.2)) :
+    Sort.stableSort (fun a b => lexPairCmp a.2 b.2) m = l := by
+  have hcmp : Sort.Lawful (fun a b : γ × (Nat × Nat) => lexPairCmp a.2 b.2) :=
+    lexPairCmp_lawful.comap Prod.snd
+  have hperm : (Sort.stableSort (fun a b => lexPairCmp a.2 b.2) m).Perm l :=
+    (Sort.stableSort_perm _ m).trans hp
+  have hsorted₁ := Sort.stableSort_sorted hcmp m
+  have hsorted₂ : l.Pairwise (fun a b => lexPairCmp a.2 b.2 ≠ .gt) :=
+    hstrict.imp fun h => lexPairLt_ne_gt h
+  refine Sort.eq_of_perm_of_sorted hcmp ?_ hperm hsorted₁ hsorted₂
+  intro a ha b hb hcmpEq
+  have ha' : a ∈ l := hperm.mem_iff.mp ha
+  exact pairwise_lexPairLt_inj hstrict a ha' b hb (lexPairCmp_eq_iff.mp hcmpEq)
+
+/-- Probe one sequence-tagged partition of left rows, returning either all `(row, (left_seq, match_idx))`
+triples emitted by this partition or the first failing `(left_seq, error)` in this partition. -/
+def probeTaggedPart (step : α → Except ε (List γ)) :
+    List (α × Nat) → Except (Nat × ε) (List (γ × (Nat × Nat)))
+  | [] => .ok []
+  | (l, seq) :: rest =>
+    match step l with
+    | .error e => .error (seq, e)
+    | .ok outs =>
+      match probeTaggedPart step rest with
+      | .error err => .error err
+      | .ok tail => .ok (outs.zipIdx 0 |>.map (fun p => (p.1, (seq, p.2))) |>.append tail)
+
+/-- Pick the error with the smallest `left_seq` across a list of partition results. -/
+def pickMinError : List (Except (Nat × ε) (List (γ × (Nat × Nat)))) → Option (Nat × ε)
+  | [] => none
+  | .ok _ :: rest => pickMinError rest
+  | .error (seq, e) :: rest =>
+    match pickMinError rest with
+    | none => some (seq, e)
+    | some (seq', e') => if seq ≤ seq' then some (seq, e) else some (seq', e')
+
+/-- Collect all emitted rows from partition results (used once `pickMinError = none`). -/
+def collectOkRows : List (Except (Nat × ε) (List (γ × (Nat × Nat)))) → List (γ × (Nat × Nat))
+  | [] => []
+  | .ok rows :: rest => rows ++ collectOkRows rest
+  | .error _ :: rest => collectOkRows rest
+
+/-- **Grace Hash Join external spill model:**
+1. Partition non-absent `right` rows into `numParts` buckets via `part ∘ joinKey ∘ rightKey`.
+2. Partition sequence-tagged `left` rows (`left.zipIdx 0`) into an absent-key unmatched lane
+   (NULL-padded for `LEFT JOIN`, empty for `INNER JOIN`) and `numParts` hash buckets.
+3. Independently build and probe each partition `p ∈ 0..numParts-1` (`probeTaggedPart`).
+4. If any partition fails with a residual error, report the error from the globally earliest
+   `left_seq` (`pickMinError`).
+5. Otherwise restore exact `(left_seq, match_idx)` order (`Sort.stableSort`) across all
+   partitions and the absent-key lane. -/
+def graceHashJoin (leftKey : α → List Value) (rightKey : β → List Value)
+    (merge : α → β → γ) (nullPad : α → γ)
+    (residual : α → β → Except ε Truth) (jt : JoinType)
+    (numParts : Nat) (part : List GKey → Nat)
+    (left : List α) (right : List β) : Except ε (List γ) :=
+  let tagged := left.zipIdx 0
+  let absentLane : List (γ × (Nat × Nat)) :=
+    match jt with
+    | .inner => []
+    | .left =>
+      (tagged.filter fun e => hasAbsent (leftKey e.1)).map fun e => (nullPad e.1, (e.2, 0))
+  let partResults := (List.range numParts).map fun p =>
+    let rightP := right.filter fun r => !hasAbsent (rightKey r) && part (joinKey (rightKey r)) == p
+    let leftP := tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p
+    let tableP := buildTable rightKey rightP
+    probeTaggedPart (probeRow leftKey merge nullPad residual jt tableP) leftP
+  match pickMinError partResults with
+  | some (_, err) => .error err
+  | none =>
+    let combined := absentLane ++ collectOkRows partResults
+    .ok ((Sort.stableSort (fun a b => lexPairCmp a.2 b.2) combined).map Prod.fst)
+
+private theorem probeRow_partition_eq_joinRowSpec
+    (leftKey : α → List Value) (rightKey : β → List Value)
+    (merge : α → β → γ) (nullPad : α → γ)
+    (residual : α → β → Except ε Truth) (jt : JoinType)
+    (part : List GKey → Nat) (p : Nat) (right : List β)
+    (l : α) (hna : hasAbsent (leftKey l) = false) (hp : part (joinKey (leftKey l)) = p) :
+    probeRow leftKey merge nullPad residual jt
+        (buildTable rightKey (right.filter fun r => !hasAbsent (rightKey r) && part (joinKey (rightKey r)) == p)) l =
+      joinRowSpec leftKey rightKey merge nullPad residual jt right l := by
+  unfold probeRow joinRowSpec
+  simp only [hna, Bool.false_eq_true, ↓reduceIte]
+  rw [lookupTable_buildTable, List.filter_filter]
+  congr 2
+  funext r
+  unfold keysMatch
+  simp only [hna, Bool.not_false, Bool.true_and]
+  cases hr : hasAbsent (rightKey r) with
+  | true => simp
+  | false =>
+    simp only [Bool.not_false, Bool.true_and]
+    cases hk : (joinKey (leftKey l) == joinKey (rightKey r)) with
+    | false =>
+      have hk' : (joinKey (rightKey r) == joinKey (leftKey l)) = false := by
+        cases h : (joinKey (rightKey r) == joinKey (leftKey l)) with
+        | false => rfl
+        | true =>
+          have heq : joinKey (rightKey r) = joinKey (leftKey l) := by simpa using h
+          rw [heq] at hk; simp at hk
+      simp [hk']
+    | true =>
+      have heq : joinKey (leftKey l) = joinKey (rightKey r) := by simpa using hk
+      simp [← heq, hp]
+
+private theorem probeTaggedPart_congr {s₁ s₂ : α → Except ε (List γ)} :
+    ∀ (xs : List (α × Nat)), (∀ e ∈ xs, s₁ e.1 = s₂ e.1) →
+      probeTaggedPart s₁ xs = probeTaggedPart s₂ xs
+  | [], _ => rfl
+  | (l, seq) :: rest, h => by
+    simp only [probeTaggedPart, h (l, seq) List.mem_cons_self]
+    cases s₂ l with
+    | error e => rfl
+    | ok outs =>
+      rw [probeTaggedPart_congr rest (fun e he => h e (List.mem_cons_of_mem _ he))]
+
+private theorem probeTaggedPart_ok {step : α → Except ε (List γ)} {g : α → List γ} :
+    ∀ (xs : List (α × Nat)), (∀ e ∈ xs, step e.1 = .ok (g e.1)) →
+      probeTaggedPart step xs =
+        .ok (xs.flatMap fun e => (g e.1).zipIdx 0 |>.map fun p => (p.1, (e.2, p.2)))
+  | [], _ => rfl
+  | (l, seq) :: rest, h => by
+    simp only [probeTaggedPart, h (l, seq) List.mem_cons_self, List.flatMap_cons]
+    rw [probeTaggedPart_ok rest (fun e he => h e (List.mem_cons_of_mem _ he))]
+    rfl
+
+private theorem probeTaggedPart_error_spec {step : α → Except ε (List γ)} :
+    ∀ {xs : List (α × Nat)} {seq : Nat} {e : ε},
+      probeTaggedPart step xs = .error (seq, e) →
+      ∃ l, (l, seq) ∈ xs ∧ step l = .error e ∧
+        ∀ l' seq', (l', seq') ∈ xs → seq' < seq →
+          (xs.Pairwise (fun a b => a.2 < b.2)) → ∃ outs, step l' = .ok outs
+  | [], _, _, h => by cases h
+  | (l, s) :: rest, seq, e, h => by
+    simp only [probeTaggedPart] at h
+    cases hsl : step l with
+    | error e0 =>
+      rw [hsl] at h
+      have hpair : (s, e0) = (seq, e) := by simpa using h
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj hpair
+      refine ⟨l, List.mem_cons_self, hsl, ?_⟩
+      intro l' seq' hmem hlt hpw
+      rcases List.mem_cons.mp hmem with heq | htail
+      · cases heq; omega
+      · have := (List.pairwise_cons.mp hpw).1 (l', seq') htail
+        omega
+    | ok outs =>
+      rw [hsl] at h
+      cases hrest : probeTaggedPart step rest with
+      | ok _ => rw [hrest] at h; cases h
+      | error err =>
+        rw [hrest] at h
+        have : err = (seq, e) := by simpa using h
+        subst this
+        obtain ⟨l0, hl0, hstep0, hprev⟩ := probeTaggedPart_error_spec hrest
+        refine ⟨l0, List.mem_cons_of_mem _ hl0, hstep0, ?_⟩
+        intro l' seq' hmem hlt hpw
+        rcases List.mem_cons.mp hmem with heq | htail
+        · cases heq; exact ⟨outs, hsl⟩
+        · exact hprev l' seq' htail hlt (List.pairwise_cons.mp hpw).2
+
+private theorem probeTaggedPart_of_first_error {step : α → Except ε (List γ)} :
+    ∀ {xs : List (α × Nat)} {l0 : α} {seq0 : Nat} {e0 : ε},
+      xs.Pairwise (fun a b => a.2 < b.2) →
+      (l0, seq0) ∈ xs →
+      step l0 = .error e0 →
+      (∀ l' seq', (l', seq') ∈ xs → seq' < seq0 → ∃ outs, step l' = .ok outs) →
+      probeTaggedPart step xs = .error (seq0, e0)
+  | [], _, _, _, _, hmem, _, _ => nomatch hmem
+  | (l, s) :: rest, l0, seq0, e0, hpw, hmem, herr, hok => by
+    obtain ⟨hhead, htail⟩ := List.pairwise_cons.mp hpw
+    simp only [probeTaggedPart]
+    rcases List.mem_cons.mp hmem with heq | hmem'
+    · cases heq; rw [herr]
+    · have hlt : s < seq0 := hhead (l0, seq0) hmem'
+      obtain ⟨outs, hsl⟩ := hok l s List.mem_cons_self hlt
+      rw [hsl]
+      rw [probeTaggedPart_of_first_error htail hmem' herr
+        (fun l' seq' hm hl => hok l' seq' (List.mem_cons_of_mem _ hm) hl)]
+
+private theorem joinRows_error_exists_first {step : α → Except ε (List γ)} :
+    ∀ (left : List α) (k : Nat) (e : ε),
+      joinRows step left = .error e →
+      ∃ l0 seq0, (l0, seq0) ∈ left.zipIdx k ∧ step l0 = .error e ∧
+        ∀ l' seq', (l', seq') ∈ left.zipIdx k → seq' < seq0 → ∃ outs, step l' = .ok outs
+  | [], _, _, h => by cases h
+  | l :: ls, k, e, h => by
+    simp only [joinRows] at h
+    cases hsl : step l with
+    | error e0 =>
+      rw [hsl] at h
+      have he : e0 = e := by simpa [bind, Except.bind] using h
+      subst he
+      refine ⟨l, k, by simp [List.zipIdx_cons], hsl, ?_⟩
+      intro l' seq' hmem hlt
+      have hge := List.le_snd_of_mem_zipIdx hmem
+      omega
+    | ok outs =>
+      rw [hsl] at h
+      cases hrest : joinRows step ls with
+      | ok _ => rw [hrest] at h; cases h
+      | error e' =>
+        rw [hrest] at h
+        have he : e' = e := by simpa [bind, Except.bind] using h
+        subst he
+        obtain ⟨l0, seq0, hm, hstep0, hprev⟩ := joinRows_error_exists_first ls (k + 1) e' hrest
+        refine ⟨l0, seq0, by simp [List.zipIdx_cons, hm], hstep0, ?_⟩
+        intro l' seq' hmem hlt
+        simp only [List.zipIdx_cons, List.mem_cons] at hmem
+        rcases hmem with heq | hmem'
+        · cases heq; exact ⟨outs, hsl⟩
+        · exact hprev l' seq' hmem' hlt
+
+private theorem joinRows_ok_all {step : α → Except ε (List γ)} :
+    ∀ (left : List α) (outs : List γ),
+      joinRows step left = .ok outs →
+      ∃ g : α → List γ, (∀ l ∈ left, step l = .ok (g l)) ∧ outs = left.flatMap g
+  | [], outs, h => by
+    have : outs = [] := by simpa [joinRows, pure, Except.pure] using h.symm
+    subst this
+    exact ⟨fun _ => [], by simp, rfl⟩
+  | l :: ls, outs, h => by
+    simp only [joinRows] at h
+    cases hsl : step l with
+    | error e => rw [hsl] at h; cases h
+    | ok o1 =>
+      rw [hsl] at h
+      cases hrest : joinRows step ls with
+      | error e => rw [hrest] at h; cases h
+      | ok o2 =>
+        rw [hrest] at h
+        have houts : outs = o1 ++ o2 := by simpa [bind, Except.bind, pure, Except.pure] using h.symm
+        obtain ⟨g, hg, ho2⟩ := joinRows_ok_all ls o2 hrest
+        classical
+        refine ⟨fun x => if x = l then o1 else g x, ?_, ?_⟩
+        · intro x hx
+          rcases List.mem_cons.mp hx with rfl | hx'
+          · simp [hsl]
+          · by_cases hxl : x = l
+            · subst hxl; simp [hsl]
+            · simp [hxl, hg x hx']
+        · rw [houts, ho2, List.flatMap_cons]
+          simp only [↓reduceIte]
+          congr 1
+          have hcongr : ∀ {τ υ : Type} (f₁ f₂ : τ → List υ) (xs : List τ),
+              (∀ x ∈ xs, f₁ x = f₂ x) → xs.flatMap f₁ = xs.flatMap f₂ := by
+            intro τ υ f₁ f₂ xs hxs
+            induction xs with
+            | nil => rfl
+            | cons x xs ih =>
+              simp only [List.flatMap_cons, hxs x List.mem_cons_self,
+                ih (fun y hy => hxs y (List.mem_cons_of_mem _ hy))]
+          apply hcongr
+          intro x hx
+          by_cases hxl : x = l
+          · subst hxl
+            have h1 := hg x hx
+            rw [hsl] at h1
+            have : o1 = g x := by simpa using h1
+            simp [this]
+          · simp [hxl]
+
+private theorem pickMinError_none_of_all_ok :
+    ∀ (rs : List (Except (Nat × ε) (List (γ × (Nat × Nat))))),
+      (∀ r ∈ rs, ∃ xs, r = .ok xs) → pickMinError rs = none
+  | [], _ => rfl
+  | r :: rs, h => by
+    obtain ⟨xs, rfl⟩ := h r List.mem_cons_self
+    exact pickMinError_none_of_all_ok rs (fun r' hr' => h r' (List.mem_cons_of_mem _ hr'))
+
+private theorem collectOkRows_map_ok {ι : Type} (f : ι → List (γ × (Nat × Nat))) (xs : List ι) :
+    collectOkRows (xs.map fun i => (Except.ok (f i) : Except (Nat × ε) (List (γ × (Nat × Nat))))) =
+      (xs.map f).flatten := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [collectOkRows, ih]
+
+private theorem pickMinError_spec_min {rs : List (Except (Nat × ε) (List (γ × (Nat × Nat))))}
+    {seq0 : Nat} {e0 : ε}
+    (hmem : Except.error (seq0, e0) ∈ rs)
+    (hmin : ∀ s e, Except.error (s, e) ∈ rs → (s = seq0 ∧ e = e0) ∨ seq0 < s) :
+    pickMinError rs = some (seq0, e0) := by
+  induction rs with
+  | nil => cases hmem
+  | cons r rs ih =>
+    rcases r with ⟨s, e⟩ | rows
+    · simp only [pickMinError]
+      rcases List.mem_cons.mp hmem with hhead | htail
+      · have hp : (s, e) = (seq0, e0) := by simpa using hhead.symm
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hp
+        cases hrest : pickMinError rs with
+        | none => rfl
+        | some pe =>
+          -- Every error in `rs` has index ≥ `s`!
+          have hmem_pe : ∀ (l : List (Except (Nat × ε) (List (γ × (Nat × Nat))))) (p : Nat × ε),
+              pickMinError l = some p → Except.error p ∈ l := by
+            intro l
+            induction l with
+            | nil => intro _ h; cases h
+            | cons x xs ihx =>
+              intro p hp'
+              cases x with
+              | ok _ => exact List.mem_cons_of_mem _ (ihx p hp')
+              | error pe' =>
+                rcases pe' with ⟨s', e'⟩
+                simp only [pickMinError] at hp'
+                cases hxs : pickMinError xs with
+                | none =>
+                  rw [hxs] at hp'
+                  have : (s', e') = p := by simpa using hp'
+                  subst this; exact List.mem_cons_self
+                | some q =>
+                  rcases q with ⟨sq, eq⟩
+                  rw [hxs] at hp'
+                  by_cases hle : s' ≤ sq
+                  · simp only [hle, ↓reduceIte, Option.some.injEq] at hp'
+                    subst hp'; exact List.mem_cons_self
+                  · simp only [hle, ↓reduceIte, Option.some.injEq] at hp'
+                    subst hp'; exact List.mem_cons_of_mem _ (ihx (sq, eq) hxs)
+          have hin := List.mem_cons_of_mem (Except.error (s, e)) (hmem_pe rs pe hrest)
+          rcases hmin pe.1 pe.2 hin with ⟨h1, _⟩ | hlt
+          · have : s ≤ pe.1 := by omega
+            simp [this]
+          · have : s ≤ pe.1 := by omega
+            simp [this]
+      · have hih := ih htail (fun s' e' hm => hmin s' e' (List.mem_cons_of_mem _ hm))
+        rw [hih]
+        rcases hmin s e List.mem_cons_self with ⟨rfl, rfl⟩ | hlt
+        · simp
+        · have : ¬(s ≤ seq0) := by omega
+          simp [this]
+    · simp only [pickMinError]
+      rcases List.mem_cons.mp hmem with hhead | htail
+      · cases hhead
+      · exact ih htail (fun s' e' hm => hmin s' e' (List.mem_cons_of_mem _ hm))
+
+private theorem flatMap_zipIdx_pairwise_lexPairLt (g : α → List γ) :
+    ∀ {xs : List (α × Nat)}, xs.Pairwise (fun a b => a.2 < b.2) →
+      (xs.flatMap fun e => (g e.1).zipIdx 0 |>.map fun p => (p.1, (e.2, p.2))).Pairwise
+        (fun a b => lexPairLt a.2 b.2)
+  | [], _ => List.Pairwise.nil
+  | (l, seq) :: rest, hpw => by
+    obtain ⟨hhead, htail⟩ := List.pairwise_cons.mp hpw
+    rw [List.flatMap_cons, List.pairwise_append]
+    refine ⟨?_, flatMap_zipIdx_pairwise_lexPairLt g htail, ?_⟩
+    · rw [List.pairwise_map]
+      exact (Sort.zipIdx_pairwise_snd_lt (g l) 0).imp fun h => Or.inr ⟨rfl, h⟩
+    · intro a ha b hb
+      obtain ⟨pa, _, rfl⟩ := List.mem_map.mp ha
+      obtain ⟨e, he, hb'⟩ := List.mem_flatMap.mp hb
+      obtain ⟨pb, _, rfl⟩ := List.mem_map.mp hb'
+      exact Or.inl (hhead e he)
+
+private theorem flatMap_zipIdx_map_fst (g : α → List γ) (xs : List (α × Nat)) :
+    (xs.flatMap fun e => (g e.1).zipIdx 0 |>.map fun p => (p.1, (e.2, p.2))).map Prod.fst =
+      (xs.map Prod.fst).flatMap g := by
+  induction xs with
+  | nil => rfl
+  | cons e es ih =>
+    simp only [List.flatMap_cons, List.map_append, List.map_cons, List.map_map, ih]
+    congr 1
+    change ((g e.1).zipIdx 0).map Prod.fst = g e.1
+    exact List.zipIdx_map_fst 0 (g e.1)
+
+private theorem filter_not_append_filter_perm' {τ : Type} (p : τ → Bool) :
+    ∀ (l : List τ), (l.filter p ++ l.filter (fun x => !p x)).Perm l
+  | [] => by simp
+  | a :: as => by
+    simp only [List.filter_cons]
+    cases hpa : p a with
+    | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.cons_append]
+      exact (filter_not_append_filter_perm' p as).cons a
+    | false =>
+      simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+      exact List.perm_middle.trans ((filter_not_append_filter_perm' p as).cons a)
+
+private def absentOut (nullPad : α → γ) : JoinType → α → List γ
+  | .inner, _ => []
+  | .left, l => [nullPad l]
+
+private theorem perm_flatMap {τ υ : Type} (f : τ → List υ) {xs ys : List τ} (h : xs.Perm ys) :
+    (xs.flatMap f).Perm (ys.flatMap f) := by
+  induction h with
+  | nil => exact List.Perm.nil
+  | cons x _ ih => exact List.Perm.append_left (f x) ih
+  | swap x y l =>
+    simp only [List.flatMap_cons, ← List.append_assoc]
+    exact List.Perm.append_right _ List.perm_append_comm
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
+private theorem flatMap_flatten_eq {τ υ : Type} (f : τ → List υ) :
+    ∀ (xss : List (List τ)), xss.flatten.flatMap f = (xss.map (List.flatMap f)).flatten
+  | [] => rfl
+  | xs :: xss => by
+    simp only [List.flatten_cons, List.flatMap_append, List.map_cons, flatMap_flatten_eq f xss]
+
+/-- **Grace Hash Join external spill equals nested-loop `joinSpec`.**
+For both `INNER` and `LEFT` joins, arbitrary residual predicates (including fallible ones),
+and any hash partitioning function `part` into `numParts` buckets, `graceHashJoin` produces
+the exact same result as `joinSpec`: the exact same rows in the exact same `(left, right)`
+order on success, and the exact same earliest-left-row error on failure. -/
+theorem graceHashJoin_eq_joinSpec (leftKey : α → List Value) (rightKey : β → List Value)
+    (merge : α → β → γ) (nullPad : α → γ)
+    (residual : α → β → Except ε Truth) (jt : JoinType)
+    (numParts : Nat) (part : List GKey → Nat)
+    (hpart : ∀ k, part k < numParts)
+    (left : List α) (right : List β) :
+    graceHashJoin leftKey rightKey merge nullPad residual jt numParts part left right =
+      joinSpec leftKey rightKey merge nullPad residual jt left right := by
+  unfold graceHashJoin joinSpec
+  dsimp only
+  let step := joinRowSpec leftKey rightKey merge nullPad residual jt right
+  let tagged := left.zipIdx 0
+  have hpartEq :
+      (List.range numParts).map (fun p =>
+        probeTaggedPart
+          (probeRow leftKey merge nullPad residual jt
+            (buildTable rightKey (right.filter fun r => !hasAbsent (rightKey r) && part (joinKey (rightKey r)) == p)))
+          (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p)) =
+      (List.range numParts).map (fun p =>
+        probeTaggedPart step
+          (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p)) := by
+    apply List.map_congr_left
+    intro p _
+    apply probeTaggedPart_congr
+    intro e he
+    have hf := (List.mem_filter.mp he).2
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hf
+    exact probeRow_partition_eq_joinRowSpec leftKey rightKey merge nullPad residual jt part p right
+      e.1 hf.1 hf.2
+  rw [hpartEq]
+  have hstep_absent : ∀ l, hasAbsent (leftKey l) = true →
+      step l = .ok (absentOut nullPad jt l) := by
+    intro l ha
+    simp only [step, joinRowSpec]
+    have hfilt : right.filter (fun r => keysMatch (leftKey l) (rightKey r)) = [] := by
+      rw [List.filter_eq_nil_iff]
+      intro r _
+      simp [keysMatch, ha]
+    rw [hfilt]
+    cases jt <;> rfl
+  cases hspec : joinRows step left with
+  | error e0 =>
+    obtain ⟨l0, seq0, hmem0, hfail0, hprev0⟩ := joinRows_error_exists_first left 0 e0 hspec
+    have hna0 : hasAbsent (leftKey l0) = false := by
+      cases ha : hasAbsent (leftKey l0) with
+      | false => rfl
+      | true => rw [hstep_absent l0 ha] at hfail0; cases hfail0
+    let p0 := part (joinKey (leftKey l0))
+    have hp0_mem : p0 ∈ List.range numParts := List.mem_range.mpr (hpart _)
+    have hleftP0_pw :
+        (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p0).Pairwise
+          (fun a b => a.2 < b.2) :=
+      (Sort.zipIdx_pairwise_snd_lt left 0).sublist (List.filter_sublist)
+    have hmem_p0 : (l0, seq0) ∈
+        tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p0 := by
+      rw [List.mem_filter]
+      exact ⟨hmem0, by simp [hna0, p0]⟩
+    have herr_p0 :
+        probeTaggedPart step
+          (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p0) =
+        .error (seq0, e0) :=
+      probeTaggedPart_of_first_error hleftP0_pw hmem_p0 hfail0
+        (fun l' seq' hm hlt => hprev0 l' seq' (List.mem_filter.mp hm).1 hlt)
+    have hmem_rs : Except.error (seq0, e0) ∈
+        (List.range numParts).map (fun p =>
+          probeTaggedPart step
+            (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p)) :=
+      List.mem_map.mpr ⟨p0, hp0_mem, herr_p0⟩
+    have hmin_rs : ∀ s e, Except.error (s, e) ∈
+        (List.range numParts).map (fun p =>
+          probeTaggedPart step
+            (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p)) →
+        (s = seq0 ∧ e = e0) ∨ seq0 < s := by
+      intro s e hmr
+      obtain ⟨p, _, hp_eq⟩ := List.mem_map.mp hmr
+      obtain ⟨l', hl'_in, hstep_l', _⟩ := probeTaggedPart_error_spec hp_eq
+      have hl'_tagged : (l', s) ∈ tagged := (List.mem_filter.mp hl'_in).1
+      by_cases hlt : s < seq0
+      · obtain ⟨outs, hok⟩ := hprev0 l' s hl'_tagged hlt
+        rw [hok] at hstep_l'; cases hstep_l'
+      · by_cases heq : s = seq0
+        · subst heq
+          have hpair_eq := Sort.zipIdx_ext hl'_tagged hmem0 rfl
+          have hl_eq : l' = l0 := congrArg Prod.fst hpair_eq
+          subst hl_eq
+          rw [hfail0] at hstep_l'
+          exact Or.inl ⟨rfl, by simpa using hstep_l'.symm⟩
+        · exact Or.inr (by omega)
+    rw [pickMinError_spec_min hmem_rs hmin_rs]
+  | ok outs =>
+    obtain ⟨g, hg, rfl⟩ := joinRows_ok_all left outs hspec
+    have hpart_ok : ∀ p,
+        probeTaggedPart step
+          (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p) =
+        .ok ((tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p).flatMap
+          fun e => (g e.1).zipIdx 0 |>.map fun pr => (pr.1, (e.2, pr.2))) := by
+      intro p
+      apply probeTaggedPart_ok
+      intro e he
+      have hm := (List.mem_filter.mp he).1
+      have hl : e.1 ∈ left := by
+        have := List.mem_map_of_mem (f := Prod.fst) hm
+        rwa [List.zipIdx_map_fst] at this
+      exact hg e.1 hl
+    have hmap_ok :
+        (List.range numParts).map (fun p =>
+          probeTaggedPart step
+            (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p)) =
+        (List.range numParts).map (fun p =>
+          Except.ok ((tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p).flatMap
+            fun e => (g e.1).zipIdx 0 |>.map fun pr => (pr.1, (e.2, pr.2)))) :=
+      List.map_congr_left (fun p _ => hpart_ok p)
+    rw [hmap_ok]
+    rw [pickMinError_none_of_all_ok _ (fun r hr => by
+      obtain ⟨p, _, rfl⟩ := List.mem_map.mp hr; exact ⟨_, rfl⟩)]
+    dsimp only
+    rw [collectOkRows_map_ok]
+    congr 1
+    let emitTagged : α × Nat → List (γ × (Nat × Nat)) :=
+      fun e => (g e.1).zipIdx 0 |>.map fun pr => (pr.1, (e.2, pr.2))
+    have hge : ∀ e ∈ tagged.filter (fun e => hasAbsent (leftKey e.1)),
+        g e.1 = absentOut nullPad jt e.1 := by
+      intro e he
+      obtain ⟨hm, ha⟩ := List.mem_filter.mp he
+      have hl : e.1 ∈ left := by
+        have := List.mem_map_of_mem (f := Prod.fst) hm
+        rwa [List.zipIdx_map_fst] at this
+      have h1 := hg e.1 hl
+      rw [hstep_absent e.1 ha] at h1
+      exact (Except.ok.inj h1).symm
+    have hmap_abs : ∀ (xs : List (α × Nat)), (∀ e ∈ xs, g e.1 = [nullPad e.1]) →
+        xs.map (fun e => (nullPad e.1, (e.2, 0))) = xs.flatMap emitTagged := by
+      intro xs
+      induction xs with
+      | nil => intro _; rfl
+      | cons e es ih =>
+        intro h
+        have h1 := h e List.mem_cons_self
+        simp only [List.map_cons, List.flatMap_cons, emitTagged, h1, List.zipIdx_cons,
+          List.zipIdx_nil, List.map_nil, List.singleton_append]
+        congr 1
+        exact ih (fun e' he' => h e' (List.mem_cons_of_mem _ he'))
+    have habsent_eq :
+        (match jt with
+          | .inner => ([] : List (γ × (Nat × Nat)))
+          | .left => (left.zipIdx 0 |>.filter fun e => hasAbsent (leftKey e.1)).map fun e => (nullPad e.1, (e.2, 0))) =
+        (tagged.filter fun e => hasAbsent (leftKey e.1)).flatMap emitTagged := by
+      cases jt with
+      | inner =>
+        symm
+        rw [List.flatMap_eq_nil_iff]
+        intro e he
+        simp [emitTagged, hge e he, absentOut]
+      | left =>
+        exact hmap_abs (tagged.filter fun e => hasAbsent (leftKey e.1)) hge
+    rw [habsent_eq]
+    -- The flattened non-absent partitions are a permutation of `tagged.filter (!hasAbsent)`.
+    let nonAbs := tagged.filter fun e => !hasAbsent (leftKey e.1)
+    have hparts_flat :
+        ((List.range numParts).map fun p =>
+          (tagged.filter fun e => !hasAbsent (leftKey e.1) && part (joinKey (leftKey e.1)) == p).flatMap
+            emitTagged).flatten =
+        (((List.range numParts).map fun p =>
+          nonAbs.filter fun e => part (joinKey (leftKey e.1)) == p).flatten).flatMap emitTagged := by
+      rw [flatMap_flatten_eq, List.map_map]
+      congr 1
+      apply List.map_congr_left
+      intro p _
+      simp only [Function.comp_def, nonAbs, List.filter_filter]
+      congr 1
+      apply List.filter_congr
+      intro e _
+      exact Bool.and_comm _ _
+    rw [hparts_flat]
+    have hperm_nonAbs :
+        (((List.range numParts).map fun p =>
+          nonAbs.filter fun e => part (joinKey (leftKey e.1)) == p).flatten).Perm nonAbs :=
+      range_filter_flatten_perm (fun e => part (joinKey (leftKey e.1))) numParts nonAbs
+        (fun e _ => hpart _)
+    have hperm_all :
+        ((tagged.filter fun e => hasAbsent (leftKey e.1)) ++
+          (((List.range numParts).map fun p =>
+            nonAbs.filter fun e => part (joinKey (leftKey e.1)) == p).flatten)).Perm tagged :=
+      (List.Perm.append_left _ hperm_nonAbs).trans
+        (filter_not_append_filter_perm' (fun e => hasAbsent (leftKey e.1)) tagged)
+    have hperm_rows :
+        ((tagged.filter fun e => hasAbsent (leftKey e.1)).flatMap emitTagged ++
+          (((List.range numParts).map fun p =>
+            nonAbs.filter fun e => part (joinKey (leftKey e.1)) == p).flatten).flatMap emitTagged).Perm
+        (tagged.flatMap emitTagged) := by
+      rw [← List.flatMap_append]
+      exact perm_flatMap emitTagged hperm_all
+    have hstrict : (tagged.flatMap emitTagged).Pairwise (fun a b => lexPairLt a.2 b.2) :=
+      flatMap_zipIdx_pairwise_lexPairLt g (Sort.zipIdx_pairwise_snd_lt left 0)
+    rw [sortByLexPair_eq_of_perm_strict hperm_rows hstrict]
+    rw [flatMap_zipIdx_map_fst g tagged, List.zipIdx_map_fst]
+
+end GraceSpill
 
 end Logq.Join

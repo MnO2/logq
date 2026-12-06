@@ -23,11 +23,13 @@ use hashbrown::DefaultHashBuilder;
 use std::hash::{BuildHasher, Hasher};
 
 mod build_column;
+mod grace_spill;
 mod left_build;
 mod probe;
 mod table;
 
 use build_column::*;
+pub(crate) use grace_spill::*;
 pub(crate) use left_build::*;
 pub(crate) use probe::*;
 pub(crate) use table::*;

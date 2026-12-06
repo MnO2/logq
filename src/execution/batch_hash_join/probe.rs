@@ -54,6 +54,10 @@ pub(crate) struct BatchHashJoinOperator {
     /// Rows of `left` read before the batch being probed ([`JoinHashIndex::ByProbeRow`]).
     probe_base: usize,
     failed: DeferredError,
+    /// Optional hidden column index carrying global `left_seq` during Grace Hash Join probing.
+    grace_seq_col: Option<usize>,
+    /// Global `left_seq` of the probe row whose residual predicate failed (Grace Hash Join).
+    last_failed_left_seq: Option<u64>,
 }
 
 impl BatchHashJoinOperator {
@@ -92,7 +96,20 @@ impl BatchHashJoinOperator {
             key_buf: Vec::new(),
             probe_base: 0,
             failed: DeferredError::default(),
+            grace_seq_col: None,
+            last_failed_left_seq: None,
         }
+    }
+
+    /// Mark the hidden `left_seq` column for Grace Hash Join residual error tracking.
+    pub(super) fn with_grace_seq_col(mut self, col_idx: usize) -> Self {
+        self.grace_seq_col = Some(col_idx);
+        self
+    }
+
+    /// Global `left_seq` of the probe row that triggered a residual error, if recorded.
+    pub(super) fn last_failed_left_seq(&self) -> Option<u64> {
+        self.last_failed_left_seq
     }
 
     /// The position in the left table of the first row `left` yields, for a join built on
@@ -421,6 +438,12 @@ impl BatchHashJoinOperator {
                     }
                     Err(failure) => {
                         let fail_global = cand_start + failure.failed_row;
+                        if let Some(seq_col) = self.grace_seq_col {
+                            let fail_left_row = cand_left[fail_global] as usize;
+                            if let TypedColumn::Int64 { data, .. } = &left_batch.columns[seq_col] {
+                                self.last_failed_left_seq = Some(data[fail_left_row] as u64);
+                            }
+                        }
                         for &(row, s, e) in &probe_spans[chunk_span_start..span_cursor] {
                             if e <= fail_global {
                                 // Entire probe row completed strictly before the failing candidate.
