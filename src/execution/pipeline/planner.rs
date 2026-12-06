@@ -7,7 +7,7 @@
 use crate::common::types::{DataSource, Variables};
 use crate::execution::batch::{BatchStream, ColumnScope};
 use crate::execution::batch_expression::BoundFormula;
-use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateState};
+use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateState, TopNPruneSpec};
 use crate::execution::batch_hash_join::HashJoinTable;
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
@@ -15,7 +15,7 @@ use crate::execution::batch_scan::FixedScanMode;
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
-use crate::execution::parallel::{self, TopNPruneSpec};
+use crate::execution::parallel;
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
@@ -624,7 +624,7 @@ pub(crate) fn try_build_parallel_aggregation(
         PipelineSource::GzipJson { path, projection } => {
             let gzip_ops = ops;
             Box::new(
-                parallel::gzip_probe::GzipAggregateStream::new(
+                crate::execution::json_gzip::GzipAggregateStream::new(
                     path,
                     options.threads - 1,
                     projection,
@@ -691,7 +691,7 @@ pub(crate) fn try_build_parallel_distinct(
         PipelineSource::GzipJson { path, projection } => {
             let gzip_ops = ops;
             Box::new(
-                parallel::gzip_probe::GzipAggregateStream::new(
+                crate::execution::json_gzip::GzipAggregateStream::new(
                     path,
                     options.threads - 1,
                     projection,

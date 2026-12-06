@@ -221,7 +221,7 @@ fn evaluate_truth(
                 // Mixed columns can contain actual NULL/MISSING values even when
                 // older fixed-format producers mark their validity bits present.
                 if !matches!(column, TypedColumn::Mixed { .. }) {
-                    let (null, missing) = get_null_missing_bitmaps(column);
+                    let (null, missing) = column.masks();
                     let yes = match formula {
                         Formula::IsNull(_) => missing.and(&null.not(batch.len)),
                         Formula::IsNotNull(_) => missing.and(&null.not(batch.len)).not(batch.len),
@@ -785,18 +785,6 @@ fn flip_relation(r: &Relation) -> Relation {
         Relation::LessThan => Relation::MoreThan,
         Relation::GreaterEqual => Relation::LessEqual,
         Relation::LessEqual => Relation::GreaterEqual,
-    }
-}
-
-fn get_null_missing_bitmaps(col: &TypedColumn) -> (&Bitmap, &Bitmap) {
-    match col {
-        TypedColumn::Int64 { null, missing, .. } => (null, missing),
-        TypedColumn::Float64 { null, missing, .. } => (null, missing),
-        TypedColumn::Boolean { null, missing, .. } => (null, missing),
-        TypedColumn::Utf8 { null, missing, .. } => (null, missing),
-        TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
-        TypedColumn::DateTime { null, missing, .. } => (null, missing),
-        TypedColumn::Mixed { null, missing, .. } => (null, missing),
     }
 }
 

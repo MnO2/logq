@@ -3,7 +3,7 @@
 
 Every logq predicate evaluator returns a Rust `Option<bool>`: `Some(true)` is TRUE,
 `Some(false)` is FALSE and `None` is UNKNOWN, the result of comparing NULL or MISSING
-(`Formula::evaluate_impl` in `src/execution/types.rs`, `BoundFormula::evaluate` in
+(`Formula::evaluate_impl` in `src/execution/types/expression.rs`, `BoundFormula::evaluate` in
 `src/execution/batch_expression.rs`). The connectives are Kleene's strong three-valued
 logic, which the PartiQL specification (section 8) prescribes for WHERE.
 
@@ -20,7 +20,7 @@ abbrev Truth := Option Bool
 namespace Truth
 
 /-- Three-valued AND, as the `Formula::And` arm of `Formula::evaluate_impl`
-(`src/execution/types.rs`): FALSE dominates, then UNKNOWN. -/
+(`src/execution/types/expression.rs`): FALSE dominates, then UNKNOWN. -/
 def and3 : Truth → Truth → Truth
   | some false, _ => some false
   | _, some false => some false

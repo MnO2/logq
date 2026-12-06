@@ -211,3 +211,73 @@ fn morsel_streaming_respects_max_memory_budget() {
         String::from_utf8_lossy(&budgeted_fail.stderr)
     );
 }
+
+/// An ungrouped `COUNT(*)` over a fixed format frames lines without building columns, one
+/// contiguous range per worker above the parallel threshold (`ParallelCountStream`). Its count
+/// is the one-thread scan's and the stdin row reader's, and a bad line in the middle of the
+/// file fails it as it fails the one-thread scan.
+#[test]
+fn parallel_count_star_over_a_fixed_format_matches_one_thread_and_the_row_reader() {
+    let dir = tempdir().unwrap();
+    let data = fs::read("data/AWSELB.log").unwrap().repeat(64);
+    assert!(
+        data.len() as u64 >= 16 * 1024 * 1024,
+        "fixture must cross the 16 MiB parallel threshold"
+    );
+    let path = dir.path().join("big.log");
+    fs::write(&path, &data).unwrap();
+    let table = format!("it:elb={}", path.display());
+    let count = |table: &str, threads: &str, sql: &str, stdin: Option<&[u8]>| {
+        run_cli(
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                threads,
+                "--table",
+                table,
+                sql,
+            ],
+            stdin,
+        )
+    };
+    for sql in [
+        "select count(*) from it",
+        "select count(*) as n from it where elb_status_code = '200'",
+        "select count(*) as n from it where sent_bytes > 1000 and user_agent like '%Mobile%'",
+    ] {
+        let rows = count("it:elb=stdin", "1", sql, Some(&data));
+        assert!(
+            rows.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&rows.stderr)
+        );
+        for threads in ["1", "4", "0"] {
+            let output = count(&table, threads, sql, None);
+            assert!(
+                output.status.success(),
+                "{sql} at {threads} threads: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, rows.stdout, "{sql} at {threads} threads");
+        }
+    }
+
+    // A line that is not UTF-8, halfway through the file and so inside a later worker's range.
+    let line_start = data[data.len() / 2..].iter().position(|&byte| byte == b'\n').unwrap() + data.len() / 2 + 1;
+    let mut broken = data.clone();
+    broken.insert(line_start, 0xff);
+    let broken_path = dir.path().join("broken.log");
+    fs::write(&broken_path, &broken).unwrap();
+    let broken_table = format!("it:elb={}", broken_path.display());
+    let sql = "select count(*) as n from it";
+    let sequential = count(&broken_table, "1", sql, None);
+    assert!(!sequential.status.success(), "the bad line must fail the count");
+    for threads in ["4", "0"] {
+        let output = count(&broken_table, threads, sql, None);
+        assert_eq!(output.status.code(), sequential.status.code(), "{threads} threads");
+        assert_eq!(output.stdout, sequential.stdout, "{threads} threads");
+        assert_eq!(output.stderr, sequential.stderr, "{threads} threads");
+    }
+}

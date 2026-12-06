@@ -65,13 +65,13 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 
 | Module | Models | Rust source |
 | --- | --- | --- |
-| [`Truth`](../lean/Logq/Truth.lean) | `Option<bool>` truth values, AND/OR/NOT | `Formula::evaluate_impl` (`src/execution/types.rs`) |
+| [`Truth`](../lean/Logq/Truth.lean) | `Option<bool>` truth values, AND/OR/NOT | `Formula::evaluate_impl` (`src/execution/types/expression.rs`) |
 | [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
 | [`Value`](../lean/Logq/Value.lean) | Int (i64), Float (f64 bits), Bool, String, NULL, MISSING; unified numeric equality; exact comparison; ORDER BY order; arithmetic; O(1) Rust helpers | `Value` (`src/common/types.rs`), `cmp_i64_f64`, `f64_to_exact_i64`, `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
-| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types.rs`, `src/execution/batch_groupby.rs`) |
+| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types/accumulator.rs`, `src/execution/batch_groupby.rs`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, and fused lazy top-N | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `MorselAggregateStream` |
 | [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
-| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); the join built on its left input (tagging, bucketing, replay) and the swapped join as a permutation (with order and `FIRST` counterexamples) | `HashJoinTable`, `BatchHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join.rs`), `src/execution/join_build.rs`, `push_filters_below_joins` (`src/logical/optimizer.rs`) |
+| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); the join built on its left input (tagging, bucketing, replay) and the swapped join as a permutation (with order and `FIRST` counterexamples) | `HashJoinTable`, `BatchHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution and multiset multiplicities | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
 | [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort, external k-way merge sort, late materialization | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
@@ -704,7 +704,7 @@ deliberate or need a product decision:
   `build_bucketed` gives every later left row of the key the same chain. That these name the
   same buckets, that a left-side build which does not complete is replaced by a right-side
   build of the same join, and the choice of the side from file sizes are tested
-  (`build_side_tests` in `batch_hash_join.rs`, `tests/join_build_side.rs`, the `-left`
+  (`batch_hash_join/build_side_tests.rs`, `tests/join_build_side.rs`, the `-left`
   pipelines of the differential test), not proved.
 * **The sort's encodings and files**: the key words of `columnar_sort.rs` (only their two
   hypotheses are modelled; a randomized test compares the store with `slice::sort_by` over

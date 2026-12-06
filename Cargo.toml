@@ -88,10 +88,6 @@ name = "gzip_phase_probe"
 required-features = ["bench-internals"]
 
 [[example]]
-name = "json_parallel_probe"
-required-features = ["bench-internals"]
-
-[[example]]
 name = "json_gzip_pipeline_probe"
 required-features = ["bench-internals"]
 

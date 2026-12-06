@@ -5,12 +5,12 @@
 //! * `intersect_batch_chunks` / `except_batch_chunks`: streaming `left` in arbitrary batches
 //!   against the materialized `right` multiplicity bag equals row-by-row execution.
 //!
-//! Row equality matches `Record::to_tuples()` (`batch_groupby::encode_column` per column plus
-//! column-name identity via a per-batch schema id), preserving NULL/MISSING distinctness,
-//! `Int(1) != Float(1.0)`, `-0.0 == 0.0`, and NaN equality.
+//! Row equality matches `Record::to_tuples()` (`group_key::encode_column` per column plus
+//! column-name identity via a per-batch schema id): NULL and MISSING stay distinct,
+//! `Int(1) == Float(1.0)`, `-0.0 == 0.0`, and every NaN equals every NaN.
 
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch};
-use crate::execution::batch_groupby::encode_column;
+use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
 use crate::execution::types::StreamResult;
 use crate::simd::bitmap::Bitmap;

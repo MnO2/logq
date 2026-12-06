@@ -236,7 +236,7 @@ def runSetOp (env : TableEnv) (op : SetOpKind)
 
 /-- Chunked parallel join + `WHERE` + `GROUP BY` matching morsel-parallel probing of an
 immutable `Arc<HashJoinTable>` with per-shard `BatchGroupByOperator` partial states merged
-in shard order (`ParallelAggregateStream`). -/
+in shard order (`MorselAggregateStream`). -/
 def aggJoinChunked (probeOne : Row → Except EvalError (List Row))
     (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
     (probeChunks : List (List Row)) : Except EvalError (List (List Value)) := do

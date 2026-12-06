@@ -405,12 +405,9 @@ provide the paired harness's provenance checks or repeated-run statistics.
 ```sh
 cargo build --release --locked --features bench-internals \
   --example group_phase_probe --example expression_probe \
-  --example json_parallel_probe --example gzip_phase_probe \
-  --example json_gzip_pipeline_probe
+  --example gzip_phase_probe --example json_gzip_pipeline_probe
 target/release/examples/group_phase_probe --rows 500000 --groups 100000 --partitions 12 --nullable
 target/release/examples/expression_probe --rows 500000 --chain-length 16 --active-percent 50 --nullable
-target/release/examples/json_parallel_probe scripts/bench_e2e/data/next-v1/width-2048.jsonl 1 buffered range v
-target/release/examples/json_parallel_probe scripts/bench_e2e/data/next-v1/width-2048.jsonl 4 mmap 262144 v
 target/release/examples/gzip_phase_probe scripts/bench_e2e/data/next-v1/gzip-1/part-000000.jsonl.gz decode -
 target/release/examples/gzip_phase_probe scripts/bench_e2e/data/next-v1/gzip-1/part-000000.jsonl.gz gzip v
 target/release/examples/json_gzip_pipeline_probe scripts/bench_e2e/data/next-v1/gzip-1/part-000000.jsonl.gz 3 262144 v 67108864
@@ -430,11 +427,6 @@ target/release/examples/json_gzip_pipeline_probe scripts/bench_e2e/data/next-v1/
   accepts 0–100, and `--reverse` reverses kernel order. This is a fixed-fixture
   comparison, not proof that custom functions or arbitrary expressions permit
   the same typed substitution.
-- `json_parallel_probe` accepts `THREADS|auto`, `mmap|buffered`,
-  `range|TASK_BYTES`, and `SUM_FIELD|-`. `range` uses the production task policy;
-  explicit byte sizes use newline-aligned tasks. Buffered mode requires
-  `1 buffered range`. Opening/mapping is excluded; scanner/worker setup,
-  COUNT/SUM, merging and teardown are included. Formatting is excluded.
 - `gzip_phase_probe` accepts `decode|gzip|plain` and comma-separated fields or
   `-`. Decode mode returns byte count; scan modes return row count. File opening
   is excluded; decoder/scanner construction and destruction are included.

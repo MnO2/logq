@@ -1126,8 +1126,8 @@ fn same_multiset(model: &[Vec<M>], columns: &[String], actual: &[Json]) -> bool 
 
 /// The model's name (`showError` in `lean/Main.lean`) for the error the CLI reported. A runtime
 /// error's diagnostic starts with `error: MESSAGE`, where MESSAGE is the Display text of the
-/// `ExpressionError` or `AggregateError` in `src/execution/types.rs`. Any other message, such
-/// as `Aggregate Error` or `Key Not Found`, has no model kind and never matches.
+/// `ExpressionError` (`src/execution/types/error.rs`) or `AggregateError`
+/// (`src/execution/types/aggregate.rs`). Any other message, such as `Aggregate Error` or `Key Not Found`, has no model kind and never matches.
 fn error_kind(stderr: &str) -> Option<&'static str> {
     match stderr.lines().next()?.strip_prefix("error: ")? {
         "Type Mismatch" => Some("type-mismatch"),

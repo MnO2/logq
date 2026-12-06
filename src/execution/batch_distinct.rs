@@ -1,19 +1,19 @@
 //! Batch DISTINCT: deselects rows whose key was already seen, keeping first occurrences and
 //! reserving memory for the seen-key set.
 //!
-//! A row's key is the GROUP BY key encoding of its columns (`encode_column` in
-//! `batch_groupby.rs`): two rows get the same key exactly when their values are equal as
-//! `Value`s (`Eq`/`Hash`, as the row pipeline compares them), whatever the column
-//! representation. NULL and MISSING stay apart, 1 and 1.0 differ, -0.0 equals 0.0, every NaN
-//! is one value, datetimes compare as instants with their nanoseconds, and objects keep their
-//! field order. The worker-local DISTINCT of `ParallelAggregateStream` groups by the same
+//! A row's key is the key encoding of its columns (`encode_column` in `group_key.rs`): two
+//! rows get the same key exactly when their values are equal as `Value`s (`Eq`/`Hash`, as the
+//! row pipeline compares them), whatever the column representation. NULL and MISSING stay
+//! apart, an integer and the equal float are one value (the first occurrence is kept), -0.0
+//! equals 0.0, every NaN is one value, datetimes compare as instants with their nanoseconds,
+//! and objects keep their field order. The worker-local DISTINCT of `MorselAggregateStream` groups by the same
 //! encoding, so one-thread and parallel runs agree on duplicates.
 //!
 //! The key is encoded from the borrowed column values into a reused buffer; only a row not seen
 //! before allocates, to store its key.
 
 use crate::execution::batch::*;
-use crate::execution::batch_groupby::encode_column;
+use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::types::StreamResult;
 use crate::simd::bitmap::Bitmap;

@@ -1,0 +1,532 @@
+//! The probe operator: a left batch against the shared table, with the residual and the
+//! `LEFT` join's unmatched rows.
+
+use super::*;
+use crate::common::types::Variables;
+use crate::execution::batch::{
+    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, DeferredError, TypedColumn, resolve_column_path,
+};
+use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order_scoped;
+use crate::execution::field_analysis::ScopedProjections;
+use crate::execution::types::{Formula, LogicalJoinType, StreamError, StreamResult};
+use crate::functions::FunctionRegistry;
+use crate::simd::selection::SelectionVector;
+use crate::syntax::ast::PathExpr;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct RightOutputCol {
+    pub(super) right_col: usize,
+    pub(super) unmatched: UnmatchedFill,
+    pub(super) left_bare_fallback: Option<usize>,
+    pub(super) unmatched_null: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct JoinOutputPlan {
+    pub(crate) schema: BatchSchema,
+    pub(crate) scopes: Vec<ColumnScope>,
+    pub(super) right_specs: Vec<RightOutputCol>,
+    pub(super) residual_names: Vec<String>,
+    pub(super) residual_scopes: Vec<ColumnScope>,
+    pub(super) residual_right_specs: Vec<RightOutputCol>,
+}
+
+/// Vectorized probe operator for `INNER` and `LEFT` hash joins over an immutable
+/// `Arc<HashJoinTable>`. Safe to instantiate independently in every morsel worker thread.
+pub(crate) struct BatchHashJoinOperator {
+    left: Box<dyn BatchStream>,
+    table: Arc<HashJoinTable>,
+    left_key_fields: Vec<PathExpr>,
+    resolved_left_keys: Vec<Option<(usize, usize)>>,
+    residual: Option<Formula>,
+    join_type: LogicalJoinType,
+    variables: Variables,
+    registry: Arc<FunctionRegistry>,
+    plan: JoinOutputPlan,
+    /// Pending output batches when a 1-to-many probe produces > BATCH_SIZE rows.
+    pending: VecDeque<ColumnBatch>,
+    /// Reusable scratch vectors avoiding per-batch allocations.
+    left_indices: Vec<u32>,
+    right_indices: Vec<u32>,
+    key_buf: Vec<u8>,
+    /// Rows of `left` read before the batch being probed ([`JoinHashIndex::ByProbeRow`]).
+    probe_base: usize,
+    failed: DeferredError,
+}
+
+impl BatchHashJoinOperator {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        left: Box<dyn BatchStream>,
+        table: Arc<HashJoinTable>,
+        left_key_fields: Vec<PathExpr>,
+        residual: Option<Formula>,
+        join_type: LogicalJoinType,
+        projections: Option<&ScopedProjections>,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+    ) -> Self {
+        let left_schema = left.schema().clone();
+        let left_scopes = left.scopes().to_vec();
+        let resolved_left_keys = left_key_fields
+            .iter()
+            .map(|p| resolve_column_path(&left_schema.names, &left_scopes, p))
+            .collect();
+        let plan = table.output_plan(&left_schema, &left_scopes, join_type, projections);
+        let residual = residual.map(|f| f.fold_constants());
+        Self {
+            left,
+            table,
+            left_key_fields,
+            resolved_left_keys,
+            residual,
+            join_type,
+            variables,
+            registry,
+            plan,
+            pending: VecDeque::new(),
+            left_indices: Vec::with_capacity(BATCH_SIZE),
+            right_indices: Vec::with_capacity(BATCH_SIZE),
+            key_buf: Vec::new(),
+            probe_base: 0,
+            failed: DeferredError::default(),
+        }
+    }
+
+    /// The position in the left table of the first row `left` yields, for a join built on
+    /// the left input whose rows are replayed in ranges ([`BucketJoinSource`]).
+    pub(super) fn with_probe_base(mut self, base: usize) -> Self {
+        self.probe_base = base;
+        self
+    }
+
+    /// Collect hash-table matches for a single active probe row `row`.
+    /// Appends matched `(row, right_idx)` pairs into `left_out`/`right_out` and returns
+    /// the number of matches appended.
+    #[inline(always)]
+    fn probe_row(
+        &mut self,
+        batch: &ColumnBatch,
+        row: usize,
+        left_out: &mut Vec<u32>,
+        right_out: &mut Vec<u32>,
+    ) -> usize {
+        let mut cur = match &self.table.index {
+            JoinHashIndex::Empty => return 0,
+            // The probe rows are the left table's rows in order (`TableReplayStream`).
+            JoinHashIndex::ByProbeRow { heads, .. } => heads[self.probe_base + row],
+            _ => self.table.probe_head(
+                &self.left_key_fields,
+                &self.resolved_left_keys,
+                &mut self.key_buf,
+                batch,
+                row,
+            ),
+        };
+        let next = self.table.chain_next();
+        let row_u32 = row as u32;
+        let mut count = 0;
+        while cur != NO_ROW {
+            left_out.push(row_u32);
+            right_out.push(cur);
+            count += 1;
+            cur = next[cur as usize];
+        }
+        count
+    }
+
+    /// Materialize one output batch from `(left_slice, right_slice)` using the final output plan.
+    /// When `can_move_left` is true and `left_slice` is `0..left_batch.len`, left columns are
+    /// moved zero-copy without calling `gather`.
+    fn materialize_output(
+        &self,
+        left_batch: &mut ColumnBatch,
+        left_slice: &[u32],
+        right_slice: &[u32],
+        is_identity_left: bool,
+        can_move_left: bool,
+    ) -> ColumnBatch {
+        let mut out_cols = Vec::with_capacity(self.plan.schema.names.len());
+        let needs_left_after = self
+            .plan
+            .right_specs
+            .iter()
+            .any(|spec| spec.left_bare_fallback.is_some());
+
+        if is_identity_left && can_move_left && !needs_left_after {
+            out_cols.extend(std::mem::take(&mut left_batch.columns));
+        } else if is_identity_left && !needs_left_after {
+            out_cols.extend(left_batch.columns.iter().cloned());
+        } else {
+            for col in &left_batch.columns {
+                out_cols.push(col.gather(left_slice));
+            }
+        }
+
+        for spec in &self.plan.right_specs {
+            let build_col = &self.table.columns[spec.right_col];
+            let col = if let Some(left_fb_idx) = spec.left_bare_fallback {
+                build_col.gather_bare_with_fallback(
+                    right_slice,
+                    &left_batch.columns[left_fb_idx],
+                    left_slice,
+                    spec.unmatched_null,
+                )
+            } else {
+                build_col.gather(right_slice, spec.unmatched)
+            };
+            out_cols.push(col);
+        }
+
+        ColumnBatch {
+            columns: out_cols,
+            names: self.plan.schema.names.clone(),
+            selection: SelectionVector::All,
+            len: left_slice.len(),
+        }
+    }
+
+    /// Materialize a candidate batch for residual predicate evaluation (all pairs are matched).
+    fn materialize_residual_candidates(
+        &self,
+        left_batch: &ColumnBatch,
+        cand_left: &[u32],
+        cand_right: &[u32],
+    ) -> ColumnBatch {
+        let mut out_cols = Vec::with_capacity(self.plan.residual_names.len());
+        for col in &left_batch.columns {
+            out_cols.push(col.gather(cand_left));
+        }
+        for spec in &self.plan.residual_right_specs {
+            let build_col = &self.table.columns[spec.right_col];
+            let col = if let Some(left_fb_idx) = spec.left_bare_fallback {
+                build_col.gather_bare_with_fallback(cand_right, &left_batch.columns[left_fb_idx], cand_left, false)
+            } else {
+                build_col.gather(cand_right, UnmatchedFill::Missing)
+            };
+            out_cols.push(col);
+        }
+        ColumnBatch {
+            columns: out_cols,
+            names: self.plan.residual_names.clone(),
+            selection: SelectionVector::All,
+            len: cand_left.len(),
+        }
+    }
+
+    /// Probe one input batch without a residual predicate (hot vectorized path).
+    fn probe_batch_no_residual(&mut self, mut left_batch: ColumnBatch) -> Option<ColumnBatch> {
+        let mut left_indices = std::mem::take(&mut self.left_indices);
+        let mut right_indices = std::mem::take(&mut self.right_indices);
+        left_indices.clear();
+        right_indices.clear();
+
+        let is_left_join = self.join_type == LogicalJoinType::Left;
+        let mut is_identity = matches!(left_batch.selection, SelectionVector::All);
+
+        // Tight specialized loop for DenseInt64 + All-selected Int64 probe column (e.g. s_join_100mb).
+        let fast_dense_int64 = if let (
+            JoinHashIndex::DenseInt64 { min_key, heads, next },
+            Some((col_idx, next_seg)),
+            SelectionVector::All,
+        ) = (&self.table.index, self.resolved_left_keys[0], &left_batch.selection)
+        {
+            if next_seg >= self.left_key_fields[0].path_segments.len() {
+                if let TypedColumn::Int64 { data, null, missing } = &left_batch.columns[col_idx] {
+                    let min_k = *min_key;
+                    let heads_len = heads.len() as u64;
+                    let all_present = left_batch.columns[col_idx].all_present(left_batch.len);
+                    for row in 0..left_batch.len {
+                        let valid = all_present || (missing.is_set(row) && null.is_set(row));
+                        let mut cur = if valid {
+                            let k = data[row];
+                            if k >= min_k {
+                                let delta = k.wrapping_sub(min_k) as u64;
+                                if delta < heads_len {
+                                    heads[delta as usize]
+                                } else {
+                                    NO_ROW
+                                }
+                            } else {
+                                NO_ROW
+                            }
+                        } else {
+                            NO_ROW
+                        };
+                        if cur == NO_ROW {
+                            if is_left_join {
+                                left_indices.push(row as u32);
+                                right_indices.push(NO_ROW);
+                            } else {
+                                is_identity = false;
+                            }
+                        } else {
+                            let mut count = 0usize;
+                            while cur != NO_ROW {
+                                left_indices.push(row as u32);
+                                right_indices.push(cur);
+                                count += 1;
+                                cur = next[cur as usize];
+                            }
+                            if count != 1 {
+                                is_identity = false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !fast_dense_int64 {
+            for row in 0..left_batch.len {
+                if !left_batch.selection.is_active(row, left_batch.len) {
+                    continue;
+                }
+                let matched = self.probe_row(&left_batch, row, &mut left_indices, &mut right_indices);
+                if matched == 0 {
+                    if is_left_join {
+                        left_indices.push(row as u32);
+                        right_indices.push(NO_ROW);
+                    } else {
+                        is_identity = false;
+                    }
+                } else if matched != 1 {
+                    is_identity = false;
+                }
+            }
+        }
+
+        let total = left_indices.len();
+        let first = if total == 0 {
+            None
+        } else if total <= BATCH_SIZE {
+            Some(self.materialize_output(&mut left_batch, &left_indices, &right_indices, is_identity, true))
+        } else {
+            let mut offset = 0;
+            while offset < total {
+                let end = (offset + BATCH_SIZE).min(total);
+                let chunk = self.materialize_output(
+                    &mut left_batch,
+                    &left_indices[offset..end],
+                    &right_indices[offset..end],
+                    false,
+                    false,
+                );
+                self.pending.push_back(chunk);
+                offset = end;
+            }
+            self.pending.pop_front()
+        };
+
+        self.left_indices = left_indices;
+        self.right_indices = right_indices;
+        first
+    }
+
+    /// Probe one input batch with a residual predicate, preserving exact row-by-row error
+    /// order and LEFT JOIN unmatched fallback when all candidates fail the residual.
+    fn probe_batch_with_residual(&mut self, mut left_batch: ColumnBatch) -> StreamResult<Option<ColumnBatch>> {
+        let residual = self.residual.clone().expect("residual present");
+        let is_left_join = self.join_type == LogicalJoinType::Left;
+
+        // Track candidate pairs and per-probe-row spans `(left_row, start_cand, end_cand)`.
+        let mut cand_left: Vec<u32> = Vec::with_capacity(BATCH_SIZE);
+        let mut cand_right: Vec<u32> = Vec::with_capacity(BATCH_SIZE);
+        let mut probe_spans: Vec<(u32, usize, usize)> = Vec::with_capacity(left_batch.len);
+
+        for row in 0..left_batch.len {
+            if !left_batch.selection.is_active(row, left_batch.len) {
+                continue;
+            }
+            let start = cand_left.len();
+            self.probe_row(&left_batch, row, &mut cand_left, &mut cand_right);
+            let end = cand_left.len();
+            probe_spans.push((row as u32, start, end));
+        }
+
+        let mut final_left: Vec<u32> = Vec::with_capacity(probe_spans.len());
+        let mut final_right: Vec<u32> = Vec::with_capacity(probe_spans.len());
+        let mut residual_error: Option<StreamError> = None;
+
+        if cand_left.is_empty() {
+            if is_left_join {
+                for (row, _, _) in probe_spans {
+                    final_left.push(row);
+                    final_right.push(NO_ROW);
+                }
+            }
+        } else {
+            // Evaluate candidates in chunks so M*N candidate batches stay bounded.
+            let mut span_cursor = 0;
+            'chunks: while span_cursor < probe_spans.len() {
+                let chunk_span_start = span_cursor;
+                let cand_start = probe_spans[span_cursor].1;
+                let mut cand_end = probe_spans[span_cursor].2;
+                span_cursor += 1;
+                while span_cursor < probe_spans.len() && (cand_end - cand_start) < BATCH_SIZE {
+                    let next_end = probe_spans[span_cursor].2;
+                    if next_end - cand_start > BATCH_SIZE * 2 && cand_end > cand_start {
+                        break;
+                    }
+                    cand_end = next_end;
+                    span_cursor += 1;
+                }
+
+                if cand_start == cand_end {
+                    if is_left_join {
+                        for &(row, _, _) in &probe_spans[chunk_span_start..span_cursor] {
+                            final_left.push(row);
+                            final_right.push(NO_ROW);
+                        }
+                    }
+                    continue;
+                }
+
+                let cand_batch = self.materialize_residual_candidates(
+                    &left_batch,
+                    &cand_left[cand_start..cand_end],
+                    &cand_right[cand_start..cand_end],
+                );
+                match evaluate_batch_predicate_in_row_order_scoped(
+                    &residual,
+                    &cand_batch,
+                    &self.plan.residual_scopes,
+                    &self.variables,
+                    &self.registry,
+                ) {
+                    Ok(passed) => {
+                        for &(row, s, e) in &probe_spans[chunk_span_start..span_cursor] {
+                            let mut any_passed = false;
+                            for global_c in s..e {
+                                if passed.is_set(global_c - cand_start) {
+                                    final_left.push(cand_left[global_c]);
+                                    final_right.push(cand_right[global_c]);
+                                    any_passed = true;
+                                }
+                            }
+                            if !any_passed && is_left_join {
+                                final_left.push(row);
+                                final_right.push(NO_ROW);
+                            }
+                        }
+                    }
+                    Err(failure) => {
+                        let fail_global = cand_start + failure.failed_row;
+                        for &(row, s, e) in &probe_spans[chunk_span_start..span_cursor] {
+                            if e <= fail_global {
+                                // Entire probe row completed strictly before the failing candidate.
+                                let mut any_passed = false;
+                                for global_c in s..e {
+                                    if failure.passed.is_set(global_c - cand_start) {
+                                        final_left.push(cand_left[global_c]);
+                                        final_right.push(cand_right[global_c]);
+                                        any_passed = true;
+                                    }
+                                }
+                                if !any_passed && is_left_join {
+                                    final_left.push(row);
+                                    final_right.push(NO_ROW);
+                                }
+                            } else {
+                                // Probe row owning the failing candidate: emit passing candidates
+                                // before `fail_global`, do NOT emit unmatched NULL row.
+                                for global_c in s..fail_global {
+                                    if failure.passed.is_set(global_c - cand_start) {
+                                        final_left.push(cand_left[global_c]);
+                                        final_right.push(cand_right[global_c]);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        residual_error = Some(failure.error);
+                        break 'chunks;
+                    }
+                }
+            }
+        }
+
+        let total = final_left.len();
+        if total > 0 {
+            let mut offset = 0;
+            while offset < total {
+                let end = (offset + BATCH_SIZE).min(total);
+                let chunk = self.materialize_output(
+                    &mut left_batch,
+                    &final_left[offset..end],
+                    &final_right[offset..end],
+                    false,
+                    false,
+                );
+                self.pending.push_back(chunk);
+                offset = end;
+            }
+        }
+
+        if let Some(err) = residual_error {
+            if let Some(first) = self.pending.pop_front() {
+                if self.pending.is_empty() {
+                    return self.failed.defer(first, err);
+                }
+                // Defer error until all prefix chunks in `pending` have been emitted.
+                let _ = self.failed.defer(
+                    ColumnBatch {
+                        columns: vec![],
+                        names: vec![],
+                        selection: SelectionVector::All,
+                        len: 1,
+                    },
+                    err,
+                );
+                return Ok(Some(first));
+            }
+            return Err(err);
+        }
+
+        Ok(self.pending.pop_front())
+    }
+}
+
+impl BatchStream for BatchHashJoinOperator {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if let Some(batch) = self.pending.pop_front() {
+            return Ok(Some(batch));
+        }
+        self.failed.raise()?;
+
+        while let Some(left_batch) = self.left.next_batch()? {
+            let rows = left_batch.len;
+            let produced = if self.residual.is_some() {
+                self.probe_batch_with_residual(left_batch)?
+            } else {
+                self.probe_batch_no_residual(left_batch)
+            };
+            self.probe_base += rows;
+            if let Some(batch) = produced {
+                return Ok(Some(batch));
+            }
+        }
+        Ok(None)
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.plan.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.plan.scopes
+    }
+
+    fn close(&self) {
+        self.left.close();
+    }
+}

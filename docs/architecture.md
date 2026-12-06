@@ -9,7 +9,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
                                                     ↓
                                              logical/types.rs
                                                     ↓
-                                             execution/types.rs
+                                             execution/types/
                                                ↙          ↘
                                        RecordStream    BatchStream
                                                ↖          ↙
@@ -25,9 +25,10 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
 | `src/logical/` | Logical plan construction, safe optimizer passes (`optimizer.rs`), and physical conversion |
-| `src/execution/types.rs` | Physical nodes, pipeline selection, expression and aggregate behavior |
+| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator.rs`) |
 | `src/execution/stream.rs` | Row records and pull operators |
-| `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join.rs`), set operations (`batch_setop.rs`) |
+| `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join/`), set operations (`batch_setop.rs`) |
+| `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
@@ -108,7 +109,7 @@ after logical planning:
    identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
    so each referenced column is materialized once.
 
-### 4. Pipeline Selection (`execution/types.rs` & `execution/pipeline/planner.rs`)
+### 4. Pipeline Selection (`execution/types/` & `execution/pipeline/planner.rs`)
 
 `Node::get_with_memory_limit` creates one query-wide memory tracker, resolves
 `--threads 0`, determines required source fields and per-alias `ScopedProjections`
@@ -153,7 +154,7 @@ path to `chrono`, and every projection of the scan to the row reader. The WHERE 
 pushed into this scan: it runs as the batch filter above it.
 
 Equi-joins (`Node::HashJoin` for `INNER`, `LEFT`, and `RIGHT`) execute in the batch
-pipeline via `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`) whenever
+pipeline via `BatchHashJoinOperator` (`src/execution/batch_hash_join/probe.rs`) whenever
 the join has at least one equality key, a batch-supported residual predicate, and
 per-alias scoped projections on its inputs. `BatchStream::scopes()` carries table-alias
 visibility (`ColumnScope::Both`, `QualifiedOnly`, `BareOnly`) without altering
@@ -320,7 +321,7 @@ same scan operator, with the batch operators above it:
   `--max-memory` tracking. Filters, simple/expression projections, and hash-join
   probing all execute inside workers without serializing intermediate batches onto
   the consumer thread.
-- **Parallel Batch Hash Join** (`batch_hash_join.rs` + `WorkerOp::HashJoinProbe`):
+- **Parallel Batch Hash Join** (`batch_hash_join/` + `WorkerOp::HashJoinProbe`):
   builds a read-only `Arc<HashJoinTable>` once from the right-hand batch stream
   (using specialized `Empty`, `DenseInt64` L1 array lookup, `SparseInt64`,
   `SingleUtf8`, or `Generic` hash indices with compact columnar build storage

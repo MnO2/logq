@@ -101,7 +101,7 @@ def parseI64 (s : String) : Option Int :=
   let v : Int := if neg then -(n : Int) else n
   if inI64 v then some v else none
 
-/-- `cast_value` (`src/execution/types.rs`) for the casts the fragment uses. NULL and MISSING
+/-- `cast_value` (`src/execution/types/expression.rs`) for the casts the fragment uses. NULL and MISSING
 pass through. `CAST(f64 AS INT)` truncates toward zero and errors (`numericOverflow`) when
 non-finite or outside `i64::MIN..=i64::MAX` (never saturating). Float-to-string and
 string-to-float casts are outside the differential fragment. -/
@@ -515,7 +515,7 @@ pipeline returns before reading the input). -/
 def runQuery (rows : List Row) (q : Query) : Except EvalError Result :=
   if q.limit == some 0 then .ok ⟨q.columns, []⟩ else runQueryRows rows q
 
-/-- Chunked parallel aggregation matching `ParallelAggregateStream`: build one partial group
+/-- Chunked parallel aggregation matching `MorselAggregateStream`: build one partial group
 state per shard in task order, merge partial states in task order with `Group.merge`, then
 finalize. For every aggregate except IEEE-754 float `SUM`/`AVG`, `Group.groupAcc_chunks` proves
 this equals `aggregate` bit-for-bit; for float `SUM`/`AVG`, it models the exact task-order

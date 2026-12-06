@@ -649,6 +649,29 @@ mod tests {
         }
     }
 
+    /// `aligned_range` itself, exhaustively: for every layout of up to ten line bytes and
+    /// newlines and every cell size, the cells of the grid partition the data.
+    #[test]
+    fn aligned_ranges_partition_every_small_newline_layout() {
+        for len in 1usize..=10 {
+            for layout in 0..1usize << len {
+                let data: Vec<_> = (0..len)
+                    .map(|index| if layout & (1 << index) == 0 { b'x' } else { b'\n' })
+                    .collect();
+                for cell_bytes in 1..=len + 1 {
+                    let cells: Vec<_> = (0..len.div_ceil(cell_bytes))
+                        .flat_map(|cell| {
+                            data[aligned_range(&data, cell * cell_bytes, (cell + 1) * cell_bytes)]
+                                .iter()
+                                .copied()
+                        })
+                        .collect();
+                    assert_eq!(cells, data, "layout={layout:b}, cell_bytes={cell_bytes}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_cancelled_reader_and_a_shrunken_file_end_cleanly() {
         let data = b"first\nsecond\nthird\n";
