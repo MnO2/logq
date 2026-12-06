@@ -2704,3 +2704,61 @@ fn count_distinct_keeps_all_absent_groups_and_first_occurrence_order() {
         r#"[{"g":"b","n":2},{"g":"c","n":2}]"#,
     );
 }
+
+/// Comparisons of computed expressions with a constant (`lower(s) = 'ab'`, `v * 2 > 3`) are
+/// evaluated by the column kernels of computed projections over the rows the predicate
+/// evaluates (`Kernel.frontier_eq_rowMajor`); where a row fails, or no kernel applies, the
+/// row evaluator decides. Every pipeline answers and fails as the row reader does, short
+/// circuits included (`v <> 0 and 10 / v > 3`, `s = 'zz' and cast(s as int) > 0`).
+#[test]
+fn computed_comparisons_in_where_match_the_row_evaluator() {
+    let input = concat!(
+        "{\"v\":1,\"s\":\"Ab\"}\n",
+        "{\"v\":0,\"s\":\"x\"}\n",
+        "{\"v\":2}\n",
+        "{\"v\":null,\"s\":null}\n",
+        "{\"v\":3,\"s\":\"abc\"}\n",
+        "{\"v\":4,\"s\":\"AB\"}\n",
+        "{\"v\":2.5,\"s\":\"ab\"}\n",
+    );
+    for (sql, expected) in [
+        (
+            "select v from it where lower(s) = 'ab'",
+            r#"[{"v":1},{"v":4},{"v":2.5}]"#,
+        ),
+        (
+            "select v from it where v * 2 > 3",
+            r#"[{"v":2},{"v":3},{"v":4},{"v":2.5}]"#,
+        ),
+        (
+            "select v from it where v <> 0 and 10 / v > 3",
+            r#"[{"v":1},{"v":2},{"v":2.5}]"#,
+        ),
+        ("select v from it where 10 / v > 3", r#"[{"v":1},{"v":2},{"v":2.5}]"#),
+        (
+            "select v from it where char_length(s) >= 2 or v is missing",
+            r#"[{"v":1},{"v":3},{"v":4},{"v":2.5}]"#,
+        ),
+        (
+            "select v from it where substring(s, 1, 1) = 'a'",
+            r#"[{"v":3},{"v":2.5}]"#,
+        ),
+        (
+            "select v from it where upper('x') = 'X' and v > 2",
+            r#"[{"v":3},{"v":4},{"v":2.5}]"#,
+        ),
+        ("select v from it where s || 'z' = 'abz'", r#"[{"v":2.5}]"#),
+        ("select v from it where cast(v as int) = 2", r#"[{"v":2},{"v":2.5}]"#),
+        ("select v from it where 5 < v + 1", "[]"),
+        ("select v from it where s = 'zz' and cast(s as int) > 0", "[]"),
+    ] {
+        assert_all(input, sql, expected);
+    }
+    for sql in [
+        "select v from it where cast(s as int) > 0",
+        "select v from it where v > 3 or cast(s as int) > 0",
+        "select v from it where v + 1 > 2 and cast(s as int) > 0",
+    ] {
+        assert_all_fail(input, sql, "Type Mismatch");
+    }
+}

@@ -213,6 +213,11 @@ fn evaluate_truth(
                     );
                 }
             }
+            if let Some(truth) =
+                kernel_comparison_truth(relation, left, right, batch, scopes, variables, registry, active)?
+            {
+                return Ok(truth);
+            }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
         Formula::IsNull(expr) | Formula::IsNotNull(expr) | Formula::IsMissing(expr) | Formula::IsNotMissing(expr) => {
@@ -472,6 +477,81 @@ fn invariant_value<'a>(
             }
         }
         _ => None,
+    }
+}
+
+/// A comparison of a computed expression (`lower(method) = 'get'`, `bytes * 2 > 1000000`) with
+/// a batch-invariant value: the expression is evaluated by the typed column kernels of
+/// computed projections over the active rows (`Kernel.frontier_eq_rowMajor`), and the column
+/// is compared like a scanned one. `None` when the expression has no kernel for these columns
+/// or fails on some active row; the bound row evaluator then decides, failing as the row
+/// evaluator does.
+#[allow(clippy::too_many_arguments)]
+fn kernel_comparison_truth(
+    relation: &Relation,
+    left: &Expression,
+    right: &Expression,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    active: &Bitmap,
+) -> StreamResult<Option<PredicateTruth>> {
+    let (expression, constant, relation) = if let Some(value) = invariant_value(right, batch, scopes, variables) {
+        (left, value, relation.clone())
+    } else if let Some(value) = invariant_value(left, batch, scopes, variables) {
+        (right, value, flip_relation(relation))
+    } else {
+        return Ok(None);
+    };
+    if matches!(expression, Expression::Variable(_) | Expression::Constant(_))
+        || !crate::execution::batch_expression::BoundExpression::supports(expression)
+    {
+        return Ok(None);
+    }
+    let schema = BatchSchema {
+        names: batch.names.clone(),
+        types: vec![crate::execution::batch::ColumnType::Mixed; batch.names.len()],
+    };
+    let mut bound = crate::execution::batch_expression::BoundExpression::bind_scoped(
+        expression, &schema, scopes, variables, registry,
+    );
+    if !bound.has_kernel_shape() {
+        return Ok(None);
+    }
+    let input = crate::execution::batch_kernels::KernelInput {
+        batch,
+        scopes,
+        variables,
+        registry,
+    };
+    let mut frontier = crate::execution::batch_kernels::Frontier::new(batch.len);
+    let Some(operand) = bound.evaluate_column(&input, active, &mut frontier) else {
+        return Ok(None);
+    };
+    if frontier.into_failure().is_some() {
+        return Ok(None);
+    }
+    match operand {
+        crate::execution::batch_kernels::Operand::Column(column) => {
+            evaluate_column_truth(&column, &relation, constant, batch.len, active).map(Some)
+        }
+        // The same value on every row (a function of literals): its comparison is the truth
+        // of every active row.
+        crate::execution::batch_kernels::Operand::Scalar(value) => {
+            // A failing comparison fails only if some row is active: the row path decides.
+            let Ok(truth) = relation.compare_ref(&value, constant) else {
+                return Ok(None);
+            };
+            Ok(Some(match truth {
+                Some(true) => PredicateTruth::known(active.clone(), batch.len),
+                Some(false) => PredicateTruth::known(Bitmap::all_unset(batch.len), batch.len),
+                None => PredicateTruth {
+                    yes: Bitmap::all_unset(batch.len),
+                    unknown: active.clone(),
+                },
+            }))
+        }
     }
 }
 
