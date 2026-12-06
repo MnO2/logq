@@ -598,7 +598,13 @@ impl RecordStream for GroupByStream {
                 let (_, state) = groups
                     .entry(key)
                     .or_insert_with(|| (position, GroupState::new(&self.aggregate_defs)));
+                let charge_enabled = self.memory.limit().is_some();
                 for (i, def) in self.aggregate_defs.iter().enumerate() {
+                    let before = if charge_enabled {
+                        crate::execution::batch_groupby::estimate_accumulator(&state.accumulators[i])
+                    } else {
+                        0
+                    };
                     match &def.extraction {
                         ExtractionStrategy::Expression(expr) => {
                             let val = expr.expression_value_impl(variables, scope, &self.registry)?;
@@ -614,6 +620,12 @@ impl RecordStream for GroupByStream {
                         }
                         ExtractionStrategy::None => {
                             state.accumulators[i].accumulate_row()?;
+                        }
+                    }
+                    if charge_enabled {
+                        let after = crate::execution::batch_groupby::estimate_accumulator(&state.accumulators[i]);
+                        if after > before {
+                            self.memory.add(after - before)?;
                         }
                     }
                 }

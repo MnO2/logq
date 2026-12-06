@@ -29,9 +29,10 @@ impl InputSlots {
             | Aggregate::Max(Named::Expression(expression, alias))
             | Aggregate::First(Named::Expression(expression, alias))
             | Aggregate::Last(Named::Expression(expression, alias))
-            | Aggregate::ApproxCountDistinct(Named::Expression(expression, alias)) => {
-                (expression.clone(), alias.clone())
-            }
+            | Aggregate::ApproxCountDistinct(Named::Expression(expression, alias))
+            | Aggregate::CountDistinct(Named::Expression(expression, alias))
+            | Aggregate::SumDistinct(Named::Expression(expression, alias))
+            | Aggregate::AvgDistinct(Named::Expression(expression, alias)) => (expression.clone(), alias.clone()),
             Aggregate::PercentileDisc(_, path, _) | Aggregate::ApproxPercentile(_, path, _) => {
                 (Expression::Variable(path.clone()), Some(path.unwrap_last()))
             }
@@ -71,7 +72,10 @@ impl InputSlots {
             | Aggregate::Max(input)
             | Aggregate::First(input)
             | Aggregate::Last(input)
-            | Aggregate::ApproxCountDistinct(input) => {
+            | Aggregate::ApproxCountDistinct(input)
+            | Aggregate::CountDistinct(input)
+            | Aggregate::SumDistinct(input)
+            | Aggregate::AvgDistinct(input) => {
                 *input = Named::Expression(Expression::Variable(path), Some(bound_output.clone()));
             }
             Aggregate::PercentileDisc(_, input, _) | Aggregate::ApproxPercentile(_, input, _) => *input = path,

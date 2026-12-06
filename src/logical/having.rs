@@ -31,7 +31,7 @@ fn visit(expression: &Expression, visitor: &mut impl FnMut(&Expression)) {
                 visit(child, visitor);
             }
         }
-        Expression::FuncCall(_, args, _) => {
+        Expression::FuncCall(_, args, _) | Expression::DistinctFuncCall(_, args) => {
             for argument in args {
                 if let SelectExpression::Expression(inner, _) = argument {
                     visit(inner, visitor);
@@ -71,6 +71,13 @@ fn reserve_expression(expression: &Expression, reserved: &mut HashSet<String>) {
             }
             if let Some(within) = within {
                 reserve_path(&within.ordering_term.column_name, reserved);
+            }
+        }
+        Expression::DistinctFuncCall(_, args) => {
+            for arg in args {
+                if let SelectExpression::Expression(_, Some(alias)) = arg {
+                    reserved.insert(alias.clone());
+                }
             }
         }
         _ => {}
@@ -128,10 +135,22 @@ pub(super) fn reserved_names(query: &ast::SelectStatement) -> HashSet<String> {
 
 fn canonical_aggregate(expression: &Expression) -> Expression {
     let mut expression = expression.clone();
-    if let Expression::FuncCall(name, _, _) = &mut expression {
-        name.make_ascii_lowercase();
+    match &mut expression {
+        Expression::FuncCall(name, _, _) | Expression::DistinctFuncCall(name, _) => {
+            name.make_ascii_lowercase();
+        }
+        _ => {}
     }
     expression
+}
+
+fn aggregate_call_parts(expression: &Expression) -> Option<(&str, &[SelectExpression])> {
+    match expression {
+        Expression::FuncCall(name, args, _) | Expression::DistinctFuncCall(name, args) if is_aggregate_name(name) => {
+            Some((name.as_str(), args.as_slice()))
+        }
+        _ => None,
+    }
 }
 
 struct Binder {
@@ -144,49 +163,47 @@ struct Binder {
 
 impl Binder {
     fn bind(&mut self, expression: &mut Expression) -> ParseResult<()> {
-        if let Expression::FuncCall(name, args, _) = expression {
-            if is_aggregate_name(name) {
-                for argument in args.iter() {
-                    if let SelectExpression::Expression(inner, _) = argument {
-                        let mut nested = false;
-                        visit(inner, &mut |child| {
-                            if matches!(child, Expression::FuncCall(name, _, _) if is_aggregate_name(name)) {
-                                nested = true;
-                            }
-                        });
-                        if nested {
-                            return Err(ParseError::InvalidArguments(
-                                "nested aggregate functions are not supported".into(),
-                            ));
+        if let Some((_, args)) = aggregate_call_parts(expression) {
+            for argument in args.iter() {
+                if let SelectExpression::Expression(inner, _) = argument {
+                    let mut nested = false;
+                    visit(inner, &mut |child| {
+                        if aggregate_call_parts(child).is_some() {
+                            nested = true;
                         }
+                    });
+                    if nested {
+                        return Err(ParseError::InvalidArguments(
+                            "nested aggregate functions are not supported".into(),
+                        ));
                     }
                 }
-                let canonical = canonical_aggregate(expression);
-                let name = if let Some((_, name)) = self.bindings.iter().find(|(bound, _)| bound == &canonical) {
-                    name.clone()
-                } else {
-                    // All user paths and aliases are reserved; physical literals
-                    // are constants and introduce no competing variable names.
-                    let mut index = self.hidden.len() + 1;
-                    let name = loop {
-                        let candidate = format!("__logq_having_{index}");
-                        if self.reserved.insert(candidate.clone()) {
-                            break candidate;
-                        }
-                        index += 1;
-                    };
-                    self.bindings.push((canonical, name.clone()));
-                    self.hidden.push(name.clone());
-                    self.added.push(SelectExpression::Expression(
-                        Box::new(expression.clone()),
-                        Some(name.clone()),
-                    ));
-                    name
-                };
-                self.referenced.insert(name.clone());
-                *expression = Expression::Column(PathExpr::new(vec![PathSegment::AttrName(name)]));
-                return Ok(());
             }
+            let canonical = canonical_aggregate(expression);
+            let name = if let Some((_, name)) = self.bindings.iter().find(|(bound, _)| bound == &canonical) {
+                name.clone()
+            } else {
+                // All user paths and aliases are reserved; physical literals
+                // are constants and introduce no competing variable names.
+                let mut index = self.hidden.len() + 1;
+                let name = loop {
+                    let candidate = format!("__logq_having_{index}");
+                    if self.reserved.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    index += 1;
+                };
+                self.bindings.push((canonical, name.clone()));
+                self.hidden.push(name.clone());
+                self.added.push(SelectExpression::Expression(
+                    Box::new(expression.clone()),
+                    Some(name.clone()),
+                ));
+                name
+            };
+            self.referenced.insert(name.clone());
+            *expression = Expression::Column(PathExpr::new(vec![PathSegment::AttrName(name)]));
+            return Ok(());
         }
         match expression {
             Expression::BinaryOperator(_, left, right)
@@ -212,7 +229,7 @@ impl Binder {
                     self.bind(child)?;
                 }
             }
-            Expression::FuncCall(_, args, _) => {
+            Expression::FuncCall(_, args, _) | Expression::DistinctFuncCall(_, args) => {
                 for argument in args {
                     if let SelectExpression::Expression(inner, _) = argument {
                         self.bind(inner)?;
@@ -276,7 +293,7 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
             if let Some(alias) = alias {
                 reserved.insert(alias.clone());
             }
-            if matches!(&**expression, Expression::FuncCall(name, _, _) if is_aggregate_name(name)) {
+            if aggregate_call_parts(expression).is_some() {
                 let name = alias
                     .clone()
                     .unwrap_or_else(|| format!("_{}", group_count + bindings.len() + 1));

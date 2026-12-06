@@ -226,6 +226,9 @@ def parseAgg : SExp → Except String (String × AggCall)
   | .list [.atom n, .atom "max", e] => return (n, .max (← parseExpr e))
   | .list [.atom n, .atom "first", e] => return (n, .first (← parseExpr e))
   | .list [.atom n, .atom "last", e] => return (n, .last (← parseExpr e))
+  | .list [.atom n, .atom "countdistinct", e] => return (n, .countDistinct (← parseExpr e))
+  | .list [.atom n, .atom "sumdistinct", e] => return (n, .sumDistinct (← parseExpr e))
+  | .list [.atom n, .atom "avgdistinct", e] => return (n, .avgDistinct (← parseExpr e))
   | _ => .error "malformed aggregate"
 
 def parseOffset : SExp → Except String (Option Nat)

@@ -28,7 +28,15 @@ pub(crate) fn desugar_statement(stmt: SelectStatement) -> SelectStatement {
         select_clause: desugar_select_clause(stmt.select_clause),
         from_clause: desugar_from_clause(stmt.from_clause),
         where_expr_opt: stmt.where_expr_opt.map(|w| WhereExpression::new(desugar_expr(w.expr))),
-        group_by_exprs_opt: stmt.group_by_exprs_opt,
+        group_by_exprs_opt: stmt.group_by_exprs_opt.map(|gb| {
+            GroupByExpression::new(
+                gb.exprs
+                    .into_iter()
+                    .map(|r| GroupByReference::new(desugar_expr(r.column_expr), r.as_clause))
+                    .collect(),
+                gb.group_as_clause,
+            )
+        }),
         having_expr_opt: stmt.having_expr_opt.map(|h| WhereExpression::new(desugar_expr(h.expr))),
         order_by_expr_opt: stmt.order_by_expr_opt,
         limit_expr_opt: stmt.limit_expr_opt,
@@ -91,6 +99,10 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
         Expression::FuncCall(name, args, within) => {
             let args = args.into_iter().map(desugar_select_expr).collect();
             Expression::FuncCall(name, args, within)
+        }
+        Expression::DistinctFuncCall(name, args) => {
+            let args = args.into_iter().map(desugar_select_expr).collect();
+            Expression::DistinctFuncCall(name, args)
         }
         Expression::IsNull(inner) => Expression::IsNull(Box::new(desugar_expr(*inner))),
         Expression::IsNotNull(inner) => Expression::IsNotNull(Box::new(desugar_expr(*inner))),

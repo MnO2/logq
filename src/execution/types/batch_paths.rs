@@ -82,6 +82,9 @@ impl Node {
                 | Aggregate::Max(_, named)
                 | Aggregate::First(_, named)
                 | Aggregate::Last(_, named)
+                | Aggregate::CountDistinct(_, named)
+                | Aggregate::SumDistinct(_, named)
+                | Aggregate::AvgDistinct(_, named)
                 | Aggregate::ApproxCountDistinct(_, named) => named,
                 _ => continue,
             };

@@ -211,6 +211,7 @@ pub(crate) enum Expression {
     BinaryOperator(BinaryOperator, Box<Expression>, Box<Expression>),
     UnaryOperator(UnaryOperator, Box<Expression>),
     FuncCall(FuncName, Vec<SelectExpression>, Option<WithinGroupClause>),
+    DistinctFuncCall(FuncName, Vec<SelectExpression>),
     CaseWhenExpression(CaseWhenExpression),
     IsNull(Box<Expression>),
     IsNotNull(Box<Expression>),

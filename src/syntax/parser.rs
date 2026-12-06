@@ -284,14 +284,25 @@ fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>>
     map(
         tuple((
             identifier,
-            delimited(tag("("), opt(select_expression_list), tag(")")),
+            delimited(
+                tag("("),
+                tuple((
+                    opt(preceded(
+                        space0,
+                        terminated(tag_no_case("distinct"), alt((space1, nom::combinator::peek(tag("("))))),
+                    )),
+                    opt(select_expression_list),
+                )),
+                tag(")"),
+            ),
             opt(within_group_clause),
         )),
-        |(func_name, select_expr_list_opt, within_group_opt)| {
-            if let Some(select_expr_list) = select_expr_list_opt {
-                ast::Expression::FuncCall(func_name.to_string(), select_expr_list, within_group_opt)
+        |(func_name, (distinct_opt, select_expr_list_opt), within_group_opt)| {
+            let args = select_expr_list_opt.unwrap_or_default();
+            if distinct_opt.is_some() {
+                ast::Expression::DistinctFuncCall(func_name.to_string(), args)
             } else {
-                ast::Expression::FuncCall(func_name.to_string(), vec![], within_group_opt)
+                ast::Expression::FuncCall(func_name.to_string(), args, within_group_opt)
             }
         },
     )(i)
@@ -387,26 +398,13 @@ fn column_name_in_group_by(i: &str) -> IResult<&str, PathExpr, nom::error::Error
     terminated(path_expr, not(char('(')))(i)
 }
 
-fn column_factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    delimited(
-        space0,
-        alt((
-            parens,
-            map(value, ast::Expression::Value),
-            func_call,
-            map(column_name_in_group_by, ast::Expression::Column),
-        )),
-        space0,
-    )(i)
-}
-
 fn column_reference(i: &str) -> IResult<&str, ast::GroupByReference, nom::error::Error<&str>> {
     map(
         tuple((
-            column_factor,
+            expression,
             opt(preceded(tuple((space0, tag_no_case("as"), space1)), identifier)),
         )),
-        |(column_expr, as_clasue)| ast::GroupByReference::new(column_expr, as_clasue.map(|s| s.to_string())),
+        |(column_expr, as_clause)| ast::GroupByReference::new(column_expr, as_clause.map(|s| s.to_string())),
     )(i)
 }
 

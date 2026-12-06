@@ -508,6 +508,9 @@ pub(crate) enum Aggregate {
     Max(Named),
     Min(Named),
     Sum(Named),
+    CountDistinct(Named),
+    SumDistinct(Named),
+    AvgDistinct(Named),
     ApproxCountDistinct(Named),
     PercentileDisc(OrderedFloat<f64>, ast::PathExpr, Ordering),
     ApproxPercentile(OrderedFloat<f64>, ast::PathExpr, Ordering),
@@ -666,6 +669,51 @@ impl Aggregate {
                 let aggregate =
                     execution::Aggregate::ApproxCountDistinct(approx_count_distinct_aggregate, physical_named);
                 Ok((aggregate, variables))
+            }
+            Aggregate::CountDistinct(named) => {
+                let mut variables = common::empty_variables();
+                let physical_named = match named {
+                    Named::Expression(expr, name) => {
+                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                        variables = common::merge(&variables, &expr_variables);
+                        execution::Named::Expression(*physical_expr, name.clone())
+                    }
+                    Named::Star => execution::Named::Star,
+                };
+                Ok((
+                    execution::Aggregate::CountDistinct(execution::CountDistinctAggregate::new(), physical_named),
+                    variables,
+                ))
+            }
+            Aggregate::SumDistinct(named) => {
+                let mut variables = common::empty_variables();
+                let physical_named = match named {
+                    Named::Expression(expr, name) => {
+                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                        variables = common::merge(&variables, &expr_variables);
+                        execution::Named::Expression(*physical_expr, name.clone())
+                    }
+                    Named::Star => execution::Named::Star,
+                };
+                Ok((
+                    execution::Aggregate::SumDistinct(execution::SumDistinctAggregate::new(), physical_named),
+                    variables,
+                ))
+            }
+            Aggregate::AvgDistinct(named) => {
+                let mut variables = common::empty_variables();
+                let physical_named = match named {
+                    Named::Expression(expr, name) => {
+                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                        variables = common::merge(&variables, &expr_variables);
+                        execution::Named::Expression(*physical_expr, name.clone())
+                    }
+                    Named::Star => execution::Named::Star,
+                };
+                Ok((
+                    execution::Aggregate::AvgDistinct(execution::AvgDistinctAggregate::new(), physical_named),
+                    variables,
+                ))
             }
             Aggregate::PercentileDisc(percentile, column_name, ordering) => {
                 let variables = common::empty_variables();

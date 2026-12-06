@@ -81,9 +81,10 @@ impl BatchGroupByOperator {
         self
     }
 
-    /// Supports parallel worker-local partial aggregation for all eight verified
+    /// Supports parallel worker-local partial aggregation for all eleven verified
     /// mergeable aggregates (`COUNT(*)`, `COUNT`, `SUM`, `AVG`, family-partitioned
-    /// `MIN`/`MAX`, `FIRST`, and `LAST`; see `groupAcc_chunks` in `lean/Logq/GroupMerge.lean`).
+    /// `MIN`/`MAX`, `FIRST`, `LAST`, and `COUNT`/`SUM`/`AVG(DISTINCT)`; see `groupAcc_chunks`
+    /// in `lean/Logq/GroupMerge.lean`).
     pub(crate) fn supports_parallel(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> bool {
         keys.iter().all(|path| simple_name(path).is_some())
             && aggregates.iter().all(|aggregate| {
@@ -98,6 +99,9 @@ impl BatchGroupByOperator {
                         | AccumulatorKind::Max
                         | AccumulatorKind::First
                         | AccumulatorKind::Last
+                        | AccumulatorKind::CountDistinct
+                        | AccumulatorKind::SumDistinct
+                        | AccumulatorKind::AvgDistinct
                 ) && match &def.extraction {
                     ExtractionStrategy::None => true,
                     ExtractionStrategy::Expression(Expression::Variable(path)) => simple_name(path).is_some(),
@@ -1129,7 +1133,14 @@ fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) -> St
                 *a = b;
             }
         }
-        _ => unreachable!("parallel planning only permits Count/Sum/Avg/Min/Max/First/Last"),
+        (AccumulatorState::CountDistinct(a), AccumulatorState::CountDistinct(b)) => {
+            a.merge_from(*b);
+        }
+        (AccumulatorState::SumDistinct(a), AccumulatorState::SumDistinct(b))
+        | (AccumulatorState::AvgDistinct(a), AccumulatorState::AvgDistinct(b)) => {
+            a.merge_from(*b);
+        }
+        _ => unreachable!("parallel planning only permits verified mergeable aggregates"),
     }
     Ok(())
 }
@@ -1518,6 +1529,33 @@ fn accumulate_column(state: &mut AccumulatorState, column: &TypedColumn, row: us
         (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], true),
         (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], false),
         (AccumulatorState::Max(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], true),
+        (AccumulatorState::CountDistinct(set), TypedColumn::Int64 { data, .. }) => set.insert_i64(data[row]),
+        (AccumulatorState::CountDistinct(set), TypedColumn::Float64 { data, .. }) => set.insert_f64(data[row]),
+        (AccumulatorState::CountDistinct(set), TypedColumn::Utf8 { data, offsets, .. }) => {
+            let bytes = &data[offsets[row] as usize..offsets[row + 1] as usize];
+            set.insert_str(&String::from_utf8_lossy(bytes));
+        }
+        (
+            AccumulatorState::CountDistinct(set),
+            TypedColumn::DictUtf8 {
+                dict_data,
+                dict_offsets,
+                codes,
+                ..
+            },
+        ) => {
+            let code = codes[row] as usize;
+            let bytes = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
+            set.insert_str(&String::from_utf8_lossy(bytes));
+        }
+        (
+            AccumulatorState::SumDistinct(distinct) | AccumulatorState::AvgDistinct(distinct),
+            TypedColumn::Int64 { data, .. },
+        ) => distinct.insert_i64(data[row]),
+        (
+            AccumulatorState::SumDistinct(distinct) | AccumulatorState::AvgDistinct(distinct),
+            TypedColumn::Float64 { data, .. },
+        ) => distinct.insert_f64(data[row]),
         (state, TypedColumn::Int64 { data, .. }) => state.accumulate(&Value::Int(data[row]))?,
         (state, TypedColumn::Float64 { data, .. }) => state.accumulate(&Value::Float(OrderedFloat(data[row])))?,
         (state, _) => state.accumulate(&BatchToRowAdapter::extract_value(column, row))?,
@@ -1650,6 +1688,8 @@ pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     let payload = match accumulator {
         AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => ext.estimated_payload_bytes(),
         AccumulatorState::First(value) | AccumulatorState::Last(value) => value.as_ref().map_or(0, estimate_value),
+        AccumulatorState::CountDistinct(set) => set.estimated_payload_bytes(),
+        AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state) => state.estimated_payload_bytes(),
         AccumulatorState::GroupAs(values) => {
             values.capacity() * size_of::<Value>() + values.iter().map(estimate_value).sum::<usize>()
         }

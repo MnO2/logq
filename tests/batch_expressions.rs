@@ -984,15 +984,19 @@ fn fixed_format_plain_projections_keep_the_field_scan() {
             String::from_utf8_lossy(&failed.stdout),
             "{\"sent_bytes\":12,\"user_agent\":\"Mozilla/5.0 (X11) Agent\"}\n"
         );
-        // The time-bucket grouping reads every field of this scan, the bad token included; a
-        // blank line is still not a record.
+        // The time-bucket grouping resolves the SELECT alias `t` to `time_bucket("5m", timestamp)`,
+        // reads only `timestamp` (skipping the unreferenced bad `sent_bytes` token), fails on a
+        // bad `timestamp`, and returns the real bucket timestamp rather than NULL.
         let grouped = "select time_bucket(\"5m\", timestamp) as t, count(*) as c from it group by t";
-        let failed = run_bytes(input.as_bytes(), grouped, threads, false, "elb");
+        let rows = values(run_bytes(input.as_bytes(), grouped, threads, false, "elb"));
+        assert_eq!(rows, vec![json!({"t": "2019-06-07 18:45:00 +00:00", "c": 2})]);
+        let bad_ts = format!(
+            "{ELB_OK}\n{}",
+            ELB_OK.replace("2019-06-07T18:45:31.000001Z", "not-a-ts")
+        );
+        let failed = run_bytes(bad_ts.as_bytes(), grouped, threads, false, "elb");
+        assert!(!failed.status.success());
         assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
-        let clean = format!("{ELB_OK}\n{ELB_OK}");
-        let rows = values(run_bytes(clean.as_bytes(), grouped, threads, false, "elb"));
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["c"], json!(2));
         let rows = values(run_bytes(
             input.as_bytes(),
             "select count(*) as c from it",

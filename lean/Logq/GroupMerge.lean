@@ -72,6 +72,9 @@ def kindOf : Acc σ → AggKind
   | .max _ => .max
   | .first _ => .first
   | .last _ => .last
+  | .countDistinct _ => .countDistinct
+  | .sumDistinct _ => .sumDistinct
+  | .avgDistinct _ => .avgDistinct
 
 variable (ops : SumOps σ)
 
@@ -97,6 +100,17 @@ theorem kindOf_step {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') :
   | max c => simp only [step] at h; cases h; rfl
   | first c => simp only [step] at h; cases h; rfl
   | last c => simp only [step] at h; cases h; rfl
+  | countDistinct _ => simp only [step] at h; cases h; rfl
+  | sumDistinct _ =>
+    simp only [step] at h
+    split at h
+    · cases h; rfl
+    · split at h <;> cases h <;> rfl
+  | avgDistinct _ =>
+    simp only [step] at h
+    split at h
+    · cases h; rfl
+    · split at h <;> cases h <;> rfl
 
 theorem sameKind_of_kindOf {a b : Acc σ} (h : kindOf a = kindOf b)
     (ha : Mergeable a) (hb : Mergeable b) : SameKind a b := by

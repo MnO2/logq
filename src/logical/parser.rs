@@ -11,7 +11,7 @@ use crate::functions::registry::RegistryError;
 use crate::logical::types::Named;
 use crate::syntax::ast;
 use crate::syntax::ast::{FromClause, JoinType, PathExpr, PathSegment, TableReference};
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -164,7 +164,10 @@ fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseRes
             let expr = parse_value_expression(ctx, expr)?;
             Ok(Box::new(types::Formula::ExpressionPredicate(expr)))
         }
-        ast::Expression::FuncCall(_, _, _) | ast::Expression::CaseWhenExpression(_) | ast::Expression::Column(_) => {
+        ast::Expression::FuncCall(_, _, _)
+        | ast::Expression::DistinctFuncCall(_, _)
+        | ast::Expression::CaseWhenExpression(_)
+        | ast::Expression::Column(_) => {
             // Expression used in boolean context — treat as a condition
             // by wrapping in an ExpressionPredicate
             let expr = parse_value_expression(ctx, expr)?;
@@ -295,6 +298,9 @@ fn parse_value_expression(
             }
             Ok(Box::new(types::Expression::Function(func_name.clone(), args)))
         }
+        ast::Expression::DistinctFuncCall(func_name, _) => Err(ParseError::InvalidArguments(format!(
+            "{func_name}(DISTINCT ...) is only supported as a top-level aggregate"
+        ))),
         ast::Expression::CaseWhenExpression(_) => parse_case_when_expression(ctx, value_expr),
         ast::Expression::IsNull(inner) => {
             let inner_expr = parse_value_expression(ctx, inner)?;
@@ -540,6 +546,33 @@ fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) ->
                 let named_aggregate = types::NamedAggregate::new(aggregate, name_opt.clone());
                 Ok(named_aggregate)
             }
+            ast::Expression::DistinctFuncCall(func_name, args) => {
+                if args.len() != 1 {
+                    return Err(ParseError::InvalidArguments(format!(
+                        "{func_name}(DISTINCT ...) expects 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let named = *parse_expression(ctx, &args[0])?;
+                if matches!(named, types::Named::Star) {
+                    return Err(ParseError::InvalidArguments(format!(
+                        "{func_name}(DISTINCT *) is not supported"
+                    )));
+                }
+                let aggregate = match func_name.to_ascii_lowercase().as_str() {
+                    "count" => types::Aggregate::CountDistinct(named),
+                    "sum" => types::Aggregate::SumDistinct(named),
+                    "avg" => types::Aggregate::AvgDistinct(named),
+                    "min" => types::Aggregate::Min(named),
+                    "max" => types::Aggregate::Max(named),
+                    _ => {
+                        return Err(ParseError::InvalidArguments(format!(
+                            "{func_name} does not support DISTINCT"
+                        )));
+                    }
+                };
+                Ok(types::NamedAggregate::new(aggregate, name_opt.clone()))
+            }
             _ => Err(ParseError::TypeMismatch),
         },
         _ => Err(ParseError::TypeMismatch),
@@ -639,29 +672,26 @@ fn to_bindings_for_ref(
     }
 }
 
-fn check_group_by_vars(named: &Named, group_by_vars: &HashSet<String>) -> bool {
-    match named {
-        Named::Expression(expr, alias) => {
-            match expr {
-                types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
-                    PathSegment::AttrName(s) => group_by_vars.contains(s),
-                    PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => false,
-                },
-                types::Expression::Function(_, _) => {
-                    if let Some(a) = alias {
-                        group_by_vars.contains(a)
-                    } else {
-                        false
-                    }
-                }
-                _ => {
-                    //TODO: branch furhter
-                    false
-                }
+fn check_group_by_vars(named: &Named, resolved_group_by: &[(String, types::Expression)]) -> bool {
+    let Named::Expression(expr, _) = named else {
+        return false;
+    };
+    if resolved_group_by.iter().any(|(_, gb_expr)| gb_expr == expr) {
+        return true;
+    }
+    if let types::Expression::Variable(path_expr) = expr {
+        if let Some(PathSegment::AttrName(s)) = path_expr.path_segments.last() {
+            if path_expr.path_segments.len() == 1 && resolved_group_by.iter().any(|(name, _)| name == s) {
+                return true;
+            }
+            if resolved_group_by.iter().any(|(name, gb_expr)| {
+                name == s && matches!(gb_expr, types::Expression::Variable(gb_path) if gb_path == path_expr)
+            }) {
+                return true;
             }
         }
-        _ => false,
     }
+    false
 }
 
 fn lookup_data_source(
@@ -980,41 +1010,68 @@ pub(crate) fn parse_query(
     let mut named_aggregates = Vec::new();
     let mut named_list: Vec<types::Named> = Vec::new();
     let mut non_aggregates: Vec<types::Named> = Vec::new();
-    let mut group_by_vars: HashSet<String> = HashSet::default();
+    let mut resolved_group_by: Vec<(String, types::Expression)> = Vec::new();
 
     if let Some(group_by) = &query.group_by_exprs_opt {
+        // Collect aliased non-aggregate SELECT expressions so `GROUP BY <select_alias>`
+        // evaluates the aliased expression rather than looking up a nonexistent raw column,
+        // and `SELECT <expr> AS a ... GROUP BY <expr>` keeps the SELECT alias as output name.
+        let mut select_alias_to_expr: HashMap<String, types::Expression> = HashMap::new();
+        let mut select_expr_to_alias: Vec<(types::Expression, String)> = Vec::new();
+        if let ast::SelectClause::SelectExpressions(select_exprs) = &query.select_clause {
+            for select_expr in select_exprs {
+                let is_agg = match parse_aggregate(&parsing_context, select_expr) {
+                    Ok(_) => true,
+                    Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => false,
+                    Err(error) => return Err(error),
+                };
+                if !is_agg {
+                    if let types::Named::Expression(expr, Some(alias)) =
+                        *parse_expression(&parsing_context, select_expr)?
+                    {
+                        select_alias_to_expr
+                            .entry(alias.clone())
+                            .or_insert_with(|| expr.clone());
+                        select_expr_to_alias.push((expr, alias));
+                    }
+                }
+            }
+        }
+
         for (position, r) in group_by.exprs.iter().enumerate() {
-            let e = parse_value_expression(&parsing_context, &r.column_expr)?;
-            let named = match &*e {
-                types::Expression::Variable(path_expr) => {
-                    if let Some(alias) = &r.as_clause {
-                        group_by_vars.insert(alias.clone());
-                        types::Named::Expression(*e.clone(), Some(alias.clone()))
-                    } else {
-                        let l = path_expr.path_segments.last().unwrap();
-                        match l {
-                            PathSegment::AttrName(s) => {
-                                group_by_vars.insert(s.clone());
-                                types::Named::Expression(*e.clone(), Some(s.clone()))
-                            }
-                            PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
-                                group_by_vars.insert(format!("_{}", position + 1));
-                                types::Named::Expression(*e.clone(), Some(format!("_{}", position + 1)))
-                            }
+            let mut expr = *parse_value_expression(&parsing_context, &r.column_expr)?;
+            let mut substituted_alias: Option<String> = None;
+            if r.as_clause.is_none() {
+                if let types::Expression::Variable(path_expr) = &expr {
+                    if let [PathSegment::AttrName(name)] = path_expr.path_segments.as_slice() {
+                        if let Some(aliased_expr) = select_alias_to_expr.get(name) {
+                            substituted_alias = Some(name.clone());
+                            expr = aliased_expr.clone();
                         }
                     }
                 }
-                _ => {
-                    if let Some(alias) = &r.as_clause {
-                        group_by_vars.insert(alias.clone());
-                        types::Named::Expression(*e.clone(), Some(alias.clone()))
-                    } else {
-                        group_by_vars.insert(format!("_{}", position + 1));
-                        types::Named::Expression(*e.clone(), Some(format!("_{}", position + 1)))
-                    }
+            }
+
+            let key_name = if let Some(alias) = substituted_alias {
+                alias
+            } else if let Some(alias) = &r.as_clause {
+                alias.clone()
+            } else if let Some((_, select_alias)) = select_expr_to_alias.iter().find(|(se, _)| se == &expr) {
+                select_alias.clone()
+            } else {
+                match &expr {
+                    types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
+                        PathSegment::AttrName(s) => s.clone(),
+                        PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
+                            format!("_{}", position + 1)
+                        }
+                    },
+                    _ => format!("_{}", position + 1),
                 }
             };
 
+            let named = types::Named::Expression(expr.clone(), Some(key_name.clone()));
+            resolved_group_by.push((key_name, expr));
             non_aggregates.push(named.clone());
             named_list.push(named);
         }
@@ -1178,6 +1235,15 @@ pub(crate) fn parse_query(
                                 named_aggregates.push(named_aggregate.clone());
                                 named_list.push(named.clone());
                             }
+                            types::Aggregate::CountDistinct(named)
+                            | types::Aggregate::SumDistinct(named)
+                            | types::Aggregate::AvgDistinct(named) => {
+                                if let types::Named::Star = named {
+                                    return Err(ParseError::InvalidArguments("distinct aggregate".to_string()));
+                                }
+                                named_aggregates.push(named_aggregate.clone());
+                                named_list.push(named.clone());
+                            }
                             types::Aggregate::PercentileDisc(_, column_name, _) => {
                                 named_aggregates.push(named_aggregate.clone());
                                 named_list.push(types::Named::Expression(
@@ -1196,21 +1262,19 @@ pub(crate) fn parse_query(
                     } else {
                         let named = *parse_expression(&parsing_context, select_expr)?;
 
-                        if query.group_by_exprs_opt.is_some() {
-                            if !check_group_by_vars(&named, &group_by_vars) {
-                                return Err(ParseError::GroupByFieldsMismatch);
+                        if let Some(group_by) = &query.group_by_exprs_opt {
+                            if let Some(group_as_clause) = &group_by.group_as_clause {
+                                if check_contains_group_as_var(std::slice::from_ref(&named), group_as_clause) {
+                                    named_list.push(named.clone());
+                                    named_aggregates.push(types::NamedAggregate::new(
+                                        types::Aggregate::GroupAs(named),
+                                        Some(group_as_clause.clone()),
+                                    ));
+                                    continue;
+                                }
                             }
-                        } else if let Some(group_as_clause) = query
-                            .group_by_exprs_opt
-                            .as_ref()
-                            .and_then(|x| x.group_as_clause.as_ref())
-                        {
-                            if check_contains_group_as_var(std::slice::from_ref(&named), group_as_clause) {
-                                named_list.push(named.clone());
-                                named_aggregates.push(types::NamedAggregate::new(
-                                    types::Aggregate::GroupAs(named),
-                                    Some(group_as_clause.clone()),
-                                ));
+                            if !check_group_by_vars(&named, &resolved_group_by) {
+                                return Err(ParseError::GroupByFieldsMismatch);
                             }
                         } else {
                             non_aggregates.push(named.clone());
@@ -1268,39 +1332,9 @@ pub(crate) fn parse_query(
                     }
                 }
             }
-            let fields: Vec<PathExpr> = group_by
-                .exprs
+            let fields: Vec<PathExpr> = resolved_group_by
                 .iter()
-                .enumerate()
-                .map(|(position, r)| {
-                    let e = parse_value_expression(&parsing_context, &r.column_expr).unwrap();
-                    match &*e {
-                        types::Expression::Variable(path_expr) => {
-                            if let Some(alias) = &r.as_clause {
-                                PathExpr::new(vec![PathSegment::AttrName(alias.clone())])
-                            } else {
-                                let l = path_expr.path_segments.last().unwrap();
-                                match l {
-                                    PathSegment::AttrName(s) => PathExpr::new(vec![PathSegment::AttrName(s.clone())]),
-                                    PathSegment::ArrayIndex(_, _)
-                                    | PathSegment::Wildcard
-                                    | PathSegment::WildcardAttr => {
-                                        let s = format!("_{}", position + 1);
-                                        PathExpr::new(vec![PathSegment::AttrName(s.clone())])
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            if let Some(alias) = &r.as_clause {
-                                PathExpr::new(vec![PathSegment::AttrName(alias.clone())])
-                            } else {
-                                let s = format!("_{}", position + 1);
-                                PathExpr::new(vec![PathSegment::AttrName(s.clone())])
-                            }
-                        }
-                    }
-                })
+                .map(|(name, _)| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
                 .collect();
 
             // SELECT * with GROUP BY is not supported for jsonl or multi-table queries

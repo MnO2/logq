@@ -373,6 +373,9 @@ inductive AggCall where
   | max (e : Expr)
   | first (e : Expr)
   | last (e : Expr)
+  | countDistinct (e : Expr)
+  | sumDistinct (e : Expr)
+  | avgDistinct (e : Expr)
   deriving Inhabited
 
 /-- A query of the fragment. -/
@@ -457,13 +460,17 @@ def AggCall.kind : AggCall → AggKind
   | .max _ => .max
   | .first _ => .first
   | .last _ => .last
+  | .countDistinct _ => .countDistinct
+  | .sumDistinct _ => .sumDistinct
+  | .avgDistinct _ => .avgDistinct
 
 def AggCall.arg : AggCall → Expr
   | .countStar => .lit (.bool true)
-  | .count e | .sum e | .avg e | .min e | .max e | .first e | .last e => e
+  | .count e | .sum e | .avg e | .min e | .max e | .first e | .last e
+  | .countDistinct e | .sumDistinct e | .avgDistinct e => e
 
-/-- `AccumulatorState::finalize`: integer-only `SUM` checks `i64` range at finalization;
-mixed/float `SUM` and `AVG` produce `Float64`; counts check `i64` range. -/
+/-- `AccumulatorState::finalize`: integer-only `SUM` (and `SUM(DISTINCT)`) checks `i64` range at
+finalization; mixed/float `SUM` and `AVG` produce `Float64`; counts check `i64` range. -/
 def finalize : Acc Float → Except EvalError Value
   | .countStar n | .count n =>
     if inI64 n then .ok (.int n) else .error .numericOverflow
@@ -476,6 +483,28 @@ def finalize : Acc Float → Except EvalError Value
     if inI64 n then .ok (.float (s / n.toFloat).toBits) else .error .numericOverflow
   | .min st | .max st => .ok (st.finalize.getD .null)
   | .first v | .last v => .ok (v.getD .null)
+  | .countDistinct seen =>
+    if inI64 seen.length then .ok (.int seen.length) else .error .numericOverflow
+  | .sumDistinct seen =>
+    let st := seen.foldl (fun (acc : SumState Float) (_, v) =>
+      match v with
+      | .int i => SumState.addInt f64Ops acc i
+      | .float b => SumState.addF64 f64Ops acc b
+      | _ => acc) .empty
+    match st with
+    | .empty => .ok .null
+    | .intOnly s => if inI64 s then .ok (.int s) else .error .numericOverflow
+    | .float s => .ok (.float s.toBits)
+  | .avgDistinct seen =>
+    if seen.isEmpty then .ok .null
+    else
+      let total := seen.foldl (fun (acc : Float) (_, v) =>
+        match v with
+        | .int i => acc + Float.ofInt i
+        | .float b => acc + Float.ofBits b
+        | _ => acc) 0.0
+      if inI64 seen.length then .ok (.float (total / seen.length.toFloat).toBits)
+      else .error .numericOverflow
 
 /-- Grouped (or global) aggregation over the rows that pass WHERE. -/
 def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)

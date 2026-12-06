@@ -69,6 +69,9 @@ pub enum Aggregate {
     Max(MaxAggregate, Named),
     Min(MinAggregate, Named),
     Sum(SumAggregate, Named),
+    CountDistinct(CountDistinctAggregate, Named),
+    SumDistinct(SumDistinctAggregate, Named),
+    AvgDistinct(AvgDistinctAggregate, Named),
     ApproxCountDistinct(ApproxCountDistinctAggregate, Named),
     PercentileDisc(PercentileDiscAggregate, String),
     ApproxPercentile(ApproxPercentileAggregate, String),
@@ -89,6 +92,7 @@ impl Aggregate {
             Aggregate::Max(agg, _) => agg.add_record(key, value),
             Aggregate::Min(agg, _) => agg.add_record(key, value),
             Aggregate::ApproxCountDistinct(agg, _) => agg.add_record(key, value),
+            Aggregate::CountDistinct(..) | Aggregate::SumDistinct(..) | Aggregate::AvgDistinct(..) => Ok(()),
             Aggregate::PercentileDisc(agg, _) => agg.add_record(key, value),
             Aggregate::ApproxPercentile(agg, _) => agg.add_record(key, value),
         }
@@ -106,6 +110,9 @@ impl Aggregate {
             Aggregate::Max(agg, _) => agg.get_aggregated(key),
             Aggregate::Min(agg, _) => agg.get_aggregated(key),
             Aggregate::ApproxCountDistinct(agg, _) => agg.get_aggregated(key),
+            Aggregate::CountDistinct(..) | Aggregate::SumDistinct(..) | Aggregate::AvgDistinct(..) => {
+                Err(AggregateError::KeyNotFound)
+            }
             Aggregate::PercentileDisc(agg, _) => agg.get_aggregated(key),
             Aggregate::ApproxPercentile(agg, _) => agg.get_aggregated(key),
         }
@@ -606,5 +613,32 @@ impl ApproxCountDistinctAggregate {
         } else {
             Err(AggregateError::KeyNotFound)
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CountDistinctAggregate;
+
+impl CountDistinctAggregate {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SumDistinctAggregate;
+
+impl SumDistinctAggregate {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AvgDistinctAggregate;
+
+impl AvgDistinctAggregate {
+    pub(crate) fn new() -> Self {
+        Self
     }
 }

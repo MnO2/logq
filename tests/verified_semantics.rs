@@ -1627,3 +1627,186 @@ fn limit_offset_is_demand_driven_and_limit_zero_offset_reads_nothing() {
         assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
     }
 }
+
+#[test]
+fn milestone3_group_by_expressions_and_select_aliases() {
+    let rows = [
+        r#"{"status": 200, "method": "GET", "ts": 0, "user": "u1"}"#,
+        r#"{"status": 204, "method": "get", "ts": 60, "user": "u2"}"#,
+        r#"{"status": 404, "method": "POST", "ts": 310, "user": "u1"}"#,
+        r#"{"status": 500, "method": "post", "ts": 320, "user": "u3"}"#,
+        r#"{"status": 503, "method": "GET", "ts": 330, "user": null}"#,
+        r#"{"method": "GET", "ts": 340}"#,
+    ];
+
+    // Expression repeated in GROUP BY with SELECT alias (`status / 100 AS cls`).
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select status / 100 as cls, count(*) as n from it group by status / 100 order by cls",
+        serde_json::json!([
+            {"cls": 2, "n": 2},
+            {"cls": 4, "n": 1},
+            {"cls": 5, "n": 2},
+            {"cls": null, "n": 1},
+        ]),
+    );
+
+    // GROUP BY referencing a SELECT alias for a CASE expression + HAVING.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select case when status >= 500 then '5xx' when status >= 400 then '4xx' else 'other' end as cls, count(*) as n from it group by cls having n >= 2 order by cls",
+        serde_json::json!([
+            {"cls": "5xx", "n": 2},
+            {"cls": "other", "n": 3},
+        ]),
+    );
+
+    // GROUP BY function expression (`lower(method)`) without alias or with SELECT alias.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select lower(method) as m, count(*) as n from it group by m order by m",
+        serde_json::json!([
+            {"m": "get", "n": 4},
+            {"m": "post", "n": 2},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select lower(method), count(*) as n from it group by lower(method) order by _1",
+        serde_json::json!([
+            {"_1": "get", "n": 4},
+            {"_1": "post", "n": 2},
+        ]),
+    );
+
+    // GROUP BY desugared COALESCE expression in both SELECT and GROUP BY.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select coalesce(user, 'anon') as u, count(*) as n from it group by coalesce(user, 'anon') order by u",
+        serde_json::json!([
+            {"u": "anon", "n": 2},
+            {"u": "u1", "n": 2},
+            {"u": "u2", "n": 1},
+            {"u": "u3", "n": 1},
+        ]),
+    );
+
+    // Bug 3 regression: `SELECT time_bucket(...) AS t, COUNT(*) FROM it GROUP BY t` returns real buckets, NOT null!
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select time_bucket('5m', from_unixtime(ts)) as t, count(*) as n from it group by t order by t",
+        serde_json::json!([
+            {"t": "1970-01-01 00:00:00 +00:00", "n": 2},
+            {"t": "1970-01-01 00:05:00 +00:00", "n": 4},
+        ]),
+    );
+}
+
+#[test]
+fn milestone3_distinct_aggregates_semantics_and_memory() {
+    // Unified numeric equality (1 == 1.0, 0 == -0.0 == 0.0), 2^53 vs 2^53+1 precision, NULL/MISSING skipped.
+    let rows = [
+        r#"{"g": "num", "x": 1, "s": "a"}"#,
+        r#"{"g": "num", "x": 1.0, "s": "a"}"#,
+        r#"{"g": "num", "x": 0, "s": "b"}"#,
+        r#"{"g": "num", "x": -0.0, "s": "b"}"#,
+        r#"{"g": "num", "x": 2, "s": null}"#,
+        r#"{"g": "num", "x": null}"#,
+        r#"{"g": "num"}"#,
+        r#"{"g": "big", "x": 9007199254740992, "s": "x"}"#,
+        r#"{"g": "big", "x": 9007199254740993, "s": "y"}"#,
+        r#"{"g": "big", "x": 9007199254740992.0, "s": "x"}"#,
+        r#"{"g": "empty", "x": null, "s": null}"#,
+        r#"{"g": "empty"}"#,
+    ];
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select g, count(distinct x) as cdx, sum(distinct x) as sdx, avg(distinct x) as adx, count(distinct s) as cds from it group by g order by g",
+        serde_json::json!([
+            {"g": "big", "cdx": 2, "sdx": 18014398509481985_i64, "adx": 9007199254740992.0, "cds": 2},
+            {"g": "empty", "cdx": 0, "sdx": null, "adx": null, "cds": 0},
+            {"g": "num", "cdx": 3, "sdx": 3, "adx": 1.0, "cds": 2},
+        ]),
+    );
+
+    // Exact i128 cancellation in SUM(DISTINCT): duplicate i64::MAX deduplicated, then cancels with -1.
+    let cancel_rows = [
+        r#"{"x": 9223372036854775807}"#,
+        r#"{"x": 9223372036854775807}"#,
+        r#"{"x": -1}"#,
+    ];
+    assert_jsonl_pipelines_match_expected(
+        &cancel_rows,
+        "select count(distinct x) as c, sum(distinct x) as s from it",
+        serde_json::json!([{"c": 2, "s": 9223372036854775806_i64}]),
+    );
+
+    // HAVING COUNT(DISTINCT x) > 1 + ORDER BY COUNT(DISTINCT x) DESC LIMIT 1 + expressions inside DISTINCT.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select g, count(distinct x + 1) as c from it group by g having count(distinct x + 1) > 1 order by c desc limit 1",
+        serde_json::json!([{"g": "num", "c": 3}]),
+    );
+
+    // Empty table global DISTINCT aggregates.
+    assert_jsonl_pipelines_match_expected(
+        &[],
+        "select count(distinct x) as c, sum(distinct x) as s, avg(distinct x) as a from it",
+        serde_json::json!([{"c": 0, "s": null, "a": null}]),
+    );
+
+    // Verify `--max-memory` rejects unbounded COUNT(DISTINCT) cardinality on both row and batch.
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("many.jsonl");
+    let mut body = String::new();
+    for i in 0..4_000 {
+        body.push_str(&format!("{{\"u\":\"user-value-padding-{i:06}\"}}\n"));
+    }
+    std::fs::write(&big, &body).unwrap();
+    for (label, table_arg, use_stdin) in [
+        ("row", "it:jsonl=stdin".to_string(), true),
+        ("batch", format!("it:jsonl={}", big.display()), false),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "32KB",
+            "--table",
+            &table_arg,
+            "select count(distinct u) as c from it",
+        ]);
+        let out = if use_stdin {
+            cmd.stdin(Stdio::from(std::fs::File::open(&big).unwrap()))
+                .output()
+                .unwrap()
+        } else {
+            cmd.output().unwrap()
+        };
+        assert!(!out.status.success(), "{label} should exceed --max-memory");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("memory"),
+            "{label} expected memory error, got: {stderr}"
+        );
+    }
+
+    // Invalid DISTINCT forms are rejected cleanly.
+    for bad_sql in [
+        "select count(distinct *) from it",
+        "select sum(distinct *) from it",
+        "select count(distinct x, s) from it",
+        "select upper(distinct s) from it",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &format!("it:jsonl={}", big.display()), bad_sql])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "`{bad_sql}` should fail");
+    }
+}

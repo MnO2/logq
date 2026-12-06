@@ -333,6 +333,9 @@ fn collect_aggregate_fields(aggregates: &[NamedAggregate], out: &mut impl FieldC
             | Aggregate::Max(_, named)
             | Aggregate::Min(_, named)
             | Aggregate::Sum(_, named)
+            | Aggregate::CountDistinct(_, named)
+            | Aggregate::SumDistinct(_, named)
+            | Aggregate::AvgDistinct(_, named)
             | Aggregate::ApproxCountDistinct(_, named)
             | Aggregate::GroupAs(_, named) => {
                 collect_named_fields(named, out);

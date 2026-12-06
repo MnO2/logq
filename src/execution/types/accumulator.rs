@@ -33,6 +33,9 @@ pub(crate) enum AccumulatorKind {
     Max,
     First,
     Last,
+    CountDistinct,
+    SumDistinct,
+    AvgDistinct,
     GroupAs,
     ApproxCountDistinct,
     PercentileDisc {
@@ -394,6 +397,10 @@ pub(crate) enum AccumulatorState {
     Max(ExtremumState),
     First(Option<Value>),
     Last(Option<Value>),
+    /// Boxed to keep `AccumulatorState` compact (<= 40 bytes).
+    CountDistinct(Box<DistinctKeySet>),
+    SumDistinct(Box<DistinctNumState>),
+    AvgDistinct(Box<DistinctNumState>),
     GroupAs(Vec<Value>),
     ApproxCountDistinct(HyperLogLog<Value>),
     /// Boxed to keep `AccumulatorState` compact (40 bytes) when `percentile` is `f64`.
@@ -418,6 +425,367 @@ pub(crate) struct ApproxPercentileState {
     pub(crate) ordering: Ordering,
 }
 
+/// Canonical deduplication key matching `group_key::encode_value` and `Logq.gkey`:
+/// integral floats (including `-0.0` and `0.0`) share `Int(i64)` with exact integers,
+/// non-integral floats use canonical NaN bits, and complex types use `group_key` bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DistinctKey {
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Str(Box<str>),
+    Bytes(Box<[u8]>),
+}
+
+impl DistinctKey {
+    fn from_value(val: &Value) -> Self {
+        match val {
+            Value::Int(i) => Self::Int(*i),
+            Value::Float(f) => match common::types::f64_to_exact_i64(f.0) {
+                Some(i) => Self::Int(i),
+                None => Self::Float(common::types::canonical_f64_bits(f.0)),
+            },
+            Value::Boolean(b) => Self::Bool(*b),
+            Value::String(s) => Self::Str(s.as_str().into()),
+            _ => {
+                let mut buf = Vec::new();
+                crate::execution::group_key::encode_value(val, &mut buf);
+                Self::Bytes(buf.into_boxed_slice())
+            }
+        }
+    }
+
+    fn extra_bytes(&self) -> usize {
+        match self {
+            Self::Str(s) => s.len(),
+            Self::Bytes(b) => b.len(),
+            Self::Int(_) | Self::Float(_) | Self::Bool(_) => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DistinctKeySetInner {
+    Empty,
+    Int(hashbrown::HashSet<i64>),
+    Str(hashbrown::HashSet<Box<str>>),
+    Generic(hashbrown::HashSet<DistinctKey>),
+}
+
+/// Exact deduplication set for `COUNT(DISTINCT expr)` (`Acc.countDistinct` in
+/// `lean/Logq/Aggregate.lean`). Homogeneous integer and string columns stay in
+/// specialized `HashSet<i64>` / `HashSet<Box<str>>` (zero per-row allocation on
+/// duplicate hits), promoting transparently to `Generic` on mixed types.
+#[derive(Debug, Clone)]
+pub(crate) struct DistinctKeySet {
+    inner: DistinctKeySetInner,
+    extra_bytes: usize,
+}
+
+impl DistinctKeySet {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: DistinctKeySetInner::Empty,
+            extra_bytes: 0,
+        }
+    }
+
+    fn promote_to_generic(&mut self) {
+        let prev = std::mem::replace(&mut self.inner, DistinctKeySetInner::Empty);
+        let set: hashbrown::HashSet<DistinctKey> = match prev {
+            DistinctKeySetInner::Empty => hashbrown::HashSet::new(),
+            DistinctKeySetInner::Int(s) => s.into_iter().map(DistinctKey::Int).collect(),
+            DistinctKeySetInner::Str(s) => s.into_iter().map(DistinctKey::Str).collect(),
+            DistinctKeySetInner::Generic(s) => s,
+        };
+        self.inner = DistinctKeySetInner::Generic(set);
+    }
+
+    #[inline]
+    pub(crate) fn insert_i64(&mut self, i: i64) {
+        match &mut self.inner {
+            DistinctKeySetInner::Empty => {
+                let mut set = hashbrown::HashSet::new();
+                set.insert(i);
+                self.inner = DistinctKeySetInner::Int(set);
+            }
+            DistinctKeySetInner::Int(set) => {
+                set.insert(i);
+            }
+            DistinctKeySetInner::Str(_) => {
+                self.promote_to_generic();
+                if let DistinctKeySetInner::Generic(set) = &mut self.inner {
+                    set.insert(DistinctKey::Int(i));
+                }
+            }
+            DistinctKeySetInner::Generic(set) => {
+                set.insert(DistinctKey::Int(i));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_f64(&mut self, f: f64) {
+        if let Some(i) = common::types::f64_to_exact_i64(f) {
+            self.insert_i64(i);
+            return;
+        }
+        let bits = common::types::canonical_f64_bits(f);
+        if !matches!(self.inner, DistinctKeySetInner::Generic(_)) {
+            self.promote_to_generic();
+        }
+        if let DistinctKeySetInner::Generic(set) = &mut self.inner {
+            set.insert(DistinctKey::Float(bits));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_str(&mut self, s: &str) {
+        match &mut self.inner {
+            DistinctKeySetInner::Empty => {
+                let mut set = hashbrown::HashSet::new();
+                let owned: Box<str> = s.into();
+                self.extra_bytes = self.extra_bytes.saturating_add(owned.len());
+                set.insert(owned);
+                self.inner = DistinctKeySetInner::Str(set);
+            }
+            DistinctKeySetInner::Str(set) => {
+                if !set.contains(s) {
+                    let owned: Box<str> = s.into();
+                    self.extra_bytes = self.extra_bytes.saturating_add(owned.len());
+                    set.insert(owned);
+                }
+            }
+            DistinctKeySetInner::Int(_) => {
+                self.promote_to_generic();
+                self.insert_generic(DistinctKey::Str(s.into()));
+            }
+            DistinctKeySetInner::Generic(_) => {
+                self.insert_generic(DistinctKey::Str(s.into()));
+            }
+        }
+    }
+
+    fn insert_generic(&mut self, key: DistinctKey) {
+        if !matches!(self.inner, DistinctKeySetInner::Generic(_)) {
+            self.promote_to_generic();
+        }
+        if let DistinctKeySetInner::Generic(set) = &mut self.inner {
+            let extra = key.extra_bytes();
+            if set.insert(key) {
+                self.extra_bytes = self.extra_bytes.saturating_add(extra);
+            }
+        }
+    }
+
+    pub(crate) fn insert_value(&mut self, val: &Value) {
+        match val {
+            Value::Int(i) => self.insert_i64(*i),
+            Value::Float(f) => self.insert_f64(f.0),
+            Value::String(s) => self.insert_str(s.as_str()),
+            _ => self.insert_generic(DistinctKey::from_value(val)),
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        if matches!(other.inner, DistinctKeySetInner::Empty) {
+            return;
+        }
+        if matches!(self.inner, DistinctKeySetInner::Empty) {
+            *self = other;
+            return;
+        }
+        match (&mut self.inner, other.inner) {
+            (DistinctKeySetInner::Int(a), DistinctKeySetInner::Int(mut b)) => {
+                if b.len() > a.len() {
+                    std::mem::swap(a, &mut b);
+                }
+                a.extend(b);
+            }
+            (DistinctKeySetInner::Str(a), DistinctKeySetInner::Str(mut b)) => {
+                if b.len() > a.len() {
+                    std::mem::swap(a, &mut b);
+                    self.extra_bytes = other.extra_bytes;
+                }
+                for s in b {
+                    let len = s.len();
+                    if a.insert(s) {
+                        self.extra_bytes = self.extra_bytes.saturating_add(len);
+                    }
+                }
+            }
+            (_, other_inner) => {
+                self.promote_to_generic();
+                let DistinctKeySetInner::Generic(a) = &mut self.inner else {
+                    unreachable!();
+                };
+                match other_inner {
+                    DistinctKeySetInner::Empty => {}
+                    DistinctKeySetInner::Int(b) => {
+                        for i in b {
+                            a.insert(DistinctKey::Int(i));
+                        }
+                    }
+                    DistinctKeySetInner::Str(b) => {
+                        for s in b {
+                            let len = s.len();
+                            if a.insert(DistinctKey::Str(s)) {
+                                self.extra_bytes = self.extra_bytes.saturating_add(len);
+                            }
+                        }
+                    }
+                    DistinctKeySetInner::Generic(mut b) => {
+                        if b.len() > a.len() {
+                            std::mem::swap(a, &mut b);
+                            self.extra_bytes = other.extra_bytes;
+                        }
+                        for key in b {
+                            let extra = key.extra_bytes();
+                            if a.insert(key) {
+                                self.extra_bytes = self.extra_bytes.saturating_add(extra);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match &self.inner {
+            DistinctKeySetInner::Empty => 0,
+            DistinctKeySetInner::Int(s) => s.len(),
+            DistinctKeySetInner::Str(s) => s.len(),
+            DistinctKeySetInner::Generic(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn estimated_payload_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let table_bytes = match &self.inner {
+            DistinctKeySetInner::Empty => 0,
+            DistinctKeySetInner::Int(s) => s.capacity() * (size_of::<i64>() + 1),
+            DistinctKeySetInner::Str(s) => s.capacity() * (size_of::<Box<str>>() + 1),
+            DistinctKeySetInner::Generic(s) => s.capacity() * (size_of::<DistinctKey>() + 1),
+        };
+        size_of::<Self>() + table_bytes + self.extra_bytes
+    }
+}
+
+/// Canonical numeric deduplication key matching `Logq.gkey` (`Int` and integral `Float` share
+/// `Int(i64)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NumDistinctKey {
+    Int(i64),
+    Float(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DistinctNumVal {
+    Int(i64),
+    Float(f64),
+}
+
+/// Exact deduplication state for `SUM(DISTINCT expr)` and `AVG(DISTINCT expr)`
+/// (`Acc.sumDistinct` / `Acc.avgDistinct` in `lean/Logq/Aggregate.lean`).
+/// Preserves exact first-occurrence order across parallel chunk merges so even IEEE-754 float
+/// summation agrees bit-for-bit between row, batch, and parallel pipelines.
+#[derive(Debug, Clone)]
+pub(crate) struct DistinctNumState {
+    seen: hashbrown::HashSet<NumDistinctKey>,
+    values: Vec<DistinctNumVal>,
+}
+
+impl DistinctNumState {
+    pub(crate) fn new() -> Self {
+        Self {
+            seen: hashbrown::HashSet::new(),
+            values: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_i64(&mut self, i: i64) {
+        if self.seen.insert(NumDistinctKey::Int(i)) {
+            self.values.push(DistinctNumVal::Int(i));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_f64(&mut self, f: f64) {
+        let key = match common::types::f64_to_exact_i64(f) {
+            Some(i) => NumDistinctKey::Int(i),
+            None => NumDistinctKey::Float(common::types::canonical_f64_bits(f)),
+        };
+        if self.seen.insert(key) {
+            self.values.push(DistinctNumVal::Float(f));
+        }
+    }
+
+    pub(crate) fn insert_value(&mut self, val: &Value) -> AggregateResult<()> {
+        match val {
+            Value::Int(i) => {
+                self.insert_i64(*i);
+                Ok(())
+            }
+            Value::Float(f) => {
+                self.insert_f64(f.0);
+                Ok(())
+            }
+            _ => Err(AggregateError::InvalidType),
+        }
+    }
+
+    /// Merge a later chunk's state into this earlier chunk's state, preserving exact
+    /// first-occurrence order (`insertDistinctVal_mergeDistinctVals` in `lean/Logq/Aggregate.lean`).
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for val in other.values {
+            match val {
+                DistinctNumVal::Int(i) => self.insert_i64(i),
+                DistinctNumVal::Float(f) => self.insert_f64(f),
+            }
+        }
+    }
+
+    pub(crate) fn finalize_sum(&self) -> AggregateResult<Value> {
+        let mut sum = SumState::Empty;
+        for &val in &self.values {
+            match val {
+                DistinctNumVal::Int(i) => sum.add_int(i)?,
+                DistinctNumVal::Float(f) => sum.add_f64(f),
+            }
+        }
+        sum.finalize()
+    }
+
+    pub(crate) fn finalize_avg(&self) -> AggregateResult<Value> {
+        if self.values.is_empty() {
+            return Ok(Value::Null);
+        }
+        let mut total = 0.0f64;
+        for &val in &self.values {
+            match val {
+                DistinctNumVal::Int(i) => total += i as f64,
+                DistinctNumVal::Float(f) => total += f,
+            }
+        }
+        let Value::Int(checked_count) = cardinality_value(self.values.len())? else {
+            unreachable!("checked cardinality is Int64");
+        };
+        Ok(Value::Float(OrderedFloat(total / checked_count as f64)))
+    }
+
+    #[inline]
+    pub(crate) fn estimated_payload_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.seen.capacity() * (size_of::<NumDistinctKey>() + 1)
+            + self.values.capacity() * size_of::<DistinctNumVal>()
+    }
+}
+
 impl AccumulatorState {
     /// Create a fresh accumulator from its kind tag.
     pub(crate) fn new(kind: &AccumulatorKind) -> Self {
@@ -433,6 +801,9 @@ impl AccumulatorState {
             AccumulatorKind::Max => AccumulatorState::Max(ExtremumState::Empty),
             AccumulatorKind::First => AccumulatorState::First(None),
             AccumulatorKind::Last => AccumulatorState::Last(None),
+            AccumulatorKind::CountDistinct => AccumulatorState::CountDistinct(Box::new(DistinctKeySet::new())),
+            AccumulatorKind::SumDistinct => AccumulatorState::SumDistinct(Box::new(DistinctNumState::new())),
+            AccumulatorKind::AvgDistinct => AccumulatorState::AvgDistinct(Box::new(DistinctNumState::new())),
             AccumulatorKind::GroupAs => AccumulatorState::GroupAs(Vec::new()),
             AccumulatorKind::ApproxCountDistinct => AccumulatorState::ApproxCountDistinct(HyperLogLog::new(8)),
             AccumulatorKind::PercentileDisc { percentile, ordering } => {
@@ -513,6 +884,16 @@ impl AccumulatorState {
             AccumulatorState::Last(slot) => {
                 *slot = Some(val.clone());
             }
+            AccumulatorState::CountDistinct(set) => {
+                if !matches!(val, Value::Null) {
+                    set.insert_value(val);
+                }
+            }
+            AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state) => {
+                if !matches!(val, Value::Null) {
+                    state.insert_value(val)?;
+                }
+            }
             AccumulatorState::GroupAs(vals) => {
                 vals.push(val.clone());
             }
@@ -568,6 +949,7 @@ impl AccumulatorState {
     pub(crate) fn finalize(&mut self) -> AggregateResult<Value> {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c),
+            AccumulatorState::CountDistinct(set) => cardinality_value(set.len()),
             AccumulatorState::Sum(state) => state.finalize(),
             AccumulatorState::Avg { sum, count } => {
                 if *count == 0 {
@@ -580,6 +962,8 @@ impl AccumulatorState {
             }
             AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => Ok(ext.finalize()),
             AccumulatorState::First(v) | AccumulatorState::Last(v) => Ok(v.clone().unwrap_or(Value::Null)),
+            AccumulatorState::SumDistinct(state) => state.finalize_sum(),
+            AccumulatorState::AvgDistinct(state) => state.finalize_avg(),
             AccumulatorState::GroupAs(vals) => Ok(Value::Array(vals.clone())),
             AccumulatorState::ApproxCountDistinct(hll) => cardinality_value(hll.count()),
             AccumulatorState::PercentileDisc(state) => {
@@ -644,6 +1028,7 @@ impl AccumulatorState {
                 | AccumulatorState::Max(_)
                 | AccumulatorState::First(_)
                 | AccumulatorState::Last(_)
+                | AccumulatorState::CountDistinct(_)
         )
     }
 
@@ -654,6 +1039,7 @@ impl AccumulatorState {
     pub(crate) fn validate_finalize(&self) -> AggregateResult<()> {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c).map(|_| ()),
+            AccumulatorState::CountDistinct(set) => cardinality_value(set.len()).map(|_| ()),
             AccumulatorState::Sum(state) => state.validate_finalize(),
             AccumulatorState::Avg { count, .. } => cardinality_value(*count).map(|_| ()),
             AccumulatorState::Min(_)
@@ -672,6 +1058,10 @@ impl AccumulatorState {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => {
                 let val = cardinality_value(*c)?;
+                Ok(compare_values(&val, other))
+            }
+            AccumulatorState::CountDistinct(set) => {
+                let val = cardinality_value(set.len())?;
                 Ok(compare_values(&val, other))
             }
             AccumulatorState::Sum(state) => {
@@ -705,6 +1095,7 @@ impl AccumulatorState {
     pub(crate) fn finalize_immutable(&self) -> AggregateResult<Value> {
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => cardinality_value(*c),
+            AccumulatorState::CountDistinct(set) => cardinality_value(set.len()),
             AccumulatorState::Sum(state) => state.finalize(),
             AccumulatorState::Avg { sum, count } => {
                 if *count == 0 {
@@ -761,6 +1152,13 @@ impl AccumulatorState {
                 if b.is_some() {
                     *a = b.clone();
                 }
+            }
+            (AccumulatorState::CountDistinct(a), AccumulatorState::CountDistinct(b)) => {
+                a.merge_from((**b).clone());
+            }
+            (AccumulatorState::SumDistinct(a), AccumulatorState::SumDistinct(b))
+            | (AccumulatorState::AvgDistinct(a), AccumulatorState::AvgDistinct(b)) => {
+                a.merge_from((**b).clone());
             }
             (AccumulatorState::GroupAs(a_vals), AccumulatorState::GroupAs(b_vals)) => {
                 a_vals.extend(b_vals.iter().cloned());
@@ -888,6 +1286,18 @@ impl AggregateDef {
             Aggregate::Last(_, Named::Expression(expr, _)) => {
                 (AccumulatorKind::Last, ExtractionStrategy::Expression(expr.clone()))
             }
+            Aggregate::CountDistinct(_, Named::Expression(expr, _)) => (
+                AccumulatorKind::CountDistinct,
+                ExtractionStrategy::Expression(expr.clone()),
+            ),
+            Aggregate::SumDistinct(_, Named::Expression(expr, _)) => (
+                AccumulatorKind::SumDistinct,
+                ExtractionStrategy::Expression(expr.clone()),
+            ),
+            Aggregate::AvgDistinct(_, Named::Expression(expr, _)) => (
+                AccumulatorKind::AvgDistinct,
+                ExtractionStrategy::Expression(expr.clone()),
+            ),
             Aggregate::ApproxCountDistinct(_, Named::Expression(expr, _)) => (
                 AccumulatorKind::ApproxCountDistinct,
                 ExtractionStrategy::Expression(expr.clone()),

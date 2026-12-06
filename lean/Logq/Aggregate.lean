@@ -400,11 +400,124 @@ theorem finalize_fold_eq_seq (isMax : Bool) (vs : List Value) :
 
 end ExtremumState
 
+/-! ## Distinct-set accumulation helpers (`COUNT/SUM/AVG(DISTINCT)`) -/
+
+/-- Append a canonical key if not already present (preserving first-occurrence order). -/
+def insertDistinctKey (seen : List GKey) (k : GKey) : List GKey :=
+  if seen.contains k then seen else seen ++ [k]
+
+/-- Merge two deduplicated key lists in chunk order (`a` earlier, `b` later). -/
+def mergeDistinctKeys (a b : List GKey) : List GKey :=
+  b.foldl insertDistinctKey a
+
+private theorem mem_insertDistinctKey {xs : List GKey} {k x : GKey} :
+    x ∈ insertDistinctKey xs k ↔ x ∈ xs ∨ x = k := by
+  unfold insertDistinctKey
+  by_cases h : xs.contains k = true
+  · simp only [h, ite_true]
+    have hk : k ∈ xs := List.contains_iff_mem.mp h
+    constructor
+    · exact Or.inl
+    · rintro (hx | rfl) <;> assumption
+  · simp only [h, Bool.false_eq_true, ite_false, List.mem_append, List.mem_singleton]
+
+private theorem mem_mergeDistinctKeys {a b : List GKey} {x : GKey} :
+    x ∈ mergeDistinctKeys a b ↔ x ∈ a ∨ x ∈ b := by
+  induction b generalizing a with
+  | nil => simp [mergeDistinctKeys]
+  | cons y ys ih =>
+    change x ∈ mergeDistinctKeys (insertDistinctKey a y) ys ↔ x ∈ a ∨ x ∈ y :: ys
+    rw [ih, mem_insertDistinctKey, List.mem_cons]
+    constructor
+    · rintro ((ha | rfl) | hys)
+      · exact Or.inl ha
+      · exact Or.inr (Or.inl rfl)
+      · exact Or.inr (Or.inr hys)
+    · rintro (ha | rfl | hys)
+      · exact Or.inl (Or.inl ha)
+      · exact Or.inl (Or.inr rfl)
+      · exact Or.inr hys
+
+/-- `insertDistinctKey` commutes with `mergeDistinctKeys`: parallel chunk deduplication yields
+the exact same first-occurrence key list as sequential accumulation. -/
+theorem insertDistinctKey_mergeDistinctKeys (a b : List GKey) (k : GKey) :
+    insertDistinctKey (mergeDistinctKeys a b) k = mergeDistinctKeys a (insertDistinctKey b k) := by
+  by_cases hb : b.contains k = true
+  · have hmem : k ∈ mergeDistinctKeys a b := mem_mergeDistinctKeys.mpr (Or.inr (List.contains_iff_mem.mp hb))
+    have hcont : (mergeDistinctKeys a b).contains k = true := List.contains_iff_mem.mpr hmem
+    unfold insertDistinctKey
+    rw [ite_eq_left hcont, ite_eq_left hb]
+  · have hstep : insertDistinctKey b k = b ++ [k] := by
+      unfold insertDistinctKey
+      exact ite_eq_right hb
+    rw [hstep]
+    simp only [mergeDistinctKeys, List.foldl_append, List.foldl_cons, List.foldl_nil]
+
+/-- Append `(k, v)` if no pair with key `k` is already present (preserving the first-seen value
+for each canonical key). -/
+def insertDistinctVal (seen : List (GKey × Value)) (kv : GKey × Value) : List (GKey × Value) :=
+  if seen.any (fun p => p.1 == kv.1) then seen else seen ++ [kv]
+
+/-- Merge two deduplicated `(key, value)` lists in chunk order (`a` earlier, `b` later). -/
+def mergeDistinctVals (a b : List (GKey × Value)) : List (GKey × Value) :=
+  b.foldl insertDistinctVal a
+
+private theorem any_key_insertDistinctVal {xs : List (GKey × Value)} {kv : GKey × Value} {k : GKey} :
+    (insertDistinctVal xs kv).any (fun p => p.1 == k) = true ↔
+      xs.any (fun p => p.1 == k) = true ∨ kv.1 = k := by
+  unfold insertDistinctVal
+  by_cases h : xs.any (fun p => p.1 == kv.1) = true
+  · rw [ite_eq_left h]
+    constructor
+    · exact Or.inl
+    · rintro (hx | rfl)
+      · exact hx
+      · exact h
+  · rw [ite_eq_right h]
+    simp only [List.any_append, List.any_cons, List.any_nil, Bool.or_false,
+      Bool.or_eq_true, beq_iff_eq]
+
+private theorem any_key_mergeDistinctVals {a b : List (GKey × Value)} {k : GKey} :
+    (mergeDistinctVals a b).any (fun p => p.1 == k) = true ↔
+      a.any (fun p => p.1 == k) = true ∨ b.any (fun p => p.1 == k) = true := by
+  induction b generalizing a with
+  | nil => simp [mergeDistinctVals]
+  | cons y ys ih =>
+    change (mergeDistinctVals (insertDistinctVal a y) ys).any (fun p => p.1 == k) = true ↔
+      a.any (fun p => p.1 == k) = true ∨ (y :: ys).any (fun p => p.1 == k) = true
+    rw [ih, any_key_insertDistinctVal, List.any_cons, Bool.or_eq_true, beq_iff_eq]
+    constructor
+    · rintro ((ha | rfl) | hys)
+      · exact Or.inl ha
+      · exact Or.inr (Or.inl rfl)
+      · exact Or.inr (Or.inr hys)
+    · rintro (ha | rfl | hys)
+      · exact Or.inl (Or.inl ha)
+      · exact Or.inl (Or.inr rfl)
+      · exact Or.inr hys
+
+/-- `insertDistinctVal` commutes with `mergeDistinctVals`: parallel chunk deduplication yields
+the exact same first-occurrence `(key, value)` list as sequential accumulation — even preserving
+IEEE-754 float summation order bit-for-bit. -/
+theorem insertDistinctVal_mergeDistinctVals (a b : List (GKey × Value)) (kv : GKey × Value) :
+    insertDistinctVal (mergeDistinctVals a b) kv = mergeDistinctVals a (insertDistinctVal b kv) := by
+  by_cases hb : b.any (fun p => p.1 == kv.1) = true
+  · have hmerged : (mergeDistinctVals a b).any (fun p => p.1 == kv.1) = true :=
+      any_key_mergeDistinctVals.mpr (Or.inr hb)
+    unfold insertDistinctVal
+    rw [ite_eq_left hmerged, ite_eq_left hb]
+  · have hstep : insertDistinctVal b kv = b ++ [kv] := by
+      unfold insertDistinctVal
+      exact ite_eq_right hb
+    rw [hstep]
+    simp only [mergeDistinctVals, List.foldl_append, List.foldl_cons, List.foldl_nil]
+
 /-! ## Accumulators -/
 
 /-- The aggregate functions of the reference fragment. -/
 inductive AggKind where
   | countStar | count | sum | avg | min | max | first | last
+  | countDistinct | sumDistinct | avgDistinct
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccumulatorState` for the modelled aggregates. -/
@@ -417,6 +530,9 @@ inductive Acc (σ : Type) where
   | max (st : ExtremumState)
   | first (v : Option Value)
   | last (v : Option Value)
+  | countDistinct (seen : List GKey)
+  | sumDistinct (seen : List (GKey × Value))
+  | avgDistinct (seen : List (GKey × Value))
 
 namespace Acc
 
@@ -432,6 +548,9 @@ def init : AggKind → Acc σ
   | .max => .max .empty
   | .first => .first none
   | .last => .last none
+  | .countDistinct => .countDistinct []
+  | .sumDistinct => .sumDistinct []
+  | .avgDistinct => .avgDistinct []
 
 /-- The `σ` image of a numeric value (for `AVG`); `none` for every other value (`InvalidType`). -/
 def numeric (v : Value) : Option σ :=
@@ -441,10 +560,11 @@ def numeric (v : Value) : Option σ :=
   | _ => none
 
 /-- `AccumulatorState::accumulate` (and `accumulate_row` for COUNT(*), whose argument is
-ignored): MISSING is skipped by COUNT, SUM, AVG, MIN, MAX, FIRST and LAST; NULL is skipped
-by COUNT, SUM, AVG, MIN and MAX, and retained by FIRST and LAST; SUM and AVG reject
-non-numbers; integer-only SUM stays in exact `SumState.intOnly` while float/mixed SUM
-promotes to `SumState.float`; MIN and MAX track per-family extrema (`ExtremumState`). -/
+ignored): MISSING is skipped by COUNT, SUM, AVG, MIN, MAX, FIRST, LAST and DISTINCT variants;
+NULL is skipped by COUNT, SUM, AVG, MIN, MAX and DISTINCT variants, and retained by FIRST/LAST;
+SUM, AVG, SUM(DISTINCT), AVG(DISTINCT) reject non-numbers; integer-only SUM stays in exact
+`SumState.intOnly` while float/mixed SUM promotes to `SumState.float`; MIN and MAX track
+per-family extrema (`ExtremumState`). -/
 def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
   match a with
   | .countStar n => .ok (.countStar (n + 1))
@@ -464,9 +584,21 @@ def step (a : Acc σ) (v : Value) : Except EvalError (Acc σ) :=
   | .max st => .ok (.max (ExtremumState.step true st v))
   | .first c => .ok (.first (if v == .missing then c else c.or (some v)))
   | .last c => .ok (.last (if v == .missing then c else some v))
+  | .countDistinct seen =>
+    .ok (.countDistinct (if v.isAbsent then seen else insertDistinctKey seen (gkey v)))
+  | .sumDistinct seen =>
+    if v.isAbsent then .ok (.sumDistinct seen) else
+    match v with
+    | .int _ | .float _ => .ok (.sumDistinct (insertDistinctVal seen (gkey v, v)))
+    | _ => .error .invalidType
+  | .avgDistinct seen =>
+    if v.isAbsent then .ok (.avgDistinct seen) else
+    match v with
+    | .int _ | .float _ => .ok (.avgDistinct (insertDistinctVal seen (gkey v, v)))
+    | _ => .error .invalidType
 
 /-- `merge_accumulator`: combines the state of an earlier chunk (`a`) with that of a later one
-(`b`), for all eight parallel aggregates. -/
+(`b`), for all eleven parallel aggregates. -/
 def merge : Acc σ → Acc σ → Acc σ
   | .countStar m, .countStar n => .countStar (m + n)
   | .count m, .count n => .count (m + n)
@@ -476,12 +608,15 @@ def merge : Acc σ → Acc σ → Acc σ
   | .max a, .max b => .max (ExtremumState.merge true a b)
   | .first a, .first b => .first (a.or b)
   | .last a, .last b => .last (b.or a)
+  | .countDistinct a, .countDistinct b => .countDistinct (mergeDistinctKeys a b)
+  | .sumDistinct a, .sumDistinct b => .sumDistinct (mergeDistinctVals a b)
+  | .avgDistinct a, .avgDistinct b => .avgDistinct (mergeDistinctVals a b)
   | a, _ => a
 
 /-- `foldlM` of `step`. -/
 def foldAcc (a : Acc σ) (vs : List Value) : Except EvalError (Acc σ) := vs.foldlM (step ops) a
 
-/-- Well-formed mergeable accumulator states (all eight aggregate kinds). -/
+/-- Well-formed mergeable accumulator states (all eleven aggregate kinds). -/
 def Mergeable : Acc σ → Prop
   | .min st | .max st => st.WF
   | _ => True
@@ -489,7 +624,8 @@ def Mergeable : Acc σ → Prop
 /-- Same-kind well-formed mergeable states. -/
 def SameKind : Acc σ → Acc σ → Prop
   | .countStar _, .countStar _ | .count _, .count _ | .sum _, .sum _ | .avg _ _, .avg _ _
-  | .first _, .first _ | .last _, .last _ => True
+  | .first _, .first _ | .last _, .last _
+  | .countDistinct _, .countDistinct _ | .sumDistinct _, .sumDistinct _ | .avgDistinct _, .avgDistinct _ => True
   | .min a, .min b | .max a, .max b => a.WF ∧ b.WF
   | _, _ => False
 
@@ -521,6 +657,19 @@ theorem step_sameKind {a a' : Acc σ} {v : Value} (h : step ops a v = .ok a') (h
     exact ⟨hm, ExtremumState.wf_step true hm v⟩
   | first c => simp only [step] at h; cases h; trivial
   | last c => simp only [step] at h; cases h; trivial
+  | countDistinct _ => simp only [step] at h; cases h; trivial
+  | sumDistinct _ =>
+    simp only [step] at h
+    by_cases hv : v.isAbsent = true
+    · simp only [hv, ite_true] at h; cases h; trivial
+    · simp only [hv, Bool.false_eq_true, ite_false] at h
+      cases v <;> simp at h <;> cases h <;> trivial
+  | avgDistinct _ =>
+    simp only [step] at h
+    by_cases hv : v.isAbsent = true
+    · simp only [hv, ite_true] at h; cases h; trivial
+    · simp only [hv, Bool.false_eq_true, ite_false] at h
+      cases v <;> simp at h <;> cases h <;> trivial
 
 theorem sameKind_refl {a : Acc σ} (h : Mergeable a) : SameKind a a := by
   cases a <;> simp_all [SameKind, Mergeable]
@@ -540,7 +689,7 @@ theorem merge_mergeable {a b : Acc σ} (h : SameKind a b) : Mergeable (merge ops
   · exact ExtremumState.wf_merge true h.1 h.2
 
 /-- Merging, then stepping the merged state, is stepping the later state, then merging: the
-accumulator update commutes with the merge for all eight aggregate kinds. -/
+accumulator update commutes with the merge for all eleven aggregate kinds. -/
 theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKind a b)
     (hb : step ops b v = .ok b') : step ops (merge ops a b) v = .ok (merge ops a b') := by
   cases a <;> cases b <;> simp only [SameKind] at hk
@@ -582,6 +731,25 @@ theorem merge_step (hl : ops.Lawful) (a b b' : Acc σ) (v : Value) (hk : SameKin
     by_cases hv : v = .missing
     · simp [merge, step, hv]
     · simp [merge, step, hv]
+  · rename_i sa sb
+    simp only [step] at hb; cases hb
+    by_cases hv : v.isAbsent = true
+    · simp [merge, step, hv]
+    · simp [merge, step, hv, insertDistinctKey_mergeDistinctKeys]
+  · rename_i sa sb
+    simp only [step] at hb
+    by_cases hv : v.isAbsent = true
+    · simp only [hv, ite_true] at hb; cases hb; simp [merge, step, hv]
+    · simp only [hv, Bool.false_eq_true, ite_false] at hb
+      cases v <;> simp only [Except.ok.injEq, reduceCtorEq] at hb <;>
+        (subst hb; simp [merge, step, hv, insertDistinctVal_mergeDistinctVals])
+  · rename_i sa sb
+    simp only [step] at hb
+    by_cases hv : v.isAbsent = true
+    · simp only [hv, ite_true] at hb; cases hb; simp [merge, step, hv]
+    · simp only [hv, Bool.false_eq_true, ite_false] at hb
+      cases v <;> simp only [Except.ok.injEq, reduceCtorEq] at hb <;>
+        (subst hb; simp [merge, step, hv, insertDistinctVal_mergeDistinctVals])
 
 /-- A failing step fails the same way after a merge: the error depends only on the value. -/
 theorem merge_step_error (a b : Acc σ) (v : Value) (e : EvalError) (hk : SameKind a b)
@@ -605,13 +773,27 @@ theorem merge_step_error (a b : Acc σ) (v : Value) (e : EvalError) (hk : SameKi
   · simp [step] at hb
   · simp [step] at hb
   · simp [step] at hb
+  · simp [step] at hb
+  · simp only [step] at hb ⊢
+    simp only [merge]
+    by_cases hv : v.isAbsent = true
+    · simp [hv] at hb
+    · simp only [hv, Bool.false_eq_true, ite_false] at hb ⊢
+      cases v <;> simp_all
+  · simp only [step] at hb ⊢
+    simp only [merge]
+    by_cases hv : v.isAbsent = true
+    · simp [hv] at hb
+    · simp only [hv, Bool.false_eq_true, ite_false] at hb ⊢
+      cases v <;> simp_all
 
 /-- The initial state is a right identity of the merge. -/
 theorem merge_init (hl : ops.Lawful) (a b : Acc σ) (hk : SameKind a b)
     (hb : ∃ k, b = init ops k) : merge ops a b = a := by
   obtain ⟨k, rfl⟩ := hb
   cases a <;> cases k <;>
-    simp_all [SameKind, init, merge, SumState.combine_empty, hl.add_zero, ExtremumState.merge_empty]
+    simp_all [SameKind, init, merge, SumState.combine_empty, hl.add_zero, ExtremumState.merge_empty,
+      mergeDistinctKeys, mergeDistinctVals]
 
 /-- The kind and well-formedness are preserved along a fold. -/
 theorem foldAcc_sameKind (zs : List Value) (c c' : Acc σ) (hc : Mergeable c)
@@ -804,6 +986,134 @@ theorem foldAcc_max_finalize (vs : List Value) :
   induction xs generalizing st with
   | nil => rfl
   | cons v xs ih => exact ih (ExtremumState.step true st v)
+
+/-- **Unconditional exactness of `COUNT(DISTINCT)` under ANY `SumOps` (including `f64Ops`):**
+parallel chunk merging produces the exact same canonical deduplicated key list as sequential
+accumulation. -/
+theorem foldAcc_countDistinct_append (xs ys : List Value) :
+    foldAcc ops (.countDistinct []) (xs ++ ys) =
+      (foldAcc ops (.countDistinct []) xs).bind fun a =>
+        (foldAcc ops (.countDistinct []) ys).map fun b => merge ops a b := by
+  have hfrom : ∀ (a b : List GKey) (zs : List Value),
+      foldAcc ops (.countDistinct (mergeDistinctKeys a b)) zs =
+        (foldAcc ops (.countDistinct b) zs).map (merge ops (.countDistinct a)) := by
+    intro a b zs
+    induction zs generalizing b with
+    | nil => rfl
+    | cons z zs ih =>
+      simp only [foldAcc, List.foldlM_cons, step]
+      by_cases hz : z.isAbsent = true
+      · simp only [hz, ite_true]
+        exact ih b
+      · simp only [hz, Bool.false_eq_true, ite_false]
+        rw [insertDistinctKey_mergeDistinctKeys]
+        exact ih (insertDistinctKey b (gkey z))
+  have hfold : foldAcc ops (.countDistinct []) (xs ++ ys) =
+      (foldAcc ops (.countDistinct []) xs).bind fun a => foldAcc ops a ys := by
+    simp only [foldAcc, List.foldlM_append]; rfl
+  rw [hfold]
+  have hx : ∃ sa, foldAcc ops (.countDistinct []) xs = .ok (.countDistinct sa) := by
+    suffices ∀ (s : List GKey) (zs : List Value),
+        ∃ s', foldAcc ops (.countDistinct s) zs = .ok (.countDistinct s') from this [] xs
+    intro s zs
+    induction zs generalizing s with
+    | nil => exact ⟨s, rfl⟩
+    | cons z zs ih => exact ih _
+  obtain ⟨sa, hsa⟩ := hx
+  rw [hsa]
+  simp only [Except.bind]
+  exact hfrom sa [] ys
+
+/-- **Unconditional exactness of `SUM(DISTINCT)` under ANY `SumOps` (including IEEE `f64Ops`):**
+because first-occurrence `(key, value)` order is preserved across chunk merges, parallel
+`SUM(DISTINCT)` agrees bit-for-bit with sequential `SUM(DISTINCT)` even for floats. -/
+theorem foldAcc_sumDistinct_append (xs ys : List Value) :
+    foldAcc ops (.sumDistinct []) (xs ++ ys) =
+      (foldAcc ops (.sumDistinct []) xs).bind fun a =>
+        (foldAcc ops (.sumDistinct []) ys).map fun b => merge ops a b := by
+  have hfrom : ∀ (a b : List (GKey × Value)) (zs : List Value),
+      foldAcc ops (.sumDistinct (mergeDistinctVals a b)) zs =
+        (foldAcc ops (.sumDistinct b) zs).map (merge ops (.sumDistinct a)) := by
+    intro a b zs
+    induction zs generalizing b with
+    | nil => rfl
+    | cons z zs ih =>
+      simp only [foldAcc, List.foldlM_cons, step]
+      by_cases hz : z.isAbsent = true
+      · simp only [hz, ite_true]
+        exact ih b
+      · simp only [hz, Bool.false_eq_true, ite_false]
+        cases z with
+        | int i =>
+          change foldAcc ops (.sumDistinct (insertDistinctVal (mergeDistinctVals a b) (gkey (.int i), .int i))) zs =
+            (foldAcc ops (.sumDistinct (insertDistinctVal b (gkey (.int i), .int i))) zs).map
+              (merge ops (.sumDistinct a))
+          rw [insertDistinctVal_mergeDistinctVals]
+          exact ih _
+        | float f =>
+          change foldAcc ops (.sumDistinct (insertDistinctVal (mergeDistinctVals a b) (gkey (.float f), .float f))) zs =
+            (foldAcc ops (.sumDistinct (insertDistinctVal b (gkey (.float f), .float f))) zs).map
+              (merge ops (.sumDistinct a))
+          rw [insertDistinctVal_mergeDistinctVals]
+          exact ih _
+        | str _ | bool _ | null | missing => rfl
+  have hfold : foldAcc ops (.sumDistinct []) (xs ++ ys) =
+      (foldAcc ops (.sumDistinct []) xs).bind fun a => foldAcc ops a ys := by
+    simp only [foldAcc, List.foldlM_append]; rfl
+  rw [hfold]
+  rcases hx : foldAcc ops (.sumDistinct []) xs with e | a
+  · rfl
+  · simp only [Except.bind]
+    have ha : ∃ sa, a = .sumDistinct sa := by
+      have hk := foldAcc_sameKind ops xs _ a (init_mergeable ops .sumDistinct) hx
+      cases a <;> simp_all [SameKind, init]
+    obtain ⟨sa, rfl⟩ := ha
+    exact hfrom sa [] ys
+
+/-- **Unconditional exactness of `AVG(DISTINCT)` under ANY `SumOps` (including IEEE `f64Ops`):**
+parallel `AVG(DISTINCT)` agrees bit-for-bit with sequential `AVG(DISTINCT)` even for floats. -/
+theorem foldAcc_avgDistinct_append (xs ys : List Value) :
+    foldAcc ops (.avgDistinct []) (xs ++ ys) =
+      (foldAcc ops (.avgDistinct []) xs).bind fun a =>
+        (foldAcc ops (.avgDistinct []) ys).map fun b => merge ops a b := by
+  have hfrom : ∀ (a b : List (GKey × Value)) (zs : List Value),
+      foldAcc ops (.avgDistinct (mergeDistinctVals a b)) zs =
+        (foldAcc ops (.avgDistinct b) zs).map (merge ops (.avgDistinct a)) := by
+    intro a b zs
+    induction zs generalizing b with
+    | nil => rfl
+    | cons z zs ih =>
+      simp only [foldAcc, List.foldlM_cons, step]
+      by_cases hz : z.isAbsent = true
+      · simp only [hz, ite_true]
+        exact ih b
+      · simp only [hz, Bool.false_eq_true, ite_false]
+        cases z with
+        | int i =>
+          change foldAcc ops (.avgDistinct (insertDistinctVal (mergeDistinctVals a b) (gkey (.int i), .int i))) zs =
+            (foldAcc ops (.avgDistinct (insertDistinctVal b (gkey (.int i), .int i))) zs).map
+              (merge ops (.avgDistinct a))
+          rw [insertDistinctVal_mergeDistinctVals]
+          exact ih _
+        | float f =>
+          change foldAcc ops (.avgDistinct (insertDistinctVal (mergeDistinctVals a b) (gkey (.float f), .float f))) zs =
+            (foldAcc ops (.avgDistinct (insertDistinctVal b (gkey (.float f), .float f))) zs).map
+              (merge ops (.avgDistinct a))
+          rw [insertDistinctVal_mergeDistinctVals]
+          exact ih _
+        | str _ | bool _ | null | missing => rfl
+  have hfold : foldAcc ops (.avgDistinct []) (xs ++ ys) =
+      (foldAcc ops (.avgDistinct []) xs).bind fun a => foldAcc ops a ys := by
+    simp only [foldAcc, List.foldlM_append]; rfl
+  rw [hfold]
+  rcases hx : foldAcc ops (.avgDistinct []) xs with e | a
+  · rfl
+  · simp only [Except.bind]
+    have ha : ∃ sa, a = .avgDistinct sa := by
+      have hk := foldAcc_sameKind ops xs _ a (init_mergeable ops .avgDistinct) hx
+      cases a <;> simp_all [SameKind, init]
+    obtain ⟨sa, rfl⟩ := ha
+    exact hfrom sa [] ys
 
 end Acc
 

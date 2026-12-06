@@ -447,6 +447,30 @@ impl C {
     }
 }
 
+const AGG_FUNCS: [&str; 11] = [
+    "countstar",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "first",
+    "last",
+    "countdistinct",
+    "sumdistinct",
+    "avgdistinct",
+];
+
+fn agg_sql(agg: &Agg, rng: &mut Rng) -> String {
+    match (&agg.arg, agg.func) {
+        (None, _) => "count(*)".to_string(),
+        (Some(e), "countdistinct") => format!("count(distinct {})", e.sql(rng)),
+        (Some(e), "sumdistinct") => format!("sum(distinct {})", e.sql(rng)),
+        (Some(e), "avgdistinct") => format!("avg(distinct {})", e.sql(rng)),
+        (Some(e), func) => format!("{func}({})", e.sql(rng)),
+    }
+}
+
 /// An aggregate call: function name and argument (`None` for `count(*)`).
 #[derive(Clone, Debug)]
 struct Agg {
@@ -830,9 +854,7 @@ impl Gen<'_> {
         let keys: Vec<&'static str> = if self.rng.chance(50) { vec!["k"] } else { vec!["k", "b"] };
         let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(2))
             .map(|i| {
-                let func = self
-                    .rng
-                    .pick(&["countstar", "count", "sum", "avg", "min", "max", "first", "last"]);
+                let func = self.rng.pick(&AGG_FUNCS);
                 let arg = (func != "countstar").then(|| E::Col(self.rng.pick(&["x", "y", "k", "s", "b"])));
                 (format!("a{i}"), Agg { func, arg })
             })
@@ -853,11 +875,7 @@ impl Gen<'_> {
         let rng = &mut *self.rng;
         let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
         for (name, agg) in &aggs {
-            let call = match (&agg.arg, agg.func) {
-                (None, _) => "count(*)".to_string(),
-                (Some(e), func) => format!("{func}({})", e.sql(rng)),
-            };
-            items.push(format!("{call} as {name}"));
+            items.push(format!("{} as {name}", agg_sql(agg, rng)));
         }
         let mut sql = format!("select {} from it", items.join(", "));
         if let Some(c) = &filter {
@@ -901,9 +919,7 @@ impl Gen<'_> {
         };
         let aggs: Vec<(String, Agg)> = (0..agg_count)
             .map(|i| {
-                let func = self
-                    .rng
-                    .pick(&["countstar", "count", "sum", "avg", "min", "max", "first", "last"]);
+                let func = self.rng.pick(&AGG_FUNCS);
                 let arg = (func != "countstar").then(|| match self.rng.below(5) {
                     0..3 => E::Col(self.rng.pick(&["x", "y", "k", "s", "b"])),
                     _ => self.numeric(1),
@@ -925,11 +941,7 @@ impl Gen<'_> {
         let rng = &mut *self.rng;
         let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
         for (name, agg) in &aggs {
-            let call = match (&agg.arg, agg.func) {
-                (None, _) => "count(*)".to_string(),
-                (Some(e), func) => format!("{func}({})", e.sql(rng)),
-            };
-            items.push(format!("{call} as {name}"));
+            items.push(format!("{} as {name}", agg_sql(agg, rng)));
         }
         let mut sql = format!("select {} from it", items.join(", "));
         if let Some(c) = &filter {
@@ -1669,9 +1681,7 @@ impl Gen<'_> {
             };
             let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(3))
                 .map(|i| {
-                    let func = self
-                        .rng
-                        .pick(&["countstar", "count", "sum", "avg", "min", "max", "first", "last"]);
+                    let func = self.rng.pick(&AGG_FUNCS);
                     let arg = (func != "countstar").then(|| E::Col(self.rng.pick(&BOTH_COLS)));
                     (format!("a{i}"), Agg { func, arg })
                 })
@@ -1694,11 +1704,7 @@ impl Gen<'_> {
             let rng = &mut *self.rng;
             let mut items: Vec<String> = group_keys.iter().map(|(k, _)| (*k).to_string()).collect();
             for (name, agg) in &aggs {
-                let call = match (&agg.arg, agg.func) {
-                    (None, _) => "count(*)".to_string(),
-                    (Some(e), func) => format!("{func}({})", e.sql(rng)),
-                };
-                items.push(format!("{call} as {name}"));
+                items.push(format!("{} as {name}", agg_sql(agg, rng)));
             }
             let gk_sql: Vec<&str> = group_keys.iter().map(|(k, _)| *k).collect();
             let mut sql = format!("select {} from a {sql_kind} b on {on_sql}", items.join(", "));
