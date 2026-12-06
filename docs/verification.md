@@ -69,10 +69,10 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
 | [`Value`](../lean/Logq/Value.lean) | Int (i64), Float (f64 bits), Bool, String, NULL, MISSING; unified numeric equality; exact comparison; ORDER BY order; arithmetic; O(1) Rust helpers | `Value` (`src/common/types.rs`), `cmp_i64_f64`, `f64_to_exact_i64`, `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
 | [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, exact `COUNT`/`SUM`/`AVG(DISTINCT)`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types/accumulator.rs`, `src/execution/batch_groupby.rs`) |
-| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, and fused lazy top-N | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `MorselAggregateStream` |
-| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
-| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); the join built on its left input (tagging, bucketing, replay) and the swapped join as a permutation (with order and `FIRST` counterexamples); batch semi-join / anti-join (`IN`/`NOT IN (SELECT …)`) with NULL/MISSING counterexample and `EXISTS` `LIMIT 1` | `HashJoinTable`, `BatchHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `SemiJoinSet` (`src/execution/semi_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
-| [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution and multiset multiplicities | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
+| [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, fused lazy top-N, and partitioned external hash-spill grouping (including recursive skew repartitioning & first-occurrence order restoration) | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `GroupSpillPartitions`, `SpilledGroupOutputStream`, `MorselAggregateStream` |
+| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order, and partitioned external hash-spill DISTINCT | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
+| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); the join built on its left input (tagging, bucketing, replay) and the swapped join as a permutation (with order and `FIRST` counterexamples); batch semi-join / anti-join (`IN`/`NOT IN (SELECT …)`) with NULL/MISSING counterexample and `EXISTS` `LIMIT 1`; external Grace Hash Join spill with `(left_seq, match_idx)` order & earliest-error restoration | `HashJoinTable`, `BatchHashJoinOperator`, `GraceHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `SemiJoinSet` (`src/execution/semi_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
+| [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution, multiset multiplicities, and partitioned hash-spill execution | `BatchUnionOperator`, `RightRowBag`, `RightRowIndex::Spilled`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
 | [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, top-N with `OFFSET`, hash-partitioned top-N, prefix sort, external k-way merge sort, late materialization | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 274 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 285 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -273,6 +273,13 @@ kind (`batch_kernels.rs` tests).
   `topN_mergePartition_groupAcc` (via `Sort.topN_partition_prune`), proving that fusing lazy
   bounded top-N directly into partitioned GROUP BY finalization returns the exact sequential
   `GROUP BY … ORDER BY … LIMIT k` result including duplicate-key tie-break order.
+* `spillGroupBy_eq_groupAcc` (with `sortBySeq_eq_of_perm_strict`,
+  `Group.firstSeqIn_strict_of_groupAcc`, `Group.partMerge_repartition`): external hash-partitioned
+  `GROUP BY` spill — partitioning partial states into `P` hash buckets (and recursively
+  repartitioning skewed buckets under a fresh seed), merging each bucket in sequence order,
+  and k-way merging finalized buckets by `first_seq` — equals sequential `groupAcc` with exact
+  accumulators and exact first-occurrence group order (`GroupSpillPartitions`,
+  `SpilledGroupOutputStream`).
 * NULL/MISSING policies: COUNT(*) counts rows (`foldAcc_countStar`); COUNT counts arguments that
   are neither NULL nor MISSING (`foldAcc_count`); SUM of only NULL/MISSING stays empty, i.e.
   NULL (`foldAcc_sum_absent`); MIN, MAX, SUM, AVG ignore NULL and MISSING (`step_absent`),
@@ -280,7 +287,10 @@ kind (`batch_kernels.rs` tests).
 * `dedup_eq_groupAcc`, `dedup_chunks`: DISTINCT (`dedup`, the first occurrence of every
   distinct row) is the representatives of grouping by the whole row with no aggregates, so
   merging the chunk groupings of any split in task order is DISTINCT of the whole input, with
-  the same rows in the same order.
+  the same rows in the same order. `spillDistinct_eq_dedup` (via `dedupAfterKeys_filter_comm`):
+  external hash-partitioned `DISTINCT` spill — partitioning already-emitted seen keys and
+  remaining rows by hash, deduplicating each partition independently, and k-way merging
+  survivors by sequence number — returns exact sequential `dedup` (`BatchDistinctOperator`).
 * `gkey_eq_iff`: two values fall into the same group exactly when Rust's unified `Value`
   equality says they are equal (`OrderedFloat<f64>` for floats, and `Int64(n) == Float64(n as f64)`
   with `Int64(0) == Float64(0.0) == Float64(-0.0)`).
@@ -341,10 +351,21 @@ kind (`batch_kernels.rs` tests).
   semantics (including empty subqueries, `NULL`/`MISSING`, and unified `Int64`/`Float64`
   equality), whereas omitting `hasAbsent` wrongly accepts `1 NOT IN (2, NULL)`; and
   `EXISTS (SELECT …)` is equivalent to checking whether `LIMIT 1` emits a row.
+* `Join.graceHashJoin_eq_joinSpec` (with `Join.lexPairCmp_lawful`,
+  `Join.sortByLexPair_eq_of_perm_strict`): external Grace Hash Join spill (`GraceHashJoinOperator`)
+  — partitioning both inputs into `P` hash buckets (with a dedicated absent-key lane for
+  `NULL`/`MISSING` left keys on `LEFT JOIN`), probing each bucket pair with `HashJoinTable`
+  (recursively repartitioning skewed buckets under a fresh seed), and k-way merging emitted
+  rows by `(left_seq, match_idx)` — produces the exact nested-loop join rows, exact left-input
+  match order, and globally earliest failing `left_seq` residual error across all partitions.
 * `SetOp.unionAll_chunks`, `SetOp.intersect_batch_chunks`, `SetOp.except_batch_chunks`:
   chunked batch execution of `UNION ALL`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` matches
   row-by-row semantics; `intersect_all_count` (`min`), `intersect_distinct_count` (0 or 1),
   `except_all_count` (`left - right`), and `except_distinct_spec` pin exact multiset counts.
+  `SetOp.partitionedIntersect_eq_intersect` and `SetOp.partitionedExcept_eq_except` prove that
+  external hash-partitioned `INTERSECT [ALL]` and `EXCEPT [ALL]` spill (`RightRowIndex::Spilled`
+  in `src/execution/batch_setop.rs`) followed by sequence-order k-way merge reproduce exact
+  sequential left-input order and multiset multiplicities.
 
 ### The reference interpreter
 
@@ -357,7 +378,7 @@ prefix yielding `m + n` rows.
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 274 headline theorems depends on anything other than Lean's three standard
+build if any of the 285 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -367,12 +388,12 @@ info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- predicate
 info: Logq/Audit.lean: 23 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison & O(1) helpers
 info: Logq/Audit.lean: 26 theorems checked: standard axioms only    -- aggregation, exact i128 SUM, DISTINCT aggregates & family-partitioned MIN/MAX
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
-info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
+info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
-info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- semi-join / anti-join (`[NOT] IN (SELECT ...)`) & EXISTS LIMIT 1
-info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- batch set operations
-info: Logq/Audit.lean:  8 theorems checked: standard axioms only    -- partitioned parallel merging & fused top-N
+info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- semi-join / anti-join, EXISTS LIMIT 1 & Grace Hash Join spill
+info: Logq/Audit.lean:  9 theorems checked: standard axioms only    -- batch set operations & partitioned hash-spill INTERSECT/EXCEPT
+info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- partitioned parallel merging, fused top-N & hash-spill GROUP BY
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- interpreter (`LIMIT`, `OFFSET`, `LIMIT 0`)
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
@@ -397,6 +418,8 @@ three pipelines:
 | batch | one file, `--threads 1` | typed batch scans, bitmap predicates, batch projection, grouping, sorting |
 | parallel | three shards, `--threads 4` | worker-local scans and partial aggregation merged in task order |
 | row-spill, batch-spill, parallel-spill | as above, for queries that sort their whole output | the external merge sort, forced: `LOGQ_SORT_RUN_ROWS` cuts a sorted run every one to three rows and `LOGQ_SORT_FAN_IN=2` makes the merge take several passes |
+| batch-hspill, parallel-hspill | as batch and parallel, for grouped and `DISTINCT` queries | external hash-partitioned `GROUP BY` / `DISTINCT` spill, forced via `LOGQ_SPILL_GROUP_ROWS` and `LOGQ_SPILL_DISTINCT_ROWS` |
+| batch-jspill, parallel-jspill | as batch and parallel, for joins and `INTERSECT`/`EXCEPT` queries | external Grace Hash Join and partitioned `INTERSECT`/`EXCEPT` spill, forced via `LOGQ_SPILL_JOIN_ROWS` and `LOGQ_SPILL_SETOP_ROWS` |
 | batch-left, parallel-left | as batch and parallel, for `INNER` joins | the join built on its left input, forced: `LOGQ_JOIN_BUILD=left` builds the table on the left input whatever the sizes of the two tables |
 
 `LOGQ_SORT_RUN_ROWS` and `LOGQ_SORT_FAN_IN` are a test hook read by the two full-sort

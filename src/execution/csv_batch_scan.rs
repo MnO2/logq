@@ -277,7 +277,6 @@ impl CsvRecordReader {
 
 /// Read the header row from a CSV/TSV stream, stripping a leading UTF-8 BOM if present.
 /// Returns `Ok(None)` for an empty (or BOM-only) stream.
-#[allow(dead_code)]
 pub(crate) fn read_csv_header(reader: &mut dyn BufRead, delimiter: u8) -> ReaderResult<Option<Vec<String>>> {
     let mut record_reader = CsvRecordReader::new(delimiter, true);
     let mut record = CsvRecord::default();
@@ -615,7 +614,6 @@ impl CsvBatchScanOperator {
 
     /// Construct a scanner for a data chunk whose header row was already parsed once (used by
     /// parallel chunked stream workers).
-    #[allow(dead_code)]
     pub(crate) fn new_projected_with_headers(
         reader: Box<dyn BufRead>,
         delimiter: u8,

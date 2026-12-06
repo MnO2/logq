@@ -30,15 +30,16 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join/`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
-| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
+| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
-| `src/execution/datasource.rs`, `regex_format.rs` | Readers, compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
+| `src/execution/csv_batch_scan.rs` | Shared RFC 4180 CSV/TSV parser, dynamic cell typer, row reader, and columnar batch scanner with column pruning |
+| `src/execution/datasource.rs`, `regex_format.rs` | Readers, gzip/zstd compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
 | `src/execution/regex_batch_scan.rs` | Batch scan of `clf`, `combined` and `--format-file` tables: one match per line, typed columns for the captures a query reads |
-| `src/execution/field_analysis.rs` | Required-field analysis, JSON projection, and per-alias scoped join projections |
-| `src/execution/parallel.rs`, `json_gzip.rs` | Parallel-input eligibility, parallel framing COUNT, gzip aggregate pipeline |
+| `src/execution/field_analysis.rs` | Required-field analysis, JSON/CSV/TSV projection, and per-alias scoped join projections |
+| `src/execution/parallel.rs`, `json_gzip.rs` | Parallel-input eligibility, parallel framing COUNT, gzip probe |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
 | `src/execution/prefix_sort.rs` | Sort-key encoding and bounded top-N heap |
-| `src/execution/columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
+| `src/execution/spill.rs`, `columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Zero-dependency LZ4-compressed external spill layer (framed `SpillSegment` with per-pass disk reclamation); columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
 | `src/app/batch_output.rs` | Batch-native NDJSON/JSON/CSV formatting, parallel for large results |
 | `src/execution/star_scan.rs` | `SELECT *` over JSONL files: records decoded from their lines after the batch stages |
 | `src/execution/semi_join.rs` | Immutable `SemiJoinSet` (`DenseInt64` bitset / `Int64` / `Str` / `Generic`) and `LIMIT 1` `EXISTS` evaluation for batch/parallel semi-join and anti-join predicates |
@@ -331,10 +332,17 @@ or the same stages over a join built on its left input)
 into a `PipelineSource` and a bottom-up chain of `WorkerOp` stages executed inside
 parallel workers. A source is one plain file of at least 16 MiB read in newline-aligned
 ranges (JSONL, a fixed format, or a regex format: `FileJson`, `FileFixed`, `FileRegex`), the
-shards of a JSONL or regex-format table, one per task and opened by the worker that scans
-it, gzip shards included (`JsonFiles`, `RegexFiles`), or one gzip JSONL file (`GzipJson`).
-A gzip file of a fixed or regex format, and any smaller file, is scanned sequentially by the
-same scan operator, with the batch operators above it:
+shards of a JSONL, CSV/TSV, or regex-format table, one per task and opened by the worker that
+scans it, gzip and zstd shards included (`JsonFiles`, `CsvFiles`, `RegexFiles`), or a unified
+record-aligned `ChunkedStream` (`src/execution/pipeline/chunked.rs`) for any single compressed
+file (`.gz` or `.zst` across JSONL, CSV, TSV, regex, and fixed formats) as well as single plain
+CSV/TSV files of at least 2 MiB (using a 3-state quote-aware RFC 4180 framer so multiline quoted
+fields are never split across chunks). `ChunkedStream` feeds `MorselStreamingStream`,
+`MorselAggregateStream`, `DISTINCT`, `ORDER BY ... LIMIT k` top-N, and `HashJoin` probing while
+preserving exact chunk order, earliest-error precedence, demand-driven cancellation, and
+`--max-memory` accounting (falling back to sequential streaming below 2 MiB so tight budgets stay
+available to stateful operators). Smaller plain files are scanned sequentially by the same batch
+scan operator:
 
 - **`MorselStreamingStream`** (`sinks.rs`): schedules 256 KiB newline-aligned file
   morsels dynamically across workers with per-slot targeted condition variables,
@@ -411,22 +419,46 @@ values are compared through the columns before the next key is consulted. Output
 batches are gathered from the retained columns in sorted order, by worker threads
 a bounded number of batches ahead of the consumer (`ordered_parallel.rs`).
 
-Under `--max-memory` the sort spills (`sort_spill.rs`): when the retained rows no
-longer fit — or would leave too little of the budget for the batches a parallel
-scan above holds ready — they are sorted and written as one run to an unnamed
-temporary file in the system temporary directory, and collection starts over.
-Runs are consecutive segments of the input, so merging them with the lowest run
-index winning ties is the stable sort of the whole input
-(`kWayMerge_eq_stableSort`); with more runs than the remaining budget can buffer,
-consecutive groups are merged first (`kWayMerge_passes`). Rows are stored in a
-lossless encoding of `Value`. The row pipeline's ORDER BY spills its records the
-same way. The file is removed by the operating system when the query ends; its
-space is not reclaimed between merge passes.
+Under `--max-memory` (at least `MIN_HASH_SPILL_BUDGET = 128 KiB`), all five stateful batch
+operators spill to LZ4-compressed anonymous temporary files (`src/execution/spill.rs`,
+per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
+
+- **External `ORDER BY` (`sort_spill.rs`)**: when retained rows no longer fit — or would leave
+  too little budget for upstream parallel scan queues — they are sorted and written as an
+  LZ4-compressed run, then merged in one or more passes (`kWayMerge_eq_stableSort`,
+  `kWayMerge_passes`), reclaiming each pass's temporary file immediately when the next pass
+  consumes it. The row pipeline's `ORDER BY` spills the same way.
+- **External `GROUP BY` (`batch_groupby.rs`, `MorselAggregateStream`)**: when retained groups
+  exceed the budget (or a per-worker soft flush threshold), partial states (including lossless
+  encoded states for all 13 exact SQL/PartiQL accumulators) are hash-partitioned into `P`
+  LZ4-compressed partitions, recursively repartitioned on skew (up to depth 4 under fresh
+  seeds), merged per partition in sequence order, and k-way merged by `first_seq` to restore
+  exact first-occurrence group order (`spillGroupBy_eq_groupAcc`).
+- **External `DISTINCT` (`batch_distinct.rs`)**: when the seen-key set reaches the spill
+  threshold, seen keys and remaining rows are hash-partitioned into `P` LZ4-compressed buckets,
+  deduplicated independently per bucket (with recursive skew repartitioning), and k-way merged
+  by input sequence number (`spillDistinct_eq_dedup`).
+- **External Grace Hash Join (`batch_hash_join/grace_spill.rs`)**: when a right-side
+  `HashJoinTable` outgrows `--max-memory`, both build and probe inputs are hash-partitioned
+  into `P` LZ4-compressed columnar batches (preserving exact `TypedColumn` layout, with a
+  dedicated absent-key lane for `NULL`/`MISSING` left keys on `LEFT JOIN`), probed per
+  partition using `HashJoinTable` + `BatchHashJoinOperator` (recursively repartitioning skewed
+  buckets), and k-way merged by `(left_seq, match_idx)` so output order and globally earliest
+  residual error match in-memory execution (`graceHashJoin_eq_joinSpec`).
+- **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
+  `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
+  per partition with exact multiset/distinct semantics, and k-way merged by left sequence
+  number (`partitionedIntersect_eq_intersect`, `partitionedExcept_eq_except`).
+
+Budgets below `MIN_HASH_SPILL_BUDGET` (128 KiB), unspillable sketch/capture aggregates, or
+non-spillable operators return `MemoryBudgetExceeded`. Spilled output streams cap emitted
+batches adaptively via `spill_output_batch_bytes(budget)` so downstream operators (such as
+`ORDER BY ... LIMIT k`) stay comfortably inside the shared budget.
 
 Eligible `ORDER BY … LIMIT k` plans (k ≤ 16,384) run one bounded top-N heap per
-worker over the projected rows — each worker scans one contiguous range, or one
-shard per task — and send only the candidates, in the worker's stable order; the
-consumer's own heap merges at most k rows per task, in task order, which returns
+worker over the projected rows — each worker scans one contiguous range, one chunked stream
+segment, or one shard per task — and send only the candidates, in the worker's stable order;
+the consumer's own heap merges at most k rows per task, in task order, which returns
 exactly the sequential rows at every thread setting, duplicate keys included
 (`topN_flatten` in [verification](verification.md)). When the same plan shape
 sits above an eligible parallel GROUP BY, the merged output batches are instead
@@ -434,12 +466,7 @@ each pruned to their local top k in parallel before the consumer's heap. Larger
 LIMITs keep the single consumer heap: per-worker heaps would multiply retained
 rows by the worker count.
 
-A single gzip JSONL file can use one decoder thread and the remaining
-thread budget for parsers on eligible full-aggregation plans; compressed input
-is never split into byte ranges. With `--max-memory`, this single-file decoded-chunk route
-is disabled, preserving the sequential decoder's budget behavior.
-
-Input files must not change during a query. Plain files are read at offsets into
+Input files must not change during a query. Plain non-CSV files are read at offsets into
 one 264 KiB window per worker (`FileRangeReader`), never mapped: only the windows
 in use are resident, and a file that shrinks ends its ranges early instead of
 faulting — but the rows of a file that is rewritten under a query are unspecified.
@@ -452,9 +479,10 @@ also preserve LIMIT behavior, earlier input errors, and ordered aggregate semant
 
 `--max-memory` applies a shared soft estimate to retained execution state in both
 pipelines. Operators reserve estimated bytes for owned keys, values, records,
-hash structures, candidate rows, and materialized batches. Exceeding the limit
-returns `MemoryBudgetExceeded` — except in a full ORDER BY, which spills (below).
-Grouping, DISTINCT, set operations and joins have no spill-to-disk fallback.
+hash structures, candidate rows, and materialized batches. When `--max-memory` is at least
+128 KiB, `ORDER BY`, `GROUP BY`, `DISTINCT`, `HashJoin`, and `INTERSECT`/`EXCEPT` spill to
+LZ4-compressed temporary files (above); smaller budgets or unspillable operators return
+`MemoryBudgetExceeded`.
 
 A hash join's tables are charged to the budget, or to a 512 MiB build ceiling when no
 budget is set. Built on the right input, a join retains every right row with a present
@@ -521,12 +549,22 @@ their ordinary UTF-8 and row equivalents.
 ## Log Format Readers
 
 `ReaderBuilder` constructs readers for paths, sorted file lists, or stdin.
-File compression is detected from a `.gz` extension or gzip magic bytes; stdin
-expects decoded text. Decoding includes all
-concatenated members with errors propagated from later members. Fixed-format
-schemas describe field names and types; tokenization handles quoted log fields. Custom TOML
-regex definitions supply named captures and optional types. CLF and combined
-formats use built-in regex definitions through the same reader layer.
+File compression is detected from extension (`.gz`, `.zst`, `.zstd`) or magic bytes
+(gzip `1f 8b`, zstd `28 b5 2f fd`); stdin expects decoded text. Decoding supports
+concatenated gzip members and multi-frame zstd streams with errors propagated from
+later frames. Fixed-format schemas describe field names and types; tokenization handles
+quoted log fields. Custom TOML regex definitions supply named captures and optional
+types. CLF and combined formats use built-in regex definitions through the same reader layer.
+
+CSV (`csv`) and TSV (`tsv`) inputs share one RFC 4180 parser and dynamic cell typer
+(`src/execution/csv_batch_scan.rs`) across the row reader (`stdin`, `SELECT *`, prefix `LIMIT`)
+and `CsvBatchScanOperator`: UTF-8 BOM stripping on the header row, `"..."` quoting with `""`
+escapes and embedded delimiters/newlines, strict quote and UTF-8 validation on all fields,
+column pruning (byte-skipping unprojected columns on the SIMD fast path), typed column
+construction (`Int64`/`Float64`/`Boolean`/`Utf8`, promoting to `Mixed` on heterogeneous
+batches), `NULL` for empty unquoted cells or shorter rows, `String("")` for quoted empty
+cells, and `MISSING` for queried columns absent from a file's header. Multi-file CSV/TSV
+globs support differing column orders and optional columns across shards.
 
 JSONL requires one JSON object per line. `json_reader.rs` uses serde visitors
 directly: selected scalars can enter column builders without an intermediate

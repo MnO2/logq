@@ -13,6 +13,7 @@ use crate::execution::csv_batch_scan::CsvBatchScanOperator;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
+use crate::execution::pipeline::chunked::{CHUNKED_AGGREGATE_BYTES, CHUNKED_STREAMING_BYTES, ChunkedStreamSource};
 use crate::execution::regex_batch_scan::{RegexBatchScanOperator, RegexScan};
 use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -435,19 +436,11 @@ pub(crate) enum PipelineSource {
         projection: JsonProjection,
     },
     /// One plain file of a regex format (`clf`, `combined`, `--format-file`).
-    FileRegex {
-        input: Arc<FileInput>,
-        scan: RegexScan,
-    },
+    FileRegex { input: Arc<FileInput>, scan: RegexScan },
     /// The shards of a table of a regex format, one per task.
-    RegexFiles {
-        paths: Arc<Vec<PathBuf>>,
-        scan: RegexScan,
-    },
-    GzipJson {
-        path: PathBuf,
-        projection: JsonProjection,
-    },
+    RegexFiles { paths: Arc<Vec<PathBuf>>, scan: RegexScan },
+    /// Record-aligned chunked stream over one compressed file (`.gz`/`.zst`) or plain CSV/TSV.
+    ChunkedStream(ChunkedStreamSource),
     /// A join built on its left input, emitted in ranges of left rows (`join_build.rs`).
     BucketJoin(Arc<BucketJoinSource>),
 }
@@ -467,8 +460,7 @@ impl PipelineSource {
         match self {
             PipelineSource::FileJson { projection, .. }
             | PipelineSource::JsonFiles { projection, .. }
-            | PipelineSource::CsvFiles { projection, .. }
-            | PipelineSource::GzipJson { projection, .. } => BatchSchema {
+            | PipelineSource::CsvFiles { projection, .. } => BatchSchema {
                 types: vec![ColumnType::Mixed; projection.column_names().len()],
                 names: projection.column_names(),
             },
@@ -487,6 +479,7 @@ impl PipelineSource {
                     .collect(),
             },
             PipelineSource::FileRegex { scan, .. } | PipelineSource::RegexFiles { scan, .. } => scan.schema(),
+            PipelineSource::ChunkedStream(chunked) => chunked.schema(),
             PipelineSource::BucketJoin(join) => join.schema().clone(),
         }
     }
@@ -541,7 +534,15 @@ impl PipelineSource {
                 }
                 (threads.min(paths.len()).max(1), paths.len(), 0)
             }
-            PipelineSource::GzipJson { .. } => (threads.max(1), 1, 0),
+            PipelineSource::ChunkedStream(_) => {
+                // 1 dedicated framer thread + `(threads - 1).max(1)` worker threads.
+                let workers = threads.saturating_sub(1).max(1);
+                let chunk_bytes = match split {
+                    MorselSplit::DynamicStreaming => CHUNKED_STREAMING_BYTES,
+                    MorselSplit::WorkerRanges => CHUNKED_AGGREGATE_BYTES,
+                };
+                (workers, usize::MAX, chunk_bytes)
+            }
             PipelineSource::BucketJoin(join) => {
                 let (workers, morsels) = join.plan_morsels(threads, split == MorselSplit::DynamicStreaming);
                 (workers, morsels, 0)
@@ -618,8 +619,8 @@ impl PipelineSource {
                 cancelled,
                 stream: None,
             }),
-            PipelineSource::GzipJson { .. } => {
-                unreachable!("gzip aggregate source is dispatched to GzipAggregateStream")
+            PipelineSource::ChunkedStream(_) => {
+                unreachable!("chunked stream source is fed via spawn_chunked_feeder")
             }
             PipelineSource::BucketJoin(join) => join.open_morsel(morsel_id, total_morsels),
         }

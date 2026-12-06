@@ -1,5 +1,55 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Direction 1 & Direction 4: Universal LZ4-Compressed External Spill (All 5 Stateful Operators + Synchronized Lean 4 Proofs), Native Zstandard (`.zst`), Columnar CSV/TSV, and Unified Parallel `ChunkedStream` (2026-12-05)
+
+### Added
+
+- **Universal LZ4-compressed external spill layer (`src/execution/spill.rs`, `sort_spill.rs`, `batch_groupby.rs`, `batch_distinct.rs`, `batch_hash_join/grace_spill.rs`, `batch_setop.rs`)**:
+  - Zero-dependency pure-Rust LZ4 block codec (`lz4_compress`/`lz4_decompress`), framed `SpillSegment`s backed by per-pass/per-partition `Arc<File>` anonymous temporary files (reclaiming disk space immediately as passes finish), lossless `Value` and columnar `TypedColumn` codecs, `MIN_HASH_SPILL_BUDGET = 128 KiB`, recursive skew repartitioning up to depth 4 under fresh seeds, and adaptive `spill_output_batch_bytes(budget)` so downstream operators stay inside `--max-memory`.
+  - Upgraded external `ORDER BY` (`sort_spill.rs`) to LZ4-compressed runs with immediate per-pass temporary file reclamation.
+  - Added lossless `AccumulatorState` spill serialization covering all 13 exact SQL/PartiQL accumulators (`src/execution/types/accumulator.rs`) and partitioned hash-spill execution for both sequential and parallel `GROUP BY` (`batch_groupby.rs`, `MorselAggregateStream`) and `DISTINCT` (`batch_distinct.rs`), restoring exact first-occurrence order via `first_seq` k-way merge.
+  - Added external **Grace Hash Join** (`src/execution/batch_hash_join/grace_spill.rs`) preserving columnar `TypedColumn` batches, `INNER`/`LEFT` absent-key handling, exact `(left_seq, match_idx)` output order, and globally earliest failing `left_seq` residual error precedence.
+  - Added external hash-partitioned spill (`RightRowIndex::Spilled`) for `INTERSECT [ALL]` and `EXCEPT [ALL]` (`src/execution/batch_setop.rs`), preserving exact left-input order and multiset multiplicities.
+- **Native Zstandard (`.zst`/`.zstd`) input (`src/execution/datasource.rs`)**:
+  - Automatic detection by extension (`.zst`/`.zstd`) or 4-byte magic (`28 b5 2f fd`) with multi-frame streaming decompression across single files, mixed plain/`.gz`/`.zst` globs, and every supported log format (`jsonl`, `csv`, `tsv`, `clf`, `combined`, `regex`, `elb`, `alb`, `s3`, `squid`).
+- **Native RFC 4180 columnar CSV & TSV input (`src/execution/csv_batch_scan.rs`, `src/main.rs`)**:
+  - `--table name:csv=<path>` and `--table name:tsv=<path>` sharing one zero-allocation RFC 4180 parser and dynamic cell typer across the row reader (`stdin`, `SELECT *`, prefix `LIMIT`) and `CsvBatchScanOperator` (SIMD unquoted fast path, column pruning, direct primitive `Int64`/`Float64`/`Boolean`/`Utf8` columns, UTF-8 BOM stripping, strict quote & UTF-8 validation, `NULL` vs `""` vs `MISSING` preservation, and multi-file parallel `CsvFiles` supporting differing header column orders across shards).
+- **Unified parallel `ChunkedStream` source (`src/execution/pipeline/chunked.rs`, `source.rs`, `sinks.rs`, `planner.rs`)**:
+  - Single-file `.gz` and `.zst` inputs across **all** formats (`jsonl`, `csv`, `tsv`, `clf`, `combined`, `regex`, `elb`, `alb`, `s3`, `squid`), plus single plain CSV/TSV files `>= 2 MiB` (using a 3-state quote-aware RFC 4180 framer that never splits multiline quoted fields), now execute in multi-core parallel across streaming (`WHERE`, `Map`, `SELECT *`, `HashJoin`), `GROUP BY`, `DISTINCT`, `ORDER BY ... LIMIT k` top-N, and `--max-memory` external spill (for budgets `>= 2 MiB`), preserving exact chunk order, earliest-error precedence, and demand-driven cancellation.
+
+### Performance
+
+Measured on 1,200,000 synthetic log rows (paired medians of 5 runs after warmup, default threads, verified 100% identical results against DuckDB 2.0.1):
+
+| Dataset (`WHERE status >= 400` + `GROUP BY service, region` + Top-10) | logq 1T (ms) | logq MT (ms) | MT Speedup | DuckDB 2.0.1 (ms) | logq vs DuckDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JSONL plain (213.5 MiB) | 209.2 | 38.7 | 5.41× | 81.4 | 2.10× |
+| JSONL `.gz` (24.8 MiB) | 293.7 | 114.2 | 2.57× | 429.4 | 3.76× |
+| JSONL `.zst` (17.3 MiB) | 283.5 | 102.9 | 2.75× | 319.8 | 3.11× |
+| CSV plain (108.2 MiB) | 105.0 | 26.3 | 3.99× | 73.5 | 2.80× |
+| CSV `.zst` (15.8 MiB) | 155.4 | 76.8 | 2.02× | 175.1 | 2.28× |
+
+External LZ4-compressed spill under tight `--max-memory 16MiB` (300,000 rows, 150,000 distinct keys / 300K × 120K join, verified byte-identical to unbudgeted runs; DuckDB 2.0.1 OOMs at `SET memory_limit='16MiB'` on default threads):
+
+| Spill Query (`--max-memory 16MiB`) | logq 16 MiB (ms) | logq unbudgeted (ms) |
+| --- | ---: | ---: |
+| `ORDER BY ... LIMIT 10` (300K rows) | 12.5 | 12.6 |
+| `ORDER BY k ASC` (all 300K rows, LZ4 external sort) | 58.0 | 14.6 |
+| `GROUP BY` (150K groups, LZ4 hash-partitioned spill) | 232.7 | 15.0 |
+| `DISTINCT` (150K keys, LZ4 hash-partitioned spill) | 113.8 | 15.7 |
+| Grace Hash Join (300K × 120K rows, forced spill at `4MiB`) | 220.4 (`4MiB`) / 25.2 (`16MiB`) | 24.9 |
+
+### Verification
+
+- **Lean 4 proofs (`lean/Logq/Audit.lean` checks 285 theorems, up from 274 — standard axioms only)**:
+  - `GroupMerge.lean`: `sortBySeq_eq_of_perm_strict`, `Group.firstSeqIn_strict_of_groupAcc`, `Group.partMerge_repartition`, `spillGroupBy_eq_groupAcc`.
+  - `Distinct.lean`: `dedupAfterKeys_filter_comm`, `spillDistinct_eq_dedup`.
+  - `Join.lean`: `Join.lexPairCmp_lawful`, `Join.sortByLexPair_eq_of_perm_strict`, `Join.graceHashJoin_eq_joinSpec`.
+  - `SetOp.lean`: `SetOp.partitionedIntersect_eq_intersect`, `SetOp.partitionedExcept_eq_except`.
+- **Differential & end-to-end testing**:
+  - Extended `tests/lean_differential.rs` with forced hash-spill (`batch-hspill`, `parallel-hspill`) and Grace Hash Join / SetOp spill (`batch-jspill`, `parallel-jspill`) pipelines.
+  - Added integration test coverage across `tests/csv_tsv_execution.rs`, `tests/table_inputs.rs`, `tests/distinct_execution.rs`, `tests/join_build_side.rs`, and `tests/setop_execution.rs`.
+
 ## Unreleased — Direction 2: SQL ergonomics, analytical queries (`GROUP BY` expressions, `DISTINCT` aggregates, `WITH` CTEs, `[NOT] IN`/`EXISTS` subqueries), open semantic bug fixes, and synchronized Lean 4 verification (2026-12-05)
 
 ### Added

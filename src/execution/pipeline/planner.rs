@@ -16,7 +16,10 @@ use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel;
-use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
+use crate::execution::pipeline::chunked::{
+    ChunkFormat, ChunkedStreamSource, MIN_CHUNKED_STREAM_BUDGET, csv_parallel_threshold,
+};
+use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes};
 use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::regex_batch_scan::RegexScan;
@@ -60,6 +63,61 @@ pub(crate) fn is_simple_projection(named_list: &[Named], scoped: Option<&ScopedP
 /// stay visible), and the number of leading stages the source takes over.
 type TableLeaf = (PipelineSource, Option<(String, bool)>, usize);
 
+struct FixedScanPlan {
+    schema: LogSchema,
+    projected_fields: Vec<usize>,
+    filter_fields: Vec<usize>,
+    pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+    ops_start_idx: usize,
+}
+
+/// Build fixed-format scan fields and optional pushed filter for `FileFixed` or `ChunkFormat::Fixed`.
+#[allow(clippy::too_many_arguments)]
+fn build_fixed_scan_plan(
+    format: &str,
+    single_alias: Option<&(String, bool)>,
+    stages_top_down: &[RawStage<'_>],
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    required_fields: &[usize],
+    scoped_projections: Option<&ScopedProjections>,
+) -> Option<FixedScanPlan> {
+    let schema = LogSchema::from_format(format);
+    let mut pushed_fixed_filter: Option<&Formula> = None;
+    let mut ops_start_idx = 0;
+    if single_alias.is_none() {
+        if let Some(RawStage::Filter(formula)) = stages_top_down.first() {
+            pushed_fixed_filter = Some(formula);
+            ops_start_idx = 1;
+        }
+    }
+    let filter_fields = pushed_fixed_filter
+        .map(|formula| crate::execution::field_analysis::extract_fields_from_formula(formula, &schema))
+        .unwrap_or_default();
+    let mut projected_fields = match single_alias {
+        Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
+        None => required_fields.to_vec(),
+    };
+    for &fi in &filter_fields {
+        if !projected_fields.contains(&fi) {
+            projected_fields.push(fi);
+        }
+    }
+    projected_fields.sort();
+    projected_fields.dedup();
+    if projected_fields.is_empty() && single_alias.is_none() {
+        projected_fields = (0..schema.field_count()).collect();
+    }
+    let pushed_predicate = pushed_fixed_filter.map(|formula| (formula.clone(), variables.clone(), registry.clone()));
+    Some(FixedScanPlan {
+        schema,
+        projected_fields,
+        filter_fields,
+        pushed_predicate,
+        ops_start_idx,
+    })
+}
+
 /// The scan of a table as a pipeline source, with the table's alias (attached by the first
 /// worker op) and the number of leading stages the scan takes over: a fixed-format scan
 /// without an alias evaluates the filter directly above it. `None` when the table is not a
@@ -74,7 +132,6 @@ fn table_source(
     required_fields: &[usize],
     options: BatchOptions<'_>,
     fixed_scan: FixedScanMode,
-    allow_gzip: bool,
     allow_multi_files: bool,
 ) -> Option<CreateStreamResult<TableLeaf>> {
     let BatchOptions {
@@ -91,35 +148,94 @@ fn table_source(
         _ => return None,
     };
 
-    // Resolve JSON projection for the leaf source (scoped alias projection or unscoped query projection).
+    // Resolve projection for dynamic leaf sources (scoped alias projection or unscoped query projection).
     let leaf_json_proj = match &single_alias {
         Some((alias, _)) => scoped_projections.and_then(|sp| sp.by_alias.get(alias)),
         None => json_fields,
     };
 
     let regex_scan = |format: &str| RegexScan::for_source(format, single_alias.is_some(), leaf_json_proj);
+    let chunked_budget_ok = memory.limit().is_none_or(|b| b >= MIN_CHUNKED_STREAM_BUDGET);
 
-    // For fixed-format scans without an alias binding, a Filter directly above DataSource is
-    // pushed into BatchScanOperator so rejected rows skip parsing non-filter columns.
-    let mut pushed_fixed_filter: Option<&Formula> = None;
+    let build_chunked_source =
+        |path: &std::path::Path, format: &str| -> Option<CreateStreamResult<(PipelineSource, usize)>> {
+            let (chunk_format, ops_start) = if format == "jsonl" {
+                (
+                    ChunkFormat::Json {
+                        projection: leaf_json_proj?.clone(),
+                    },
+                    0,
+                )
+            } else if let Some(delimiter) = crate::execution::datasource::delimited_separator(format) {
+                (
+                    ChunkFormat::Delimited {
+                        delimiter,
+                        projection: leaf_json_proj?.clone(),
+                    },
+                    0,
+                )
+            } else if crate::execution::datasource::is_regex_format(format) {
+                let scan = match regex_scan(format)? {
+                    Ok(scan) => scan,
+                    Err(error) => return Some(Err(error)),
+                };
+                (ChunkFormat::Regex { scan }, 0)
+            } else {
+                if crate::execution::datasource::is_dynamic_format(format) {
+                    return None;
+                }
+                let plan = build_fixed_scan_plan(
+                    format,
+                    single_alias.as_ref(),
+                    stages_top_down,
+                    variables,
+                    registry,
+                    required_fields,
+                    scoped_projections,
+                )?;
+                (
+                    ChunkFormat::Fixed {
+                        schema: plan.schema,
+                        projected_fields: plan.projected_fields,
+                        filter_fields: plan.filter_fields,
+                        pushed_predicate: plan.pushed_predicate,
+                        mode: fixed_scan,
+                    },
+                    plan.ops_start_idx,
+                )
+            };
+            Some(Ok((
+                PipelineSource::ChunkedStream(ChunkedStreamSource {
+                    path: path.to_path_buf(),
+                    format: chunk_format,
+                }),
+                ops_start,
+            )))
+        };
+
     let mut ops_start_idx = 0;
 
     let source = match datasource {
         DataSource::File(path, format, _) => {
-            let is_json = format == "jsonl";
-            if is_json
-                && allow_gzip
-                && memory.limit().is_none()
-                && path.metadata().is_ok_and(|m| m.is_file())
-                && crate::execution::datasource::path_is_compressed(path).unwrap_or(false)
-            {
-                PipelineSource::GzipJson {
-                    path: path.clone(),
-                    projection: leaf_json_proj?.clone(),
+            let metadata = path.metadata().ok().filter(|m| m.is_file());
+            let is_compressed =
+                metadata.is_some() && crate::execution::datasource::path_is_compressed(path).unwrap_or(false);
+            let is_large_plain_delimited = metadata.as_ref().is_some_and(|m| {
+                !is_compressed
+                    && crate::execution::datasource::is_delimited_format(format)
+                    && m.len() >= csv_parallel_threshold()
+            });
+            if chunked_budget_ok && (is_compressed || is_large_plain_delimited) {
+                match build_chunked_source(path, format)? {
+                    Ok((src, start)) => {
+                        ops_start_idx = start;
+                        src
+                    }
+                    Err(error) => return Some(Err(error)),
                 }
             } else {
                 let input = parallel::open_parallel_input(path)?;
-                if is_json {
+                if format == "jsonl" {
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
@@ -133,38 +249,22 @@ fn table_source(
                     if crate::execution::datasource::is_dynamic_format(format) {
                         return None;
                     }
-                    let schema = LogSchema::from_format(format);
-                    if single_alias.is_none() {
-                        if let Some(RawStage::Filter(formula)) = stages_top_down.first() {
-                            pushed_fixed_filter = Some(formula);
-                            ops_start_idx = 1;
-                        }
-                    }
-                    let filter_fields = pushed_fixed_filter
-                        .map(|formula| crate::execution::field_analysis::extract_fields_from_formula(formula, &schema))
-                        .unwrap_or_default();
-                    let mut all_fields = match &single_alias {
-                        Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
-                        None => required_fields.to_vec(),
-                    };
-                    for &fi in &filter_fields {
-                        if !all_fields.contains(&fi) {
-                            all_fields.push(fi);
-                        }
-                    }
-                    all_fields.sort();
-                    all_fields.dedup();
-                    if all_fields.is_empty() && single_alias.is_none() {
-                        all_fields = (0..schema.field_count()).collect();
-                    }
-                    let pushed_predicate =
-                        pushed_fixed_filter.map(|formula| (formula.clone(), variables.clone(), registry.clone()));
+                    let plan = build_fixed_scan_plan(
+                        format,
+                        single_alias.as_ref(),
+                        stages_top_down,
+                        variables,
+                        registry,
+                        required_fields,
+                        scoped_projections,
+                    )?;
+                    ops_start_idx = plan.ops_start_idx;
                     PipelineSource::FileFixed {
                         input,
-                        schema,
-                        projected_fields: all_fields,
-                        filter_fields,
-                        pushed_predicate,
+                        schema: plan.schema,
+                        projected_fields: plan.projected_fields,
+                        filter_fields: plan.filter_fields,
+                        pushed_predicate: plan.pushed_predicate,
                         mode: fixed_scan,
                     }
                 }
@@ -178,10 +278,27 @@ fn table_source(
             {
                 return None;
             }
-            if paths.len() == 1 && !allow_gzip {
-                PipelineSource::FileJson {
-                    input: parallel::open_parallel_input(&paths[0])?,
-                    projection: leaf_json_proj?.clone(),
+            if let [single] = paths.as_slice() {
+                if chunked_budget_ok && crate::execution::datasource::path_is_compressed(single).unwrap_or(false) {
+                    match build_chunked_source(single, format)? {
+                        Ok((src, start)) => {
+                            ops_start_idx = start;
+                            src
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else if let Some(input) = parallel::open_parallel_input(single) {
+                    PipelineSource::FileJson {
+                        input,
+                        projection: leaf_json_proj?.clone(),
+                    }
+                } else if allow_multi_files {
+                    PipelineSource::JsonFiles {
+                        paths: Arc::new(paths.clone()),
+                        projection: leaf_json_proj?.clone(),
+                    }
+                } else {
+                    return None;
                 }
             } else if allow_multi_files {
                 PipelineSource::JsonFiles {
@@ -193,18 +310,42 @@ fn table_source(
             }
         }
         DataSource::Files(paths, format, _) if crate::execution::datasource::is_delimited_format(format) => {
-            if !allow_multi_files
-                || paths.is_empty()
+            if paths.is_empty()
                 || !paths
                     .iter()
                     .all(|path| path.metadata().is_ok_and(|metadata| metadata.is_file()))
             {
                 return None;
             }
-            PipelineSource::CsvFiles {
-                paths: Arc::new(paths.clone()),
-                delimiter: crate::execution::datasource::delimited_separator(format)?,
-                projection: leaf_json_proj?.clone(),
+            if let [single] = paths.as_slice() {
+                let is_compressed = crate::execution::datasource::path_is_compressed(single).unwrap_or(false);
+                let is_large_plain =
+                    !is_compressed && single.metadata().is_ok_and(|m| m.len() >= csv_parallel_threshold());
+                if chunked_budget_ok && (is_compressed || is_large_plain) {
+                    match build_chunked_source(single, format)? {
+                        Ok((src, start)) => {
+                            ops_start_idx = start;
+                            src
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else if allow_multi_files {
+                    PipelineSource::CsvFiles {
+                        paths: Arc::new(paths.clone()),
+                        delimiter: crate::execution::datasource::delimited_separator(format)?,
+                        projection: leaf_json_proj?.clone(),
+                    }
+                } else {
+                    return None;
+                }
+            } else if allow_multi_files {
+                PipelineSource::CsvFiles {
+                    paths: Arc::new(paths.clone()),
+                    delimiter: crate::execution::datasource::delimited_separator(format)?,
+                    projection: leaf_json_proj?.clone(),
+                }
+            } else {
+                return None;
             }
         }
         DataSource::Files(paths, format, _) if crate::execution::datasource::is_regex_format(format) => {
@@ -215,24 +356,44 @@ fn table_source(
             {
                 return None;
             }
-            // One large plain file is split into ranges; otherwise each shard is one task.
-            let input = match paths.as_slice() {
-                [path] => parallel::open_parallel_input(path),
-                _ => None,
-            };
-            if input.is_none() && !allow_multi_files {
-                return None;
-            }
-            let scan = match regex_scan(format)? {
-                Ok(scan) => scan,
-                Err(error) => return Some(Err(error)),
-            };
-            match input {
-                Some(input) => PipelineSource::FileRegex { input, scan },
-                None => PipelineSource::RegexFiles {
+            if let [single] = paths.as_slice() {
+                if chunked_budget_ok && crate::execution::datasource::path_is_compressed(single).unwrap_or(false) {
+                    match build_chunked_source(single, format)? {
+                        Ok((src, start)) => {
+                            ops_start_idx = start;
+                            src
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else if let Some(input) = parallel::open_parallel_input(single) {
+                    let scan = match regex_scan(format)? {
+                        Ok(scan) => scan,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    PipelineSource::FileRegex { input, scan }
+                } else if allow_multi_files {
+                    let scan = match regex_scan(format)? {
+                        Ok(scan) => scan,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    PipelineSource::RegexFiles {
+                        paths: Arc::new(paths.clone()),
+                        scan,
+                    }
+                } else {
+                    return None;
+                }
+            } else if allow_multi_files {
+                let scan = match regex_scan(format)? {
+                    Ok(scan) => scan,
+                    Err(error) => return Some(Err(error)),
+                };
+                PipelineSource::RegexFiles {
                     paths: Arc::new(paths.clone()),
                     scan,
-                },
+                }
+            } else {
+                return None;
             }
         }
         _ => return None,
@@ -256,7 +417,6 @@ fn extract_pipeline(
     registry: &Arc<FunctionRegistry>,
     required_fields: &[usize],
     options: BatchOptions<'_>,
-    allow_gzip: bool,
     allow_multi_files: bool,
     allow_star: bool,
 ) -> Option<CreateStreamResult<(PipelineSource, Vec<WorkerOp>)>> {
@@ -373,7 +533,6 @@ fn extract_pipeline(
                             join_build: JoinBuild::RightOnly,
                             ..options
                         },
-                        allow_gzip,
                         allow_multi_files,
                         allow_star,
                     );
@@ -389,7 +548,6 @@ fn extract_pipeline(
             required_fields,
             options,
             fixed_scan,
-            allow_gzip,
             allow_multi_files,
         )? {
             Ok(leaf) => leaf,
@@ -558,8 +716,7 @@ pub(crate) fn try_build_parallel_streaming(
     if row_limit.is_some() && has_computed_projection(node, options.scoped_projections) {
         return None;
     }
-    let (source, ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, false, true)?
-    {
+    let (source, ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, true)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -591,11 +748,10 @@ pub(crate) fn try_build_parallel_tagged(
     required_fields: &[usize],
     options: BatchOptions<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-    let (source, mut ops) =
-        match extract_pipeline(node, variables, registry, required_fields, options, false, false, false)? {
-            Ok(pair) => pair,
-            Err(err) => return Some(Err(err)),
-        };
+    let (source, mut ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, false)? {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
+    };
     ops.push(WorkerOp::JoinKeyTag { table, key_fields });
     let stream = MorselStreamingStream::new(
         source,
@@ -638,48 +794,22 @@ pub(crate) fn try_build_parallel_aggregation(
     if Node::is_time_bucket_groupby(keys, source_node, variables) {
         return None;
     }
-    let (source, ops) = match extract_pipeline(
-        source_node,
-        variables,
-        registry,
-        required_fields,
-        options,
-        true,
-        true,
-        false,
-    )? {
+    let (source, ops) = match extract_pipeline(source_node, variables, registry, required_fields, options, true, false)?
+    {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    let stream: Box<dyn BatchStream> = match source {
-        PipelineSource::GzipJson { path, projection } => {
-            let gzip_ops = ops;
-            Box::new(
-                crate::execution::json_gzip::GzipAggregateStream::new(
-                    path,
-                    options.threads - 1,
-                    projection,
-                    keys.to_vec(),
-                    aggregates.to_vec(),
-                    variables.clone(),
-                    registry.clone(),
-                    options.memory.clone(),
-                )
-                .map_workers(move |child| wrap_chain(child, &gzip_ops)),
-            )
-        }
-        other => Box::new(MorselAggregateStream::new(
-            other,
-            ops,
-            keys.to_vec(),
-            aggregates.to_vec(),
-            variables.clone(),
-            registry.clone(),
-            options.memory.clone(),
-            options.threads,
-            top_n_prune,
-        )),
-    };
+    let stream: Box<dyn BatchStream> = Box::new(MorselAggregateStream::new(
+        source,
+        ops,
+        keys.to_vec(),
+        aggregates.to_vec(),
+        variables.clone(),
+        registry.clone(),
+        options.memory.clone(),
+        options.threads,
+        top_n_prune,
+    ));
     Some(Ok(stream))
 }
 
@@ -695,16 +825,8 @@ pub(crate) fn try_build_parallel_distinct(
     if options.threads <= 1 {
         return None;
     }
-    let (source, ops) = match extract_pipeline(
-        source_node,
-        variables,
-        registry,
-        required_fields,
-        options,
-        true,
-        true,
-        false,
-    )? {
+    let (source, ops) = match extract_pipeline(source_node, variables, registry, required_fields, options, true, false)?
+    {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -718,35 +840,17 @@ pub(crate) fn try_build_parallel_distinct(
         .iter()
         .map(|name| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
         .collect();
-    let stream: Box<dyn BatchStream> = match source {
-        PipelineSource::GzipJson { path, projection } => {
-            let gzip_ops = ops;
-            Box::new(
-                crate::execution::json_gzip::GzipAggregateStream::new(
-                    path,
-                    options.threads - 1,
-                    projection,
-                    keys,
-                    Vec::new(),
-                    variables.clone(),
-                    registry.clone(),
-                    options.memory.clone(),
-                )
-                .map_workers(move |child| wrap_chain(child, &gzip_ops)),
-            )
-        }
-        other => Box::new(MorselAggregateStream::new(
-            other,
-            ops,
-            keys,
-            Vec::new(),
-            variables.clone(),
-            registry.clone(),
-            options.memory.clone(),
-            options.threads,
-            None,
-        )),
-    };
+    let stream: Box<dyn BatchStream> = Box::new(MorselAggregateStream::new(
+        source,
+        ops,
+        keys,
+        Vec::new(),
+        variables.clone(),
+        registry.clone(),
+        options.memory.clone(),
+        options.threads,
+        None,
+    ));
     Some(Ok(stream))
 }
 
@@ -786,19 +890,11 @@ pub(crate) fn try_build_parallel_top_n(
             )
         }
         source => {
-            let (pipeline_source, mut ops) = match extract_pipeline(
-                source,
-                variables,
-                registry,
-                required_fields,
-                options,
-                false,
-                true,
-                false,
-            )? {
-                Ok(pair) => pair,
-                Err(err) => return Some(Err(err)),
-            };
+            let (pipeline_source, mut ops) =
+                match extract_pipeline(source, variables, registry, required_fields, options, true, false)? {
+                    Ok(pair) => pair,
+                    Err(err) => return Some(Err(err)),
+                };
             ops.push(WorkerOp::TopN {
                 sort_columns: sort_columns.to_vec(),
                 orderings: orderings.to_vec(),

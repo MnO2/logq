@@ -313,7 +313,12 @@ impl BatchStream for BatchGroupByOperator {
         }
         self.consumed = true;
         let spill_cfg = Some(choose_hash_partitions(self.memory.limit()));
-        let consumed = match self.consume_state_with_spill(spill_cfg, None) {
+        let soft_flush = self
+            .memory
+            .limit()
+            .filter(|&b| b >= MIN_HASH_SPILL_BUDGET)
+            .map(|b| (b / 3).max(16 * 1024));
+        let consumed = match self.consume_state_with_spill(spill_cfg, soft_flush) {
             Ok(res) => res,
             Err(error) => {
                 self.child.close();

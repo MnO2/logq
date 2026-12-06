@@ -1,0 +1,647 @@
+//! Unified parallel chunked stream source for sequential/compressed files (`.gz`, `.zst`)
+//! and quote-aware single-file CSV/TSV inputs.
+//!
+//! One background framer thread decompresses/reads the file once, slices record-aligned
+//! byte chunks (newline-delimited for JSONL/fixed/regex, quote-aware RFC 4180 record-aligned
+//! for CSV/TSV), and feeds them through a bounded channel to parallel worker threads.
+//! Consumers preserve exact chunk order, first-failing-row error precedence, demand-driven
+//! cancellation, and `--max-memory` accounting across streaming, aggregation, distinct, and
+//! top-N pipelines.
+
+use crate::common::types::Variables;
+use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
+use crate::execution::batch_scan::{BatchScanOperator, FixedScanMode};
+use crate::execution::csv_batch_scan::{CsvBatchScanOperator, read_csv_header};
+use crate::execution::field_analysis::JsonProjection;
+use crate::execution::json_batch_scan::JsonBatchScanOperator;
+use crate::execution::log_schema::LogSchema;
+use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::regex_batch_scan::RegexScan;
+use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamResult};
+use crate::functions::FunctionRegistry;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+/// Minimum memory budget required to enable parallel chunked streaming; tighter budgets
+/// fall back to single-thread streaming so the entire budget remains available to stateful
+/// operators and external spill buffers.
+pub(crate) const MIN_CHUNKED_STREAM_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Plain (uncompressed) CSV/TSV files at least this large use the quote-aware parallel
+/// chunked stream source. Overrideable in tests via `LOGQ_CHUNKED_STREAM_MIN_BYTES`.
+pub(crate) const DEFAULT_CSV_PARALLEL_THRESHOLD: u64 = 2 * 1024 * 1024;
+
+/// Target chunk size for streaming pipelines (balances work-stealing, L2 residency, and
+/// fast LIMIT cancellation).
+pub(crate) const CHUNKED_STREAMING_BYTES: usize = 256 * 1024;
+
+/// Target chunk size for full-scan aggregation / distinct / top-N pipelines (reduces
+/// per-chunk merge overhead while keeping bounded queues compact).
+pub(crate) const CHUNKED_AGGREGATE_BYTES: usize = 512 * 1024;
+
+pub(crate) fn csv_parallel_threshold() -> u64 {
+    std::env::var("LOGQ_CHUNKED_STREAM_MIN_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CSV_PARALLEL_THRESHOLD)
+}
+
+/// Format-specific scanner configuration for a [`ChunkedStreamSource`].
+#[derive(Clone)]
+pub(crate) enum ChunkFormat {
+    Json {
+        projection: JsonProjection,
+    },
+    Delimited {
+        delimiter: u8,
+        projection: JsonProjection,
+    },
+    Regex {
+        scan: RegexScan,
+    },
+    Fixed {
+        schema: LogSchema,
+        projected_fields: Vec<usize>,
+        filter_fields: Vec<usize>,
+        pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+        mode: FixedScanMode,
+    },
+}
+
+impl ChunkFormat {
+    pub(crate) fn schema(&self) -> BatchSchema {
+        match self {
+            ChunkFormat::Json { projection } | ChunkFormat::Delimited { projection, .. } => BatchSchema {
+                types: vec![ColumnType::Mixed; projection.column_names().len()],
+                names: projection.column_names(),
+            },
+            ChunkFormat::Regex { scan } => scan.schema(),
+            ChunkFormat::Fixed {
+                schema,
+                projected_fields,
+                ..
+            } => BatchSchema {
+                names: projected_fields
+                    .iter()
+                    .map(|&index| schema.field_name(index).to_string())
+                    .collect(),
+                types: projected_fields
+                    .iter()
+                    .map(|&index| crate::execution::batch_scan::datatype_to_column_type(&schema.field_type(index)))
+                    .collect(),
+            },
+        }
+    }
+
+    fn open_error(&self) -> StreamError {
+        match self {
+            ChunkFormat::Regex { .. } => StreamError::Get(CreateStreamError::Reader),
+            _ => StreamError::Get(CreateStreamError::Io),
+        }
+    }
+
+    pub(crate) fn open_chunk(&self, chunk: StreamChunk, cancelled: Arc<AtomicBool>) -> Box<dyn BatchStream> {
+        let csv_headers = chunk.csv_headers;
+        let reader = ChunkReader {
+            cursor: io::Cursor::new(chunk.data),
+            _reservation: chunk.reservation,
+            cancelled,
+            terminal_read_error: chunk.terminal_read_error,
+        };
+        match self {
+            ChunkFormat::Json { projection } => Box::new(JsonBatchScanOperator::new_projected(
+                Box::new(reader),
+                projection.clone(),
+            )),
+            ChunkFormat::Delimited { delimiter, projection } => {
+                let headers = csv_headers.expect("delimited chunk carries parsed header row");
+                Box::new(CsvBatchScanOperator::new_projected_with_headers(
+                    Box::new(reader),
+                    *delimiter,
+                    headers,
+                    projection.clone(),
+                ))
+            }
+            ChunkFormat::Regex { scan } => Box::new(scan.open(Box::new(reader))),
+            ChunkFormat::Fixed {
+                schema,
+                projected_fields,
+                filter_fields,
+                pushed_predicate,
+                mode,
+            } => Box::new(
+                BatchScanOperator::new(
+                    Box::new(reader),
+                    schema.clone(),
+                    projected_fields.clone(),
+                    filter_fields.clone(),
+                    pushed_predicate.clone(),
+                )
+                .with_mode(*mode),
+            ),
+        }
+    }
+}
+
+/// Parallelizable stream-framed source over one file (`.gz`, `.zst`, or plain CSV/TSV).
+#[derive(Clone)]
+pub(crate) struct ChunkedStreamSource {
+    pub(crate) path: PathBuf,
+    pub(crate) format: ChunkFormat,
+}
+
+impl ChunkedStreamSource {
+    pub(crate) fn schema(&self) -> BatchSchema {
+        self.format.schema()
+    }
+}
+
+/// One record-aligned byte chunk produced by the background framer thread.
+pub(crate) struct StreamChunk {
+    pub(crate) data: Vec<u8>,
+    pub(crate) reservation: MemoryReservation,
+    /// When true, an underlying I/O or decompression error occurred immediately after `data`;
+    /// the scanner processes every valid record in `data` first, then raises `StreamError::Reader`.
+    pub(crate) terminal_read_error: bool,
+    pub(crate) csv_headers: Option<Arc<Vec<String>>>,
+}
+
+/// Shared worker receiver handle returned by [`spawn_chunked_feeder`].
+pub(crate) type ChunkReceiver = Arc<Mutex<mpsc::Receiver<(usize, StreamResult<StreamChunk>)>>>;
+
+struct ChunkReader {
+    cursor: io::Cursor<Vec<u8>>,
+    _reservation: MemoryReservation,
+    cancelled: Arc<AtomicBool>,
+    terminal_read_error: bool,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(0);
+        }
+        let n = self.cursor.read(output)?;
+        if n == 0 && self.terminal_read_error {
+            return Err(io::Error::other("stream read error"));
+        }
+        Ok(n)
+    }
+}
+
+impl BufRead for ChunkReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(&[]);
+        }
+        let buf = self.cursor.fill_buf()?;
+        if buf.is_empty() && self.terminal_read_error {
+            return Err(io::Error::other("stream read error"));
+        }
+        Ok(buf)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.cursor.consume(amount);
+    }
+}
+
+/// Choose target chunk byte size and channel depth based on mode and `--max-memory`.
+pub(crate) fn chunk_params(base_bytes: usize, workers: usize, memory: &MemoryTracker) -> (usize, usize) {
+    match memory.limit() {
+        None => (base_bytes, (workers.saturating_mul(2)).max(2)),
+        Some(budget) => {
+            let depth = workers.max(1);
+            let target = (budget / (depth.saturating_mul(8)).max(8)).clamp(32 * 1024, 256 * 1024);
+            (target, depth)
+        }
+    }
+}
+
+/// Read complete `\n`-terminated lines into a chunk of at least `target_bytes`.
+fn read_line_chunk(
+    reader: &mut dyn BufRead,
+    target_bytes: usize,
+    memory: &MemoryTracker,
+    cancelled: &AtomicBool,
+) -> StreamResult<Option<(Vec<u8>, MemoryReservation, bool)>> {
+    let mut data = Vec::new();
+    let mut reservation = MemoryReservation::new(memory.clone());
+
+    loop {
+        if cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(None);
+        }
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(Some((data, reservation, true))),
+        };
+        if buf.is_empty() {
+            return Ok((!data.is_empty()).then_some((data, reservation, false)));
+        }
+
+        let (take, finished) = if data.len() >= target_bytes {
+            match memchr::memchr(b'\n', buf) {
+                Some(pos) => (pos + 1, true),
+                None => (buf.len(), false),
+            }
+        } else if data.len().saturating_add(buf.len()) >= target_bytes {
+            let search_from = target_bytes - data.len();
+            match memchr::memchr(b'\n', &buf[search_from..]) {
+                Some(rel) => (search_from + rel + 1, true),
+                None => (buf.len(), false),
+            }
+        } else {
+            (buf.len(), false)
+        };
+
+        if data.is_empty() && !finished {
+            data.reserve(target_bytes.min(64 * 1024));
+        }
+        let next_len = data.len().saturating_add(take);
+        if reservation.is_enabled() {
+            reservation.resize(next_len)?;
+        }
+        data.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+
+        if finished {
+            return Ok(Some((data, reservation, false)));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuoteState {
+    Unquoted { field_start: bool },
+    InQuotes,
+    AfterClosingQuote,
+}
+
+/// Read quote-aware RFC 4180 CSV/TSV records into a chunk of at least `target_bytes`.
+/// Never splits inside a quoted multiline field, while keeping malformed bare quotes inside
+/// unquoted fields isolated to their own record.
+fn read_csv_chunk(
+    reader: &mut dyn BufRead,
+    delimiter: u8,
+    target_bytes: usize,
+    memory: &MemoryTracker,
+    cancelled: &AtomicBool,
+) -> StreamResult<Option<(Vec<u8>, MemoryReservation, bool)>> {
+    let mut data = Vec::new();
+    let mut reservation = MemoryReservation::new(memory.clone());
+    let mut state = QuoteState::Unquoted { field_start: true };
+
+    loop {
+        if cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(None);
+        }
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(Some((data, reservation, true))),
+        };
+        if buf.is_empty() {
+            return Ok((!data.is_empty()).then_some((data, reservation, false)));
+        }
+
+        let mut cursor = 0usize;
+        let mut finished = false;
+        while cursor < buf.len() {
+            match state {
+                QuoteState::Unquoted { field_start } => match memchr::memchr2(b'"', b'\n', &buf[cursor..]) {
+                    None => {
+                        let last = buf[buf.len() - 1];
+                        state = QuoteState::Unquoted {
+                            field_start: last == delimiter,
+                        };
+                        cursor = buf.len();
+                    }
+                    Some(rel) => {
+                        let pos = cursor + rel;
+                        if buf[pos] == b'\n' {
+                            cursor = pos + 1;
+                            state = QuoteState::Unquoted { field_start: true };
+                            if data.len().saturating_add(cursor) >= target_bytes {
+                                finished = true;
+                                break;
+                            }
+                        } else {
+                            let is_field_start = if rel == 0 {
+                                field_start
+                            } else {
+                                buf[pos - 1] == delimiter
+                            };
+                            cursor = pos + 1;
+                            state = if is_field_start {
+                                QuoteState::InQuotes
+                            } else {
+                                QuoteState::Unquoted { field_start: false }
+                            };
+                        }
+                    }
+                },
+                QuoteState::InQuotes => match memchr::memchr(b'"', &buf[cursor..]) {
+                    None => {
+                        cursor = buf.len();
+                    }
+                    Some(rel) => {
+                        cursor = cursor + rel + 1;
+                        state = QuoteState::AfterClosingQuote;
+                    }
+                },
+                QuoteState::AfterClosingQuote => {
+                    let b = buf[cursor];
+                    cursor += 1;
+                    if b == b'"' {
+                        state = QuoteState::InQuotes;
+                    } else if b == delimiter {
+                        state = QuoteState::Unquoted { field_start: true };
+                    } else if b == b'\n' {
+                        state = QuoteState::Unquoted { field_start: true };
+                        if data.len().saturating_add(cursor) >= target_bytes {
+                            finished = true;
+                            break;
+                        }
+                    } else {
+                        state = QuoteState::Unquoted { field_start: false };
+                    }
+                }
+            }
+        }
+
+        if data.is_empty() && !finished {
+            data.reserve(target_bytes.min(64 * 1024));
+        }
+        let next_len = data.len().saturating_add(cursor);
+        if reservation.is_enabled() {
+            reservation.resize(next_len)?;
+        }
+        data.extend_from_slice(&buf[..cursor]);
+        reader.consume(cursor);
+
+        if finished {
+            return Ok(Some((data, reservation, false)));
+        }
+    }
+}
+
+struct EofGuard {
+    produced: usize,
+    on_eof: Option<Box<dyn FnOnce(usize) + Send>>,
+}
+
+impl EofGuard {
+    fn finish(&mut self) {
+        if let Some(f) = self.on_eof.take() {
+            f(self.produced);
+        }
+    }
+}
+
+impl Drop for EofGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Spawn the background framer thread for `source`.
+///
+/// `on_eof` is invoked with the exact number of chunks sent BEFORE the channel sender is
+/// dropped, so consumers and workers never observe channel closure prior to `total_morsels`
+/// being finalized.
+pub(crate) fn spawn_chunked_feeder(
+    source: ChunkedStreamSource,
+    target_chunk_bytes: usize,
+    channel_capacity: usize,
+    memory: MemoryTracker,
+    cancelled: Arc<AtomicBool>,
+    on_eof: Box<dyn FnOnce(usize) + Send>,
+) -> StreamResult<(ChunkReceiver, JoinHandle<()>)> {
+    let (tx, rx) = mpsc::sync_channel::<(usize, StreamResult<StreamChunk>)>(channel_capacity.max(1));
+    let handle = std::thread::Builder::new()
+        .name("logq-stream-frame".to_string())
+        .spawn(move || {
+            let mut guard = EofGuard {
+                produced: 0,
+                on_eof: Some(on_eof),
+            };
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let raw = match crate::execution::datasource::open_path(&source.path) {
+                    Ok(reader) => reader,
+                    Err(_) => {
+                        if tx.send((0, Err(source.format.open_error()))).is_ok() {
+                            guard.produced = 1;
+                        }
+                        return;
+                    }
+                };
+                let mut reader = BufReader::with_capacity(64 * 1024, raw);
+
+                let (csv_delim, csv_headers) = match &source.format {
+                    ChunkFormat::Delimited { delimiter, .. } => match read_csv_header(&mut reader, *delimiter) {
+                        Ok(Some(headers)) => (Some(*delimiter), Some(Arc::new(headers))),
+                        Ok(None) => return, // empty or BOM-only file -> 0 chunks
+                        Err(_) => {
+                            if tx.send((0, Err(StreamError::Reader))).is_ok() {
+                                guard.produced = 1;
+                            }
+                            return;
+                        }
+                    },
+                    _ => (None, None),
+                };
+
+                loop {
+                    if cancelled.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    let next = match csv_delim {
+                        Some(delim) => read_csv_chunk(&mut reader, delim, target_chunk_bytes, &memory, &cancelled),
+                        None => read_line_chunk(&mut reader, target_chunk_bytes, &memory, &cancelled),
+                    };
+                    match next {
+                        Ok(Some((data, reservation, terminal_read_error))) => {
+                            let id = guard.produced;
+                            let chunk = StreamChunk {
+                                data,
+                                reservation,
+                                terminal_read_error,
+                                csv_headers: csv_headers.clone(),
+                            };
+                            if tx.send((id, Ok(chunk))).is_err() {
+                                break;
+                            }
+                            guard.produced += 1;
+                            if terminal_read_error {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let id = guard.produced;
+                            if tx.send((id, Err(err))).is_ok() {
+                                guard.produced += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }));
+            if run_result.is_err() {
+                let id = guard.produced;
+                if tx
+                    .send((id, Err(StreamError::General("stream framer panicked".into()))))
+                    .is_ok()
+                {
+                    guard.produced += 1;
+                }
+            }
+            // Finalize `total_morsels` BEFORE dropping `tx`, eliminating any race where
+            // workers observe channel closure and exit before EOF count is visible.
+            guard.finish();
+            drop(tx);
+        })
+        .map_err(|error| StreamError::General(format!("could not start stream framer: {error}")))?;
+
+    Ok((Arc::new(Mutex::new(rx)), handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::batch::BatchToRowAdapter;
+    use crate::execution::csv_batch_scan::CsvRowReader;
+
+    struct TrickleReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl Read for TrickleReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(fail_at) = self.fail_at {
+                if self.pos >= fail_at {
+                    return Err(io::Error::other("injected read error"));
+                }
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let limit = self.fail_at.map_or(self.data.len(), |f| f.min(self.data.len()));
+            let take = buf.len().min(self.step).min(limit - self.pos);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn csv_chunk_framer_preserves_records_across_arbitrary_buffers_and_chunk_sizes() {
+        let body = "\
+1,\"line1\nline2\",\"a\"\"b\nc\",10\r\n\
+2,plain,\"\",\"\"\"\"\n\
+3,\"multi\r\ncrlf\",42,true\r\n\
+4,no_trailing_newline,99,false";
+        let full = format!("id,a,b,c\n{body}");
+
+        let mut oracle_reader = CsvRowReader::new(b',', None);
+        let mut oracle_buf = BufReader::new(full.as_bytes());
+        let mut oracle_rows = Vec::new();
+        while let Some(rec) = oracle_reader.read_record(&mut oracle_buf).unwrap() {
+            oracle_rows.push(rec);
+        }
+        assert_eq!(oracle_rows.len(), 4);
+
+        let memory = MemoryTracker::new(None);
+        let cancelled = AtomicBool::new(false);
+        let proj = JsonProjection::from_roots(vec!["id".into(), "a".into(), "b".into(), "c".into()]);
+
+        for step in [1, 2, 3, 7, 19, 128] {
+            for target in [1, 4, 16, 32, 1024] {
+                let mut rdr = BufReader::with_capacity(
+                    step,
+                    TrickleReader {
+                        data: full.as_bytes(),
+                        pos: 0,
+                        step,
+                        fail_at: None,
+                    },
+                );
+                let headers = Arc::new(read_csv_header(&mut rdr, b',').unwrap().unwrap());
+                let mut decoded = Vec::new();
+                while let Some((chunk_bytes, res, terminal)) =
+                    read_csv_chunk(&mut rdr, b',', target, &memory, &cancelled).unwrap()
+                {
+                    assert!(!terminal);
+                    let mut scan = CsvBatchScanOperator::new_projected_with_headers(
+                        Box::new(ChunkReader {
+                            cursor: io::Cursor::new(chunk_bytes),
+                            _reservation: res,
+                            cancelled: Arc::new(AtomicBool::new(false)),
+                            terminal_read_error: false,
+                        }),
+                        b',',
+                        headers.clone(),
+                        proj.clone(),
+                    );
+                    while let Some(batch) = scan.next_batch().unwrap() {
+                        for row in 0..batch.len {
+                            let vals: Vec<_> = (0..4)
+                                .map(|col| BatchToRowAdapter::extract_value(&batch.columns[col], row))
+                                .collect();
+                            decoded.push(vals);
+                        }
+                    }
+                }
+                assert_eq!(decoded.len(), oracle_rows.len(), "step={step}, target={target}");
+                for (row_idx, vals) in decoded.iter().enumerate() {
+                    for (col_idx, name) in ["id", "a", "b", "c"].iter().enumerate() {
+                        assert_eq!(
+                            &vals[col_idx],
+                            oracle_rows[row_idx].get_field_value(name).unwrap(),
+                            "step={step}, target={target}, row={row_idx}, col={name}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_and_csv_framers_preserve_valid_prefix_before_io_error() {
+        let data = b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
+        let memory = MemoryTracker::new(None);
+        let cancelled = AtomicBool::new(false);
+        // Inject error mid-line 3: lines 1 and 2 must be decoded before error fires.
+        let mut rdr = BufReader::with_capacity(
+            4,
+            TrickleReader {
+                data,
+                pos: 0,
+                step: 4,
+                fail_at: Some(20),
+            },
+        );
+        let (chunk_bytes, res, terminal) = read_line_chunk(&mut rdr, 1024, &memory, &cancelled).unwrap().unwrap();
+        assert!(terminal);
+        let mut scan = JsonBatchScanOperator::new_projected(
+            Box::new(ChunkReader {
+                cursor: io::Cursor::new(chunk_bytes),
+                _reservation: res,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                terminal_read_error: true,
+            }),
+            JsonProjection::from_roots(vec!["a".into()]),
+        );
+        let batch = scan.next_batch().unwrap().unwrap();
+        assert_eq!(batch.len, 2);
+        assert!(scan.next_batch().is_err());
+    }
+}

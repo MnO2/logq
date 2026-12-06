@@ -54,6 +54,7 @@ pub(crate) struct GzipAggregateStream {
 }
 
 impl GzipAggregateStream {
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         path: PathBuf,
@@ -115,6 +116,7 @@ impl GzipAggregateStream {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn map_workers<F>(mut self, wrapper: F) -> Self
     where
         F: Fn(Box<dyn BatchStream>) -> Box<dyn BatchStream> + Send + Sync + 'static,

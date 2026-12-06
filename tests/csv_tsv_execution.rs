@@ -392,3 +392,279 @@ fn high_cardinality_csv_spills_under_tight_max_memory() {
     assert_eq!(spilled_1t, expected);
     assert_eq!(spilled_4t, expected);
 }
+
+fn run_query_with_env(query: &str, tables: &[&str], extra_args: &[&str], envs: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+    cmd.args(["query", query, "--output", "ndjson"]);
+    for table in tables {
+        cmd.args(["--table", table]);
+    }
+    cmd.args(extra_args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "query failed: {query}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn chunked_stream_parallel_parity_across_zstd_gzip_csv_tsv_jsonl_alb_and_combined() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Generate > 700 KiB uncompressed records so 256 KiB / 512 KiB chunks split across multiple workers.
+    let mut jsonl_buf = String::with_capacity(900_000);
+    let mut csv_buf = String::with_capacity(900_000);
+    let mut tsv_buf = String::with_capacity(900_000);
+    csv_buf.push_str("id,region,score,note\n");
+    tsv_buf.push_str("id\tregion\tscore\tnote\n");
+    let regions = ["us-east", "eu-west", "ap-south", "sa-east", "ca-central"];
+    for i in 0..10_000u64 {
+        let region = regions[(i as usize) % regions.len()];
+        let score = ((i * 37) % 1000) as i64 - 200;
+        jsonl_buf.push_str(&format!(
+            "{{\"id\":{i},\"region\":\"{region}\",\"score\":{score},\"payload\":\"padding_text_for_chunking_{i:05}\"}}\n"
+        ));
+        if i % 10 == 0 {
+            // Multiline quoted CSV field + escaped quotes to stress quote-aware chunk boundaries!
+            csv_buf.push_str(&format!(
+                "{i},{region},{score},\"lineA_{i:05}\nlineB \"\"quoted\"\" payload_padding_text\"\n"
+            ));
+        } else {
+            csv_buf.push_str(&format!("{i},{region},{score},plain_padding_text_{i:05}\n"));
+        }
+        tsv_buf.push_str(&format!("{i}\t{region}\t{score}\tplain_padding_text_{i:05}\n"));
+    }
+
+    let jsonl_zst = dir.path().join("events.jsonl.zst");
+    let jsonl_gz = dir.path().join("events.jsonl.gz");
+    let csv_plain = dir.path().join("events.csv");
+    let csv_zst = dir.path().join("events.csv.zst");
+    let tsv_gz = dir.path().join("events.tsv.gz");
+    let dim_gz = dir.path().join("dim.csv.gz");
+
+    write_zstd(&jsonl_zst, jsonl_buf.as_bytes());
+    write_gzip(&jsonl_gz, jsonl_buf.as_bytes());
+    std::fs::write(&csv_plain, csv_buf.as_bytes()).unwrap();
+    write_zstd(&csv_zst, csv_buf.as_bytes());
+    write_gzip(&tsv_gz, tsv_buf.as_bytes());
+    write_gzip(&dim_gz, b"region,tier\nus-east,gold\neu-west,silver\nap-south,bronze\n");
+
+    // 1. JSONL .zst and .gz across streaming, star_plan, Top-N, GROUP BY + Top-N, DISTINCT, and HashJoin.
+    let json_queries = [
+        "SELECT id, score + 1 AS s FROM it WHERE score > 750",
+        "SELECT * FROM it WHERE score > 760 ORDER BY id DESC LIMIT 10",
+        "SELECT id, region, score FROM it WHERE score > 500 ORDER BY score DESC, id ASC LIMIT 12",
+        "SELECT region, COUNT(*) AS c, SUM(score) AS total FROM it GROUP BY region ORDER BY total DESC LIMIT 3",
+        "SELECT DISTINCT region FROM it",
+    ];
+    for query in json_queries {
+        let zst_spec = format!("it:jsonl={}", jsonl_zst.display());
+        let gz_spec = format!("it:jsonl={}", jsonl_gz.display());
+        let expected = run_query(query, &[&zst_spec], &["--threads", "1"]);
+        for threads in ["2", "4", "8"] {
+            assert_eq!(
+                run_query(query, &[&zst_spec], &["--threads", threads]),
+                expected,
+                "jsonl.zst threads={threads} mismatch on `{query}`"
+            );
+            assert_eq!(
+                run_query(query, &[&gz_spec], &["--threads", threads]),
+                expected,
+                "jsonl.gz threads={threads} mismatch on `{query}`"
+            );
+        }
+    }
+
+    // Compressed HashJoin (.jsonl.zst probed against .csv.gz).
+    let join_q = "SELECT d.tier AS tier, COUNT(*) AS c, SUM(e.score) AS total \
+                  FROM events AS e JOIN dim AS d ON e.region = d.region \
+                  WHERE e.score > 400 GROUP BY d.tier ORDER BY d.tier ASC";
+    let join_tables = [
+        format!("events:jsonl={}", jsonl_zst.display()),
+        format!("dim:csv={}", dim_gz.display()),
+    ];
+    let join_refs: Vec<&str> = join_tables.iter().map(String::as_str).collect();
+    let join_1t = run_query(join_q, &join_refs, &["--threads", "1"]);
+    assert_eq!(run_query(join_q, &join_refs, &["--threads", "4"]), join_1t);
+
+    // 2. Plain CSV (forced chunked via env), .csv.zst, and .tsv.gz with multiline quotes!
+    let csv_queries = [
+        "SELECT id, score, note FROM it WHERE id <= 25 OR id >= 9950",
+        "SELECT id, score FROM it ORDER BY score DESC, id ASC LIMIT 10",
+        "SELECT region, COUNT(*) AS c, SUM(score) AS total FROM it GROUP BY region ORDER BY region ASC",
+        "SELECT DISTINCT region FROM it",
+    ];
+    for query in csv_queries {
+        let plain_spec = format!("it:csv={}", csv_plain.display());
+        let zst_spec = format!("it:csv={}", csv_zst.display());
+        let tsv_spec = format!("it:tsv={}", tsv_gz.display());
+        let expected_csv = run_query(query, &[&plain_spec], &["--threads", "1"]);
+        for threads in ["2", "4"] {
+            assert_eq!(
+                run_query_with_env(
+                    query,
+                    &[&plain_spec],
+                    &["--threads", threads],
+                    &[("LOGQ_CHUNKED_STREAM_MIN_BYTES", "1")],
+                ),
+                expected_csv,
+                "plain chunked csv threads={threads} mismatch on `{query}`"
+            );
+            assert_eq!(
+                run_query(query, &[&zst_spec], &["--threads", threads]),
+                expected_csv,
+                "csv.zst threads={threads} mismatch on `{query}`"
+            );
+        }
+        if !query.contains("note") {
+            let expected_tsv = run_query(query, &[&tsv_spec], &["--threads", "1"]);
+            assert_eq!(
+                run_query(query, &[&tsv_spec], &["--threads", "4"]),
+                expected_tsv,
+                "tsv.gz threads=4 mismatch on `{query}`"
+            );
+        }
+    }
+
+    // 3. Fixed-format (.alb.zst) with pushed filter + GROUP BY, and regex (.combined.zst).
+    let alb_sample = include_str!("../data/AWSALB.log");
+    let alb_big = alb_sample.repeat(200);
+    let alb_zst = dir.path().join("alb.log.zst");
+    write_zstd(&alb_zst, alb_big.as_bytes());
+    let alb_spec = format!("it:alb={}", alb_zst.display());
+    for q in [
+        "SELECT elb_status_code, COUNT(*) AS c, SUM(sent_bytes) AS b FROM it WHERE sent_bytes > 0 GROUP BY elb_status_code ORDER BY elb_status_code ASC",
+        "SELECT elb_status_code, sent_bytes FROM it WHERE elb_status_code = '200' ORDER BY sent_bytes DESC LIMIT 5",
+    ] {
+        let e1 = run_query(q, &[&alb_spec], &["--threads", "1"]);
+        let e4 = run_query(q, &[&alb_spec], &["--threads", "4"]);
+        assert_eq!(e4, e1, "alb.zst mismatch on `{q}`");
+    }
+
+    let mut combined_buf = String::with_capacity(400_000);
+    for i in 0..4000u64 {
+        let status = if i % 5 == 0 { 500 } else { 200 };
+        combined_buf.push_str(&format!(
+            "192.0.2.{} - - [10/Oct/2026:13:55:36 -0700] \"GET /item/{} HTTP/1.1\" {} {} \"-\" \"curl/8.0\"\n",
+            i % 250,
+            i,
+            status,
+            (i % 1024) + 100
+        ));
+    }
+    let combined_zst = dir.path().join("access.combined.zst");
+    write_zstd(&combined_zst, combined_buf.as_bytes());
+    let combined_spec = format!("it:combined={}", combined_zst.display());
+    let comb_q = "SELECT status, COUNT(*) AS c, SUM(bytes) AS total FROM it WHERE bytes >= 500 GROUP BY status ORDER BY status ASC";
+    assert_eq!(
+        run_query(comb_q, &[&combined_spec], &["--threads", "4"]),
+        run_query(comb_q, &[&combined_spec], &["--threads", "1"])
+    );
+}
+
+#[test]
+fn chunked_stream_compressed_spills_under_max_memory_at_multiple_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut csv_buf = String::with_capacity(1_000_000);
+    csv_buf.push_str("k,v\n");
+    for i in 0..24_000u64 {
+        csv_buf.push_str(&format!("group_key_{:05},{}\n", i % 12_000, (i % 17) + 1));
+    }
+    let csv_zst = dir.path().join("many.csv.zst");
+    write_zstd(&csv_zst, csv_buf.as_bytes());
+    let spec = format!("it:csv={}", csv_zst.display());
+
+    let group_q = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM it GROUP BY k ORDER BY k ASC LIMIT 10";
+    let expected_group = run_query(group_q, &[&spec], &["--threads", "1"]);
+    // 2MiB triggers ChunkedStream (>= MIN_CHUNKED_STREAM_BUDGET) AND forces external spill!
+    let spilled_group = run_query(group_q, &[&spec], &["--threads", "4", "--max-memory", "2MiB"]);
+    assert_eq!(spilled_group, expected_group);
+
+    let distinct_q = "SELECT DISTINCT k FROM it ORDER BY k DESC LIMIT 10";
+    let expected_distinct = run_query(distinct_q, &[&spec], &["--threads", "1"]);
+    let spilled_distinct = run_query(distinct_q, &[&spec], &["--threads", "4", "--max-memory", "2MiB"]);
+    assert_eq!(spilled_distinct, expected_distinct);
+}
+
+#[test]
+fn chunked_stream_empty_compressed_and_error_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_csv_zst = dir.path().join("empty.csv.zst");
+    let header_csv_gz = dir.path().join("header.csv.gz");
+    let empty_jsonl_zst = dir.path().join("empty.jsonl.zst");
+    write_zstd(&empty_csv_zst, b"");
+    write_gzip(&header_csv_gz, b"a,b\n");
+    write_zstd(&empty_jsonl_zst, b"");
+
+    for (spec, q, expected) in [
+        (format!("it:csv={}", empty_csv_zst.display()), "SELECT a FROM it", ""),
+        (
+            format!("it:csv={}", header_csv_gz.display()),
+            "SELECT COUNT(*) AS n FROM it",
+            "{\"n\":0}\n",
+        ),
+        (
+            format!("it:jsonl={}", empty_jsonl_zst.display()),
+            "SELECT a, COUNT(*) AS n FROM it GROUP BY a",
+            "",
+        ),
+    ] {
+        assert_eq!(run_query(q, &[&spec], &["--threads", "4"]), expected);
+    }
+
+    // Truncated/corrupted gzip after valid rows: an earlier runtime expression error (`a + 'bad'`)
+    // must still outrank the trailing decompression error on 4 threads.
+    let mut valid_gz = Vec::new();
+    {
+        let mut enc = GzEncoder::new(&mut valid_gz, Compression::default());
+        enc.write_all(b"{\"a\":1,\"b\":\"bad\"}\n").unwrap();
+        for i in 0..8000 {
+            writeln!(enc, "{{\"a\":{i},\"b\":1,\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}").unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    // Truncate the tail so decompression fails near the end.
+    let truncated_len = valid_gz.len() - 12;
+    let trunc_gz = dir.path().join("trunc.jsonl.gz");
+    std::fs::write(&trunc_gz, &valid_gz[..truncated_len]).unwrap();
+
+    let err_1t = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "SELECT a + b AS q FROM it",
+            "--table",
+            &format!("it:jsonl={}", trunc_gz.display()),
+            "--threads",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let err_4t = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "SELECT a + b AS q FROM it",
+            "--table",
+            &format!("it:jsonl={}", trunc_gz.display()),
+            "--threads",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(!err_1t.status.success());
+    assert!(!err_4t.status.success());
+    let stderr_1t = String::from_utf8_lossy(&err_1t.stderr);
+    let stderr_4t = String::from_utf8_lossy(&err_4t.stderr);
+    assert_eq!(
+        stderr_4t, stderr_1t,
+        "4-thread error must match 1-thread error precedence"
+    );
+    assert!(
+        !stderr_4t.contains("Reader Error"),
+        "expected expression error to outrank trailing gzip error, got: {stderr_4t}"
+    );
+}

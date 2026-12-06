@@ -431,7 +431,13 @@ impl BatchStream for BatchDistinctOperator {
                     continue;
                 };
                 let key_charge = KEY_OVERHEAD.saturating_add(self.key.len());
-                let need_spill = if hook_spill {
+                let soft_spill = can_spill_now
+                    && self
+                        .memory
+                        .tracker()
+                        .limit()
+                        .is_some_and(|b| self.memory.bytes().saturating_add(key_charge) >= b / 3);
+                let need_spill = if hook_spill || soft_spill {
                     true
                 } else if self.memory.is_enabled() {
                     match self.memory.add(key_charge) {
