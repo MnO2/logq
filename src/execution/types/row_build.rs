@@ -466,6 +466,8 @@ impl Node {
             } => {
                 let mut left_aliases = Vec::new();
                 collect_table_aliases(left, &mut left_aliases);
+                let mut right_aliases = Vec::new();
+                collect_table_aliases(right, &mut right_aliases);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -482,7 +484,7 @@ impl Node {
                 )?;
                 // Keep qualified keys so residual predicates can evaluate against
                 // the same table scopes. HashJoinStream falls back to bare fields
-                // for unaliased source records.
+                // only for unaliased source records.
                 let left_key_fields: Vec<PathExpr> = equi_keys.iter().map(|(left, _)| left.clone()).collect();
                 let right_key_fields: Vec<PathExpr> = equi_keys.iter().map(|(_, right)| right.clone()).collect();
                 // Preserve the historical 512 MiB hash-build ceiling when no
@@ -503,7 +505,8 @@ impl Node {
                     hash_memory,
                     registry,
                 )
-                .with_left_aliases(left_aliases);
+                .with_left_aliases(left_aliases)
+                .with_right_aliases(right_aliases);
                 // Build eagerly before streaming output starts, matching BatchHashJoinOperator,
                 // IntersectStream, ExceptStream and OrderBy so failing build inputs do not emit
                 // partial JSON (`[`).

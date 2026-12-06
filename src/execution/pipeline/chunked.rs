@@ -214,8 +214,13 @@ pub(crate) fn chunk_params(base_bytes: usize, workers: usize, memory: &MemoryTra
     match memory.limit() {
         None => (base_bytes, (workers.saturating_mul(2)).max(2)),
         Some(budget) => {
-            let depth = workers.max(1);
-            let target = (budget / (depth.saturating_mul(8)).max(8)).clamp(32 * 1024, 256 * 1024);
+            // Up to `depth + workers + 1` raw byte chunks can be live simultaneously
+            // (channel buffer + active workers + framer scratch). Keep their combined
+            // footprint <= ~1/8 of the shared budget so downstream stateful operators
+            // (e.g. spilling ORDER BY) never lose their headroom to background framing.
+            let depth = (workers / 2).clamp(1, 4);
+            let live_chunks = depth.saturating_add(workers.max(1)).saturating_add(1);
+            let target = (budget / live_chunks.saturating_mul(8)).clamp(32 * 1024, 128 * 1024);
             (target, depth)
         }
     }

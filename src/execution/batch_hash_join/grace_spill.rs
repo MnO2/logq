@@ -348,8 +348,26 @@ impl GraceHashJoinOperator {
         let mut absent_rows: Vec<usize> = Vec::new();
         let mut key_buf = Vec::new();
         let mut left_seq: u64 = 0;
+        let mut earliest_error: Option<(u64, StreamError)> = None;
 
-        while let Some(mut batch) = left.next_batch()? {
+        loop {
+            let mut batch = match left.next_batch() {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(StreamError::MemoryBudgetExceeded) => {
+                    left.close();
+                    return Err(StreamError::MemoryBudgetExceeded);
+                }
+                Err(err) => {
+                    // Preserve pipelined semantics (`chainedJoin_eq_materialized_of_ok` /
+                    // `graceHashJoin_eq_joinSpec`): left rows `0..left_seq` already arrived
+                    // before this upstream failure, so finish probing and draining them first.
+                    // Any residual error on `seq < left_seq` or downstream error / `LIMIT`
+                    // stop on `0..left_seq` then takes precedence over `err`.
+                    earliest_error = Some((left_seq, err));
+                    break;
+                }
+            };
             let mut seq_vec = vec![0i64; batch.len];
             for p in &mut part_rows {
                 p.clear();
@@ -424,7 +442,6 @@ impl GraceHashJoinOperator {
         };
 
         let mut runs = SpilledRuns::create(SpillHook::from_env())?;
-        let mut earliest_error: Option<(u64, StreamError)> = None;
 
         // 1. Emit absent-key unmatched LEFT JOIN lane (cannot fail residual).
         if let Some(aseg) = absent_seg {

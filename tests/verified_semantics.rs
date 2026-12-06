@@ -2303,3 +2303,172 @@ fn milestone4_in_subquery_and_exists_verified_three_valued_logic_and_batch() {
         );
     }
 }
+
+/// Finding 19 (`Join.scopedJoin_preserves_left_alias`, `Join.chainedHashJoin_eq_chainedJoinSpec`):
+/// In 3-table chained joins where an outer join leaves an alias unmatched (`a LEFT JOIN b` or
+/// `a RIGHT JOIN b`, including when the unmatched table is empty), row-mode `HashJoinStream`
+/// previously stripped the table prefix (`b.` / `a.`) in `join_value` on `Value::Missing` and
+/// read another table's colliding bare key `k`, producing bogus matches in the second join.
+#[test]
+fn three_table_outer_join_never_strips_unmatched_alias_in_row_key_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let pa = dir.path().join("a.jsonl");
+    let pb = dir.path().join("b.jsonl");
+    let pc = dir.path().join("c.jsonl");
+    let p_empty = dir.path().join("empty.jsonl");
+    std::fs::write(&pa, "{\"k\":3,\"x\":10}\n{\"k\":2,\"x\":20}\n").unwrap();
+    std::fs::write(&pb, "{\"k\":99,\"x\":1}\n").unwrap();
+    std::fs::write(&pc, "{\"k\":3,\"x\":100}\n{\"k\":2,\"x\":200}\n").unwrap();
+    std::fs::write(&p_empty, "").unwrap();
+
+    let cases: [(&str, &std::path::Path, serde_json::Value); 4] = [
+        // Unmatched `b` (`b.k` is MISSING) must NOT fall back to `a.k = 3` when joining `c` on `b.k = c.k`.
+        (
+            "select a.k as ak, b.k as bk, c.k as ck from a left join b on a.k = b.k inner join c on b.k = c.k",
+            &pb,
+            serde_json::json!([]),
+        ),
+        // Same with an empty `b` table (no `"b"` key in row record at all).
+        (
+            "select a.k as ak, b.k as bk, c.k as ck from a left join b on a.k = b.k inner join c on b.k = c.k",
+            &p_empty,
+            serde_json::json!([]),
+        ),
+        // `a LEFT JOIN b ... LEFT JOIN c ON b.k = c.k`: `c` must stay NULL-padded, never matched via `a.k`.
+        (
+            "select a.k as ak, b.k as bk, c.k as ck from a left join b on a.k = b.k left join c on b.k = c.k order by ak asc",
+            &pb,
+            serde_json::json!([{"ak": 2, "bk": null, "ck": null}, {"ak": 3, "bk": null, "ck": null}]),
+        ),
+        // `a RIGHT JOIN b` with impossible residual `a.k < b.k` leaves `a` unmatched; `INNER JOIN c ON a.k = c.k` must be empty.
+        (
+            "select distinct a.k as ak, b.k as bk, c.k as ck from a right join b on a.k = b.k and a.k < b.k inner join c on a.k = c.k limit 5",
+            &pa,
+            serde_json::json!([]),
+        ),
+    ];
+
+    for (sql, b_file, expected) in cases {
+        for (label, threads, stdin) in [("row", "1", true), ("batch", "1", false), ("parallel", "4", false)] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args(["query", "--output", "json", "--threads", threads]);
+            if stdin {
+                cmd.args(["--table", "a:jsonl=stdin"]);
+                cmd.stdin(Stdio::from(std::fs::File::open(&pa).unwrap()));
+            } else {
+                cmd.args(["--table", &format!("a:jsonl={}", pa.display())]);
+                cmd.stdin(Stdio::null());
+            }
+            cmd.args([
+                "--table",
+                &format!("b:jsonl={}", b_file.display()),
+                "--table",
+                &format!("c:jsonl={}", pc.display()),
+                sql,
+            ]);
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{label} failed for `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(actual, expected, "{label} mismatch for `{sql}`");
+        }
+    }
+}
+
+/// Finding 20 (`Join.chainedJoin_eq_materialized_of_ok`, `Join.graceHashJoin_eq_joinSpec`):
+/// When `GraceHashJoinOperator` spilled the second join in a 3-table chained join (or any join
+/// over a fallible left stream), `execute_grace` previously returned `Err(err)` immediately upon
+/// hitting an upstream `left.next_batch()` error after rows `0..left_seq` had already arrived.
+/// That dropped the earlier prefix `0..left_seq`, so an earlier downstream error (e.g., `SUM`
+/// hitting a string on row 0) or a `LIMIT` short-circuit lost to a later upstream residual error.
+/// Deferring the upstream error at `left_seq` until `0..left_seq` is probed and drained matches
+/// pipelined row/batch/parallel semantics.
+#[test]
+fn grace_hash_join_preserves_pipelined_error_precedence_and_limit_over_fallible_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let pa = dir.path().join("a.jsonl");
+    let pb = dir.path().join("b.jsonl");
+    let pc = dir.path().join("c.jsonl");
+    // Row 0 of `a` (`k=3`) survives join 1 and matches `c` (`s="not-a-number"`), so `SUM(c.s)`
+    // fails with Invalid Type on row 0. Row 1 of `a` (`k=2, x="7"`) matches `b` (`k=2`) and
+    // fails join 1's residual `a.x < b.k` with Type Mismatch.
+    std::fs::write(&pa, "{\"k\":3,\"x\":7}\n{\"k\":2,\"x\":\"7\"}\n").unwrap();
+    std::fs::write(&pb, "{\"k\":3}\n{\"k\":2}\n").unwrap();
+    std::fs::write(&pc, "{\"k\":3,\"s\":\"not-a-number\"}\n{\"k\":2,\"s\":1}\n").unwrap();
+
+    let sql_sum =
+        "select b.k, sum(c.s) as s from a left join b on a.k = b.k and a.x < b.k left join c on a.k = c.k group by b.k";
+    let sql_limit = "select a.k, c.s from a left join b on a.k = b.k and a.x < b.k left join c on a.k = c.k limit 1";
+
+    for (label, threads, stdin, spill) in [
+        ("row", "1", true, false),
+        ("batch", "1", false, false),
+        ("parallel", "4", false, false),
+        ("batch-jspill", "1", false, true),
+        ("parallel-jspill", "4", false, true),
+    ] {
+        // 1) Row 0's downstream `SUM(c.s)` Invalid Type must beat row 1's upstream residual Type Mismatch.
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args(["query", "--output", "json", "--threads", threads]);
+        if spill {
+            cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+        }
+        if stdin {
+            cmd.args(["--table", "a:jsonl=stdin"]);
+            cmd.stdin(Stdio::from(std::fs::File::open(&pa).unwrap()));
+        } else {
+            cmd.args(["--table", &format!("a:jsonl={}", pa.display())]);
+            cmd.stdin(Stdio::null());
+        }
+        cmd.args([
+            "--table",
+            &format!("b:jsonl={}", pb.display()),
+            "--table",
+            &format!("c:jsonl={}", pc.display()),
+            sql_sum,
+        ]);
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "{label} unexpectedly succeeded on `{sql_sum}`");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Invalid Type"),
+            "{label} expected Invalid Type on `{sql_sum}`, got: {stderr}"
+        );
+
+        // 2) `LIMIT 1` stops after row 0 without tripping row 1's residual Type Mismatch.
+        let mut cmd_lim = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd_lim.args(["query", "--output", "json", "--threads", threads]);
+        if spill {
+            cmd_lim.env("LOGQ_SPILL_JOIN_ROWS", "1");
+        }
+        if stdin {
+            cmd_lim.args(["--table", "a:jsonl=stdin"]);
+            cmd_lim.stdin(Stdio::from(std::fs::File::open(&pa).unwrap()));
+        } else {
+            cmd_lim.args(["--table", &format!("a:jsonl={}", pa.display())]);
+            cmd_lim.stdin(Stdio::null());
+        }
+        cmd_lim.args([
+            "--table",
+            &format!("b:jsonl={}", pb.display()),
+            "--table",
+            &format!("c:jsonl={}", pc.display()),
+            sql_limit,
+        ]);
+        let out_lim = cmd_lim.output().unwrap();
+        assert!(
+            out_lim.status.success(),
+            "{label} failed on `{sql_limit}`: {}",
+            String::from_utf8_lossy(&out_lim.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out_lim.stdout).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!([{"k": 3, "s": "not-a-number"}]),
+            "{label} mismatch on `{sql_limit}`"
+        );
+    }
+}

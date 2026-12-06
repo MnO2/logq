@@ -193,9 +193,14 @@ impl std::hash::Hash for JoinKey {
 /// integral `Float64` values so `Int64(n)` joins with `Float64(n as f64)`).
 /// NULL and Missing keys use Composite path (they won't match anything
 /// since NULL != NULL in SQL semantics).
+#[cfg(test)]
 pub(crate) fn extract_key(record: &Record, key_fields: &[ast::PathExpr]) -> JoinKey {
+    extract_key_with_aliases(record, key_fields, &[])
+}
+
+fn extract_key_with_aliases(record: &Record, key_fields: &[ast::PathExpr], known_aliases: &[String]) -> JoinKey {
     if key_fields.len() == 1 {
-        match join_value(record, &key_fields[0]) {
+        match join_value(record, &key_fields[0], known_aliases) {
             Value::String(s) => JoinKey::SingleString(s.to_string()),
             Value::Int(i) => JoinKey::SingleInt(i),
             Value::Float(f) => match crate::common::types::f64_to_exact_i64(f.into_inner()) {
@@ -205,7 +210,12 @@ pub(crate) fn extract_key(record: &Record, key_fields: &[ast::PathExpr]) -> Join
             other => JoinKey::Composite(vec![other]),
         }
     } else {
-        JoinKey::Composite(key_fields.iter().map(|field| join_value(record, field)).collect())
+        JoinKey::Composite(
+            key_fields
+                .iter()
+                .map(|field| join_value(record, field, known_aliases))
+                .collect(),
+        )
     }
 }
 
@@ -1103,6 +1113,7 @@ pub(crate) struct HashJoinStream {
     left_key_fields: Vec<ast::PathExpr>,
     right_key_fields: Vec<ast::PathExpr>,
     left_aliases: Vec<String>,
+    right_aliases: Vec<String>,
     residual: Option<Formula>,
     registry: Arc<FunctionRegistry>,
     // Iteration state
@@ -1162,6 +1173,7 @@ impl HashJoinStream {
             left_key_fields,
             right_key_fields,
             left_aliases: Vec::new(),
+            right_aliases: Vec::new(),
             residual,
             registry,
             current_left: None,
@@ -1177,6 +1189,11 @@ impl HashJoinStream {
 
     pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
         self.left_aliases = left_aliases;
+        self
+    }
+
+    pub(crate) fn with_right_aliases(mut self, right_aliases: Vec<String>) -> Self {
+        self.right_aliases = right_aliases;
         self
     }
 
@@ -1198,10 +1215,12 @@ impl HashJoinStream {
             }
 
             // Check for NULL/Missing keys — skip them (NULL != NULL in SQL)
-            let has_null_key = self
-                .right_key_fields
-                .iter()
-                .any(|field| matches!(join_value(&record, field), Value::Null | Value::Missing));
+            let has_null_key = self.right_key_fields.iter().any(|field| {
+                matches!(
+                    join_value(&record, field, &self.right_aliases),
+                    Value::Null | Value::Missing
+                )
+            });
             if has_null_key {
                 continue;
             }
@@ -1225,7 +1244,7 @@ impl HashJoinStream {
             // 80 bytes approximates LinkedHashMap/hash-index entry overhead.
             self.memory.add(record_size.saturating_add(80))?;
 
-            let key = extract_key(&record, &self.right_key_fields);
+            let key = extract_key_with_aliases(&record, &self.right_key_fields, &self.right_aliases);
             let idx = self.build_records.len() as u32;
             self.build_records.push(record);
             self.hash_table.entry(key).or_default().push(idx);
@@ -1252,24 +1271,32 @@ impl HashJoinStream {
     fn residual_variables(&self, left: &Record, right: &Record) -> Variables {
         let mut variables = left.merge(right).into_variables();
         restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
-        add_join_scopes(&mut variables, left, &self.left_key_fields);
-        add_join_scopes(&mut variables, right, &self.right_key_fields);
+        add_join_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
+        add_join_scopes(&mut variables, right, &self.right_key_fields, &self.right_aliases);
         variables
     }
 }
 
-fn join_value(record: &Record, path: &ast::PathExpr) -> Value {
+fn join_value(record: &Record, path: &ast::PathExpr, known_aliases: &[String]) -> Value {
     let value = record.get(path);
     if value == Value::Missing && path.path_segments.len() > 1 {
+        if let Some(PathSegment::AttrName(scope)) = path.path_segments.first() {
+            // A qualified table alias (`b.k`) must stay `Missing` when `b` is unmatched (`Null`),
+            // came from an empty outer-join side, or simply lacks `k` — never strip `b.` to read
+            // another table's bare `k` (`Join.scopedJoin_preserves_left_alias`).
+            if known_aliases.iter().any(|a| a == scope) || record.to_variables().contains_key(scope) {
+                return Value::Missing;
+            }
+        }
         record.get(&ast::PathExpr::new(path.path_segments[1..].to_vec()))
     } else {
         value
     }
 }
 
-/// Preserve every left-side table alias scope object when a right-side bare field (or NULL-padded
-/// unmatched record) happens to share the same name as a left table's alias (including earlier
-/// tables in multi-way joins like `s JOIN c ON s.k = c.k JOIN b ON c.y = b.y` where `b` has `"s"`).
+/// Preserve every left-side table alias scope object (or unmatched outer-join `Null` marker) when
+/// a right-side bare field (or NULL-padded unmatched record) happens to share the same name as a
+/// left table's alias (including earlier tables in multi-way joins).
 fn restore_left_scopes(
     variables: &mut Variables,
     left: &Record,
@@ -1277,7 +1304,7 @@ fn restore_left_scopes(
     left_aliases: &[String],
 ) {
     for scope in left_aliases {
-        if let Some(val @ Value::Object(_)) = left.to_variables().get(scope) {
+        if let Some(val @ (Value::Object(_) | Value::Null)) = left.to_variables().get(scope) {
             variables.insert(scope.clone(), val.clone());
         }
     }
@@ -1286,19 +1313,19 @@ fn restore_left_scopes(
             continue;
         };
         if path.path_segments.len() > 1 {
-            if let Some(val @ Value::Object(_)) = left.to_variables().get(scope) {
+            if let Some(val @ (Value::Object(_) | Value::Null)) = left.to_variables().get(scope) {
                 variables.insert(scope.clone(), val.clone());
             }
         }
     }
 }
 
-fn add_join_scopes(variables: &mut Variables, record: &Record, key_fields: &[ast::PathExpr]) {
+fn add_join_scopes(variables: &mut Variables, record: &Record, key_fields: &[ast::PathExpr], known_aliases: &[String]) {
     for path in key_fields {
         let [PathSegment::AttrName(scope), ..] = path.path_segments.as_slice() else {
             continue;
         };
-        if path.path_segments.len() > 1 && !variables.contains_key(scope) {
+        if path.path_segments.len() > 1 && !variables.contains_key(scope) && !known_aliases.iter().any(|a| a == scope) {
             variables.insert(scope.clone(), Value::Object(Box::new(record.to_variables().clone())));
         }
     }
@@ -1348,10 +1375,12 @@ impl RecordStream for HashJoinStream {
             match self.left.next()? {
                 Some(left_record) => {
                     // Check for NULL/Missing keys on probe side
-                    let has_null_key = self
-                        .left_key_fields
-                        .iter()
-                        .any(|field| matches!(join_value(&left_record, field), Value::Null | Value::Missing));
+                    let has_null_key = self.left_key_fields.iter().any(|field| {
+                        matches!(
+                            join_value(&left_record, field, &self.left_aliases),
+                            Value::Null | Value::Missing
+                        )
+                    });
 
                     if has_null_key {
                         // NULL keys never match
@@ -1363,7 +1392,7 @@ impl RecordStream for HashJoinStream {
                         continue;
                     }
 
-                    let key = extract_key(&left_record, &self.left_key_fields);
+                    let key = extract_key_with_aliases(&left_record, &self.left_key_fields, &self.left_aliases);
                     // Copy only the small index vec, not the full Records
                     self.current_match_indices = self.hash_table.get(&key).cloned().unwrap_or_else(SmallVec::new);
                     self.current_left = Some(left_record);

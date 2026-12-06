@@ -154,6 +154,7 @@ impl BatchOrderByOperator {
             if columns == 0 {
                 continue;
             }
+            let input_bytes = if track_memory { estimate_batch(&batch) } else { 0 };
             let mut pending = Some(RowStore::compact(batch));
             while let Some(batch) = pending.take() {
                 let batch = match hook.run_rows {
@@ -164,18 +165,21 @@ impl BatchOrderByOperator {
                     }
                     None => batch,
                 };
-                largest_batch = largest_batch.max(store.push(batch));
+                largest_batch = largest_batch.max(store.push(batch)).max(input_bytes);
                 // The retained columns plus the sort's entry and order words for their rows.
                 let over_budget = track_memory
                     && match self.memory.resize(store.retained_bytes()) {
                         Ok(()) => {
-                            // The input above shares the budget: a parallel scan charges the
-                            // batches its workers hold ready, a few per thread, and fails when
-                            // it cannot. Spill while that much room is left rather than fill
-                            // the budget and starve it.
+                            // The input above shares the budget: parallel workers (and a chunked
+                            // framer on compressed/CSV files) charge the chunks and batches they
+                            // hold ready, and keep running while we spill. Cap retained sort state
+                            // to at most half the budget when parallel workers are active, and
+                            // spill early whenever available headroom drops below worker demand.
                             let headroom = (limit / 2).min(largest_batch.saturating_mul(4 * self.threads));
-                            store.retained_bytes() >= headroom
-                                && tracker.available().is_some_and(|available| available < headroom)
+                            let min_run = headroom / 2;
+                            (store.retained_bytes() >= min_run
+                                && tracker.available().is_some_and(|available| available < headroom))
+                                || (self.threads > 1 && store.retained_bytes() >= limit / 2)
                         }
                         Err(StreamError::MemoryBudgetExceeded) => true,
                         Err(error) => return Err(error),
