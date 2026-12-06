@@ -111,12 +111,27 @@ impl Node {
                         None => stream,
                     }
                 };
+                // Standard input is read once (`StdinReadMoreThanOnce`), as the row reader
+                // reads it: no decompression. Fixed formats keep the row reader on stdin.
+                let open =
+                    |data_source: &DataSource| -> crate::execution::datasource::ReaderResult<Box<dyn std::io::Read>> {
+                        match data_source {
+                            DataSource::Stdin(..) => Ok(Box::new(std::io::stdin())),
+                            DataSource::File(path, ..) => crate::execution::datasource::open_path(path),
+                            DataSource::Files(..) => unreachable!("a single source"),
+                        }
+                    };
                 match data_source {
-                    DataSource::File(path, file_format, _) => {
+                    DataSource::Stdin(file_format, _)
+                        if !crate::execution::datasource::stdin_reads_in_batches(file_format) =>
+                    {
+                        None
+                    }
+                    DataSource::File(_, file_format, _) | DataSource::Stdin(file_format, _) => {
                         if file_format == "jsonl" {
                             let fields = effective_json?.clone();
                             return Some(
-                                crate::execution::datasource::open_path(path)
+                                open(data_source)
                                     .map(|reader| {
                                         let scan =
                                             crate::execution::json_batch_scan::JsonBatchScanOperator::new_projected(
@@ -131,7 +146,7 @@ impl Node {
                         if let Some(delim) = crate::execution::datasource::delimited_separator(file_format) {
                             let fields = effective_json?.clone();
                             return Some(
-                                crate::execution::datasource::open_path(path)
+                                open(data_source)
                                     .map(|reader| {
                                         let scan =
                                             crate::execution::csv_batch_scan::CsvBatchScanOperator::new_projected(
@@ -151,7 +166,7 @@ impl Node {
                             };
                             // The row reader fails a file it cannot open with `Reader Error`.
                             return Some(
-                                crate::execution::datasource::open_path(path)
+                                open(data_source)
                                     .map(|reader| {
                                         let reader = std::io::BufReader::with_capacity(64 * 1024, reader);
                                         wrap_scope(Box::new(scan.open(Box::new(reader))))
@@ -173,7 +188,7 @@ impl Node {
                                 }
                             }
                         };
-                        match crate::execution::datasource::open_path(path) {
+                        match open(data_source) {
                             Ok(file) => {
                                 let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
                                 let scan =
@@ -318,7 +333,6 @@ impl Node {
                         });
                         Some(Ok(wrap_scope(Box::new(stream))))
                     }
-                    _ => None,
                 }
             }
             Node::Filter(source, formula) => {

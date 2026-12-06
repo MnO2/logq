@@ -233,6 +233,12 @@ impl Node {
                 };
                 let format = match data_source {
                     DataSource::File(_, format, _) | DataSource::Files(_, format, _) => format,
+                    // JSONL, CSV/TSV and regex formats read stdin in batches; a fixed format's
+                    // batch scan reads some lines differently from its row reader
+                    // (`docs/verification.md`, section 7), so stdin keeps the row reader there.
+                    DataSource::Stdin(format, _) if crate::execution::datasource::stdin_reads_in_batches(format) => {
+                        format
+                    }
                     DataSource::Stdin(_, _) => {
                         return Err(BatchFallback {
                             node: "DataSource",

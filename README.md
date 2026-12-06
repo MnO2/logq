@@ -106,7 +106,7 @@ Files are read through bounded per-worker windows (`FileRangeReader`), never mem
 
 ### Thread Controls
 
-`query` and `explain` accept `--threads N`: `0` (default) uses all available CPU cores, `1` runs sequentially, and larger values cap worker parallelism. Plain files `>= 16 MiB` (`>= 2 MiB` for CSV/TSV), single compressed `.gz`/`.zst` files (via record-aligned `ChunkedStream`), and multi-file shards all run in parallel on eligible batch queries while preserving exact sequential semantics and error ordering.
+`query` and `explain` accept `--threads N`: `0` (default) uses all available CPU cores, `1` runs sequentially, and larger values cap worker parallelism. Plain files `>= 16 MiB` (`>= 2 MiB` for CSV/TSV), single compressed `.gz`/`.zst` files (via record-aligned `ChunkedStream`), multi-file shards, and standard input of JSONL, CSV/TSV, and regex formats (read once by a framer thread, parsed by the workers; `< file` redirection runs as fast as the file) all run in parallel on eligible batch queries while preserving exact sequential semantics and error ordering.
 
 ```bash
 logq query 'select count(*) from it' --table it:jsonl=data.jsonl.zst --threads 4

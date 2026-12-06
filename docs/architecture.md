@@ -209,7 +209,7 @@ qualified (`MISSING`) versus bare (`NULL`/left-fallback) semantics. Set operatio
 (`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`) also execute in the batch pipeline
 via `BatchUnionOperator`, `BatchSetFilterOperator`, and multi-schema `BatchDistinctOperator`,
 opening right-hand inputs lazily on `UNION ALL` and computing independent per-branch
-projections. Non-equi cross/outer joins, stdin, complex table bindings, bare scans
+projections. Non-equi cross/outer joins, stdin of a fixed format, complex table bindings, bare scans
 (`SELECT *` over a regex or fixed format with nothing else) and unsupported expression
 shapes retain row operators. Prefix LIMIT paths preserve
 demand-driven parsing and expression evaluation so they need not read later invalid rows.
@@ -378,7 +378,8 @@ ranges (JSONL, a fixed format, or a regex format: `FileJson`, `FileFixed`, `File
 shards of a JSONL, CSV/TSV, or regex-format table, one per task and opened by the worker that
 scans it, gzip and zstd shards included (`JsonFiles`, `CsvFiles`, `RegexFiles`), or a unified
 record-aligned `ChunkedStream` (`src/execution/pipeline/chunked.rs`) for any single compressed
-file (`.gz` or `.zst` across JSONL, CSV, TSV, regex, and fixed formats) as well as single plain
+file (`.gz` or `.zst` across JSONL, CSV, TSV, regex, and fixed formats), standard input of JSONL,
+CSV/TSV and regex formats (`ChunkInput::Stdin`, read once; `stdin_reads_in_batches`), as well as single plain
 CSV/TSV files of at least 2 MiB (using a 3-state quote-aware RFC 4180 framer so multiline quoted
 fields are never split across chunks). `ChunkedStream` feeds `MorselStreamingStream`,
 `MorselAggregateStream`, `DISTINCT`, `ORDER BY ... LIMIT k` top-N, and `HashJoin` probing while

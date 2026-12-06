@@ -1,0 +1,5 @@
+[env]
+# The integration tests use the stdin row pipeline as their reference: keep stdin on the row
+# reader under cargo (`execution::datasource::stdin_reads_in_batches`). Tests of the batch
+# stdin path remove it (`tests/stdin_execution.rs`).
+LOGQ_STDIN_ROW_READER = "1"

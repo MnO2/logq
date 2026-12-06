@@ -37,6 +37,17 @@ pub(crate) fn is_time_ordered(format: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether standard input of `format` is read in batches (and in parallel, by a stream
+/// source): JSONL, CSV/TSV and the regex formats. A fixed format's batch scan reads some lines
+/// differently from its row reader (`docs/verification.md`, section 7), so stdin keeps the row
+/// reader there. `LOGQ_STDIN_ROW_READER` keeps every stdin on the row reader: the integration
+/// tests set it (`.cargo/config.toml`) because the stdin row pipeline is their reference.
+pub(crate) fn stdin_reads_in_batches(format: &str) -> bool {
+    static ROW_READER: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("LOGQ_STDIN_ROW_READER").is_some());
+    !*ROW_READER && (format == "jsonl" || is_delimited_format(format) || is_regex_format(format))
+}
+
 pub(crate) fn is_delimited_format(format: &str) -> bool {
     matches!(format, "csv" | "tsv")
 }

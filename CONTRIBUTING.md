@@ -49,6 +49,8 @@ python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'   # when script
 ./scripts/verify.sh                                                # Lean proofs + differential test
 ```
 
+Under cargo, `.cargo/config.toml` sets `LOGQ_STDIN_ROW_READER=1`, which keeps standard input on the row reader: the integration tests use the stdin row pipeline as their reference for every other pipeline. Tests of the batch stdin path remove it (`tests/stdin_execution.rs`).
+
 Rust 1.85 is the MSRV (checked in CI). The Lean toolchain is pinned in `lean/lean-toolchain` and managed by [elan](https://github.com/leanprover/elan). Benchmarks must validate answers before accepting timings, and new runs go into new result directories; see [scripts/bench_e2e/README.md](scripts/bench_e2e/README.md).
 
 ## Releases

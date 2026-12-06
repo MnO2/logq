@@ -149,8 +149,18 @@ impl ChunkFormat {
 /// Parallelizable stream-framed source over one file (`.gz`, `.zst`, or plain CSV/TSV).
 #[derive(Clone)]
 pub(crate) struct ChunkedStreamSource {
-    pub(crate) path: PathBuf,
+    pub(crate) input: ChunkInput,
     pub(crate) format: ChunkFormat,
+}
+
+/// What a [`ChunkedStreamSource`]'s framer reads, once, from the start.
+#[derive(Clone, Debug)]
+pub(crate) enum ChunkInput {
+    /// A file, decompressed by its magic bytes or extension (`open_path`).
+    Path(PathBuf),
+    /// Standard input, read as the row reader reads it (no decompression). The planner lets
+    /// a query read stdin only once (`StdinReadMoreThanOnce`), so nothing else consumes it.
+    Stdin,
 }
 
 impl ChunkedStreamSource {
@@ -465,7 +475,11 @@ pub(crate) fn spawn_chunked_feeder(
                 on_eof: Some(on_eof),
             };
             let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let raw = match crate::execution::datasource::open_path(&source.path) {
+                let opened = match &source.input {
+                    ChunkInput::Path(path) => crate::execution::datasource::open_path(path),
+                    ChunkInput::Stdin => Ok(Box::new(std::io::stdin()) as Box<dyn Read>),
+                };
+                let raw = match opened {
                     Ok(reader) => reader,
                     Err(_) => {
                         if tx.send((0, Err(source.format.open_error()))).is_ok() {

@@ -17,7 +17,7 @@ use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel;
 use crate::execution::pipeline::chunked::{
-    ChunkFormat, ChunkedStreamSource, MIN_CHUNKED_STREAM_BUDGET, csv_parallel_threshold,
+    ChunkFormat, ChunkInput, ChunkedStreamSource, MIN_CHUNKED_STREAM_BUDGET, csv_parallel_threshold,
 };
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes};
 use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
@@ -169,7 +169,7 @@ fn table_source(
     let chunked_budget_ok = memory.limit().is_none_or(|b| b >= MIN_CHUNKED_STREAM_BUDGET);
 
     let build_chunked_source =
-        |path: &std::path::Path, format: &str| -> Option<CreateStreamResult<(PipelineSource, usize)>> {
+        |input: ChunkInput, format: &str| -> Option<CreateStreamResult<(PipelineSource, usize)>> {
             let (chunk_format, ops_start) = if format == "jsonl" {
                 (
                     ChunkFormat::Json {
@@ -217,7 +217,7 @@ fn table_source(
             };
             Some(Ok((
                 PipelineSource::ChunkedStream(ChunkedStreamSource {
-                    path: path.to_path_buf(),
+                    input,
                     format: chunk_format,
                 }),
                 ops_start,
@@ -237,7 +237,7 @@ fn table_source(
                     && m.len() >= csv_parallel_threshold()
             });
             if chunked_budget_ok && (is_compressed || is_large_plain_delimited) {
-                match build_chunked_source(path, format)? {
+                match build_chunked_source(ChunkInput::Path(path.clone()), format)? {
                     Ok((src, start)) => {
                         ops_start_idx = start;
                         src
@@ -294,7 +294,7 @@ fn table_source(
             }
             if let [single] = paths.as_slice() {
                 if chunked_budget_ok && crate::execution::datasource::path_is_compressed(single).unwrap_or(false) {
-                    match build_chunked_source(single, format)? {
+                    match build_chunked_source(ChunkInput::Path(single.clone()), format)? {
                         Ok((src, start)) => {
                             ops_start_idx = start;
                             src
@@ -336,7 +336,7 @@ fn table_source(
                 let is_large_plain =
                     !is_compressed && single.metadata().is_ok_and(|m| m.len() >= csv_parallel_threshold());
                 if chunked_budget_ok && (is_compressed || is_large_plain) {
-                    match build_chunked_source(single, format)? {
+                    match build_chunked_source(ChunkInput::Path(single.clone()), format)? {
                         Ok((src, start)) => {
                             ops_start_idx = start;
                             src
@@ -372,7 +372,7 @@ fn table_source(
             }
             if let [single] = paths.as_slice() {
                 if chunked_budget_ok && crate::execution::datasource::path_is_compressed(single).unwrap_or(false) {
-                    match build_chunked_source(single, format)? {
+                    match build_chunked_source(ChunkInput::Path(single.clone()), format)? {
                         Ok((src, start)) => {
                             ops_start_idx = start;
                             src
@@ -411,6 +411,20 @@ fn table_source(
                 }
             } else {
                 return None;
+            }
+        }
+        // Standard input is read once, in order, by the stream source's framer thread. Fixed
+        // formats keep the row reader on stdin: their batch scan reads some lines differently
+        // (`docs/verification.md`, section 7).
+        DataSource::Stdin(format, _)
+            if chunked_budget_ok && crate::execution::datasource::stdin_reads_in_batches(format) =>
+        {
+            match build_chunked_source(ChunkInput::Stdin, format)? {
+                Ok((src, start)) => {
+                    ops_start_idx = start;
+                    src
+                }
+                Err(error) => return Some(Err(error)),
             }
         }
         _ => return None,
