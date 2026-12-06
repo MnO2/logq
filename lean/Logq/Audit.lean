@@ -102,10 +102,12 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
   Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.chainedHashJoin_eq_chainedJoinSpec
   Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok
 
--- Set operations: UNION, INTERSECT, EXCEPT (batch streaming, multiplicities, and partitioned hash spill).
+-- Set operations: UNION, INTERSECT, EXCEPT (batch streaming, multiplicities, partitioned hash spill, and LIMIT pushdown).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count
   SetOp.except_distinct_spec SetOp.partitionedIntersect_eq_intersect SetOp.partitionedExcept_eq_except
+  SetOp.unionAll_take_pushdown SetOp.unionAll_offset_limit_pushdown
+  SetOp.union_distinct_take_pushdown_unsound
 
 -- Partitioned parallel merging, fused per-segment / per-partition lazy top-N pruning, and partitioned hash-spill GROUP BY.
 assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq
@@ -119,10 +121,11 @@ assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f
   f64InI64Range_iff_specCmp f64NumKey_intToF64 intToF64_exact
   prefixKey64_monotone prefixKey64_exact_interior
 
--- The reference interpreter, HAVING hidden-aggregate rewrite, and pushdown counterexamples.
+-- The reference interpreter, HAVING hidden-aggregate rewrite, pushdown counterexamples, and nested JSON pruning.
 assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
   scanRows_offset_prefix runQuery_limit_zero
   having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound having_pushdown_sum_error_unsound
+  pruneJson_all_id pruneJson_lookup_eq decodePruned_isSome_iff decodePruned_lookup_eq
 
 -- LIKE.
 assert_standard_axioms Like.likeMatch_iff Like.regex_dotAll_iff Like.regex_default_iff
@@ -175,6 +178,9 @@ assert_standard_axioms IEEE.magOf_lt_magOf IEEE.compare_encodeKey IEEE.specCmp_s
   IEEE.prefixKey_eq_iff IEEE.compareValues_self IEEE.compareValues_swap IEEE.compareValues_trans_lt
   IEEE.compareValues_trans_le IEEE.lexCmp_numericSlot
 
--- Column kernels of computed projections: the error frontier, conditions, CASE, checked Int64 arithmetic.
+-- Column kernels of computed projections: error frontier, conditions, CASE, checked Int64 arithmetic,
+-- DictUtf8 pushdown, columnar CAST, and disjoint branch merging.
 assert_standard_axioms Kernel.firstFail_spec Kernel.advance_advance Kernel.frontier_eq_rowMajor
   Kernel.truthColumn_spec Kernel.caseColumn_spec Kernel.arith_cell Kernel.arithColumn_spec
+  Kernel.dictMap_eq_utf8Map Kernel.castColumn_spec Kernel.mergeBranches_spec
+  Kernel.mergePieces_disjoint_perm

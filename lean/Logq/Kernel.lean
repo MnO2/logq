@@ -792,5 +792,174 @@ theorem arithColumn_spec (wrap : Int → Int) (hwrap : ∀ r, inI64 r = true →
     simp only [hact, ite_true] at hnone
     exact hvalue i hnone
 
+/-! ## Dictionary-encoded string kernels (`TypedColumn::DictUtf8`)
+
+Models `map_string_unary` (`lower`, `upper`, `trim`, `ltrim`, `rtrim`, `substring`, `char_length`)
+in `src/execution/batch_kernels.rs`, which evaluates a pure function once per unique dictionary
+entry instead of once per row while sharing the `codes`, `null`, and `missing` buffers. -/
+
+/-- A dictionary-encoded string column (`TypedColumn::DictUtf8`). -/
+structure DictStrColumn where
+  dict : List String
+  codes : Nat → Nat
+  null : Nat → Bool
+  missing : Nat → Bool
+
+/-- Decode row `i` of a `DictStrColumn` (`BatchToRowAdapter::extract_value`). -/
+def DictStrColumn.cell (c : DictStrColumn) (i : Nat) : Value :=
+  if c.missing i then
+    if c.null i then .str (c.dict.getD (c.codes i) "") else .null
+  else .missing
+
+/-- Apply a pure string function `f` once to each dictionary entry (`DictUtf8` kernel). -/
+def dictMap (f : String → String) (c : DictStrColumn) : DictStrColumn :=
+  { c with dict := c.dict.map f }
+
+/-- Row-wise string function application preserving `NULL`, `MISSING`, and non-strings. -/
+def utf8MapCell (f : String → String) : Value → Value
+  | .str s => .str (f s)
+  | v => v
+
+/-- **`DictUtf8` dictionary pushdown equals row-wise string mapping** on every row whose code is
+in bounds, preserving `NULL` and `MISSING` identically. -/
+theorem dictMap_eq_utf8Map (f : String → String) (c : DictStrColumn) (i : Nat)
+    (hbound : c.codes i < c.dict.length) :
+    (dictMap f c).cell i = utf8MapCell f (c.cell i) := by
+  unfold DictStrColumn.cell dictMap
+  cases c.missing i with
+  | false => rfl
+  | true =>
+    cases c.null i with
+    | false => rfl
+    | true =>
+      simp [utf8MapCell, List.getD_eq_getElem?_getD, List.getElem?_map,
+        List.getElem?_eq_getElem hbound]
+
+/-! ## Columnar `CAST` kernel (`cast_column`) -/
+
+/-- Columnar `CAST` over a column `col`: skips `NULL` and `MISSING` rows when scanning for
+cast errors, then writes each active row's cast value (passing `NULL` and `MISSING` through). -/
+def castColumn (castFn : Value → Except EvalError Value) (col : Nat → Value)
+    (act : Nat → Bool) (fr : Frontier EvalError) : (Nat → Option Value) × Frontier EvalError :=
+  let scan : Nat → Option EvalError := fun i =>
+    if act i && !(col i).isAbsent then failure (castFn (col i)) else none
+  let fr' := fr.advance scan
+  let out : Nat → Option Value := fun i =>
+    if act i then
+      if (col i).isAbsent then some (col i) else okValue (castFn (col i))
+    else none
+  (out, fr')
+
+/-- **Columnar `CAST` matches row-wise `castFn`** whenever `castFn` passes `NULL` and `MISSING`
+through (`castValue` in `Logq.Query`): skipping absent cells in the error scan finds the exact
+first failing active row, and every active row before the frontier holds `castFn (col i)`. -/
+theorem castColumn_spec (castFn : Value → Except EvalError Value)
+    (hNull : castFn .null = .ok .null) (hMissing : castFn .missing = .ok .missing)
+    (col : Nat → Value) (act : Nat → Bool) (fr : Frontier EvalError) :
+    Meets (fun i => castFn (col i)) act fr (castColumn castFn col act fr).1
+      (castColumn castFn col act fr).2 := by
+  have hpoint : ∀ i,
+      (if act i && !(col i).isAbsent then failure (castFn (col i)) else none) =
+      (if act i then failure (castFn (col i)) else none) := by
+    intro i
+    cases act i with
+    | false => rfl
+    | true =>
+      cases hci : col i with
+      | null => simp [Value.isAbsent, hNull, failure]
+      | missing => simp [Value.isAbsent, hMissing, failure]
+      | int _ | float _ | bool _ | str _ => simp [Value.isAbsent]
+  have hfr : (castColumn castFn col act fr).2 =
+      fr.advance (fun i => if act i then failure (castFn (col i)) else none) :=
+    advance_congr fr (fun i _ => hpoint i)
+  refine ⟨hfr, ?_⟩
+  intro i hi hact
+  rw [hfr] at hi
+  have hnone := advance_none_below fr (fun i => if act i then failure (castFn (col i)) else none) i hi
+  simp only [hact, ite_true] at hnone
+  obtain ⟨v, hv, hok⟩ := ok_of_failure_none hnone
+  refine ⟨v, hv, ?_⟩
+  simp only [castColumn, hact, ite_true]
+  cases hci : col i with
+  | null =>
+    rw [hci] at hv
+    rw [hNull] at hv
+    cases hv
+    simp [Value.isAbsent]
+  | missing =>
+    rw [hci] at hv
+    rw [hMissing] at hv
+    cases hv
+    simp [Value.isAbsent]
+  | int _ | float _ | bool _ | str _ =>
+    rw [hci] at hok
+    simp [Value.isAbsent, hok]
+
+/-! ## Merging disjoint `CASE` branch pieces (`merge_branch_pieces`) -/
+
+/-- Merge a list of `(mask, column)` branch pieces into a single output column, returning the
+value from the first matching piece (or `defaultVal` when no piece claims row `i`). -/
+def mergePieces (pieces : List ((Nat → Bool) × (Nat → Value))) (defaultVal : Value) (i : Nat) : Value :=
+  match pieces with
+  | [] => defaultVal
+  | (m, v) :: rest => if m i then v i else mergePieces rest defaultVal i
+
+/-- Two branch piece lists are pairwise disjoint if no row `i` is claimed by two distinct pieces. -/
+def DisjointPieces (pieces : List ((Nat → Bool) × (Nat → Value))) : Prop :=
+  pieces.Pairwise fun a b => ∀ i, !(a.1 i && b.1 i)
+
+/-- **Disjoint branch merge specification**: when branch masks are pairwise disjoint, any piece
+`(m, v)` in `pieces` that claims row `i` (`m i = true`) determines `mergePieces pieces defaultVal i = v i`,
+regardless of its position in `pieces`. -/
+theorem mergeBranches_spec (pieces : List ((Nat → Bool) × (Nat → Value))) (defaultVal : Value)
+    (hdisj : DisjointPieces pieces) (p : (Nat → Bool) × (Nat → Value))
+    (hmem : p ∈ pieces) (i : Nat) (hclaim : p.1 i = true) :
+    mergePieces pieces defaultVal i = p.2 i := by
+  induction pieces with
+  | nil => cases hmem
+  | cons q rest ih =>
+    rcases List.pairwise_cons.mp hdisj with ⟨hq_rest, hrest_disj⟩
+    rcases List.mem_cons.mp hmem with rfl | hmem_rest
+    · simp [mergePieces, hclaim]
+    · have hnot := hq_rest p hmem_rest i
+      have hqf : q.1 i = false := by
+        cases hq : q.1 i with
+        | false => rfl
+        | true => simp [hq, hclaim] at hnot
+      simp only [mergePieces, hqf, Bool.false_eq_true, ite_false]
+      exact ih hrest_disj hmem_rest
+
+/-- **Order independence of disjoint branch merging**: scattering pairwise-disjoint branch
+pieces into an output column yields the exact same value on every row `i` under any permutation
+of the pieces (including rows claimed by no piece, which stay `defaultVal`). -/
+theorem mergePieces_disjoint_perm (ps qs : List ((Nat → Bool) × (Nat → Value))) (defaultVal : Value)
+    (hperm : ps.Perm qs) (hdisj : DisjointPieces ps) (i : Nat) :
+    mergePieces ps defaultVal i = mergePieces qs defaultVal i := by
+  have hdisj_q : DisjointPieces qs := by
+    unfold DisjointPieces at hdisj ⊢
+    exact hdisj.perm hperm (fun {a b} hab j => by
+      have h := hab j
+      cases ha : a.1 j <;> cases hb : b.1 j <;> simp_all)
+  by_cases hex : ∃ p ∈ ps, p.1 i = true
+  · rcases hex with ⟨p, hmp, hpi⟩
+    have hmq : p ∈ qs := hperm.subset hmp
+    rw [mergeBranches_spec ps defaultVal hdisj p hmp i hpi,
+        mergeBranches_spec qs defaultVal hdisj_q p hmq i hpi]
+  · have hnone : ∀ (xs : List ((Nat → Bool) × (Nat → Value))),
+        (∀ p ∈ xs, p.1 i = false) → mergePieces xs defaultVal i = defaultVal := by
+      intro xs hx
+      induction xs with
+      | nil => rfl
+      | cons x xs ih =>
+        simp only [mergePieces, hx x List.mem_cons_self, Bool.false_eq_true, ite_false]
+        exact ih (fun y hy => hx y (List.mem_cons_of_mem _ hy))
+    have hps_f : ∀ p ∈ ps, p.1 i = false := by
+      intro p hmp
+      cases hp : p.1 i with
+      | false => rfl
+      | true => exact absurd ⟨p, hmp, hp⟩ hex
+    have hqs_f : ∀ p ∈ qs, p.1 i = false := fun p hmq => hps_f p (hperm.symm.subset hmq)
+    rw [hnone ps hps_f, hnone qs hqs_f]
+
 end Kernel
 end Logq

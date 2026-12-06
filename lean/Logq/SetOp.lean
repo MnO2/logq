@@ -103,6 +103,58 @@ theorem unionAll_chunks (leftChunks rightChunks : List (List Row)) :
     (leftChunks ++ rightChunks).flatten = unionAll leftChunks.flatten rightChunks.flatten := by
   simp [unionAll, List.flatten_append]
 
+/-- **Verified `LIMIT` pushdown into `UNION ALL`** (`push_limit_into_union_all` in
+`src/logical/optimizer.rs`): capping both branches of `UNION ALL` at `k` before the outer
+`LIMIT k` produces the exact same rows in the exact same order. -/
+theorem unionAll_take_pushdown (k : Nat) (l r : List Row) :
+    (unionAll l r).take k = (unionAll (l.take k) (r.take k)).take k := by
+  unfold unionAll
+  rw [List.take_append, List.take_append]
+  rw [List.take_take, Nat.min_self, List.take_take, List.length_take]
+  by_cases h : k ≤ l.length
+  · have hmin : min k l.length = k := Nat.min_eq_left h
+    have hsub1 : k - l.length = 0 := by omega
+    have hsub2 : k - k = 0 := by omega
+    simp [hmin, hsub1, hsub2]
+  · have hmin : min k l.length = l.length := Nat.min_eq_right (by omega)
+    have hmin2 : min (k - l.length) k = k - l.length := Nat.min_eq_left (by omega)
+    simp [hmin, hmin2]
+
+/-- **Verified `LIMIT k OFFSET m` pushdown into `UNION ALL`**: capping both branches at `m + k`
+before applying `OFFSET m` and `LIMIT k` produces the exact same rows. -/
+theorem unionAll_offset_limit_pushdown (m k : Nat) (l r : List Row) :
+    ((unionAll l r).drop m).take k =
+      ((unionAll (l.take (m + k)) (r.take (m + k))).drop m).take k := by
+  have hdropTake : ∀ (xs : List Row), (xs.drop m).take k = (xs.take (m + k)).drop m := by
+    intro xs
+    rw [List.drop_take]
+    simp
+  rw [hdropTake, hdropTake, unionAll_take_pushdown (m + k) l r]
+
+/-- Deduplicate named rows by `namedRowKey`, keeping first occurrence (models `UNION` distinct). -/
+def dedupNamed (rows : List Row) : List Row :=
+  (rows.foldl (fun (acc : List Row × List NamedKey) r =>
+    let k := namedRowKey r
+    if acc.2.contains k then acc else (acc.1 ++ [r], acc.2 ++ [k])) ([], [])).1
+
+/-- **Counterexample: `LIMIT` pushdown is unsound for `UNION` (distinct).**
+When `l = [a, a, b]` and `r = []`, `(UNION l r) LIMIT 2` yields `[a, b]`, whereas capping `l`
+to `LIMIT 2` before deduplication yields `[a]`. -/
+theorem union_distinct_take_pushdown_unsound :
+    let rA : Row := [("x", .str "a")]
+    let rB : Row := [("x", .str "b")]
+    let l : List Row := [rA, rA, rB]
+    let r : List Row := []
+    (dedupNamed (unionAll l r)).take 2 ≠
+      (dedupNamed (unionAll (l.take 2) (r.take 2))).take 2 := by
+  intro rA rB l r h
+  have h1 : (dedupNamed (unionAll l r)).take 2 = [rA, rB] := by
+    simp [l, r, rA, rB, unionAll, dedupNamed, namedRowKey, gkey]
+  have h2 : (dedupNamed (unionAll (l.take 2) (r.take 2))).take 2 = [rA] := by
+    simp [l, r, rA, rB, unionAll, dedupNamed, namedRowKey, gkey]
+  rw [h1, h2] at h
+  cases h
+
 /-! ## Stateful streaming for INTERSECT and EXCEPT -/
 
 /-- Process one left batch through `INTERSECT` (`all = true` or `false`), threading the right

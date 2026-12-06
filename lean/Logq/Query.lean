@@ -786,4 +786,136 @@ theorem having_pushdown_sum_error_unsound :
   rw [h1, h2] at h
   cases h
 
+/-! ## Nested JSON projection pruning (`src/execution/field_analysis.rs` & `json_reader.rs`)
+
+Models nested JSON values (`JsonVal`), field-projection trees (`JsonMask`), and pruned decoding
+where skipped fields are still validated in full (`skip_value`) before being discarded. Proves:
+* `pruneJson_all_id`: the full mask `.all` is the identity.
+* `pruneJson_lookup_eq`: any path covered by `JsonMask` evaluates identically on the pruned and
+  unpruned JSON tree.
+* `decodePruned_isSome_iff` & `decodePruned_lookup_eq`: validating-then-pruning accepts the exact
+  same lines and returns identical values for every covered path as full DOM decoding. -/
+
+/-- A nested JSON value (scalar, object, or array). -/
+inductive JsonVal where
+  | scalar (v : Value)
+  | obj (fields : List (String × JsonVal))
+  | arr (items : List JsonVal)
+  deriving Inhabited
+
+/-- A nested JSON projection mask (`JsonProjection` / `FieldTree` in `field_analysis.rs`).
+`.all` retains the entire subtree; `.sub children` retains only the named fields with their
+child masks. -/
+inductive JsonMask where
+  | all
+  | sub (children : List (String × JsonMask))
+  deriving Inhabited
+
+mutual
+/-- Prune a JSON value according to a projection mask `m`. -/
+def pruneJson : JsonMask → JsonVal → JsonVal
+  | .all, j => j
+  | .sub cs, .obj fs => .obj (pruneFields cs fs)
+  | .sub _, other => other
+
+/-- Prune an object's field list according to child masks `cs`. -/
+def pruneFields (cs : List (String × JsonMask)) :
+    List (String × JsonVal) → List (String × JsonVal)
+  | [] => []
+  | (k, v) :: rest =>
+    match cs.find? (·.1 == k) with
+    | some (_, cm) => (k, pruneJson cm v) :: pruneFields cs rest
+    | none => pruneFields cs rest
+end
+
+/-- Look up a dotted attribute path in a nested JSON value. -/
+def lookupPath : List String → JsonVal → Option JsonVal
+  | [], j => some j
+  | k :: rest, .obj fs =>
+    match fs.find? (·.1 == k) with
+    | some (_, v) => lookupPath rest v
+    | none => none
+  | _ :: _, _ => none
+
+/-- Whether a projection mask `m` retains the full value reached along path `p`. -/
+def maskCovers : List String → JsonMask → Prop
+  | _, .all => True
+  | [], .sub _ => False
+  | k :: rest, .sub cs => ∃ cm, cs.find? (·.1 == k) = some (k, cm) ∧ maskCovers rest cm
+
+/-- The full mask `.all` preserves every JSON value unchanged. -/
+theorem pruneJson_all_id (j : JsonVal) : pruneJson .all j = j := by
+  simp [pruneJson]
+
+private theorem find?_pruneFields (cs : List (String × JsonMask)) (fs : List (String × JsonVal))
+    (k : String) (cm : JsonMask) (hcs : cs.find? (·.1 == k) = some (k, cm)) :
+    (pruneFields cs fs).find? (·.1 == k) =
+      (fs.find? (·.1 == k)).map fun (k', v) => (k', pruneJson cm v) := by
+  induction fs with
+  | nil => rfl
+  | cons kv rest ih =>
+    rcases kv with ⟨k', v⟩
+    by_cases hkk : k' = k
+    · subst hkk
+      simp only [pruneFields, hcs, List.find?_cons, beq_self_eq_true, Option.map_some]
+    · have hbeq : (k' == k) = false := beq_false_of_ne hkk
+      simp only [pruneFields, List.find?_cons, hbeq]
+      cases cs.find? (·.1 == k') with
+      | none => exact ih
+      | some entry =>
+        simp only [List.find?_cons, hbeq]
+        exact ih
+
+/-- **Nested JSON projection pruning preserves every covered path lookup.** -/
+theorem pruneJson_lookup_eq (p : List String) (m : JsonMask) (j : JsonVal)
+    (hcov : maskCovers p m) :
+    lookupPath p (pruneJson m j) = lookupPath p j := by
+  induction p generalizing m j with
+  | nil =>
+    cases m with
+    | all => rw [pruneJson_all_id]
+    | sub cs => exact False.elim hcov
+  | cons k rest ih =>
+    cases m with
+    | all => rw [pruneJson_all_id]
+    | sub cs =>
+      rcases hcov with ⟨cm, hcs, hrest⟩
+      cases j with
+      | scalar v => rfl
+      | arr items => rfl
+      | obj fs =>
+        simp only [pruneJson, lookupPath]
+        rw [find?_pruneFields cs fs k cm hcs]
+        cases fs.find? (·.1 == k) with
+        | none => rfl
+        | some kv =>
+          simp only [Option.map_some]
+          exact ih cm kv.2 hrest
+
+/-- Full validated decode (models `RecordDecoder::new(None)`). -/
+def decodeFull (valid : JsonVal → Bool) (j : JsonVal) : Option JsonVal :=
+  if valid j then some j else none
+
+/-- Validated pruned decode (models `JsonlBatchScanOperator` validating skipped subtrees with
+`skip_value` while only retaining `m`). -/
+def decodePruned (valid : JsonVal → Bool) (m : JsonMask) (j : JsonVal) : Option JsonVal :=
+  if valid j then some (pruneJson m j) else none
+
+/-- **Validation equivalence**: pruned decoding accepts or rejects the exact same JSON lines as
+full decoding. -/
+theorem decodePruned_isSome_iff (valid : JsonVal → Bool) (m : JsonMask) (j : JsonVal) :
+    (decodePruned valid m j).isSome = (decodeFull valid j).isSome := by
+  unfold decodePruned decodeFull
+  cases valid j <;> rfl
+
+/-- **End-to-end pruned decode equivalence**: for any path covered by `m`, validated pruned
+decoding followed by path lookup equals full decoding followed by path lookup. -/
+theorem decodePruned_lookup_eq (valid : JsonVal → Bool) (p : List String) (m : JsonMask)
+    (j : JsonVal) (hcov : maskCovers p m) :
+    (decodePruned valid m j).bind (lookupPath p) = (decodeFull valid j).bind (lookupPath p) := by
+  unfold decodePruned decodeFull
+  cases valid j with
+  | false => rfl
+  | true => exact pruneJson_lookup_eq p m j hcov
+
 end Logq

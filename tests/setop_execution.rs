@@ -329,3 +329,72 @@ fn high_cardinality_set_operations_spill_under_tight_max_memory() {
         }
     }
 }
+
+#[test]
+fn union_all_limit_offset_pushdown_matches_row_oracle_and_preserves_lazy_errors() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let bad_path = dir.path().join("bad.jsonl");
+    let a_bytes = concat!(
+        "{\"x\":10}\n",
+        "{\"x\":10}\n",
+        "{\"x\":20}\n",
+        "{\"x\":30}\n",
+        "{\"x\":40}\n",
+    )
+    .as_bytes();
+    let b_bytes = concat!("{\"x\":50}\n", "{\"x\":60}\n", "{\"x\":70}\n").as_bytes();
+    let bad_bytes = b"not valid json\n";
+    fs::write(&a_path, a_bytes).unwrap();
+    fs::write(&b_path, b_bytes).unwrap();
+    fs::write(&bad_path, bad_bytes).unwrap();
+
+    let queries = [
+        // UNION ALL with LIMIT & OFFSET (exercises push_limit_into_union_all through CTE Map & ORDER BY branches).
+        "with u as (select x from a union all select x from b) select x from u limit 3",
+        "with u as (select x from a union all select x from b) select x from u limit 3 offset 2",
+        "with u as (select x from a union all select x from b) select x from u limit 4 offset 4",
+        "with u as (select x from a union all select x from b) select x from u limit 0",
+        "with u as (select x from a order by x desc union all select x from b order by x desc) select x from u limit 2",
+        "with u as (select x from a order by x desc union all select x from b order by x desc) select x from u limit 3 offset 4",
+        // UNION (distinct): MUST NOT push LIMIT 2 into `a` (since `a` starts with duplicate 10, 10).
+        "with u as (select x from a union select x from b) select x from u limit 2",
+        "with u as (select x from a union select x from b) select x from u limit 3 offset 1",
+    ];
+    for sql in queries {
+        let oracle = run_setop_row_oracle(a_bytes, &b_path, sql, "ndjson");
+        assert!(
+            oracle.status.success(),
+            "oracle failed for `{sql}`: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        for threads in [1, 4] {
+            let actual = run_setop(&a_path, &b_path, sql, threads, "ndjson");
+            assert!(
+                actual.status.success(),
+                "batch failed for `{sql}` (threads={threads}): {}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stdout),
+                String::from_utf8_lossy(&oracle.stdout),
+                "mismatch for `{sql}` (threads={threads})"
+            );
+        }
+    }
+
+    // Demand-driven lazy error preservation: `a` alone satisfies LIMIT 3 so corrupt `b` is never read.
+    let lazy_sql = "with u as (select x from a union all select x from b) select x from u limit 3";
+    let oracle_lazy = run_setop_row_oracle(a_bytes, &bad_path, lazy_sql, "ndjson");
+    assert!(oracle_lazy.status.success());
+    for threads in [1, 4] {
+        let actual = run_setop(&a_path, &bad_path, lazy_sql, threads, "ndjson");
+        assert!(
+            actual.status.success(),
+            "lazy LIMIT 3 should not touch corrupt right branch (threads={threads}): {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, oracle_lazy.stdout);
+    }
+}

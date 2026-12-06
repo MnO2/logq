@@ -5,6 +5,9 @@
 //!   (`groupAcc_filter_keyPred` in `lean/Logq/GroupMerge.lean`, with counterexamples
 //!   `having_pushdown_ungrouped_unsound` and `having_pushdown_sum_error_unsound` in
 //!   `lean/Logq/Query.lean`).
+//! - `LIMIT [OFFSET]` pushdown into `UNION ALL` branches (`SetOp.unionAll_take_pushdown` and
+//!   `SetOp.unionAll_offset_limit_pushdown` in `lean/Logq/SetOp.lean`, with counterexample
+//!   `SetOp.union_distinct_take_pushdown_unsound`).
 //! - Deduplication of identical pure column projections in `Map` nodes feeding `GroupBy`.
 //! - Conjunct utilities (`extract_conjuncts`, `rebuild_conjunction`, `predicate_cost`).
 
@@ -825,9 +828,113 @@ pub(crate) fn push_having_below_groupby(node: Node) -> Node {
     }
 }
 
+/// Cap a `UNION ALL` branch at `bound` rows, recursing into nested `UNION ALL` chains and
+/// tightening any existing `Limit` instead of double-wrapping.
+fn bound_union_branch(branch: Node, bound: u32) -> Node {
+    match branch {
+        Node::Union(l, r) => Node::Union(
+            Box::new(bound_union_branch(*l, bound)),
+            Box::new(bound_union_branch(*r, bound)),
+        ),
+        Node::Limit(existing, inner) => Node::Limit(existing.min(bound), inner),
+        other => Node::Limit(bound, Box::new(other)),
+    }
+}
+
+/// Push a positive row bound (`k`, or `m + k` under `OFFSET m`) through strictly 1-to-1
+/// wrappers (`Map`, `Alias`) into any underlying `Node::Union` (`UNION ALL`). Never crosses
+/// `Distinct` (`UNION`), `Filter`, `GroupBy`, `OrderBy`, joins, `Intersect`, or `Except`.
+fn push_bound_into_union_all(node: Node, bound: u32) -> Node {
+    match node {
+        Node::Union(l, r) => Node::Union(
+            Box::new(bound_union_branch(*l, bound)),
+            Box::new(bound_union_branch(*r, bound)),
+        ),
+        Node::Map(named, child) => Node::Map(named, Box::new(push_bound_into_union_all(*child, bound))),
+        Node::Alias(alias, preserve_bare, child) => {
+            Node::Alias(alias, preserve_bare, Box::new(push_bound_into_union_all(*child, bound)))
+        }
+        other => other,
+    }
+}
+
+/// Push `LIMIT k` and `LIMIT k OFFSET m` into `UNION ALL` (`Node::Union`) branches
+/// (`SetOp.unionAll_take_pushdown` and `SetOp.unionAll_offset_limit_pushdown` in
+/// `lean/Logq/SetOp.lean`). Enables bounded Top-N heaps and early scan termination inside
+/// `UNION ALL` branches while never pushing past `Distinct` (`UNION`), `Filter`, `OrderBy`,
+/// or `GroupBy`.
+pub(crate) fn push_limit_into_union_all(node: Node) -> Node {
+    match node {
+        Node::Limit(k, child) => {
+            let child = push_limit_into_union_all(*child);
+            if k == 0 {
+                return Node::Limit(0, Box::new(child));
+            }
+            let child = match child {
+                Node::Offset(m, inner) => {
+                    if let Some(bound) = m.checked_add(k) {
+                        Node::Offset(m, Box::new(push_bound_into_union_all(*inner, bound)))
+                    } else {
+                        Node::Offset(m, inner)
+                    }
+                }
+                other => push_bound_into_union_all(other, k),
+            };
+            Node::Limit(k, Box::new(child))
+        }
+        Node::Offset(m, child) => Node::Offset(m, Box::new(push_limit_into_union_all(*child))),
+        Node::Filter(f, child) => Node::Filter(f, Box::new(push_limit_into_union_all(*child))),
+        Node::Map(named, child) => Node::Map(named, Box::new(push_limit_into_union_all(*child))),
+        Node::GroupBy(keys, aggs, child) => Node::GroupBy(keys, aggs, Box::new(push_limit_into_union_all(*child))),
+        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(push_limit_into_union_all(*child))),
+        Node::Distinct(child) => Node::Distinct(Box::new(push_limit_into_union_all(*child))),
+        Node::CrossJoin(l, r) => Node::CrossJoin(
+            Box::new(push_limit_into_union_all(*l)),
+            Box::new(push_limit_into_union_all(*r)),
+        ),
+        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
+            Box::new(push_limit_into_union_all(*l)),
+            Box::new(push_limit_into_union_all(*r)),
+            cond,
+        ),
+        Node::HashJoin {
+            left,
+            right,
+            equi_keys,
+            residual,
+            join_type,
+        } => Node::HashJoin {
+            left: Box::new(push_limit_into_union_all(*left)),
+            right: Box::new(push_limit_into_union_all(*right)),
+            equi_keys,
+            residual,
+            join_type,
+        },
+        Node::Union(l, r) => Node::Union(
+            Box::new(push_limit_into_union_all(*l)),
+            Box::new(push_limit_into_union_all(*r)),
+        ),
+        Node::Intersect(l, r, all) => Node::Intersect(
+            Box::new(push_limit_into_union_all(*l)),
+            Box::new(push_limit_into_union_all(*r)),
+            all,
+        ),
+        Node::Except(l, r, all) => Node::Except(
+            Box::new(push_limit_into_union_all(*l)),
+            Box::new(push_limit_into_union_all(*r)),
+            all,
+        ),
+        Node::Alias(alias, preserve_bare, child) => {
+            Node::Alias(alias, preserve_bare, Box::new(push_limit_into_union_all(*child)))
+        }
+        leaf @ Node::DataSource(..) => leaf,
+    }
+}
+
 /// Apply all semantics-preserving logical optimizations to a query plan.
 pub(crate) fn optimize_plan(node: Node) -> Node {
     let node = eliminate_redundant_star_maps(node, false);
+    let node = push_limit_into_union_all(node);
     let node = push_having_below_groupby(node);
     let node = push_filters_below_joins(node);
     dedup_groupby_map_projections(node)
@@ -1282,5 +1389,110 @@ mod tests {
             )),
         );
         assert!(matches!(push_having_below_groupby(shadowed), Node::Filter(..)));
+    }
+
+    #[test]
+    fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_filter() {
+        // 1. Direct `Limit(5, Union(a, b))` pushes `Limit(5)` into both branches.
+        let direct = Node::Limit(5, Box::new(Node::Union(aliased_source("a"), aliased_source("b"))));
+        match push_limit_into_union_all(direct) {
+            Node::Limit(5, child) => match *child {
+                Node::Union(l, r) => {
+                    assert!(matches!(*l, Node::Limit(5, _)));
+                    assert!(matches!(*r, Node::Limit(5, _)));
+                }
+                other => panic!("expected Union, got {other:?}"),
+            },
+            other => panic!("expected Limit(5), got {other:?}"),
+        }
+
+        // 2. `Limit(5, Offset(3, Map(_, Union(Limit(2, a), Limit(10, b)))))`
+        // pushes `bound = 8` through Map, keeping `min(2, 8) = 2` on left and tightening `10 -> 8` on right.
+        let with_offset = Node::Limit(
+            5,
+            Box::new(Node::Offset(
+                3,
+                Box::new(Node::Map(
+                    vec![Named::Expression(*var("x"), Some("x".into()))],
+                    Box::new(Node::Union(
+                        Box::new(Node::Limit(2, aliased_source("a"))),
+                        Box::new(Node::Limit(10, aliased_source("b"))),
+                    )),
+                )),
+            )),
+        );
+        match push_limit_into_union_all(with_offset) {
+            Node::Limit(5, off) => match *off {
+                Node::Offset(3, map) => match *map {
+                    Node::Map(_, u) => match *u {
+                        Node::Union(l, r) => {
+                            assert!(matches!(*l, Node::Limit(2, _)));
+                            assert!(matches!(*r, Node::Limit(8, _)));
+                        }
+                        other => panic!("expected Union, got {other:?}"),
+                    },
+                    other => panic!("expected Map, got {other:?}"),
+                },
+                other => panic!("expected Offset(3), got {other:?}"),
+            },
+            other => panic!("expected Limit(5), got {other:?}"),
+        }
+
+        // 3. `UNION` (distinct) = `Distinct(Union(a, b))` MUST NOT push LIMIT (`union_distinct_take_pushdown_unsound`).
+        let union_distinct = Node::Limit(
+            2,
+            Box::new(Node::Distinct(Box::new(Node::Union(
+                aliased_source("a"),
+                aliased_source("b"),
+            )))),
+        );
+        match push_limit_into_union_all(union_distinct) {
+            Node::Limit(2, d) => match *d {
+                Node::Distinct(u) => match *u {
+                    Node::Union(l, r) => {
+                        assert!(matches!(*l, Node::DataSource(..)));
+                        assert!(matches!(*r, Node::DataSource(..)));
+                    }
+                    other => panic!("expected Union, got {other:?}"),
+                },
+                other => panic!("expected Distinct, got {other:?}"),
+            },
+            other => panic!("expected Limit(2), got {other:?}"),
+        }
+
+        // 4. `Filter` above `Union` MUST NOT push LIMIT past Filter.
+        let filtered = Node::Limit(
+            3,
+            Box::new(Node::Filter(
+                Box::new(Formula::Predicate(Relation::Equal, var("x"), int_const(1))),
+                Box::new(Node::Union(aliased_source("a"), aliased_source("b"))),
+            )),
+        );
+        match push_limit_into_union_all(filtered) {
+            Node::Limit(3, f) => match *f {
+                Node::Filter(_, u) => match *u {
+                    Node::Union(l, r) => {
+                        assert!(matches!(*l, Node::DataSource(..)));
+                        assert!(matches!(*r, Node::DataSource(..)));
+                    }
+                    other => panic!("expected Union, got {other:?}"),
+                },
+                other => panic!("expected Filter, got {other:?}"),
+            },
+            other => panic!("expected Limit(3), got {other:?}"),
+        }
+
+        // 5. `LIMIT 0` stays untouched without wrapping branches.
+        let zero = Node::Limit(0, Box::new(Node::Union(aliased_source("a"), aliased_source("b"))));
+        match push_limit_into_union_all(zero) {
+            Node::Limit(0, u) => match *u {
+                Node::Union(l, r) => {
+                    assert!(matches!(*l, Node::DataSource(..)));
+                    assert!(matches!(*r, Node::DataSource(..)));
+                }
+                other => panic!("expected Union, got {other:?}"),
+            },
+            other => panic!("expected Limit(0), got {other:?}"),
+        }
     }
 }
