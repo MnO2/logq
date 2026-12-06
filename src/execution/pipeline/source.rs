@@ -9,6 +9,7 @@ use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType};
 use crate::execution::batch_hash_join::BucketJoinSource;
 use crate::execution::batch_scan::{BatchScanOperator, FixedScanMode};
+use crate::execution::csv_batch_scan::CsvBatchScanOperator;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -322,6 +323,51 @@ impl BatchStream for JsonFileScan {
     }
 }
 
+/// Lazy file-shard CSV/TSV scanner: opens the underlying file (plain, gzip, or zstd) only
+/// when an active worker pulls its first batch, bounding open descriptors by the worker count.
+struct CsvFileScan {
+    path: PathBuf,
+    delimiter: u8,
+    schema: BatchSchema,
+    projection: JsonProjection,
+    cancelled: Arc<AtomicBool>,
+    stream: Option<CsvBatchScanOperator>,
+}
+
+impl BatchStream for CsvFileScan {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(None);
+        }
+        if self.stream.is_none() {
+            let reader = crate::execution::datasource::open_path(&self.path)
+                .map_err(|_| StreamError::Get(CreateStreamError::Io))?;
+            self.stream = Some(CsvBatchScanOperator::new_projected(
+                Box::new(BufReader::with_capacity(
+                    64 * 1024,
+                    CancellableReader {
+                        reader,
+                        cancelled: self.cancelled.clone(),
+                    },
+                )),
+                self.delimiter,
+                self.projection.clone(),
+            ));
+        }
+        self.stream.as_mut().unwrap().next_batch()
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn close(&self) {
+        if let Some(stream) = &self.stream {
+            stream.close();
+        }
+    }
+}
+
 /// The regex-format counterpart of [`JsonFileScan`]: one shard, plain or gzip, opened by the
 /// worker that scans it.
 struct RegexFileScan {
@@ -382,6 +428,12 @@ pub(crate) enum PipelineSource {
         paths: Arc<Vec<PathBuf>>,
         projection: JsonProjection,
     },
+    /// Multi-file CSV/TSV shards, one shard per task.
+    CsvFiles {
+        paths: Arc<Vec<PathBuf>>,
+        delimiter: u8,
+        projection: JsonProjection,
+    },
     /// One plain file of a regex format (`clf`, `combined`, `--format-file`).
     FileRegex {
         input: Arc<FileInput>,
@@ -415,6 +467,7 @@ impl PipelineSource {
         match self {
             PipelineSource::FileJson { projection, .. }
             | PipelineSource::JsonFiles { projection, .. }
+            | PipelineSource::CsvFiles { projection, .. }
             | PipelineSource::GzipJson { projection, .. } => BatchSchema {
                 types: vec![ColumnType::Mixed; projection.column_names().len()],
                 names: projection.column_names(),
@@ -480,7 +533,9 @@ impl PipelineSource {
                     MorselSplit::WorkerRanges => (workers, workers, 0),
                 }
             }
-            PipelineSource::JsonFiles { paths, .. } | PipelineSource::RegexFiles { paths, .. } => {
+            PipelineSource::JsonFiles { paths, .. }
+            | PipelineSource::CsvFiles { paths, .. }
+            | PipelineSource::RegexFiles { paths, .. } => {
                 if paths.is_empty() {
                     return (0, 0, 0);
                 }
@@ -535,6 +590,18 @@ impl PipelineSource {
             }
             PipelineSource::JsonFiles { paths, projection } => Box::new(JsonFileScan {
                 path: paths[morsel_id].clone(),
+                schema: self.schema(),
+                projection: projection.clone(),
+                cancelled,
+                stream: None,
+            }),
+            PipelineSource::CsvFiles {
+                paths,
+                delimiter,
+                projection,
+            } => Box::new(CsvFileScan {
+                path: paths[morsel_id].clone(),
+                delimiter: *delimiter,
                 schema: self.schema(),
                 projection: projection.clone(),
                 cancelled,

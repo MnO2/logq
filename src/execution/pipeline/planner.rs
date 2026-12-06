@@ -192,6 +192,21 @@ fn table_source(
                 return None;
             }
         }
+        DataSource::Files(paths, format, _) if crate::execution::datasource::is_delimited_format(format) => {
+            if !allow_multi_files
+                || paths.is_empty()
+                || !paths
+                    .iter()
+                    .all(|path| path.metadata().is_ok_and(|metadata| metadata.is_file()))
+            {
+                return None;
+            }
+            PipelineSource::CsvFiles {
+                paths: Arc::new(paths.clone()),
+                delimiter: crate::execution::datasource::delimited_separator(format)?,
+                projection: leaf_json_proj?.clone(),
+            }
+        }
         DataSource::Files(paths, format, _) if crate::execution::datasource::is_regex_format(format) => {
             if paths.is_empty()
                 || !paths

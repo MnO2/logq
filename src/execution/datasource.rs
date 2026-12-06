@@ -37,8 +37,20 @@ pub(crate) fn is_time_ordered(format: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn is_delimited_format(format: &str) -> bool {
+    matches!(format, "csv" | "tsv")
+}
+
+pub(crate) fn delimited_separator(format: &str) -> Option<u8> {
+    match format {
+        "csv" => Some(b','),
+        "tsv" => Some(b'\t'),
+        _ => None,
+    }
+}
+
 pub(crate) fn is_dynamic_format(format: &str) -> bool {
-    format == "jsonl" || is_regex_format(format)
+    format == "jsonl" || is_delimited_format(format) || is_regex_format(format)
 }
 
 /// The formats a [`RegexFormat`] defines: the built-in `clf` and `combined`, and a
@@ -778,6 +790,8 @@ pub enum ReaderError {
     #[error("{0}")]
     ParseJson(#[from] serde_json::Error),
     #[error("{0}")]
+    CsvParse(String),
+    #[error("{0}")]
     RegexFormat(#[from] RegexFormatError),
 }
 
@@ -944,6 +958,8 @@ pub(crate) enum LogFormat {
     S3,
     Squid,
     Jsonl,
+    Csv,
+    Tsv,
     Regex,
 }
 
@@ -955,6 +971,8 @@ impl LogFormat {
             "s3" => LogFormat::S3,
             "squid" => LogFormat::Squid,
             "jsonl" => LogFormat::Jsonl,
+            "csv" => LogFormat::Csv,
+            "tsv" => LogFormat::Tsv,
             "clf" | "combined" => LogFormat::Regex,
             value if value.starts_with("regex:") => LogFormat::Regex,
             _ => LogFormat::Squid, // default fallback
@@ -975,7 +993,7 @@ impl LogFormat {
             ),
             LogFormat::S3 => (S3Field::field_names(), &*AWS_S3_DATATYPES, S3Field::len()),
             LogFormat::Squid => (SquidLogField::field_names(), &*SQUID_DATATYPES, SquidLogField::len()),
-            LogFormat::Jsonl | LogFormat::Regex => unreachable!(),
+            LogFormat::Jsonl | LogFormat::Csv | LogFormat::Tsv | LogFormat::Regex => unreachable!(),
         }
     }
 }
@@ -991,12 +1009,16 @@ pub struct Reader<R> {
     field_count: usize,
     regex_format: Option<RegexFormat>,
     json: super::json_reader::RecordDecoder,
+    csv: Option<super::csv_batch_scan::CsvRowReader>,
 }
 
 impl<R: io::Read> Reader<R> {
     pub fn new(builder: &ReaderBuilder, rdr: R, file_format: String) -> ReaderResult<Reader<R>> {
         let format = LogFormat::from_str(&file_format);
-        let (field_names, datatypes, field_count) = if !matches!(format, LogFormat::Jsonl | LogFormat::Regex) {
+        let (field_names, datatypes, field_count) = if !matches!(
+            format,
+            LogFormat::Jsonl | LogFormat::Csv | LogFormat::Tsv | LogFormat::Regex
+        ) {
             let (field_names, datatypes, field_count) = format.field_info();
             (field_names.clone(), datatypes.clone(), field_count)
         } else {
@@ -1009,6 +1031,8 @@ impl<R: io::Read> Reader<R> {
         } else {
             None
         };
+        let csv = delimited_separator(&file_format)
+            .map(|delim| super::csv_batch_scan::CsvRowReader::new(delim, builder.required_fields.clone()));
         Ok(Reader {
             rdr: io::BufReader::with_capacity(builder.capacity, rdr),
             format,
@@ -1018,6 +1042,7 @@ impl<R: io::Read> Reader<R> {
             field_count,
             regex_format,
             json: super::json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
+            csv,
         })
     }
 
@@ -1027,6 +1052,9 @@ impl<R: io::Read> Reader<R> {
 
 impl<R: io::Read> RecordRead for Reader<R> {
     fn read_record(&mut self) -> ReaderResult<Option<Record>> {
+        if let Some(csv) = self.csv.as_mut() {
+            return csv.read_record(&mut self.rdr);
+        }
         self.buf.clear();
         let more_data = self.rdr.read_line(&mut self.buf)?;
 

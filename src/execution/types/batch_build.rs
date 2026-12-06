@@ -128,6 +128,22 @@ impl Node {
                                     .map_err(|_| CreateStreamError::Io),
                             );
                         }
+                        if let Some(delim) = crate::execution::datasource::delimited_separator(file_format) {
+                            let fields = effective_json?.clone();
+                            return Some(
+                                crate::execution::datasource::open_path(path)
+                                    .map(|reader| {
+                                        let scan =
+                                            crate::execution::csv_batch_scan::CsvBatchScanOperator::new_projected(
+                                                Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)),
+                                                delim,
+                                                fields,
+                                            );
+                                        wrap_scope(Box::new(scan))
+                                    })
+                                    .map_err(|_| CreateStreamError::Io),
+                            );
+                        }
                         if crate::execution::datasource::is_regex_format(file_format) {
                             let scan = match regex_scan(file_format)? {
                                 Ok(scan) => scan,
@@ -214,15 +230,17 @@ impl Node {
                         Some(Ok(wrap_scope(Box::new(stream))))
                     }
                     DataSource::Files(paths, file_format, table_name) => {
+                        let is_projected_dynamic =
+                            file_format == "jsonl" || crate::execution::datasource::is_delimited_format(file_format);
                         if paths.is_empty()
                             || (crate::execution::datasource::is_dynamic_format(file_format)
-                                && !(file_format == "jsonl" && effective_json.is_some()))
+                                && !(is_projected_dynamic && effective_json.is_some()))
                         {
                             return None;
                         }
                         // Derive the schema without opening any file. The
                         // factory retains one owned query context, not one per path.
-                        let batch_schema = if file_format == "jsonl" {
+                        let batch_schema = if is_projected_dynamic {
                             let names = effective_json?.names().to_vec();
                             BatchSchema {
                                 types: vec![ColumnType::Mixed; names.len()],

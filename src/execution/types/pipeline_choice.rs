@@ -428,9 +428,9 @@ impl Node {
             | Node::OrderBy(_, _, source)
             | Node::GroupBy(_, _, source)
             | Node::Alias(_, _, source) => source.reads_only_jsonl(),
-            _ => self
-                .find_datasource_format()
-                .is_some_and(|(format, _)| format == "jsonl"),
+            _ => self.find_datasource_format().is_some_and(|(format, _)| {
+                format == "jsonl" || crate::execution::datasource::is_delimited_format(&format)
+            }),
         }
     }
 
@@ -465,7 +465,9 @@ impl Node {
 
     pub(super) fn prefix_requires_row_scan(&self) -> bool {
         match self {
-            Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), _) => format == "jsonl",
+            Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), _) => {
+                format == "jsonl" || crate::execution::datasource::is_delimited_format(format)
+            }
             Node::Map(_, source)
             | Node::Filter(source, _)
             | Node::Distinct(source)

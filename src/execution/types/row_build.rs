@@ -26,7 +26,7 @@ pub(crate) fn resolve_threads(requested: usize) -> usize {
 
 fn projected_reader(format: &str, fields: Option<&JsonProjection>) -> ReaderBuilder {
     let builder = ReaderBuilder::new(format.to_string());
-    if format == "jsonl" {
+    if format == "jsonl" || crate::execution::datasource::is_delimited_format(format) {
         if let Some(fields) = fields {
             return builder.with_json_projection(fields.clone());
         }
