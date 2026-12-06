@@ -36,6 +36,7 @@ pub(crate) enum WorkerOp {
     JoinKeyTag {
         table: Arc<HashJoinTable>,
         key_fields: Vec<PathExpr>,
+        report_first_active: bool,
     },
     Filter {
         formula: Formula,
@@ -158,9 +159,16 @@ impl WorkerOp {
                 scope.clone(),
                 registry.clone(),
             )),
-            WorkerOp::JoinKeyTag { table, key_fields } => {
-                Box::new(JoinKeyTagOperator::new(child, table.clone(), key_fields.clone()))
-            }
+            WorkerOp::JoinKeyTag {
+                table,
+                key_fields,
+                report_first_active,
+            } => Box::new(JoinKeyTagOperator::new_with_first_row(
+                child,
+                table.clone(),
+                key_fields.clone(),
+                *report_first_active,
+            )),
             WorkerOp::Filter {
                 formula,
                 scope,

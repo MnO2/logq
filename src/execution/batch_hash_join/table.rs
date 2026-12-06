@@ -346,12 +346,20 @@ impl HashJoinTable {
             Ok(JoinHashIndex::Empty)
         } else if let Some(key_col) = direct_single_key {
             match &columns[key_col] {
-                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, &mut reservation),
-                BuildColumn::Utf8 { data, offsets, .. } => Self::build_utf8_index(data, offsets, &mut reservation),
-                other => Self::build_generic_single_col_index(other, num_indexed, &mut reservation),
+                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, None, &mut reservation),
+                BuildColumn::Utf8 { data, offsets, .. } => {
+                    Self::build_utf8_index(data, offsets, None, &mut reservation)
+                }
+                other => Self::build_generic_single_col_index(other, num_indexed, None, &mut reservation),
             }
         } else {
-            Self::build_generic_index(generic_key_arena, &generic_key_spans, &mut reservation)
+            Self::build_generic_index(
+                generic_key_arena,
+                &generic_key_spans,
+                None,
+                num_indexed,
+                &mut reservation,
+            )
         };
 
         let index = match index_res {
@@ -424,9 +432,22 @@ impl HashJoinTable {
 
     /// [`Self::build`] charged to `tracker` (see [`Self::build_tracker`]).
     pub(crate) fn build_in(
+        right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        tracker: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        Self::build_in_with_unmatched(right, right_key_fields, tracker, false)
+    }
+
+    /// Build a hash join table charged to `tracker`. When `retain_absent_keys` is true
+    /// (used for the left table of a left-built `LEFT JOIN`), rows whose join key is `NULL`
+    /// or `MISSING` are still stored in `columns` at their exact input row index so they are
+    /// replayed as unmatched rows, without being inserted into the hash index.
+    pub(crate) fn build_in_with_unmatched(
         mut right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         tracker: MemoryTracker,
+        retain_absent_keys: bool,
     ) -> StreamResult<Arc<Self>> {
         let names = right.schema().names.clone();
         let scopes = right.scopes().to_vec();
@@ -454,7 +475,10 @@ impl HashJoinTable {
         // column we can specialize straight from `columns[key_col]` after building!
         let mut generic_key_arena: Vec<u8> = Vec::new();
         let mut generic_key_spans: Vec<(u32, u32)> = Vec::new();
+        let mut generic_row_ids: Vec<u32> = Vec::new();
+        let mut key_present: Vec<bool> = Vec::new();
         let mut key_buf: Vec<u8> = Vec::new();
+        let mut num_stored: usize = 0;
         let mut num_indexed: usize = 0;
 
         while let Some(batch) = right.next_batch()? {
@@ -469,7 +493,7 @@ impl HashJoinTable {
                     }
                 }
 
-                // Skip rows with NULL or MISSING join key (SQL: NULL != NULL).
+                // Check whether any join key is NULL or MISSING (SQL: NULL != NULL).
                 let mut key_absent = false;
                 for (k_idx, key_path) in right_key_fields.iter().enumerate() {
                     let Some((col_idx, next_seg)) = resolved_keys[k_idx] else {
@@ -489,7 +513,7 @@ impl HashJoinTable {
                         }
                     }
                 }
-                if key_absent {
+                if key_absent && !retain_absent_keys {
                     continue;
                 }
 
@@ -499,46 +523,65 @@ impl HashJoinTable {
                     row_bytes = row_bytes.saturating_add(columns[c].append_from(col, row));
                 }
 
-                if direct_single_key.is_none() {
-                    key_buf.clear();
-                    for (k_idx, key_path) in right_key_fields.iter().enumerate() {
-                        let (col_idx, next_seg) = resolved_keys[k_idx].expect("checked non-absent");
-                        if next_seg >= key_path.path_segments.len() {
-                            encode_column(&batch.columns[col_idx], row, &mut key_buf);
-                        } else {
-                            let val = extract_path_value(&batch, row, key_path, col_idx, next_seg);
-                            let tmp = TypedColumn::Mixed {
-                                data: vec![val],
-                                null: Bitmap::all_set(1),
-                                missing: Bitmap::all_set(1),
-                            };
-                            encode_column(&tmp, 0, &mut key_buf);
+                if retain_absent_keys {
+                    key_present.push(!key_absent);
+                }
+                if !key_absent {
+                    if direct_single_key.is_none() {
+                        key_buf.clear();
+                        for (k_idx, key_path) in right_key_fields.iter().enumerate() {
+                            let (col_idx, next_seg) = resolved_keys[k_idx].expect("checked non-absent");
+                            if next_seg >= key_path.path_segments.len() {
+                                encode_column(&batch.columns[col_idx], row, &mut key_buf);
+                            } else {
+                                let val = extract_path_value(&batch, row, key_path, col_idx, next_seg);
+                                let tmp = TypedColumn::Mixed {
+                                    data: vec![val],
+                                    null: Bitmap::all_set(1),
+                                    missing: Bitmap::all_set(1),
+                                };
+                                encode_column(&tmp, 0, &mut key_buf);
+                            }
                         }
+                        let start = generic_key_arena.len() as u32;
+                        generic_key_arena.extend_from_slice(&key_buf);
+                        let end = generic_key_arena.len() as u32;
+                        generic_key_spans.push((start, end));
+                        if retain_absent_keys {
+                            generic_row_ids.push(num_stored as u32);
+                        }
+                        row_bytes = row_bytes.saturating_add(key_buf.len() + 8);
                     }
-                    let start = generic_key_arena.len() as u32;
-                    generic_key_arena.extend_from_slice(&key_buf);
-                    let end = generic_key_arena.len() as u32;
-                    generic_key_spans.push((start, end));
-                    row_bytes = row_bytes.saturating_add(key_buf.len() + 8);
+                    num_indexed += 1;
                 }
 
                 reservation.add(row_bytes)?;
-                num_indexed += 1;
+                num_stored += 1;
             }
         }
         right.close();
 
         // Build the most specialized index from the accumulated rows.
+        let present = retain_absent_keys.then_some(key_present.as_slice());
         let index = if num_indexed == 0 {
             JoinHashIndex::Empty
         } else if let Some(key_col) = direct_single_key {
             match &columns[key_col] {
-                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, &mut reservation)?,
-                BuildColumn::Utf8 { data, offsets, .. } => Self::build_utf8_index(data, offsets, &mut reservation)?,
-                other => Self::build_generic_single_col_index(other, num_indexed, &mut reservation)?,
+                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, present, &mut reservation)?,
+                BuildColumn::Utf8 { data, offsets, .. } => {
+                    Self::build_utf8_index(data, offsets, present, &mut reservation)?
+                }
+                other => Self::build_generic_single_col_index(other, num_stored, present, &mut reservation)?,
             }
         } else {
-            Self::build_generic_index(generic_key_arena, &generic_key_spans, &mut reservation)?
+            let row_ids = retain_absent_keys.then_some(generic_row_ids.as_slice());
+            Self::build_generic_index(
+                generic_key_arena,
+                &generic_key_spans,
+                row_ids,
+                num_stored,
+                &mut reservation,
+            )?
         };
 
         Ok(Arc::new(Self {
@@ -547,7 +590,7 @@ impl HashJoinTable {
             scopes,
             first_row_present,
             saw_any_row,
-            rows: num_indexed,
+            rows: num_stored,
             index,
             _memory: reservation,
         }))
@@ -584,6 +627,7 @@ impl HashJoinTable {
             let Some(TypedColumn::Int64 { data: bucket_of, .. }) = batch.columns.get(num_cols) else {
                 return Err(StreamError::General("join input carries no bucket column".into()));
             };
+            let mut batch_bytes: usize = 0;
             for row in 0..batch.len {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
@@ -594,12 +638,21 @@ impl HashJoinTable {
                         first_row_present[c] = !is_column_missing(col, row);
                     }
                 }
+                // Negative bucket is a first-active-row presence sentinel emitted for LEFT JOIN
+                // so `saw_any_row` / `first_row_present` match right row 0 even when unmatched.
+                let bucket = bucket_of[row];
+                if bucket < 0 {
+                    continue;
+                }
                 let mut row_bytes: usize = 16; // chain link + bucket, as charged by `build`
                 for (c, col) in batch.columns[..num_cols].iter().enumerate() {
                     row_bytes = row_bytes.saturating_add(columns[c].append_from(col, row));
                 }
-                buckets.push(bucket_of[row] as u32);
-                reservation.add(row_bytes)?;
+                buckets.push(bucket as u32);
+                batch_bytes = batch_bytes.saturating_add(row_bytes);
+            }
+            if batch_bytes > 0 {
+                reservation.add(batch_bytes)?;
             }
         }
         tagged.close();
@@ -625,6 +678,7 @@ impl HashJoinTable {
             // A bucket is named by the first left row with its key; the later left rows with
             // that key (after it in the left table's chain) read the same chain.
             let left_next = left.chain_next();
+            debug_assert_eq!(left_next.len(), left.rows);
             for bucket in 0..left.rows {
                 if tails[bucket] == NO_ROW {
                     continue;
@@ -665,10 +719,17 @@ impl HashJoinTable {
         }
     }
 
-    fn build_int64_index(data: &[i64], reservation: &mut MemoryReservation) -> StreamResult<JoinHashIndex> {
+    fn build_int64_index(
+        data: &[i64],
+        present: Option<&[bool]>,
+        reservation: &mut MemoryReservation,
+    ) -> StreamResult<JoinHashIndex> {
         let mut min_key = i64::MAX;
         let mut max_key = i64::MIN;
-        for &k in data {
+        for (idx, &k) in data.iter().enumerate() {
+            if present.is_some_and(|p| !p[idx]) {
+                continue;
+            }
             if k < min_key {
                 min_key = k;
             }
@@ -685,6 +746,9 @@ impl HashJoinTable {
             let mut heads = vec![NO_ROW; len];
             let mut tails = vec![NO_ROW; len];
             for (idx, &k) in data.iter().enumerate() {
+                if present.is_some_and(|p| !p[idx]) {
+                    continue;
+                }
                 let slot = k.wrapping_sub(min_key) as usize;
                 let row_id = idx as u32;
                 if heads[slot] == NO_ROW {
@@ -701,6 +765,9 @@ impl HashJoinTable {
         // Sparse Int64 hash table preserving build order via (key, head, tail).
         let mut build_table: HashTable<(i64, u32, u32)> = HashTable::with_capacity(data.len());
         for (idx, &k) in data.iter().enumerate() {
+            if present.is_some_and(|p| !p[idx]) {
+                continue;
+            }
             let row_id = idx as u32;
             let h = hash_i64(k);
             if let Some((_, _, tail)) = build_table.find_mut(h, |&(ek, _, _)| ek == k) {
@@ -725,6 +792,7 @@ impl HashJoinTable {
     fn build_utf8_index(
         data: &[u8],
         offsets: &[u32],
+        present: Option<&[bool]>,
         reservation: &mut MemoryReservation,
     ) -> StreamResult<JoinHashIndex> {
         let n = offsets.len().saturating_sub(1);
@@ -735,6 +803,9 @@ impl HashJoinTable {
         let mut next = vec![NO_ROW; n];
 
         for idx in 0..n {
+            if present.is_some_and(|p| !p[idx]) {
+                continue;
+            }
             let s = offsets[idx] as usize;
             let e = offsets[idx + 1] as usize;
             let slice = &data[s..e];
@@ -780,27 +851,43 @@ impl HashJoinTable {
     fn build_generic_single_col_index(
         col: &BuildColumn,
         num_rows: usize,
+        present: Option<&[bool]>,
         reservation: &mut MemoryReservation,
     ) -> StreamResult<JoinHashIndex> {
         let all_indices: Vec<u32> = (0..num_rows as u32).collect();
         let typed = col.gather(&all_indices, UnmatchedFill::Missing);
         let mut arena = Vec::new();
         let mut spans = Vec::with_capacity(num_rows);
+        let mut row_ids = Vec::new();
         let mut buf = Vec::new();
         for row in 0..num_rows {
+            if present.is_some_and(|p| !p[row]) {
+                continue;
+            }
             buf.clear();
             encode_column(&typed, row, &mut buf);
             let s = arena.len() as u32;
             arena.extend_from_slice(&buf);
             let e = arena.len() as u32;
             spans.push((s, e));
+            if present.is_some() {
+                row_ids.push(row as u32);
+            }
         }
-        Self::build_generic_index(arena, &spans, reservation)
+        Self::build_generic_index(
+            arena,
+            &spans,
+            present.map(|_| row_ids.as_slice()),
+            num_rows,
+            reservation,
+        )
     }
 
     fn build_generic_index(
         raw_arena: Vec<u8>,
         raw_spans: &[(u32, u32)],
+        row_ids: Option<&[u32]>,
+        total_rows: usize,
         reservation: &mut MemoryReservation,
     ) -> StreamResult<JoinHashIndex> {
         let n = raw_spans.len();
@@ -808,12 +895,12 @@ impl HashJoinTable {
         let mut arena: Vec<u8> = Vec::new();
         let mut spans: Vec<(u32, u32)> = Vec::new();
         let mut build_table: HashTable<(u32, u32, u32)> = HashTable::with_capacity(n);
-        let mut next = vec![NO_ROW; n];
+        let mut next = vec![NO_ROW; total_rows];
 
         for (idx, &(rs, re)) in raw_spans.iter().enumerate() {
             let slice = &raw_arena[rs as usize..re as usize];
             let h = hash_bytes(&hasher, slice);
-            let row_id = idx as u32;
+            let row_id = row_ids.map_or(idx as u32, |ids| ids[idx]);
             if let Some((_, _, tail)) = build_table.find_mut(h, |&(span_idx, _, _)| {
                 let (as_, ae) = spans[span_idx as usize];
                 &arena[as_ as usize..ae as usize] == slice

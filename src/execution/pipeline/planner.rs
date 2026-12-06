@@ -507,7 +507,7 @@ fn extract_pipeline(
             right,
             equi_keys,
             residual,
-            ..
+            join_type,
         } => {
             let join_options = BatchOptions { fixed_scan, ..options };
             match crate::execution::join_build::bucket_join_source(
@@ -515,6 +515,7 @@ fn extract_pipeline(
                 right,
                 equi_keys,
                 residual.as_deref(),
+                *join_type,
                 variables,
                 registry,
                 join_options,
@@ -739,10 +740,12 @@ pub(crate) fn try_build_parallel_streaming(
 /// `node` is not such a pipeline (the caller then tags a sequential stream).
 ///
 /// `options` are those of `node`'s parent, the join.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_build_parallel_tagged(
     node: &Node,
     table: Arc<HashJoinTable>,
     key_fields: Vec<PathExpr>,
+    report_first_active: bool,
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     required_fields: &[usize],
@@ -752,7 +755,11 @@ pub(crate) fn try_build_parallel_tagged(
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    ops.push(WorkerOp::JoinKeyTag { table, key_fields });
+    ops.push(WorkerOp::JoinKeyTag {
+        table,
+        key_fields,
+        report_first_active,
+    });
     let stream = MorselStreamingStream::new(
         source,
         ops,

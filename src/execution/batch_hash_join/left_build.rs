@@ -32,10 +32,24 @@ pub(crate) struct JoinKeyTagOperator {
     key_buf: Vec<u8>,
     schema: BatchSchema,
     scopes: Vec<ColumnScope>,
+    /// When true (LEFT JOIN), also retain the first active row in this stream with sentinel
+    /// bucket `-1` if it does not match any left key, so `build_bucketed` captures exact
+    /// `saw_any_row` and `first_row_present` metadata from right row 0.
+    report_first_active: bool,
 }
 
 impl JoinKeyTagOperator {
+    #[cfg(test)]
     pub(crate) fn new(child: Box<dyn BatchStream>, table: Arc<HashJoinTable>, key_fields: Vec<PathExpr>) -> Self {
+        Self::new_with_first_row(child, table, key_fields, false)
+    }
+
+    pub(crate) fn new_with_first_row(
+        child: Box<dyn BatchStream>,
+        table: Arc<HashJoinTable>,
+        key_fields: Vec<PathExpr>,
+        report_first_active: bool,
+    ) -> Self {
         let resolved_keys = key_fields
             .iter()
             .map(|path| resolve_column_path(&child.schema().names, child.scopes(), path))
@@ -49,6 +63,7 @@ impl JoinKeyTagOperator {
             key_buf: Vec::new(),
             schema,
             scopes,
+            report_first_active,
         }
     }
 
@@ -75,15 +90,24 @@ impl BatchStream for JoinKeyTagOperator {
             let mut matched = Bitmap::all_unset(batch.len);
             let mut matches = 0usize;
             for row in 0..batch.len {
-                let head = if batch.selection.is_active(row, batch.len) {
-                    self.table
-                        .probe_head(&self.key_fields, &self.resolved_keys, &mut self.key_buf, &batch, row)
-                } else {
-                    NO_ROW
-                };
-                if head == NO_ROW {
+                if !batch.selection.is_active(row, batch.len) {
                     buckets.push(0i64);
+                    continue;
+                }
+                let head = self
+                    .table
+                    .probe_head(&self.key_fields, &self.resolved_keys, &mut self.key_buf, &batch, row);
+                if head == NO_ROW {
+                    if self.report_first_active {
+                        self.report_first_active = false;
+                        buckets.push(-1i64);
+                        matched.set(row);
+                        matches += 1;
+                    } else {
+                        buckets.push(0i64);
+                    }
                 } else {
+                    self.report_first_active = false;
                     buckets.push(i64::from(head));
                     matched.set(row);
                     matches += 1;
@@ -241,11 +265,12 @@ pub(crate) struct BucketJoinSource {
     right: Arc<HashJoinTable>,
     left_keys: Vec<PathExpr>,
     residual: Option<Formula>,
+    join_type: LogicalJoinType,
     projections: Option<Arc<ScopedProjections>>,
     variables: Variables,
     registry: Arc<FunctionRegistry>,
-    /// `pairs_before[i]`: candidate pairs of the left rows before row `i`; one entry more
-    /// than there are rows.
+    /// `pairs_before[i]`: candidate pairs (or 1 for unmatched LEFT rows) of the left rows
+    /// before row `i`; one entry more than there are rows.
     pub(super) pairs_before: Arc<Vec<u64>>,
     plan: JoinOutputPlan,
 }
@@ -253,11 +278,13 @@ pub(crate) struct BucketJoinSource {
 impl BucketJoinSource {
     /// `left` is the left input's table and `right` the table [`HashJoinTable::build_bucketed`]
     /// made of the right input for it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         left: Arc<HashJoinTable>,
         right: Arc<HashJoinTable>,
         left_keys: Vec<PathExpr>,
         residual: Option<Formula>,
+        join_type: LogicalJoinType,
         projections: Option<&ScopedProjections>,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
@@ -265,22 +292,37 @@ impl BucketJoinSource {
         let mut pairs_before = Vec::with_capacity(left.rows + 1);
         let mut pairs = 0u64;
         pairs_before.push(pairs);
-        if let JoinHashIndex::ByProbeRow { matches, .. } = &right.index {
-            for &count in matches {
-                pairs += u64::from(count);
-                pairs_before.push(pairs);
+        match (&right.index, join_type) {
+            (JoinHashIndex::ByProbeRow { matches, .. }, LogicalJoinType::Inner) => {
+                for &count in matches {
+                    pairs += u64::from(count);
+                    pairs_before.push(pairs);
+                }
             }
-        } else {
-            // No right row matched: no left row has a pair.
-            pairs_before.resize(left.rows + 1, 0);
+            (JoinHashIndex::ByProbeRow { matches, .. }, LogicalJoinType::Left) => {
+                for &count in matches {
+                    pairs += u64::from(count).max(1);
+                    pairs_before.push(pairs);
+                }
+            }
+            (_, LogicalJoinType::Left) => {
+                for i in 1..=left.rows {
+                    pairs_before.push(i as u64);
+                }
+            }
+            (_, _) => {
+                // No right row matched: no left row has a pair.
+                pairs_before.resize(left.rows + 1, 0);
+            }
         }
         let replay = TableReplayStream::new(left.clone());
-        let plan = right.output_plan(replay.schema(), replay.scopes(), LogicalJoinType::Inner, projections);
+        let plan = right.output_plan(replay.schema(), replay.scopes(), join_type, projections);
         Self {
             left,
             right,
             left_keys,
             residual,
+            join_type,
             projections: projections.cloned().map(Arc::new),
             variables,
             registry,
@@ -347,7 +389,7 @@ impl BucketJoinSource {
                 self.right.clone(),
                 self.left_keys.clone(),
                 self.residual.clone(),
-                LogicalJoinType::Inner,
+                self.join_type,
                 self.projections.as_deref(),
                 self.variables.clone(),
                 self.registry.clone(),

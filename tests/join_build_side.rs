@@ -1019,10 +1019,15 @@ fn explain_reports_the_build_side_chosen_from_file_sizes() {
     assert!(explain(&tables, small_right, Build::Auto).contains("Hash join build side: right"));
     assert!(explain(&tables, small_left, Build::Right).contains("Hash join build side: right"));
     assert!(explain(&tables, small_right, Build::Left).contains("Hash join build side: left"));
-    // Outer joins keep the right side.
-    let outer = "select s.t as st from s left join b on s.k = b.k";
-    assert!(explain(&tables, outer, Build::Auto).contains("Hash join build side: right"));
-    assert!(explain(&tables, outer, Build::Left).contains("Hash join build side: right"));
+    // LEFT joins (and RIGHT joins, which desugar to swapped LEFT joins) also build on the smaller side.
+    let left_outer = "select s.t as st from s left join b on s.k = b.k";
+    assert!(explain(&tables, left_outer, Build::Auto).contains("Hash join build side: left"));
+    assert!(explain(&tables, left_outer, Build::Left).contains("Hash join build side: left"));
+    assert!(explain(&tables, left_outer, Build::Right).contains("Hash join build side: right"));
+    let right_outer_small_left = "select s.t as st from s right join b on s.k = b.k";
+    assert!(explain(&tables, right_outer_small_left, Build::Auto).contains("Hash join build side: right"));
+    let right_outer_small_right = "select s.t as st from b right join s on s.k = b.k";
+    assert!(explain(&tables, right_outer_small_right, Build::Auto).contains("Hash join build side: left"));
     // Inputs of similar size keep the right side.
     let twins = Tables::new(&[
         ("s", "{\"k\": 1, \"t\": \"s1\"}\n{\"k\": 2, \"t\": \"s2\"}\n"),
@@ -1078,6 +1083,88 @@ fn a_memory_budget_is_charged_for_the_side_that_is_built() {
         for build in BUILDS {
             let budgeted = outcome(&tables.files(all_match, threads, build, &["--max-memory", "64KiB"]));
             assert_eq!(budgeted, reference, "{threads} thread(s), build side {build:?}");
+        }
+    }
+}
+
+/// `LEFT JOIN` built on the left input (`BucketJoin`) preserves unmatched left rows (including
+/// rows with `NULL`/`MISSING` keys, empty right tables, right row 0 not matching any left row,
+/// bare-column `NULL` vs `MISSING` vs left-fallback padding, residual rejections, and residual
+/// error ordering) identically to right-side build and the row oracle.
+#[test]
+fn left_join_left_build_preserves_unmatched_padding_null_keys_and_residuals() {
+    let tables = Tables::new(&[
+        (
+            "l",
+            concat!(
+                "{\"k\": 1, \"sk\": \"a\", \"lt\": \"l1\", \"shared\": \"left1\", \"x\": 10}\n",
+                "{\"k\": null, \"sk\": null, \"lt\": \"l_null\", \"shared\": \"left_null\", \"x\": 20}\n",
+                "{\"lt\": \"l_miss\", \"shared\": \"left_miss\", \"x\": 30}\n",
+                "{\"k\": 2, \"sk\": \"b\", \"lt\": \"l2\", \"shared\": \"left2\", \"x\": 40}\n",
+                "{\"k\": 1.0, \"sk\": \"a\", \"lt\": \"l1f\", \"shared\": \"left1f\", \"x\": 50}\n",
+                "{\"k\": 99, \"sk\": \"z\", \"lt\": \"l99\", \"shared\": \"left99\", \"x\": 60}\n",
+            ),
+        ),
+        (
+            "r",
+            concat!(
+                // Row 0 deliberately does NOT match any left key, and carries `present_in_r0`
+                // while omitting `absent_in_r0`, exercising exact first-row bare-column padding.
+                "{\"k\": 777, \"sk\": \"nomatch\", \"rt\": \"r0\", \"present_in_r0\": \"yes\", \"shared\": \"right0\", \"y\": 5}\n",
+                "{\"k\": 1, \"sk\": \"a\", \"rt\": \"r1a\", \"present_in_r0\": \"p1\", \"absent_in_r0\": \"a1\", \"shared\": \"right1\", \"y\": 10}\n",
+                "{\"k\": 1, \"sk\": \"a\", \"rt\": \"r1b\", \"present_in_r0\": \"p2\", \"absent_in_r0\": \"a2\", \"y\": 25}\n",
+                "{\"k\": 2, \"sk\": \"b\", \"rt\": \"r2\", \"present_in_r0\": \"p3\", \"y\": 100}\n",
+                "{\"k\": null, \"sk\": null, \"rt\": \"r_null\", \"y\": 1}\n",
+            ),
+        ),
+        ("empty_r", ""),
+        ("all_null_l", "{\"k\": null, \"lt\": \"n1\"}\n{\"lt\": \"m1\"}\n"),
+    ]);
+
+    let queries = [
+        // Int64/Float64 cross-type keys + NULL/MISSING left keys + unmatched right row 0 bare vs qualified
+        "select l.lt as lt, r.rt as rt, r.present_in_r0 is missing as qual_miss, present_in_r0 is null as bare_null, absent_in_r0 is missing as abs_miss, shared from l left join r on l.k = r.k",
+        // UTF-8 key index with absent left keys
+        "select l.lt as lt, r.rt as rt, present_in_r0 from l left join r on l.sk = r.sk",
+        // Multi-key generic index with absent left keys
+        "select l.lt as lt, r.rt as rt from l left join r on l.k = r.k and l.sk = r.sk",
+        // Residual rejecting all matches for some left rows (must emit padded unmatched row)
+        "select l.lt as lt, r.rt as rt, present_in_r0 from l left join r on l.k = r.k and l.x > r.y",
+        // Aggregation over left-built LEFT JOIN
+        "select l.lt as lt, count(r.rt) as matched, count(*) as total, first(r.rt) as frt from l left join r on l.k = r.k group by l.lt",
+        // Non-empty left LEFT JOIN empty right (must emit all left rows, saw_any_row == false)
+        "select l.lt as lt, empty_r.rt is missing as em, shared from l left join empty_r on l.k = empty_r.k",
+        // All-NULL/MISSING left table LEFT JOIN non-empty right (empty index, non-empty left)
+        "select all_null_l.lt as lt, r.rt is missing as rm, present_in_r0 is null as pnull from all_null_l left join r on all_null_l.k = r.k",
+        // Empty left LEFT JOIN non-empty right (0 output rows)
+        "select empty_r.k as ek, r.rt as rt from empty_r left join r on empty_r.k = r.k",
+        // Residual error ordering on LEFT JOIN
+        "select l.lt as lt, r.rt as rt from l left join r on l.k = r.k and (l.x / (r.y - 10)) > 0",
+    ];
+
+    for sql in queries {
+        let leftmost = if sql.contains("from all_null_l") {
+            "all_null_l"
+        } else if sql.contains("from empty_r") {
+            "empty_r"
+        } else {
+            "l"
+        };
+        let expected = outcome(&tables.rows(sql, leftmost, &[]));
+        for threads in [1, 4] {
+            for build in [
+                Build::Auto,
+                Build::Right,
+                Build::Left,
+                Build::RequireLeft,
+                Build::RequireLeftInMorsels,
+            ] {
+                let actual = outcome(&tables.files(sql, threads, build, &[]));
+                assert_eq!(
+                    actual, expected,
+                    "LEFT JOIN mismatch for `{sql}` at {threads} thread(s), build={build:?}"
+                );
+            }
         }
     }
 }

@@ -103,9 +103,9 @@ pub(crate) fn planned_build(left: &Node, right: &Node, join_type: LogicalJoinTyp
 
 /// The build side for a join of `join_type` over inputs of `sizes` bytes (left, right).
 fn choose(hook: Option<Hook>, join_type: LogicalJoinType, sizes: Option<(u64, u64)>) -> BuildSide {
-    // Outer joins pad unmatched rows from the right input's first row, which the tagged
-    // right input does not carry; they keep the right-side build.
-    if join_type != LogicalJoinType::Inner {
+    // INNER and LEFT equi-joins both support left-side bucketed build (`bucketJoin_eq_joinSpec`
+    // in `lean/Logq/Join.lean`); RIGHT joins keep the right-side build.
+    if !matches!(join_type, LogicalJoinType::Inner | LogicalJoinType::Left) {
         return BuildSide::Right;
     }
     match (hook, sizes) {
@@ -183,23 +183,28 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
 /// says so. `Err(Some(_))` is the error to report instead, under `LOGQ_JOIN_BUILD=require-left`.
 ///
 /// `options` are the join's own (those its children are built with).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bucket_join_source(
     left: &Node,
     right: &Node,
     equi_keys: &[(PathExpr, PathExpr)],
     residual: Option<&Formula>,
+    join_type: LogicalJoinType,
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     options: BatchOptions<'_>,
 ) -> Result<BucketJoinSource, Option<CreateStreamError>> {
     let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-    match build_tables(left, right, &left_keys, right_keys, variables, registry, options) {
+    match build_tables(
+        left, right, &left_keys, right_keys, join_type, variables, registry, options,
+    ) {
         Some((left_table, right_table)) => Ok(BucketJoinSource::new(
             left_table,
             right_table,
             left_keys,
             residual.cloned(),
+            join_type,
             options.scoped_projections,
             variables.clone(),
             registry.clone(),
@@ -212,29 +217,34 @@ pub(crate) fn bucket_join_source(
 }
 
 /// The left input's table and the table of the right rows that match it.
+#[allow(clippy::too_many_arguments)]
 fn build_tables(
     left: &Node,
     right: &Node,
     left_keys: &[PathExpr],
     right_keys: Vec<PathExpr>,
+    join_type: LogicalJoinType,
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     options: BatchOptions<'_>,
 ) -> Option<(Arc<HashJoinTable>, Arc<HashJoinTable>)> {
     let tracker = HashJoinTable::build_tracker(options.memory.clone());
+    let is_left_outer = join_type == LogicalJoinType::Left;
 
     // The left input is read to its end and closed before the right one is opened.
     let left_fields = left.compute_required_fields_for_batch();
     let left_stream = left
         .try_get_batch_limited(variables, registry, &left_fields, None, options)?
         .ok()?;
-    let left_table = HashJoinTable::build_in(left_stream, left_keys, tracker.clone()).ok()?;
+    let left_table =
+        HashJoinTable::build_in_with_unmatched(left_stream, left_keys, tracker.clone(), is_left_outer).ok()?;
 
     let right_fields = right.compute_required_fields_for_batch();
     let tagged = match crate::execution::pipeline::planner::try_build_parallel_tagged(
         right,
         left_table.clone(),
         right_keys.clone(),
+        is_left_outer,
         variables,
         registry,
         &right_fields,
@@ -245,7 +255,12 @@ fn build_tables(
             let right_stream = right
                 .try_get_batch_limited(variables, registry, &right_fields, None, options)?
                 .ok()?;
-            Box::new(JoinKeyTagOperator::new(right_stream, left_table.clone(), right_keys))
+            Box::new(JoinKeyTagOperator::new_with_first_row(
+                right_stream,
+                left_table.clone(),
+                right_keys,
+                is_left_outer,
+            ))
         }
     };
     let right_table = HashJoinTable::build_bucketed(tagged, &left_table, tracker).ok()?;
@@ -284,7 +299,12 @@ mod tests {
             (None, Right),
         ] {
             assert_eq!(choose(None, Inner, sizes), side, "{sizes:?}");
-            assert_eq!(choose(None, LogicalJoinType::Left, sizes), Right, "LEFT JOIN {sizes:?}");
+            assert_eq!(choose(None, LogicalJoinType::Left, sizes), side, "LEFT JOIN {sizes:?}");
+            assert_eq!(
+                choose(None, LogicalJoinType::Right, sizes),
+                Right,
+                "RIGHT JOIN {sizes:?}"
+            );
             assert_eq!(choose(Some(Hook::Left), Inner, sizes), Left, "hook left {sizes:?}");
             assert_eq!(
                 choose(Some(Hook::RequireLeft), Inner, sizes),
@@ -294,8 +314,13 @@ mod tests {
             assert_eq!(choose(Some(Hook::Right), Inner, sizes), Right, "hook right {sizes:?}");
             assert_eq!(
                 choose(Some(Hook::Left), LogicalJoinType::Left, sizes),
-                Right,
+                Left,
                 "hook, LEFT JOIN"
+            );
+            assert_eq!(
+                choose(Some(Hook::Left), LogicalJoinType::Right, sizes),
+                Right,
+                "hook, RIGHT JOIN"
             );
         }
     }

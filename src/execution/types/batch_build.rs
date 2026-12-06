@@ -676,6 +676,7 @@ impl Node {
                         right,
                         equi_keys,
                         residual.as_deref(),
+                        *join_type,
                         variables,
                         registry,
                         options,
