@@ -39,8 +39,9 @@ pub(crate) struct KeyResolver {
     /// The last key seen at each position, in slots of `PREDICTED_KEY_BYTES` bytes.
     keys: Vec<u8>,
     /// For each position, the remembered key's length (`usize::MAX` when the key was too
-    /// long to remember) and its field.
-    predictions: Vec<(usize, Option<usize>)>,
+    /// long to remember), its field, and whether the key bytes are pure unescaped JSON ASCII
+    /// (`0x20..0x80` excluding `"` and `\`), allowing direct raw-quote matching in the scanner.
+    predictions: Vec<(usize, Option<usize>, bool)>,
     #[cfg(test)]
     misses: usize,
 }
@@ -70,13 +71,41 @@ impl KeyResolver {
         if self.fields.is_empty() {
             return None;
         }
-        if let Some(&(len, field)) = self.predictions.get(position) {
+        if let Some(&(len, field, _)) = self.predictions.get(position) {
             let start = position * PREDICTED_KEY_BYTES;
             if len == key.len() && self.keys[start..start + len] == *key {
                 return field;
             }
         }
         self.resolve_and_remember(position, key)
+    }
+
+    /// Fast raw-byte match for the predicted key at `position` directly from the JSON input
+    /// starting at `pos` (opening `"`). Succeeds only when the remembered key is pure ASCII
+    /// with no `"`, `\`, or control bytes and `bytes[pos..]` matches `"<key>"` verbatim,
+    /// returning `(pos_after_closing_quote, resolved_field)` without calling `parse_string`
+    /// or `validate_text`.
+    #[inline]
+    pub(crate) fn match_predicted_quoted(
+        &self,
+        position: usize,
+        bytes: &[u8],
+        pos: usize,
+    ) -> Option<(usize, Option<usize>)> {
+        let &(len, field, plain_ascii) = self.predictions.get(position)?;
+        if !plain_ascii {
+            return None;
+        }
+        let end = pos.checked_add(1)?.checked_add(len)?;
+        if end >= bytes.len() {
+            return None;
+        }
+        let start = position * PREDICTED_KEY_BYTES;
+        if bytes[pos] == b'"' && bytes[end] == b'"' && bytes[pos + 1..end] == self.keys[start..start + len] {
+            Some((end + 1, field))
+        } else {
+            None
+        }
     }
 
     #[cold]
@@ -90,24 +119,27 @@ impl KeyResolver {
         // The object's earlier positions were resolved first, so at most this slot is new.
         if position < MAX_PREDICTED_KEYS && position <= self.predictions.len() {
             if position == self.predictions.len() {
-                self.predictions.push((usize::MAX, None));
+                self.predictions.push((usize::MAX, None, false));
                 self.keys.resize(self.keys.len() + PREDICTED_KEY_BYTES, 0);
             }
-            let len = if key.len() <= PREDICTED_KEY_BYTES {
+            let (len, plain_ascii) = if key.len() <= PREDICTED_KEY_BYTES {
                 let start = position * PREDICTED_KEY_BYTES;
                 self.keys[start..start + key.len()].copy_from_slice(key);
-                key.len()
+                let plain = key
+                    .iter()
+                    .all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\');
+                (key.len(), plain)
             } else {
-                usize::MAX
+                (usize::MAX, false)
             };
-            self.predictions[position] = (len, field);
+            self.predictions[position] = (len, field, plain_ascii);
         }
         field
     }
 
     #[cfg(test)]
     fn remembered_bytes(&self) -> usize {
-        self.keys.capacity() + self.predictions.capacity() * size_of::<(usize, Option<usize>)>()
+        self.keys.capacity() + self.predictions.capacity() * size_of::<(usize, Option<usize>, bool)>()
     }
 }
 

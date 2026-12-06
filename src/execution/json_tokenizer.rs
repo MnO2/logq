@@ -87,11 +87,103 @@ const SPACES: u64 = ONES * 0x20;
 
 /// The first position at or after `pos` holding `"`, `\` or a control byte,
 /// and whether a byte with its high bit set was scanned on the way — true is
-/// conservative (the stop byte's word counts in full), false is exact: the
-/// span up to the stop is then pure ASCII, so it is valid UTF-8 without
-/// looking again. Word-at-a-time; a borrow can only flag a byte after a
-/// genuinely special one, so the lowest flagged byte is always genuine.
-pub(crate) fn find_special(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
+/// conservative (the stop byte's vector/word counts in full), false is exact:
+/// the span up to the stop is then pure ASCII, so it is valid UTF-8 without
+/// looking again. Uses 16-byte SIMD (NEON on aarch64, SSE2 on x86_64) with
+/// 8-byte SWAR for tails and other targets.
+#[inline]
+pub(crate) fn find_special(bytes: &[u8], pos: usize) -> (Option<usize>, bool) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        find_special_neon(bytes, pos)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        find_special_sse2(bytes, pos)
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")))]
+    {
+        find_special_swar(bytes, pos)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn find_special_neon(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64. Every `vld1q_u8` reads `pos..pos + 16`,
+    // strictly guarded by `len.saturating_sub(pos) >= 16`.
+    unsafe {
+        let len = bytes.len();
+        let ptr = bytes.as_ptr();
+        let v_quote = vdupq_n_u8(b'"');
+        let v_bs = vdupq_n_u8(b'\\');
+        let v_space = vdupq_n_u8(0x20);
+        let mut v_seen = vdupq_n_u8(0);
+
+        while len.saturating_sub(pos) >= 16 {
+            let v = vld1q_u8(ptr.add(pos));
+            v_seen = vorrq_u8(v_seen, v);
+            let eq_quote = vceqq_u8(v, v_quote);
+            let eq_bs = vceqq_u8(v, v_bs);
+            let lt_space = vcltq_u8(v, v_space);
+            let special = vorrq_u8(vorrq_u8(eq_quote, eq_bs), lt_space);
+            // Narrow 16 lanes of 0x00/0xFF into 16 4-bit nibbles inside a single u64.
+            let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+            let mask = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
+            if mask != 0 {
+                let offset = (mask.trailing_zeros() / 4) as usize;
+                let high = vmaxvq_u8(v_seen) >= 0x80;
+                return (Some(pos + offset), high);
+            }
+            pos += 16;
+        }
+        let high = vmaxvq_u8(v_seen) >= 0x80;
+        let (tail_special, tail_high) = find_special_swar(bytes, pos);
+        (tail_special, high | tail_high)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn find_special_sse2(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is baseline on x86_64. Every `_mm_loadu_si128` reads `pos..pos + 16`,
+    // strictly guarded by `len.saturating_sub(pos) >= 16`.
+    unsafe {
+        let len = bytes.len();
+        let ptr = bytes.as_ptr();
+        let v_quote = _mm_set1_epi8(b'"' as i8);
+        let v_bs = _mm_set1_epi8(b'\\' as i8);
+        let v_ctrl_max = _mm_set1_epi8(0x1f);
+        let v_zero = _mm_setzero_si128();
+        let mut v_seen = _mm_setzero_si128();
+
+        while len.saturating_sub(pos) >= 16 {
+            let v = _mm_loadu_si128(ptr.add(pos).cast());
+            v_seen = _mm_or_si128(v_seen, v);
+            let eq_quote = _mm_cmpeq_epi8(v, v_quote);
+            let eq_bs = _mm_cmpeq_epi8(v, v_bs);
+            let lt_space = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl_max), v_zero);
+            let special = _mm_or_si128(_mm_or_si128(eq_quote, eq_bs), lt_space);
+            let mask = _mm_movemask_epi8(special) as u32;
+            if mask != 0 {
+                let offset = mask.trailing_zeros() as usize;
+                let high = _mm_movemask_epi8(v_seen) != 0;
+                return (Some(pos + offset), high);
+            }
+            pos += 16;
+        }
+        let high = _mm_movemask_epi8(v_seen) != 0;
+        let (tail_special, tail_high) = find_special_swar(bytes, pos);
+        (tail_special, high | tail_high)
+    }
+}
+
+/// Word-at-a-time fallback and tail scanner; a borrow can only flag a byte after
+/// a genuinely special one, so the lowest flagged byte is always genuine.
+#[inline]
+fn find_special_swar(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
     let mut seen = 0u64;
     while let Some(chunk) = bytes.get(pos..pos + 8) {
         let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
@@ -537,6 +629,75 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         Ok(value)
     }
 
+    /// Validates and skips an ignored JSON number without computing its value
+    /// whenever its digit count and exponent are trivially within finite
+    /// `i64`/`f64` range. Boundary/overflow candidates fall back to
+    /// [`Self::parse_number`] so grammar (`Bail`) and range (`NumberOutOfRange`)
+    /// errors match identically.
+    #[inline]
+    fn skip_number(&mut self) -> Fast<()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let int_digits = match self.next_byte()? {
+            b'0' => {
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(FastError::Bail);
+                }
+                1usize
+            }
+            b'1'..=b'9' => {
+                let d_start = self.pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                1 + (self.pos - d_start)
+            }
+            _ => return Err(FastError::Bail),
+        };
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(FastError::Bail);
+            }
+        }
+        let mut has_exp = false;
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            has_exp = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(FastError::Bail);
+            }
+        }
+        if !is_float {
+            if int_digits <= 18 {
+                return Ok(());
+            }
+            self.pos = start;
+            return self.parse_number().map(|_| ());
+        }
+        if !has_exp && int_digits <= 300 {
+            return Ok(());
+        }
+        self.pos = start;
+        self.parse_number().map(|_| ())
+    }
+
     /// Validates and consumes one value without materializing it, applying the
     /// same checks full decoding would: string escapes and control characters,
     /// number range, object keys, and the container grammar. `depth` counts
@@ -547,7 +708,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 let text = self.parse_string(scratch)?;
                 self.validate_text(text)
             }
-            b'-' | b'0'..=b'9' => self.parse_number().map(|_| ()),
+            b'-' | b'0'..=b'9' => self.skip_number(),
             b't' => self.expect_ident(b"true"),
             b'f' => self.expect_ident(b"false"),
             b'n' => self.expect_ident(b"null"),
@@ -806,16 +967,27 @@ fn parse_columns_scan<const WINDOW: bool>(
     }
     let mut position = 0;
     loop {
-        if scanner.peek() != Some(b'"') {
-            return Err(FastError::Bail);
-        }
-        let key = scanner.parse_string(&mut scratch)?;
-        scanner.validate_text(key)?;
-        let index = keys.resolve(position, scanner.text_bytes(&scratch, key));
+        let index = if let Some((next_pos, field)) = keys.match_predicted_quoted(position, scanner.bytes, scanner.pos) {
+            scanner.pos = next_pos;
+            field
+        } else {
+            if scanner.peek() != Some(b'"') {
+                return Err(FastError::Bail);
+            }
+            let key = scanner.parse_string(&mut scratch)?;
+            scanner.validate_text(key)?;
+            keys.resolve(position, scanner.text_bytes(&scratch, key))
+        };
         position += 1;
-        scanner.skip_ws();
-        scanner.expect(b':')?;
-        scanner.skip_ws();
+        if scanner.peek() == Some(b':') {
+            scanner.pos += 1;
+        } else {
+            scanner.skip_ws();
+            scanner.expect(b':')?;
+        }
+        if matches!(scanner.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            scanner.skip_ws();
+        }
         match index {
             Some(index) => {
                 let field = projection.and_then(|fields| fields.get(index));
@@ -823,11 +995,25 @@ fn parse_columns_scan<const WINDOW: bool>(
             }
             None => scanner.skip_value(&mut scratch, 1)?,
         }
-        scanner.skip_ws();
-        match scanner.next_byte()? {
-            b',' => scanner.skip_ws(),
-            b'}' => break,
-            _ => return Err(FastError::Bail),
+        match scanner.peek() {
+            Some(b',') => {
+                scanner.pos += 1;
+                if matches!(scanner.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    scanner.skip_ws();
+                }
+            }
+            Some(b'}') => {
+                scanner.pos += 1;
+                break;
+            }
+            _ => {
+                scanner.skip_ws();
+                match scanner.next_byte()? {
+                    b',' => scanner.skip_ws(),
+                    b'}' => break,
+                    _ => return Err(FastError::Bail),
+                }
+            }
         }
     }
     scanner.finish()
@@ -1265,6 +1451,75 @@ mod tests {
                 Err(FastError::NumberOutOfRange),
                 "must reject out-of-range {rejected}"
             );
+        }
+    }
+
+    #[test]
+    fn skip_number_matches_parse_number_on_every_boundary_case() {
+        let huge_ok = format!("{}.0", "1".repeat(308));
+        let huge_overflow = format!("{}.0", "1".repeat(310));
+        let cases = [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "999999999999999999",
+            "-999999999999999999",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "0.0",
+            "-0.0",
+            "0.008035",
+            "1e20",
+            "1e-400",
+            "1e308",
+            "1e309",
+            "-1e309",
+            "01",
+            "-01",
+            "1.",
+            "1e",
+            "1e+",
+            "1e-",
+            "-",
+            ".5",
+            huge_ok.as_str(),
+            huge_overflow.as_str(),
+        ];
+        for text in cases {
+            let input = format!("{text},");
+            let mut s_parse = Scanner::<false>::new(input.as_bytes());
+            let mut s_skip = Scanner::<false>::new(input.as_bytes());
+            let r_parse = s_parse.parse_number().map(|_| ());
+            let r_skip = s_skip.skip_number();
+            assert_eq!(r_skip, r_parse, "result mismatch for `{text}`");
+            if r_parse.is_ok() {
+                assert_eq!(s_skip.pos, s_parse.pos, "position mismatch for `{text}`");
+            }
+        }
+    }
+
+    #[test]
+    fn find_special_simd_matches_swar_across_vector_boundaries() {
+        for len in 0..=80usize {
+            for special_pos in 0..=len {
+                for special_byte in [b'"', b'\\', 0x00, 0x1f] {
+                    let mut buf = vec![b'a'; len];
+                    if special_pos < len {
+                        buf[special_pos] = special_byte;
+                    }
+                    let (p_simd, h_simd) = find_special(&buf, 0);
+                    let (p_swar, _) = find_special_swar(&buf, 0);
+                    assert_eq!(
+                        p_simd, p_swar,
+                        "len={len} special_pos={special_pos} byte={special_byte:#x}"
+                    );
+                    assert!(!h_simd, "pure ASCII buffer reported high bit");
+                }
+            }
         }
     }
 }
