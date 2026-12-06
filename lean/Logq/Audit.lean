@@ -81,6 +81,13 @@ assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
   Join.join_push_left_filter_left_pure Join.join_push_right_filter_pure
   Join.join_push_right_filter_left_unsound
 
+-- Join build side: the build-left join keeps the nested-loop order; swapping the inputs does not.
+assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable_tagRows
+  Join.bucketJoin_eq_joinSpec Join.bucketJoin_chunks Join.tagRows_chunks Join.tagRows_length_le
+  Join.keysMatch_comm
+  Join.joinSpec_inner_pure Join.flatMap_filter_swap_perm Join.joinSpec_swap_perm
+  Join.joinSpec_swap_count Join.swap_changes_order Join.swap_changes_first
+
 -- Set operations: UNION, INTERSECT, EXCEPT (batch streaming and multiplicities).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count

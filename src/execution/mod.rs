@@ -21,6 +21,7 @@ pub mod datasource;
 pub(crate) mod expression_probe;
 pub mod field_analysis;
 pub mod field_parser;
+pub(crate) mod join_build;
 pub(crate) mod json_batch_scan;
 pub(crate) mod json_column_builder;
 pub(crate) mod json_reader;

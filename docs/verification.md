@@ -71,7 +71,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types.rs`, `src/execution/batch_groupby.rs`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, and fused lazy top-N | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `MorselAggregateStream` |
 | [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
-| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample) | `HashJoinTable`, `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
+| [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); the join built on its left input (tagging, bucketing, replay) and the swapped join as a permutation (with order and `FIRST` counterexamples) | `HashJoinTable`, `BatchHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join.rs`), `src/execution/join_build.rs`, `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution and multiset multiplicities | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
 | [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, hash-partitioned top-N, prefix sort, external k-way merge sort, late materialization | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 249 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 262 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -298,6 +298,38 @@ kind (`batch_kernels.rs` tests).
   pure left-only predicate below `INNER` or `LEFT` join, or a pure right-only predicate below
   `INNER` join, yields the exact same row sequence (`push_filters_below_joins`), whereas pushing
   a right-only predicate below `LEFT` join is proved unsound by counterexample.
+* `Join.bucketJoin_eq_joinSpec`: the join built on its **left** input — build the table on
+  `left`, tag each row of `right` with the bucket of that table its key falls in and drop the
+  rows without one (`tagRow`), collect the tagged rows per bucket in arrival order
+  (`bucketTable`), then walk `left` in order and emit each row's bucket through the same
+  probe — returns exactly what the nested-loop join returns: the same rows in the same order
+  and the same first error, for `INNER` and `LEFT` joins and every residual predicate,
+  including one that fails. The side the table is built on is therefore not observable
+  (`HashJoinTable::build_bucketed`, `JoinKeyTagOperator`, `TableReplayStream`, planned by
+  `src/execution/join_build.rs`; logq uses it for `INNER` joins). Its lemmas:
+  `Join.lookupTable_bucketTable` (a bucket holds the tagged rows of its key, in arrival order)
+  and `Join.lookupTable_bucketTable_tagRows` (for a key some left row has, that is the bucket
+  a table built on all of `right` holds).
+* `Join.bucketJoin_chunks`: with both tables built, emitting that join for consecutive ranges
+  of left rows and concatenating in range order equals emitting it whole, with the same first
+  error (`BucketJoinSource`, whose morsels are such ranges, under `MorselStreamingStream` and
+  `MorselAggregateStream`).
+* `Join.tagRows_chunks`: tagging each morsel of the right input against the shared left table
+  and concatenating in morsel order equals tagging the whole input, so the buckets are in the
+  right input's order at every thread count (`WorkerOp::JoinKeyTag` under
+  `MorselStreamingStream`). `Join.tagRows_length_le`: the buckets hold at most the rows of
+  the right input, each once, however many left rows share its key — the bound behind the
+  memory the left-side build retains.
+* `Join.joinSpec_swap_perm` (with `Join.keysMatch_comm`, `Join.joinSpec_inner_pure`,
+  `Join.flatMap_filter_swap_perm`): *swapping* the inputs of an inner join whose residual
+  cannot fail returns the same rows only as a multiset, a permutation of the original's;
+  `Join.joinSpec_swap_count` is what an order-blind consumer (`COUNT(*)`) keeps.
+  `Join.swap_changes_order` and `Join.swap_changes_first` are the counterexamples: the swapped
+  join's rows come in another order, and `FIRST` over them is another value. This is why logq
+  restores the left input's order by bucketing instead of swapping the inputs under consumers
+  believed not to read it: `tests/join_build_side.rs` shows the order in a join's rows,
+  `FIRST`/`LAST`, a float `SUM`/`AVG`, `MIN`/`MAX` among numerically equal values, the order
+  and number spelling of groups and distinct rows, and the ties of a stable sort.
 * `SetOp.unionAll_chunks`, `SetOp.intersect_batch_chunks`, `SetOp.except_batch_chunks`:
   chunked batch execution of `UNION ALL`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` matches
   row-by-row semantics; `intersect_all_count` (`min`), `intersect_distinct_count` (0 or 1),
@@ -312,7 +344,7 @@ kind (`batch_kernels.rs` tests).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 249 headline theorems depends on anything other than Lean's three standard
+build if any of the 262 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -324,6 +356,7 @@ info: Logq/Audit.lean: 21 theorems checked: standard axioms only    -- aggregati
 info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- parallel grouping
 info: Logq/Audit.lean:  2 theorems checked: standard axioms only    -- parallel DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
+info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- batch set operations
 info: Logq/Audit.lean:  8 theorems checked: standard axioms only    -- partitioned parallel merging & fused top-N
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
@@ -348,10 +381,18 @@ three pipelines:
 | batch | one file, `--threads 1` | typed batch scans, bitmap predicates, batch projection, grouping, sorting |
 | parallel | three shards, `--threads 4` | worker-local scans and partial aggregation merged in task order |
 | row-spill, batch-spill, parallel-spill | as above, for queries that sort their whole output | the external merge sort, forced: `LOGQ_SORT_RUN_ROWS` cuts a sorted run every one to three rows and `LOGQ_SORT_FAN_IN=2` makes the merge take several passes |
+| batch-left, parallel-left | as batch and parallel, for `INNER` joins | the join built on its left input, forced: `LOGQ_JOIN_BUILD=left` builds the table on the left input whatever the sizes of the two tables |
 
 `LOGQ_SORT_RUN_ROWS` and `LOGQ_SORT_FAN_IN` are a test hook read by the two full-sort
 operators, not a tuning interface: without them a sort spills only when it outgrows
-`--max-memory`, which a forty-row table never does.
+`--max-memory`, which a forty-row table never does. `LOGQ_JOIN_BUILD` (`left`, `right`, or
+`require-left`, which fails the query instead of falling back when the left-side build does
+not complete) is the same kind of hook for the build side of a join, which is otherwise
+chosen from the sizes of the two tables' files; the plain batch and parallel pipelines take
+that choice, so their joins are built on the left input whenever table `a` happens to be at
+most half the size of table `b`. The `-left` pipelines also set `LOGQ_JOIN_MORSEL_PAIRS` to
+one to three, the number of candidate pairs after which the workers start a new range of
+left rows (2,048 otherwise), so a join of two forty-row tables is emitted in many morsels.
 
 **Tables** have up to 40 rows over five fields with deliberately awkward values: small and
 boundary 64-bit integers (`2^31`, `2^53 - 1`, `2^53`, `2^53 + 1`, `i64::MIN`, `i64::MAX`),
@@ -583,6 +624,25 @@ deliberate or need a product decision:
   `select upper(user_agent) from it where elb_status_code = '200'` the unquoted one, as
   before. What changed for the second shape is a defect: its projection used to run on rows
   that held only the filter's columns, so an expression over any other column was NULL.
+* **A join's results follow the order of its left input, so `a JOIN b` and `b JOIN a` are
+  different queries** wherever order is read: the order of the rows, `FIRST`/`LAST`, the
+  last bits of a float `SUM`/`AVG`, the first-occurrence order of groups and distinct rows,
+  and the ties of a stable `ORDER BY`. It also decides which spelling of a number is
+  returned where several are numerically equal, because the first one seen is kept: `MAX`
+  over `1` and `1.0` is `1` or `1.0`, `MIN` over `0.0` and `-0.0` is either, and a group or
+  distinct row for `1`/`1.0` shows the first. `tests/join_build_side.rs` pins each of these
+  on the three pipelines. The side a join's hash table is built on is a physical choice that
+  changes none of them (`Join.bucketJoin_eq_joinSpec`).
+* **The row reader and the batch pipeline differ in two join cases** (open; found while
+  comparing the build sides, present before that work). When a join's build (right) input
+  fails, the row reader's JSON writer has already written the opening `[` — it builds the
+  table on the first `next()` — while the batch pipeline builds it before any output and
+  writes nothing; the error and exit status are the same. And in a join of three tables the
+  row reader loses the first table's alias when a row of the third table has a field of that
+  name: with `s JOIN c ON s.k = c.k JOIN b ON c.y = b.y` and a row of `b` holding
+  `"s": "..."`, `s.t` reads NULL from stdin and the value from a file. `restore_left_scopes`
+  (finding 15) restores only the aliases named in the join's own keys, here `c`; the batch
+  pipeline's column scopes keep `s`.
 * **Numeric equality unifies `Int64` and `Float64`** (`1 = 1.0` and `0 = 0.0 = -0.0` are true)
   consistently across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, joins, and `ORDER BY`
   without rounding `i64` through `f64` (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`).
@@ -609,6 +669,14 @@ deliberate or need a product decision:
   all `Int64` values; in general the last bits of a mixed/float `SUM` or `AVG` can depend on
   the thread/shard layout (verified 0-ULP bit-for-bit against `runQueryChunked` /
   `runMultiQueryChunked`). `foldAcc_append` is stated for associative addition for this reason.
+  A join built on its left input is the exception: its workers emit it in ranges of left rows
+  that follow neither threads nor shards, so its float sums are kept those of the rows in
+  order — `AVG` is aggregated on the consumer, and a `SUM` that added a float in some range
+  is taken again in order — and equal the one-thread answer at every thread count
+  (`float_sums_over_a_left_built_join_are_those_of_the_rows_in_order` in
+  `tests/join_build_side.rs`; removing the second pass makes it return `5.5` for `4.5`). The
+  differential test compares such joins with the model's sequential answer, but its tables'
+  float sums come out the same in every association, so it does not see this property.
 * **Preconditions checked only by `debug_assert`**: bitmap operands of equal length, bytes 0/1
   for `pack_from_bytes`, a key per sort column for `try_push_lazy`. The model states what
   happens outside them (`not_oversized`, `packFromBytes_lowbit_spec`); all call sites satisfy
@@ -631,6 +699,13 @@ deliberate or need a product decision:
   readers, gzip decoding.
 * **Resource behaviour**: the `--max-memory` accounting, worker queues, cancellation and
   thread interleavings (the parallel pipeline is tested, not proved).
+* **The plumbing of the left-side join build.** `Join.bucketJoin` names a bucket by its
+  canonical key; `JoinKeyTagOperator` names it by the first left row with that key and
+  `build_bucketed` gives every later left row of the key the same chain. That these name the
+  same buckets, that a left-side build which does not complete is replaced by a right-side
+  build of the same join, and the choice of the side from file sizes are tested
+  (`build_side_tests` in `batch_hash_join.rs`, `tests/join_build_side.rs`, the `-left`
+  pipelines of the differential test), not proved.
 * **The sort's encodings and files**: the key words of `columnar_sort.rs` (only their two
   hypotheses are modelled; a randomized test compares the store with `slice::sort_by` over
   every column encoding), the run file's value codec (round-trip tests over every value
@@ -667,6 +742,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `AccumulatorState`, `SumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |
 | `HashJoinTable`, `BatchHashJoinOperator`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.join_push_left_filter_pure` |
+| `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort` | `Sort.compareRecords`, `Sort.topN`, `Sort.prefixSort`, `prefixKey64_exact_interior` |
 | `Node::try_star_stream`, `JsonProjection::with_line`, `star_scan::decode_row` | `Sort.lateFilter`, `Sort.lateSort`, `Sort.lateTopN`, `Sort.lateFilterSort`, `Sort.lateFilterTopN` |

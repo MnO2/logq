@@ -29,6 +29,7 @@ identities it was measured with; a later report does not rewrite an earlier one.
 | 2026-12-04 | [Typed projection kernels and fixed-format computed projections](performance/2026-12-04-typed-projection-kernels.md): column kernels for string functions, `LIKE`, `CAST`, checked `Int64` arithmetic and `CASE`, and computed projections over ELB/ALB/S3/Squid on the batch pipeline — a roadmap's claims checked, the changes, a defect found in the previous binary, and measurements against it and DuckDB |
 | 2026-12-05 | [`SELECT *` with late materialization](performance/2026-12-05-select-star-late-materialization.md): `SELECT *` over JSONL filtered, sorted and limited in batches of lines, records decoded only for returned rows — with a second review's table of remaining gaps re-measured |
 | 2026-12-05 | [A batch scan for `clf`, `combined` and custom regex formats](performance/2026-12-05-regex-format-batch-scan.md): files of the regex formats scanned in batches and in parallel, columns only for the captures a query reads, a tokenizer for the built-in formats — the profile, what the row reader does with a line, and paired measurements at 100 MB and 1 GB |
+| 2026-12-05 | [The build side of an INNER join](performance/2026-12-05-join-build-side.md): the hash table built on the smaller input, with the left input's order restored by bucketing instead of swapping the inputs — where a join's order shows, the design, its proofs, memory under `--max-memory`, and measurements of both spellings against the previous binary and DuckDB |
 
 ## Proposals
 

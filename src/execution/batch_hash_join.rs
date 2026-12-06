@@ -7,6 +7,14 @@
 //! * `hashJoin_chunks`: morsel-parallel probing of an immutable `Arc<HashJoinTable>` across
 //!   left chunks preserves exact output order and values.
 //! * `hashJoin_inner_empty_right`: empty right table on INNER JOIN still drains/validates left.
+//! * `bucketJoin_eq_joinSpec`, `tagRows_chunks`: an `INNER` join whose left input is the
+//!   smaller one builds its table on the left ([`HashJoinTable::build_bucketed`]). The right
+//!   input is read once, in parallel where it can be, by [`JoinKeyTagOperator`], which keeps
+//!   the rows whose key some left row has and tags each with that key's bucket; the kept rows
+//!   are chained per bucket in arrival order, and the join is emitted by replaying the left
+//!   rows in their order ([`TableReplayStream`]) through the same probe. Rows, their order and
+//!   the first error are those of the right-side build. Swapping the inputs instead would
+//!   change the order (`swap_changes_order`, `swap_changes_first`).
 
 use crate::common::types::{Value, Variables, apply_path_to_value};
 use crate::execution::batch::{
@@ -23,6 +31,11 @@ use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
+
+/// Name of the column [`JoinKeyTagOperator`] appends: the bucket of the left table (the first
+/// left row with the same key) that a right row falls in. A NUL cannot start a field name the
+/// planner resolves, so no query column collides with it.
+pub(crate) const JOIN_BUCKET_COLUMN: &str = "\u{0}join-bucket";
 use hashbrown::{DefaultHashBuilder, HashTable};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
@@ -945,6 +958,14 @@ enum JoinHashIndex {
         next: Vec<u32>,
         hasher: DefaultHashBuilder,
     },
+    /// No key lookup: the probe rows are the rows of the left table replayed in order.
+    /// `heads[i]` is the first matching row for the `i`-th of them and `matches[i]` the
+    /// length of its chain (`build_bucketed`).
+    ByProbeRow {
+        heads: Vec<u32>,
+        matches: Vec<u32>,
+        next: Vec<u32>,
+    },
 }
 
 /// Immutable, thread-safe build-side hash join table shared via `Arc<HashJoinTable>` across
@@ -958,6 +979,8 @@ pub(crate) struct HashJoinTable {
     first_row_present: Vec<bool>,
     /// Whether the right stream produced at least one row (even if its join key was NULL).
     saw_any_row: bool,
+    /// Rows stored (those with a present join key).
+    rows: usize,
     index: JoinHashIndex,
     /// Keeps build-side memory reserved for the lifetime of this table.
     _memory: MemoryReservation,
@@ -967,9 +990,28 @@ impl HashJoinTable {
     /// Materialize `right` into compact columnar storage and build the most specialized
     /// hash index for `right_key_fields`. Closes `right` before returning.
     pub(crate) fn build(
-        mut right: Box<dyn BatchStream>,
+        right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         memory: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        Self::build_in(right, right_key_fields, Self::build_tracker(memory))
+    }
+
+    /// The tracker a join's tables are charged to: the query's when it has a budget, otherwise
+    /// the default build ceiling. A left-side build charges both of its tables to one of these.
+    pub(crate) fn build_tracker(memory: MemoryTracker) -> MemoryTracker {
+        if memory.limit().is_some() {
+            memory
+        } else {
+            MemoryTracker::new(Some(DEFAULT_BUILD_MEMORY_LIMIT))
+        }
+    }
+
+    /// [`Self::build`] charged to `tracker` (see [`Self::build_tracker`]).
+    pub(crate) fn build_in(
+        mut right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        tracker: MemoryTracker,
     ) -> StreamResult<Arc<Self>> {
         let names = right.schema().names.clone();
         let scopes = right.scopes().to_vec();
@@ -978,12 +1020,7 @@ impl HashJoinTable {
         let mut first_row_present = vec![false; num_cols];
         let mut saw_any_row = false;
 
-        let effective_tracker = if memory.limit().is_some() {
-            memory
-        } else {
-            MemoryTracker::new(Some(DEFAULT_BUILD_MEMORY_LIMIT))
-        };
-        let mut reservation = MemoryReservation::new(effective_tracker);
+        let mut reservation = MemoryReservation::new(tracker);
 
         // Resolve key paths once against right schema + scopes.
         let resolved_keys: Vec<Option<(usize, usize)>> = right_key_fields
@@ -1095,9 +1132,122 @@ impl HashJoinTable {
             scopes,
             first_row_present,
             saw_any_row,
+            rows: num_indexed,
             index,
             _memory: reservation,
         }))
+    }
+
+    /// The right-side table of a join whose hash table was built on the left input.
+    ///
+    /// `tagged` is the right input after [`JoinKeyTagOperator`]: its rows whose key some row of
+    /// `left` has, in the right input's order, each with the bucket of `left` it falls in as
+    /// its last column. The rows are stored like those of [`Self::build`] and chained per
+    /// bucket in arrival order; the index then gives, for every row of `left`, the head of its
+    /// bucket's chain. Probing it with the rows of `left` in order ([`TableReplayStream`])
+    /// yields what probing a table built on the whole right input would
+    /// (`bucketJoin_eq_joinSpec`), while retaining only the right rows that match.
+    pub(crate) fn build_bucketed(
+        mut tagged: Box<dyn BatchStream>,
+        left: &HashJoinTable,
+        tracker: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        let mut names = tagged.schema().names.clone();
+        let mut scopes = tagged.scopes().to_vec();
+        if names.pop().as_deref() != Some(JOIN_BUCKET_COLUMN) {
+            return Err(StreamError::General("join input carries no bucket column".into()));
+        }
+        scopes.pop();
+        let num_cols = names.len();
+        let mut columns: Vec<BuildColumn> = (0..num_cols).map(|_| BuildColumn::new()).collect();
+        let mut first_row_present = vec![false; num_cols];
+        let mut saw_any_row = false;
+        let mut buckets: Vec<u32> = Vec::new();
+        let mut reservation = MemoryReservation::new(tracker);
+
+        while let Some(batch) = tagged.next_batch()? {
+            let Some(TypedColumn::Int64 { data: bucket_of, .. }) = batch.columns.get(num_cols) else {
+                return Err(StreamError::General("join input carries no bucket column".into()));
+            };
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                if !saw_any_row {
+                    saw_any_row = true;
+                    for (c, col) in batch.columns[..num_cols].iter().enumerate() {
+                        first_row_present[c] = !is_column_missing(col, row);
+                    }
+                }
+                let mut row_bytes: usize = 16; // chain link + bucket, as charged by `build`
+                for (c, col) in batch.columns[..num_cols].iter().enumerate() {
+                    row_bytes = row_bytes.saturating_add(columns[c].append_from(col, row));
+                }
+                buckets.push(bucket_of[row] as u32);
+                reservation.add(row_bytes)?;
+            }
+        }
+        tagged.close();
+
+        let index = if buckets.is_empty() {
+            JoinHashIndex::Empty
+        } else {
+            reservation.add(left.rows.saturating_mul(8))?;
+            let mut heads = vec![NO_ROW; left.rows];
+            let mut matches = vec![0u32; left.rows];
+            let mut tails = vec![NO_ROW; left.rows];
+            let mut next = vec![NO_ROW; buckets.len()];
+            for (idx, &bucket) in buckets.iter().enumerate() {
+                let (bucket, row_id) = (bucket as usize, idx as u32);
+                if heads[bucket] == NO_ROW {
+                    heads[bucket] = row_id;
+                } else {
+                    next[tails[bucket] as usize] = row_id;
+                }
+                tails[bucket] = row_id;
+                matches[bucket] += 1;
+            }
+            // A bucket is named by the first left row with its key; the later left rows with
+            // that key (after it in the left table's chain) read the same chain.
+            let left_next = left.chain_next();
+            for bucket in 0..left.rows {
+                if tails[bucket] == NO_ROW {
+                    continue;
+                }
+                let (head, count) = (heads[bucket], matches[bucket]);
+                let mut cur = left_next[bucket];
+                while cur != NO_ROW {
+                    heads[cur as usize] = head;
+                    matches[cur as usize] = count;
+                    cur = left_next[cur as usize];
+                }
+            }
+            JoinHashIndex::ByProbeRow { heads, matches, next }
+        };
+
+        Ok(Arc::new(Self {
+            columns,
+            names,
+            scopes,
+            first_row_present,
+            saw_any_row,
+            rows: buckets.len(),
+            index,
+            _memory: reservation,
+        }))
+    }
+
+    /// The duplicate chains of the index: `next[row]` is the next stored row with the same key
+    /// (or, under [`JoinHashIndex::ByProbeRow`], in the same bucket).
+    fn chain_next(&self) -> &[u32] {
+        match &self.index {
+            JoinHashIndex::Empty => &[],
+            JoinHashIndex::DenseInt64 { next, .. }
+            | JoinHashIndex::SparseInt64 { next, .. }
+            | JoinHashIndex::SingleUtf8 { next, .. }
+            | JoinHashIndex::Generic { next, .. }
+            | JoinHashIndex::ByProbeRow { next, .. } => next,
+        }
     }
 
     fn build_int64_index(data: &[i64], reservation: &mut MemoryReservation) -> StreamResult<JoinHashIndex> {
@@ -1489,10 +1639,10 @@ impl HashJoinTable {
     }
 
     #[inline]
-    fn probe_int64_head(&self, key: i64) -> (u32, &[u32]) {
+    fn probe_int64_head(&self, key: i64) -> u32 {
         match &self.index {
-            JoinHashIndex::DenseInt64 { min_key, heads, next } => {
-                let head = if key >= *min_key {
+            JoinHashIndex::DenseInt64 { min_key, heads, .. } => {
+                if key >= *min_key {
                     let delta = key.wrapping_sub(*min_key) as u64;
                     if delta < heads.len() as u64 {
                         heads[delta as usize]
@@ -1501,170 +1651,87 @@ impl HashJoinTable {
                     }
                 } else {
                     NO_ROW
-                };
-                (head, next)
+                }
             }
             JoinHashIndex::SparseInt64 {
                 min_key,
                 max_key,
                 table,
-                next,
+                ..
             } => {
                 if key < *min_key || key > *max_key {
-                    return (NO_ROW, next);
+                    return NO_ROW;
                 }
-                let head = table
+                table
                     .find(hash_i64(key), |&(ek, _)| ek == key)
-                    .map_or(NO_ROW, |&(_, h)| h);
-                (head, next)
+                    .map_or(NO_ROW, |&(_, h)| h)
             }
-            _ => (NO_ROW, &[]),
+            _ => NO_ROW,
         }
     }
 
     #[inline]
-    fn probe_utf8_head(&self, bytes: &[u8]) -> (u32, &[u32]) {
+    fn probe_utf8_head(&self, bytes: &[u8]) -> u32 {
         let JoinHashIndex::SingleUtf8 {
             arena,
             spans,
             table,
-            next,
             hasher,
+            ..
         } = &self.index
         else {
-            return (NO_ROW, &[]);
+            return NO_ROW;
         };
         let h = hash_bytes(hasher, bytes);
-        let head = table
+        table
             .find(h, |&(si, _)| {
                 let (s, e) = spans[si as usize];
                 &arena[s as usize..e as usize] == bytes
             })
-            .map_or(NO_ROW, |&(_, head)| head);
-        (head, next)
+            .map_or(NO_ROW, |&(_, head)| head)
     }
 
     #[inline]
-    fn probe_generic_head(&self, encoded: &[u8]) -> (u32, &[u32]) {
+    fn probe_generic_head(&self, encoded: &[u8]) -> u32 {
         let JoinHashIndex::Generic {
             arena,
             spans,
             table,
-            next,
             hasher,
+            ..
         } = &self.index
         else {
-            return (NO_ROW, &[]);
+            return NO_ROW;
         };
         let h = hash_bytes(hasher, encoded);
-        let head = table
+        table
             .find(h, |&(si, _)| {
                 let (s, e) = spans[si as usize];
                 &arena[s as usize..e as usize] == encoded
             })
-            .map_or(NO_ROW, |&(_, head)| head);
-        (head, next)
-    }
-}
-
-#[derive(Clone)]
-struct RightOutputCol {
-    right_col: usize,
-    unmatched: UnmatchedFill,
-    left_bare_fallback: Option<usize>,
-    unmatched_null: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct JoinOutputPlan {
-    pub(crate) schema: BatchSchema,
-    pub(crate) scopes: Vec<ColumnScope>,
-    right_specs: Vec<RightOutputCol>,
-    residual_names: Vec<String>,
-    residual_scopes: Vec<ColumnScope>,
-    residual_right_specs: Vec<RightOutputCol>,
-}
-
-/// Vectorized probe operator for `INNER` and `LEFT` hash joins over an immutable
-/// `Arc<HashJoinTable>`. Safe to instantiate independently in every morsel worker thread.
-pub(crate) struct BatchHashJoinOperator {
-    left: Box<dyn BatchStream>,
-    table: Arc<HashJoinTable>,
-    left_key_fields: Vec<PathExpr>,
-    resolved_left_keys: Vec<Option<(usize, usize)>>,
-    residual: Option<Formula>,
-    join_type: LogicalJoinType,
-    variables: Variables,
-    registry: Arc<FunctionRegistry>,
-    plan: JoinOutputPlan,
-    /// Pending output batches when a 1-to-many probe produces > BATCH_SIZE rows.
-    pending: VecDeque<ColumnBatch>,
-    /// Reusable scratch vectors avoiding per-batch allocations.
-    left_indices: Vec<u32>,
-    right_indices: Vec<u32>,
-    key_buf: Vec<u8>,
-    failed: DeferredError,
-}
-
-impl BatchHashJoinOperator {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        left: Box<dyn BatchStream>,
-        table: Arc<HashJoinTable>,
-        left_key_fields: Vec<PathExpr>,
-        residual: Option<Formula>,
-        join_type: LogicalJoinType,
-        projections: Option<&ScopedProjections>,
-        variables: Variables,
-        registry: Arc<FunctionRegistry>,
-    ) -> Self {
-        let left_schema = left.schema().clone();
-        let left_scopes = left.scopes().to_vec();
-        let resolved_left_keys = left_key_fields
-            .iter()
-            .map(|p| resolve_column_path(&left_schema.names, &left_scopes, p))
-            .collect();
-        let plan = table.output_plan(&left_schema, &left_scopes, join_type, projections);
-        let residual = residual.map(|f| f.fold_constants());
-        Self {
-            left,
-            table,
-            left_key_fields,
-            resolved_left_keys,
-            residual,
-            join_type,
-            variables,
-            registry,
-            plan,
-            pending: VecDeque::new(),
-            left_indices: Vec::with_capacity(BATCH_SIZE),
-            right_indices: Vec::with_capacity(BATCH_SIZE),
-            key_buf: Vec::new(),
-            failed: DeferredError::default(),
-        }
+            .map_or(NO_ROW, |&(_, head)| head)
     }
 
-    /// Collect hash-table matches for a single active probe row `row`.
-    /// Appends matched `(row, right_idx)` pairs into `left_out`/`right_out` and returns
-    /// the number of matches appended.
-    fn probe_row(
-        &mut self,
+    /// The first stored row whose key equals the key of `row` in `batch` (`NO_ROW` when there
+    /// is none, or the row's key is `NULL`/`MISSING`); the rest follow in [`Self::chain_next`].
+    /// `key_fields` are the probing side's key paths, `resolved` their columns in `batch`.
+    /// Inlined into its two loops, the probe's and the tag operator's.
+    #[inline(always)]
+    fn probe_head(
+        &self,
+        key_fields: &[PathExpr],
+        resolved: &[Option<(usize, usize)>],
+        key_buf: &mut Vec<u8>,
         batch: &ColumnBatch,
         row: usize,
-        left_out: &mut Vec<u32>,
-        right_out: &mut Vec<u32>,
-    ) -> usize {
-        if matches!(self.table.index, JoinHashIndex::Empty) {
-            return 0;
-        }
-        let row_u32 = row as u32;
-        match &self.table.index {
-            JoinHashIndex::Empty => 0,
+    ) -> u32 {
+        match &self.index {
+            JoinHashIndex::Empty | JoinHashIndex::ByProbeRow { .. } => NO_ROW,
             JoinHashIndex::DenseInt64 { .. } | JoinHashIndex::SparseInt64 { .. } => {
-                let Some((col_idx, next_seg)) = self.resolved_left_keys[0] else {
-                    return 0;
+                let Some((col_idx, next_seg)) = resolved[0] else {
+                    return NO_ROW;
                 };
-                let key_opt = if next_seg >= self.left_key_fields[0].path_segments.len() {
+                let key_opt = if next_seg >= key_fields[0].path_segments.len() {
                     match &batch.columns[col_idx] {
                         TypedColumn::Int64 { data, null, missing } => {
                             if missing.is_set(row) && null.is_set(row) {
@@ -1694,31 +1761,20 @@ impl BatchHashJoinOperator {
                         _ => None,
                     }
                 } else {
-                    match extract_path_value(batch, row, &self.left_key_fields[0], col_idx, next_seg) {
+                    match extract_path_value(batch, row, &key_fields[0], col_idx, next_seg) {
                         Value::Int(v) => Some(v),
                         Value::Float(f) => crate::common::types::f64_to_exact_i64(f.into_inner()),
                         _ => None,
                     }
                 };
-                let Some(key) = key_opt else {
-                    return 0;
-                };
-                let (mut cur, next) = self.table.probe_int64_head(key);
-                let mut count = 0;
-                while cur != NO_ROW {
-                    left_out.push(row_u32);
-                    right_out.push(cur);
-                    count += 1;
-                    cur = next[cur as usize];
-                }
-                count
+                key_opt.map_or(NO_ROW, |key| self.probe_int64_head(key))
             }
             JoinHashIndex::SingleUtf8 { .. } => {
-                let Some((col_idx, next_seg)) = self.resolved_left_keys[0] else {
-                    return 0;
+                let Some((col_idx, next_seg)) = resolved[0] else {
+                    return NO_ROW;
                 };
                 let owned_bytes: Option<Vec<u8>>;
-                let slice_opt: Option<&[u8]> = if next_seg >= self.left_key_fields[0].path_segments.len() {
+                let slice_opt: Option<&[u8]> = if next_seg >= key_fields[0].path_segments.len() {
                     match &batch.columns[col_idx] {
                         TypedColumn::Utf8 {
                             data,
@@ -1759,60 +1815,164 @@ impl BatchHashJoinOperator {
                         _ => None,
                     }
                 } else {
-                    owned_bytes = match extract_path_value(batch, row, &self.left_key_fields[0], col_idx, next_seg) {
+                    owned_bytes = match extract_path_value(batch, row, &key_fields[0], col_idx, next_seg) {
                         Value::String(s) => Some(s.as_bytes().to_vec()),
                         _ => None,
                     };
                     owned_bytes.as_deref()
                 };
-                let Some(bytes) = slice_opt else {
-                    return 0;
-                };
-                let (mut cur, next) = self.table.probe_utf8_head(bytes);
-                let mut count = 0;
-                while cur != NO_ROW {
-                    left_out.push(row_u32);
-                    right_out.push(cur);
-                    count += 1;
-                    cur = next[cur as usize];
-                }
-                count
+                slice_opt.map_or(NO_ROW, |bytes| self.probe_utf8_head(bytes))
             }
             JoinHashIndex::Generic { .. } => {
-                self.key_buf.clear();
-                for (k_idx, key_path) in self.left_key_fields.iter().enumerate() {
-                    let Some((col_idx, next_seg)) = self.resolved_left_keys[k_idx] else {
-                        return 0;
+                key_buf.clear();
+                for (k_idx, key_path) in key_fields.iter().enumerate() {
+                    let Some((col_idx, next_seg)) = resolved[k_idx] else {
+                        return NO_ROW;
                     };
                     if next_seg >= key_path.path_segments.len() {
                         if is_column_absent(&batch.columns[col_idx], row) {
-                            return 0;
+                            return NO_ROW;
                         }
-                        encode_column(&batch.columns[col_idx], row, &mut self.key_buf);
+                        encode_column(&batch.columns[col_idx], row, key_buf);
                     } else {
                         let v = extract_path_value(batch, row, key_path, col_idx, next_seg);
                         if matches!(v, Value::Null | Value::Missing) {
-                            return 0;
+                            return NO_ROW;
                         }
                         let tmp = TypedColumn::Mixed {
                             data: vec![v],
                             null: Bitmap::all_set(1),
                             missing: Bitmap::all_set(1),
                         };
-                        encode_column(&tmp, 0, &mut self.key_buf);
+                        encode_column(&tmp, 0, key_buf);
                     }
                 }
-                let (mut cur, next) = self.table.probe_generic_head(&self.key_buf);
-                let mut count = 0;
-                while cur != NO_ROW {
-                    left_out.push(row_u32);
-                    right_out.push(cur);
-                    count += 1;
-                    cur = next[cur as usize];
-                }
-                count
+                self.probe_generic_head(key_buf)
             }
         }
+    }
+}
+
+#[derive(Clone)]
+struct RightOutputCol {
+    right_col: usize,
+    unmatched: UnmatchedFill,
+    left_bare_fallback: Option<usize>,
+    unmatched_null: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct JoinOutputPlan {
+    pub(crate) schema: BatchSchema,
+    pub(crate) scopes: Vec<ColumnScope>,
+    right_specs: Vec<RightOutputCol>,
+    residual_names: Vec<String>,
+    residual_scopes: Vec<ColumnScope>,
+    residual_right_specs: Vec<RightOutputCol>,
+}
+
+/// Vectorized probe operator for `INNER` and `LEFT` hash joins over an immutable
+/// `Arc<HashJoinTable>`. Safe to instantiate independently in every morsel worker thread.
+pub(crate) struct BatchHashJoinOperator {
+    left: Box<dyn BatchStream>,
+    table: Arc<HashJoinTable>,
+    left_key_fields: Vec<PathExpr>,
+    resolved_left_keys: Vec<Option<(usize, usize)>>,
+    residual: Option<Formula>,
+    join_type: LogicalJoinType,
+    variables: Variables,
+    registry: Arc<FunctionRegistry>,
+    plan: JoinOutputPlan,
+    /// Pending output batches when a 1-to-many probe produces > BATCH_SIZE rows.
+    pending: VecDeque<ColumnBatch>,
+    /// Reusable scratch vectors avoiding per-batch allocations.
+    left_indices: Vec<u32>,
+    right_indices: Vec<u32>,
+    key_buf: Vec<u8>,
+    /// Rows of `left` read before the batch being probed ([`JoinHashIndex::ByProbeRow`]).
+    probe_base: usize,
+    failed: DeferredError,
+}
+
+impl BatchHashJoinOperator {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        left: Box<dyn BatchStream>,
+        table: Arc<HashJoinTable>,
+        left_key_fields: Vec<PathExpr>,
+        residual: Option<Formula>,
+        join_type: LogicalJoinType,
+        projections: Option<&ScopedProjections>,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+    ) -> Self {
+        let left_schema = left.schema().clone();
+        let left_scopes = left.scopes().to_vec();
+        let resolved_left_keys = left_key_fields
+            .iter()
+            .map(|p| resolve_column_path(&left_schema.names, &left_scopes, p))
+            .collect();
+        let plan = table.output_plan(&left_schema, &left_scopes, join_type, projections);
+        let residual = residual.map(|f| f.fold_constants());
+        Self {
+            left,
+            table,
+            left_key_fields,
+            resolved_left_keys,
+            residual,
+            join_type,
+            variables,
+            registry,
+            plan,
+            pending: VecDeque::new(),
+            left_indices: Vec::with_capacity(BATCH_SIZE),
+            right_indices: Vec::with_capacity(BATCH_SIZE),
+            key_buf: Vec::new(),
+            probe_base: 0,
+            failed: DeferredError::default(),
+        }
+    }
+
+    /// The position in the left table of the first row `left` yields, for a join built on
+    /// the left input whose rows are replayed in ranges ([`BucketJoinSource`]).
+    fn with_probe_base(mut self, base: usize) -> Self {
+        self.probe_base = base;
+        self
+    }
+
+    /// Collect hash-table matches for a single active probe row `row`.
+    /// Appends matched `(row, right_idx)` pairs into `left_out`/`right_out` and returns
+    /// the number of matches appended.
+    #[inline(always)]
+    fn probe_row(
+        &mut self,
+        batch: &ColumnBatch,
+        row: usize,
+        left_out: &mut Vec<u32>,
+        right_out: &mut Vec<u32>,
+    ) -> usize {
+        let mut cur = match &self.table.index {
+            JoinHashIndex::Empty => return 0,
+            // The probe rows are the left table's rows in order (`TableReplayStream`).
+            JoinHashIndex::ByProbeRow { heads, .. } => heads[self.probe_base + row],
+            _ => self.table.probe_head(
+                &self.left_key_fields,
+                &self.resolved_left_keys,
+                &mut self.key_buf,
+                batch,
+                row,
+            ),
+        };
+        let next = self.table.chain_next();
+        let row_u32 = row as u32;
+        let mut count = 0;
+        while cur != NO_ROW {
+            left_out.push(row_u32);
+            right_out.push(cur);
+            count += 1;
+            cur = next[cur as usize];
+        }
+        count
     }
 
     /// Materialize one output batch from `(left_slice, right_slice)` using the final output plan.
@@ -2182,11 +2342,13 @@ impl BatchStream for BatchHashJoinOperator {
         self.failed.raise()?;
 
         while let Some(left_batch) = self.left.next_batch()? {
+            let rows = left_batch.len;
             let produced = if self.residual.is_some() {
                 self.probe_batch_with_residual(left_batch)?
             } else {
                 self.probe_batch_no_residual(left_batch)
             };
+            self.probe_base += rows;
             if let Some(batch) = produced {
                 return Ok(Some(batch));
             }
@@ -2204,5 +2366,1037 @@ impl BatchStream for BatchHashJoinOperator {
 
     fn close(&self) {
         self.left.close();
+    }
+}
+
+/// Tags the rows of a join's right input with the bucket of the left table their key falls in
+/// (`tagRow` in `lean/Logq/Join.lean`), for a join whose table is built on the left input.
+///
+/// A row whose key some left row has stays active and gets, in the appended
+/// [`JOIN_BUCKET_COLUMN`], the first left row with that key; every other row (`NULL` or
+/// `MISSING` key, or a key the left table lacks) is deselected. The input is still read to its
+/// end, so its errors are reported whether or not anything matches. Runs in each morsel
+/// worker against the shared immutable left table (`tagRows_chunks`).
+pub(crate) struct JoinKeyTagOperator {
+    child: Box<dyn BatchStream>,
+    table: Arc<HashJoinTable>,
+    key_fields: Vec<PathExpr>,
+    resolved_keys: Vec<Option<(usize, usize)>>,
+    key_buf: Vec<u8>,
+    schema: BatchSchema,
+    scopes: Vec<ColumnScope>,
+}
+
+impl JoinKeyTagOperator {
+    pub(crate) fn new(child: Box<dyn BatchStream>, table: Arc<HashJoinTable>, key_fields: Vec<PathExpr>) -> Self {
+        let resolved_keys = key_fields
+            .iter()
+            .map(|path| resolve_column_path(&child.schema().names, child.scopes(), path))
+            .collect();
+        let (schema, scopes) = Self::output_schema_and_scopes(child.schema(), child.scopes());
+        Self {
+            child,
+            table,
+            key_fields,
+            resolved_keys,
+            key_buf: Vec::new(),
+            schema,
+            scopes,
+        }
+    }
+
+    /// The input's columns followed by the bucket column.
+    pub(crate) fn output_schema_and_scopes(
+        input: &BatchSchema,
+        input_scopes: &[ColumnScope],
+    ) -> (BatchSchema, Vec<ColumnScope>) {
+        let mut schema = input.clone();
+        schema.names.push(JOIN_BUCKET_COLUMN.to_string());
+        schema.types.push(ColumnType::Int64);
+        let mut scopes = input_scopes.to_vec();
+        if !scopes.is_empty() {
+            scopes.push(ColumnScope::BareOnly);
+        }
+        (schema, scopes)
+    }
+}
+
+impl BatchStream for JoinKeyTagOperator {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        while let Some(mut batch) = self.child.next_batch()? {
+            let mut buckets = PaddedVecBuilder::with_capacity(batch.len);
+            let mut matched = Bitmap::all_unset(batch.len);
+            let mut matches = 0usize;
+            for row in 0..batch.len {
+                let head = if batch.selection.is_active(row, batch.len) {
+                    self.table
+                        .probe_head(&self.key_fields, &self.resolved_keys, &mut self.key_buf, &batch, row)
+                } else {
+                    NO_ROW
+                };
+                if head == NO_ROW {
+                    buckets.push(0i64);
+                } else {
+                    buckets.push(i64::from(head));
+                    matched.set(row);
+                    matches += 1;
+                }
+            }
+            if matches == 0 {
+                continue;
+            }
+            batch.selection = if matches == batch.len {
+                SelectionVector::All
+            } else {
+                SelectionVector::Bitmap(matched)
+            };
+            batch.columns.push(TypedColumn::Int64 {
+                data: buckets.seal(),
+                null: Bitmap::all_set(batch.len),
+                missing: Bitmap::all_set(batch.len),
+            });
+            batch.names.push(JOIN_BUCKET_COLUMN.to_string());
+            return Ok(Some(batch));
+        }
+        Ok(None)
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.scopes
+    }
+
+    fn close(&self) {
+        self.child.close();
+    }
+}
+
+/// The rows of a left-side table in the order they were read, as the probe input of the join
+/// (`bucketJoin` in `lean/Logq/Join.lean` walks `left` in order). Rows with a `NULL` or
+/// `MISSING` key are not stored and not replayed: an `INNER` join emits nothing for them.
+pub(crate) struct TableReplayStream {
+    table: Arc<HashJoinTable>,
+    schema: BatchSchema,
+    next_row: usize,
+    end_row: usize,
+    /// Candidate pairs before each row (one entry more than rows), when the batches are cut
+    /// by the join's output rather than by rows ([`Self::with_pair_counts`]).
+    pairs_before: Option<Arc<Vec<u64>>>,
+    indices: Vec<u32>,
+}
+
+/// Candidate pairs after which [`TableReplayStream`] ends a batch of left rows. The probe
+/// materializes the whole output of a left batch before returning its first rows, so a batch
+/// of rows with many matches each would hold that many rows per worker at once.
+const REPLAY_BATCH_PAIRS: u64 = 4 * BATCH_SIZE as u64;
+
+impl TableReplayStream {
+    pub(crate) fn new(table: Arc<HashJoinTable>) -> Self {
+        let rows = 0..table.rows;
+        Self::range(table, rows)
+    }
+
+    /// The rows `rows` of the table, in order.
+    pub(crate) fn range(table: Arc<HashJoinTable>, rows: std::ops::Range<usize>) -> Self {
+        let schema = BatchSchema {
+            names: table.names.clone(),
+            types: table.columns.iter().map(BuildColumn::column_type).collect(),
+        };
+        Self {
+            table,
+            schema,
+            next_row: rows.start,
+            end_row: rows.end,
+            pairs_before: None,
+            indices: Vec::with_capacity(BATCH_SIZE),
+        }
+    }
+
+    /// End each batch once its rows have [`REPLAY_BATCH_PAIRS`] candidate pairs
+    /// (`pairs_before[i]` is the number of pairs of the rows before row `i`), and after
+    /// [`BATCH_SIZE`] rows at the latest. A batch always holds at least one row, so one row's
+    /// matches are never split.
+    fn with_pair_counts(mut self, pairs_before: Arc<Vec<u64>>) -> Self {
+        self.pairs_before = Some(pairs_before);
+        self
+    }
+}
+
+impl BatchStream for TableReplayStream {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.next_row >= self.end_row {
+            return Ok(None);
+        }
+        let mut end = (self.next_row + BATCH_SIZE).min(self.end_row);
+        if let Some(pairs_before) = &self.pairs_before {
+            let limit = pairs_before[self.next_row].saturating_add(REPLAY_BATCH_PAIRS);
+            let rows = pairs_before[self.next_row + 1..=end].partition_point(|&before| before < limit);
+            end = (self.next_row + rows + 1).min(end);
+        }
+        self.indices.clear();
+        self.indices.extend(self.next_row as u32..end as u32);
+        self.next_row = end;
+        Ok(Some(ColumnBatch {
+            columns: self
+                .table
+                .columns
+                .iter()
+                .map(|column| column.gather(&self.indices, UnmatchedFill::Missing))
+                .collect(),
+            names: self.schema.names.clone(),
+            selection: SelectionVector::All,
+            len: self.indices.len(),
+        }))
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.table.scopes
+    }
+
+    fn close(&self) {}
+}
+
+/// Candidate pairs a streaming morsel of a [`BucketJoinSource`] covers: two batches, the
+/// size of the 256 KiB file morsels of the scans, so a morsel fits its slot of the bounded
+/// reorder queue.
+const JOIN_MORSEL_PAIRS: u64 = 2 * BATCH_SIZE as u64;
+
+/// [`JOIN_MORSEL_PAIRS`], or the value of the test hook `LOGQ_JOIN_MORSEL_PAIRS`, which lets
+/// tests cut the join of two forty-row tables into many morsels. Not a tuning interface.
+fn join_morsel_pairs() -> u64 {
+    static PAIRS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAIRS.get_or_init(|| {
+        std::env::var("LOGQ_JOIN_MORSEL_PAIRS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&pairs| pairs > 0)
+            .unwrap_or(JOIN_MORSEL_PAIRS)
+    })
+}
+
+/// A join built on its left input, as the source of a morsel pipeline: both tables are
+/// built, and what remains is to emit, for the left rows in order, each row's matches. A
+/// morsel is a contiguous range of left rows (`bucketJoin_chunks` in `lean/Logq/Join.lean`:
+/// replaying the ranges in order is replaying the table), so the workers emit the join and
+/// run the operators above it, and the sinks keep the left input's order as they do over a
+/// file. Ranges are cut where the number of candidate pairs before a row crosses a multiple
+/// of the morsel size, so a row with many matches does not share a morsel with many others;
+/// one row's matches are never split.
+pub(crate) struct BucketJoinSource {
+    left: Arc<HashJoinTable>,
+    right: Arc<HashJoinTable>,
+    left_keys: Vec<PathExpr>,
+    residual: Option<Formula>,
+    projections: Option<Arc<ScopedProjections>>,
+    variables: Variables,
+    registry: Arc<FunctionRegistry>,
+    /// `pairs_before[i]`: candidate pairs of the left rows before row `i`; one entry more
+    /// than there are rows.
+    pairs_before: Arc<Vec<u64>>,
+    plan: JoinOutputPlan,
+}
+
+impl BucketJoinSource {
+    /// `left` is the left input's table and `right` the table [`HashJoinTable::build_bucketed`]
+    /// made of the right input for it.
+    pub(crate) fn new(
+        left: Arc<HashJoinTable>,
+        right: Arc<HashJoinTable>,
+        left_keys: Vec<PathExpr>,
+        residual: Option<Formula>,
+        projections: Option<&ScopedProjections>,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+    ) -> Self {
+        let mut pairs_before = Vec::with_capacity(left.rows + 1);
+        let mut pairs = 0u64;
+        pairs_before.push(pairs);
+        if let JoinHashIndex::ByProbeRow { matches, .. } = &right.index {
+            for &count in matches {
+                pairs += u64::from(count);
+                pairs_before.push(pairs);
+            }
+        } else {
+            // No right row matched: no left row has a pair.
+            pairs_before.resize(left.rows + 1, 0);
+        }
+        let replay = TableReplayStream::new(left.clone());
+        let plan = right.output_plan(replay.schema(), replay.scopes(), LogicalJoinType::Inner, projections);
+        Self {
+            left,
+            right,
+            left_keys,
+            residual,
+            projections: projections.cloned().map(Arc::new),
+            variables,
+            registry,
+            pairs_before: Arc::new(pairs_before),
+            plan,
+        }
+    }
+
+    pub(crate) fn schema(&self) -> &BatchSchema {
+        &self.plan.schema
+    }
+
+    pub(crate) fn scopes(&self) -> &[ColumnScope] {
+        &self.plan.scopes
+    }
+
+    /// Candidate pairs of the whole join (before the residual predicate).
+    fn pairs(&self) -> u64 {
+        *self.pairs_before.last().expect("one entry more than rows")
+    }
+
+    /// `(workers, morsels)` for `threads` workers: morsels of [`join_morsel_pairs`] pairs for a
+    /// streaming sink, at most one range per worker for a stateful one. No morsel when
+    /// nothing matches.
+    pub(crate) fn plan_morsels(&self, threads: usize, streaming: bool) -> (usize, usize) {
+        let pairs = self.pairs();
+        if pairs == 0 {
+            return (0, 0);
+        }
+        let mut morsels = pairs.div_ceil(join_morsel_pairs());
+        if !streaming {
+            morsels = morsels.min(threads as u64);
+        }
+        let morsels = usize::try_from(morsels).unwrap_or(usize::MAX).max(1);
+        (threads.min(morsels).max(1), morsels)
+    }
+
+    /// The left rows of morsel `morsel` of `morsels`: those whose first candidate pair falls
+    /// in the morsel's share of the pairs. The ranges of consecutive morsels are consecutive,
+    /// and together they hold every left row that has a match.
+    fn morsel_rows(&self, morsel: usize, morsels: usize) -> std::ops::Range<usize> {
+        let pairs = u128::from(self.pairs());
+        let bound = |index: usize| (pairs * index as u128 / morsels as u128) as u64;
+        let (low, high) = (bound(morsel), bound(morsel + 1));
+        let starts = &self.pairs_before[..self.left.rows];
+        starts.partition_point(|&before| before < low)..starts.partition_point(|&before| before < high)
+    }
+
+    /// The join's rows for morsel `morsel` of `morsels`, in the left input's order.
+    pub(crate) fn open_morsel(&self, morsel: usize, morsels: usize) -> Box<dyn BatchStream> {
+        self.open_rows(self.morsel_rows(morsel, morsels))
+    }
+
+    /// The whole join on the calling thread.
+    pub(crate) fn open(&self) -> Box<dyn BatchStream> {
+        self.open_rows(0..self.left.rows)
+    }
+
+    fn open_rows(&self, rows: std::ops::Range<usize>) -> Box<dyn BatchStream> {
+        let base = rows.start;
+        Box::new(
+            BatchHashJoinOperator::new(
+                Box::new(TableReplayStream::range(self.left.clone(), rows).with_pair_counts(self.pairs_before.clone())),
+                self.right.clone(),
+                self.left_keys.clone(),
+                self.residual.clone(),
+                LogicalJoinType::Inner,
+                self.projections.as_deref(),
+                self.variables.clone(),
+                self.registry.clone(),
+            )
+            .with_probe_base(base),
+        )
+    }
+}
+
+#[cfg(test)]
+mod build_side_tests {
+    use super::*;
+    use crate::execution::batch::{PrecomputedBatchStream, ScopedBatchStream};
+
+    fn mixed(values: &[Value]) -> TypedColumn {
+        let mut null = Bitmap::all_set(values.len());
+        let mut missing = Bitmap::all_set(values.len());
+        for (row, value) in values.iter().enumerate() {
+            match value {
+                Value::Null => null.unset(row),
+                Value::Missing => missing.unset(row),
+                _ => {}
+            }
+        }
+        TypedColumn::Mixed {
+            data: values.to_vec(),
+            null,
+            missing,
+        }
+    }
+
+    fn ints(values: &[Option<i64>]) -> TypedColumn {
+        let mut data = PaddedVecBuilder::with_capacity(values.len());
+        let mut null = Bitmap::all_set(values.len());
+        for (row, value) in values.iter().enumerate() {
+            data.push(value.unwrap_or(0));
+            if value.is_none() {
+                null.unset(row);
+            }
+        }
+        TypedColumn::Int64 {
+            data: data.seal(),
+            null,
+            missing: Bitmap::all_set(values.len()),
+        }
+    }
+
+    fn floats(values: &[f64]) -> TypedColumn {
+        let mut data = PaddedVecBuilder::with_capacity(values.len());
+        for value in values {
+            data.push(*value);
+        }
+        TypedColumn::Float64 {
+            data: data.seal(),
+            null: Bitmap::all_set(values.len()),
+            missing: Bitmap::all_set(values.len()),
+        }
+    }
+
+    fn strings(values: &[&str]) -> TypedColumn {
+        let mut data = PaddedVecBuilder::with_capacity(16);
+        let mut offsets = PaddedVecBuilder::with_capacity(values.len() + 1);
+        offsets.push(0u32);
+        for value in values {
+            data.extend_from_slice(value.as_bytes());
+            offsets.push(data.len() as u32);
+        }
+        TypedColumn::Utf8 {
+            data: data.seal(),
+            offsets: offsets.seal(),
+            null: Bitmap::all_set(values.len()),
+            missing: Bitmap::all_set(values.len()),
+        }
+    }
+
+    /// One input: its column names and its batches (each with the rows that are active).
+    #[derive(Clone)]
+    struct Input {
+        alias: &'static str,
+        names: Vec<&'static str>,
+        batches: Vec<(Vec<TypedColumn>, Option<Vec<usize>>)>,
+    }
+
+    impl Input {
+        fn stream(&self) -> Box<dyn BatchStream> {
+            let names: Vec<String> = self.names.iter().map(|name| (*name).to_string()).collect();
+            let batches = self
+                .batches
+                .iter()
+                .map(|(columns, active)| {
+                    let len = match &columns[0] {
+                        TypedColumn::Mixed { data, .. } => data.len(),
+                        TypedColumn::Int64 { data, .. } => data.len(),
+                        TypedColumn::Float64 { data, .. } => data.len(),
+                        TypedColumn::Utf8 { offsets, .. } => offsets.len() - 1,
+                        _ => unreachable!("test column"),
+                    };
+                    let selection = match active {
+                        None => SelectionVector::All,
+                        Some(rows) => {
+                            let mut bitmap = Bitmap::all_unset(len);
+                            for &row in rows {
+                                bitmap.set(row);
+                            }
+                            SelectionVector::Bitmap(bitmap)
+                        }
+                    };
+                    ColumnBatch {
+                        columns: columns.clone(),
+                        names: names.clone(),
+                        selection,
+                        len,
+                    }
+                })
+                .collect();
+            let schema = BatchSchema {
+                types: vec![ColumnType::Mixed; names.len()],
+                names,
+            };
+            Box::new(ScopedBatchStream::new(
+                Box::new(PrecomputedBatchStream::new(batches, schema)),
+                self.alias.to_string(),
+                true,
+            ))
+        }
+    }
+
+    fn key(alias: &str, name: &str) -> PathExpr {
+        PathExpr::new(vec![
+            PathSegment::AttrName(alias.to_string()),
+            PathSegment::AttrName(name.to_string()),
+        ])
+    }
+
+    type Rows = (Vec<String>, Vec<ColumnScope>, Vec<Vec<Value>>);
+
+    fn drain(mut join: BatchHashJoinOperator) -> Rows {
+        let names = join.schema().names.clone();
+        let scopes = join.scopes().to_vec();
+        let mut rows = Vec::new();
+        while let Some(batch) = join.next_batch().unwrap() {
+            for row in 0..batch.len {
+                if batch.selection.is_active(row, batch.len) {
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|column| BatchToRowAdapter::extract_value(column, row))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        (names, scopes, rows)
+    }
+
+    fn registry() -> Arc<FunctionRegistry> {
+        Arc::new(crate::functions::register_all().unwrap())
+    }
+
+    /// The join with its table built on the right input, as every join was built before.
+    fn right_build(left: &Input, right: &Input, keys: &[&'static str]) -> Rows {
+        let right_keys: Vec<PathExpr> = keys.iter().map(|name| key(right.alias, name)).collect();
+        let left_keys: Vec<PathExpr> = keys.iter().map(|name| key(left.alias, name)).collect();
+        let table = HashJoinTable::build(right.stream(), &right_keys, MemoryTracker::default()).unwrap();
+        drain(BatchHashJoinOperator::new(
+            left.stream(),
+            table,
+            left_keys,
+            None,
+            LogicalJoinType::Inner,
+            None,
+            Variables::new(),
+            registry(),
+        ))
+    }
+
+    /// The join with its table built on the left input, and the rows its right table retains.
+    fn left_build(left: &Input, right: &Input, keys: &[&'static str]) -> (Rows, usize) {
+        let right_keys: Vec<PathExpr> = keys.iter().map(|name| key(right.alias, name)).collect();
+        let left_keys: Vec<PathExpr> = keys.iter().map(|name| key(left.alias, name)).collect();
+        let tracker = HashJoinTable::build_tracker(MemoryTracker::default());
+        let left_table = HashJoinTable::build_in(left.stream(), &left_keys, tracker.clone()).unwrap();
+        let tagged = JoinKeyTagOperator::new(right.stream(), left_table.clone(), right_keys);
+        let right_table = HashJoinTable::build_bucketed(Box::new(tagged), &left_table, tracker).unwrap();
+        let retained = right_table.rows;
+        let rows = drain(BatchHashJoinOperator::new(
+            Box::new(TableReplayStream::new(left_table)),
+            right_table,
+            left_keys,
+            None,
+            LogicalJoinType::Inner,
+            None,
+            Variables::new(),
+            registry(),
+        ));
+        (rows, retained)
+    }
+
+    fn int(value: i64) -> Value {
+        Value::Int(value)
+    }
+
+    fn float(value: f64) -> Value {
+        Value::Float(ordered_float::OrderedFloat(value))
+    }
+
+    fn text(value: &str) -> Value {
+        Value::String(value.to_string().into())
+    }
+
+    /// `bucketJoin_eq_joinSpec` on every kind of key index: names, scopes, rows and their order
+    /// are those of the right-side build, and the right table keeps only the rows that match.
+    #[test]
+    fn the_left_side_build_returns_the_rows_of_the_right_side_build() {
+        let tags = |prefix: &str, count: usize| -> TypedColumn {
+            mixed(&(0..count).map(|i| text(&format!("{prefix}{i}"))).collect::<Vec<_>>())
+        };
+        let cases: Vec<(&str, Input, Input, Vec<&'static str>, usize)> = vec![
+            (
+                "dense Int64 keys with duplicates, NULL and MISSING on both sides",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![
+                        (
+                            vec![
+                                mixed(&[int(2), int(1), Value::Null, int(2), Value::Missing, int(7)]),
+                                tags("l", 6),
+                            ],
+                            None,
+                        ),
+                        (vec![ints(&[Some(1), None, Some(3)]), tags("m", 3)], None),
+                    ],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![
+                        (
+                            vec![ints(&[Some(1), Some(2), None, Some(1), Some(9)]), tags("r", 5)],
+                            None,
+                        ),
+                        (
+                            vec![mixed(&[int(3), Value::Missing, int(2), int(8)]), tags("s", 4)],
+                            None,
+                        ),
+                    ],
+                },
+                vec!["k"],
+                5,
+            ),
+            (
+                "sparse Int64 keys",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(
+                        vec![ints(&[Some(1_000_000), Some(5), Some(-70_000), Some(5)]), tags("l", 4)],
+                        None,
+                    )],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(
+                        vec![
+                            ints(&[Some(5), Some(-70_000), Some(42), Some(1_000_000), Some(5)]),
+                            tags("r", 5),
+                        ],
+                        None,
+                    )],
+                },
+                vec!["k"],
+                4,
+            ),
+            (
+                "an integer on one side and the equal float on the other",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(vec![ints(&[Some(1), Some(0), Some(2)]), tags("l", 3)], None)],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(vec![floats(&[1.0, -0.0, 2.5, 2.0, 0.0]), tags("r", 5)], None)],
+                },
+                vec!["k"],
+                4,
+            ),
+            (
+                "floats on the left, integers and floats on the right",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(vec![floats(&[1.0, -0.0, 2.5]), tags("l", 3)], None)],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(
+                        vec![mixed(&[int(1), int(0), float(2.5), float(0.0), int(3)]), tags("r", 5)],
+                        None,
+                    )],
+                },
+                vec!["k"],
+                4,
+            ),
+            (
+                "string keys",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(vec![strings(&["b", "a", "b", "z"]), tags("l", 4)], None)],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(
+                        vec![
+                            mixed(&[text("a"), text("b"), int(1), text("c"), text("a")]),
+                            tags("r", 5),
+                        ],
+                        None,
+                    )],
+                },
+                vec!["k"],
+                3,
+            ),
+            (
+                "two keys",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "j", "t"],
+                    batches: vec![(
+                        vec![
+                            ints(&[Some(1), Some(1), Some(2), None]),
+                            strings(&["x", "y", "x", "x"]),
+                            tags("l", 4),
+                        ],
+                        None,
+                    )],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "j", "u"],
+                    batches: vec![(
+                        vec![
+                            mixed(&[int(1), float(1.0), int(2), int(2), int(1)]),
+                            mixed(&[text("y"), text("x"), text("y"), text("x"), Value::Null]),
+                            tags("r", 5),
+                        ],
+                        None,
+                    )],
+                },
+                vec!["k", "j"],
+                3,
+            ),
+            (
+                "boolean keys",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(
+                        vec![mixed(&[Value::Boolean(true), Value::Boolean(false)]), tags("l", 2)],
+                        None,
+                    )],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(
+                        vec![
+                            mixed(&[
+                                Value::Boolean(false),
+                                int(1),
+                                Value::Boolean(false),
+                                Value::Boolean(true),
+                            ]),
+                            tags("r", 4),
+                        ],
+                        None,
+                    )],
+                },
+                vec!["k"],
+                3,
+            ),
+            (
+                "inactive rows on both sides",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(
+                        vec![ints(&[Some(1), Some(2), Some(1), Some(3)]), tags("l", 4)],
+                        Some(vec![1, 2]),
+                    )],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(
+                        vec![ints(&[Some(1), Some(2), Some(1), Some(2), Some(3)]), tags("r", 5)],
+                        Some(vec![0, 3, 4]),
+                    )],
+                },
+                vec!["k"],
+                2,
+            ),
+            (
+                "a bare column in both inputs, absent from some right rows",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "v"],
+                    batches: vec![(
+                        vec![ints(&[Some(1), Some(2)]), mixed(&[text("left-1"), text("left-2")])],
+                        None,
+                    )],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "v"],
+                    batches: vec![(
+                        vec![
+                            ints(&[Some(2), Some(1), Some(2)]),
+                            mixed(&[Value::Missing, text("right"), Value::Null]),
+                        ],
+                        None,
+                    )],
+                },
+                vec!["k"],
+                3,
+            ),
+            (
+                "no key in common",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(vec![ints(&[Some(1), Some(2)]), tags("l", 2)], None)],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(vec![ints(&[Some(3), None]), tags("r", 2)], None)],
+                },
+                vec!["k"],
+                0,
+            ),
+            (
+                "an empty left input",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![(vec![ints(&[Some(3)]), tags("r", 1)], None)],
+                },
+                vec!["k"],
+                0,
+            ),
+            (
+                "an empty right input",
+                Input {
+                    alias: "l",
+                    names: vec!["k", "t"],
+                    batches: vec![(vec![ints(&[Some(3)]), tags("l", 1)], None)],
+                },
+                Input {
+                    alias: "r",
+                    names: vec!["k", "u"],
+                    batches: vec![],
+                },
+                vec!["k"],
+                0,
+            ),
+        ];
+        for (name, left, right, keys, retained) in cases {
+            let expected = right_build(&left, &right, &keys);
+            let (actual, kept) = left_build(&left, &right, &keys);
+            assert_eq!(actual, expected, "{name}");
+            assert_eq!(kept, retained, "{name}: right rows retained");
+        }
+    }
+
+    /// The replay of the left table spans several batches: each batch's rows find their own
+    /// bucket (`probe_base`), and a row with more matches than a batch holds keeps their order.
+    #[test]
+    fn the_left_side_build_keeps_the_order_across_batches() {
+        let left_rows = 2 * BATCH_SIZE + 300;
+        let left = Input {
+            alias: "l",
+            names: vec!["k", "t"],
+            batches: vec![(
+                vec![
+                    ints(&(0..left_rows).map(|i| Some((i % 37) as i64)).collect::<Vec<_>>()),
+                    ints(&(0..left_rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                ],
+                None,
+            )],
+        };
+        let right_rows = BATCH_SIZE + 500;
+        let right = Input {
+            alias: "r",
+            names: vec!["k", "u"],
+            batches: vec![
+                (
+                    vec![
+                        ints(&(0..right_rows).map(|i| Some((i % 53) as i64)).collect::<Vec<_>>()),
+                        ints(&(0..right_rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                    ],
+                    None,
+                ),
+                (
+                    vec![
+                        ints(&vec![Some(36); 2 * BATCH_SIZE]),
+                        ints(&(0..2 * BATCH_SIZE).map(|i| Some(-(i as i64))).collect::<Vec<_>>()),
+                    ],
+                    None,
+                ),
+            ],
+        };
+        let expected = right_build(&left, &right, &["k"]);
+        assert!(expected.2.len() > 100 * BATCH_SIZE);
+        let (actual, _) = left_build(&left, &right, &["k"]);
+        assert_eq!(actual, expected);
+    }
+
+    fn drain_stream(mut stream: Box<dyn BatchStream>) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in 0..batch.len {
+                if batch.selection.is_active(row, batch.len) {
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|column| BatchToRowAdapter::extract_value(column, row))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    /// `bucketJoin_chunks`: emitting the join morsel by morsel, in morsel order, gives the rows
+    /// of emitting it in one piece, for every number of morsels; the morsels' row ranges are
+    /// consecutive, and a left row's matches stay in one morsel.
+    #[test]
+    fn the_left_side_join_is_the_same_in_every_number_of_morsels() {
+        let left_rows = 3 * BATCH_SIZE + 17;
+        // Keys 0..40: key 0 has one huge bucket, keys 1..20 a few rows each, 20..40 none.
+        let left = Input {
+            alias: "l",
+            names: vec!["k", "t"],
+            batches: vec![(
+                vec![
+                    ints(
+                        &(0..left_rows)
+                            .map(|i| if i % 97 == 5 { None } else { Some((i % 40) as i64) })
+                            .collect::<Vec<_>>(),
+                    ),
+                    ints(&(0..left_rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                ],
+                None,
+            )],
+        };
+        let right_rows = 2 * BATCH_SIZE;
+        let right = Input {
+            alias: "r",
+            names: vec!["k", "u"],
+            batches: vec![(
+                vec![
+                    ints(
+                        &(0..right_rows)
+                            .map(|i| Some(if i % 3 == 0 { 0 } else { (i % 19 + 1) as i64 }))
+                            .collect::<Vec<_>>(),
+                    ),
+                    ints(&(0..right_rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                ],
+                None,
+            )],
+        };
+        let (left_keys, right_keys) = (vec![key("l", "k")], vec![key("r", "k")]);
+        let tracker = HashJoinTable::build_tracker(MemoryTracker::default());
+        let left_table = HashJoinTable::build_in(left.stream(), &left_keys, tracker.clone()).unwrap();
+        let tagged = JoinKeyTagOperator::new(right.stream(), left_table.clone(), right_keys);
+        let right_table = HashJoinTable::build_bucketed(Box::new(tagged), &left_table, tracker).unwrap();
+        let source = BucketJoinSource::new(
+            left_table,
+            right_table,
+            left_keys,
+            None,
+            None,
+            Variables::new(),
+            registry(),
+        );
+        let whole = drain_stream(source.open());
+        assert_eq!(whole.len() as u64, source.pairs());
+        assert_eq!(whole, right_build(&left, &right, &["k"]).2);
+
+        for morsels in [1, 2, 3, 7, 12, 64, 1000, 100_000] {
+            let mut rows = Vec::new();
+            let mut next_row = 0;
+            for morsel in 0..morsels {
+                let range = source.morsel_rows(morsel, morsels);
+                assert!(range.start >= next_row, "{morsels} morsels: ranges overlap");
+                // Rows skipped between two morsels have no match.
+                for skipped in next_row..range.start {
+                    assert_eq!(source.pairs_before[skipped], source.pairs_before[skipped + 1]);
+                }
+                next_row = range.end;
+                rows.extend(drain_stream(source.open_morsel(morsel, morsels)));
+            }
+            assert_eq!(rows, whole, "{morsels} morsels");
+        }
+
+        // A streaming sink gets morsels of two batches of pairs; a stateful one a range per worker.
+        let pairs = source.pairs();
+        assert_eq!(
+            source.plan_morsels(4, true),
+            (4, pairs.div_ceil(join_morsel_pairs()) as usize)
+        );
+        assert_eq!(source.plan_morsels(4, false), (4, 4));
+        assert_eq!(source.plan_morsels(1, false), (1, 1));
+    }
+
+    /// A join in which nothing matches has no morsel, and no rows.
+    #[test]
+    fn a_left_side_join_without_matches_has_no_morsel() {
+        let left = Input {
+            alias: "l",
+            names: vec!["k"],
+            batches: vec![(vec![ints(&[Some(1), Some(2)])], None)],
+        };
+        let right = Input {
+            alias: "r",
+            names: vec!["k"],
+            batches: vec![(vec![ints(&[Some(3), None])], None)],
+        };
+        let (left_keys, right_keys) = (vec![key("l", "k")], vec![key("r", "k")]);
+        let tracker = HashJoinTable::build_tracker(MemoryTracker::default());
+        let left_table = HashJoinTable::build_in(left.stream(), &left_keys, tracker.clone()).unwrap();
+        let tagged = JoinKeyTagOperator::new(right.stream(), left_table.clone(), right_keys);
+        let right_table = HashJoinTable::build_bucketed(Box::new(tagged), &left_table, tracker).unwrap();
+        let source = BucketJoinSource::new(
+            left_table,
+            right_table,
+            left_keys,
+            None,
+            None,
+            Variables::new(),
+            registry(),
+        );
+        assert_eq!(source.plan_morsels(8, true), (0, 0));
+        assert_eq!(source.plan_morsels(8, false), (0, 0));
+        assert!(drain_stream(source.open()).is_empty());
+    }
+
+    /// Both tables of a left-side build are charged to one tracker, and a build that does not
+    /// fit fails (the planner then runs the right-side build) and releases what it charged.
+    #[test]
+    fn the_left_side_build_is_charged_to_the_tracker() {
+        let rows = 4 * BATCH_SIZE;
+        let left = Input {
+            alias: "l",
+            names: vec!["k"],
+            batches: vec![(vec![ints(&[Some(1), Some(2), Some(3)])], None)],
+        };
+        let right = Input {
+            alias: "r",
+            names: vec!["k", "u"],
+            batches: vec![(
+                vec![
+                    ints(&(0..rows).map(|i| Some((i % 3 + 1) as i64)).collect::<Vec<_>>()),
+                    ints(&(0..rows).map(|i| Some(i as i64)).collect::<Vec<_>>()),
+                ],
+                None,
+            )],
+        };
+        let (left_keys, right_keys) = (vec![key("l", "k")], vec![key("r", "k")]);
+        let build = |limit: usize| {
+            let tracker = MemoryTracker::new(Some(limit));
+            let left_table = HashJoinTable::build_in(left.stream(), &left_keys, tracker.clone())?;
+            let tagged = JoinKeyTagOperator::new(right.stream(), left_table.clone(), right_keys.clone());
+            let right_table = HashJoinTable::build_bucketed(Box::new(tagged), &left_table, tracker.clone())?;
+            Ok::<_, StreamError>((tracker, left_table, right_table))
+        };
+        let (tracker, left_table, right_table) = build(1 << 20).unwrap();
+        // Each right row: a 10-byte key, a 10-byte value and 16 bytes of chain.
+        assert!(tracker.used() >= rows * 36, "{} bytes charged", tracker.used());
+        drop((left_table, right_table));
+        assert_eq!(tracker.used(), 0);
+        assert!(matches!(build(rows * 8), Err(StreamError::MemoryBudgetExceeded)));
     }
 }

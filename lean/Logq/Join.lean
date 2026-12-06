@@ -526,4 +526,359 @@ theorem join_push_right_filter_left_unsound :
 
 end HashJoin
 
+/-! ## Building on the left input
+
+`HashJoinTable::build_bucketed`, `JoinKeyTagOperator`, `TableReplayStream` and
+`BucketJoinSource` (`src/execution/batch_hash_join.rs`), planned by
+`src/execution/join_build.rs`.
+
+When the left input is the smaller one, the hash table is built on it instead. The right input
+is then read once: each of its rows is tagged with the bucket of the left table that its key
+falls in, or dropped when its key is `NULL`/`MISSING` or no left row has it. The tagged rows are
+collected into buckets in arrival order, and the join is emitted by walking the left rows in
+their order and reading each one's bucket. Nothing about the output depends on which side was
+built: `bucketJoin_eq_joinSpec` is an equality of results, including the order of the rows and
+the first error of a residual predicate that can fail. -/
+
+section BuildLeft
+
+variable {α β γ ε : Type}
+variable (leftKey : α → List Value) (rightKey : β → List Value)
+variable (merge : α → β → γ) (nullPad : α → γ)
+variable (residual : α → β → Except ε Truth)
+
+/-- Probing two functions that agree on every row of the input gives the same result. -/
+theorem joinRows_congr {f g : α → Except ε (List γ)} (ls : List α) (h : ∀ l ∈ ls, f l = g l) :
+    joinRows f ls = joinRows g ls := by
+  induction ls with
+  | nil => rfl
+  | cons l ls ih =>
+    simp only [joinRows]
+    rw [h l (List.mem_cons_self ..), ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+
+/-- The bucket of the left table that a right row falls in: its canonical key, when the key is
+present and some left row has it. `JoinKeyTagOperator` tags the row with the head of that key's
+chain in the left table, which names the same bucket (`lookupTable_buildTable`: one bucket per
+canonical key). -/
+def tagRow (ltbl : HashTable α) (r : β) : Option (List GKey × β) :=
+  if hasAbsent (rightKey r) then none
+  else if (lookupTable (joinKey (rightKey r)) ltbl).isEmpty then none
+  else some (joinKey (rightKey r), r)
+
+/-- Tag the rows of `right` in input order, dropping those without a bucket. -/
+def tagRows (ltbl : HashTable α) (right : List β) : List (List GKey × β) :=
+  right.filterMap (tagRow rightKey ltbl)
+
+/-- Collect tagged rows into buckets, each in arrival order. -/
+def bucketTable (tagged : List (List GKey × β)) : HashTable β :=
+  tagged.foldl (fun tbl p => insertBucket p.1 p.2 tbl) []
+
+/-- Build-left join: build the table on `left`, tag and bucket the rows of `right`, then walk
+`left` in order and emit each row's bucket through the same probe as `hashJoin`. -/
+def bucketJoin (jt : JoinType) (left : List α) (right : List β) : Except ε (List γ) :=
+  let ltbl := buildTable leftKey left
+  let buckets := bucketTable (tagRows rightKey ltbl right)
+  joinRows (probeRow leftKey merge nullPad residual jt buckets) left
+
+private theorem lookupTable_foldl_bucket (k : List GKey) (tagged : List (List GKey × β))
+    (tbl : HashTable β) :
+    lookupTable k (tagged.foldl (fun t p => insertBucket p.1 p.2 t) tbl) =
+      lookupTable k tbl ++ (tagged.filter (fun p => p.1 == k)).map (·.2) := by
+  induction tagged generalizing tbl with
+  | nil => simp
+  | cons p ps ih =>
+    simp only [List.foldl_cons, List.filter_cons]
+    rw [ih, lookupTable_insertBucket]
+    by_cases hk : p.1 = k
+    · simp [hk, List.append_assoc]
+    · have hkb : (p.1 == k) = false := by simpa using hk
+      simp [hk, hkb]
+
+/-- A bucket holds exactly the tagged rows of its key, in arrival order. -/
+theorem lookupTable_bucketTable (k : List GKey) (tagged : List (List GKey × β)) :
+    lookupTable k (bucketTable tagged) = (tagged.filter (fun p => p.1 == k)).map (·.2) := by
+  unfold bucketTable
+  rw [lookupTable_foldl_bucket]
+  rfl
+
+/-- For a key that some left row has, the bucket of tagged right rows is the bucket a table
+built on all of `right` would hold: the same rows in the same order. -/
+theorem lookupTable_bucketTable_tagRows (left : List α) (right : List β) (k : List GKey)
+    (hk : lookupTable k (buildTable leftKey left) ≠ []) :
+    lookupTable k (bucketTable (tagRows rightKey (buildTable leftKey left) right)) =
+      lookupTable k (buildTable rightKey right) := by
+  rw [lookupTable_bucketTable, lookupTable_buildTable]
+  unfold tagRows
+  -- A tagged row carries its own canonical key.
+  have htag : ∀ (r : β) (p : List GKey × β),
+      tagRow rightKey (buildTable leftKey left) r = some p → p = (joinKey (rightKey r), r) := by
+    intro r p hp
+    unfold tagRow at hp
+    split at hp
+    · cases hp
+    · split at hp
+      · cases hp
+      · cases hp; rfl
+  induction right with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [List.filterMap_cons, List.filter_cons]
+    by_cases ha : hasAbsent (rightKey r) = true
+    · have ht : tagRow rightKey (buildTable leftKey left) r = none := by simp [tagRow, ha]
+      rw [ht]
+      simp only [ha, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false]
+      exact ih
+    · have ha' : hasAbsent (rightKey r) = false := by cases h : hasAbsent (rightKey r) <;> simp_all
+      by_cases hkey : joinKey (rightKey r) = k
+      · have hne : (lookupTable (joinKey (rightKey r)) (buildTable leftKey left)).isEmpty = false := by
+          rw [hkey]
+          cases h : lookupTable k (buildTable leftKey left) with
+          | nil => exact absurd h hk
+          | cons _ _ => rfl
+        have ht : tagRow rightKey (buildTable leftKey left) r = some (joinKey (rightKey r), r) := by
+          simp only [tagRow, ha', hne, Bool.false_eq_true, ite_false]
+        rw [ht]
+        simp [ha', hkey, ih]
+      · have hkb : (joinKey (rightKey r) == k) = false := by simpa using hkey
+        cases ht : tagRow rightKey (buildTable leftKey left) r with
+        | none => simp [ha', hkb, ih]
+        | some p =>
+          have hp := htag r p ht
+          subst hp
+          simp [ha', hkb, ih]
+
+/-- Probing the buckets with a row of `left` equals probing a table built on all of `right`. -/
+theorem probeRow_bucketTable (jt : JoinType) (left : List α) (right : List β) (l : α) (hl : l ∈ left) :
+    probeRow leftKey merge nullPad residual jt
+        (bucketTable (tagRows rightKey (buildTable leftKey left) right)) l =
+      probeRow leftKey merge nullPad residual jt (buildTable rightKey right) l := by
+  unfold probeRow
+  by_cases ha : hasAbsent (leftKey l) = true
+  · simp [ha]
+  · have ha' : hasAbsent (leftKey l) = false := by cases h : hasAbsent (leftKey l) <;> simp_all
+    simp only [ha', Bool.false_eq_true, ite_false]
+    rw [lookupTable_bucketTable_tagRows]
+    rw [lookupTable_buildTable]
+    apply List.ne_nil_of_mem (a := l)
+    simp [List.mem_filter, hl, ha']
+
+/-- **The build-left join equals the nested-loop join.** For `INNER` and `LEFT` joins, every
+residual predicate and every input, `bucketJoin` returns exactly what `joinSpec` returns: the
+same rows in the same order, and the same first error. The side the table is built on is not
+observable. -/
+theorem bucketJoin_eq_joinSpec (jt : JoinType) (left : List α) (right : List β) :
+    bucketJoin leftKey rightKey merge nullPad residual jt left right =
+      joinSpec leftKey rightKey merge nullPad residual jt left right := by
+  rw [← hashJoin_eq_joinSpec]
+  unfold bucketJoin hashJoin
+  dsimp only
+  exact joinRows_congr left
+    (fun l hl => probeRow_bucketTable leftKey rightKey merge nullPad residual jt left right l hl)
+
+/-- **Morsel-parallel emission of the build-left join.** With both tables built, emitting the
+join for consecutive ranges of left rows and concatenating the results in range order equals
+emitting it for the whole left input, with the same row order and the same first error.
+`BucketJoinSource` cuts the left table into such ranges for the morsel workers, which run the
+operators above the join on them. -/
+theorem bucketJoin_chunks (jt : JoinType) (chunks : List (List α)) (right : List β) :
+    let buckets := bucketTable (tagRows rightKey (buildTable leftKey chunks.flatten) right)
+    (chunks.mapM (joinRows (probeRow leftKey merge nullPad residual jt buckets))).map List.flatten =
+      bucketJoin leftKey rightKey merge nullPad residual jt chunks.flatten right := by
+  exact joinRows_chunks _ chunks
+
+/-- **Morsel-parallel tagging.** Tagging each morsel of the right input against the shared
+left table and concatenating the tagged rows in morsel order equals tagging the whole input, so
+the buckets are filled in the right input's order whatever the number of workers. -/
+theorem tagRows_chunks (ltbl : HashTable α) (chunks : List (List β)) :
+    (chunks.map (tagRows rightKey ltbl)).flatten = tagRows rightKey ltbl chunks.flatten := by
+  have h : tagRows rightKey ltbl = List.filterMap (tagRow rightKey ltbl) := rfl
+  rw [h, List.filterMap_flatten]
+
+/-- The buckets hold at most the rows of the right input, each once: a right row is kept only
+when a left row has its key, however many left rows that is. -/
+theorem tagRows_length_le (ltbl : HashTable α) (right : List β) :
+    (tagRows rightKey ltbl right).length ≤ right.length := by
+  unfold tagRows
+  exact List.length_filterMap_le _ _
+
+end BuildLeft
+
+/-! ## Why the inputs are not swapped
+
+Swapping the inputs of an inner join (probing with the right input against a table built on the
+left one, and emitting in the right input's order) returns the same rows as a multiset when the
+residual predicate cannot fail (`joinSpec_swap_perm`), so a consumer that ignores order, such
+as `COUNT(*)`, cannot tell (`joinSpec_swap_count`). The order differs, though
+(`swap_changes_order`), and with it every consumer that reads the order: `FIRST`
+(`swap_changes_first`), a float `SUM`, `MIN`/`MAX` among numerically equal values, the
+first-occurrence order of groups and distinct rows, and a stable sort's ties
+(`tests/join_build_side.rs`). The build-left join above keeps the order instead. -/
+
+section Swap
+
+variable {α β γ ε : Type}
+variable (leftKey : α → List Value) (rightKey : β → List Value)
+variable (merge : α → β → γ)
+
+/-- Equi-key matching is symmetric. -/
+theorem keysMatch_comm (xs ys : List Value) : keysMatch xs ys = keysMatch ys xs := by
+  unfold keysMatch
+  by_cases h : joinKey xs = joinKey ys
+  · cases hasAbsent xs <;> cases hasAbsent ys <;> simp [h]
+  · have h1 : (joinKey xs == joinKey ys) = false := by simpa using h
+    have h2 : (joinKey ys == joinKey xs) = false := by simpa using (Ne.symm h)
+    cases hasAbsent xs <;> cases hasAbsent ys <;> simp [h1, h2]
+
+/-- A probe whose every step succeeds concatenates the steps' rows. -/
+theorem joinRows_ok {step : α → Except ε (List γ)} {g : α → List γ} (ls : List α)
+    (h : ∀ l, step l = .ok (g l)) : joinRows step ls = .ok (ls.flatMap g) := by
+  induction ls with
+  | nil => rfl
+  | cons l ls ih => simp [joinRows, h l, ih, List.flatMap_cons]
+
+/-- With a residual that cannot fail, the candidates that pass are kept in order. -/
+theorem probeCandidates_pure (resPure : α → β → Truth) (l : α) (cs : List β) :
+    ∃ matched, probeCandidates merge (fun l r => (Except.ok (resPure l r) : Except ε Truth)) l cs =
+      .ok ((cs.filter fun r => passes (resPure l r)).map (merge l), matched) := by
+  induction cs with
+  | nil => exact ⟨false, rfl⟩
+  | cons r rs ih =>
+    obtain ⟨matched, hp⟩ := ih
+    simp only [probeCandidates, hp, List.filter_cons]
+    by_cases ht : passes (resPure l r) = true
+    · exact ⟨true, by simp [ht]⟩
+    · exact ⟨matched, by simp [ht]⟩
+
+/-- **Closed form of an inner join whose residual cannot fail**: for each left row in order,
+the right rows whose key matches and that pass the residual, in the right input's order. -/
+theorem joinSpec_inner_pure (nullPad : α → γ) (resPure : α → β → Truth)
+    (left : List α) (right : List β) :
+    joinSpec leftKey rightKey merge nullPad
+        (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .inner left right =
+      .ok (left.flatMap fun l =>
+        (right.filter fun r => keysMatch (leftKey l) (rightKey r) && passes (resPure l r)).map (merge l)) := by
+  unfold joinSpec
+  apply joinRows_ok
+  intro l
+  obtain ⟨matched, hp⟩ := probeCandidates_pure (ε := ε) merge resPure l
+    (right.filter fun r => keysMatch (leftKey l) (rightKey r))
+  simp only [joinRowSpec, finishRow, hp, List.filter_filter]
+  congr 2
+  apply List.filter_congr
+  intro r _
+  exact Bool.and_comm _ _
+
+private theorem flatMap_ite_singleton (p : β → Bool) (f : β → γ) (ys : List β) :
+    (ys.flatMap fun y => if p y then [f y] else []) = (ys.filter p).map f := by
+  induction ys with
+  | nil => rfl
+  | cons y ys ih =>
+    by_cases h : p y = true
+    · simp [List.flatMap_cons, h, ih]
+    · simp [List.flatMap_cons, h, ih]
+
+private theorem flatMap_append_perm (ys : List β) (g h : β → List γ) :
+    (ys.flatMap fun y => g y ++ h y).Perm (ys.flatMap g ++ ys.flatMap h) := by
+  induction ys with
+  | nil => simp
+  | cons y ys ih =>
+    simp only [List.flatMap_cons, List.append_assoc]
+    refine List.Perm.append_left (g y) ?_
+    refine (List.Perm.append_left (h y) ih).trans ?_
+    rw [← List.append_assoc, ← List.append_assoc]
+    exact List.Perm.append_right _ List.perm_append_comm
+
+/-- Pairing every `x` with the `y`s it matches, grouped by `x`, is a permutation of pairing
+every `y` with the `x`s it matches, grouped by `y`. -/
+theorem flatMap_filter_swap_perm (p : α → β → Bool) (f : α → β → γ) (xs : List α) (ys : List β) :
+    (xs.flatMap fun x => (ys.filter (p x)).map (f x)).Perm
+      (ys.flatMap fun y => (xs.filter fun x => p x y).map fun x => f x y) := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    have hsplit : (ys.flatMap fun y => ((x :: xs).filter fun x => p x y).map fun x => f x y) =
+        ys.flatMap fun y => (if p x y then [f x y] else []) ++
+          (xs.filter fun x => p x y).map fun x => f x y := by
+      congr 1
+      funext y
+      by_cases h : p x y = true
+      · simp [h]
+      · simp [h]
+    rw [hsplit, List.flatMap_cons]
+    refine List.Perm.trans ?_ (flatMap_append_perm ys _ _).symm
+    rw [flatMap_ite_singleton (p x) (f x) ys]
+    exact List.Perm.append_left _ ih
+
+/-- **The swapped inner join returns the same rows as a multiset.** When the residual cannot
+fail, joining `right` to `left` (and merging each pair the same way round) succeeds with a
+permutation of the rows of joining `left` to `right`. -/
+theorem joinSpec_swap_perm (nullPadL : α → γ) (nullPadR : β → γ) (resPure : α → β → Truth)
+    (left : List α) (right : List β) :
+    ∃ xs ys,
+      joinSpec leftKey rightKey merge nullPadL
+          (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .inner left right = .ok xs ∧
+      joinSpec rightKey leftKey (fun r l => merge l r) nullPadR
+          (fun r l => (Except.ok (resPure l r) : Except ε Truth)) .inner right left = .ok ys ∧
+      xs.Perm ys := by
+  refine ⟨_, _, joinSpec_inner_pure leftKey rightKey merge nullPadL resPure left right,
+    joinSpec_inner_pure rightKey leftKey (fun r l => merge l r) nullPadR
+      (fun r l => resPure l r) right left, ?_⟩
+  have h := flatMap_filter_swap_perm
+    (fun l r => keysMatch (leftKey l) (rightKey r) && passes (resPure l r)) merge left right
+  have hcomm : (fun (r : β) => (left.filter fun l =>
+        keysMatch (rightKey r) (leftKey l) && passes (resPure l r)).map fun l => merge l r) =
+      fun r => (left.filter fun l =>
+        keysMatch (leftKey l) (rightKey r) && passes (resPure l r)).map fun l => merge l r := by
+    funext r
+    congr 1
+    apply List.filter_congr
+    intro l _
+    rw [keysMatch_comm]
+  rw [hcomm]
+  exact h
+
+/-- A consumer that ignores order cannot tell the swapped join from the original: both return
+the same number of rows, which is what `COUNT(*)` reads. -/
+theorem joinSpec_swap_count (nullPadL : α → γ) (nullPadR : β → γ) (resPure : α → β → Truth)
+    (left : List α) (right : List β) :
+    (joinSpec leftKey rightKey merge nullPadL
+        (fun l r => (Except.ok (resPure l r) : Except ε Truth)) .inner left right).map List.length =
+      (joinSpec rightKey leftKey (fun r l => merge l r) nullPadR
+        (fun r l => (Except.ok (resPure l r) : Except ε Truth)) .inner right left).map List.length := by
+  obtain ⟨xs, ys, hx, hy, hp⟩ :=
+    joinSpec_swap_perm (ε := ε) leftKey rightKey merge nullPadL nullPadR resPure left right
+  rw [hx, hy]
+  simp [Except.map, hp.length_eq]
+
+end Swap
+
+/-- **Counterexample: swapping the inputs changes the order of the rows.** With
+`left = [true, false]` and `right = [false, true]` the join emits `(true, true)` then
+`(false, false)`; the swapped join emits `(false, false)` then `(true, true)`. -/
+theorem swap_changes_order :
+    let left : List Value := [.bool true, .bool false]
+    let right : List Value := [.bool false, .bool true]
+    let res : Value → Value → Except Unit Truth := fun _ _ => .ok (some true)
+    joinSpec (fun l => [l]) (fun r => [r]) (fun l r => (l, r)) (fun l => (l, l)) res
+        .inner left right = .ok [(.bool true, .bool true), (.bool false, .bool false)] ∧
+      joinSpec (fun r => [r]) (fun l => [l]) (fun r l => (l, r)) (fun r => (r, r)) res
+        .inner right left = .ok [(.bool false, .bool false), (.bool true, .bool true)] := by
+  intro left right res
+  exact ⟨rfl, rfl⟩
+
+/-- **Counterexample: `FIRST` over a swapped join is unsound.** `FIRST` returns the value of the
+first row; on the inputs of `swap_changes_order` that is `(true, true)` for the join and
+`(false, false)` for the swapped join, so the inputs may not be swapped under a consumer that
+reads the order. -/
+theorem swap_changes_first :
+    let left : List Value := [.bool true, .bool false]
+    let right : List Value := [.bool false, .bool true]
+    let res : Value → Value → Except Unit Truth := fun _ _ => .ok (some true)
+    (joinSpec (fun l => [l]) (fun r => [r]) (fun l r => (l, r)) (fun l => (l, l)) res
+        .inner left right).map List.head? = .ok (some (.bool true, .bool true)) ∧
+      (joinSpec (fun r => [r]) (fun l => [l]) (fun r l => (l, r)) (fun r => (r, r)) res
+        .inner right left).map List.head? = .ok (some (.bool false, .bool false)) := by
+  intro left right res
+  exact ⟨rfl, rfl⟩
+
 end Logq.Join

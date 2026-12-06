@@ -7,12 +7,13 @@
 use crate::common::types::{DataSource, Variables};
 use crate::execution::batch::{BatchStream, ColumnScope};
 use crate::execution::batch_expression::BoundFormula;
-use crate::execution::batch_groupby::BatchGroupByOperator;
+use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateState};
 use crate::execution::batch_hash_join::HashJoinTable;
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
 use crate::execution::batch_scan::FixedScanMode;
 use crate::execution::field_analysis::ScopedProjections;
+use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel::{self, TopNPruneSpec};
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
@@ -55,103 +56,40 @@ pub(crate) fn is_simple_projection(named_list: &[Named], scoped: Option<&ScopedP
     })
 }
 
-/// Peel off composable `Map`, `Filter`, and `HashJoin` stages down to a parallelizable `DataSource`.
-///
-/// Validates leaf parallelizability BEFORE building any join right-hand hash tables so
-/// small/sequential plans never execute build sides twice.
-///
-/// `options` are those of `node`'s parent (see `BatchOptions::below`).
+/// A pipeline's leaf: its source, the alias to attach to its columns (with whether bare names
+/// stay visible), and the number of leading stages the source takes over.
+type TableLeaf = (PipelineSource, Option<(String, bool)>, usize);
+
+/// The scan of a table as a pipeline source, with the table's alias (attached by the first
+/// worker op) and the number of leading stages the scan takes over: a fixed-format scan
+/// without an alias evaluates the filter directly above it. `None` when the table is not a
+/// parallel input; `Some(Err(_))` when its scan cannot be set up (a regex format's).
 #[allow(clippy::too_many_arguments)]
-fn extract_pipeline(
-    node: &Node,
+fn table_source(
+    datasource: &DataSource,
+    bindings: &[crate::common::types::Binding],
+    stages_top_down: &[RawStage<'_>],
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     required_fields: &[usize],
     options: BatchOptions<'_>,
+    fixed_scan: FixedScanMode,
     allow_gzip: bool,
     allow_multi_files: bool,
-    allow_star: bool,
-) -> Option<CreateStreamResult<(PipelineSource, Vec<WorkerOp>)>> {
+) -> Option<CreateStreamResult<TableLeaf>> {
     let BatchOptions {
-        threads,
         json_fields,
         scoped_projections,
         memory,
-        fixed_scan,
+        ..
     } = options;
-    if threads <= 1 {
-        return None;
-    }
-
-    // Walk downward collecting stages top-down.
-    let mut stages_top_down: Vec<RawStage<'_>> = Vec::new();
-    let mut current = node;
-    let mut fixed_scan = fixed_scan;
-    loop {
-        fixed_scan = current.fixed_scan_below(fixed_scan, json_fields.is_some(), variables);
-        match current {
-            Node::Filter(child, formula) => {
-                stages_top_down.push(RawStage::Filter(formula));
-                current = child.as_ref();
-            }
-            Node::Map(named_list, child) => {
-                let has_star = named_list.iter().any(|n| matches!(n, Named::Star));
-                // Bare `SELECT *` over a raw DataSource avoids a column-to-row round trip,
-                // and worker-local grouping/distinct/top-N require explicit column lists.
-                if has_star && (!allow_star || matches!(child.as_ref(), Node::DataSource(..))) {
-                    return None;
-                }
-                stages_top_down.push(RawStage::Map(named_list));
-                current = child.as_ref();
-            }
-            Node::HashJoin {
-                left,
-                right,
-                equi_keys,
-                residual,
-                join_type,
-            } => {
-                if equi_keys.is_empty() || scoped_projections.is_none() {
-                    return None;
-                }
-                if residual.as_ref().is_some_and(|r| !BoundFormula::supports(r)) {
-                    return None;
-                }
-                stages_top_down.push(RawStage::HashJoin {
-                    right: right.as_ref(),
-                    equi_keys,
-                    residual: residual.as_deref(),
-                    join_type: *join_type,
-                    fixed_scan,
-                });
-                current = left.as_ref();
-            }
-            Node::DataSource(..) => break,
-            _ => return None,
-        }
-    }
-
-    let Node::DataSource(datasource, bindings) = current else {
-        return None;
-    };
-    let single_alias: Option<(String, bool)> = match bindings.as_slice() {
+    let single_alias: Option<(String, bool)> = match bindings {
         [] => None,
         [b] if b.path_expr.path_segments.is_empty() && b.idx_name.is_none() => {
             Some((b.name.clone(), b.preserve_source))
         }
         _ => return None,
     };
-
-    // Reverse to bottom-up order (from leaf DataSource upward).
-    stages_top_down.reverse();
-
-    for stage in &stages_top_down {
-        if let RawStage::Map(named_list) = stage {
-            if !is_simple_projection(named_list, scoped_projections) && !BatchExpressionOperator::supports(named_list) {
-                return None;
-            }
-        }
-    }
 
     // Resolve JSON projection for the leaf source (scoped alias projection or unscoped query projection).
     let leaf_json_proj = match &single_alias {
@@ -285,10 +223,167 @@ fn extract_pipeline(
         _ => return None,
     };
 
+    Some(Ok((source, single_alias, ops_start_idx)))
+}
+
+/// Peel off composable `Map`, `Filter`, and `HashJoin` stages down to a parallelizable
+/// `DataSource`, or to a join that is built on its left input, which is then the source
+/// itself.
+///
+/// Validates leaf parallelizability BEFORE building any join right-hand hash tables so
+/// small/sequential plans never execute build sides twice.
+///
+/// `options` are those of `node`'s parent (see `BatchOptions::below`).
+#[allow(clippy::too_many_arguments)]
+fn extract_pipeline(
+    node: &Node,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    required_fields: &[usize],
+    options: BatchOptions<'_>,
+    allow_gzip: bool,
+    allow_multi_files: bool,
+    allow_star: bool,
+) -> Option<CreateStreamResult<(PipelineSource, Vec<WorkerOp>)>> {
+    let BatchOptions {
+        threads,
+        json_fields,
+        scoped_projections,
+        memory,
+        fixed_scan,
+        join_build,
+        ..
+    } = options;
+    if threads <= 1 {
+        return None;
+    }
+
+    // Walk downward collecting stages top-down.
+    let mut stages_top_down: Vec<RawStage<'_>> = Vec::new();
+    let mut current = node;
+    let mut fixed_scan = fixed_scan;
+    loop {
+        fixed_scan = current.fixed_scan_below(fixed_scan, json_fields.is_some(), variables);
+        match current {
+            Node::Filter(child, formula) => {
+                stages_top_down.push(RawStage::Filter(formula));
+                current = child.as_ref();
+            }
+            Node::Map(named_list, child) => {
+                let has_star = named_list.iter().any(|n| matches!(n, Named::Star));
+                // Bare `SELECT *` over a raw DataSource avoids a column-to-row round trip,
+                // and worker-local grouping/distinct/top-N require explicit column lists.
+                if has_star && (!allow_star || matches!(child.as_ref(), Node::DataSource(..))) {
+                    return None;
+                }
+                stages_top_down.push(RawStage::Map(named_list));
+                current = child.as_ref();
+            }
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                join_type,
+            } => {
+                if equi_keys.is_empty() || scoped_projections.is_none() {
+                    return None;
+                }
+                if residual.as_ref().is_some_and(|r| !BoundFormula::supports(r)) {
+                    return None;
+                }
+                // A join built on its left input is not a stage over its left leaf: both of
+                // its inputs are read to build its tables, and the join is the pipeline's
+                // source, emitted in ranges of left rows (`join_build.rs`).
+                if join_build == JoinBuild::Choose && planned_build_side(left, right, *join_type) == BuildSide::Left {
+                    break;
+                }
+                stages_top_down.push(RawStage::HashJoin {
+                    right: right.as_ref(),
+                    equi_keys,
+                    residual: residual.as_deref(),
+                    join_type: *join_type,
+                    fixed_scan,
+                });
+                current = left.as_ref();
+            }
+            Node::DataSource(..) => break,
+            _ => return None,
+        }
+    }
+
+    // Reverse to bottom-up order (from the leaf upward).
+    stages_top_down.reverse();
+
+    for stage in &stages_top_down {
+        if let RawStage::Map(named_list) = stage {
+            if !is_simple_projection(named_list, scoped_projections) && !BatchExpressionOperator::supports(named_list) {
+                return None;
+            }
+        }
+    }
+
+    let (source, single_alias, ops_start_idx) = match current {
+        Node::HashJoin {
+            left,
+            right,
+            equi_keys,
+            residual,
+            ..
+        } => {
+            let join_options = BatchOptions { fixed_scan, ..options };
+            match crate::execution::join_build::bucket_join_source(
+                left,
+                right,
+                equi_keys,
+                residual.as_deref(),
+                variables,
+                registry,
+                join_options,
+            ) {
+                Ok(join) => (PipelineSource::BucketJoin(Arc::new(join)), None, 0),
+                Err(Some(error)) => return Some(Err(error)),
+                // The left-side build did not complete: the same subtree with every join
+                // built on its right input, which reproduces the join's rows and error.
+                Err(None) => {
+                    return extract_pipeline(
+                        node,
+                        variables,
+                        registry,
+                        required_fields,
+                        BatchOptions {
+                            join_build: JoinBuild::RightOnly,
+                            ..options
+                        },
+                        allow_gzip,
+                        allow_multi_files,
+                        allow_star,
+                    );
+                }
+            }
+        }
+        Node::DataSource(datasource, bindings) => match table_source(
+            datasource,
+            bindings,
+            &stages_top_down,
+            variables,
+            registry,
+            required_fields,
+            options,
+            fixed_scan,
+            allow_gzip,
+            allow_multi_files,
+        )? {
+            Ok(leaf) => leaf,
+            Err(error) => return Some(Err(error)),
+        },
+        _ => return None,
+    };
+
     // Compile bottom-up stages into WorkerOps, building any join hash tables now that the
     // parallel leaf source is confirmed eligible.
     let mut current_schema = source.schema();
-    let mut current_scopes: Vec<ColumnScope> = Vec::new();
+    let mut current_scopes: Vec<ColumnScope> = source.scopes();
     let mut ops = Vec::with_capacity(stages_top_down.len() + usize::from(single_alias.is_some()));
 
     if let Some((alias, preserve_bare)) = single_alias {
@@ -388,6 +483,34 @@ fn extract_pipeline(
     Some(Ok((source, ops)))
 }
 
+/// Whether the pipeline rooted at `node` would have a join built on its left input as its
+/// source (the leaf `extract_pipeline` stops at), by the plan alone.
+fn leaf_is_left_built_join(node: &Node, options: BatchOptions<'_>) -> bool {
+    match node {
+        Node::Filter(child, _) | Node::Map(_, child) => leaf_is_left_built_join(child, options),
+        Node::HashJoin {
+            left, right, join_type, ..
+        } => {
+            options.join_build == JoinBuild::Choose && planned_build_side(left, right, *join_type) == BuildSide::Left
+                || leaf_is_left_built_join(left, options)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a stage of the pipeline rooted at `node` is a projection that computes values
+/// (the stages `extract_pipeline` compiles to [`WorkerOp::ExpressionProject`]).
+fn has_computed_projection(node: &Node, scoped: Option<&ScopedProjections>) -> bool {
+    match node {
+        Node::Map(named_list, child) => {
+            !is_simple_projection(named_list, scoped) || has_computed_projection(child, scoped)
+        }
+        Node::Filter(child, _) => has_computed_projection(child, scoped),
+        Node::HashJoin { left, .. } => has_computed_projection(left, scoped),
+        _ => false,
+    }
+}
+
 /// Build a dynamic work-stealing parallel streaming pipeline for `DataSource`, `HashJoin`,
 /// `Filter`, or `Map` subtrees, pushing probing, filtering, and projection into workers.
 pub(crate) fn try_build_parallel_streaming(
@@ -398,12 +521,17 @@ pub(crate) fn try_build_parallel_streaming(
     row_limit: Option<usize>,
     options: BatchOptions<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    // Preserve sequential prefix-LIMIT evaluation semantics above computed expressions. The
+    // plan says so before anything is built: a join that is the pipeline's source has read
+    // both of its inputs by the time the operators exist.
+    if row_limit.is_some() && has_computed_projection(node, options.scoped_projections) {
+        return None;
+    }
     let (source, ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, false, true)?
     {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    // Preserve sequential prefix-LIMIT evaluation semantics above computed expressions.
     if row_limit.is_some() && ops.iter().any(|op| matches!(op, WorkerOp::ExpressionProject { .. })) {
         return None;
     }
@@ -413,6 +541,37 @@ pub(crate) fn try_build_parallel_streaming(
         options.threads,
         MorselSplit::DynamicStreaming,
         row_limit,
+        options.memory.clone(),
+    );
+    Some(Ok(Box::new(stream) as Box<dyn BatchStream>))
+}
+
+/// The right input of a join built on its left input, read by the morsel workers: `node`'s own
+/// pipeline with [`WorkerOp::JoinKeyTag`] on top, its batches in input order. `None` when
+/// `node` is not such a pipeline (the caller then tags a sequential stream).
+///
+/// `options` are those of `node`'s parent, the join.
+pub(crate) fn try_build_parallel_tagged(
+    node: &Node,
+    table: Arc<HashJoinTable>,
+    key_fields: Vec<PathExpr>,
+    variables: &Variables,
+    registry: &Arc<FunctionRegistry>,
+    required_fields: &[usize],
+    options: BatchOptions<'_>,
+) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    let (source, mut ops) =
+        match extract_pipeline(node, variables, registry, required_fields, options, false, false, false)? {
+            Ok(pair) => pair,
+            Err(err) => return Some(Err(err)),
+        };
+    ops.push(WorkerOp::JoinKeyTag { table, key_fields });
+    let stream = MorselStreamingStream::new(
+        source,
+        ops,
+        options.threads,
+        MorselSplit::DynamicStreaming,
+        None,
         options.memory.clone(),
     );
     Some(Ok(Box::new(stream) as Box<dyn BatchStream>))
@@ -432,6 +591,15 @@ pub(crate) fn try_build_parallel_aggregation(
     top_n_prune: Option<TopNPruneSpec>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
     if options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
+        return None;
+    }
+    // Over a join built on its left input the aggregate is that of the join's rows in order,
+    // float additions included. AVG accumulates in `f64` whatever its input, so it is taken
+    // on the consumer from the rows the workers emit in order; the other aggregates merge
+    // exactly unless a SUM meets a float, which the sink checks (`MorselAggregateStream`).
+    if !PartialAggregateState::merges_exactly_without_float_sums(aggregates)
+        && leaf_is_left_built_join(source_node, options)
+    {
         return None;
     }
     // Grouping by a time bucket of a fixed-format timestamp has its own operator, which reads
@@ -509,7 +677,7 @@ pub(crate) fn try_build_parallel_distinct(
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    let (out_schema, _) = chain_schema_and_scopes(&source.schema(), &ops);
+    let (out_schema, _) = chain_schema_and_scopes(&source, &ops);
     // Without columns DISTINCT has no key; grouping by none would yield one row.
     if out_schema.names.is_empty() {
         return None;

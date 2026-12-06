@@ -1315,6 +1315,10 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
         }
+        // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
+        if q.sql.contains(" inner join ") {
+            pipelines.extend(["batch-left", "parallel-left"]);
+        }
         for pipeline in pipelines {
             let answer = if pipeline.starts_with("parallel") {
                 chunked_answer
@@ -1752,6 +1756,21 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
     let full_a = dir.join("a.jsonl");
     let full_b = dir.join("b.jsonl");
     let pipeline = spill_base(&mut command, sql, pipeline);
+    // `-left`: every INNER hash join builds its table on its left input whatever the sizes of
+    // the tables (`src/execution/join_build.rs`), and the workers emit it in morsels of one to
+    // three candidate pairs; without it the sizes decide and a small join is one morsel.
+    command
+        .env_remove("LOGQ_JOIN_BUILD")
+        .env_remove("LOGQ_JOIN_MORSEL_PAIRS");
+    let pipeline = match pipeline.strip_suffix("-left") {
+        Some(base) => {
+            command
+                .env("LOGQ_JOIN_BUILD", "left")
+                .env("LOGQ_JOIN_MORSEL_PAIRS", (1 + sql.len() % 3).to_string());
+            base
+        }
+        None => pipeline,
+    };
     match pipeline {
         "row" => {
             command.args(["--threads", "1", "--table", "a:jsonl=stdin", "--table"]);
@@ -1789,6 +1808,17 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
         Ok(Json::Array(rows)) => Ok(rows),
         other => Err(format!("unparseable output {other:?}")),
     }
+}
+
+/// The bytes of a table's three shards, which the parallel pipeline reads.
+fn shard_bytes(dir: &Path, table: &str) -> u64 {
+    (0..3)
+        .map(|i| {
+            std::fs::metadata(dir.join(format!("{table}-part-{i}.jsonl")))
+                .unwrap()
+                .len()
+        })
+        .sum()
 }
 
 fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
@@ -1900,8 +1930,18 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
         }
+        // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
+        if q.sql.contains(" inner join ") {
+            pipelines.extend(["batch-left", "parallel-left"]);
+        }
         for pipeline in pipelines {
-            let answer = if pipeline.starts_with("parallel") {
+            // The parallel pipeline aggregates a join shard by shard of its left table, which
+            // is the model's chunked answer (float sums are added per chunk, then merged). A
+            // join built on its left input is emitted in the left table's order and keeps
+            // the sums of that order at every thread count: the sequential answer.
+            let left_built = pipeline.ends_with("-left")
+                || (q.sql.contains(" inner join ") && 2 * shard_bytes(dir.path(), "a") <= shard_bytes(dir.path(), "b"));
+            let answer = if pipeline.starts_with("parallel") && !left_built {
                 chunked_answer
             } else {
                 seq_answer
@@ -1973,7 +2013,7 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     eprintln!(
-        "lean multi-table differential: {scenarios} table pairs, {} join/setop queries, 3 pipelines each, {} divergences",
+        "lean multi-table differential: {scenarios} table pairs, {} join/setop queries, 3 pipelines each (5 for INNER joins: both build sides), {} divergences",
         scenarios * 12,
         failures.len()
     );
