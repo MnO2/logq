@@ -6,7 +6,7 @@ import Logq.GroupMerge
 
 `SELECT DISTINCT` keeps the first occurrence of every distinct row (`dedup`, the semantics of
 `DistinctStream` and of `BatchDistinctOperator`). The parallel pipeline computes it as a grouping
-with no aggregates (`Node::try_build_parallel_distinct`, `src/execution/types.rs`): each worker
+with no aggregates (`Node::try_build_parallel_distinct`, `src/execution/types/batch_paths.rs`): each worker
 groups its contiguous chunk of the input by every projected column (`PartialAggregateState`), the
 consumer merges the chunk states in task order (`PartialAggregateState::merge`), and the output
 rows are the groups' representative key values (`PartialAggregateState::finish`).

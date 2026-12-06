@@ -3,7 +3,7 @@ import Logq.Value
 /-!
 # Aggregation and parallel merging
 
-A model of `AccumulatorState` (`src/execution/types.rs`) for COUNT(*), COUNT, SUM, AVG, MIN,
+A model of `AccumulatorState` (`src/execution/types/accumulator.rs`) for COUNT(*), COUNT, SUM, AVG, MIN,
 MAX, FIRST and LAST, of grouping by key, and of the merge that combines worker-local partial
 states (`PartialAggregateState::merge` and `merge_accumulator`, `src/execution/batch_groupby.rs`;
 `MorselAggregateStream`, `src/execution/pipeline/sinks.rs`).
@@ -20,7 +20,7 @@ A naive single-value `Option Value` state cannot merge parallel MIN/MAX chunks o
 heterogeneous inputs (`minMerge_not_sequential`: `[3] ++ ["s", 1]` gives `1` sequentially,
 but naive merging gives `3`). Keeping the first seen `ValueFamily` together with one extremum
 slot per comparable family (`ExtremumState`, matching Rust's `ExtremumState` in
-`src/execution/types.rs`) forms an exact associative monoid whose finalization equals
+`src/execution/types/accumulator.rs`) forms an exact associative monoid whose finalization equals
 sequential MIN/MAX on every heterogeneous stream (`ExtremumState.finalize_fold_eq_seq`,
 `ExtremumState.merge_step`).
 

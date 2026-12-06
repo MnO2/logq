@@ -9,7 +9,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
                                                     ↓
                                              logical/types.rs
                                                     ↓
-                                             execution/types.rs
+                                             execution/types/
                                                ↙          ↘
                                        RecordStream    BatchStream
                                                ↖          ↙
@@ -25,7 +25,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
 | `src/logical/` | Logical plan construction, safe optimizer passes (`optimizer.rs`), and physical conversion |
-| `src/execution/types.rs` | Physical nodes, pipeline selection, expression and aggregate behavior |
+| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator.rs`) |
 | `src/execution/stream.rs` | Row records and pull operators |
 | `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
@@ -108,7 +108,7 @@ after logical planning:
    identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
    so each referenced column is materialized once.
 
-### 4. Pipeline Selection (`execution/types.rs` & `execution/pipeline/planner.rs`)
+### 4. Pipeline Selection (`execution/types/` & `execution/pipeline/planner.rs`)
 
 `Node::get_with_memory_limit` creates one query-wide memory tracker, resolves
 `--threads 0`, determines required source fields and per-alias `ScopedProjections`

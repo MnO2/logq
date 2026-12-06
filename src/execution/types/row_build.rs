@@ -1,0 +1,467 @@
+//! Entry points that execute a plan, and the row pipeline for subtrees that cannot run
+//! in batches.
+
+use super::*;
+use crate::common::types::{DataSource, Variables};
+use crate::execution::datasource::ReaderBuilder;
+use crate::execution::field_analysis::JsonProjection;
+use crate::execution::stream::{
+    CrossJoinStream, DistinctStream, ExceptStream, FilterStream, GroupByStream, HashJoinStream, InMemoryStream,
+    IntersectStream, LeftJoinStream, LimitStream, LogFileStream, MapStream, ProjectionStream, RecordStream,
+    UnionStream,
+};
+use crate::functions::FunctionRegistry;
+use crate::syntax::ast::PathExpr;
+use std::io;
+use std::sync::Arc;
+
+/// Normalize auto once at the query boundary; worker queues remain bounded.
+pub(crate) fn resolve_threads(requested: usize) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        requested
+    }
+}
+
+fn projected_reader(format: &str, fields: Option<&JsonProjection>) -> ReaderBuilder {
+    let builder = ReaderBuilder::new(format.to_string());
+    if format == "jsonl" {
+        if let Some(fields) = fields {
+            return builder.with_json_projection(fields.clone());
+        }
+    }
+    builder
+}
+
+impl Node {
+    /// A JSON prefix LIMIT must not parse or evaluate rows after the requested
+    /// result, including plain column projections. Row Map/Filter/Distinct stages
+    /// preserve that demand all the way to the reader, not merely an outer mask
+    /// applied after a JSON batch has already been parsed.
+    fn get_expression_prefix_rows(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+        required_roots: Option<&JsonProjection>,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        match self {
+            Node::Map(named, source) => {
+                let child = source.get_expression_prefix_rows(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory,
+                    required_roots,
+                )?;
+                Ok(Box::new(MapStream::new(named.clone(), variables, child, registry)))
+            }
+            Node::Filter(source, formula) => {
+                let child = source.get_expression_prefix_rows(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory,
+                    required_roots,
+                )?;
+                Ok(Box::new(FilterStream::new(
+                    *formula.clone(),
+                    variables,
+                    child,
+                    registry,
+                )))
+            }
+            Node::Distinct(source) => {
+                let child =
+                    source.get_expression_prefix_rows(variables, registry, threads, memory.clone(), required_roots)?;
+                Ok(Box::new(DistinctStream::new_with_memory_tracker(child, memory)))
+            }
+            Node::Limit(count, source) => {
+                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                Ok(Box::new(LimitStream::new(*count, child)))
+            }
+            _ => self.get_with_context(variables, registry, threads, memory, required_roots),
+        }
+    }
+
+    pub fn get(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        self.get_with_memory_limit(variables, registry, threads, None)
+    }
+
+    pub fn get_with_memory_limit(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        max_memory: Option<usize>,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        self.get_with_memory_tracker(
+            variables,
+            registry,
+            threads,
+            crate::execution::memory::MemoryTracker::new(max_memory),
+        )
+    }
+
+    pub(crate) fn required_json_projection(&self, variables: &Variables) -> Option<JsonProjection> {
+        crate::execution::field_analysis::extract_required_json_fields(self).map(|mut fields| {
+            fields.retain_roots(|name| !variables.contains_key(name));
+            fields
+        })
+    }
+
+    pub(crate) fn get_output_with_memory_limit(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        max_memory: Option<usize>,
+    ) -> CreateStreamResult<ExecutionStream> {
+        let required_roots = self.required_json_projection(&variables);
+        self.get_execution_stream_with_context(
+            variables,
+            registry,
+            resolve_threads(threads),
+            crate::execution::memory::MemoryTracker::new(max_memory),
+            required_roots.as_ref(),
+        )
+    }
+
+    pub(crate) fn get_with_memory_tracker(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        let required_roots = self.required_json_projection(&variables);
+        self.get_with_context(
+            variables,
+            registry,
+            resolve_threads(threads),
+            memory,
+            required_roots.as_ref(),
+        )
+    }
+
+    fn get_with_context(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+        required_roots: Option<&JsonProjection>,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        self.get_execution_stream_with_context(variables, registry, threads, memory, required_roots)
+            .map(ExecutionStream::into_rows)
+    }
+
+    fn get_execution_stream_with_context(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+        required_roots: Option<&JsonProjection>,
+    ) -> CreateStreamResult<ExecutionStream> {
+        if let Node::Limit(count, source) = self {
+            if source.prefix_requires_row_scan() {
+                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
+            }
+        }
+        // `SELECT *` over JSONL files: filter and sort on the columns those read, and decode
+        // the full records only for the rows that are returned.
+        if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory) {
+            return stream;
+        }
+        // Try batch pipeline first for supported node patterns.
+        // Skip for bare DataSource — the columnar round-trip (parse to columns →
+        // BatchToRowAdapter back to rows) is slower than direct row-based parsing
+        // when there's no downstream operator (Filter, GroupBy) that benefits.
+        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        if !matches!(self, Node::DataSource(..))
+            && self
+                .batch_support(required_roots.is_some(), scoped.as_ref(), &variables)
+                .is_ok()
+        {
+            let required = self.compute_required_fields_for_batch();
+            if let Some(batch_result) = self.try_get_batch(
+                &variables,
+                &registry,
+                &required,
+                threads,
+                required_roots,
+                scoped.as_ref(),
+                &memory,
+            ) {
+                let batch_stream = batch_result?;
+                return Ok(ExecutionStream::Batches(batch_stream));
+            }
+        }
+
+        self.get_rows_with_context(variables, registry, threads, memory, required_roots)
+            .map(ExecutionStream::Rows)
+    }
+
+    fn get_rows_with_context(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+        required_roots: Option<&JsonProjection>,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        match self {
+            Node::Filter(source, formula) => {
+                let record_stream =
+                    source.get_with_context(variables.clone(), registry.clone(), threads, memory, required_roots)?;
+                let stream = FilterStream::new(*formula.clone(), variables, record_stream, registry);
+                Ok(Box::new(stream))
+            }
+            Node::Map(named_list, source) => {
+                let record_stream =
+                    source.get_with_context(variables.clone(), registry.clone(), threads, memory, required_roots)?;
+
+                let stream = MapStream::new(named_list.clone(), variables, record_stream, registry);
+
+                Ok(Box::new(stream))
+            }
+            Node::DataSource(data_source, bindings) => match data_source {
+                DataSource::File(path, file_format, _table_name) => {
+                    let reader = projected_reader(file_format, required_roots).with_path(path)?;
+                    let file_stream = LogFileStream::new(Box::new(reader));
+
+                    if !bindings.is_empty() {
+                        let stream = ProjectionStream::new(Box::new(file_stream), bindings.clone());
+
+                        Ok(Box::new(stream))
+                    } else {
+                        Ok(Box::new(file_stream))
+                    }
+                }
+                DataSource::Files(paths, file_format, _table_name) => {
+                    let reader = projected_reader(file_format, required_roots).with_paths(paths);
+                    let file_stream = LogFileStream::new(Box::new(reader));
+
+                    if !bindings.is_empty() {
+                        let stream = ProjectionStream::new(Box::new(file_stream), bindings.clone());
+                        Ok(Box::new(stream))
+                    } else {
+                        Ok(Box::new(file_stream))
+                    }
+                }
+                DataSource::Stdin(file_format, _table_name) => {
+                    let reader = projected_reader(file_format, required_roots).with_reader(io::stdin())?;
+                    let stream = LogFileStream::new(Box::new(reader));
+                    if bindings.is_empty() {
+                        Ok(Box::new(stream))
+                    } else {
+                        Ok(Box::new(ProjectionStream::new(Box::new(stream), bindings.clone())))
+                    }
+                }
+            },
+            Node::GroupBy(fields, named_aggregates, source) => {
+                let record_stream = source.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                )?;
+                let stream = GroupByStream::new_with_memory_tracker(
+                    fields.clone(),
+                    variables.clone(),
+                    Self::materialized_aggregate_inputs(named_aggregates, source, &variables),
+                    record_stream,
+                    registry,
+                    memory,
+                );
+                Ok(Box::new(stream))
+            }
+            Node::Limit(row_count, source) => {
+                if let Node::OrderBy(column_names, orderings, order_source) = source.as_ref() {
+                    let mut record_stream =
+                        order_source.get_with_context(variables, registry, threads, memory.clone(), required_roots)?;
+                    if *row_count == 0 {
+                        // No row is needed, so none is read or evaluated, as on every other
+                        // LIMIT 0 path (row LimitStream, batch limit operator).
+                        return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
+                    }
+                    let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
+                        *row_count as usize,
+                        column_names.clone(),
+                        orderings.clone(),
+                        memory,
+                    );
+                    while let Some(record) = record_stream.next()? {
+                        top_n.try_push(record)?;
+                    }
+                    return Ok(Box::new(InMemoryStream::new(top_n.finish())));
+                }
+                let record_stream =
+                    source.get_with_context(variables.clone(), registry, threads, memory, required_roots)?;
+                let stream = LimitStream::new(*row_count, record_stream);
+                Ok(Box::new(stream))
+            }
+            Node::OrderBy(column_names, orderings, source) => {
+                let record_stream =
+                    source.get_with_context(variables.clone(), registry, threads, memory.clone(), required_roots)?;
+                Ok(crate::execution::sort_spill::sort_records(
+                    record_stream,
+                    column_names,
+                    orderings,
+                    &memory,
+                )?)
+            }
+            Node::Distinct(source) => {
+                let record_stream =
+                    source.get_with_context(variables, registry, threads, memory.clone(), required_roots)?;
+                Ok(Box::new(DistinctStream::new_with_memory_tracker(record_stream, memory)))
+            }
+            Node::CrossJoin(left, right) => {
+                let left_stream = left.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                )?;
+                let right_node = *right.clone();
+                let right_variables = variables;
+                Ok(Box::new(CrossJoinStream::new_with_memory_tracker(
+                    left_stream,
+                    right_node,
+                    right_variables,
+                    registry,
+                    threads,
+                    memory,
+                )))
+            }
+            Node::LeftJoin(left, right, condition) => {
+                let left_stream = left.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                )?;
+                let right_node = *right.clone();
+                let right_variables = variables;
+                Ok(Box::new(LeftJoinStream::new_with_memory_tracker(
+                    left_stream,
+                    right_node,
+                    right_variables,
+                    *condition.clone(),
+                    registry,
+                    threads,
+                    memory,
+                )))
+            }
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                join_type,
+            } => {
+                let left_stream = left.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                )?;
+                let right_stream = right.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                )?;
+                // Keep qualified keys so residual predicates can evaluate against
+                // the same table scopes. HashJoinStream falls back to bare fields
+                // for unaliased source records.
+                let left_key_fields: Vec<PathExpr> = equi_keys.iter().map(|(left, _)| left.clone()).collect();
+                let right_key_fields: Vec<PathExpr> = equi_keys.iter().map(|(_, right)| right.clone()).collect();
+                // Preserve the historical 512 MiB hash-build ceiling when no
+                // query-wide limit was requested. Explicit limits share the
+                // same tracker as every other materializing operator.
+                let hash_memory = if memory.limit().is_some() {
+                    memory
+                } else {
+                    crate::execution::memory::MemoryTracker::new(Some(512 * 1024 * 1024))
+                };
+                Ok(Box::new(HashJoinStream::new_with_memory_tracker(
+                    left_stream,
+                    right_stream,
+                    left_key_fields,
+                    right_key_fields,
+                    residual.as_ref().map(|r| *r.clone()),
+                    *join_type,
+                    hash_memory,
+                    registry,
+                )))
+            }
+            Node::Union(left, right) => {
+                let left_roots = left.required_json_projection(&variables);
+                let left_stream = left.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    left_roots.as_ref(),
+                )?;
+                let right_roots = right.required_json_projection(&variables);
+                let right_stream =
+                    right.get_with_context(variables, registry, threads, memory, right_roots.as_ref())?;
+                Ok(Box::new(UnionStream::new(left_stream, right_stream)))
+            }
+            Node::Intersect(left, right, all) => {
+                let left_roots = left.required_json_projection(&variables);
+                let left_stream = left.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    left_roots.as_ref(),
+                )?;
+                let right_roots = right.required_json_projection(&variables);
+                let right_stream =
+                    right.get_with_context(variables, registry, threads, memory.clone(), right_roots.as_ref())?;
+                Ok(Box::new(IntersectStream::new_with_memory_tracker(
+                    left_stream,
+                    right_stream,
+                    *all,
+                    memory,
+                )?))
+            }
+            Node::Except(left, right, all) => {
+                let left_roots = left.required_json_projection(&variables);
+                let left_stream = left.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    left_roots.as_ref(),
+                )?;
+                let right_roots = right.required_json_projection(&variables);
+                let right_stream =
+                    right.get_with_context(variables, registry, threads, memory.clone(), right_roots.as_ref())?;
+                Ok(Box::new(ExceptStream::new_with_memory_tracker(
+                    left_stream,
+                    right_stream,
+                    *all,
+                    memory,
+                )?))
+            }
+        }
+    }
+}

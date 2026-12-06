@@ -1,0 +1,571 @@
+//! Row expressions and predicates: `Expression`, `Relation`, `Formula`, `CAST` and `LIKE`.
+//!
+//! `Expression::expression_value_impl` and `Formula::evaluate_impl` are the reference scalar
+//! semantics: errors propagate, AND skips its right operand only when the left one is FALSE,
+//! OR only when it is TRUE (`Form.eval` in `lean/Logq/Formula.lean`). `Relation::compare_ref`
+//! compares values; Int and Float compare exactly (`ordered_cmp`).
+
+use super::*;
+use crate::common;
+use crate::common::types::{Value, VariableName, Variables};
+use crate::functions::FunctionRegistry;
+use crate::syntax::ast::{CastType, PathExpr, PathSegment};
+use ordered_float::OrderedFloat;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Ordering {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+// Public only so feature-gated external benchmarks can construct plans.
+#[allow(private_interfaces)]
+pub enum Expression {
+    Constant(Value),
+    Logic(Box<Formula>),
+    Variable(PathExpr),
+    Function(String, Vec<Named>),
+    Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
+    Cast(Box<Expression>, CastType),
+    Subquery(Box<Node>),
+}
+
+impl Expression {
+    #[cfg(test)]
+    pub(crate) fn expression_value(
+        &self,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+    ) -> ExpressionResult<Value> {
+        self.expression_value_impl(variables, None, registry)
+    }
+
+    pub(crate) fn expression_value_impl(
+        &self,
+        variables: &Variables,
+        scope: Option<&Variables>,
+        registry: &Arc<FunctionRegistry>,
+    ) -> ExpressionResult<Value> {
+        match self {
+            Expression::Constant(value) => Ok(value.clone()),
+            Expression::Logic(formula) => {
+                let out = formula.evaluate_impl(variables, scope, registry)?;
+                match out {
+                    Some(b) => Ok(Value::Boolean(b)),
+                    None => Ok(Value::Null),
+                }
+            }
+            Expression::Variable(path_expr) => {
+                // Fast path: single-segment AttrName is the overwhelmingly common case
+                if path_expr.path_segments.len() == 1 {
+                    if let PathSegment::AttrName(ref name) = path_expr.path_segments[0] {
+                        return Ok(common::types::scoped_get(variables, scope, name)
+                            .cloned()
+                            .unwrap_or(Value::Missing));
+                    }
+                }
+                Ok(common::types::get_value_by_path_expr_scoped(
+                    path_expr, 0, variables, scope,
+                ))
+            }
+            Expression::Function(name, arguments) => {
+                let mut values: Vec<Value> = Vec::with_capacity(arguments.len());
+                for arg in arguments.iter() {
+                    match arg {
+                        Named::Expression(expr, _) => {
+                            let value = expr.expression_value_impl(variables, scope, registry)?;
+                            values.push(value);
+                        }
+                        Named::Star => {
+                            return Err(ExpressionError::InvalidStar);
+                        }
+                    }
+                }
+
+                let return_value: Value = registry.call(name, &values)?;
+                Ok(return_value)
+            }
+            Expression::Branch(branches, else_expr) => {
+                for (formula, then_expr) in branches {
+                    let result = formula.evaluate_impl(variables, scope, registry)?;
+                    if result == Some(true) {
+                        return then_expr.expression_value_impl(variables, scope, registry);
+                    }
+                }
+                match else_expr {
+                    Some(expr) => expr.expression_value_impl(variables, scope, registry),
+                    None => Ok(Value::Null),
+                }
+            }
+            Expression::Cast(inner, cast_type) => {
+                let val = inner.expression_value_impl(variables, scope, registry)?;
+                cast_value(val, cast_type)
+            }
+            Expression::Subquery(node) => {
+                let mut stream = node
+                    .get(variables.clone(), registry.clone(), 0)
+                    .map_err(|_| ExpressionError::InvalidArguments)?;
+                if let Some(record) = stream.next().map_err(|_| ExpressionError::InvalidArguments)? {
+                    let tuples = record.to_tuples();
+                    if let Some((_, val)) = tuples.into_iter().next() {
+                        Ok(val)
+                    } else {
+                        Ok(Value::Null)
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+        }
+    }
+}
+
+/// Shared scalar cast semantics for row evaluation and bound batch kernels.
+pub(crate) fn cast_value(val: Value, cast_type: &CastType) -> ExpressionResult<Value> {
+    match (&val, cast_type) {
+        (Value::Null, _) => Ok(Value::Null),
+        (Value::Missing, _) => Ok(Value::Missing),
+        (Value::Int(_), CastType::Int) => Ok(val),
+        (Value::Float(f), CastType::Int) => common::types::f64_trunc_to_checked_i64(f.into_inner())
+            .map(Value::Int)
+            .ok_or(ExpressionError::NumericOverflow),
+        (Value::String(s), CastType::Int) => s
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| ExpressionError::TypeMismatch),
+        (Value::Boolean(b), CastType::Int) => Ok(Value::Int(if *b { 1 } else { 0 })),
+        (Value::Float(_), CastType::Float) => Ok(val),
+        (Value::Int(i), CastType::Float) => Ok(Value::Float(OrderedFloat::from(*i as f64))),
+        (Value::String(s), CastType::Float) => {
+            let f = s.parse::<f64>().map_err(|_| ExpressionError::TypeMismatch)?;
+            if !f.is_finite() {
+                return Err(ExpressionError::TypeMismatch);
+            }
+            Ok(Value::Float(OrderedFloat::from(f)))
+        }
+        (Value::String(_), CastType::Varchar) => Ok(val),
+        (Value::Int(i), CastType::Varchar) => Ok(Value::String(i.to_string().into())),
+        (Value::Float(f), CastType::Varchar) => Ok(Value::String(f.to_string().into())),
+        (Value::Boolean(b), CastType::Varchar) => Ok(Value::String(b.to_string().into())),
+        (Value::Boolean(_), CastType::Boolean) => Ok(val),
+        (Value::String(s), CastType::Boolean) => match s.to_lowercase().as_str() {
+            "true" => Ok(Value::Boolean(true)),
+            "false" => Ok(Value::Boolean(false)),
+            _ => Err(ExpressionError::TypeMismatch),
+        },
+        _ => Err(ExpressionError::TypeMismatch),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Relation {
+    Equal,
+    NotEqual,
+    MoreThan,
+    LessThan,
+    GreaterEqual,
+    LessEqual,
+}
+
+/// The order of two non-absent values under `<`, `<=`, `>`, `>=`: numbers compare
+/// mathematically without rounding Int64 through Float64 (`cmp_i64_f64`), strings by
+/// bytes, timestamps by instant; any other pair is a type mismatch. `OrderedFloat` puts
+/// NaN above every number. The Lean model proves this order transitive and equal to the
+/// ORDER BY order on numbers (`compareRel_eq_sortCmp` in `lean/Logq/Value.lean`); rounding
+/// the integer to f64 first is not transitive (`compareOld_not_transitive`).
+fn ordered_cmp(left: &Value, right: &Value) -> ExpressionResult<std::cmp::Ordering> {
+    match (left, right) {
+        (Value::Int(l), Value::Int(r)) => Ok(l.cmp(r)),
+        (Value::Float(l), Value::Float(r)) => Ok(l.cmp(r)),
+        (Value::Int(l), Value::Float(r)) => Ok(common::types::cmp_i64_f64(*l, r.into_inner())),
+        (Value::Float(l), Value::Int(r)) => Ok(common::types::cmp_i64_f64(*r, l.into_inner()).reverse()),
+        (Value::String(l), Value::String(r)) => Ok(l.cmp(r)),
+        (Value::DateTime(l), Value::DateTime(r)) => Ok(l.cmp(r)),
+        _ => Err(ExpressionError::TypeMismatch),
+    }
+}
+
+impl Relation {
+    /// Compare two Values by reference. Avoids cloning when values are
+    /// already available as references (e.g., from LinkedHashMap::get).
+    ///
+    /// NULL or MISSING on either side is UNKNOWN; `=` and `!=` use unified
+    /// numeric `Value` equality; the ordered relations use [`ordered_cmp`].
+    pub(crate) fn compare_ref(&self, left: &Value, right: &Value) -> ExpressionResult<Option<bool>> {
+        if matches!(left, Value::Null | Value::Missing) || matches!(right, Value::Null | Value::Missing) {
+            return Ok(None);
+        }
+        Ok(Some(match self {
+            Relation::Equal => left == right,
+            Relation::NotEqual => left != right,
+            Relation::GreaterEqual => ordered_cmp(left, right)?.is_ge(),
+            Relation::LessEqual => ordered_cmp(left, right)?.is_le(),
+            Relation::MoreThan => ordered_cmp(left, right)?.is_gt(),
+            Relation::LessThan => ordered_cmp(left, right)?.is_lt(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(
+        &self,
+        variables: &Variables,
+        left: &Expression,
+        right: &Expression,
+        registry: &Arc<FunctionRegistry>,
+    ) -> ExpressionResult<Option<bool>> {
+        let left_result = left.expression_value(variables, registry)?;
+        let right_result = right.expression_value(variables, registry)?;
+        self.compare_ref(&left_result, &right_result)
+    }
+
+    fn apply_in_scope(
+        &self,
+        variables: &Variables,
+        scope: Option<&Variables>,
+        left: &Expression,
+        right: &Expression,
+        registry: &Arc<FunctionRegistry>,
+    ) -> ExpressionResult<Option<bool>> {
+        let left_result = left.expression_value_impl(variables, scope, registry)?;
+        let right_result = right.expression_value_impl(variables, scope, registry)?;
+        self.compare_ref(&left_result, &right_result)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Named {
+    Expression(Expression, Option<VariableName>),
+    Star,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Formula {
+    Constant(bool),
+    And(Box<Formula>, Box<Formula>),
+    Or(Box<Formula>, Box<Formula>),
+    Not(Box<Formula>),
+    Predicate(Relation, Box<Expression>, Box<Expression>),
+    IsNull(Box<Expression>),
+    IsNotNull(Box<Expression>),
+    IsMissing(Box<Expression>),
+    IsNotMissing(Box<Expression>),
+    ExpressionPredicate(Box<Expression>),
+    Like(Box<Expression>, Box<Expression>),
+    NotLike(Box<Expression>, Box<Expression>),
+    In(Box<Expression>, Vec<Expression>),
+    NotIn(Box<Expression>, Vec<Expression>),
+}
+
+/// Translate a LIKE pattern into an anchored regex: `%` matches any sequence of characters and
+/// `_` exactly one, including line breaks (`(?s)`); every other character matches itself.
+/// `lean/Logq/Like.lean` models this text character by character and proves that the regex
+/// matches exactly the SQL LIKE semantics (`regex_dotAll_iff`, `readRegex_likePatternToRegex`).
+pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
+    let mut regex = String::from("(?s)^");
+    for ch in pattern.chars() {
+        match ch {
+            '%' => regex.push_str(".*"),
+            '_' => regex.push('.'),
+            // Escape regex special characters
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
+                regex.push('\\');
+                regex.push(ch);
+            }
+            _ => regex.push(ch),
+        }
+    }
+    regex.push('$');
+    regex
+}
+
+thread_local! {
+    static LIKE_REGEX_CACHE: RefCell<lru::LruCache<String, regex::Regex>> = RefCell::new(
+        lru::LruCache::new(NonZeroUsize::new(64).unwrap())
+    );
+}
+
+pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Regex) -> T) -> Result<T, EvaluateError> {
+    LIKE_REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.contains(pattern) {
+            let regex_pattern = like_pattern_to_regex(pattern);
+            let re = regex::Regex::new(&regex_pattern)
+                .map_err(|_| EvaluateError::Expression(ExpressionError::TypeMismatch))?;
+            cache.put(pattern.to_string(), re);
+        }
+        // Regex::clone starts a fresh search cache. Borrow the worker-local
+        // cached regex for the search so scratch allocations survive each row.
+        Ok(evaluate(cache.get(pattern).expect("cached regex")))
+    })
+}
+
+impl Formula {
+    pub(crate) fn evaluate(
+        &self,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+    ) -> EvaluateResult<Option<bool>> {
+        self.evaluate_impl(variables, None, registry)
+    }
+
+    /// Evaluate formula with a fallback scope, avoiding merge() allocations.
+    pub(crate) fn evaluate_in_scope(
+        &self,
+        variables: &Variables,
+        scope: &Variables,
+        registry: &Arc<FunctionRegistry>,
+    ) -> EvaluateResult<Option<bool>> {
+        self.evaluate_impl(variables, Some(scope), registry)
+    }
+
+    pub(crate) fn evaluate_impl(
+        &self,
+        variables: &Variables,
+        scope: Option<&Variables>,
+        registry: &Arc<FunctionRegistry>,
+    ) -> EvaluateResult<Option<bool>> {
+        match self {
+            Formula::And(left_formula, right_formula) => {
+                let left = left_formula.evaluate_impl(variables, scope, registry)?;
+                // Three-valued AND: false dominates — short-circuit
+                if left == Some(false) {
+                    return Ok(Some(false));
+                }
+                let right = right_formula.evaluate_impl(variables, scope, registry)?;
+                match (left, right) {
+                    (_, Some(false)) => Ok(Some(false)),
+                    (Some(true), Some(true)) => Ok(Some(true)),
+                    _ => Ok(None),
+                }
+            }
+            Formula::Or(left_formula, right_formula) => {
+                let left = left_formula.evaluate_impl(variables, scope, registry)?;
+                // Three-valued OR: true dominates — short-circuit
+                if left == Some(true) {
+                    return Ok(Some(true));
+                }
+                let right = right_formula.evaluate_impl(variables, scope, registry)?;
+                match (left, right) {
+                    (_, Some(true)) => Ok(Some(true)),
+                    (Some(false), Some(false)) => Ok(Some(false)),
+                    _ => Ok(None),
+                }
+            }
+            Formula::Not(child_formula) => {
+                let child = child_formula.evaluate_impl(variables, scope, registry)?;
+                Ok(child.map(|b| !b))
+            }
+            Formula::Predicate(relation, left_formula, right_formula) => {
+                // Fast path: Variable op Constant — avoid expression_value overhead
+                // by looking up the variable directly and comparing by reference.
+                match (left_formula.as_ref(), right_formula.as_ref()) {
+                    (Expression::Variable(pe), Expression::Constant(constant)) if pe.path_segments.len() == 1 => {
+                        if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
+                            match common::types::scoped_get(variables, scope, name) {
+                                Some(val) => return Ok(relation.compare_ref(val, constant)?),
+                                None => return Ok(None), // Missing
+                            }
+                        }
+                    }
+                    (Expression::Constant(constant), Expression::Variable(pe)) if pe.path_segments.len() == 1 => {
+                        if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
+                            match common::types::scoped_get(variables, scope, name) {
+                                Some(val) => return Ok(relation.compare_ref(constant, val)?),
+                                None => return Ok(None),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let result = relation.apply_in_scope(variables, scope, left_formula, right_formula, registry)?;
+                Ok(result)
+            }
+            Formula::Constant(value) => Ok(Some(*value)),
+            Formula::IsNull(expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                Ok(Some(val == Value::Null))
+            }
+            Formula::IsNotNull(expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                Ok(Some(val != Value::Null))
+            }
+            Formula::IsMissing(expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                Ok(Some(val == Value::Missing))
+            }
+            Formula::IsNotMissing(expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                Ok(Some(val != Value::Missing))
+            }
+            Formula::ExpressionPredicate(expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                match val {
+                    Value::Boolean(b) => Ok(Some(b)),
+                    Value::Null | Value::Missing => Ok(None),
+                    _ => Ok(Some(true)), // non-null, non-missing values are truthy
+                }
+            }
+            Formula::Like(expr, pattern_expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                let pattern = pattern_expr.expression_value_impl(variables, scope, registry)?;
+                match (&val, &pattern) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(None),
+                    (Value::Missing, _) | (_, Value::Missing) => Ok(None),
+                    (Value::String(s), Value::String(p)) => Ok(Some(with_like_regex(p, |re| re.is_match(s))?)),
+                    _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
+                }
+            }
+            Formula::NotLike(expr, pattern_expr) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                let pattern = pattern_expr.expression_value_impl(variables, scope, registry)?;
+                match (&val, &pattern) {
+                    (Value::Null, _) | (_, Value::Null) => Ok(None),
+                    (Value::Missing, _) | (_, Value::Missing) => Ok(None),
+                    (Value::String(s), Value::String(p)) => Ok(Some(!with_like_regex(p, |re| re.is_match(s))?)),
+                    _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
+                }
+            }
+            Formula::In(expr, list) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                match &val {
+                    Value::Null | Value::Missing => Ok(None),
+                    _ => {
+                        let mut has_null = false;
+                        for item_expr in list {
+                            let item = item_expr.expression_value_impl(variables, scope, registry)?;
+                            if item == Value::Null || item == Value::Missing {
+                                has_null = true;
+                                continue;
+                            }
+                            if val == item {
+                                return Ok(Some(true));
+                            }
+                        }
+                        if has_null { Ok(None) } else { Ok(Some(false)) }
+                    }
+                }
+            }
+            Formula::NotIn(expr, list) => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                match &val {
+                    Value::Null | Value::Missing => Ok(None),
+                    _ => {
+                        let mut has_null = false;
+                        for item_expr in list {
+                            let item = item_expr.expression_value_impl(variables, scope, registry)?;
+                            if item == Value::Null || item == Value::Missing {
+                                has_null = true;
+                                continue;
+                            }
+                            if val == item {
+                                return Ok(Some(false));
+                            }
+                        }
+                        if has_null { Ok(None) } else { Ok(Some(true)) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flatten an AND tree into a list of conjuncts for adaptive reordering.
+    pub(crate) fn flatten_and(self) -> Vec<Formula> {
+        let mut conjuncts = Vec::new();
+        Self::flatten_and_recursive(self, &mut conjuncts);
+        conjuncts
+    }
+
+    fn flatten_and_recursive(formula: Formula, out: &mut Vec<Formula>) {
+        match formula {
+            Formula::And(left, right) => {
+                Self::flatten_and_recursive(*left, out);
+                Self::flatten_and_recursive(*right, out);
+            }
+            other => out.push(other),
+        }
+    }
+
+    /// Fold constant sub-expressions and simplify boolean logic.
+    /// Rewrites AND/OR with constant arms, NOT of constants, and
+    /// comparisons of two constants into `Formula::Constant`.
+    pub(crate) fn fold_constants(self) -> Formula {
+        match self {
+            Formula::And(left, right) => {
+                let left = left.fold_constants();
+                let right = right.fold_constants();
+                match (&left, &right) {
+                    (Formula::Constant(true), _) => right,
+                    (_, Formula::Constant(true)) => left,
+                    (Formula::Constant(false), _) | (_, Formula::Constant(false)) => Formula::Constant(false),
+                    _ => Formula::And(Box::new(left), Box::new(right)),
+                }
+            }
+            Formula::Or(left, right) => {
+                let left = left.fold_constants();
+                let right = right.fold_constants();
+                match (&left, &right) {
+                    (Formula::Constant(true), _) | (_, Formula::Constant(true)) => Formula::Constant(true),
+                    (Formula::Constant(false), _) => right,
+                    (_, Formula::Constant(false)) => left,
+                    _ => Formula::Or(Box::new(left), Box::new(right)),
+                }
+            }
+            Formula::Not(inner) => {
+                let inner = inner.fold_constants();
+                match inner {
+                    Formula::Constant(b) => Formula::Constant(!b),
+                    other => Formula::Not(Box::new(other)),
+                }
+            }
+            Formula::Predicate(ref rel, ref left, ref right) => {
+                if let (Expression::Constant(lv), Expression::Constant(rv)) = (left.as_ref(), right.as_ref()) {
+                    if let Some(result) = Self::evaluate_constant_comparison(rel, lv, rv) {
+                        return Formula::Constant(result);
+                    }
+                }
+                self
+            }
+            other => other,
+        }
+    }
+
+    /// Evaluate a comparison of two constant values at compile time.
+    fn evaluate_constant_comparison(rel: &Relation, left: &Value, right: &Value) -> Option<bool> {
+        match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Some(match rel {
+                Relation::Equal => a == b,
+                Relation::NotEqual => a != b,
+                Relation::MoreThan => a > b,
+                Relation::LessThan => a < b,
+                Relation::GreaterEqual => a >= b,
+                Relation::LessEqual => a <= b,
+            }),
+            (Value::Float(a), Value::Float(b)) => Some(match rel {
+                Relation::Equal => a == b,
+                Relation::NotEqual => a != b,
+                Relation::MoreThan => a > b,
+                Relation::LessThan => a < b,
+                Relation::GreaterEqual => a >= b,
+                Relation::LessEqual => a <= b,
+            }),
+            (Value::String(a), Value::String(b)) => Some(match rel {
+                Relation::Equal => a == b,
+                Relation::NotEqual => a != b,
+                Relation::MoreThan => a > b,
+                Relation::LessThan => a < b,
+                Relation::GreaterEqual => a >= b,
+                Relation::LessEqual => a <= b,
+            }),
+            (Value::Boolean(a), Value::Boolean(b)) => match rel {
+                Relation::Equal => Some(a == b),
+                Relation::NotEqual => Some(a != b),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Structural cleanup: the legacy parallel scan removed (2026-12-05)
+## Unreleased — Structural cleanup: the legacy parallel scan removed, `execution/types.rs` split (2026-12-05)
 
 No query changes its answer, its errors or the pipeline it runs on.
 
@@ -12,6 +12,7 @@ No query changes its answer, its errors or the pipeline it runs on.
 ### Changed (internal)
 
 - `json_gzip.rs` is mounted as `execution::json_gzip` instead of `parallel::gzip_probe`, and `TopNPruneSpec` moved to `batch_groupby.rs`, beside the merge that applies it.
+- **`src/execution/types.rs` (6,936 lines) is the module directory `src/execution/types/`**, split along the concerns it mixed: `error.rs`; `expression.rs` (`Expression`, `Relation`, `Formula`, `CAST`, `LIKE`); `node.rs` (`Node` and the options of stream construction); `pipeline_choice.rs` (batch support, the `SELECT *` plan, the fixed-format reader below each node); `batch_paths.rs` (scan-time `COUNT(*)`, the morsel pipeline's parallel aggregation, Top-N and DISTINCT, time buckets); `batch_build.rs` (the general batch builder); `row_build.rs` (entry points and the row pipeline); `aggregate.rs`; `accumulator.rs`; and the two test modules. The code moved verbatim — apart from imports and module scaffolding, the only changed lines widen 13 private helpers to `pub(super)` and spell two relative paths in full — and every item keeps its path `crate::execution::types::…`. The largest production file of the module is now `accumulator.rs` (943 lines), and each file imports what it uses. The citations in `lean/`, `tests/lean_differential.rs` and `docs/` name the new files.
 
 ### Verification
 

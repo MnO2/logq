@@ -5,7 +5,7 @@ import Logq.Truth
 
 logq evaluates a WHERE/HAVING predicate in four ways, and all of them must agree:
 
-1. **Row evaluation** (`Formula::evaluate_impl`, `src/execution/types.rs`, and its bound twin
+1. **Row evaluation** (`Formula::evaluate_impl`, `src/execution/types/expression.rs`, and its bound twin
    `BoundFormula::evaluate`, `src/execution/batch_expression.rs`). Evaluation errors (a type
    mismatch, an invalid cast, an overflow) propagate. AND skips its right operand only when the
    left one is FALSE, OR only when it is TRUE; an UNKNOWN left operand still evaluates — and

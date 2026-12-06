@@ -1,0 +1,427 @@
+//! Which pipeline runs a plan: batch support and its fallback reasons, the `SELECT *`
+//! late-materialization plan, and the reader of fixed-format sources below each node.
+
+use super::*;
+use crate::common::types::{DataSource, Variables};
+use crate::execution::batch::BatchStream;
+use crate::execution::batch_project::BatchExpressionOperator;
+use crate::execution::field_analysis::JsonProjection;
+use crate::functions::FunctionRegistry;
+use crate::syntax::ast::{PathExpr, PathSegment};
+use std::sync::Arc;
+
+/// A `SELECT *` the batch pipeline can run with late materialization (`star_scan`).
+struct StarPlan<'a> {
+    /// The scan below the projection: the data source, or a filter over it.
+    source: &'a Node,
+    filter: Option<&'a Formula>,
+    order: Option<(&'a [PathExpr], &'a [Ordering])>,
+    limit: Option<usize>,
+}
+
+impl Node {
+    pub fn execution_pipeline(&self) -> ExecutionPipeline {
+        self.execution_pipeline_with_variables(&Variables::new())
+    }
+
+    /// `SELECT * FROM <JSONL files> [WHERE p] [ORDER BY k, … [LIMIT n]]`, where the sort keys
+    /// are fields of the records. A LIMIT without ORDER BY is excluded (it must stay
+    /// demand-driven on the row reader), and so is LIMIT 0, which reads nothing.
+    fn star_plan(&self) -> Option<StarPlan<'_>> {
+        let (order, limit, map) = match self {
+            Node::Limit(count, inner) => match inner.as_ref() {
+                Node::OrderBy(keys, orderings, map) if *count > 0 => (
+                    Some((keys.as_slice(), orderings.as_slice())),
+                    Some(*count as usize),
+                    map.as_ref(),
+                ),
+                _ => return None,
+            },
+            Node::OrderBy(keys, orderings, map) => (Some((keys.as_slice(), orderings.as_slice())), None, map.as_ref()),
+            map @ Node::Map(..) => (None, None, map),
+            _ => return None,
+        };
+        let Node::Map(named, source) = map else {
+            return None;
+        };
+        if !matches!(named.as_slice(), [Named::Star]) {
+            return None;
+        }
+        let (filter, scan) = match source.as_ref() {
+            Node::Filter(scan, formula) => (Some(formula.as_ref()), scan.as_ref()),
+            scan => (None, scan),
+        };
+        let Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), bindings) = scan else {
+            return None;
+        };
+        if format != "jsonl" || !bindings.is_empty() {
+            return None;
+        }
+        if let Some((keys, _)) = order {
+            let single_name = |path: &PathExpr| matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
+            if !keys.iter().all(single_name) {
+                return None;
+            }
+        }
+        Some(StarPlan {
+            source: source.as_ref(),
+            filter,
+            order,
+            limit,
+        })
+    }
+
+    /// The scan of a star plan as an ordinary batch plan — the sort keys and the line column
+    /// projected from the filtered source — with the JSON projection it reads. `None` when the
+    /// batch pipeline does not support the filter.
+    fn star_scan(plan: &StarPlan<'_>, variables: &Variables) -> Option<(Node, JsonProjection)> {
+        use crate::execution::field_analysis::{LINE_COLUMN, star_scan_projection};
+        let keys = plan.order.map_or(&[][..], |(keys, _)| keys);
+        let projection = star_scan_projection(plan.filter, keys, variables)?;
+        let mut columns: Vec<&PathExpr> = Vec::new();
+        for key in keys {
+            // A name that is a query variable is not a field, and a repeated key is one column.
+            let is_field =
+                matches!(key.path_segments.as_slice(), [PathSegment::AttrName(name)] if !variables.contains_key(name));
+            if is_field && !columns.contains(&key) {
+                columns.push(key);
+            }
+        }
+        let line = PathExpr::new(vec![PathSegment::AttrName(LINE_COLUMN.to_string())]);
+        columns.push(&line);
+        let named = columns
+            .into_iter()
+            .map(|path| Named::Expression(Expression::Variable(path.clone()), None))
+            .collect();
+        let scan = Node::Map(named, Box::new(plan.source.clone()));
+        scan.batch_support(true, None, variables).ok()?;
+        Some((scan, projection))
+    }
+
+    /// Runs a star plan: scan, filter and sort in batches, records decoded at the output.
+    pub(super) fn try_star_stream(
+        &self,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        threads: usize,
+        memory: &crate::execution::memory::MemoryTracker,
+    ) -> Option<CreateStreamResult<ExecutionStream>> {
+        let plan = self.star_plan()?;
+        let (scan, projection) = Self::star_scan(&plan, variables)?;
+        let stream = match scan.try_get_batch(variables, registry, &[], threads, Some(&projection), None, memory)? {
+            Ok(stream) => stream,
+            Err(error) => return Some(Err(error)),
+        };
+        let stream: Box<dyn BatchStream> = match (plan.order, plan.limit) {
+            (Some((keys, orderings)), Some(limit)) => Box::new(
+                crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(
+                    stream,
+                    keys.to_vec(),
+                    orderings.to_vec(),
+                    limit,
+                )
+                .with_memory_tracker(memory.clone())
+                .with_threads(threads),
+            ),
+            (Some((keys, orderings)), None) => Box::new(
+                crate::execution::batch_orderby::BatchOrderByOperator::new(stream, keys.to_vec(), orderings.to_vec())
+                    .with_memory_tracker(memory.clone())
+                    .with_threads(threads),
+            ),
+            (None, _) => stream,
+        };
+        Some(Ok(ExecutionStream::StarLines(stream)))
+    }
+
+    pub fn execution_pipeline_with_variables(&self, variables: &Variables) -> ExecutionPipeline {
+        if self
+            .star_plan()
+            .is_some_and(|plan| Self::star_scan(&plan, variables).is_some())
+        {
+            return ExecutionPipeline::Batch;
+        }
+        if matches!(self, Node::DataSource(..)) {
+            return ExecutionPipeline::Row(BatchFallback {
+                node: "DataSource",
+                reason: "bare scans use the row reader".to_string(),
+            });
+        }
+
+        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        match self.batch_support(
+            crate::execution::field_analysis::extract_required_root_names(self).is_some(),
+            scoped.as_ref(),
+            variables,
+        ) {
+            Ok(()) => ExecutionPipeline::Batch,
+            Err(fallback) => ExecutionPipeline::Row(fallback),
+        }
+    }
+
+    pub(super) fn batch_support(
+        &self,
+        projected_json: bool,
+        scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        variables: &Variables,
+    ) -> Result<(), BatchFallback> {
+        self.batch_support_with(projected_json, scoped, variables, true)
+    }
+
+    /// `batch_support`, or with `fixed_projections` off the rule it had while computed
+    /// projections over fixed-format sources, and every plan over a regex-format source, still
+    /// ran on the row pipeline; that rule decides which reader a fixed-format source keeps
+    /// ([`Node::fixed_scan_below`]).
+    fn batch_support_with(
+        &self,
+        projected_json: bool,
+        scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        variables: &Variables,
+        fixed_projections: bool,
+    ) -> Result<(), BatchFallback> {
+        match self {
+            Node::DataSource(data_source, bindings) => {
+                let has_json_proj = match bindings.as_slice() {
+                    [] => projected_json,
+                    [b] if b.path_expr.path_segments.is_empty() && b.idx_name.is_none() => {
+                        let Some(sp) = scoped else {
+                            return Err(BatchFallback {
+                                node: "DataSource",
+                                reason: "table bindings require row projection".to_string(),
+                            });
+                        };
+                        sp.by_alias.contains_key(&b.name)
+                    }
+                    _ => {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: "table bindings require row projection".to_string(),
+                        });
+                    }
+                };
+                let format = match data_source {
+                    DataSource::File(_, format, _) | DataSource::Files(_, format, _) => format,
+                    DataSource::Stdin(_, _) => {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: "stdin uses the row reader".to_string(),
+                        });
+                    }
+                };
+                if crate::execution::datasource::is_regex_format(format) {
+                    // A regex format's scan reads the captures the query names, or all of them
+                    // when it reads whole records; an aliased table needs its own projection.
+                    // Under the earlier rule these sources were read by the row reader.
+                    if !fixed_projections {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: format!("dynamic format `{format}`"),
+                        });
+                    }
+                    if !bindings.is_empty() && !has_json_proj {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: "table bindings require row projection".to_string(),
+                        });
+                    }
+                } else if crate::execution::datasource::is_dynamic_format(format) && !has_json_proj {
+                    return Err(BatchFallback {
+                        node: "DataSource",
+                        reason: format!("dynamic format `{format}`"),
+                    });
+                }
+                if matches!(data_source, DataSource::Files(paths, _, _) if paths.is_empty()) {
+                    return Err(BatchFallback {
+                        node: "DataSource",
+                        reason: "empty file list".to_string(),
+                    });
+                }
+                Ok(())
+            }
+            Node::Filter(source, _) | Node::Distinct(source) => {
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+            }
+            Node::Limit(_, source) => {
+                if source.prefix_requires_row_scan() {
+                    return Err(BatchFallback {
+                        node: "Limit",
+                        reason: "prefix LIMIT keeps expression evaluation and JSON parsing demand-driven".into(),
+                    });
+                }
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+            }
+            Node::OrderBy(keys, _, source) => {
+                if keys.iter().any(|path| {
+                    path.path_segments.len() != 1 || !matches!(path.path_segments[0], PathSegment::AttrName(_))
+                }) {
+                    return Err(BatchFallback {
+                        node: "OrderBy",
+                        reason: "nested sort keys require row path evaluation".into(),
+                    });
+                }
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+            }
+            Node::Map(named_list, source) => {
+                let is_simple = crate::execution::pipeline::planner::is_simple_projection(named_list, scoped);
+                if !is_simple && !BatchExpressionOperator::supports(named_list) {
+                    return Err(BatchFallback {
+                        node: "Map",
+                        reason: "unsupported projection expression (subquery or wildcard scope)".to_string(),
+                    });
+                }
+                if !fixed_projections && !is_simple && !source.reads_only_jsonl() {
+                    return Err(BatchFallback {
+                        node: "Map",
+                        reason: "computed projections over fixed formats ran on rows".into(),
+                    });
+                }
+                if named_list.iter().any(|named| matches!(named, Named::Star))
+                    && matches!(source.as_ref(), Node::DataSource(..))
+                {
+                    return Err(BatchFallback {
+                        node: "Map",
+                        reason: "bare SELECT * avoids a column-to-row round trip".to_string(),
+                    });
+                }
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+            }
+            Node::GroupBy(keys, _, source) => {
+                if let Some(params) = Self::detect_time_bucket_groupby(keys, source, variables) {
+                    params
+                        .map_source
+                        .batch_support_with(projected_json, scoped, variables, fixed_projections)
+                } else {
+                    source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                }
+            }
+            Node::CrossJoin(..) => Err(BatchFallback {
+                node: "CrossJoin",
+                reason: "join execution is row-based".to_string(),
+            }),
+            Node::LeftJoin(..) => Err(BatchFallback {
+                node: "LeftJoin",
+                reason: "join execution is row-based".to_string(),
+            }),
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                ..
+            } => {
+                if equi_keys.is_empty() || scoped.is_none() {
+                    return Err(BatchFallback {
+                        node: "HashJoin",
+                        reason: "join requires explicit per-table projections".to_string(),
+                    });
+                }
+                if residual
+                    .as_ref()
+                    .is_some_and(|r| !crate::execution::batch_expression::BoundFormula::supports(r))
+                {
+                    return Err(BatchFallback {
+                        node: "HashJoin",
+                        reason: "unsupported join residual predicate".to_string(),
+                    });
+                }
+                left.batch_support_with(projected_json, scoped, variables, fixed_projections)?;
+                right.batch_support_with(projected_json, scoped, variables, fixed_projections)
+            }
+            Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
+                // Each branch of a set operation is an independent query with its own
+                // required JSON / scoped projections.
+                let left_proj = left.required_json_projection(variables);
+                let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
+                left.batch_support_with(left_proj.is_some(), left_scoped.as_ref(), variables, fixed_projections)?;
+                let right_proj = right.required_json_projection(variables);
+                let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
+                right.batch_support_with(
+                    right_proj.is_some(),
+                    right_scoped.as_ref(),
+                    variables,
+                    fixed_projections,
+                )
+            }
+        }
+    }
+
+    /// Walk down the plan tree to find the datasource format and path.
+    pub(super) fn find_datasource_format(&self) -> Option<(String, std::path::PathBuf)> {
+        match self {
+            Node::DataSource(DataSource::File(path, format, _), _) => Some((format.clone(), path.clone())),
+            Node::DataSource(DataSource::Files(paths, format, _), _) => {
+                paths.first().map(|path| (format.clone(), path.clone()))
+            }
+            Node::Filter(source, _)
+            | Node::Map(_, source)
+            | Node::Limit(_, source)
+            | Node::Distinct(source)
+            | Node::OrderBy(_, _, source) => source.find_datasource_format(),
+            Node::GroupBy(_, _, source) => source.find_datasource_format(),
+            _ => None,
+        }
+    }
+
+    /// Whether every source below this node is JSONL, whose batch scan has the row reader's
+    /// values and errors.
+    fn reads_only_jsonl(&self) -> bool {
+        match self {
+            Node::HashJoin { left, right, .. }
+            | Node::Union(left, right)
+            | Node::Intersect(left, right, _)
+            | Node::Except(left, right, _) => left.reads_only_jsonl() && right.reads_only_jsonl(),
+            Node::Filter(source, _)
+            | Node::Map(_, source)
+            | Node::Limit(_, source)
+            | Node::Distinct(source)
+            | Node::OrderBy(_, _, source)
+            | Node::GroupBy(_, _, source) => source.reads_only_jsonl(),
+            _ => self
+                .find_datasource_format()
+                .is_some_and(|(format, _)| format == "jsonl"),
+        }
+    }
+
+    /// The reader of the fixed-format sources (ELB, ALB, S3, Squid) at and below this node,
+    /// given the one of its parent (`RowCompatible` above the root).
+    ///
+    /// The lenient batch scan and the row reader disagree: the scan strips the quotes of a
+    /// string, skips blank lines, ends tokens differently and fails on a token that does not
+    /// parse only in the fields the query reads; the row reader keeps the quotes, fails on
+    /// such a token in any field, and returns a record of NULLs for a blank line. Which of
+    /// the two a source had was decided by where batch execution began: a plan with a computed
+    /// projection over a fixed-format source ran on rows from the root down to the first
+    /// subtree that could run in batches without one (lenient from there on), and a source
+    /// reached on rows was read by the row reader. Now that such projections run in batches,
+    /// every source keeps the reader it had: this is that descent.
+    pub(crate) fn fixed_scan_below(
+        &self,
+        parent: crate::execution::batch_scan::FixedScanMode,
+        projected_json: bool,
+        variables: &Variables,
+    ) -> crate::execution::batch_scan::FixedScanMode {
+        use crate::execution::batch_scan::FixedScanMode;
+        if parent == FixedScanMode::Lenient || matches!(self, Node::DataSource(..)) {
+            return parent;
+        }
+        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        match self.batch_support_with(projected_json, scoped.as_ref(), variables, false) {
+            Ok(()) => FixedScanMode::Lenient,
+            Err(_) => FixedScanMode::RowCompatible,
+        }
+    }
+
+    pub(super) fn prefix_requires_row_scan(&self) -> bool {
+        match self {
+            Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), _) => format == "jsonl",
+            Node::Map(_, source) | Node::Filter(source, _) | Node::Distinct(source) | Node::Limit(_, source) => {
+                source.prefix_requires_row_scan()
+            }
+            Node::HashJoin { left, .. } => left.prefix_requires_row_scan(),
+            // These operators must consume all input before LIMIT can emit.
+            Node::OrderBy(..) | Node::GroupBy(..) => false,
+            // UNION ALL streams left then right lazily; preserve demand-driven prefix LIMIT.
+            Node::Union(left, right) => left.prefix_requires_row_scan() || right.prefix_requires_row_scan(),
+            _ => false,
+        }
+    }
+}

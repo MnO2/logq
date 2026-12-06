@@ -2,9 +2,9 @@
 # SQL `LIKE` in logq: specification, reference matcher, and the regex translation
 
 logq evaluates every `LIKE` / `NOT LIKE` (row path `Formula::evaluate_impl` in
-src/execution/types.rs, batch path `BoundFormula::Like` in src/execution/batch_expression.rs,
+src/execution/types/expression.rs, batch path `BoundFormula::Like` in src/execution/batch_expression.rs,
 and `try_dict_like_pushdown` in src/execution/batch_predicate.rs) by translating the pattern
-with `like_pattern_to_regex` (src/execution/types.rs), compiling it with `regex::Regex::new`
+with `like_pattern_to_regex` (src/execution/types/expression.rs), compiling it with `regex::Regex::new`
 inside `with_like_regex`, and calling `Regex::is_match`.
 
 This module contains:
@@ -39,14 +39,14 @@ inductive Tok where
   | lit (c : Char)
   deriving DecidableEq, Repr, Inhabited
 
-/-- The characters that `like_pattern_to_regex` (src/execution/types.rs) escapes with a
+/-- The characters that `like_pattern_to_regex` (src/execution/types/expression.rs) escapes with a
 backslash. -/
 def isRegexMeta (c : Char) : Bool :=
   c == '.' || c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '(' ||
   c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '|' || c == '\\'
 
 /-- Translation of one pattern character; models one iteration of the `match ch` loop in
-`like_pattern_to_regex` (src/execution/types.rs), arm by arm. An escaped metacharacter `\c`
+`like_pattern_to_regex` (src/execution/types/expression.rs), arm by arm. An escaped metacharacter `\c`
 matches `c` literally, exactly like an ordinary character, so both arms give `lit c`;
 `readRegex_likePatternToRegex` checks this against the emitted regex text. -/
 def tokChar (c : Char) : Tok :=
@@ -55,7 +55,7 @@ def tokChar (c : Char) : Tok :=
   else if isRegexMeta c then .lit c   -- `\c`
   else .lit c                         -- `c`
 
-/-- Models `like_pattern_to_regex` (src/execution/types.rs) at the token level: the
+/-- Models `like_pattern_to_regex` (src/execution/types/expression.rs) at the token level: the
 pattern is translated character by character. -/
 def tokenize (p : List Char) : List Tok :=
   p.map tokChar
@@ -345,7 +345,7 @@ def patRe : List Tok → Re
   | t :: p => .cat (tokRe t) (patRe p)
 
 /-- `RegexMatch dotAll s p` models `regex::Regex::is_match(s)` for the regex `^R$` that
-`with_like_regex` compiles from `like_pattern_to_regex` (src/execution/types.rs), where `R`
+`with_like_regex` compiles from `like_pattern_to_regex` (src/execution/types/expression.rs), where `R`
 is the translation of the pattern tokens `p`. `dotAll = false` is the current code (regex
 crate defaults); `dotAll = true` is the planned fix `(?s)^R$`. Because `^` and `$` (multi-line
 mode off) match only at the very start and end of the haystack, `is_match` holds iff the
@@ -592,7 +592,7 @@ instance instDecidableLike (s : List Char) (p : List Tok) : Decidable (Like s p)
 /-! ## `String` wrapper -/
 
 /-- Reference semantics of the logq predicate `s LIKE pat` when both operands are strings
-(`Formula::Like` in src/execution/types.rs, `BoundFormula::Like` in
+(`Formula::Like` in src/execution/types/expression.rs, `BoundFormula::Like` in
 src/execution/batch_expression.rs, `try_dict_like_pushdown` in
 src/execution/batch_predicate.rs); `s NOT LIKE pat` is its negation, and a NULL/MISSING
 operand gives an unknown result before any matching happens. Characters are Unicode scalar
@@ -618,19 +618,19 @@ theorem likeString_iff_regex_default {s pat : String} (h : '\n' ∉ s.toList) :
 /-! ## The emitted regex text -/
 
 /-- Regex text emitted for one pattern character; models one iteration of the loop in
-`like_pattern_to_regex` (src/execution/types.rs). -/
+`like_pattern_to_regex` (src/execution/types/expression.rs). -/
 def emitChar (c : Char) : List Char :=
   if c = '%' then ['.', '*']
   else if c = '_' then ['.']
   else if isRegexMeta c = true then ['\\', c]
   else [c]
 
-/-- Models `like_pattern_to_regex` (src/execution/types.rs) character for character:
+/-- Models `like_pattern_to_regex` (src/execution/types/expression.rs) character for character:
 `^`, the translation of each pattern character, then `$`. -/
 def likePatternToRegex (p : List Char) : List Char :=
   '(' :: '?' :: 's' :: ')' :: '^' :: (p.flatMap emitChar ++ ['$'])
 
--- The unit test `test_like_pattern_to_regex` in src/execution/types.rs.
+-- The unit test `test_like_pattern_to_regex` in src/execution/types/tests.rs.
 example : likePatternToRegex "%".toList = "(?s)^.*$".toList := by decide
 example : likePatternToRegex "_".toList = "(?s)^.$".toList := by decide
 example : likePatternToRegex "%foo%".toList = "(?s)^.*foo.*$".toList := by decide

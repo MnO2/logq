@@ -101,7 +101,7 @@ def parseI64 (s : String) : Option Int :=
   let v : Int := if neg then -(n : Int) else n
   if inI64 v then some v else none
 
-/-- `cast_value` (`src/execution/types.rs`) for the casts the fragment uses. NULL and MISSING
+/-- `cast_value` (`src/execution/types/expression.rs`) for the casts the fragment uses. NULL and MISSING
 pass through. `CAST(f64 AS INT)` truncates toward zero and errors (`numericOverflow`) when
 non-finite or outside `i64::MIN..=i64::MAX` (never saturating). Float-to-string and
 string-to-float casts are outside the differential fragment. -/

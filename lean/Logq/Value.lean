@@ -11,7 +11,7 @@ operations on it that a query evaluates row by row:
   sorting after `+∞`; `Int64` and `Float64` are compared by their exact mathematical values
   without rounding the integer to `f64` (`9007199254740993 != 9007199254740992.0`,
   `i64::MAX < 2^63`);
-* `Relation::compare_ref` (`src/execution/types.rs`), the six comparison operators of
+* `Relation::compare_ref` (`src/execution/types/expression.rs`), the six comparison operators of
   WHERE/HAVING/CASE: NULL or MISSING on either side gives UNKNOWN, `=`/`!=` use unified
   equality, ordered comparisons are defined on numbers and on strings and fail otherwise;
 * `compare_values` (`src/execution/prefix_sort.rs`), the total order of ORDER BY, top-N,
@@ -53,7 +53,8 @@ inductive Value where
   deriving Repr, Inhabited, DecidableEq
 
 /-- Evaluation errors that a query in the reference fragment can raise
-(`ExpressionError` and `AggregateError` in `src/execution/types.rs`). -/
+(`ExpressionError` in `src/execution/types/error.rs`, `AggregateError` in
+`src/execution/types/aggregate.rs`). -/
 inductive EvalError where
   | typeMismatch
   | invalidArguments
@@ -284,7 +285,7 @@ def sortCmp (a b : Value) : Ordering :=
       | some x, some y => cmpNumKey x y
       | _, _ => compare (typeRank a) (typeRank b)
 
-/-- `value_less_than` (`src/execution/types.rs`), the order of the MIN and MAX accumulators:
+/-- `value_less_than` (`src/execution/types/accumulator.rs`), the order of the MIN and MAX accumulators:
 numbers exactly, strings, `false < true`; values of different families are incomparable. -/
 def lessThan (a b : Value) : Bool :=
   match a, b with
