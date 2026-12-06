@@ -10,13 +10,6 @@
 //! function registry) and `simd` (bitmaps and typed kernels). The core semantics are
 //! modelled and proved in Lean 4 (`lean/` in the repository, see `docs/verification.md`).
 
-extern crate chrono;
-extern crate nom;
-extern crate prettytable;
-#[macro_use]
-extern crate lazy_static;
-extern crate pdatastructs;
-
 pub mod app;
 pub mod common;
 mod diagnostic;
@@ -68,9 +61,6 @@ pub mod bench_internals {
     pub use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};
     pub use crate::execution::batch_groupby::probe::{GroupProbeConfig, GroupProbeReport, profile_group_phases};
     pub use crate::execution::expression_probe::{ExpressionProbeConfig, ExpressionProbeReport, profile_expressions};
-    pub use crate::execution::json_gzip::{
-        JsonGzipProbeConfig, JsonGzipProbeReport, WorkerProbeReport, profile_json_gzip,
-    };
 
     /// Exercise the same JSON scanner with controlled reader and dictionary choices.
     /// This diagnostic surface is available only in benchmark builds.

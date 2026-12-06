@@ -404,13 +404,9 @@ provide the paired harness's provenance checks or repeated-run statistics.
 
 ```sh
 cargo build --release --locked --features bench-internals \
-  --example group_phase_probe --example expression_probe \
-  --example gzip_phase_probe --example json_gzip_pipeline_probe
+  --example group_phase_probe --example expression_probe
 target/release/examples/group_phase_probe --rows 500000 --groups 100000 --partitions 12 --nullable
 target/release/examples/expression_probe --rows 500000 --chain-length 16 --active-percent 50 --nullable
-target/release/examples/gzip_phase_probe scripts/bench_e2e/data/next-v1/gzip-1/part-000000.jsonl.gz decode -
-target/release/examples/gzip_phase_probe scripts/bench_e2e/data/next-v1/gzip-1/part-000000.jsonl.gz gzip v
-target/release/examples/json_gzip_pipeline_probe scripts/bench_e2e/data/next-v1/gzip-1/part-000000.jsonl.gz 3 262144 v 67108864
 ```
 
 - `group_phase_probe` separates local accumulation, ordered partial-state merge,
@@ -427,23 +423,10 @@ target/release/examples/json_gzip_pipeline_probe scripts/bench_e2e/data/next-v1/
   accepts 0–100, and `--reverse` reverses kernel order. This is a fixed-fixture
   comparison, not proof that custom functions or arbitrary expressions permit
   the same typed substitution.
-- `gzip_phase_probe` accepts `decode|gzip|plain` and comma-separated fields or
-  `-`. Decode mode returns byte count; scan modes return row count. File opening
-  is excluded; decoder/scanner construction and destruction are included.
-  Record the selected flate2 backend when comparing builds, with exactly one
-  backend enabled. These counters are not a selected-value oracle.
-- `json_gzip_pipeline_probe` uses the production full-aggregation core, with
-  explicit chunk bytes and a shared chunk/aggregate-state budget in bytes.
-  Its worker argument counts **parser workers**; the probe starts one additional
-  decoder thread. Production `--threads` counts both. File opening and output formatting are
-  excluded; decoding/header parsing, framing/copies, worker setup, COUNT/SUM,
-  merging and teardown are included. Inputs must be immutable regular files.
 
 Use warm immutable inputs and validate the COUNT/SUM or byte/row counters against
 the corpus oracle before interpreting scan probes. These scan probes do not
-perform an independent full-value check. `--instrument-workers` on parallel/gzip pipeline
-probes is a separate diagnostic run: busy/wait spans include scheduling and
-channel overhead, are not CPU time, and must not be summed as elapsed time.
+perform an independent full-value check.
 None of these examples establishes cold-cache or whole-CLI latency.
 
 ## Columnar preparation and query reuse

@@ -89,12 +89,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.103"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -808,7 +802,6 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 name = "logq"
 version = "0.3.0"
 dependencies = [
- "anyhow",
  "chrono",
  "clap",
  "compact_str",
@@ -817,7 +810,6 @@ dependencies = [
  "flate2",
  "glob",
  "hashbrown",
- "lazy_static",
  "linked-hash-map",
  "lru",
  "memchr",

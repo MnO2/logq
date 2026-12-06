@@ -26,14 +26,12 @@ prettytable-rs = "^0.10"
 chrono = "0.4"
 url = "2.2"
 csv = "1.1"
-lazy_static = "1.4.0"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 tdigest = "0.2.3"
 pdatastructs = "0.7"
 linked-hash-map = "0.5"
-anyhow = "1.0"
 lru = "0.18"
 rayon = "1.10"
 smallvec = "1"
@@ -82,14 +80,6 @@ required-features = ["bench-internals"]
 
 [[example]]
 name = "group_phase_probe"
-required-features = ["bench-internals"]
-
-[[example]]
-name = "gzip_phase_probe"
-required-features = ["bench-internals"]
-
-[[example]]
-name = "json_gzip_pipeline_probe"
 required-features = ["bench-internals"]
 
 [[example]]

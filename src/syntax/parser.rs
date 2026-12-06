@@ -337,26 +337,24 @@ fn factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     )(i)
 }
 
-lazy_static! {
-    /// Binary operators: precedence and left associativity.
-    static ref PRECEDENCE_TABLE: HashMap<&'static str, (u32, bool)> = {
-        let mut m = HashMap::new();
-        m.insert("*", (7, true));
-        m.insert("/", (7, true));
-        m.insert("+", (6, true));
-        m.insert("-", (6, true));
-        m.insert("||", (6, true));
-        for comparison in ["<", "<=", ">", ">="] {
-            m.insert(comparison, (RELATIONAL_PRECEDENCE, true));
-        }
-        m.insert("=", (EQUALITY_PRECEDENCE, true));
-        m.insert("!=", (EQUALITY_PRECEDENCE, true));
-        m.insert("<>", (EQUALITY_PRECEDENCE, true));
-        m.insert("and", (2, true));
-        m.insert("or", (1, true));
-        m
-    };
-}
+/// Binary operators: precedence and left associativity.
+static PRECEDENCE_TABLE: std::sync::LazyLock<HashMap<&'static str, (u32, bool)>> = std::sync::LazyLock::new(|| {
+    let mut m = HashMap::new();
+    m.insert("*", (7, true));
+    m.insert("/", (7, true));
+    m.insert("+", (6, true));
+    m.insert("-", (6, true));
+    m.insert("||", (6, true));
+    for comparison in ["<", "<=", ">", ">="] {
+        m.insert(comparison, (RELATIONAL_PRECEDENCE, true));
+    }
+    m.insert("=", (EQUALITY_PRECEDENCE, true));
+    m.insert("!=", (EQUALITY_PRECEDENCE, true));
+    m.insert("<>", (EQUALITY_PRECEDENCE, true));
+    m.insert("and", (2, true));
+    m.insert("or", (1, true));
+    m
+});
 
 fn expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     let (i1, expr) = parse_expression_at_precedence(i, 1, &PRECEDENCE_TABLE)?;

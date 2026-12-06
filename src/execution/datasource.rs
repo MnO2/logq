@@ -24,7 +24,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::result;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Returns the timestamp column name if this log format guarantees
 /// chronological ordering within a single file.
@@ -245,213 +245,169 @@ impl fmt::Display for DataType {
     }
 }
 
-lazy_static! {
-    static ref AWS_ELB_DATATYPES: Vec<DataType> = {
-        vec![
-            DataType::DateTime,
-            DataType::String,
-            DataType::Host,
-            DataType::Host,
-            DataType::Float,
-            DataType::Float,
-            DataType::Float,
-            DataType::String,
-            DataType::String,
-            DataType::Integral,
-            DataType::Integral,
-            DataType::HttpRequest,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-        ]
-    };
-}
+static AWS_ELB_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| {
+    vec![
+        DataType::DateTime,
+        DataType::String,
+        DataType::Host,
+        DataType::Host,
+        DataType::Float,
+        DataType::Float,
+        DataType::Float,
+        DataType::String,
+        DataType::String,
+        DataType::Integral,
+        DataType::Integral,
+        DataType::HttpRequest,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+    ]
+});
 
-lazy_static! {
-    static ref AWS_ELB_FIELD_NAMES: Vec<String> = {
-        vec![
-            "timestamp".to_string(),
-            "elbname".to_string(),
-            "client_and_port".to_string(),
-            "backend_and_port".to_string(),
-            "request_processing_time".to_string(),
-            "backend_processing_time".to_string(),
-            "response_processing_time".to_string(),
-            "elb_status_code".to_string(),
-            "backend_status_code".to_string(),
-            "received_bytes".to_string(),
-            "sent_bytes".to_string(),
-            "request".to_string(),
-            "user_agent".to_string(),
-            "ssl_cipher".to_string(),
-            "ssl_protocol".to_string(),
-            "target_group_arn".to_string(),
-            "trace_id".to_string(),
-        ]
-    };
-}
+static AWS_ELB_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    [
+        "timestamp",
+        "elbname",
+        "client_and_port",
+        "backend_and_port",
+        "request_processing_time",
+        "backend_processing_time",
+        "response_processing_time",
+        "elb_status_code",
+        "backend_status_code",
+        "received_bytes",
+        "sent_bytes",
+        "request",
+        "user_agent",
+        "ssl_cipher",
+        "ssl_protocol",
+        "target_group_arn",
+        "trace_id",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+});
 
-lazy_static! {
-    static ref AWS_ALB_DATATYPES: Vec<DataType> = {
-        vec![
-            DataType::String,
-            DataType::DateTime,
-            DataType::String,
-            DataType::Host,
-            DataType::Host,
-            DataType::Float,
-            DataType::Float,
-            DataType::Float,
-            DataType::String,
-            DataType::String,
-            DataType::Integral,
-            DataType::Integral,
-            DataType::HttpRequest,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-        ]
-    };
-}
+static AWS_ALB_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| {
+    vec![
+        DataType::String,
+        DataType::DateTime,
+        DataType::String,
+        DataType::Host,
+        DataType::Host,
+        DataType::Float,
+        DataType::Float,
+        DataType::Float,
+        DataType::String,
+        DataType::String,
+        DataType::Integral,
+        DataType::Integral,
+        DataType::HttpRequest,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+        DataType::String,
+    ]
+});
 
-lazy_static! {
-    static ref AWS_ALB_FIELD_NAMES: Vec<String> = {
-        vec![
-            "type".to_string(),
-            "timestamp".to_string(),
-            "elb".to_string(),
-            "client_and_port".to_string(),
-            "target_and_port".to_string(),
-            "request_processing_time".to_string(),
-            "target_processing_time".to_string(),
-            "response_processing_time".to_string(),
-            "elb_status_code".to_string(),
-            "target_status_code".to_string(),
-            "received_bytes".to_string(),
-            "sent_bytes".to_string(),
-            "request".to_string(),
-            "user_agent".to_string(),
-            "ssl_cipher".to_string(),
-            "ssl_protocol".to_string(),
-            "target_group_arn".to_string(),
-            "trace_id".to_string(),
-            "domain_name".to_string(),
-            "chosen_cert_arn".to_string(),
-            "matched_rule_priority".to_string(),
-            "request_creation_time".to_string(),
-            "action_executed".to_string(),
-            "redirect_url".to_string(),
-            "error_reason".to_string(),
-        ]
-    };
-}
+static AWS_ALB_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    [
+        "type",
+        "timestamp",
+        "elb",
+        "client_and_port",
+        "target_and_port",
+        "request_processing_time",
+        "target_processing_time",
+        "response_processing_time",
+        "elb_status_code",
+        "target_status_code",
+        "received_bytes",
+        "sent_bytes",
+        "request",
+        "user_agent",
+        "ssl_cipher",
+        "ssl_protocol",
+        "target_group_arn",
+        "trace_id",
+        "domain_name",
+        "chosen_cert_arn",
+        "matched_rule_priority",
+        "request_creation_time",
+        "action_executed",
+        "redirect_url",
+        "error_reason",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+});
 
-lazy_static! {
-    static ref AWS_S3_FIELD_NAMES: Vec<String> = {
-        vec![
-            "bucket_owner".to_string(),
-            "bucket".to_string(),
-            "time".to_string(),
-            "remote_ip".to_string(),
-            "requester".to_string(),
-            "request_id".to_string(),
-            "operation".to_string(),
-            "key".to_string(),
-            "request_uri".to_string(),
-            "http_status".to_string(),
-            "error_code".to_string(),
-            "bytes_sent".to_string(),
-            "object_size".to_string(),
-            "total_time".to_string(),
-            "turn_around_time".to_string(),
-            "refererr".to_string(),
-            "user_agent".to_string(),
-            "version_id".to_string(),
-            "host_id".to_string(),
-            "signature_version".to_string(),
-            "cipher_suite".to_string(),
-            "authentication_type".to_string(),
-            "host_header".to_string(),
-            "tls_version".to_string(),
-        ]
-    };
-}
+static AWS_S3_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    [
+        "bucket_owner",
+        "bucket",
+        "time",
+        "remote_ip",
+        "requester",
+        "request_id",
+        "operation",
+        "key",
+        "request_uri",
+        "http_status",
+        "error_code",
+        "bytes_sent",
+        "object_size",
+        "total_time",
+        "turn_around_time",
+        "refererr",
+        "user_agent",
+        "version_id",
+        "host_id",
+        "signature_version",
+        "cipher_suite",
+        "authentication_type",
+        "host_header",
+        "tls_version",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+});
 
-lazy_static! {
-    static ref AWS_S3_DATATYPES: Vec<DataType> = {
-        vec![
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-        ]
-    };
-}
+static AWS_S3_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::String; 24]);
 
-lazy_static! {
-    static ref SQUID_FIELD_NAMES: Vec<String> = {
-        vec![
-            "timestamp".to_string(),
-            "elapsed".to_string(),
-            "remote_host".to_string(),
-            "code_and_status".to_string(),
-            "bytes".to_string(),
-            "method".to_string(),
-            "url".to_string(),
-            "rfc931".to_string(),
-            "peer_status_and_peer_host".to_string(),
-            "type".to_string(),
-        ]
-    };
-}
+static SQUID_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    [
+        "timestamp",
+        "elapsed",
+        "remote_host",
+        "code_and_status",
+        "bytes",
+        "method",
+        "url",
+        "rfc931",
+        "peer_status_and_peer_host",
+        "type",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+});
 
-lazy_static! {
-    static ref SQUID_DATATYPES: Vec<DataType> = {
-        vec![
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-            DataType::String,
-        ]
-    };
-}
+static SQUID_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::String; 10]);
 
 //Reference: https://docs.aws.amazon.com/elasticloadbalancing/latest/classic/access-log-collection.html
 pub enum ClassicLoadBalancerLogField {
