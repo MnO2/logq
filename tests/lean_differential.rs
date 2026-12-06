@@ -969,6 +969,271 @@ impl Gen<'_> {
         );
         Query { sql, model, compare }
     }
+
+    /// Generate a `GROUP BY ... HAVING ...` query exercising:
+    /// - pure group-key HAVING predicates on total aggregates (`push_having_below_groupby`),
+    /// - fallible aggregates + group-key HAVING (`having_pushdown_sum_error_unsound`),
+    /// - ungrouped HAVING (`having_pushdown_ungrouped_unsound`),
+    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/having.rs`),
+    /// - optional `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET`.
+    fn having_query(&mut self) -> Query {
+        const TOTAL_AGGS: [&str; 7] = ["countstar", "count", "min", "max", "first", "last", "countdistinct"];
+        const FALLIBLE_AGGS: [&str; 4] = ["sum", "avg", "sumdistinct", "avgdistinct"];
+
+        let mode = self.rng.below(5);
+        // mode 0: total aggregates + pure group-key HAVING (triggers `push_having_below_groupby`)
+        // mode 1: total aggregates + pure group-key HAVING AND visible/hidden aggregate HAVING
+        // mode 2: fallible aggregates + group-key HAVING (must NOT push down)
+        // mode 3: ungrouped aggregate + HAVING (must NOT push down)
+        // mode 4: general grouped HAVING with 1-2 hidden aggregates + optional ORDER BY / LIMIT / OFFSET
+        let keys: Vec<&'static str> = if mode == 3 {
+            Vec::new()
+        } else if self.rng.chance(60) {
+            vec!["k"]
+        } else {
+            vec!["k", "b"]
+        };
+        let agg_count = 1 + self.rng.below(2);
+        let aggs: Vec<(String, Agg)> = (0..agg_count)
+            .map(|i| {
+                let func = match mode {
+                    0 | 1 => self.rng.pick(&TOTAL_AGGS),
+                    2 => {
+                        if i == 0 {
+                            self.rng.pick(&FALLIBLE_AGGS)
+                        } else {
+                            self.rng.pick(&AGG_FUNCS)
+                        }
+                    }
+                    _ => self.rng.pick(&AGG_FUNCS),
+                };
+                let arg = (func != "countstar").then(|| E::Col(self.rng.pick(&["x", "y", "k", "s", "b"])));
+                (format!("a{i}"), Agg { func, arg })
+            })
+            .collect();
+
+        let filter = self.rng.chance(55).then(|| self.cond(1));
+
+        // Build HAVING condition + optional hidden aggregates.
+        let mut hidden: Vec<(String, Agg)> = Vec::new();
+        let make_key_pure = |g: &mut Self, keys: &[&'static str]| -> C {
+            let col = g.rng.pick(keys);
+            match g.rng.below(5) {
+                0 => C::Cmp("=", E::Col(col), E::Lit(g.literal())),
+                1 => C::Cmp("!=", E::Col(col), E::Lit(g.literal())),
+                2 => C::IsNull(E::Col(col), g.rng.chance(50)),
+                3 => C::IsMissing(E::Col(col), g.rng.chance(50)),
+                _ => {
+                    let items = (0..1 + g.rng.below(3)).map(|_| E::Lit(g.literal())).collect();
+                    C::In(E::Col(col), items, g.rng.chance(30))
+                }
+            }
+        };
+
+        // Helper: generate a HAVING predicate over an aggregate reference, returning
+        // `(sql_text, model_cond)` because hidden aggregates print as SQL calls in HAVING
+        // while the Lean model evaluates them via their hidden slot column `(col hN)`.
+        let make_agg_hav = |g: &mut Self,
+                            hidden: &mut Vec<(String, Agg)>,
+                            allow_fallible_hidden: bool,
+                            use_hidden: bool,
+                            pure_rel_only: bool|
+         -> (String, C) {
+            let (sql_lhs, model_col): (String, &'static str) = if use_hidden {
+                let slot_idx = hidden.len();
+                let slot_name: &'static str = match slot_idx {
+                    0 => "h0",
+                    1 => "h1",
+                    _ => "h2",
+                };
+                let func = if allow_fallible_hidden {
+                    g.rng.pick(&AGG_FUNCS)
+                } else {
+                    g.rng.pick(&TOTAL_AGGS)
+                };
+                let arg = (func != "countstar").then(|| E::Col(g.rng.pick(&["x", "y", "k", "s", "b"])));
+                let agg = Agg { func, arg };
+                let sql_call = agg_sql(&agg, g.rng);
+                hidden.push((slot_name.to_string(), agg));
+                (sql_call, slot_name)
+            } else {
+                let alias: &'static str = if aggs.len() > 1 && g.rng.chance(40) { "a1" } else { "a0" };
+                (alias.to_string(), alias)
+            };
+            let rels: &[&str] = if pure_rel_only {
+                &["=", "!="]
+            } else {
+                &["=", "!=", "<", "<=", ">", ">="]
+            };
+            match g.rng.below(5) {
+                0..3 => {
+                    let rel = g.rng.pick(rels);
+                    let rhs = if g.rng.chance(65) {
+                        V::Int(g.rng.below(6) as i64 - 1)
+                    } else {
+                        g.literal()
+                    };
+                    let sql = format!("{sql_lhs} {rel} {}", rhs.sql(g.rng));
+                    let model = C::Cmp(rel, E::Col(model_col), E::Lit(rhs));
+                    (sql, model)
+                }
+                3 => {
+                    let neg = g.rng.chance(50);
+                    let sql = format!("{sql_lhs} is {}null", if neg { "not " } else { "" });
+                    let model = C::IsNull(E::Col(model_col), neg);
+                    (sql, model)
+                }
+                _ => {
+                    let items: Vec<V> = (0..1 + g.rng.below(3)).map(|_| V::Int(g.rng.below(5) as i64)).collect();
+                    let neg = g.rng.chance(30);
+                    let items_sql: Vec<_> = items.iter().map(|v| v.sql(g.rng)).collect();
+                    let sql = format!(
+                        "{sql_lhs} {}in ({})",
+                        if neg { "not " } else { "" },
+                        items_sql.join(", ")
+                    );
+                    let model = C::In(E::Col(model_col), items.into_iter().map(E::Lit).collect(), neg);
+                    (sql, model)
+                }
+            }
+        };
+
+        let (having_sql, having_model_cond): (String, C) = match mode {
+            0 => {
+                // Pure group-key predicate (1 or 2 conjuncts) on total aggregates -> pushdown fires!
+                let c1 = make_key_pure(self, &keys);
+                let c = if self.rng.chance(40) {
+                    let c2 = make_key_pure(self, &keys);
+                    C::And(Box::new(c1), Box::new(c2))
+                } else {
+                    c1
+                };
+                let sql = c.sql(self.rng);
+                (sql, c)
+            }
+            1 => {
+                // Pure group-key conjunct AND pure aggregate conjunct (partial pushdown!).
+                let k_cond = make_key_pure(self, &keys);
+                let k_sql = k_cond.sql(self.rng);
+                let use_hidden = self.rng.chance(50);
+                let (a_sql, a_cond) = make_agg_hav(self, &mut hidden, false, use_hidden, true);
+                if self.rng.chance(50) {
+                    (
+                        format!("({k_sql}) and ({a_sql})"),
+                        C::And(Box::new(k_cond), Box::new(a_cond)),
+                    )
+                } else {
+                    (
+                        format!("({a_sql}) and ({k_sql})"),
+                        C::And(Box::new(a_cond), Box::new(k_cond)),
+                    )
+                }
+            }
+            2 => {
+                // Fallible aggregate (`SUM`/`AVG`) + pure key predicate -> pushdown MUST NOT fire.
+                let c = make_key_pure(self, &keys);
+                let sql = c.sql(self.rng);
+                (sql, c)
+            }
+            3 => {
+                // Ungrouped aggregate + HAVING (`false`, `true`, visible agg, or hidden agg).
+                match self.rng.below(4) {
+                    0 => ("false".to_string(), C::Const(false)),
+                    1 => ("true".to_string(), C::Const(true)),
+                    2 => make_agg_hav(self, &mut hidden, true, false, false),
+                    _ => make_agg_hav(self, &mut hidden, true, true, false),
+                }
+            }
+            _ => {
+                // Hidden aggregate(s) in HAVING, possibly combined with a group-key or visible-agg predicate.
+                let (h1_sql, h1_cond) = make_agg_hav(self, &mut hidden, true, true, false);
+                match self.rng.below(3) {
+                    0 => (h1_sql, h1_cond),
+                    1 => {
+                        let use_hidden2 = self.rng.chance(60);
+                        let (h2_sql, h2_cond) = make_agg_hav(self, &mut hidden, true, use_hidden2, false);
+                        if self.rng.chance(65) {
+                            (
+                                format!("({h1_sql}) and ({h2_sql})"),
+                                C::And(Box::new(h1_cond), Box::new(h2_cond)),
+                            )
+                        } else {
+                            (
+                                format!("({h1_sql}) or ({h2_sql})"),
+                                C::Or(Box::new(h1_cond), Box::new(h2_cond)),
+                            )
+                        }
+                    }
+                    _ => {
+                        let k_cond = make_key_pure(self, &keys);
+                        let k_sql = k_cond.sql(self.rng);
+                        (
+                            format!("({h1_sql}) and ({k_sql})"),
+                            C::And(Box::new(h1_cond), Box::new(k_cond)),
+                        )
+                    }
+                }
+            }
+        };
+
+        let mut columns: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        columns.extend(aggs.iter().map(|(name, _)| name.clone()));
+        let (order, limit, offset, compare) = if keys.is_empty() {
+            (
+                Vec::new(),
+                self.rng.chance(30).then(|| self.rng.below(3)),
+                None,
+                Compare::Exact,
+            )
+        } else if self.rng.chance(65) {
+            let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
+            (order, self.limit(), self.offset(), Compare::Exact)
+        } else {
+            (Vec::new(), None, None, Compare::Multiset)
+        };
+
+        let rng = &mut *self.rng;
+        let mut items: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        for (name, agg) in &aggs {
+            items.push(format!("{} as {name}", agg_sql(agg, rng)));
+        }
+        let mut sql = format!("select {} from it", items.join(", "));
+        if let Some(c) = &filter {
+            write!(sql, " where {}", c.sql(rng)).unwrap();
+        }
+        if !keys.is_empty() {
+            write!(sql, " group by {}", keys.join(", ")).unwrap();
+        }
+        write!(sql, " having {having_sql}").unwrap();
+        push_order_limit(&mut sql, rng, &order, limit, offset);
+
+        let aggs_model: Vec<_> = aggs
+            .iter()
+            .map(|(name, agg)| match &agg.arg {
+                None => format!("({name} countstar)"),
+                Some(e) => format!("({name} {} {})", agg.func, e.model()),
+            })
+            .collect();
+        let hidden_model: Vec<_> = hidden
+            .iter()
+            .map(|(name, agg)| match &agg.arg {
+                None => format!("({name} countstar)"),
+                Some(e) => format!("({name} {} {})", agg.func, e.model()),
+            })
+            .collect();
+        let model = format!(
+            "(agg (keys {}) (aggs {}) {} {} {} {} (having {}) (hidden {}))",
+            keys.join(" "),
+            aggs_model.join(" "),
+            where_model(&filter),
+            order_model(&order),
+            limit_model(limit),
+            offset_model(offset),
+            having_model_cond.model(),
+            hidden_model.join(" ")
+        );
+        Query { sql, model, compare }
+    }
 }
 
 fn push_order_limit(
@@ -1300,6 +1565,9 @@ const DISTINCT_QUERIES: usize = 4;
 /// `ORDER BY … LIMIT` queries per table; these also run at two and eight threads.
 const TOPN_QUERIES: usize = 4;
 
+/// `GROUP BY … HAVING …` queries per table (covering hidden aggregates and verified pushdown).
+const HAVING_QUERIES: usize = 6;
+
 /// Run the model on a table and queries; returns `(sequential_answers, chunked_answers)` where
 /// `chunked_answers` models the exact 3-shard parallel task merge at `(cut1, cut2)` so even
 /// non-associative IEEE-754 float `SUM`/`AVG` merges are checked bit-for-bit.
@@ -1383,6 +1651,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         // Drawn after the others, so that the queries above stay those of earlier versions.
         generated.extend((0..DISTINCT_QUERIES).map(|_| generator.distinct_query()));
         generated.extend((0..TOPN_QUERIES).map(|_| generator.topn_query()));
+        generated.extend((0..HAVING_QUERIES).map(|_| generator.having_query()));
         generated
     };
     let (seq_answers, chunked_answers) = model_answers(
@@ -1399,7 +1668,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         generated.iter().zip(&seq_answers).zip(&chunked_answers).enumerate()
     {
         let mut pipelines = vec!["row", "batch", "parallel"];
-        if index >= queries + DISTINCT_QUERIES {
+        if index >= queries + DISTINCT_QUERIES && index < queries + DISTINCT_QUERIES + TOPN_QUERIES {
             pipelines.extend(["parallel2", "parallel8"]);
         }
         if is_full_sort(&q.sql) {
@@ -1490,7 +1759,7 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
     eprintln!(
         "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), \
          {spill_runs} forced-spill sort runs, {hash_spill_runs} forced-hspill group/distinct runs, {} divergences",
-        scenarios * (12 + (DISTINCT_QUERIES + TOPN_QUERIES) as u64),
+        scenarios * (12 + (DISTINCT_QUERIES + TOPN_QUERIES + HAVING_QUERIES) as u64),
         failures.len()
     );
     assert!(
@@ -2333,8 +2602,8 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         if is_exact_hash_spill_query(&q.sql) {
             pipelines.extend(["batch-hspill", "parallel-hspill"]);
         }
-        // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
-        if q.sql.contains(" inner join ") {
+        // `Join.bucketJoin_eq_joinSpec`: the build side of INNER/LEFT/RIGHT hash joins is not observable.
+        if q.sql.contains(" inner join ") || q.sql.contains(" left join ") || q.sql.contains(" right join ") {
             pipelines.extend(["batch-left", "parallel-left"]);
         }
         // `Join.graceHashJoin_eq_joinSpec` & `SetOp.partitioned{Intersect,Except}_eq_*`:
@@ -2343,13 +2612,17 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
             pipelines.extend(["batch-jspill", "parallel-jspill"]);
         }
         for pipeline in pipelines {
-            // The parallel pipeline aggregates a join shard by shard of its left table, which
+            // The parallel pipeline aggregates a join shard by shard of its probe table, which
             // is the model's chunked answer (float sums are added per chunk, then merged). A
             // join built on its left input or spilled via Grace Hash Join is emitted in the
             // left table's sequential order and keeps the sums of that order at every thread count.
-            let seq_join = pipeline.ends_with("-left")
-                || pipeline.ends_with("-jspill")
-                || (q.sql.contains(" inner join ") && 2 * shard_bytes(dir.path(), "a") <= shard_bytes(dir.path(), "b"));
+            let bytes_a = shard_bytes(dir.path(), "a");
+            let bytes_b = shard_bytes(dir.path(), "b");
+            let auto_left_build = ((q.sql.contains(" inner join ") || q.sql.contains(" left join "))
+                && bytes_b > 0
+                && bytes_a <= bytes_b / 2)
+                || (q.sql.contains(" right join ") && bytes_a > 0 && bytes_b <= bytes_a / 2);
+            let seq_join = pipeline.ends_with("-left") || pipeline.ends_with("-jspill") || auto_left_build;
             let answer = if pipeline.starts_with("parallel") && !seq_join {
                 chunked_answer
             } else {

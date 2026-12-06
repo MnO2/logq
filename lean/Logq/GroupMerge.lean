@@ -1743,4 +1743,202 @@ theorem spillGroupBy_eq_groupAcc {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
     rw [sortBySeq_eq_of_perm_strict hperm hstrict]
     simp [tagged, full, List.map_map, Function.comp_def]
 
+/-! ## Verified `HAVING` group-key predicate pushdown below `GROUP BY`
+
+Justifies `push_having_below_groupby` in `src/logical/optimizer.rs`:
+when `GROUP BY` has explicit keys (initial group state `[]`), a pure predicate depends only
+on group key equivalence (`keyPred : List GKey → Bool`), and every aggregate kind is total
+(`countStar`, `count`, `min`, `max`, `first`, `last`, `countDistinct`), filtering groups
+after `GROUP BY` equals filtering input rows before `GROUP BY`. -/
+
+/-- Aggregates whose step function cannot fail on any input value. -/
+def AggKind.isTotal : AggKind → Bool
+  | .countStar | .count | .min | .max | .first | .last | .countDistinct => true
+  | .sum | .avg | .sumDistinct | .avgDistinct => false
+
+theorem Acc.step_total {σ : Type} (ops : SumOps σ) (a : Acc σ) (v : Value)
+    (ht : (Acc.kindOf a).isTotal = true) : ∃ a', Acc.step ops a v = .ok a' := by
+  cases a <;> simp [Acc.kindOf, AggKind.isTotal] at ht <;> simp [Acc.step]
+
+theorem Group.stepAll_total {σ : Type} (ops : SumOps σ) (accs : List (Acc σ)) (vs : List Value)
+    (hlen : accs.length = vs.length)
+    (ht : ∀ a ∈ accs, (Acc.kindOf a).isTotal = true) :
+    ∃ accs', Group.stepAll ops accs vs = .ok accs' ∧
+      (∀ a ∈ accs', (Acc.kindOf a).isTotal = true) ∧ accs'.length = accs.length := by
+  induction accs generalizing vs with
+  | nil =>
+    cases vs with
+    | nil => exact ⟨[], rfl, (fun _ h => by cases h), rfl⟩
+    | cons _ _ => simp at hlen
+  | cons a as ih =>
+    cases vs with
+    | nil => simp at hlen
+    | cons v vs =>
+      simp only [List.length_cons, Nat.succ.injEq] at hlen
+      obtain ⟨a', ha'⟩ := Acc.step_total ops a v (ht a (by simp))
+      obtain ⟨as', has', htas', hlen'⟩ := ih vs hlen (fun x hx => ht x (by simp [hx]))
+      refine ⟨a' :: as', ?_, ?_, ?_⟩
+      · rw [Group.stepAll_cons, ha', has']; rfl
+      · intro x hx
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · rw [Acc.kindOf_step ops ha']; exact ht a (by simp)
+        · exact htas' x hx
+      · simp [hlen']
+
+theorem Group.insertRow_total {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (gs : List (Group σ)) (row : List Value × List Value)
+    (hkt : ∀ k ∈ kinds, k.isTotal = true)
+    (hrow : row.2.length = kinds.length)
+    (hgs : ∀ g ∈ gs, g.accs.length = kinds.length ∧ ∀ a ∈ g.accs, (Acc.kindOf a).isTotal = true) :
+    ∃ gs', Group.insertRow ops kinds gs row = .ok gs' ∧
+      (∀ g ∈ gs', g.accs.length = kinds.length ∧ ∀ a ∈ g.accs, (Acc.kindOf a).isTotal = true) := by
+  induction gs with
+  | nil =>
+    have hinit_len : (kinds.map (Acc.init ops)).length = row.2.length := by simp [hrow]
+    have hinit_tot : ∀ a ∈ kinds.map (Acc.init ops), (Acc.kindOf a).isTotal = true := by
+      intro a ha
+      rw [List.mem_map] at ha
+      rcases ha with ⟨k, hk, rfl⟩
+      rw [Acc.kindOf_init]; exact hkt k hk
+    obtain ⟨accs', haccs', hta', hlen'⟩ := Group.stepAll_total ops _ row.2 hinit_len hinit_tot
+    refine ⟨[⟨row.1.map gkey, row.1, accs'⟩], ?_, ?_⟩
+    · rw [Group.insertRow_nil, haccs']; rfl
+    · intro g hg
+      simp only [List.mem_singleton] at hg
+      subst hg
+      exact ⟨by simpa using hlen', hta'⟩
+  | cons g gs ih =>
+    by_cases hk : g.key = row.1.map gkey
+    · obtain ⟨hglen, hgtot⟩ := hgs g (by simp)
+      obtain ⟨accs', haccs', hta', hlen'⟩ := Group.stepAll_total ops g.accs row.2 (by omega) hgtot
+      refine ⟨{ g with accs := accs' } :: gs, ?_, ?_⟩
+      · rw [Group.insertRow_cons_of_eq ops kinds g gs row hk, haccs']; rfl
+      · intro g' hg'
+        simp only [List.mem_cons] at hg'
+        rcases hg' with rfl | hg'
+        · exact ⟨by simpa [hglen] using hlen', hta'⟩
+        · exact hgs g' (by simp [hg'])
+    · obtain ⟨gs', hgs', hinv'⟩ := ih (fun x hx => hgs x (by simp [hx]))
+      refine ⟨g :: gs', ?_, ?_⟩
+      · rw [Group.insertRow_cons_of_ne ops kinds g gs row hk, hgs']; rfl
+      · intro g' hg'
+        simp only [List.mem_cons] at hg'
+        rcases hg' with rfl | hg'
+        · exact hgs g' (by simp)
+        · exact hinv' g' hg'
+
+theorem Group.insertRow_filter_keyPred_false {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (keyPred : List GKey → Bool) (gs gs' : List (Group σ)) (row : List Value × List Value)
+    (hfalse : keyPred (row.1.map gkey) = false)
+    (hins : Group.insertRow ops kinds gs row = .ok gs') :
+    gs'.filter (fun g => keyPred g.key) = gs.filter (fun g => keyPred g.key) := by
+  induction gs generalizing gs' with
+  | nil =>
+    rw [Group.insertRow_nil] at hins
+    cases hstep : Group.stepAll ops (kinds.map (Acc.init ops)) row.2 with
+    | error e => rw [hstep] at hins; cases hins
+    | ok accs =>
+      rw [hstep] at hins
+      cases hins
+      simp [hfalse]
+  | cons g gs ih =>
+    by_cases hk : g.key = row.1.map gkey
+    · rw [Group.insertRow_cons_of_eq ops kinds g gs row hk] at hins
+      cases hstep : Group.stepAll ops g.accs row.2 with
+      | error e => rw [hstep] at hins; cases hins
+      | ok accs =>
+        rw [hstep] at hins
+        cases hins
+        simp [hk, hfalse]
+    · rw [Group.insertRow_cons_of_ne ops kinds g gs row hk] at hins
+      cases hrec : Group.insertRow ops kinds gs row with
+      | error e => rw [hrec] at hins; cases hins
+      | ok gs1 =>
+        rw [hrec] at hins
+        cases hins
+        simp only [List.filter_cons]
+        cases keyPred g.key <;> simp [ih gs1 hrec]
+
+theorem Group.insertRow_filter_keyPred_true {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (keyPred : List GKey → Bool) (gs : List (Group σ)) (row : List Value × List Value)
+    (htrue : keyPred (row.1.map gkey) = true) :
+    (Group.insertRow ops kinds gs row).map (·.filter fun g => keyPred g.key) =
+      Group.insertRow ops kinds (gs.filter fun g => keyPred g.key) row := by
+  induction gs with
+  | nil =>
+    rw [List.filter_nil, Group.insertRow_nil]
+    cases Group.stepAll ops (kinds.map (Acc.init ops)) row.2 with
+    | error e => rfl
+    | ok accs => simp [htrue]
+  | cons g gs ih =>
+    by_cases hk : g.key = row.1.map gkey
+    · have hpg : keyPred g.key = true := by rw [hk]; exact htrue
+      have hfl : (g :: gs).filter (fun x => keyPred x.key) =
+          g :: gs.filter (fun x => keyPred x.key) := by simp [hpg]
+      rw [hfl, Group.insertRow_cons_of_eq ops kinds g gs row hk,
+        Group.insertRow_cons_of_eq ops kinds g _ row hk]
+      cases Group.stepAll ops g.accs row.2 with
+      | error e => rfl
+      | ok accs => simp [hpg]
+    · rw [Group.insertRow_cons_of_ne ops kinds g gs row hk]
+      cases hpg : keyPred g.key with
+      | true =>
+        have hfl : (g :: gs).filter (fun x => keyPred x.key) =
+            g :: gs.filter (fun x => keyPred x.key) := by simp [hpg]
+        rw [hfl, Group.insertRow_cons_of_ne ops kinds g _ row hk, ← ih]
+        cases Group.insertRow ops kinds gs row with
+        | error e => rfl
+        | ok gs1 => simp [hpg]
+      | false =>
+        have hfl : (g :: gs).filter (fun x => keyPred x.key) =
+            gs.filter (fun x => keyPred x.key) := by simp [hpg]
+        rw [hfl, ← ih]
+        cases Group.insertRow ops kinds gs row with
+        | error e => rfl
+        | ok gs1 => simp [hpg]
+
+private theorem foldlM_insertRow_filter_keyPred {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (keyPred : List GKey → Bool) (rows : List (List Value × List Value)) (gs : List (Group σ))
+    (hkt : ∀ k ∈ kinds, k.isTotal = true)
+    (hargs : ∀ r ∈ rows, r.2.length = kinds.length)
+    (hgs : ∀ g ∈ gs, g.accs.length = kinds.length ∧ ∀ a ∈ g.accs, (Acc.kindOf a).isTotal = true) :
+    (rows.foldlM (Group.insertRow ops kinds) gs).map (·.filter fun g => keyPred g.key) =
+      (rows.filter fun r => keyPred (r.1.map gkey)).foldlM (Group.insertRow ops kinds)
+        (gs.filter fun g => keyPred g.key) := by
+  induction rows generalizing gs with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [List.foldlM_cons, List.filter_cons]
+    have hr_len : r.2.length = kinds.length := hargs r (by simp)
+    have hrs_len : ∀ x ∈ rs, x.2.length = kinds.length := fun x hx => hargs x (by simp [hx])
+    obtain ⟨gs1, hins, hgs1⟩ := Group.insertRow_total ops kinds gs r hkt hr_len hgs
+    cases hpr : keyPred (r.1.map gkey) with
+    | true =>
+      have hcomm := Group.insertRow_filter_keyPred_true ops kinds keyPred gs r hpr
+      rw [hins] at hcomm
+      have hins_filt : Group.insertRow ops kinds (gs.filter fun g => keyPred g.key) r =
+          .ok (gs1.filter fun g => keyPred g.key) := hcomm.symm
+      simp only [hins, Bind.bind, Except.bind, ite_true, List.foldlM_cons, hins_filt]
+      exact ih gs1 hrs_len hgs1
+    | false =>
+      have hsame := Group.insertRow_filter_keyPred_false ops kinds keyPred gs gs1 r hpr hins
+      simp only [hins, Bind.bind, Except.bind, Bool.false_eq_true, ite_false]
+      rw [ih gs1 hrs_len hgs1, hsame]
+
+/-- **Verified `HAVING` group-key predicate pushdown below `GROUP BY`.**
+When every aggregate is total (cannot fail on any input row, e.g. `COUNT(*)`, `COUNT`, `MIN`,
+`MAX`, `FIRST`, `LAST`, `COUNT(DISTINCT)`), filtering groups by a group-key predicate after
+`GROUP BY` returns the exact same groups, representatives, accumulators, and first-occurrence
+order as filtering input rows before `GROUP BY`. -/
+theorem groupAcc_filter_keyPred {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (keyPred : List GKey → Bool) (rows : List (List Value × List Value))
+    (hkt : ∀ k ∈ kinds, k.isTotal = true)
+    (hargs : ∀ r ∈ rows, r.2.length = kinds.length) :
+    (Group.groupAcc ops kinds rows).map (·.filter fun g => keyPred g.key) =
+      Group.groupAcc ops kinds (rows.filter fun r => keyPred (r.1.map gkey)) := by
+  unfold Group.groupAcc
+  simpa using foldlM_insertRow_filter_keyPred ops kinds keyPred rows [] hkt hargs
+    (by intro _ h; cases h)
+
 end Logq

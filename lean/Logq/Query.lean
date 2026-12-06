@@ -383,10 +383,13 @@ inductive Query where
   /-- `SELECT [DISTINCT] e AS c, … FROM it [WHERE p] [ORDER BY …] [LIMIT n] [OFFSET m]` -/
   | scan (distinct : Bool) (proj : List (String × Expr)) (where_ : Option Cond)
       (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
-  /-- `SELECT k, …, agg AS c, … FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …] [LIMIT n] [OFFSET m]`;
-  no keys is a global aggregate, which yields one row even for an empty input. -/
+  /-- `SELECT k, …, agg AS c, … FROM it [WHERE p] [GROUP BY k, …] [HAVING h] [ORDER BY …]
+  [LIMIT n] [OFFSET m]`; no keys is a global aggregate, which yields one row even for an empty
+  input. `hiddenAggs` models `src/logical/having.rs`'s hidden-aggregate rewrite: extra aggregates
+  computed only for `HAVING` and stripped before `ORDER BY`/`LIMIT`. -/
   | agg (keys : List String) (aggs : List (String × AggCall)) (where_ : Option Cond)
       (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
+      (having : Option Cond := none) (hiddenAggs : List (String × AggCall) := [])
   deriving Inhabited
 
 /-- A result: column names and rows. -/
@@ -521,14 +524,24 @@ def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals
 
+/-- Filter finalized group rows by an optional `HAVING` predicate, preserving exact
+first-failing-group error precedence. -/
+def filterHaving (cols : List String) (hav : Option Cond)
+    (rows : List (List Value)) : Except EvalError (List (List Value)) :=
+  match hav with
+  | none => .ok rows
+  | some c =>
+    rows.foldlM (init := []) fun acc vs => do
+      if ← passesWhere (cols.zip vs) (some c) then return acc ++ [vs] else return acc
+
 /-- The output columns of a query. -/
 def Query.columns : Query → List String
   | .scan _ proj _ _ _ _ => proj.map (·.1)
-  | .agg keys aggs _ _ _ _ => keys ++ aggs.map (·.1)
+  | .agg keys aggs _ _ _ _ _ _ => keys ++ aggs.map (·.1)
 
 /-- The LIMIT of a query. -/
 def Query.limit : Query → Option Nat
-  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ => lim
+  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ _ _ => lim
 
 /-- Run a query whose LIMIT is not 0. -/
 def runQueryRows (rows : List Row) : Query → Except EvalError Result
@@ -541,11 +554,15 @@ def runQueryRows (rows : List Row) : Query → Except EvalError Result
     let out := if distinct then dedup out else out
     let out := if order.isEmpty then out else orderRows cols order out
     return ⟨cols, applyOffsetLimit off lim out⟩
-  | .agg keys aggs w order lim off => do
-    let cols := keys ++ aggs.map (·.1)
-    let out ← aggregate keys aggs w rows
-    let out := if order.isEmpty then out else orderRows cols order out
-    return ⟨cols, applyOffsetLimit off lim out⟩
+  | .agg keys aggs w order lim off hav hid => do
+    let visibleCols := keys ++ aggs.map (·.1)
+    let allAggs := aggs ++ hid
+    let allCols := keys ++ allAggs.map (·.1)
+    let out ← aggregate keys allAggs w rows
+    let out ← filterHaving allCols hav out
+    let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
+    let out := if order.isEmpty then out else orderRows visibleCols order out
+    return ⟨visibleCols, applyOffsetLimit off lim out⟩
 
 /-- Run a query on a table. `LIMIT 0` (with any OFFSET) needs no input row, so nothing is
 evaluated (every pipeline returns before reading the input). -/
@@ -581,11 +598,15 @@ def runQueryChunked (chunks : List (List Row)) (q : Query) : Except EvalError Re
   if q.limit == some 0 then .ok ⟨q.columns, []⟩
   else match q with
   | .scan .. => runQueryRows chunks.flatten q
-  | .agg keys aggs w order lim off => do
-    let cols := keys ++ aggs.map (·.1)
-    let out ← aggregateChunked keys aggs w chunks
-    let out := if order.isEmpty then out else orderRows cols order out
-    return ⟨cols, applyOffsetLimit off lim out⟩
+  | .agg keys aggs w order lim off hav hid => do
+    let visibleCols := keys ++ aggs.map (·.1)
+    let allAggs := aggs ++ hid
+    let allCols := keys ++ allAggs.map (·.1)
+    let out ← aggregateChunked keys allAggs w chunks
+    let out ← filterHaving allCols hav out
+    let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
+    let out := if order.isEmpty then out else orderRows visibleCols order out
+    return ⟨visibleCols, applyOffsetLimit off lim out⟩
 
 /-- `LIMIT 0` never fails and returns no rows, whatever the input. -/
 theorem runQuery_limit_zero (rows : List Row) (q : Query) (h : q.limit = some 0) :
@@ -642,5 +663,114 @@ theorem scanRows_offset_prefix (proj : List (String × Expr)) (w : Option Cond) 
       .ok (applyOffsetLimit (some m) (some k) out) := by
   rw [scanRows_prefix proj w (m + k) xs ys out h hlen]
   rfl
+
+/-! ## `HAVING` hidden-aggregate rewrite and pushdown counterexamples -/
+
+/-- Direct semantics of `HAVING` with hidden aggregates: for each group's `(visible, hidden)`
+values, evaluate `hav` against `visibleCols.zip vis ++ hiddenCols.zip hid` and keep only `vis`. -/
+def filterHavingPairs (visibleCols hiddenCols : List String) (hav : Option Cond)
+    (pairs : List (List Value × List Value)) : Except EvalError (List (List Value)) :=
+  match hav with
+  | none => .ok (pairs.map Prod.fst)
+  | some c =>
+    pairs.foldlM (init := []) fun acc (vis, hid) => do
+      if ← passesWhere (visibleCols.zip vis ++ hiddenCols.zip hid) (some c)
+      then return acc ++ [vis] else return acc
+
+private theorem foldlM_filterHaving_strip (visibleCols hiddenCols : List String) (c : Cond)
+    (pairs : List (List Value × List Value)) (acc : List (List Value))
+    (hlen : ∀ p ∈ pairs, p.1.length = visibleCols.length) :
+    ((pairs.map fun (p : List Value × List Value) => p.1 ++ p.2).foldlM (init := acc) fun a vs => do
+        if ← passesWhere ((visibleCols ++ hiddenCols).zip vs) (some c)
+        then return a ++ [vs] else return a).map
+        (List.map (List.take visibleCols.length)) =
+      pairs.foldlM (init := acc.map (List.take visibleCols.length)) fun a (vis, hid) => do
+        if ← passesWhere (visibleCols.zip vis ++ hiddenCols.zip hid) (some c)
+        then return a ++ [vis] else return a := by
+  induction pairs generalizing acc with
+  | nil => rfl
+  | cons p ps ih =>
+    have hp : p.1.length = visibleCols.length := hlen p (by simp)
+    have hps : ∀ q ∈ ps, q.1.length = visibleCols.length := fun q hq => hlen q (by simp [hq])
+    have hzip : (visibleCols ++ hiddenCols).zip (p.1 ++ p.2) =
+        visibleCols.zip p.1 ++ hiddenCols.zip p.2 :=
+      List.zip_append (by omega)
+    have htake : (p.1 ++ p.2).take visibleCols.length = p.1 := by
+      rw [List.take_append_of_le_length (by omega), ← hp, List.take_length]
+    simp only [List.map_cons, List.foldlM_cons]
+    rw [hzip]
+    cases hw : passesWhere (visibleCols.zip p.1 ++ hiddenCols.zip p.2) (some c) with
+    | error e => rfl
+    | ok b =>
+      cases b with
+      | false =>
+        simpa [Bind.bind, Except.bind, Pure.pure, Except.pure] using ih acc hps
+      | true =>
+        have hmap : (acc ++ [p.1 ++ p.2]).map (List.take visibleCols.length) =
+            acc.map (List.take visibleCols.length) ++ [p.1] := by
+          simp [htake]
+        simpa [Bind.bind, Except.bind, Pure.pure, Except.pure, hmap] using
+          ih (acc ++ [p.1 ++ p.2]) hps
+
+/-- **Soundness of `src/logical/having.rs`'s hidden-aggregate rewrite.**
+Computing hidden aggregates alongside visible aggregates in `GroupBy`, filtering by `HAVING` over
+`visibleCols ++ hiddenCols`, and stripping the trailing hidden columns (`List.take visibleCols.length`)
+returns the exact same rows (and exact same first-failing-group error) as evaluating `HAVING`
+directly on `(visible, hidden)` pairs and retaining only visible values. -/
+theorem having_hiddenAgg_rewrite (visibleCols hiddenCols : List String) (hav : Option Cond)
+    (pairs : List (List Value × List Value))
+    (hlen : ∀ p ∈ pairs, p.1.length = visibleCols.length) :
+    (filterHaving (visibleCols ++ hiddenCols) hav
+        (pairs.map fun (p : List Value × List Value) => p.1 ++ p.2)).map
+      (List.map (List.take visibleCols.length)) =
+    filterHavingPairs visibleCols hiddenCols hav pairs := by
+  cases hav with
+  | none =>
+    simp only [filterHaving, filterHavingPairs, Except.map, List.map_map]
+    congr 1
+    apply List.map_congr_left
+    intro p hp
+    have hplen := hlen p hp
+    simp only [Function.comp_def]
+    rw [List.take_append_of_le_length (by omega), ← hplen, List.take_length]
+  | some c =>
+    simpa [filterHaving, filterHavingPairs] using
+      foldlM_filterHaving_strip visibleCols hiddenCols c pairs [] hlen
+
+/-- **Counterexample: `HAVING` pushdown is unsound for ungrouped aggregates (`keys = []`).**
+`SELECT COUNT(*) AS c FROM it HAVING false` produces `[]`, whereas
+`SELECT COUNT(*) AS c FROM it WHERE false` produces `[[0]]`. -/
+theorem having_pushdown_ungrouped_unsound :
+    let qHaving : Query := .agg [] [("c", .countStar)] none [] none none (some (.const false)) []
+    let qWhere  : Query := .agg [] [("c", .countStar)] (some (.const false)) [] none none none []
+    (runQuery [[]] qHaving).map Result.rows ≠ (runQuery [[]] qWhere).map Result.rows := by
+  intro qHaving qWhere h
+  have h1 : (runQuery [[]] qHaving).map Result.rows = .ok [] := rfl
+  have h2 : (runQuery [[]] qWhere).map Result.rows = .ok [[.int 0]] := rfl
+  rw [h1, h2] at h
+  cases h
+
+/-- **Counterexample: `HAVING` group-key pushdown is unsound for fallible aggregates (`SUM`).**
+On a row `(k = "b", v = "bad")`, `SELECT k, SUM(v) AS s FROM it GROUP BY k HAVING k = 'a'` fails
+with `invalidType` when `SUM` steps on `"bad"`, whereas pushing `k = 'a'` into `WHERE` discards the
+row before `SUM` sees it and succeeds with `[]`. -/
+theorem having_pushdown_sum_error_unsound :
+    let pred : Cond := .cmp .eq (.col "k") (.lit (.str "a"))
+    let qHaving : Query := .agg ["k"] [("s", .sum (.col "v"))] none [] none none (some pred) []
+    let qWhere  : Query := .agg ["k"] [("s", .sum (.col "v"))] (some pred) [] none none none []
+    let rows : List Row := [[("k", .str "b"), ("v", .str "bad")]]
+    (runQuery rows qHaving).map Result.rows ≠ (runQuery rows qWhere).map Result.rows := by
+  intro pred qHaving qWhere rows h
+  have h1 : (runQuery rows qHaving).map Result.rows = .error .invalidType := by
+    simp [qHaving, rows, runQuery, Query.limit, runQueryRows, aggregate, passesWhere, evalExpr,
+      Row.get, Group.insertRow, Group.stepAll, Acc.init, Acc.step, AggCall.kind, AggCall.arg,
+      Value.isAbsent, Bind.bind, Except.bind, Pure.pure, Except.pure, Except.map]
+  have h2 : (runQuery rows qWhere).map Result.rows = .ok [] := by
+    simp [qWhere, pred, rows, runQuery, Query.limit, runQueryRows, aggregate, passesWhere,
+      whereTruth, Cond.toForm, Form.fold, constVal, Form.eval, evalCond, evalExpr, Row.get,
+      compareRel, eqv, Value.isAbsent, gkey, Truth.passes, filterHaving,
+      applyOffsetLimit, Bind.bind, Except.bind, Pure.pure, Except.pure, Except.map]
+  rw [h1, h2] at h
+  cases h
 
 end Logq

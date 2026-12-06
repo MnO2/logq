@@ -236,6 +236,15 @@ def parseOffset : SExp → Except String (Option Nat)
   | .list [.atom "offset", .atom n] => some <$> parseNat n
   | _ => .error "malformed OFFSET"
 
+def parseHaving : SExp → Except String (Option Cond)
+  | .list [.atom "having"] => .ok none
+  | .list [.atom "having", c] => some <$> parseCond c
+  | _ => .error "malformed HAVING"
+
+def parseHiddenAggs : SExp → Except String (List (String × AggCall))
+  | .list (.atom "hidden" :: as) => as.mapM parseAgg
+  | _ => .error "malformed hidden aggregates"
+
 def parseQuery : SExp → Except String Query
   | .list [.atom "scan", .atom d, .list (.atom "proj" :: items), w, o, l] => do
     let proj ← items.mapM fun
@@ -257,6 +266,12 @@ def parseQuery : SExp → Except String Query
       | .atom n => .ok n
       | _ => .error "malformed key"
     return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
+  | .list [.atom "agg", .list (.atom "keys" :: ks), .list (.atom "aggs" :: as), w, o, l, off, hav, hid] => do
+    let keys ← ks.mapM fun
+      | .atom n => .ok n
+      | _ => .error "malformed key"
+    return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
+      (← parseHaving hav) (← parseHiddenAggs hid)
   | _ => .error "malformed query"
 
 def parseJoinKind : String → Except String JoinKind

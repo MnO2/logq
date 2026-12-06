@@ -61,7 +61,7 @@ def lastSegment (s : String) : String :=
 /-- Output column names of a query running over joined rows. -/
 def joinBodyColumns : Query → List String
   | .scan _ proj _ _ _ _ => proj.map (·.1)
-  | .agg keys aggs _ _ _ _ => keys.map lastSegment ++ aggs.map (·.1)
+  | .agg keys aggs _ _ _ _ _ _ => keys.map lastSegment ++ aggs.map (·.1)
 
 /-- Stream join matches for a single probe row `l` one candidate at a time, invoking `step` on
 each emitted joined row immediately before evaluating the next candidate's residual (and emitting
@@ -201,11 +201,15 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
         let out ← scanJoinList probeKey merge nullPad resFn jt table distinct proj w none probeRows
         let out := orderRows cols order out
         return ⟨cols, applyOffsetLimit off lim out⟩
-    | .agg keys aggs w order lim off => do
-      let cols := keys.map lastSegment ++ aggs.map Prod.fst
-      let out ← aggJoinList probeKey merge nullPad resFn jt table keys aggs w probeRows
-      let out := if order.isEmpty then out else orderRows cols order out
-      return ⟨cols, applyOffsetLimit off lim out⟩
+    | .agg keys aggs w order lim off hav hid => do
+      let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
+      let allAggs := aggs ++ hid
+      let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
+      let out ← aggJoinList probeKey merge nullPad resFn jt table keys allAggs w probeRows
+      let out ← filterHaving allCols hav out
+      let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
+      let out := if order.isEmpty then out else orderRows visibleCols order out
+      return ⟨visibleCols, applyOffsetLimit off lim out⟩
 
 /-- Deduplicate named rows by `SetOp.namedRowKey`, preserving first-occurrence order. -/
 def dedupNamedRows (rows : List Row) : List Row :=
@@ -348,7 +352,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
       .ok ⟨joinBodyColumns body, []⟩
     else match body with
     | .scan .. => runJoin env kind leftTbl rightTbl equiKeys residual body
-    | .agg keys aggs w order lim off =>
+    | .agg keys aggs w order lim off hav hid =>
       let (jt, probeChunks, buildRows, probeKey, buildKey, merge, nullPad) :
           Join.JoinType × List (List Row) × List Row × (Row → List Value) × (Row → List Value) ×
             (Row → Row → Row) × (Row → Row) :=
@@ -383,10 +387,14 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
         | some c => whereTruth (merge l r) c
       let table := Join.buildTable buildKey buildRows
       do
-        let cols := keys.map lastSegment ++ aggs.map Prod.fst
-        let out ← aggJoinChunked probeKey merge nullPad resFn jt table keys aggs w probeChunks
-        let out := if order.isEmpty then out else orderRows cols order out
-        return ⟨cols, applyOffsetLimit off lim out⟩
+        let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
+        let allAggs := aggs ++ hid
+        let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
+        let out ← aggJoinChunked probeKey merge nullPad resFn jt table keys allAggs w probeChunks
+        let out ← filterHaving allCols hav out
+        let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
+        let out := if order.isEmpty then out else orderRows visibleCols order out
+        return ⟨visibleCols, applyOffsetLimit off lim out⟩
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
   | .cte name defQ body =>
     if body.isLimitZero then .ok ⟨body.outputColumns, []⟩

@@ -69,9 +69,11 @@ assert_standard_axioms intOps_lawful SumState.combine_empty SumState.combine_add
   ExtremumState.wf_step ExtremumState.wf_merge ExtremumState.merge_step
   ExtremumState.finalize_fold_eq_seq minMerge_not_sequential gkey_eq_iff
 
--- Parallel grouping: merging worker states in task order is sequential grouping.
+-- Parallel grouping: merging worker states in task order is sequential grouping, plus verified HAVING pushdown.
 assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons groupAcc_append_chunks
   groupAcc_distinct Group.mergeGroups_nil_left
+  Acc.step_total Group.stepAll_total Group.insertRow_total
+  Group.insertRow_filter_keyPred_false Group.insertRow_filter_keyPred_true groupAcc_filter_keyPred
 
 -- Parallel DISTINCT and partitioned hash-spill DISTINCT.
 assert_standard_axioms dedup_eq_groupAcc dedup_chunks dedupAfterKeys_filter_comm
@@ -113,9 +115,10 @@ assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f
   f64InI64Range_iff_specCmp f64NumKey_intToF64 intToF64_exact
   prefixKey64_monotone prefixKey64_exact_interior
 
--- The reference interpreter.
+-- The reference interpreter, HAVING hidden-aggregate rewrite, and pushdown counterexamples.
 assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
   scanRows_offset_prefix runQuery_limit_zero
+  having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound having_pushdown_sum_error_unsound
 
 -- LIKE.
 assert_standard_axioms Like.likeMatch_iff Like.regex_dotAll_iff Like.regex_default_iff

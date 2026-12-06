@@ -1,12 +1,18 @@
 //! Safe logical plan optimizations grounded in Lean 4 formal proofs:
 //! - Error-free predicate pushdown across `HashJoin` (`Form.eval_and_swap_of_errorFree` in
 //!   `lean/Logq/Formula.lean`, `join_push_left_filter_pure` in `lean/Logq/Join.lean`).
+//! - Error-free `HAVING` group-key predicate pushdown below `GroupBy` for total aggregates
+//!   (`groupAcc_filter_keyPred` in `lean/Logq/GroupMerge.lean`, with counterexamples
+//!   `having_pushdown_ungrouped_unsound` and `having_pushdown_sum_error_unsound` in
+//!   `lean/Logq/Query.lean`).
 //! - Deduplication of identical pure column projections in `Map` nodes feeding `GroupBy`.
 //! - Conjunct utilities (`extract_conjuncts`, `rebuild_conjunction`, `predicate_cost`).
 
-use crate::logical::types::{Expression, Formula, LogicInfixOp, LogicalJoinType, Named, Node, Relation};
+use crate::logical::types::{
+    Aggregate, Expression, Formula, LogicInfixOp, LogicalJoinType, Named, NamedAggregate, Node, Relation,
+};
 use crate::syntax::ast::{PathExpr, PathSegment};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Extract AND conjuncts from a nested InfixOperator(And, ...) tree into a flat list.
 pub(crate) fn extract_conjuncts(formula: Formula) -> Vec<Formula> {
@@ -502,9 +508,327 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
     }
 }
 
+/// Whether an aggregate argument is guaranteed not to fail during row evaluation.
+fn is_total_named_arg(named: &Named) -> bool {
+    match named {
+        Named::Star => true,
+        Named::Expression(expr, _) => is_error_free_expr(expr),
+    }
+}
+
+/// Whether an aggregate's accumulator step is total (cannot fail on any input value).
+/// Mirrors `AggKind.isTotal` in `lean/Logq/GroupMerge.lean`.
+fn is_total_aggregate(agg: &Aggregate) -> bool {
+    match agg {
+        Aggregate::Count(named)
+        | Aggregate::Min(named)
+        | Aggregate::Max(named)
+        | Aggregate::First(named)
+        | Aggregate::Last(named)
+        | Aggregate::CountDistinct(named) => is_total_named_arg(named),
+        Aggregate::Sum(_)
+        | Aggregate::Avg(_)
+        | Aggregate::SumDistinct(_)
+        | Aggregate::AvgDistinct(_)
+        | Aggregate::ApproxCountDistinct(_)
+        | Aggregate::PercentileDisc(_, _, _)
+        | Aggregate::ApproxPercentile(_, _, _)
+        | Aggregate::GroupAs(_) => false,
+    }
+}
+
+/// Output column name of a `Named` projection item when statically known.
+fn named_output_name(named: &Named) -> Option<&str> {
+    match named {
+        Named::Star => None,
+        Named::Expression(_, Some(alias)) => Some(alias.as_str()),
+        Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
+            Some(PathSegment::AttrName(name)) => Some(name.as_str()),
+            _ => None,
+        },
+        Named::Expression(_, None) => None,
+    }
+}
+
+/// Whether a single error-free `HAVING` conjunct references at least one column and ONLY
+/// plain single-segment group key output names present in `key_map`.
+fn is_pushable_having_conjunct(conjunct: &Formula, key_map: &HashMap<String, PathExpr>) -> bool {
+    let mut paths = Vec::new();
+    collect_formula_paths(conjunct, &mut paths);
+    if paths.is_empty() {
+        return false;
+    }
+    paths.iter().all(|path| {
+        matches!(
+            path.path_segments.as_slice(),
+            [PathSegment::AttrName(name)] if key_map.contains_key(name)
+        )
+    })
+}
+
+/// Rewrite group-key variable paths in an error-free formula according to `key_map`.
+fn rewrite_having_expr(expr: Expression, key_map: &HashMap<String, PathExpr>) -> Expression {
+    match expr {
+        Expression::Variable(path) => {
+            if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
+                if let Some(mapped) = key_map.get(name) {
+                    return Expression::Variable(mapped.clone());
+                }
+            }
+            Expression::Variable(path)
+        }
+        other => other,
+    }
+}
+
+fn rewrite_having_formula(formula: Formula, key_map: &HashMap<String, PathExpr>) -> Formula {
+    match formula {
+        Formula::Constant(b) => Formula::Constant(b),
+        Formula::IsNull(e) => Formula::IsNull(Box::new(rewrite_having_expr(*e, key_map))),
+        Formula::IsNotNull(e) => Formula::IsNotNull(Box::new(rewrite_having_expr(*e, key_map))),
+        Formula::IsMissing(e) => Formula::IsMissing(Box::new(rewrite_having_expr(*e, key_map))),
+        Formula::IsNotMissing(e) => Formula::IsNotMissing(Box::new(rewrite_having_expr(*e, key_map))),
+        Formula::Predicate(rel, l, r) => Formula::Predicate(
+            rel,
+            Box::new(rewrite_having_expr(*l, key_map)),
+            Box::new(rewrite_having_expr(*r, key_map)),
+        ),
+        Formula::In(e, list) => Formula::In(
+            Box::new(rewrite_having_expr(*e, key_map)),
+            list.into_iter()
+                .map(|item| rewrite_having_expr(item, key_map))
+                .collect(),
+        ),
+        Formula::NotIn(e, list) => Formula::NotIn(
+            Box::new(rewrite_having_expr(*e, key_map)),
+            list.into_iter()
+                .map(|item| rewrite_having_expr(item, key_map))
+                .collect(),
+        ),
+        Formula::PrefixOperator(op, inner) => {
+            Formula::PrefixOperator(op, Box::new(rewrite_having_formula(*inner, key_map)))
+        }
+        Formula::InfixOperator(op, l, r) => Formula::InfixOperator(
+            op,
+            Box::new(rewrite_having_formula(*l, key_map)),
+            Box::new(rewrite_having_formula(*r, key_map)),
+        ),
+        other => other,
+    }
+}
+
+/// Build the `key_output_name -> source_path` mapping for `GroupBy(keys, aggs, child)`.
+/// Returns `None` unless:
+/// 1. `keys` is non-empty and every key is a distinct single-segment `AttrName` that does not
+///    collide with any aggregate output name (`having_pushdown_ungrouped_unsound`).
+/// 2. Every aggregate is total (`AggKind.isTotal`, `having_pushdown_sum_error_unsound`).
+/// 3. If `child` is `Map(named_list, _)`, every projection in `named_list` is error-free and each
+///    group key maps unambiguously (without later overwrite) to a source `Variable(path)`.
+fn build_groupby_key_map(
+    keys: &[PathExpr],
+    aggs: &[NamedAggregate],
+    child: &Node,
+) -> Option<(HashMap<String, PathExpr>, bool)> {
+    if keys.is_empty() {
+        return None;
+    }
+    if !aggs.iter().all(|na| is_total_aggregate(&na.aggregate)) {
+        return None;
+    }
+
+    let mut key_names = Vec::with_capacity(keys.len());
+    let mut seen_keys = HashSet::with_capacity(keys.len());
+    for key in keys {
+        let [PathSegment::AttrName(name)] = key.path_segments.as_slice() else {
+            return None;
+        };
+        if !seen_keys.insert(name.clone()) {
+            return None;
+        }
+        key_names.push(name.clone());
+    }
+
+    // Aggregate outputs appear after group keys in the emitted record and would shadow a key
+    // of the same name in HAVING.
+    for (idx, agg) in aggs.iter().enumerate() {
+        let agg_name = agg
+            .name_opt
+            .clone()
+            .unwrap_or_else(|| format!("_{}", keys.len() + idx + 1));
+        if seen_keys.contains(&agg_name) {
+            return None;
+        }
+    }
+
+    match child {
+        Node::Map(named_list, _) => {
+            let mut out_counts: HashMap<&str, usize> = HashMap::new();
+            let mut out_paths: HashMap<&str, &PathExpr> = HashMap::new();
+            for item in named_list {
+                let Named::Expression(expr, _) = item else {
+                    return None;
+                };
+                if !is_error_free_expr(expr) {
+                    return None;
+                }
+                let out_name = named_output_name(item)?;
+                *out_counts.entry(out_name).or_default() += 1;
+                if let Expression::Variable(path) = expr {
+                    out_paths.insert(out_name, path);
+                }
+            }
+            let mut key_map = HashMap::with_capacity(key_names.len());
+            for name in key_names {
+                if out_counts.get(name.as_str()) != Some(&1) {
+                    return None;
+                }
+                let src_path = out_paths.get(name.as_str())?;
+                key_map.insert(name, (*src_path).clone());
+            }
+            Some((key_map, true))
+        }
+        _ => {
+            let key_map = key_names
+                .into_iter()
+                .map(|name| {
+                    let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
+                    (name, path)
+                })
+                .collect();
+            Some((key_map, false))
+        }
+    }
+}
+
+/// Attach an error-free pushed predicate to `source`, merging as `And(existing, pushed)` when
+/// `source` is already a `Filter` (preserving exact left-to-right error precedence via
+/// `Form.eval_and_split_of_errorFree`).
+fn attach_pure_filter(source: Node, pushed: Formula) -> Node {
+    match source {
+        Node::Filter(existing, inner) => Node::Filter(
+            Box::new(Formula::InfixOperator(LogicInfixOp::And, existing, Box::new(pushed))),
+            inner,
+        ),
+        other => Node::Filter(Box::new(pushed), Box::new(other)),
+    }
+}
+
+/// Push error-free `HAVING` group-key conjuncts below `GroupBy` (and below its input `Map`)
+/// when grouping has explicit keys and every aggregate is total (`groupAcc_filter_keyPred` in
+/// `lean/Logq/GroupMerge.lean`).
+///
+/// Only runs when every conjunct in `HAVING` is error-free so group-level error precedence
+/// (including `UNKNOWN AND error`) is preserved identically.
+pub(crate) fn push_having_below_groupby(node: Node) -> Node {
+    match node {
+        Node::Filter(formula, child) => {
+            let child = push_having_below_groupby(*child);
+            match child {
+                Node::GroupBy(keys, aggs, gb_child) => {
+                    let conjuncts = extract_conjuncts(*formula);
+                    let all_pure = conjuncts.iter().all(is_error_free_formula);
+                    let Some((key_map, push_below_map)) = all_pure
+                        .then(|| build_groupby_key_map(&keys, &aggs, &gb_child))
+                        .flatten()
+                    else {
+                        return Node::Filter(
+                            Box::new(rebuild_conjunction(conjuncts)),
+                            Box::new(Node::GroupBy(keys, aggs, gb_child)),
+                        );
+                    };
+
+                    let mut push = Vec::new();
+                    let mut stay = Vec::new();
+                    for c in conjuncts {
+                        if is_pushable_having_conjunct(&c, &key_map) {
+                            push.push(rewrite_having_formula(c, &key_map));
+                        } else {
+                            stay.push(c);
+                        }
+                    }
+
+                    if push.is_empty() {
+                        return Node::Filter(
+                            Box::new(rebuild_conjunction(stay)),
+                            Box::new(Node::GroupBy(keys, aggs, gb_child)),
+                        );
+                    }
+
+                    let pushed_formula = rebuild_conjunction(push);
+                    let new_gb_child = if push_below_map {
+                        match *gb_child {
+                            Node::Map(named_list, map_src) => {
+                                Node::Map(named_list, Box::new(attach_pure_filter(*map_src, pushed_formula)))
+                            }
+                            other => attach_pure_filter(other, pushed_formula),
+                        }
+                    } else {
+                        attach_pure_filter(*gb_child, pushed_formula)
+                    };
+
+                    let gb = Node::GroupBy(keys, aggs, Box::new(new_gb_child));
+                    if stay.is_empty() {
+                        gb
+                    } else {
+                        Node::Filter(Box::new(rebuild_conjunction(stay)), Box::new(gb))
+                    }
+                }
+                other => Node::Filter(formula, Box::new(other)),
+            }
+        }
+        Node::Map(named, child) => Node::Map(named, Box::new(push_having_below_groupby(*child))),
+        Node::GroupBy(keys, aggs, child) => Node::GroupBy(keys, aggs, Box::new(push_having_below_groupby(*child))),
+        Node::Limit(n, child) => Node::Limit(n, Box::new(push_having_below_groupby(*child))),
+        Node::Offset(n, child) => Node::Offset(n, Box::new(push_having_below_groupby(*child))),
+        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(push_having_below_groupby(*child))),
+        Node::Distinct(child) => Node::Distinct(Box::new(push_having_below_groupby(*child))),
+        Node::CrossJoin(l, r) => Node::CrossJoin(
+            Box::new(push_having_below_groupby(*l)),
+            Box::new(push_having_below_groupby(*r)),
+        ),
+        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
+            Box::new(push_having_below_groupby(*l)),
+            Box::new(push_having_below_groupby(*r)),
+            cond,
+        ),
+        Node::HashJoin {
+            left,
+            right,
+            equi_keys,
+            residual,
+            join_type,
+        } => Node::HashJoin {
+            left: Box::new(push_having_below_groupby(*left)),
+            right: Box::new(push_having_below_groupby(*right)),
+            equi_keys,
+            residual,
+            join_type,
+        },
+        Node::Union(l, r) => Node::Union(
+            Box::new(push_having_below_groupby(*l)),
+            Box::new(push_having_below_groupby(*r)),
+        ),
+        Node::Intersect(l, r, all) => Node::Intersect(
+            Box::new(push_having_below_groupby(*l)),
+            Box::new(push_having_below_groupby(*r)),
+            all,
+        ),
+        Node::Except(l, r, all) => Node::Except(
+            Box::new(push_having_below_groupby(*l)),
+            Box::new(push_having_below_groupby(*r)),
+            all,
+        ),
+        Node::Alias(alias, preserve_bare, child) => {
+            Node::Alias(alias, preserve_bare, Box::new(push_having_below_groupby(*child)))
+        }
+        leaf @ Node::DataSource(..) => leaf,
+    }
+}
+
 /// Apply all semantics-preserving logical optimizations to a query plan.
 pub(crate) fn optimize_plan(node: Node) -> Node {
     let node = eliminate_redundant_star_maps(node, false);
+    let node = push_having_below_groupby(node);
     let node = push_filters_below_joins(node);
     dedup_groupby_map_projections(node)
 }
@@ -730,5 +1054,233 @@ mod tests {
             }),
         );
         assert!(matches!(push_filters_below_joins(unsafe_inner), Node::Filter(..)));
+    }
+
+    #[test]
+    fn push_having_below_groupby_pushes_pure_key_predicates_for_total_aggregates() {
+        let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+        let map_node = Node::Map(
+            vec![
+                Named::Expression(*var("k"), Some("k".into())),
+                Named::Expression(*var("x"), None),
+            ],
+            aliased_source("it"),
+        );
+        let gb = Node::GroupBy(
+            vec![key_path.clone()],
+            vec![
+                NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into())),
+                NamedAggregate::new(Aggregate::Min(Named::Expression(*var("x"), None)), Some("mn".into())),
+            ],
+            Box::new(map_node),
+        );
+        let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+        let agg_pred = Formula::Predicate(Relation::Equal, var("c"), int_const(2));
+        let having = Formula::InfixOperator(
+            LogicInfixOp::And,
+            Box::new(key_pred.clone()),
+            Box::new(agg_pred.clone()),
+        );
+
+        let opt = push_having_below_groupby(Node::Filter(Box::new(having), Box::new(gb)));
+        match opt {
+            Node::Filter(stay, child) => {
+                assert_eq!(*stay, agg_pred, "aggregate predicate must stay in HAVING");
+                match *child {
+                    Node::GroupBy(_, _, gb_child) => match *gb_child {
+                        Node::Map(_, map_src) => match *map_src {
+                            Node::Filter(pushed, _) => {
+                                assert_eq!(*pushed, key_pred, "key predicate must push below Map");
+                            }
+                            other => panic!("expected pushed Filter below Map, got {other:?}"),
+                        },
+                        other => panic!("expected Map under GroupBy, got {other:?}"),
+                    },
+                    other => panic!("expected GroupBy under remaining HAVING, got {other:?}"),
+                }
+            }
+            other => panic!("expected remaining HAVING Filter over GroupBy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
+        let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+        let existing_where = Formula::Predicate(Relation::MoreThan, var("x"), int_const(0));
+        let map_node = Node::Map(
+            vec![Named::Expression(*var("k"), Some("k".into()))],
+            Box::new(Node::Filter(Box::new(existing_where.clone()), aliased_source("it"))),
+        );
+        let gb = Node::GroupBy(
+            vec![key_path],
+            vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+            Box::new(map_node),
+        );
+        let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+
+        let opt = push_having_below_groupby(Node::Filter(Box::new(key_pred.clone()), Box::new(gb)));
+        match opt {
+            Node::GroupBy(_, _, gb_child) => match *gb_child {
+                Node::Map(_, map_src) => match *map_src {
+                    Node::Filter(merged, _) => {
+                        assert_eq!(
+                            *merged,
+                            Formula::InfixOperator(LogicInfixOp::And, Box::new(existing_where), Box::new(key_pred),),
+                            "existing WHERE must stay on the LHS of AND to preserve error precedence"
+                        );
+                    }
+                    other => panic!("expected merged Filter, got {other:?}"),
+                },
+                other => panic!("expected Map, got {other:?}"),
+            },
+            other => panic!("expected outer HAVING Filter to be eliminated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_having_below_groupby_composes_with_join_pushdown() {
+        let equi = vec![(
+            PathExpr::new(vec![
+                PathSegment::AttrName("a".into()),
+                PathSegment::AttrName("id".into()),
+            ]),
+            PathExpr::new(vec![
+                PathSegment::AttrName("b".into()),
+                PathSegment::AttrName("id".into()),
+            ]),
+        )];
+        let join = Node::HashJoin {
+            left: aliased_source("a"),
+            right: aliased_source("b"),
+            equi_keys: equi,
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+        };
+        let map_node = Node::Map(
+            vec![Named::Expression(*scoped_var("a", "k"), Some("k".into()))],
+            Box::new(join),
+        );
+        let gb = Node::GroupBy(
+            vec![PathExpr::new(vec![PathSegment::AttrName("k".into())])],
+            vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+            Box::new(map_node),
+        );
+        let having = Formula::Predicate(Relation::Equal, var("k"), str_const("ok"));
+
+        let opt = optimize_plan(Node::Filter(Box::new(having), Box::new(gb)));
+        match opt {
+            Node::GroupBy(_, _, gb_child) => match *gb_child {
+                Node::Map(_, map_src) => match *map_src {
+                    Node::HashJoin { left, right, .. } => {
+                        assert!(
+                            matches!(*left, Node::Filter(..)),
+                            "rewritten a.k = 'ok' should push all the way into left join branch"
+                        );
+                        assert!(matches!(*right, Node::DataSource(..)));
+                    }
+                    other => panic!("expected HashJoin under Map, got {other:?}"),
+                },
+                other => panic!("expected Map under GroupBy, got {other:?}"),
+            },
+            other => panic!("expected GroupBy at top, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_having_below_groupby_refuses_unsound_cases() {
+        let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+        let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+
+        // 1. Ungrouped aggregate (`keys = []`) must NOT push HAVING (`having_pushdown_ungrouped_unsound`).
+        let ungrouped = Node::Filter(
+            Box::new(Formula::Constant(false)),
+            Box::new(Node::GroupBy(
+                vec![],
+                vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+                Box::new(Node::Map(vec![], aliased_source("it"))),
+            )),
+        );
+        assert!(matches!(push_having_below_groupby(ungrouped), Node::Filter(..)));
+
+        // 2. Fallible aggregate `SUM(x)` must NOT push HAVING (`having_pushdown_sum_error_unsound`).
+        let sum_gb = Node::Filter(
+            Box::new(key_pred.clone()),
+            Box::new(Node::GroupBy(
+                vec![key_path.clone()],
+                vec![NamedAggregate::new(
+                    Aggregate::Sum(Named::Expression(*var("x"), None)),
+                    Some("s".into()),
+                )],
+                Box::new(Node::Map(
+                    vec![
+                        Named::Expression(*var("k"), Some("k".into())),
+                        Named::Expression(*var("x"), None),
+                    ],
+                    aliased_source("it"),
+                )),
+            )),
+        );
+        assert!(matches!(push_having_below_groupby(sum_gb), Node::Filter(..)));
+
+        // 3. Fallible HAVING predicate (`k > 1`) or fallible sibling (`k = 'a' AND c > 1`) must NOT push.
+        let fallible_having = Node::Filter(
+            Box::new(Formula::InfixOperator(
+                LogicInfixOp::And,
+                Box::new(key_pred.clone()),
+                Box::new(Formula::Predicate(Relation::MoreThan, var("c"), int_const(1))),
+            )),
+            Box::new(Node::GroupBy(
+                vec![key_path.clone()],
+                vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+                Box::new(Node::Map(
+                    vec![Named::Expression(*var("k"), Some("k".into()))],
+                    aliased_source("it"),
+                )),
+            )),
+        );
+        match push_having_below_groupby(fallible_having) {
+            Node::Filter(_, child) => match *child {
+                Node::GroupBy(_, _, gb_child) => match *gb_child {
+                    Node::Map(_, map_src) => assert!(matches!(*map_src, Node::DataSource(..))),
+                    other => panic!("unexpected {other:?}"),
+                },
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 4. Fallible Map expression (`CAST(x AS INT)`) must NOT push below Map.
+        let fallible_map = Node::Filter(
+            Box::new(key_pred.clone()),
+            Box::new(Node::GroupBy(
+                vec![key_path.clone()],
+                vec![NamedAggregate::new(
+                    Aggregate::Count(Named::Expression(*var("x_int"), None)),
+                    Some("c".into()),
+                )],
+                Box::new(Node::Map(
+                    vec![
+                        Named::Expression(*var("k"), Some("k".into())),
+                        Named::Expression(Expression::Cast(var("x"), CastType::Int), Some("x_int".into())),
+                    ],
+                    aliased_source("it"),
+                )),
+            )),
+        );
+        assert!(matches!(push_having_below_groupby(fallible_map), Node::Filter(..)));
+
+        // 5. Aggregate output shadowing group key name (`COUNT(*) AS k`) must NOT push.
+        let shadowed = Node::Filter(
+            Box::new(key_pred),
+            Box::new(Node::GroupBy(
+                vec![key_path],
+                vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("k".into()))],
+                Box::new(Node::Map(
+                    vec![Named::Expression(*var("k"), Some("k".into()))],
+                    aliased_source("it"),
+                )),
+            )),
+        );
+        assert!(matches!(push_having_below_groupby(shadowed), Node::Filter(..)));
     }
 }
