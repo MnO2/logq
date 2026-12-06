@@ -1,51 +1,33 @@
-//! External merge sort for `ORDER BY` under `--max-memory`.
+//! External merge sort for `ORDER BY` (and sequence-order restoration for spilled `GROUP BY`,
+//! `DISTINCT`, `HashJoin`, and `SetOp` operators) under `--max-memory`.
 //!
-//! When the rows retained for a full sort no longer fit the budget, they are sorted and written
-//! as one *run* to an anonymous temporary file, and collection continues with an empty store.
-//! Runs are consecutive segments of the input in arrival order, each in stable sorted order. The
-//! output is their k-way merge: the smallest head row wins, the lowest run index on ties — which
-//! is the stable sort of the whole input (`kWayMerge_eq_stableSort` in `lean/Logq/Sort.lean`;
-//! the heap picks that row, `kWayMerge_heap_unique`). With more runs than the merge may read at
-//! once, consecutive groups are first merged into longer runs, group order kept
-//! (`kWayMerge_passes`).
-//!
-//! Rows are stored in a lossless self-describing encoding of [`Value`]: MISSING and NULL stay
-//! distinct, floats keep their bits, timestamps their nanoseconds and offset, objects their key
-//! order. The file is created unnamed in the system temporary directory (`TMPDIR`), so it is
-//! removed by the operating system when the query ends, however it ends. Space of merged runs
-//! is not reclaimed before that.
+//! When retained rows outgrow the budget, they are sorted and written as one LZ4-compressed
+//! *run* ([`SpillSegment`]) into an anonymous temporary file, and collection continues with an
+//! empty store. Runs are consecutive segments of the input in arrival order, each in stable
+//! sorted order. The output is their k-way merge: the smallest head row wins, the lowest run
+//! index on ties — which is the stable sort of the whole input (`kWayMerge_eq_stableSort` in
+//! `lean/Logq/Sort.lean`; the heap picks that row, `kWayMerge_heap_unique`). With more runs than
+//! the merge may read at once, consecutive groups are merged into a fresh temporary file per
+//! pass (`kWayMerge_passes`), dropping the previous pass's file handles so temporary disk space
+//! is reclaimed immediately between passes.
 
-use crate::common::types::{Host, HttpRequest, Value, parse_http_method, parse_http_version};
+use crate::common::types::Value;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_record};
 use crate::execution::prefix_sort::{PrefixSortEncoder, compare_records};
+use crate::execution::spill::{SpillBlockReader, SpillFile, SpillSegment, put_bytes};
+pub(crate) use crate::execution::spill::{encode_value, put_len, put_string};
 use crate::execution::stream::{Record, RecordStream};
 use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::syntax::ast::PathExpr;
 use linked_hash_map::LinkedHashMap;
-use ordered_float::OrderedFloat;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::io;
 
-const TAG_MISSING: u8 = 0;
-const TAG_NULL: u8 = 1;
-const TAG_FALSE: u8 = 2;
-const TAG_TRUE: u8 = 3;
-const TAG_INT: u8 = 4;
-const TAG_FLOAT: u8 = 5;
-const TAG_STRING: u8 = 6;
-const TAG_DATETIME: u8 = 7;
-const TAG_HOST: u8 = 8;
-const TAG_HTTP_REQUEST: u8 = 9;
-const TAG_OBJECT: u8 = 10;
-const TAG_ARRAY: u8 = 11;
-
-/// The smallest read buffer a run may get; below it the budget cannot hold a merge.
+/// The smallest read/frame buffer a run may get; below it the budget cannot hold a merge.
 const MIN_BUFFER_BYTES: usize = 4 * 1024;
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
-/// Read buffer per run when no budget limits the merge (only reachable through the test hook).
+/// Frame buffer per run when no budget limits the merge (e.g. test hooks).
 const DEFAULT_BUFFER_BYTES: usize = 64 * 1024;
 /// Most runs read by one merge.
 const MAX_FAN_IN: usize = 128;
@@ -54,238 +36,11 @@ fn io_error(error: io::Error) -> StreamError {
     StreamError::General(format!("temporary sort file: {error}"))
 }
 
-fn corrupt(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("corrupt run ({what})"))
-}
-
-/// Unsigned LEB128.
-pub(crate) fn put_len(out: &mut Vec<u8>, mut len: usize) {
-    while len >= 0x80 {
-        out.push(len as u8 | 0x80);
-        len >>= 7;
-    }
-    out.push(len as u8);
-}
-
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_len(out, bytes.len());
-    out.extend_from_slice(bytes);
-}
-
-/// A string cell, as `encode_value(&Value::String(..))` writes it.
-pub(crate) fn put_string(out: &mut Vec<u8>, text: &str) {
-    out.push(TAG_STRING);
-    put_bytes(out, text.as_bytes());
-}
-
-pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Missing => out.push(TAG_MISSING),
-        Value::Null => out.push(TAG_NULL),
-        Value::Boolean(false) => out.push(TAG_FALSE),
-        Value::Boolean(true) => out.push(TAG_TRUE),
-        Value::Int(value) => {
-            out.push(TAG_INT);
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        Value::Float(value) => {
-            out.push(TAG_FLOAT);
-            out.extend_from_slice(&value.to_bits().to_le_bytes());
-        }
-        Value::String(text) => put_string(out, text),
-        Value::DateTime(value) => {
-            out.push(TAG_DATETIME);
-            out.extend_from_slice(&value.timestamp().to_le_bytes());
-            // Kept as stored: a leap second is a nanosecond count of 10^9 or more.
-            out.extend_from_slice(&value.timestamp_subsec_nanos().to_le_bytes());
-            out.extend_from_slice(&value.offset().local_minus_utc().to_le_bytes());
-        }
-        Value::Host(host) => {
-            out.push(TAG_HOST);
-            put_bytes(out, host.hostname.as_bytes());
-            out.extend_from_slice(&host.port.to_le_bytes());
-        }
-        Value::HttpRequest(request) => {
-            out.push(TAG_HTTP_REQUEST);
-            put_bytes(out, request.http_method.as_bytes());
-            put_bytes(out, request.url_raw.as_bytes());
-            put_bytes(out, request.http_version.as_bytes());
-        }
-        Value::Object(fields) => {
-            out.push(TAG_OBJECT);
-            put_len(out, fields.len());
-            for (name, value) in fields.iter() {
-                put_bytes(out, name.as_bytes());
-                encode_value(value, out);
-            }
-        }
-        Value::Array(values) => {
-            out.push(TAG_ARRAY);
-            put_len(out, values.len());
-            for value in values {
-                encode_value(value, out);
-            }
-        }
-    }
-}
+/// Sequential reader over one LZ4-compressed run segment.
+pub(crate) type RunReader = SpillBlockReader;
 
 /// The `ORDER BY` comparison of two spilled rows, ties included (`Equal` for equal keys).
 pub(crate) type RowOrder<R> = Box<dyn Fn(&R, &R) -> CmpOrdering + Send>;
-
-/// One sorted run: a byte range of the spill file.
-#[derive(Clone, Copy, Debug)]
-struct Run {
-    offset: u64,
-    bytes: u64,
-}
-
-/// Sequential reader of one run through its own buffer. The file handle is shared, so every
-/// refill seeks first; all readers and the writer of a merge live on one thread.
-pub(crate) struct RunReader {
-    file: Arc<File>,
-    position: u64,
-    end: u64,
-    buffer: Vec<u8>,
-    at: usize,
-    filled: usize,
-}
-
-impl RunReader {
-    fn new(file: Arc<File>, run: Run, buffer_bytes: usize) -> Self {
-        Self {
-            file,
-            position: run.offset,
-            end: run.offset + run.bytes,
-            buffer: vec![0; buffer_bytes.max(1)],
-            at: 0,
-            filled: 0,
-        }
-    }
-
-    fn remaining(&self) -> u64 {
-        (self.end - self.position) + (self.filled - self.at) as u64
-    }
-
-    fn refill(&mut self) -> io::Result<()> {
-        if self.position == self.end {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let want = (self.end - self.position).min(self.buffer.len() as u64) as usize;
-        let mut file = &*self.file;
-        file.seek(SeekFrom::Start(self.position))?;
-        file.read_exact(&mut self.buffer[..want])?;
-        self.position += want as u64;
-        self.at = 0;
-        self.filled = want;
-        Ok(())
-    }
-
-    fn byte(&mut self) -> io::Result<u8> {
-        if self.at == self.filled {
-            self.refill()?;
-        }
-        let byte = self.buffer[self.at];
-        self.at += 1;
-        Ok(byte)
-    }
-
-    fn fill(&mut self, mut out: &mut [u8]) -> io::Result<()> {
-        while !out.is_empty() {
-            if self.at == self.filled {
-                self.refill()?;
-            }
-            let count = out.len().min(self.filled - self.at);
-            out[..count].copy_from_slice(&self.buffer[self.at..self.at + count]);
-            self.at += count;
-            out = &mut out[count..];
-        }
-        Ok(())
-    }
-
-    fn fixed<const N: usize>(&mut self) -> io::Result<[u8; N]> {
-        let mut bytes = [0; N];
-        self.fill(&mut bytes)?;
-        Ok(bytes)
-    }
-
-    /// A length or count; never more than the bytes left in the run, so a damaged file cannot
-    /// ask for an absurd allocation.
-    fn len(&mut self) -> io::Result<usize> {
-        let mut len = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = self.byte()?;
-            len |= u64::from(byte & 0x7F) << shift;
-            if byte & 0x80 == 0 {
-                return if len <= self.remaining() {
-                    Ok(len as usize)
-                } else {
-                    Err(corrupt("length"))
-                };
-            }
-        }
-        Err(corrupt("length"))
-    }
-
-    fn string(&mut self) -> io::Result<String> {
-        let len = self.len()?;
-        let mut bytes = vec![0; len];
-        self.fill(&mut bytes)?;
-        String::from_utf8(bytes).map_err(|_| corrupt("text"))
-    }
-
-    pub(crate) fn value(&mut self) -> io::Result<Value> {
-        Ok(match self.byte()? {
-            TAG_MISSING => Value::Missing,
-            TAG_NULL => Value::Null,
-            TAG_FALSE => Value::Boolean(false),
-            TAG_TRUE => Value::Boolean(true),
-            TAG_INT => Value::Int(i64::from_le_bytes(self.fixed()?)),
-            TAG_FLOAT => Value::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(self.fixed()?)))),
-            TAG_STRING => Value::String(self.string()?.into()),
-            TAG_DATETIME => {
-                let seconds = i64::from_le_bytes(self.fixed()?);
-                let nanos = u32::from_le_bytes(self.fixed()?);
-                let offset = i32::from_le_bytes(self.fixed()?);
-                let offset = chrono::FixedOffset::east_opt(offset).ok_or_else(|| corrupt("offset"))?;
-                let instant = chrono::DateTime::from_timestamp(seconds, nanos).ok_or_else(|| corrupt("timestamp"))?;
-                Value::DateTime(instant.with_timezone(&offset))
-            }
-            TAG_HOST => {
-                let hostname = self.string()?;
-                let port = u16::from_le_bytes(self.fixed()?);
-                Value::Host(Box::new(Host { hostname, port }))
-            }
-            TAG_HTTP_REQUEST => {
-                let method = self.string()?;
-                let url_raw = self.string()?;
-                let version = self.string()?;
-                Value::HttpRequest(Box::new(HttpRequest {
-                    http_method: parse_http_method(&method).map_err(|_| corrupt("method"))?,
-                    url_raw,
-                    http_version: parse_http_version(&version).map_err(|_| corrupt("version"))?,
-                }))
-            }
-            TAG_OBJECT => {
-                let count = self.len()?;
-                let mut fields = LinkedHashMap::with_capacity(count);
-                for _ in 0..count {
-                    let name = self.string()?;
-                    fields.insert(name, self.value()?);
-                }
-                Value::Object(Box::new(fields))
-            }
-            TAG_ARRAY => {
-                let count = self.len()?;
-                let mut values = Vec::with_capacity(count);
-                for _ in 0..count {
-                    values.push(self.value()?);
-                }
-                Value::Array(values)
-            }
-            _ => return Err(corrupt("tag")),
-        })
-    }
-}
 
 /// A row that can be written to a run and read back unchanged.
 pub(crate) trait SpillRow: Sized {
@@ -309,6 +64,38 @@ impl SpillRow for Vec<Value> {
             values.push(reader.value()?);
         }
         Ok(values)
+    }
+}
+
+/// Sequence-tagged batch row used to restore first-occurrence arrival order after partitioned
+/// hash spill in `GROUP BY`, `DISTINCT`, and `INTERSECT`/`EXCEPT`.
+impl SpillRow for (u64, Vec<Value>) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        self.1.encode(out);
+    }
+
+    fn decode(reader: &mut RunReader) -> io::Result<Self> {
+        let seq = u64::from_le_bytes(reader.fixed()?);
+        let row = Vec::<Value>::decode(reader)?;
+        Ok((seq, row))
+    }
+}
+
+/// Probe-sequence + build-match-ordinal tagged row used to restore exact `HashJoin` output order
+/// across Grace Hash Join partitions.
+impl SpillRow for (u64, u32, Vec<Value>) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        out.extend_from_slice(&self.1.to_le_bytes());
+        self.2.encode(out);
+    }
+
+    fn decode(reader: &mut RunReader) -> io::Result<Self> {
+        let left_seq = u64::from_le_bytes(reader.fixed()?);
+        let match_idx = u32::from_le_bytes(reader.fixed()?);
+        let row = Vec::<Value>::decode(reader)?;
+        Ok((left_seq, match_idx, row))
     }
 }
 
@@ -353,19 +140,17 @@ impl SpillHook {
     }
 }
 
-/// The spill file and the sorted runs written to it so far, in input order.
+/// The active spill file and the LZ4-compressed sorted runs written so far, in input order.
 pub(crate) struct SpilledRuns {
-    file: Arc<File>,
-    len: u64,
-    runs: Vec<Run>,
+    file: SpillFile,
+    runs: Vec<SpillSegment>,
     fan_in_limit: Option<usize>,
 }
 
 impl SpilledRuns {
     pub(crate) fn create(hook: SpillHook) -> StreamResult<Self> {
         Ok(Self {
-            file: Arc::new(tempfile::tempfile().map_err(io_error)?),
-            len: 0,
+            file: SpillFile::create()?,
             runs: Vec::new(),
             fan_in_limit: hook.fan_in,
         })
@@ -378,24 +163,20 @@ impl SpilledRuns {
 
     /// Starts the next run; rows must be written in sorted order.
     pub(crate) fn begin_run(&mut self) -> RunWriter<'_> {
+        let start = self.file.len();
         RunWriter {
-            start: self.len,
+            start,
             runs: self,
             buffer: Vec::new(),
+            comp_scratch: Vec::new(),
             flush_bytes: DEFAULT_BUFFER_BYTES,
         }
     }
 
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let mut file = &*self.file;
-        file.seek(SeekFrom::Start(self.len))?;
-        file.write_all(bytes)?;
-        self.len += bytes.len() as u64;
-        Ok(())
-    }
-
-    /// Merges all runs. Read buffers are charged to the query budget; `MemoryBudgetExceeded`
-    /// means the budget cannot hold even a two-way merge.
+    /// Merges all runs. Frame buffers are charged to the query budget; `MemoryBudgetExceeded`
+    /// means the budget cannot hold even a two-way merge. Each intermediate merge pass writes
+    /// into a fresh anonymous spill file and drops the previous pass's segments so temporary
+    /// disk space is reclaimed immediately.
     pub(crate) fn into_merge<R: SpillRow>(
         mut self,
         tracker: &MemoryTracker,
@@ -412,24 +193,39 @@ impl SpilledRuns {
         // More runs than one merge may read: merge consecutive groups into longer runs, keeping
         // group order, until one merge can read them all (`kWayMerge_passes`).
         while self.runs.len() > fan_in {
-            let runs = std::mem::take(&mut self.runs);
-            for group in runs.chunks(fan_in) {
-                if let [run] = group {
-                    self.runs.push(*run);
+            let old_runs = std::mem::take(&mut self.runs);
+            let mut next_file = SpillFile::create()?;
+            let mut next_runs = Vec::with_capacity(old_runs.len().div_ceil(fan_in));
+            let mut raw_buf = Vec::new();
+            let mut comp_buf = Vec::new();
+            for group in old_runs.chunks(fan_in) {
+                if let [seg] = group {
+                    next_runs.push(next_file.copy_segment(seg).map_err(io_error)?);
                     continue;
                 }
-                let mut merger = Merger::<R>::open(&self.file, group, buffer_bytes, &*compare).map_err(io_error)?;
-                let mut writer = self.begin_run();
-                writer.flush_bytes = buffer_bytes;
+                let mut merger = Merger::<R>::open(group, &*compare).map_err(io_error)?;
+                let start = next_file.len();
+                raw_buf.clear();
                 while let Some(row) = merger.next(&*compare).map_err(io_error)? {
-                    row.encode(writer.row());
-                    writer.end_row()?;
+                    row.encode(&mut raw_buf);
+                    if raw_buf.len() >= buffer_bytes {
+                        next_file.append_frame(&raw_buf, &mut comp_buf).map_err(io_error)?;
+                        raw_buf.clear();
+                    }
                 }
-                writer.finish()?;
+                if !raw_buf.is_empty() {
+                    next_file.append_frame(&raw_buf, &mut comp_buf).map_err(io_error)?;
+                }
+                if let Some(seg) = next_file.finish_segment(start) {
+                    next_runs.push(seg);
+                }
             }
+            self.file = next_file;
+            self.runs = next_runs;
+            // `old_runs` drops here, releasing the previous pass's temp file back to the OS.
         }
         memory.resize(self.runs.len().saturating_mul(buffer_bytes))?;
-        let merger = Merger::open(&self.file, &self.runs, buffer_bytes, &*compare).map_err(io_error)?;
+        let merger = Merger::open(&self.runs, &*compare).map_err(io_error)?;
         Ok(RunMerge {
             merger,
             compare,
@@ -456,6 +252,7 @@ pub(crate) struct RunWriter<'a> {
     runs: &'a mut SpilledRuns,
     start: u64,
     buffer: Vec<u8>,
+    comp_scratch: Vec<u8>,
     flush_bytes: usize,
 }
 
@@ -472,20 +269,21 @@ impl RunWriter<'_> {
     }
 
     fn flush(&mut self) -> StreamResult<()> {
-        self.runs.append(&self.buffer).map_err(io_error)?;
-        self.buffer.clear();
+        if !self.buffer.is_empty() {
+            self.runs
+                .file
+                .append_frame(&self.buffer, &mut self.comp_scratch)
+                .map_err(io_error)?;
+            self.buffer.clear();
+        }
         Ok(())
     }
 
     /// Records the run. A writer dropped before this leaves bytes no run refers to.
     pub(crate) fn finish(mut self) -> StreamResult<()> {
         self.flush()?;
-        let bytes = self.runs.len - self.start;
-        if bytes > 0 {
-            self.runs.runs.push(Run {
-                offset: self.start,
-                bytes,
-            });
+        if let Some(seg) = self.runs.file.finish_segment(self.start) {
+            self.runs.runs.push(seg);
         }
         Ok(())
     }
@@ -499,17 +297,9 @@ struct Merger<R> {
 }
 
 impl<R: SpillRow> Merger<R> {
-    fn open(
-        file: &Arc<File>,
-        runs: &[Run],
-        buffer_bytes: usize,
-        compare: &dyn Fn(&R, &R) -> CmpOrdering,
-    ) -> io::Result<Self> {
+    fn open(runs: &[SpillSegment], compare: &dyn Fn(&R, &R) -> CmpOrdering) -> io::Result<Self> {
         let mut merger = Self {
-            readers: runs
-                .iter()
-                .map(|&run| RunReader::new(file.clone(), run, buffer_bytes))
-                .collect(),
+            readers: runs.iter().cloned().map(RunReader::open).collect(),
             heads: Vec::with_capacity(runs.len()),
             heap: Vec::with_capacity(runs.len()),
         };
@@ -526,7 +316,7 @@ impl<R: SpillRow> Merger<R> {
 
     fn read(&mut self, index: usize) -> io::Result<Option<R>> {
         let reader = &mut self.readers[index];
-        if reader.remaining() == 0 {
+        if reader.is_exhausted() {
             return Ok(None);
         }
         R::decode(reader).map(Some)
@@ -690,7 +480,9 @@ impl RecordStream for MergedRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::types::{Host, HttpRequest};
     use crate::execution::prefix_sort::compare_values;
+    use ordered_float::OrderedFloat;
 
     fn sample_values() -> Vec<Value> {
         let mut object = LinkedHashMap::new();
@@ -720,7 +512,6 @@ mod tests {
                     .unwrap()
                     .with_timezone(&offset),
             ),
-            // A leap second: 23:59:60 is stored as a nanosecond count past one second.
             Value::DateTime(
                 chrono::DateTime::from_timestamp(1_483_228_799, 1_500_000_000)
                     .unwrap()
@@ -740,8 +531,6 @@ mod tests {
         ]
     }
 
-    /// Structural equality that tells apart what `Value`'s own equality ties: float bits
-    /// (`-0.0`/`0.0`, NaN payloads), Int against Float, timestamps with different offsets.
     fn identical(left: &Value, right: &Value) -> bool {
         match (left, right) {
             (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
@@ -772,7 +561,6 @@ mod tests {
         }
     }
 
-    // The merge compares whole spill rows, and a batch spill row is a `Vec<Value>`.
     #[allow(clippy::ptr_arg)]
     fn by_first_column(left: &Vec<Value>, right: &Vec<Value>) -> CmpOrdering {
         compare_values(&left[0], &right[0])
@@ -796,21 +584,19 @@ mod tests {
     }
 
     #[test]
-    fn every_value_survives_a_run_unchanged_through_small_read_buffers() {
+    fn every_value_survives_a_compressed_run_unchanged() {
         let values = sample_values();
-        for buffer_bytes in [1, 7, 4096] {
-            let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
-            write_run(&mut runs, &[values.clone(), vec![], values.clone()]);
-            let mut reader = RunReader::new(runs.file.clone(), runs.runs[0], buffer_bytes);
-            for expected in [&values[..], &[], &values[..]] {
-                let row = Vec::<Value>::decode(&mut reader).unwrap();
-                assert_eq!(row.len(), expected.len());
-                for (actual, expected) in row.iter().zip(expected) {
-                    assert!(identical(actual, expected), "{actual:?} != {expected:?}");
-                }
+        let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
+        write_run(&mut runs, &[values.clone(), vec![], values.clone()]);
+        let mut reader = RunReader::open(runs.runs[0].clone());
+        for expected in [&values[..], &[], &values[..]] {
+            let row = Vec::<Value>::decode(&mut reader).unwrap();
+            assert_eq!(row.len(), expected.len());
+            for (actual, expected) in row.iter().zip(expected) {
+                assert!(identical(actual, expected), "{actual:?} != {expected:?}");
             }
-            assert_eq!(reader.remaining(), 0);
         }
+        assert!(reader.is_exhausted());
     }
 
     #[test]
@@ -825,7 +611,7 @@ mod tests {
         record.encode(writer.row());
         writer.end_row().unwrap();
         writer.finish().unwrap();
-        let mut reader = RunReader::new(runs.file.clone(), runs.runs[0], 3);
+        let mut reader = RunReader::open(runs.runs[0].clone());
         let decoded = Record::decode(&mut reader).unwrap();
         let names: Vec<_> = decoded.to_variables().keys().cloned().collect();
         assert_eq!(names, ["b", "a", "雪"]);
@@ -838,8 +624,6 @@ mod tests {
         );
     }
 
-    /// Runs are consecutive input segments, each stably sorted; the merge is the stable sort
-    /// of the whole input for every fan-in, including the passes a small fan-in forces.
     #[test]
     fn merging_runs_is_the_stable_sort_for_every_fan_in() {
         let mut state = 99u64;
@@ -866,7 +650,6 @@ mod tests {
                         vec![key, Value::Int(input.len() as i64 + chunks.len() as i64 * 1000)]
                     })
                     .collect();
-                // The second column is the arrival ordinal, unique across the input.
                 let chunk: Vec<Vec<Value>> = chunk
                     .into_iter()
                     .enumerate()
@@ -915,7 +698,6 @@ mod tests {
             }
         };
 
-        // Room for two read buffers and the pass's write buffer only: fan-in 2, extra passes.
         let tracker = MemoryTracker::new(Some(8 * MIN_BUFFER_BYTES));
         let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
         fill(&mut runs);
@@ -940,20 +722,53 @@ mod tests {
     }
 
     #[test]
+    fn multi_pass_merge_reclaims_previous_pass_spill_file() {
+        let mut runs = SpilledRuns::create(SpillHook {
+            run_rows: None,
+            fan_in: Some(2),
+        })
+        .unwrap();
+        for i in 0..5 {
+            write_run(&mut runs, &[vec![Value::Int(5 - i)]]);
+        }
+        let pass0_weak = std::sync::Arc::downgrade(&runs.file.file());
+        let merge = runs
+            .into_merge::<Vec<Value>>(&MemoryTracker::new(None), Box::new(by_first_column))
+            .unwrap();
+        // Every initial run was merged into newer pass files, so pass 0's file is already dropped.
+        assert!(
+            pass0_weak.upgrade().is_none(),
+            "previous pass spill file should be dropped immediately after multi-pass merge"
+        );
+        let merged = drain(merge);
+        let expected: Vec<Vec<Value>> = (1..=5).map(|i| vec![Value::Int(i)]).collect();
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
     fn damaged_runs_are_reported_not_trusted() {
-        let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
-        // One column announced, then a tag no value has.
-        runs.append(&[1, 200]).unwrap();
-        // A string longer than the run.
-        runs.append(&[1, TAG_STRING, 0xFF, 0xFF, 0x03]).unwrap();
-        let file = runs.file.clone();
-        for run in [Run { offset: 0, bytes: 2 }, Run { offset: 2, bytes: 5 }] {
-            let mut reader = RunReader::new(file.clone(), run, 16);
+        let mut file = SpillFile::create().unwrap();
+        let mut scratch = Vec::new();
+        let s0 = file.len();
+        file.append_frame(&[1, 200], &mut scratch).unwrap();
+        let seg0 = file.finish_segment(s0).unwrap();
+
+        let s1 = file.len();
+        file.append_frame(&[1, 6, 0xFF, 0xFF, 0x03], &mut scratch).unwrap();
+        let seg1 = file.finish_segment(s1).unwrap();
+
+        for seg in [seg0, seg1.clone()] {
+            let mut reader = RunReader::open(seg);
             let error = Vec::<Value>::decode(&mut reader).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
-        // A run cut short.
-        let mut reader = RunReader::new(file, Run { offset: 2, bytes: 2 }, 16);
+        // Truncated frame header
+        let truncated = SpillSegment {
+            file: seg1.file,
+            offset: seg1.offset,
+            bytes: 4,
+        };
+        let mut reader = RunReader::open(truncated);
         assert!(Vec::<Value>::decode(&mut reader).is_err());
     }
 }
