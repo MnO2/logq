@@ -1,0 +1,943 @@
+//! The immutable build-side table and its key index, built on either input of the join.
+
+use super::*;
+use crate::common::types::Value;
+use crate::execution::batch::{
+    BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType, TypedColumn, resolve_column_path,
+};
+use crate::execution::field_analysis::ScopedProjections;
+use crate::execution::group_key::encode_column;
+use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::types::{LogicalJoinType, StreamError, StreamResult};
+use crate::simd::bitmap::Bitmap;
+use crate::syntax::ast::PathExpr;
+use hashbrown::{DefaultHashBuilder, HashTable};
+use std::sync::Arc;
+
+/// Specialized read-only hash index over build-side equi-keys with intrusive duplicate chains
+/// in exact build input order.
+pub(super) enum JoinHashIndex {
+    Empty,
+    /// Direct array lookup for small-span Int64 keys (e.g. HTTP status codes): 1 L1 load/row.
+    DenseInt64 {
+        min_key: i64,
+        heads: Vec<u32>,
+        next: Vec<u32>,
+    },
+    /// Open-addressed Int64 table with min/max pre-filter and 1-cycle multiplicative hash.
+    SparseInt64 {
+        min_key: i64,
+        max_key: i64,
+        table: HashTable<(i64, u32)>,
+        next: Vec<u32>,
+    },
+    /// Zero-allocation `&[u8]` probe over flat byte arena.
+    SingleUtf8 {
+        arena: Vec<u8>,
+        spans: Vec<(u32, u32)>,
+        table: HashTable<(u32, u32)>,
+        next: Vec<u32>,
+        hasher: DefaultHashBuilder,
+    },
+    /// Canonical `encode_column` tuple keys (multi-key, Float64, Boolean, DateTime, Mixed).
+    Generic {
+        arena: Vec<u8>,
+        spans: Vec<(u32, u32)>,
+        table: HashTable<(u32, u32)>,
+        next: Vec<u32>,
+        hasher: DefaultHashBuilder,
+    },
+    /// No key lookup: the probe rows are the rows of the left table replayed in order.
+    /// `heads[i]` is the first matching row for the `i`-th of them and `matches[i]` the
+    /// length of its chain (`build_bucketed`).
+    ByProbeRow {
+        heads: Vec<u32>,
+        matches: Vec<u32>,
+        next: Vec<u32>,
+    },
+}
+
+/// Immutable, thread-safe build-side hash join table shared via `Arc<HashJoinTable>` across
+/// all morsel-parallel probe workers.
+pub(crate) struct HashJoinTable {
+    pub(super) columns: Vec<BuildColumn>,
+    pub(super) names: Vec<String>,
+    pub(super) scopes: Vec<ColumnScope>,
+    /// Whether row 0 of right had each column present (not MISSING); controls LEFT JOIN
+    /// bare-column NULL padding (`HashJoinStream::null_padded_right_record`).
+    first_row_present: Vec<bool>,
+    /// Whether the right stream produced at least one row (even if its join key was NULL).
+    saw_any_row: bool,
+    /// Rows stored (those with a present join key).
+    pub(super) rows: usize,
+    pub(super) index: JoinHashIndex,
+    /// Keeps build-side memory reserved for the lifetime of this table.
+    _memory: MemoryReservation,
+}
+
+impl HashJoinTable {
+    /// Materialize `right` into compact columnar storage and build the most specialized
+    /// hash index for `right_key_fields`. Closes `right` before returning.
+    pub(crate) fn build(
+        right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        memory: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        Self::build_in(right, right_key_fields, Self::build_tracker(memory))
+    }
+
+    /// The tracker a join's tables are charged to: the query's when it has a budget, otherwise
+    /// the default build ceiling. A left-side build charges both of its tables to one of these.
+    pub(crate) fn build_tracker(memory: MemoryTracker) -> MemoryTracker {
+        if memory.limit().is_some() {
+            memory
+        } else {
+            MemoryTracker::new(Some(DEFAULT_BUILD_MEMORY_LIMIT))
+        }
+    }
+
+    /// [`Self::build`] charged to `tracker` (see [`Self::build_tracker`]).
+    pub(crate) fn build_in(
+        mut right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        tracker: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        let names = right.schema().names.clone();
+        let scopes = right.scopes().to_vec();
+        let num_cols = names.len();
+        let mut columns: Vec<BuildColumn> = (0..num_cols).map(|_| BuildColumn::new()).collect();
+        let mut first_row_present = vec![false; num_cols];
+        let mut saw_any_row = false;
+
+        let mut reservation = MemoryReservation::new(tracker);
+
+        // Resolve key paths once against right schema + scopes.
+        let resolved_keys: Vec<Option<(usize, usize)>> = right_key_fields
+            .iter()
+            .map(|p| resolve_column_path(&names, &scopes, p))
+            .collect();
+        let direct_single_key = if right_key_fields.len() == 1 {
+            resolved_keys[0]
+                .filter(|&(_, next)| next >= right_key_fields[0].path_segments.len())
+                .map(|(col_idx, _)| col_idx)
+        } else {
+            None
+        };
+
+        // Collect encoded generic keys on the fly when needed; if we have a single direct key
+        // column we can specialize straight from `columns[key_col]` after building!
+        let mut generic_key_arena: Vec<u8> = Vec::new();
+        let mut generic_key_spans: Vec<(u32, u32)> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::new();
+        let mut num_indexed: usize = 0;
+
+        while let Some(batch) = right.next_batch()? {
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                if !saw_any_row {
+                    saw_any_row = true;
+                    for (c, col) in batch.columns.iter().enumerate() {
+                        first_row_present[c] = !is_column_missing(col, row);
+                    }
+                }
+
+                // Skip rows with NULL or MISSING join key (SQL: NULL != NULL).
+                let mut key_absent = false;
+                for (k_idx, key_path) in right_key_fields.iter().enumerate() {
+                    let Some((col_idx, next_seg)) = resolved_keys[k_idx] else {
+                        key_absent = true;
+                        break;
+                    };
+                    if next_seg >= key_path.path_segments.len() {
+                        if is_column_absent(&batch.columns[col_idx], row) {
+                            key_absent = true;
+                            break;
+                        }
+                    } else {
+                        let v = extract_path_value(&batch, row, key_path, col_idx, next_seg);
+                        if matches!(v, Value::Null | Value::Missing) {
+                            key_absent = true;
+                            break;
+                        }
+                    }
+                }
+                if key_absent {
+                    continue;
+                }
+
+                // Append row into columnar buffers.
+                let mut row_bytes: usize = 16; // intrusive chain + hash entry overhead
+                for (c, col) in batch.columns.iter().enumerate() {
+                    row_bytes = row_bytes.saturating_add(columns[c].append_from(col, row));
+                }
+
+                if direct_single_key.is_none() {
+                    key_buf.clear();
+                    for (k_idx, key_path) in right_key_fields.iter().enumerate() {
+                        let (col_idx, next_seg) = resolved_keys[k_idx].expect("checked non-absent");
+                        if next_seg >= key_path.path_segments.len() {
+                            encode_column(&batch.columns[col_idx], row, &mut key_buf);
+                        } else {
+                            let val = extract_path_value(&batch, row, key_path, col_idx, next_seg);
+                            let tmp = TypedColumn::Mixed {
+                                data: vec![val],
+                                null: Bitmap::all_set(1),
+                                missing: Bitmap::all_set(1),
+                            };
+                            encode_column(&tmp, 0, &mut key_buf);
+                        }
+                    }
+                    let start = generic_key_arena.len() as u32;
+                    generic_key_arena.extend_from_slice(&key_buf);
+                    let end = generic_key_arena.len() as u32;
+                    generic_key_spans.push((start, end));
+                    row_bytes = row_bytes.saturating_add(key_buf.len() + 8);
+                }
+
+                reservation.add(row_bytes)?;
+                num_indexed += 1;
+            }
+        }
+        right.close();
+
+        // Build the most specialized index from the accumulated rows.
+        let index = if num_indexed == 0 {
+            JoinHashIndex::Empty
+        } else if let Some(key_col) = direct_single_key {
+            match &columns[key_col] {
+                BuildColumn::Int64 { data, .. } => Self::build_int64_index(data, &mut reservation)?,
+                BuildColumn::Utf8 { data, offsets, .. } => Self::build_utf8_index(data, offsets, &mut reservation)?,
+                other => Self::build_generic_single_col_index(other, num_indexed, &mut reservation)?,
+            }
+        } else {
+            Self::build_generic_index(generic_key_arena, &generic_key_spans, &mut reservation)?
+        };
+
+        Ok(Arc::new(Self {
+            columns,
+            names,
+            scopes,
+            first_row_present,
+            saw_any_row,
+            rows: num_indexed,
+            index,
+            _memory: reservation,
+        }))
+    }
+
+    /// The right-side table of a join whose hash table was built on the left input.
+    ///
+    /// `tagged` is the right input after [`JoinKeyTagOperator`]: its rows whose key some row of
+    /// `left` has, in the right input's order, each with the bucket of `left` it falls in as
+    /// its last column. The rows are stored like those of [`Self::build`] and chained per
+    /// bucket in arrival order; the index then gives, for every row of `left`, the head of its
+    /// bucket's chain. Probing it with the rows of `left` in order ([`TableReplayStream`])
+    /// yields what probing a table built on the whole right input would
+    /// (`bucketJoin_eq_joinSpec`), while retaining only the right rows that match.
+    pub(crate) fn build_bucketed(
+        mut tagged: Box<dyn BatchStream>,
+        left: &HashJoinTable,
+        tracker: MemoryTracker,
+    ) -> StreamResult<Arc<Self>> {
+        let mut names = tagged.schema().names.clone();
+        let mut scopes = tagged.scopes().to_vec();
+        if names.pop().as_deref() != Some(JOIN_BUCKET_COLUMN) {
+            return Err(StreamError::General("join input carries no bucket column".into()));
+        }
+        scopes.pop();
+        let num_cols = names.len();
+        let mut columns: Vec<BuildColumn> = (0..num_cols).map(|_| BuildColumn::new()).collect();
+        let mut first_row_present = vec![false; num_cols];
+        let mut saw_any_row = false;
+        let mut buckets: Vec<u32> = Vec::new();
+        let mut reservation = MemoryReservation::new(tracker);
+
+        while let Some(batch) = tagged.next_batch()? {
+            let Some(TypedColumn::Int64 { data: bucket_of, .. }) = batch.columns.get(num_cols) else {
+                return Err(StreamError::General("join input carries no bucket column".into()));
+            };
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                if !saw_any_row {
+                    saw_any_row = true;
+                    for (c, col) in batch.columns[..num_cols].iter().enumerate() {
+                        first_row_present[c] = !is_column_missing(col, row);
+                    }
+                }
+                let mut row_bytes: usize = 16; // chain link + bucket, as charged by `build`
+                for (c, col) in batch.columns[..num_cols].iter().enumerate() {
+                    row_bytes = row_bytes.saturating_add(columns[c].append_from(col, row));
+                }
+                buckets.push(bucket_of[row] as u32);
+                reservation.add(row_bytes)?;
+            }
+        }
+        tagged.close();
+
+        let index = if buckets.is_empty() {
+            JoinHashIndex::Empty
+        } else {
+            reservation.add(left.rows.saturating_mul(8))?;
+            let mut heads = vec![NO_ROW; left.rows];
+            let mut matches = vec![0u32; left.rows];
+            let mut tails = vec![NO_ROW; left.rows];
+            let mut next = vec![NO_ROW; buckets.len()];
+            for (idx, &bucket) in buckets.iter().enumerate() {
+                let (bucket, row_id) = (bucket as usize, idx as u32);
+                if heads[bucket] == NO_ROW {
+                    heads[bucket] = row_id;
+                } else {
+                    next[tails[bucket] as usize] = row_id;
+                }
+                tails[bucket] = row_id;
+                matches[bucket] += 1;
+            }
+            // A bucket is named by the first left row with its key; the later left rows with
+            // that key (after it in the left table's chain) read the same chain.
+            let left_next = left.chain_next();
+            for bucket in 0..left.rows {
+                if tails[bucket] == NO_ROW {
+                    continue;
+                }
+                let (head, count) = (heads[bucket], matches[bucket]);
+                let mut cur = left_next[bucket];
+                while cur != NO_ROW {
+                    heads[cur as usize] = head;
+                    matches[cur as usize] = count;
+                    cur = left_next[cur as usize];
+                }
+            }
+            JoinHashIndex::ByProbeRow { heads, matches, next }
+        };
+
+        Ok(Arc::new(Self {
+            columns,
+            names,
+            scopes,
+            first_row_present,
+            saw_any_row,
+            rows: buckets.len(),
+            index,
+            _memory: reservation,
+        }))
+    }
+
+    /// The duplicate chains of the index: `next[row]` is the next stored row with the same key
+    /// (or, under [`JoinHashIndex::ByProbeRow`], in the same bucket).
+    pub(super) fn chain_next(&self) -> &[u32] {
+        match &self.index {
+            JoinHashIndex::Empty => &[],
+            JoinHashIndex::DenseInt64 { next, .. }
+            | JoinHashIndex::SparseInt64 { next, .. }
+            | JoinHashIndex::SingleUtf8 { next, .. }
+            | JoinHashIndex::Generic { next, .. }
+            | JoinHashIndex::ByProbeRow { next, .. } => next,
+        }
+    }
+
+    fn build_int64_index(data: &[i64], reservation: &mut MemoryReservation) -> StreamResult<JoinHashIndex> {
+        let mut min_key = i64::MAX;
+        let mut max_key = i64::MIN;
+        for &k in data {
+            if k < min_key {
+                min_key = k;
+            }
+            if k > max_key {
+                max_key = k;
+            }
+        }
+        let span = (max_key as i128) - (min_key as i128);
+        let mut next = vec![NO_ROW; data.len()];
+
+        if (0..=DENSE_INT64_MAX_SPAN).contains(&span) {
+            let len = (span as usize) + 1;
+            reservation.add(len * 4)?;
+            let mut heads = vec![NO_ROW; len];
+            let mut tails = vec![NO_ROW; len];
+            for (idx, &k) in data.iter().enumerate() {
+                let slot = k.wrapping_sub(min_key) as usize;
+                let row_id = idx as u32;
+                if heads[slot] == NO_ROW {
+                    heads[slot] = row_id;
+                    tails[slot] = row_id;
+                } else {
+                    next[tails[slot] as usize] = row_id;
+                    tails[slot] = row_id;
+                }
+            }
+            return Ok(JoinHashIndex::DenseInt64 { min_key, heads, next });
+        }
+
+        // Sparse Int64 hash table preserving build order via (key, head, tail).
+        let mut build_table: HashTable<(i64, u32, u32)> = HashTable::with_capacity(data.len());
+        for (idx, &k) in data.iter().enumerate() {
+            let row_id = idx as u32;
+            let h = hash_i64(k);
+            if let Some((_, _, tail)) = build_table.find_mut(h, |&(ek, _, _)| ek == k) {
+                next[*tail as usize] = row_id;
+                *tail = row_id;
+            } else {
+                build_table.insert_unique(h, (k, row_id, row_id), |&(ek, _, _)| hash_i64(ek));
+            }
+        }
+        let mut table: HashTable<(i64, u32)> = HashTable::with_capacity(build_table.len());
+        for (k, head, _) in build_table {
+            table.insert_unique(hash_i64(k), (k, head), |&(ek, _)| hash_i64(ek));
+        }
+        Ok(JoinHashIndex::SparseInt64 {
+            min_key,
+            max_key,
+            table,
+            next,
+        })
+    }
+
+    fn build_utf8_index(
+        data: &[u8],
+        offsets: &[u32],
+        reservation: &mut MemoryReservation,
+    ) -> StreamResult<JoinHashIndex> {
+        let n = offsets.len().saturating_sub(1);
+        let hasher = DefaultHashBuilder::default();
+        let mut arena: Vec<u8> = Vec::new();
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        let mut build_table: HashTable<(u32, u32, u32)> = HashTable::with_capacity(n);
+        let mut next = vec![NO_ROW; n];
+
+        for idx in 0..n {
+            let s = offsets[idx] as usize;
+            let e = offsets[idx + 1] as usize;
+            let slice = &data[s..e];
+            let h = hash_bytes(&hasher, slice);
+            let row_id = idx as u32;
+            if let Some((_, _, tail)) = build_table.find_mut(h, |&(span_idx, _, _)| {
+                let (as_, ae) = spans[span_idx as usize];
+                &arena[as_ as usize..ae as usize] == slice
+            }) {
+                next[*tail as usize] = row_id;
+                *tail = row_id;
+            } else {
+                let span_idx = spans.len() as u32;
+                let a_start = arena.len() as u32;
+                arena.extend_from_slice(slice);
+                let a_end = arena.len() as u32;
+                spans.push((a_start, a_end));
+                build_table.insert_unique(h, (span_idx, row_id, row_id), |&(si, _, _)| {
+                    let (as_, ae) = spans[si as usize];
+                    hash_bytes(&hasher, &arena[as_ as usize..ae as usize])
+                });
+            }
+        }
+        reservation.add(arena.len() + spans.len() * 8)?;
+        let mut table: HashTable<(u32, u32)> = HashTable::with_capacity(build_table.len());
+        for (span_idx, head, _) in build_table {
+            let (as_, ae) = spans[span_idx as usize];
+            let h = hash_bytes(&hasher, &arena[as_ as usize..ae as usize]);
+            table.insert_unique(h, (span_idx, head), |&(si, _)| {
+                let (s, e) = spans[si as usize];
+                hash_bytes(&hasher, &arena[s as usize..e as usize])
+            });
+        }
+        Ok(JoinHashIndex::SingleUtf8 {
+            arena,
+            spans,
+            table,
+            next,
+            hasher,
+        })
+    }
+
+    fn build_generic_single_col_index(
+        col: &BuildColumn,
+        num_rows: usize,
+        reservation: &mut MemoryReservation,
+    ) -> StreamResult<JoinHashIndex> {
+        let all_indices: Vec<u32> = (0..num_rows as u32).collect();
+        let typed = col.gather(&all_indices, UnmatchedFill::Missing);
+        let mut arena = Vec::new();
+        let mut spans = Vec::with_capacity(num_rows);
+        let mut buf = Vec::new();
+        for row in 0..num_rows {
+            buf.clear();
+            encode_column(&typed, row, &mut buf);
+            let s = arena.len() as u32;
+            arena.extend_from_slice(&buf);
+            let e = arena.len() as u32;
+            spans.push((s, e));
+        }
+        Self::build_generic_index(arena, &spans, reservation)
+    }
+
+    fn build_generic_index(
+        raw_arena: Vec<u8>,
+        raw_spans: &[(u32, u32)],
+        reservation: &mut MemoryReservation,
+    ) -> StreamResult<JoinHashIndex> {
+        let n = raw_spans.len();
+        let hasher = DefaultHashBuilder::default();
+        let mut arena: Vec<u8> = Vec::new();
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        let mut build_table: HashTable<(u32, u32, u32)> = HashTable::with_capacity(n);
+        let mut next = vec![NO_ROW; n];
+
+        for (idx, &(rs, re)) in raw_spans.iter().enumerate() {
+            let slice = &raw_arena[rs as usize..re as usize];
+            let h = hash_bytes(&hasher, slice);
+            let row_id = idx as u32;
+            if let Some((_, _, tail)) = build_table.find_mut(h, |&(span_idx, _, _)| {
+                let (as_, ae) = spans[span_idx as usize];
+                &arena[as_ as usize..ae as usize] == slice
+            }) {
+                next[*tail as usize] = row_id;
+                *tail = row_id;
+            } else {
+                let span_idx = spans.len() as u32;
+                let a_start = arena.len() as u32;
+                arena.extend_from_slice(slice);
+                let a_end = arena.len() as u32;
+                spans.push((a_start, a_end));
+                build_table.insert_unique(h, (span_idx, row_id, row_id), |&(si, _, _)| {
+                    let (as_, ae) = spans[si as usize];
+                    hash_bytes(&hasher, &arena[as_ as usize..ae as usize])
+                });
+            }
+        }
+        reservation.add(arena.len() + spans.len() * 8)?;
+        let mut table: HashTable<(u32, u32)> = HashTable::with_capacity(build_table.len());
+        for (span_idx, head, _) in build_table {
+            let (as_, ae) = spans[span_idx as usize];
+            let h = hash_bytes(&hasher, &arena[as_ as usize..ae as usize]);
+            table.insert_unique(h, (span_idx, head), |&(si, _)| {
+                let (s, e) = spans[si as usize];
+                hash_bytes(&hasher, &arena[s as usize..e as usize])
+            });
+        }
+        Ok(JoinHashIndex::Generic {
+            arena,
+            spans,
+            table,
+            next,
+            hasher,
+        })
+    }
+
+    pub(crate) fn output_plan(
+        &self,
+        left_schema: &BatchSchema,
+        left_scopes: &[ColumnScope],
+        join_type: LogicalJoinType,
+        projections: Option<&ScopedProjections>,
+    ) -> JoinOutputPlan {
+        let mut names = left_schema.names.clone();
+        let mut types = left_schema.types.clone();
+        let mut scopes = left_scopes.to_vec();
+        let mut right_specs = Vec::new();
+
+        for (c, rname) in self.names.iter().enumerate() {
+            let rtype = self.columns[c].column_type();
+            let rscope = self.scopes.get(c).cloned();
+            let left_bare_col = left_schema
+                .names
+                .iter()
+                .zip(left_scopes.iter())
+                .rposition(|(n, s)| s.allows_bare() && n == rname);
+
+            match join_type {
+                LogicalJoinType::Inner => {
+                    let scope = rscope.unwrap_or(ColumnScope::BareOnly);
+                    if let (
+                        ColumnScope::Both {
+                            alias,
+                            preserve_bare: true,
+                        },
+                        Some(lcol),
+                    ) = (&scope, left_bare_col)
+                    {
+                        // A qualified reference (`alias.col`) must keep `MISSING` when the right
+                        // cell is absent, never falling back to the left table's bare column.
+                        // Emit a dedicated `QualifiedOnly` slot without fallback, and a `BareOnly`
+                        // slot with left fallback only when bare `col` is referenced.
+                        let want_qual = projections.is_none_or(|p| p.is_qualified(alias, rname));
+                        let want_bare = projections.is_none_or(|p| p.is_bare(rname));
+                        if want_qual || !want_bare {
+                            names.push(rname.clone());
+                            types.push(rtype.clone());
+                            scopes.push(ColumnScope::QualifiedOnly { alias: alias.clone() });
+                            right_specs.push(RightOutputCol {
+                                right_col: c,
+                                unmatched: UnmatchedFill::Missing,
+                                left_bare_fallback: None,
+                                unmatched_null: false,
+                            });
+                        }
+                        if want_bare {
+                            names.push(rname.clone());
+                            types.push(ColumnType::Mixed);
+                            scopes.push(ColumnScope::BareOnly);
+                            right_specs.push(RightOutputCol {
+                                right_col: c,
+                                unmatched: UnmatchedFill::Missing,
+                                left_bare_fallback: Some(lcol),
+                                unmatched_null: false,
+                            });
+                        }
+                    } else {
+                        let fallback = if scope.allows_bare() { left_bare_col } else { None };
+                        names.push(rname.clone());
+                        types.push(if fallback.is_some() { ColumnType::Mixed } else { rtype });
+                        scopes.push(scope);
+                        right_specs.push(RightOutputCol {
+                            right_col: c,
+                            unmatched: UnmatchedFill::Missing,
+                            left_bare_fallback: fallback,
+                            unmatched_null: false,
+                        });
+                    }
+                }
+                LogicalJoinType::Left | LogicalJoinType::Right => {
+                    if !self.saw_any_row {
+                        // Empty right table: no bare override; qualified references resolve to MISSING.
+                        if let Some(ColumnScope::Both { alias, .. } | ColumnScope::QualifiedOnly { alias }) = rscope {
+                            names.push(rname.clone());
+                            types.push(ColumnType::Mixed);
+                            scopes.push(ColumnScope::QualifiedOnly { alias });
+                            right_specs.push(RightOutputCol {
+                                right_col: c,
+                                unmatched: UnmatchedFill::Missing,
+                                left_bare_fallback: None,
+                                unmatched_null: false,
+                            });
+                        }
+                        continue;
+                    }
+                    let (alias_opt, preserve_bare) = match &rscope {
+                        Some(ColumnScope::Both { alias, preserve_bare }) => (Some(alias.as_str()), *preserve_bare),
+                        Some(ColumnScope::QualifiedOnly { alias }) => (Some(alias.as_str()), false),
+                        Some(ColumnScope::BareOnly) | None => (None, true),
+                    };
+                    let want_qual =
+                        alias_opt.is_some_and(|alias| projections.is_none_or(|p| p.is_qualified(alias, rname)));
+                    let want_bare = preserve_bare && projections.is_none_or(|p| p.is_bare(rname));
+
+                    // Emit QualifiedOnly column when accessed as `alias.col` (unmatched -> MISSING).
+                    if want_qual || !want_bare {
+                        if let Some(alias) = alias_opt {
+                            names.push(rname.clone());
+                            types.push(rtype.clone());
+                            scopes.push(ColumnScope::QualifiedOnly {
+                                alias: alias.to_string(),
+                            });
+                            right_specs.push(RightOutputCol {
+                                right_col: c,
+                                unmatched: UnmatchedFill::Missing,
+                                left_bare_fallback: None,
+                                unmatched_null: false,
+                            });
+                        }
+                    }
+                    // Emit BareOnly column when accessed bare (unmatched -> NULL if in row 0, else left fallback).
+                    if want_bare {
+                        let unmatched_null = self.first_row_present[c];
+                        let unmatched = if unmatched_null {
+                            UnmatchedFill::Null
+                        } else {
+                            UnmatchedFill::Missing
+                        };
+                        names.push(rname.clone());
+                        types.push(if left_bare_col.is_some() {
+                            ColumnType::Mixed
+                        } else {
+                            rtype
+                        });
+                        scopes.push(ColumnScope::BareOnly);
+                        right_specs.push(RightOutputCol {
+                            right_col: c,
+                            unmatched,
+                            left_bare_fallback: left_bare_col,
+                            unmatched_null,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Residual evaluation schema: all candidates are matched rows, so every right column
+        // uses its natural matched scope (`Both`/`QualifiedOnly`).
+        let mut residual_names = left_schema.names.clone();
+        let mut residual_scopes = left_scopes.to_vec();
+        let mut residual_right_specs = Vec::with_capacity(self.names.len());
+        for (c, rname) in self.names.iter().enumerate() {
+            let scope = self.scopes.get(c).cloned().unwrap_or(ColumnScope::BareOnly);
+            let left_bare_col = if scope.allows_bare() {
+                left_schema
+                    .names
+                    .iter()
+                    .zip(left_scopes.iter())
+                    .rposition(|(n, s)| s.allows_bare() && n == rname)
+            } else {
+                None
+            };
+            if let (
+                ColumnScope::Both {
+                    alias,
+                    preserve_bare: true,
+                },
+                Some(lcol),
+            ) = (&scope, left_bare_col)
+            {
+                residual_names.push(rname.clone());
+                residual_scopes.push(ColumnScope::QualifiedOnly { alias: alias.clone() });
+                residual_right_specs.push(RightOutputCol {
+                    right_col: c,
+                    unmatched: UnmatchedFill::Missing,
+                    left_bare_fallback: None,
+                    unmatched_null: false,
+                });
+                residual_names.push(rname.clone());
+                residual_scopes.push(ColumnScope::BareOnly);
+                residual_right_specs.push(RightOutputCol {
+                    right_col: c,
+                    unmatched: UnmatchedFill::Missing,
+                    left_bare_fallback: Some(lcol),
+                    unmatched_null: false,
+                });
+            } else {
+                residual_names.push(rname.clone());
+                residual_scopes.push(scope);
+                residual_right_specs.push(RightOutputCol {
+                    right_col: c,
+                    unmatched: UnmatchedFill::Missing,
+                    left_bare_fallback: left_bare_col,
+                    unmatched_null: false,
+                });
+            }
+        }
+
+        JoinOutputPlan {
+            schema: BatchSchema { names, types },
+            scopes,
+            right_specs,
+            residual_names,
+            residual_scopes,
+            residual_right_specs,
+        }
+    }
+
+    #[inline]
+    fn probe_int64_head(&self, key: i64) -> u32 {
+        match &self.index {
+            JoinHashIndex::DenseInt64 { min_key, heads, .. } => {
+                if key >= *min_key {
+                    let delta = key.wrapping_sub(*min_key) as u64;
+                    if delta < heads.len() as u64 {
+                        heads[delta as usize]
+                    } else {
+                        NO_ROW
+                    }
+                } else {
+                    NO_ROW
+                }
+            }
+            JoinHashIndex::SparseInt64 {
+                min_key,
+                max_key,
+                table,
+                ..
+            } => {
+                if key < *min_key || key > *max_key {
+                    return NO_ROW;
+                }
+                table
+                    .find(hash_i64(key), |&(ek, _)| ek == key)
+                    .map_or(NO_ROW, |&(_, h)| h)
+            }
+            _ => NO_ROW,
+        }
+    }
+
+    #[inline]
+    fn probe_utf8_head(&self, bytes: &[u8]) -> u32 {
+        let JoinHashIndex::SingleUtf8 {
+            arena,
+            spans,
+            table,
+            hasher,
+            ..
+        } = &self.index
+        else {
+            return NO_ROW;
+        };
+        let h = hash_bytes(hasher, bytes);
+        table
+            .find(h, |&(si, _)| {
+                let (s, e) = spans[si as usize];
+                &arena[s as usize..e as usize] == bytes
+            })
+            .map_or(NO_ROW, |&(_, head)| head)
+    }
+
+    #[inline]
+    fn probe_generic_head(&self, encoded: &[u8]) -> u32 {
+        let JoinHashIndex::Generic {
+            arena,
+            spans,
+            table,
+            hasher,
+            ..
+        } = &self.index
+        else {
+            return NO_ROW;
+        };
+        let h = hash_bytes(hasher, encoded);
+        table
+            .find(h, |&(si, _)| {
+                let (s, e) = spans[si as usize];
+                &arena[s as usize..e as usize] == encoded
+            })
+            .map_or(NO_ROW, |&(_, head)| head)
+    }
+
+    /// The first stored row whose key equals the key of `row` in `batch` (`NO_ROW` when there
+    /// is none, or the row's key is `NULL`/`MISSING`); the rest follow in [`Self::chain_next`].
+    /// `key_fields` are the probing side's key paths, `resolved` their columns in `batch`.
+    /// Inlined into its two loops, the probe's and the tag operator's.
+    #[inline(always)]
+    pub(super) fn probe_head(
+        &self,
+        key_fields: &[PathExpr],
+        resolved: &[Option<(usize, usize)>],
+        key_buf: &mut Vec<u8>,
+        batch: &ColumnBatch,
+        row: usize,
+    ) -> u32 {
+        match &self.index {
+            JoinHashIndex::Empty | JoinHashIndex::ByProbeRow { .. } => NO_ROW,
+            JoinHashIndex::DenseInt64 { .. } | JoinHashIndex::SparseInt64 { .. } => {
+                let Some((col_idx, next_seg)) = resolved[0] else {
+                    return NO_ROW;
+                };
+                let key_opt = if next_seg >= key_fields[0].path_segments.len() {
+                    match &batch.columns[col_idx] {
+                        TypedColumn::Int64 { data, null, missing } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                Some(data[row])
+                            } else {
+                                None
+                            }
+                        }
+                        TypedColumn::Float64 { data, null, missing } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                crate::common::types::f64_to_exact_i64(data[row])
+                            } else {
+                                None
+                            }
+                        }
+                        TypedColumn::Mixed { data, null, missing } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                match data[row] {
+                                    Value::Int(v) => Some(v),
+                                    Value::Float(f) => crate::common::types::f64_to_exact_i64(f.into_inner()),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    match extract_path_value(batch, row, &key_fields[0], col_idx, next_seg) {
+                        Value::Int(v) => Some(v),
+                        Value::Float(f) => crate::common::types::f64_to_exact_i64(f.into_inner()),
+                        _ => None,
+                    }
+                };
+                key_opt.map_or(NO_ROW, |key| self.probe_int64_head(key))
+            }
+            JoinHashIndex::SingleUtf8 { .. } => {
+                let Some((col_idx, next_seg)) = resolved[0] else {
+                    return NO_ROW;
+                };
+                let owned_bytes: Option<Vec<u8>>;
+                let slice_opt: Option<&[u8]> = if next_seg >= key_fields[0].path_segments.len() {
+                    match &batch.columns[col_idx] {
+                        TypedColumn::Utf8 {
+                            data,
+                            offsets,
+                            null,
+                            missing,
+                        } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                Some(&data[offsets[row] as usize..offsets[row + 1] as usize])
+                            } else {
+                                None
+                            }
+                        }
+                        TypedColumn::DictUtf8 {
+                            dict_data,
+                            dict_offsets,
+                            codes,
+                            null,
+                            missing,
+                        } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                let code = codes[row] as usize;
+                                Some(&dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize])
+                            } else {
+                                None
+                            }
+                        }
+                        TypedColumn::Mixed { data, null, missing } => {
+                            if missing.is_set(row) && null.is_set(row) {
+                                match &data[row] {
+                                    Value::String(s) => Some(s.as_bytes()),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    owned_bytes = match extract_path_value(batch, row, &key_fields[0], col_idx, next_seg) {
+                        Value::String(s) => Some(s.as_bytes().to_vec()),
+                        _ => None,
+                    };
+                    owned_bytes.as_deref()
+                };
+                slice_opt.map_or(NO_ROW, |bytes| self.probe_utf8_head(bytes))
+            }
+            JoinHashIndex::Generic { .. } => {
+                key_buf.clear();
+                for (k_idx, key_path) in key_fields.iter().enumerate() {
+                    let Some((col_idx, next_seg)) = resolved[k_idx] else {
+                        return NO_ROW;
+                    };
+                    if next_seg >= key_path.path_segments.len() {
+                        if is_column_absent(&batch.columns[col_idx], row) {
+                            return NO_ROW;
+                        }
+                        encode_column(&batch.columns[col_idx], row, key_buf);
+                    } else {
+                        let v = extract_path_value(batch, row, key_path, col_idx, next_seg);
+                        if matches!(v, Value::Null | Value::Missing) {
+                            return NO_ROW;
+                        }
+                        let tmp = TypedColumn::Mixed {
+                            data: vec![v],
+                            null: Bitmap::all_set(1),
+                            missing: Bitmap::all_set(1),
+                        };
+                        encode_column(&tmp, 0, key_buf);
+                    }
+                }
+                self.probe_generic_head(key_buf)
+            }
+        }
+    }
+}

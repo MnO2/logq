@@ -5,7 +5,7 @@ import Logq.Aggregate
 # Hash join and morsel-parallel probing
 
 A Lean 4 model of `BatchHashJoinOperator` and `HashJoinProbeOp`
-(`src/execution/batch_hash_join.rs`, `src/execution/pipeline/`), together with
+(`src/execution/batch_hash_join/`, `src/execution/pipeline/`), together with
 the reference nested-loop join semantics (`HashJoinStream`, `src/execution/stream.rs`).
 
 ## Model
@@ -529,7 +529,7 @@ end HashJoin
 /-! ## Building on the left input
 
 `HashJoinTable::build_bucketed`, `JoinKeyTagOperator`, `TableReplayStream` and
-`BucketJoinSource` (`src/execution/batch_hash_join.rs`), planned by
+`BucketJoinSource` (`src/execution/batch_hash_join/`), planned by
 `src/execution/join_build.rs`.
 
 When the left input is the smaller one, the hash table is built on it instead. The right input

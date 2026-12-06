@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Structural cleanup: the legacy parallel scan removed, `execution/types.rs` split (2026-12-05)
+## Unreleased — Structural cleanup: the legacy parallel scan removed, `types.rs` and `batch_hash_join.rs` split (2026-12-05)
 
 No query changes its answer, its errors or the pipeline it runs on.
 
@@ -13,6 +13,10 @@ No query changes its answer, its errors or the pipeline it runs on.
 
 - `json_gzip.rs` is mounted as `execution::json_gzip` instead of `parallel::gzip_probe`, and `TopNPruneSpec` moved to `batch_groupby.rs`, beside the merge that applies it.
 - **`src/execution/types.rs` (6,936 lines) is the module directory `src/execution/types/`**, split along the concerns it mixed: `error.rs`; `expression.rs` (`Expression`, `Relation`, `Formula`, `CAST`, `LIKE`); `node.rs` (`Node` and the options of stream construction); `pipeline_choice.rs` (batch support, the `SELECT *` plan, the fixed-format reader below each node); `batch_paths.rs` (scan-time `COUNT(*)`, the morsel pipeline's parallel aggregation, Top-N and DISTINCT, time buckets); `batch_build.rs` (the general batch builder); `row_build.rs` (entry points and the row pipeline); `aggregate.rs`; `accumulator.rs`; and the two test modules. The code moved verbatim — apart from imports and module scaffolding, the only changed lines widen 13 private helpers to `pub(super)` and spell two relative paths in full — and every item keeps its path `crate::execution::types::…`. The largest production file of the module is now `accumulator.rs` (943 lines), and each file imports what it uses. The citations in `lean/`, `tests/lean_differential.rs` and `docs/` name the new files.
+- **`src/execution/batch_hash_join.rs` (3,402 lines) is the module directory `src/execution/batch_hash_join/`**: `mod.rs` (the constants and key helpers), `build_column.rs` (the columnar storage of a build-side table and its gather into output columns), `table.rs` (`HashJoinTable` and its key index), `probe.rs` (`BatchHashJoinOperator`), `left_build.rs` (the join built on its left input: `JoinKeyTagOperator`, `TableReplayStream`, `BucketJoinSource`) and `build_side_tests.rs`. Moved verbatim; the only changed lines widen items a sibling file uses to `pub(super)`.
+- **The key encoding shared by GROUP BY, DISTINCT, the hash join and the set operations moved from `batch_groupby.rs` to `src/execution/group_key.rs`**, so `batch_distinct.rs`, `batch_hash_join/` and `batch_setop.rs` no longer import it from the GROUP BY operator. Moved verbatim apart from visibility.
+- **`TypedColumn::masks()`** returns a column's `null` and `missing` bitmaps; it replaces four copies of the same seven-arm `match` (`TypedColumn::validity_bitmap`, `TypedColumn::all_present`, `batch_groupby::masks`, `batch_predicate::get_null_missing_bitmaps`).
+- The module comments of `batch_distinct.rs` and `batch_setop.rs` said that 1 and 1.0 are different keys. They are one key for DISTINCT, GROUP BY and the set operations, at every thread count, as `CLAUDE.md` requires (`Int64(n) == Float64(n as f64)`) and as `tests/distinct_execution.rs` and `tests/setop_execution.rs` already check; the comments now say so.
 
 ### Verification
 

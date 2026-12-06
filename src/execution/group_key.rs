@@ -1,0 +1,266 @@
+//! The key encoding of GROUP BY, DISTINCT, the hash join and the set operations.
+//!
+//! Two cells or values get the same encoding exactly when they are equal as `Value`s, as the
+//! row pipeline compares them: NULL and MISSING stay apart, an integral float and the equal
+//! integer share a key, -0.0 equals 0.0, every NaN is one value, and a string's key is its
+//! (lossy) UTF-8 text. A key of exact kinds (`value_is_exact`) can be decoded and compared
+//! without materializing it (`decode_value`, `compare_encoded_value`).
+
+use crate::common::types::Value;
+use crate::execution::batch::{BatchToRowAdapter, TypedColumn};
+use crate::execution::prefix_sort::compare_values;
+use ordered_float::OrderedFloat;
+
+fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Canonical numeric key encoding for Float64: any float mathematically equal to an
+/// Int64 (including `-0.0` and `0.0`) encodes identically to that Int64 under tag `0`;
+/// all other floats encode under tag `1` with canonical NaN bits.
+#[inline]
+fn encode_float(value: f64, out: &mut Vec<u8>) {
+    if let Some(exact_int) = crate::common::types::f64_to_exact_i64(value) {
+        out.push(0);
+        out.extend_from_slice(&exact_int.to_le_bytes());
+    } else {
+        out.push(1);
+        out.extend_from_slice(&crate::common::types::canonical_f64_bits(value).to_le_bytes());
+    }
+}
+
+fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(3);
+    if bytes.is_ascii() {
+        encode_bytes(bytes, out);
+    } else {
+        encode_bytes(String::from_utf8_lossy(bytes).as_bytes(), out);
+    }
+}
+
+/// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings exactly when the
+/// extracted `Value`s are equal. Inlined into both per-row loops, as it was into GROUP BY's alone.
+#[inline]
+pub(crate) fn encode_column(column: &TypedColumn, row: usize, out: &mut Vec<u8>) {
+    let (null, missing) = column.masks();
+    if !missing.is_set(row) {
+        out.push(8);
+        return;
+    }
+    if !null.is_set(row) {
+        out.push(4);
+        return;
+    }
+    match column {
+        TypedColumn::Int64 { data, .. } => {
+            out.push(0);
+            out.extend_from_slice(&data[row].to_le_bytes());
+        }
+        TypedColumn::Float64 { data, .. } => encode_float(data[row], out),
+        TypedColumn::Boolean { data, .. } => {
+            out.push(2);
+            out.push(data.is_set(row) as u8);
+        }
+        TypedColumn::Utf8 { data, offsets, .. } => {
+            encode_string(&data[offsets[row] as usize..offsets[row + 1] as usize], out)
+        }
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            ..
+        } => {
+            let code = codes[row] as usize;
+            encode_string(
+                &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize],
+                out,
+            );
+        }
+        TypedColumn::Mixed { data, .. } => encode_value(&data[row], out),
+        TypedColumn::DateTime { .. } => encode_value(&BatchToRowAdapter::extract_value(column, row), out),
+    }
+}
+
+pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Int(value) => {
+            out.push(0);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Value::Float(value) => encode_float(value.0, out),
+        Value::Boolean(value) => {
+            out.push(2);
+            out.push(*value as u8);
+        }
+        Value::String(value) => encode_string(value.as_bytes(), out),
+        Value::Null => out.push(4),
+        Value::DateTime(value) => {
+            out.push(5);
+            out.extend_from_slice(&value.timestamp().to_le_bytes());
+            out.extend_from_slice(&value.timestamp_subsec_nanos().to_le_bytes());
+        }
+        Value::HttpRequest(value) => {
+            out.push(6);
+            encode_bytes(value.http_method.as_bytes(), out);
+            encode_bytes(value.url_raw.as_bytes(), out);
+            encode_bytes(value.http_version.as_bytes(), out);
+        }
+        Value::Host(value) => {
+            out.push(7);
+            encode_bytes(value.hostname.as_bytes(), out);
+            out.extend_from_slice(&value.port.to_le_bytes());
+        }
+        Value::Missing => out.push(8),
+        // LinkedHashMap equality includes insertion order, as does this key.
+        Value::Object(values) => {
+            out.push(9);
+            out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for (name, value) in values.iter() {
+                encode_bytes(name.as_bytes(), out);
+                encode_value(value, out);
+            }
+        }
+        Value::Array(values) => {
+            out.push(10);
+            out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                encode_value(value, out);
+            }
+        }
+    }
+}
+
+pub(crate) fn cell_is_exact(column: &TypedColumn, row: usize) -> bool {
+    let (null, missing) = column.masks();
+    if !missing.is_set(row) || !null.is_set(row) {
+        return true;
+    }
+    match column {
+        TypedColumn::Float64 { data, .. } => float_is_exact(data[row]),
+        TypedColumn::Mixed { data, .. } => value_is_exact(&data[row]),
+        // A string column's key holds the same lossy UTF-8 conversion that its values show,
+        // and a date-time column holds UTC instants.
+        _ => true,
+    }
+}
+
+pub(crate) fn value_is_exact(value: &Value) -> bool {
+    match value {
+        Value::Int(_) | Value::Boolean(_) | Value::String(_) | Value::Null | Value::Missing => true,
+        Value::Float(value) => float_is_exact(value.0),
+        Value::DateTime(value) => {
+            value.offset().local_minus_utc() == 0
+                && chrono::DateTime::from_timestamp(value.timestamp(), value.timestamp_subsec_nanos()).is_some()
+        }
+        Value::HttpRequest(_) | Value::Host(_) | Value::Object(_) | Value::Array(_) => false,
+    }
+}
+
+/// Returns `true` iff `decode_value` reproduces this exact `Value::Float` (same variant
+/// and exact bit pattern). Integral floats in the Int64 range encode under tag `0` (so
+/// they share a key with Int64) and must record `exact_keys` to preserve the `Float`
+/// first-occurrence representative; non-canonical NaNs also record `exact_keys`.
+fn float_is_exact(value: f64) -> bool {
+    crate::common::types::f64_to_exact_i64(value).is_none()
+        && crate::common::types::canonical_f64_bits(value) == value.to_bits()
+}
+
+/// Decode the next value of an encoded key, if it is of a kind whose exact values the
+/// encoding keeps whole (`value_is_exact`): an integer, float, boolean, string, NULL,
+/// MISSING, or a UTC date-time.
+pub(crate) fn decode_value(bytes: &mut &[u8]) -> Option<Value> {
+    let (&tag, rest) = bytes.split_first()?;
+    *bytes = rest;
+    Some(match tag {
+        0 => Value::Int(i64::from_le_bytes(take(bytes)?)),
+        1 => Value::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(take(bytes)?)))),
+        2 => Value::Boolean(take::<1>(bytes)?[0] != 0),
+        3 => {
+            let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+            let (text, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            Value::String(std::str::from_utf8(text).ok()?.into())
+        }
+        4 => Value::Null,
+        5 => {
+            let seconds = i64::from_le_bytes(take(bytes)?);
+            let nanos = u32::from_le_bytes(take(bytes)?);
+            Value::DateTime(chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset())
+        }
+        8 => Value::Missing,
+        _ => return None,
+    })
+}
+
+/// Skip one exact-encoded value inside a `PartialAggregateState` key buffer.
+#[inline]
+pub(crate) fn skip_encoded_value(bytes: &mut &[u8]) -> Option<()> {
+    let (&tag, rest) = bytes.split_first()?;
+    *bytes = rest;
+    match tag {
+        0 | 1 => {
+            take::<8>(bytes)?;
+            Some(())
+        }
+        2 => {
+            take::<1>(bytes)?;
+            Some(())
+        }
+        3 => {
+            let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+            let (_, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            Some(())
+        }
+        4 | 8 => Some(()),
+        5 => {
+            take::<12>(bytes)?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Compare one exact-encoded value directly against `other` with zero heap allocations.
+/// Produces the exact ordering of `compare_values(&decode_value(..), other)`.
+#[inline]
+pub(crate) fn compare_encoded_value(bytes: &mut &[u8], other: &Value) -> Option<std::cmp::Ordering> {
+    let (&tag, rest) = bytes.split_first()?;
+    *bytes = rest;
+    Some(match tag {
+        0 => compare_values(&Value::Int(i64::from_le_bytes(take(bytes)?)), other),
+        1 => compare_values(
+            &Value::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(take(bytes)?)))),
+            other,
+        ),
+        2 => compare_values(&Value::Boolean(take::<1>(bytes)?[0] != 0), other),
+        3 => {
+            let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
+            let (text, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            let s = std::str::from_utf8(text).ok()?;
+            match other {
+                Value::String(os) => s.cmp(os.as_str()),
+                Value::Null | Value::Missing => std::cmp::Ordering::Less,
+                // Empty `CompactString` does not allocate; `compare_values` only inspects its type rank.
+                _ => compare_values(&Value::String(compact_str::CompactString::const_new("")), other),
+            }
+        }
+        4 => compare_values(&Value::Null, other),
+        5 => {
+            let seconds = i64::from_le_bytes(take(bytes)?);
+            let nanos = u32::from_le_bytes(take(bytes)?);
+            let dt = chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset();
+            compare_values(&Value::DateTime(dt), other)
+        }
+        8 => compare_values(&Value::Missing, other),
+        _ => return None,
+    })
+}
+
+fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = bytes.split_first_chunk::<N>()?;
+    *bytes = rest;
+    Some(*head)
+}

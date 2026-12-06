@@ -107,17 +107,24 @@ impl TypedColumn {
         }
     }
 
+    /// The column's `null` and `missing` bitmaps: a row is MISSING where its `missing` bit is
+    /// unset, and NULL where only its `null` bit is.
+    #[inline]
+    pub(crate) fn masks(&self) -> (&crate::simd::bitmap::Bitmap, &crate::simd::bitmap::Bitmap) {
+        match self {
+            TypedColumn::Int64 { null, missing, .. }
+            | TypedColumn::Float64 { null, missing, .. }
+            | TypedColumn::Boolean { null, missing, .. }
+            | TypedColumn::Utf8 { null, missing, .. }
+            | TypedColumn::DictUtf8 { null, missing, .. }
+            | TypedColumn::DateTime { null, missing, .. }
+            | TypedColumn::Mixed { null, missing, .. } => (null, missing),
+        }
+    }
+
     /// Returns a bitmap where bit i is set iff row i is present (non-null and non-missing).
     pub fn validity_bitmap(&self, _len: usize) -> crate::simd::bitmap::Bitmap {
-        let (null, missing) = match self {
-            TypedColumn::Int64 { null, missing, .. } => (null, missing),
-            TypedColumn::Float64 { null, missing, .. } => (null, missing),
-            TypedColumn::Boolean { null, missing, .. } => (null, missing),
-            TypedColumn::Utf8 { null, missing, .. } => (null, missing),
-            TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
-            TypedColumn::DateTime { null, missing, .. } => (null, missing),
-            TypedColumn::Mixed { null, missing, .. } => (null, missing),
-        };
+        let (null, missing) = self.masks();
         null.and(missing)
     }
 
@@ -125,15 +132,7 @@ impl TypedColumn {
     /// When true, predicate evaluation can skip null/missing bitmap checks.
     #[inline]
     pub fn all_present(&self, len: usize) -> bool {
-        let (null, missing) = match self {
-            TypedColumn::Int64 { null, missing, .. } => (null, missing),
-            TypedColumn::Float64 { null, missing, .. } => (null, missing),
-            TypedColumn::Boolean { null, missing, .. } => (null, missing),
-            TypedColumn::Utf8 { null, missing, .. } => (null, missing),
-            TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
-            TypedColumn::DateTime { null, missing, .. } => (null, missing),
-            TypedColumn::Mixed { null, missing, .. } => (null, missing),
-        };
+        let (null, missing) = self.masks();
         null.count_ones() == len && missing.count_ones() == len
     }
 
