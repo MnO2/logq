@@ -409,6 +409,17 @@ theorem map_fst_eq_stableSort {cmp : α → α → Ordering} (hc : Lawful cmp) {
   have hb' : b ∈ xs.zipIdx := (stableSort_perm _ _).mem_iff.mp hb
   exact zipIdx_ext ha' hb' (rankedCmp_eq_ordinal hab)
 
+/-- **Selection under `compare_ranked`** (`select_discrete_percentile`): the element at position
+`k` of any permutation of the indexed input that is sorted by `compare_ranked` — the element
+`select_nth_unstable_by` places at `k` — is the stable sort's element at `k`. So selecting
+`PERCENTILE_DISC`'s rank under (value, input position) returns what sorting returned, in
+linear rather than `n log n` time. -/
+theorem stableSort_get_eq_ranked {cmp : α → α → Ordering} (hc : Lawful cmp) {xs : List α}
+    {ys : List (α × Nat)} (hp : ys.Perm xs.zipIdx)
+    (hs : ys.Pairwise (fun a b => rankedCmp cmp a b ≠ .gt)) (k : Nat) :
+    (ys[k]?).map Prod.fst = (stableSort cmp xs)[k]? := by
+  rw [← map_fst_eq_stableSort hc hp hs, List.getElem?_map]
+
 end StableSort
 
 /-! ## Bounded top-N (`BoundedTopN`)

@@ -651,3 +651,49 @@ fn test_fold_constant_comparison() {
     );
     assert_eq!(f.fold_constants(), Formula::Constant(false));
 }
+
+/// `select_discrete_percentile` returns the element the stable sort puts at the percentile's
+/// rank, for both directions, every rank, and ties between equal numbers of different spellings
+/// (`1`, `1.0`), whose input order the stable sort keeps.
+#[test]
+fn percentile_selection_returns_the_stable_sort_element() {
+    let pool = [
+        Value::Int(1),
+        Value::Float(OrderedFloat(1.0)),
+        Value::Int(-3),
+        Value::Float(OrderedFloat(-0.0)),
+        Value::Int(0),
+        Value::Float(OrderedFloat(2.5)),
+        Value::String("b".into()),
+        Value::String("a".into()),
+        Value::Float(OrderedFloat(f64::NAN)),
+        Value::Boolean(true),
+    ];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for round in 0..400 {
+        let len = 1 + next(40);
+        let values: Vec<Value> = (0..len).map(|_| pool[next(pool.len())].clone()).collect();
+        for ordering in [
+            crate::execution::types::Ordering::Asc,
+            crate::execution::types::Ordering::Desc,
+        ] {
+            let mut sorted = values.clone();
+            sorted.sort_by(|a, b| value_cmp(a, b, &ordering));
+            for percentile in [0.0, 0.07, 0.25, 0.5, 0.9, 0.95, 1.0] {
+                let rank = crate::execution::types::aggregate::discrete_percentile_index(len, percentile);
+                let selected = select_discrete_percentile(&values, percentile, &ordering);
+                assert_eq!(
+                    format!("{selected:?}"),
+                    format!("{:?}", sorted[rank]),
+                    "round {round}, {ordering:?}, p {percentile}: {values:?}"
+                );
+            }
+        }
+    }
+}

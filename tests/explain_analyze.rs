@@ -106,3 +106,57 @@ fn plain_explain_predicts_batch_for_scalar_subqueries() {
     assert!(stdout.contains("Execution pipeline: batch"), "{stdout}");
 }
 
+/// `COUNT(DISTINCT x)` runs as a parallel grouping on `(keys, x)` with no aggregate, counted
+/// per group above it, instead of one distinct-value set per group merged on one thread.
+#[test]
+fn analyze_shows_count_distinct_as_two_groupings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = large_jsonl(dir.path());
+    let spec = format!("jsonl={}", path.display());
+
+    let output = explain_analyze(&[("it", &spec)], "select count(distinct s) as n from it", 4, None);
+    assert!(output.contains("batch BatchGroupByOperator"), "{output}");
+    assert!(
+        output.contains(
+            "MorselAggregateStream [source FileJson, 4 workers, stages [SimpleProject], 1 keys, aggregates []"
+        ),
+        "{output}"
+    );
+    assert!(output.contains("Rows: 1"), "{output}");
+
+    let output = explain_analyze(
+        &[("it", &spec)],
+        "select k, count(distinct s) as n from it group by k",
+        4,
+        None,
+    );
+    assert!(output.contains("2 keys, aggregates []"), "{output}");
+    assert!(output.contains("Rows: 7"), "{output}");
+}
+
+/// `PERCENTILE_DISC` aggregates in the parallel workers (its states concatenate in task order,
+/// the sequential value list) and answers exactly as on one thread.
+#[test]
+fn analyze_shows_percentile_disc_aggregating_in_parallel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = large_jsonl(dir.path());
+    let spec = format!("jsonl={}", path.display());
+    for sql in [
+        "select percentile_disc(0.9) within group (order by k desc) as p from it",
+        "select s, percentile_disc(0.5) within group (order by k) as p from it group by s",
+    ] {
+        let parallel = explain_analyze(&[("it", &spec)], sql, 4, None);
+        assert!(parallel.contains("MorselAggregateStream"), "{parallel}");
+        assert!(parallel.contains("PercentileDisc"), "{parallel}");
+        let answers = |threads: usize| {
+            let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "csv", "--threads", &threads.to_string()])
+                .args(["--table", &format!("it:{spec}"), sql])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        assert_eq!(answers(4), answers(1), "{sql}");
+    }
+}

@@ -2665,3 +2665,42 @@ fn stdin_read_more_than_once_is_rejected() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), r#"[{"v":3}]"#);
 }
+
+/// `countDistinct_eq_count_of_dedup`: `COUNT(DISTINCT x)` is planned as `GROUP BY keys, x`
+/// with no aggregate, then `COUNT(x)` per group. NULL and MISSING are kept by the first grouping
+/// and skipped by the count, so a group whose values are all absent counts 0 rather than
+/// disappearing; `1` and `1.0` are one value; groups keep the order of their first row; and
+/// without GROUP BY an empty input still yields one row of 0.
+#[test]
+fn count_distinct_keeps_all_absent_groups_and_first_occurrence_order() {
+    let input = concat!(
+        "{\"g\":\"b\",\"x\":1}\n",
+        "{\"g\":\"a\",\"x\":null}\n",
+        "{\"g\":\"b\",\"x\":1.0}\n",
+        "{\"g\":\"c\",\"x\":\"s\"}\n",
+        "{\"g\":\"a\"}\n",
+        "{\"g\":\"b\",\"x\":2}\n",
+        "{\"g\":\"c\",\"x\":\"s\"}\n",
+        "{\"g\":\"c\",\"x\":\"t\"}\n",
+    );
+    assert_all(
+        input,
+        "select g, count(distinct x) as n from it group by g",
+        r#"[{"g":"b","n":2},{"g":"a","n":0},{"g":"c","n":2}]"#,
+    );
+    assert_all(
+        input,
+        "select count(distinct x) as n, count(distinct x) as m from it",
+        r#"[{"n":4,"m":4}]"#,
+    );
+    assert_all(
+        input,
+        "select count(distinct x) as n from it where g = 'z'",
+        r#"[{"n":0}]"#,
+    );
+    assert_all(
+        input,
+        "select g, count(distinct x) as n from it group by g having count(distinct x) > 0 order by n desc, g",
+        r#"[{"g":"b","n":2},{"g":"c","n":2}]"#,
+    );
+}

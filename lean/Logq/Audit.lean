@@ -108,6 +108,12 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
 assert_standard_axioms Logq.scalarValue_no_row Logq.scalarValue_two_rows Logq.scalarValue_columns
   Logq.bindScalar_eq_perRow
 
+-- `COUNT(DISTINCT x)` planned as two groupings (`rewrite_count_distinct`).
+assert_standard_axioms Logq.countDistinct_eq_count_of_dedup
+
+-- `PERCENTILE_DISC` by selection under (value, input position).
+assert_standard_axioms Sort.stableSort_get_eq_ranked
+
 -- Set operations: UNION, INTERSECT, EXCEPT (batch streaming, multiplicities, partitioned hash spill, and LIMIT pushdown).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count

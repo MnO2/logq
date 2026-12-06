@@ -1364,9 +1364,7 @@ impl AccumulatorState {
                 if values.is_empty() {
                     return Ok(Value::Null);
                 }
-                values.sort_by(|a, b| value_cmp(a, b, ordering));
-                let idx = discrete_percentile_index(values.len(), percentile.into_inner());
-                Ok(values[idx].clone())
+                Ok(select_discrete_percentile(values, percentile.into_inner(), ordering))
             }
             AccumulatorState::ApproxPercentile(state) => {
                 let ApproxPercentileState {
@@ -1728,6 +1726,20 @@ pub(crate) fn value_less_than(a: &Value, b: &Value) -> bool {
         (Value::Boolean(b1), Value::Boolean(b2)) => !b1 & b2,
         _ => false,
     }
+}
+
+/// The value at the discrete percentile's rank of `values` stably sorted by `ordering`, found
+/// by selection in linear time instead of a sort. Selecting under (value, input position), a
+/// strict total order, returns the very element the stable sort puts at that rank
+/// (`Sort.stableSort_eq_map_ranked`, `Sort.stableSort_get_eq_ranked`), so of several equal
+/// numbers (`1`, `1.0`) the one the sort would return. `values` must not be empty.
+pub(crate) fn select_discrete_percentile(values: &[Value], percentile: f64, ordering: &Ordering) -> Value {
+    let rank = discrete_percentile_index(values.len(), percentile);
+    let mut positions: Vec<usize> = (0..values.len()).collect();
+    let (_, &mut position, _) = positions.select_nth_unstable_by(rank, |&a, &b| {
+        value_cmp(&values[a], &values[b], ordering).then(a.cmp(&b))
+    });
+    values[position].clone()
 }
 
 /// Compare two Values with a given ordering direction.

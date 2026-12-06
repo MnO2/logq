@@ -408,6 +408,17 @@ scan operator:
   worker operator chain directly into worker-local `PartialAggregateState`s, and
   merges states in exact morsel order.
 
+`COUNT(DISTINCT x)` is planned as two groupings when every aggregate of a GROUP BY is
+`COUNT(DISTINCT x)` of one plain column that is not a key (`rewrite_count_distinct` in
+`logical/optimizer.rs`): `GROUP BY keys, x` with no aggregate, then `COUNT(x)` per `keys`.
+The first grouping keeps one row per distinct `(keys, x)`, NULL and MISSING `x` included, and
+takes the parallel path with its partitioned merge; `COUNT(x)` skips the absent rows, so a
+group whose `x` are all absent still counts 0 (`countDistinct_eq_count_of_dedup`).
+`PERCENTILE_DISC` aggregates in the workers too: a state holds its chunk's values in input
+order, and the states concatenate in task order into the sequential list. The rank is then
+selected in linear time under (value, input position), which returns the element the stable
+sort put there (`stableSort_get_eq_ranked`).
+
 Eligible COUNT/SUM/AVG/MIN/MAX/FIRST/LAST plans accumulate groups locally in workers and merge
 partial states in task order (integer-only `SUM` uses checked 2-limb `i128` accumulation with checked `Int64` finalization; `MIN`/`MAX` use family-partitioned `ExtremumState`). A state keeps its groups flat, in first-occurrence
 order: one byte arena of canonical key encodings, the accumulators with a fixed

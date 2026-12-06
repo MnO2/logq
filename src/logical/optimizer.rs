@@ -436,6 +436,85 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
     }
 }
 
+/// `COUNT(DISTINCT x)` as two groupings: `GROUP BY keys, x` with no aggregate, then `COUNT(x)`
+/// per `keys` (`countDistinct_eq_count_of_dedup` in `lean/Logq/Aggregate.lean`). The first
+/// grouping keeps one row per distinct `(keys, x)`, NULL and MISSING `x` included, and takes the
+/// parallel aggregation path with its partitioned merge, where a distinct-value set per group
+/// was merged on one thread. `COUNT(x)` skips the absent rows, so a group whose `x` are all
+/// absent still counts 0, and an ungrouped count over no rows is still one row of 0. Groups keep
+/// the order of their first row, since a group's first `(keys, x)` row is its first row.
+/// Applies when every aggregate is `COUNT(DISTINCT x)` of the same plain column `x`, `x` is not
+/// a key, and every key is a plain column.
+pub(crate) fn rewrite_count_distinct(node: Node) -> Node {
+    let recurse = |child: Box<Node>| Box::new(rewrite_count_distinct(*child));
+    match node {
+        Node::GroupBy(keys, aggregates, child) => {
+            let child = recurse(child);
+            let Some(column) = count_distinct_column(&keys, &aggregates) else {
+                return Node::GroupBy(keys, aggregates, child);
+            };
+            let mut pair_keys = keys.clone();
+            pair_keys.push(column);
+            let counts = aggregates
+                .into_iter()
+                .map(|named| match named.aggregate {
+                    Aggregate::CountDistinct(argument) => {
+                        NamedAggregate::new(Aggregate::Count(argument), named.name_opt)
+                    }
+                    other => NamedAggregate::new(other, named.name_opt),
+                })
+                .collect();
+            Node::GroupBy(keys, counts, Box::new(Node::GroupBy(pair_keys, Vec::new(), child)))
+        }
+        Node::Filter(f, child) => Node::Filter(f, recurse(child)),
+        Node::Map(named, child) => Node::Map(named, recurse(child)),
+        Node::Limit(n, child) => Node::Limit(n, recurse(child)),
+        Node::Offset(n, child) => Node::Offset(n, recurse(child)),
+        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, recurse(child)),
+        Node::Distinct(child) => Node::Distinct(recurse(child)),
+        Node::CrossJoin(l, r) => Node::CrossJoin(recurse(l), recurse(r)),
+        Node::LeftJoin(l, r, cond) => Node::LeftJoin(recurse(l), recurse(r), cond),
+        Node::HashJoin {
+            left,
+            right,
+            equi_keys,
+            residual,
+            join_type,
+        } => Node::HashJoin {
+            left: recurse(left),
+            right: recurse(right),
+            equi_keys,
+            residual,
+            join_type,
+        },
+        Node::Union(l, r) => Node::Union(recurse(l), recurse(r)),
+        Node::Intersect(l, r, all) => Node::Intersect(recurse(l), recurse(r), all),
+        Node::Except(l, r, all) => Node::Except(recurse(l), recurse(r), all),
+        Node::Alias(alias, preserve_bare, child) => Node::Alias(alias, preserve_bare, recurse(child)),
+        leaf @ Node::DataSource(..) => leaf,
+    }
+}
+
+/// The column `x` when every aggregate is `COUNT(DISTINCT x)` of one plain column that is not
+/// a key and every key is a plain column (`rewrite_count_distinct`).
+fn count_distinct_column(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> Option<PathExpr> {
+    let plain = |path: &PathExpr| matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
+    if aggregates.is_empty() || !keys.iter().all(plain) {
+        return None;
+    }
+    let mut column: Option<&PathExpr> = None;
+    for named in aggregates {
+        let Aggregate::CountDistinct(Named::Expression(Expression::Variable(path), _)) = &named.aggregate else {
+            return None;
+        };
+        if !plain(path) || keys.contains(path) || column.is_some_and(|seen| seen != path) {
+            return None;
+        }
+        column = Some(path);
+    }
+    column.cloned()
+}
+
 /// Strip redundant inner `Map([Named::Star], child)` nodes that sit beneath an outer
 /// projection or filter (common with `WITH c AS (SELECT * FROM t WHERE ...) SELECT col FROM c`).
 /// Top-level `Map([Named::Star], child)` is preserved for star-scan dispatch.
@@ -937,7 +1016,8 @@ pub(crate) fn optimize_plan(node: Node) -> Node {
     let node = push_limit_into_union_all(node);
     let node = push_having_below_groupby(node);
     let node = push_filters_below_joins(node);
-    dedup_groupby_map_projections(node)
+    let node = dedup_groupby_map_projections(node);
+    rewrite_count_distinct(node)
 }
 
 #[cfg(test)]

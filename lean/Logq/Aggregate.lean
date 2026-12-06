@@ -512,6 +512,61 @@ theorem insertDistinctVal_mergeDistinctVals (a b : List (GKey × Value)) (kv : G
     rw [hstep]
     simp only [mergeDistinctVals, List.foldl_append, List.foldl_cons, List.foldl_nil]
 
+/-! ## `COUNT(DISTINCT x)` as two groupings -/
+
+/-- Whether a canonical key is that of NULL or MISSING. -/
+def Value.GKey.isAbsent : GKey → Bool
+  | .null | .missing => true
+  | _ => false
+
+theorem Value.GKey.isAbsent_gkey (v : Value) : (gkey v).isAbsent = v.isAbsent := by
+  cases v <;> rfl
+
+/-- The keys `COUNT(DISTINCT x)` keeps (`Acc.step`): the first occurrence of every present key. -/
+def distinctPresentKeys (vs : List Value) : List GKey :=
+  vs.foldl (fun seen v => if v.isAbsent then seen else insertDistinctKey seen (gkey v)) []
+
+private theorem filter_insertDistinctKey (p : GKey → Bool) (s : List GKey) (k : GKey) :
+    (insertDistinctKey s k).filter p = if p k then insertDistinctKey (s.filter p) k else s.filter p := by
+  unfold insertDistinctKey
+  by_cases hk : p k = true
+  · by_cases hs : k ∈ s
+    · have hf : k ∈ s.filter p := List.mem_filter.mpr ⟨hs, hk⟩
+      simp [hk, hs, hf]
+    · have hf : k ∉ s.filter p := fun h => hs (List.mem_filter.mp h).1
+      simp [hk, hs, hf, List.filter_append]
+  · by_cases hs : k ∈ s <;> simp [hk, hs, List.filter_append]
+
+private theorem filter_foldl_insertDistinctKey (p : GKey → Bool) (ks s : List GKey) :
+    (ks.foldl insertDistinctKey s).filter p =
+      ks.foldl (fun t k => if p k then insertDistinctKey t k else t) (s.filter p) := by
+  induction ks generalizing s with
+  | nil => rfl
+  | cons k ks ih =>
+    simp only [List.foldl_cons]
+    rw [ih, filter_insertDistinctKey]
+
+/-- `COUNT(DISTINCT x)` over a group's values counts the present keys among the first
+occurrences of all its keys, NULL and MISSING included. This is the two-grouping plan the
+optimizer uses (`rewrite_count_distinct`): `GROUP BY keys, x` with no aggregate keeps one row
+per distinct key, absent ones too, and `COUNT(x)` over those rows skips the absent ones. A
+group whose values are all absent therefore still yields 0; filtering absent values out before
+the first grouping would drop the group. -/
+theorem countDistinct_eq_count_of_dedup (vs : List Value) :
+    (distinctPresentKeys vs).length =
+      ((vs.map gkey).foldl insertDistinctKey []).countP (fun k => !k.isAbsent) := by
+  rw [List.countP_eq_length_filter, filter_foldl_insertDistinctKey, List.foldl_map]
+  unfold distinctPresentKeys
+  congr 1
+  have key : ∀ (seen : List GKey) (v : Value),
+      (if v.isAbsent then seen else insertDistinctKey seen (gkey v)) =
+        (if !(gkey v).isAbsent then insertDistinctKey seen (gkey v) else seen) := by
+    intro seen v
+    rw [Value.GKey.isAbsent_gkey]
+    cases v.isAbsent <;> rfl
+  simp only [key]
+  rfl
+
 /-! ## Accumulators -/
 
 /-- The aggregate functions of the reference fragment. -/
