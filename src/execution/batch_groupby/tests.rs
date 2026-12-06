@@ -1987,3 +1987,450 @@ fn test_distinct_counts_equal_counting_the_merged_pairs_again() {
         }
     }
 }
+
+#[test]
+fn test_groupby_outputs_typed_columns_and_promotes_mixed_cleanly() {
+    use crate::execution::batch::PrecomputedBatchStream;
+    use crate::execution::types::{AvgAggregate, SumAggregate};
+    use crate::simd::padded_vec::PaddedVec;
+
+    let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+    let registry = Arc::new(FunctionRegistry::new());
+
+    // 1. Homogeneous Int64 key + COUNT(*) + SUM(v) + AVG(v) across finish and finish_segment.
+    let make_int_batch = |ks: Vec<i64>, vs: Vec<i64>| ColumnBatch {
+        len: ks.len(),
+        columns: vec![
+            TypedColumn::Int64 {
+                null: Bitmap::all_set(ks.len()),
+                missing: Bitmap::all_set(ks.len()),
+                data: PaddedVec::from_vec(ks),
+            },
+            TypedColumn::Int64 {
+                null: Bitmap::all_set(vs.len()),
+                missing: Bitmap::all_set(vs.len()),
+                data: PaddedVec::from_vec(vs),
+            },
+        ],
+        names: vec!["k".into(), "v".into()],
+        selection: SelectionVector::All,
+    };
+    let aggs = vec![
+        NamedAggregate::new(Aggregate::Count(CountAggregate::new(), Named::Star), Some("cnt".into())),
+        NamedAggregate::new(
+            Aggregate::Sum(
+                SumAggregate::new(),
+                Named::Expression(Expression::Variable(path("v")), None),
+            ),
+            Some("s".into()),
+        ),
+        NamedAggregate::new(
+            Aggregate::Avg(
+                AvgAggregate::new(),
+                Named::Expression(Expression::Variable(path("v")), None),
+            ),
+            Some("a".into()),
+        ),
+    ];
+    let schema = BatchSchema {
+        names: vec!["k".into(), "v".into()],
+        types: vec![ColumnType::Int64, ColumnType::Int64],
+    };
+
+    let state = BatchGroupByOperator::new(
+        Box::new(PrecomputedBatchStream::new(
+            vec![make_int_batch(
+                vec![10, 20, 10, i64::MIN, i64::MAX],
+                vec![1, 2, 3, 4, 5],
+            )],
+            schema.clone(),
+        )),
+        vec![path("k")],
+        aggs.clone(),
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let (batch, _) = state.finish().unwrap();
+    assert!(
+        matches!(batch.columns[0], TypedColumn::Int64 { .. }),
+        "key should be TypedColumn::Int64"
+    );
+    assert!(
+        matches!(batch.columns[1], TypedColumn::Int64 { .. }),
+        "COUNT(*) should be TypedColumn::Int64"
+    );
+    assert!(
+        matches!(batch.columns[2], TypedColumn::Int64 { .. }),
+        "SUM(i64) should be TypedColumn::Int64"
+    );
+    assert!(
+        matches!(batch.columns[3], TypedColumn::Float64 { .. }),
+        "AVG(i64) should be TypedColumn::Float64"
+    );
+    assert_eq!(batch.len, 4);
+
+    // Same across parallel finish_segment (min_groups = 0).
+    let s1 = BatchGroupByOperator::new(
+        Box::new(PrecomputedBatchStream::new(
+            vec![make_int_batch(vec![10, 20], vec![1, 2])],
+            schema.clone(),
+        )),
+        vec![path("k")],
+        aggs.clone(),
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let s2 = BatchGroupByOperator::new(
+        Box::new(PrecomputedBatchStream::new(
+            vec![make_int_batch(vec![10, 30], vec![3, 4])],
+            schema.clone(),
+        )),
+        vec![path("k")],
+        aggs.clone(),
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let seg_batches = PartialAggregateState::finish_merged(vec![s1, s2], 2, 0).unwrap();
+    assert!(!seg_batches.is_empty());
+    for (sb, _) in &seg_batches {
+        assert!(matches!(sb.columns[0], TypedColumn::Int64 { .. }));
+        assert!(matches!(sb.columns[1], TypedColumn::Int64 { .. }));
+        assert!(matches!(sb.columns[2], TypedColumn::Int64 { .. }));
+        assert!(matches!(sb.columns[3], TypedColumn::Float64 { .. }));
+    }
+
+    // 2. Homogeneous Utf8 key emits TypedColumn::Utf8.
+    let utf8_batch = ColumnBatch {
+        columns: vec![build_utf8_column(&[
+            "req-0001-long-uuid-string-abcdef",
+            "req-0002-long-uuid-string-ghijkl",
+            "req-0001-long-uuid-string-abcdef",
+        ])],
+        names: vec!["k".into()],
+        selection: SelectionVector::All,
+        len: 3,
+    };
+    let utf8_schema = BatchSchema {
+        names: vec!["k".into()],
+        types: vec![ColumnType::Utf8],
+    };
+    let utf8_state = BatchGroupByOperator::new(
+        Box::new(OneBatch {
+            batch: Some(utf8_batch),
+            schema: utf8_schema,
+        }),
+        vec![path("k")],
+        vec![aggs[0].clone()],
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let (utf8_out, _) = utf8_state.finish().unwrap();
+    assert!(
+        matches!(utf8_out.columns[0], TypedColumn::Utf8 { .. }),
+        "string key should be TypedColumn::Utf8"
+    );
+    assert!(matches!(utf8_out.columns[1], TypedColumn::Int64 { .. }));
+    assert_eq!(
+        BatchToRowAdapter::extract_value(&utf8_out.columns[0], 0),
+        Value::String("req-0001-long-uuid-string-abcdef".into())
+    );
+    assert_eq!(BatchToRowAdapter::extract_value(&utf8_out.columns[1], 0), Value::Int(2));
+
+    // 3. Int64 key with NULL and MISSING stays TypedColumn::Int64 and preserves NULL vs MISSING bitmaps.
+    let mut null = Bitmap::all_set(4);
+    null.unset(1);
+    let mut missing = Bitmap::all_set(4);
+    missing.unset(2);
+    let nullable_batch = ColumnBatch {
+        columns: vec![TypedColumn::Int64 {
+            data: PaddedVec::from_vec(vec![7, 0, 0, 7]),
+            null,
+            missing,
+        }],
+        names: vec!["k".into()],
+        selection: SelectionVector::All,
+        len: 4,
+    };
+    let null_state = BatchGroupByOperator::new(
+        Box::new(OneBatch {
+            batch: Some(nullable_batch),
+            schema: BatchSchema {
+                names: vec!["k".into()],
+                types: vec![ColumnType::Int64],
+            },
+        }),
+        vec![path("k")],
+        vec![aggs[0].clone()],
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let (null_out, _) = null_state.finish().unwrap();
+    assert!(matches!(null_out.columns[0], TypedColumn::Int64 { .. }));
+    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[0], 0), Value::Int(7));
+    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[0], 1), Value::Null);
+    assert_eq!(
+        BatchToRowAdapter::extract_value(&null_out.columns[0], 2),
+        Value::Missing
+    );
+    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 0), Value::Int(2));
+    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 1), Value::Int(1));
+    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 2), Value::Int(1));
+
+    // 4. Int64 batch followed by Float64 batch with `1.0` merging into `1` and `2.5`/`-0.0` promoting to Mixed!
+    let b1 = ColumnBatch {
+        columns: vec![TypedColumn::Int64 {
+            data: PaddedVec::from_vec(vec![1, 2]),
+            null: Bitmap::all_set(2),
+            missing: Bitmap::all_set(2),
+        }],
+        names: vec!["k".into()],
+        selection: SelectionVector::All,
+        len: 2,
+    };
+    let b2 = ColumnBatch {
+        columns: vec![TypedColumn::Float64 {
+            data: PaddedVec::from_vec(vec![1.0, 2.5, -0.0]),
+            null: Bitmap::all_set(3),
+            missing: Bitmap::all_set(3),
+        }],
+        names: vec!["k".into()],
+        selection: SelectionVector::All,
+        len: 3,
+    };
+    let mixed_state = BatchGroupByOperator::new(
+        Box::new(PrecomputedBatchStream::new(
+            vec![b1, b2],
+            BatchSchema {
+                names: vec!["k".into()],
+                types: vec![ColumnType::Mixed],
+            },
+        )),
+        vec![path("k")],
+        vec![aggs[0].clone()],
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let (mixed_out, _) = mixed_state.finish().unwrap();
+    assert!(matches!(mixed_out.columns[0], TypedColumn::Mixed { .. }));
+    let got_keys: Vec<Value> = (0..mixed_out.len)
+        .map(|r| BatchToRowAdapter::extract_value(&mixed_out.columns[0], r))
+        .collect();
+    let got_cnts: Vec<Value> = (0..mixed_out.len)
+        .map(|r| BatchToRowAdapter::extract_value(&mixed_out.columns[1], r))
+        .collect();
+    assert_eq!(got_keys.len(), 4);
+    assert!(same_representation(&got_keys[0], &Value::Int(1)));
+    assert!(same_representation(&got_keys[1], &Value::Int(2)));
+    assert!(same_representation(&got_keys[2], &Value::Float(OrderedFloat(2.5))));
+    assert!(same_representation(&got_keys[3], &Value::Float(OrderedFloat(-0.0))));
+    assert_eq!(
+        got_cnts,
+        vec![Value::Int(2), Value::Int(1), Value::Int(1), Value::Int(1)]
+    );
+
+    // 5. Parallel merge between an Int64-mode worker and a Float64-mode worker must agree on hashes!
+    let w_int = BatchGroupByOperator::new(
+        Box::new(OneBatch {
+            batch: Some(ColumnBatch {
+                columns: vec![TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(vec![1, 2, 0]),
+                    null: Bitmap::all_set(3),
+                    missing: Bitmap::all_set(3),
+                }],
+                names: vec!["k".into()],
+                selection: SelectionVector::All,
+                len: 3,
+            }),
+            schema: BatchSchema {
+                names: vec!["k".into()],
+                types: vec![ColumnType::Mixed],
+            },
+        }),
+        vec![path("k")],
+        vec![aggs[0].clone()],
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let w_flt = BatchGroupByOperator::new(
+        Box::new(OneBatch {
+            batch: Some(ColumnBatch {
+                columns: vec![TypedColumn::Float64 {
+                    data: PaddedVec::from_vec(vec![1.0, -0.0, 3.5]),
+                    null: Bitmap::all_set(3),
+                    missing: Bitmap::all_set(3),
+                }],
+                names: vec!["k".into()],
+                selection: SelectionVector::All,
+                len: 3,
+            }),
+            schema: BatchSchema {
+                names: vec!["k".into()],
+                types: vec![ColumnType::Mixed],
+            },
+        }),
+        vec![path("k")],
+        vec![aggs[0].clone()],
+        Variables::new(),
+        registry,
+    )
+    .consume_partial()
+    .unwrap();
+    let merged_het = PartialAggregateState::finish_merged(vec![w_int, w_flt], 2, 0).unwrap();
+    let het_rows = rows_of(&merged_het);
+    assert_eq!(het_rows.len(), 4);
+    assert!(same_representation(&het_rows[0][0], &Value::Int(1)));
+    assert_eq!(het_rows[0][1], Value::Int(2));
+    assert!(same_representation(&het_rows[1][0], &Value::Int(2)));
+    assert_eq!(het_rows[1][1], Value::Int(1));
+    assert!(same_representation(&het_rows[2][0], &Value::Int(0)));
+    assert_eq!(het_rows[2][1], Value::Int(2));
+    assert!(same_representation(&het_rows[3][0], &Value::Float(OrderedFloat(3.5))));
+    assert_eq!(het_rows[3][1], Value::Int(1));
+}
+
+#[test]
+fn test_groupby_single_key_int64_utf8_dict_fast_paths_preserve_order_and_spill() {
+    use crate::execution::batch::PrecomputedBatchStream;
+    use crate::execution::types::SumAggregate;
+    use crate::simd::padded_vec::PaddedVec;
+
+    let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+    let registry = Arc::new(FunctionRegistry::new());
+    let aggs = vec![
+        NamedAggregate::new(Aggregate::Count(CountAggregate::new(), Named::Star), Some("cnt".into())),
+        NamedAggregate::new(
+            Aggregate::Sum(
+                SumAggregate::new(),
+                Named::Expression(Expression::Variable(path("v")), None),
+            ),
+            Some("s".into()),
+        ),
+    ];
+
+    // 1. DictUtf8 with out-of-order dictionary codes must preserve exact first-occurrence row order!
+    // Dictionary has ["alpha", "beta", "gamma"], rows reference codes [2, 0, 2, 1, 0] -> order MUST be gamma, alpha, beta!
+    let dict_col = TypedColumn::DictUtf8 {
+        dict_data: PaddedVec::from_vec(b"alphabetagamma".to_vec()),
+        dict_offsets: PaddedVec::from_vec(vec![0, 5, 9, 14]),
+        codes: PaddedVec::from_vec(vec![2, 0, 2, 1, 0]),
+        null: Bitmap::all_set(5),
+        missing: Bitmap::all_set(5),
+    };
+    let v_col = TypedColumn::Int64 {
+        data: PaddedVec::from_vec(vec![10, 20, 30, 40, 50]),
+        null: Bitmap::all_set(5),
+        missing: Bitmap::all_set(5),
+    };
+    let dict_batch = ColumnBatch {
+        columns: vec![dict_col, v_col],
+        names: vec!["k".into(), "v".into()],
+        selection: SelectionVector::All,
+        len: 5,
+    };
+    let dict_state = BatchGroupByOperator::new(
+        Box::new(OneBatch {
+            batch: Some(dict_batch),
+            schema: BatchSchema {
+                names: vec!["k".into(), "v".into()],
+                types: vec![ColumnType::Utf8, ColumnType::Int64],
+            },
+        }),
+        vec![path("k")],
+        aggs.clone(),
+        Variables::new(),
+        registry.clone(),
+    )
+    .consume_partial()
+    .unwrap();
+    let (dict_out, _) = dict_state.finish().unwrap();
+    assert!(matches!(dict_out.columns[0], TypedColumn::Utf8 { .. }));
+    let dict_rows = rows_of(&[(dict_out, MemoryReservation::default())]);
+    assert_eq!(
+        dict_rows,
+        vec![
+            vec![Value::String("gamma".into()), Value::Int(2), Value::Int(40)],
+            vec![Value::String("alpha".into()), Value::Int(2), Value::Int(70)],
+            vec![Value::String("beta".into()), Value::Int(1), Value::Int(40)],
+        ]
+    );
+
+    // 2. Single-key Int64 spill under 192 KiB matches in-memory exact order & values.
+    let make_int_batches = || -> Vec<ColumnBatch> {
+        (0..4000usize)
+            .collect::<Vec<_>>()
+            .chunks(256)
+            .map(|chunk| {
+                let ks: Vec<i64> = chunk.iter().map(|&i| (i % 2500) as i64 - 1250).collect();
+                let vs: Vec<i64> = chunk.iter().map(|&i| (i % 97) as i64).collect();
+                ColumnBatch {
+                    len: ks.len(),
+                    columns: vec![
+                        TypedColumn::Int64 {
+                            null: Bitmap::all_set(ks.len()),
+                            missing: Bitmap::all_set(ks.len()),
+                            data: PaddedVec::from_vec(ks),
+                        },
+                        TypedColumn::Int64 {
+                            null: Bitmap::all_set(vs.len()),
+                            missing: Bitmap::all_set(vs.len()),
+                            data: PaddedVec::from_vec(vs),
+                        },
+                    ],
+                    names: vec!["k".into(), "v".into()],
+                    selection: SelectionVector::All,
+                }
+            })
+            .collect()
+    };
+    let run_int = |tracker: MemoryTracker| -> (Vec<Vec<Value>>, bool) {
+        let mut op = BatchGroupByOperator::new(
+            Box::new(PrecomputedBatchStream::new(
+                make_int_batches(),
+                BatchSchema {
+                    names: vec!["k".into(), "v".into()],
+                    types: vec![ColumnType::Int64, ColumnType::Int64],
+                },
+            )),
+            vec![path("k")],
+            aggs.clone(),
+            Variables::new(),
+            registry.clone(),
+        )
+        .with_memory_tracker(tracker);
+        let mut rows = Vec::new();
+        while let Some(batch) = op.next_batch().unwrap() {
+            for r in 0..batch.len {
+                rows.push(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|c| BatchToRowAdapter::extract_value(c, r))
+                        .collect(),
+                );
+            }
+        }
+        (rows, op.spilled.is_some())
+    };
+    let (expected, spilled_unbudgeted) = run_int(MemoryTracker::default());
+    assert!(!spilled_unbudgeted);
+    assert_eq!(expected.len(), 2500);
+    let tracker = MemoryTracker::new(Some(192 * 1024));
+    let (actual, spilled) = run_int(tracker.clone());
+    assert!(spilled, "expected Int64 GROUP BY to spill under 192 KiB budget");
+    assert_eq!(actual, expected);
+    assert_eq!(tracker.used(), 0);
+}

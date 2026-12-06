@@ -468,10 +468,27 @@ mod tests {
                 .iter_mut()
                 .zip([Value::Int(99), Value::Int(0), Value::Int(0), Value::Null, Value::Null])
         {
-            let TypedColumn::Mixed { data, .. } = column else {
-                panic!("current finish output is Mixed")
-            };
-            data[0] = replacement;
+            match (column, replacement) {
+                (TypedColumn::Int64 { data, null, missing }, Value::Int(v)) => {
+                    data.inner[0] = v;
+                    null.set(0);
+                    missing.set(0);
+                }
+                (
+                    TypedColumn::Int64 { null, missing, .. } | TypedColumn::Float64 { null, missing, .. },
+                    Value::Null,
+                ) => {
+                    null.unset(0);
+                    missing.set(0);
+                }
+                (TypedColumn::Mixed { data, null, .. }, value) => {
+                    if matches!(value, Value::Null) {
+                        null.unset(0);
+                    }
+                    data[0] = value;
+                }
+                _ => panic!("unexpected finish column type"),
+            }
         }
         assert!(
             validate_batch(&batch, &cfg).is_err(),

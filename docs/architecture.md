@@ -27,7 +27,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/logical/` | Logical plan construction, `HAVING` binding (`having.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator.rs`) |
 | `src/execution/stream.rs` | Row records and pull operators |
-| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `state.rs`, `spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
+| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `state.rs`, `column_builder.rs`, `spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `planner.rs`) |

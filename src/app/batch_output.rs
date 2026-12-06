@@ -13,9 +13,10 @@
 
 use super::{AppError, AppResult, JsonBatchRecord, json_output_columns, render_runtime_error};
 use crate::common::types::Value;
-use crate::execution::batch::{BatchStream, ColumnBatch, ColumnValueRef};
+use crate::execution::batch::{BatchStream, ColumnBatch, ColumnValueRef, TypedColumn};
 use crate::execution::star_scan;
 use crate::execution::types::StreamError;
+use crate::simd::selection::SelectionVector;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -26,6 +27,9 @@ use std::thread::JoinHandle;
 /// Batches formatted on the calling thread before worker threads are started: small results
 /// never pay for threads.
 const INLINE_BATCHES: usize = 16;
+/// Row count threshold at which a single large batch (e.g. a partitioned `GROUP BY` segment)
+/// immediately switches to parallel formatting instead of waiting for `INLINE_BATCHES`.
+const PARALLEL_FORMAT_MIN_ROWS: usize = 4_096;
 /// Most threads formatting fields; beyond this the single writer is the limit.
 const MAX_WORKERS: usize = 8;
 
@@ -65,6 +69,133 @@ impl FormatError {
             FormatError::Csv(error) => AppError::WriteCsv(error),
             FormatError::Stream(error) => render_runtime_error(query, error),
             FormatError::Panicked => AppError::Runtime("an output formatting worker panicked".to_string()),
+        }
+    }
+}
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
+fn write_csv_i64(value: i64, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let mut n = value.unsigned_abs();
+    while n >= 100 {
+        let d = ((n % 100) * 2) as usize;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 10 {
+        pos -= 1;
+        buf[pos] = b'0' + n as u8;
+    } else {
+        let d = (n * 2) as usize;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if value < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn write_csv_bytes(bytes: &[u8], single_col: bool, out: &mut Vec<u8>) {
+    if bytes.is_empty() {
+        if single_col {
+            out.extend_from_slice(b"\"\"");
+        }
+        return;
+    }
+    if memchr::memchr3(b',', b'"', b'\n', bytes).is_none() && memchr::memchr(b'\r', bytes).is_none() {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    out.push(b'"');
+    let mut rest = bytes;
+    while let Some(q) = memchr::memchr(b'"', rest) {
+        out.extend_from_slice(&rest[..q]);
+        out.extend_from_slice(b"\"\"");
+        rest = &rest[q + 1..];
+    }
+    out.extend_from_slice(rest);
+    out.push(b'"');
+}
+
+#[inline]
+fn write_csv_cell(col: &TypedColumn, row: usize, single_col: bool, scratch: &mut String, out: &mut Vec<u8>) {
+    match col {
+        TypedColumn::Int64 { data, null, missing } => {
+            if !missing.is_set(row) || !null.is_set(row) {
+                out.extend_from_slice(b"<null>");
+            } else {
+                write_csv_i64(data[row], out);
+            }
+        }
+        TypedColumn::Boolean { data, null, missing } => {
+            if !missing.is_set(row) || !null.is_set(row) {
+                out.extend_from_slice(b"<null>");
+            } else {
+                out.extend_from_slice(if data.is_set(row) { b"true" } else { b"false" });
+            }
+        }
+        TypedColumn::Utf8 {
+            data,
+            offsets,
+            null,
+            missing,
+        } => {
+            if !missing.is_set(row) || !null.is_set(row) {
+                out.extend_from_slice(b"<null>");
+            } else {
+                let raw = &data[offsets[row] as usize..offsets[row + 1] as usize];
+                if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+                    write_csv_bytes(raw, single_col, out);
+                } else {
+                    let lossy = String::from_utf8_lossy(raw);
+                    write_csv_bytes(lossy.as_bytes(), single_col, out);
+                }
+            }
+        }
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            null,
+            missing,
+        } => {
+            if !missing.is_set(row) || !null.is_set(row) {
+                out.extend_from_slice(b"<null>");
+            } else {
+                let code = codes[row] as usize;
+                let raw = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
+                if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+                    write_csv_bytes(raw, single_col, out);
+                } else {
+                    let lossy = String::from_utf8_lossy(raw);
+                    write_csv_bytes(lossy.as_bytes(), single_col, out);
+                }
+            }
+        }
+        TypedColumn::Float64 { data, null, missing } => {
+            if !missing.is_set(row) || !null.is_set(row) {
+                out.extend_from_slice(b"<null>");
+            } else {
+                scratch.clear();
+                let _ = write!(scratch, "{}", ordered_float::OrderedFloat(data[row]));
+                out.extend_from_slice(scratch.as_bytes());
+            }
+        }
+        TypedColumn::DateTime { .. } | TypedColumn::Mixed { .. } => {
+            let cell = col.value_ref(row);
+            write_csv_bytes(csv_field(&cell, scratch), single_col, out);
         }
     }
 }
@@ -153,22 +284,34 @@ impl BatchFormat {
             BatchFormat::Csv => {
                 let columns = json_output_columns(batch);
                 let mut scratch = String::new();
-                let mut writer = csv::WriterBuilder::new()
-                    .buffer_capacity(64 * 1024)
-                    .from_writer(&mut *out);
+                if columns.is_empty() {
+                    let mut writer = csv::WriterBuilder::new()
+                        .buffer_capacity(64 * 1024)
+                        .from_writer(&mut *out);
+                    for row in 0..batch.len {
+                        if !batch.selection.is_active(row, batch.len) {
+                            continue;
+                        }
+                        writer.write_record(None::<&[u8]>).map_err(FormatError::Csv)?;
+                    }
+                    writer.flush().map_err(|error| FormatError::Csv(error.into()))?;
+                    return Ok(());
+                }
+                let single_col = columns.len() == 1;
+                let dense = matches!(batch.selection, SelectionVector::All);
+                out.reserve(batch.len.saturating_mul(columns.len().saturating_mul(16)));
                 for row in 0..batch.len {
-                    if !batch.selection.is_active(row, batch.len) {
+                    if !dense && !batch.selection.is_active(row, batch.len) {
                         continue;
                     }
-                    for &column in &columns {
-                        let cell = batch.columns[column].value_ref(row);
-                        writer
-                            .write_field(csv_field(&cell, &mut scratch))
-                            .map_err(FormatError::Csv)?;
+                    for (pos, &column) in columns.iter().enumerate() {
+                        if pos > 0 {
+                            out.push(b',');
+                        }
+                        write_csv_cell(&batch.columns[column], row, single_col, &mut scratch, out);
                     }
-                    writer.write_record(None::<&[u8]>).map_err(FormatError::Csv)?;
+                    out.push(b'\n');
                 }
-                writer.flush().map_err(|error| FormatError::Csv(error.into()))?;
             }
         }
         Ok(())
@@ -355,15 +498,18 @@ pub(super) fn write_batches<W: Write>(
     let mut may_spawn = workers > 1;
     // Small results, and results on one thread: format on this thread, a batch at a time.
     let mut pool = loop {
-        if may_spawn && inline == INLINE_BATCHES {
-            match FormatPool::spawn(workers, format) {
-                Ok(pool) => break pool,
-                // No thread could be started: carry on as on one thread.
-                Err(_) => may_spawn = false,
-            }
-        }
         match batches.next_batch() {
             Ok(Some(batch)) => {
+                if may_spawn && (inline == INLINE_BATCHES || batch.len >= PARALLEL_FORMAT_MIN_ROWS) {
+                    match FormatPool::spawn(workers, format) {
+                        Ok(mut pool) => {
+                            pool.submit(batch);
+                            break pool;
+                        }
+                        // No thread could be started: carry on as on one thread.
+                        Err(_) => may_spawn = false,
+                    }
+                }
                 buffer.clear();
                 format
                     .format(&batch, &mut buffer)

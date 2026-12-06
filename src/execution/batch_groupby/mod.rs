@@ -32,6 +32,7 @@ use ordered_float::OrderedFloat;
 use std::mem::size_of;
 use std::sync::Arc;
 
+mod column_builder;
 mod spill;
 mod state;
 
@@ -40,8 +41,11 @@ pub mod probe;
 #[cfg(test)]
 mod tests;
 
+use column_builder::TypedColumnBuilder;
 pub(crate) use spill::{GroupConsumeResult, GroupSpillPartitions, SpilledGroupOutputStream};
-use state::{GroupSlot, mixed_column};
+use state::GroupSlot;
+#[cfg(test)]
+use state::mixed_column;
 pub(crate) use state::{PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, TopNPruneSpec, run_parallel};
 
 const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
@@ -181,6 +185,7 @@ impl BatchGroupByOperator {
         )?;
         let mut spill: Option<GroupSpillPartitions> = None;
         let mut key_bytes = Vec::new();
+        let mut dict_groups = Vec::new();
         let mut row_vars = Variables::new();
         while let Some(batch) = self.child.next_batch()? {
             let sources: Vec<_> = defs
@@ -203,6 +208,13 @@ impl BatchGroupByOperator {
             }
             let needs_row = sources.iter().any(|source| !source.is_direct())
                 || keys.iter().any(|source| matches!(source, KeySource::Path(_)));
+            if !can_spill
+                && !needs_row
+                && keys.len() == 1
+                && try_consume_single_key_fast_batch(&mut state, &keys[0], &sources, &defs, &batch, &mut dict_groups)?
+            {
+                continue;
+            }
             let selected = batch.selection.to_bitmap(batch.len);
             for row in 0..batch.len {
                 if !selected.is_set(row) {
@@ -766,6 +778,307 @@ fn accumulate_ungrouped(
     }
     Ok(())
 }
+#[inline]
+fn accumulate_column_present(state: &mut AccumulatorState, column: &TypedColumn, row: usize) -> StreamResult<()> {
+    use crate::execution::types::AggregateError;
+    if let TypedColumn::Mixed { data, .. } = column {
+        state.accumulate(&data[row])?;
+        return Ok(());
+    }
+    if let AccumulatorState::Count(count) = state {
+        *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
+        return Ok(());
+    }
+    match (state, column) {
+        (AccumulatorState::Sum(sum), TypedColumn::Int64 { data, .. }) => sum.add_int(data[row])?,
+        (AccumulatorState::Sum(sum), TypedColumn::Float64 { data, .. }) => sum.add_f64(data[row]),
+        (AccumulatorState::Min(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], false),
+        (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], true),
+        (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], false),
+        (AccumulatorState::Max(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], true),
+        (AccumulatorState::CountDistinct(set), TypedColumn::Int64 { data, .. }) => set.insert_i64(data[row]),
+        (AccumulatorState::CountDistinct(set), TypedColumn::Float64 { data, .. }) => set.insert_f64(data[row]),
+        (AccumulatorState::CountDistinct(set), TypedColumn::Utf8 { data, offsets, .. }) => {
+            let bytes = &data[offsets[row] as usize..offsets[row + 1] as usize];
+            match std::str::from_utf8(bytes) {
+                Ok(s) => set.insert_str(s),
+                Err(_) => set.insert_str(&String::from_utf8_lossy(bytes)),
+            }
+        }
+        (
+            AccumulatorState::CountDistinct(set),
+            TypedColumn::DictUtf8 {
+                dict_data,
+                dict_offsets,
+                codes,
+                ..
+            },
+        ) => {
+            let code = codes[row] as usize;
+            let bytes = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
+            match std::str::from_utf8(bytes) {
+                Ok(s) => set.insert_str(s),
+                Err(_) => set.insert_str(&String::from_utf8_lossy(bytes)),
+            }
+        }
+        (
+            AccumulatorState::SumDistinct(distinct) | AccumulatorState::AvgDistinct(distinct),
+            TypedColumn::Int64 { data, .. },
+        ) => distinct.insert_i64(data[row]),
+        (
+            AccumulatorState::SumDistinct(distinct) | AccumulatorState::AvgDistinct(distinct),
+            TypedColumn::Float64 { data, .. },
+        ) => distinct.insert_f64(data[row]),
+        (state, TypedColumn::Int64 { data, .. }) => state.accumulate(&Value::Int(data[row]))?,
+        (state, TypedColumn::Float64 { data, .. }) => state.accumulate(&Value::Float(OrderedFloat(data[row])))?,
+        (state, _) => state.accumulate(&BatchToRowAdapter::extract_value(column, row))?,
+    }
+    Ok(())
+}
+
+#[inline]
+fn accumulate_direct_sources(
+    state: &mut PartialAggregateState,
+    group_index: usize,
+    sources: &[InputSource<'_>],
+    source_all_present: &[bool],
+    batch: &ColumnBatch,
+    row: usize,
+    charge_enabled: bool,
+) -> StreamResult<()> {
+    let stride = state.stride;
+    if stride == 0 {
+        return Ok(());
+    }
+    let accumulators = &mut state.accumulators[group_index * stride..(group_index + 1) * stride];
+    if !charge_enabled {
+        for ((accumulator, source), &all_present) in accumulators.iter_mut().zip(sources).zip(source_all_present) {
+            match source {
+                InputSource::None => accumulator.accumulate_row()?,
+                InputSource::Column(index) => {
+                    if all_present {
+                        accumulate_column_present(accumulator, &batch.columns[*index], row)?;
+                    } else {
+                        accumulate_column(accumulator, &batch.columns[*index], row)?;
+                    }
+                }
+                InputSource::Value(value) => accumulator.accumulate(value)?,
+                _ => unreachable!("fast batch checked direct sources"),
+            }
+        }
+    } else {
+        for ((accumulator, source), &all_present) in accumulators.iter_mut().zip(sources).zip(source_all_present) {
+            let previous = estimate_accumulator(accumulator);
+            match source {
+                InputSource::None => accumulator.accumulate_row()?,
+                InputSource::Column(index) => {
+                    if all_present {
+                        accumulate_column_present(accumulator, &batch.columns[*index], row)?;
+                    } else {
+                        accumulate_column(accumulator, &batch.columns[*index], row)?;
+                    }
+                }
+                InputSource::Value(value) => accumulator.accumulate(value)?,
+                _ => unreachable!("fast batch checked direct sources"),
+            }
+            update_charge(&mut state.reservation, accumulator, previous)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fast path for single-column all-present `Int64`, `Utf8`, and `DictUtf8` group keys with direct
+/// accumulator inputs and no active spill trigger: skips per-row `group_key` framing and uses
+/// specialized typed key storage (and lazy per-batch dictionary-code caching for `DictUtf8`).
+fn try_consume_single_key_fast_batch(
+    state: &mut PartialAggregateState,
+    key: &KeySource<'_>,
+    sources: &[InputSource<'_>],
+    defs: &[AggregateDef],
+    batch: &ColumnBatch,
+    dict_groups: &mut Vec<u32>,
+) -> StreamResult<bool> {
+    let KeySource::Column(kcol) = *key else {
+        return Ok(false);
+    };
+    let key_col = &batch.columns[kcol];
+    if !key_col.all_present(batch.len) {
+        return Ok(false);
+    }
+    let charge_enabled = state.reservation.is_enabled();
+    let single_count_star = !charge_enabled && defs.len() == 1 && matches!(defs[0].kind, AccumulatorKind::CountStar);
+    let count_star_and_sum_i64_col: Option<usize> = if !charge_enabled
+        && defs.len() == 2
+        && matches!(defs[0].kind, AccumulatorKind::CountStar)
+        && matches!(defs[1].kind, AccumulatorKind::Sum)
+    {
+        match sources[1] {
+            InputSource::Column(col_idx)
+                if matches!(batch.columns[col_idx], TypedColumn::Int64 { .. })
+                    && batch.columns[col_idx].all_present(batch.len) =>
+            {
+                Some(col_idx)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let source_all_present: smallvec::SmallVec<[bool; 8]> = sources
+        .iter()
+        .map(|src| match src {
+            InputSource::Column(index) => batch.columns[*index].all_present(batch.len),
+            _ => false,
+        })
+        .collect();
+    let dense = matches!(batch.selection, SelectionVector::All);
+
+    match key_col {
+        TypedColumn::Int64 { data, .. } if state.key_store.is_int64_or_empty() => {
+            if dense {
+                if single_count_star {
+                    for &k in data.iter().take(batch.len) {
+                        let g = state.find_or_insert_i64(k, defs)?;
+                        state.accumulators[g].accumulate_row()?;
+                    }
+                } else if let Some(sum_col_idx) = count_star_and_sum_i64_col {
+                    let TypedColumn::Int64 { data: sum_data, .. } = &batch.columns[sum_col_idx] else {
+                        unreachable!()
+                    };
+                    for (&k, &v) in data.iter().zip(sum_data.iter()).take(batch.len) {
+                        let g = state.find_or_insert_i64(k, defs)?;
+                        let base = g * 2;
+                        state.accumulators[base].accumulate_row()?;
+                        if let AccumulatorState::Sum(sum) = &mut state.accumulators[base + 1] {
+                            sum.add_int(v)?;
+                        }
+                    }
+                } else {
+                    for (row, &k) in data.iter().take(batch.len).enumerate() {
+                        let g = state.find_or_insert_i64(k, defs)?;
+                        accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                    }
+                }
+            } else {
+                let selected = batch.selection.to_bitmap(batch.len);
+                for (row, &k) in data.iter().take(batch.len).enumerate() {
+                    if !selected.is_set(row) {
+                        continue;
+                    }
+                    let g = state.find_or_insert_i64(k, defs)?;
+                    accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                }
+            }
+            Ok(true)
+        }
+        TypedColumn::Utf8 { data, offsets, .. } if state.key_store.is_utf8_or_empty() => {
+            if dense {
+                for row in 0..batch.len {
+                    let raw = &data[offsets[row] as usize..offsets[row + 1] as usize];
+                    let g = if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+                        state.find_or_insert_utf8(raw, defs)?
+                    } else {
+                        let lossy = String::from_utf8_lossy(raw);
+                        state.find_or_insert_utf8(lossy.as_bytes(), defs)?
+                    };
+                    if single_count_star {
+                        state.accumulators[g].accumulate_row()?;
+                    } else {
+                        accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                    }
+                }
+            } else {
+                let selected = batch.selection.to_bitmap(batch.len);
+                for row in 0..batch.len {
+                    if !selected.is_set(row) {
+                        continue;
+                    }
+                    let raw = &data[offsets[row] as usize..offsets[row + 1] as usize];
+                    let g = if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+                        state.find_or_insert_utf8(raw, defs)?
+                    } else {
+                        let lossy = String::from_utf8_lossy(raw);
+                        state.find_or_insert_utf8(lossy.as_bytes(), defs)?
+                    };
+                    accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                }
+            }
+            Ok(true)
+        }
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            ..
+        } if state.key_store.is_utf8_or_empty() => {
+            let dict_len = dict_offsets.len().saturating_sub(1);
+            dict_groups.clear();
+            dict_groups.resize(dict_len, u32::MAX);
+            if dense {
+                for (row, &code_u16) in codes.iter().take(batch.len).enumerate() {
+                    let code = code_u16 as usize;
+                    let mut g = dict_groups[code];
+                    if g == u32::MAX {
+                        let raw = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
+                        let idx = if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+                            state.find_or_insert_utf8(raw, defs)?
+                        } else {
+                            let lossy = String::from_utf8_lossy(raw);
+                            state.find_or_insert_utf8(lossy.as_bytes(), defs)?
+                        };
+                        g = idx as u32;
+                        dict_groups[code] = g;
+                    }
+                    if single_count_star {
+                        state.accumulators[g as usize].accumulate_row()?;
+                    } else {
+                        accumulate_direct_sources(
+                            state,
+                            g as usize,
+                            sources,
+                            &source_all_present,
+                            batch,
+                            row,
+                            charge_enabled,
+                        )?;
+                    }
+                }
+            } else {
+                let selected = batch.selection.to_bitmap(batch.len);
+                for (row, &code_u16) in codes.iter().take(batch.len).enumerate() {
+                    if !selected.is_set(row) {
+                        continue;
+                    }
+                    let code = code_u16 as usize;
+                    let mut g = dict_groups[code];
+                    if g == u32::MAX {
+                        let raw = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
+                        let idx = if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
+                            state.find_or_insert_utf8(raw, defs)?
+                        } else {
+                            let lossy = String::from_utf8_lossy(raw);
+                            state.find_or_insert_utf8(lossy.as_bytes(), defs)?
+                        };
+                        g = idx as u32;
+                        dict_groups[code] = g;
+                    }
+                    accumulate_direct_sources(
+                        state,
+                        g as usize,
+                        sources,
+                        &source_all_present,
+                        batch,
+                        row,
+                        charge_enabled,
+                    )?;
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn accumulate_column(state: &mut AccumulatorState, column: &TypedColumn, row: usize) -> StreamResult<()> {
     use crate::execution::types::AggregateError;
     let (null, missing) = column.masks();
@@ -920,11 +1233,13 @@ fn records_to_batch(names: &[String], records: std::collections::VecDeque<Record
         return None;
     }
     let num_cols = names.len();
-    let mut columns = vec![Vec::with_capacity(total_rows); num_cols];
+    let mut columns: Vec<TypedColumnBuilder> = (0..num_cols)
+        .map(|_| TypedColumnBuilder::with_capacity(total_rows))
+        .collect();
     for record in records {
         if record.to_variables().len() == num_cols {
             for (index, (_, value)) in record.into_tuples().into_iter().enumerate() {
-                columns[index].push(value);
+                columns[index].push_value(value);
             }
         } else {
             let mut values = record.into_variables();
@@ -934,12 +1249,12 @@ fn records_to_batch(names: &[String], records: std::collections::VecDeque<Record
                 } else {
                     values.remove(name).unwrap_or(Value::Missing)
                 };
-                columns[index].push(value);
+                columns[index].push_value(value);
             }
         }
     }
     Some(ColumnBatch {
-        columns: columns.into_iter().map(mixed_column).collect(),
+        columns: columns.into_iter().map(TypedColumnBuilder::finish).collect(),
         names: names.to_vec(),
         selection: SelectionVector::All,
         len: total_rows,

@@ -3,8 +3,9 @@
 //! Preserves global first-occurrence order via sequence numbers (`spillGroupBy_eq_groupAcc`
 //! and `partMerge_repartition` in `lean/Logq/GroupMerge.lean`).
 
+use super::column_builder::TypedColumnBuilder;
 use super::state::{
-    GroupSlot, PartialAggregateState, check_group_count, key_hasher, merge_accumulator, mixed_column, push_key,
+    GroupKeyStore, GroupSlot, PartialAggregateState, check_group_count, key_hasher, merge_accumulator, push_key,
     slot_hash, stored_key, table_hash,
 };
 use super::{SPILL_OUTPUT_BATCH_ROWS, estimate_accumulator, estimate_group, update_charge};
@@ -61,10 +62,9 @@ impl GroupSpillPartitions {
         let num_parts = self.writers.len();
         let stride = state.stride;
         let mut exact_iter = state.exact_keys.iter().peekable();
-        let mut start = 0usize;
-        for (group, &end) in state.key_ends.iter().enumerate() {
-            let key_bytes = &state.keys[start..end];
-            start = end;
+        let mut key_scratch = Vec::new();
+        for group in 0..state.len() {
+            let key_bytes = state.key_store.write_canonical_key(group, &mut key_scratch);
             let exact = exact_iter
                 .next_if(|(idx, _)| *idx == group)
                 .map(|(_, vals)| vals.as_ref());
@@ -183,8 +183,10 @@ fn merge_spilled_group_partition(
             hasher: key_hasher().clone(),
             table: hashbrown::HashTable::new(),
             hashes: Vec::new(),
-            keys: Vec::new(),
-            key_ends: Vec::new(),
+            key_store: GroupKeyStore::Bytes {
+                keys: Vec::new(),
+                key_ends: Vec::new(),
+            },
             accumulators: Vec::new(),
             stride,
             key_columns,
@@ -204,11 +206,11 @@ fn merge_spilled_group_partition(
                     decode_spilled_group_record(&mut reader, stride).map_err(spill_io_error)?;
                 let global_seq = seq_base.saturating_add(local_seq);
                 let hash = part_state.hash_key(&key_bytes);
+                let (part_keys, part_key_ends) = part_state.key_store.ensure_bytes();
                 let entry = part_state.table.entry(
                     table_hash(hash),
                     |slot| {
-                        slot.matches(hash)
-                            && stored_key(&part_state.keys, &part_state.key_ends, slot.index()) == key_bytes.as_slice()
+                        slot.matches(hash) && stored_key(part_keys, part_key_ends, slot.index()) == key_bytes.as_slice()
                     },
                     slot_hash,
                 );
@@ -241,8 +243,8 @@ fn merge_spilled_group_partition(
                         }
                         entry.insert(GroupSlot::new(hash, index));
                         part_state.hashes.push(hash);
-                        part_state.keys.extend_from_slice(&key_bytes);
-                        part_state.key_ends.push(part_state.keys.len());
+                        part_keys.extend_from_slice(&key_bytes);
+                        part_key_ends.push(part_keys.len());
                         if let Some(values) = exact {
                             part_state.exact_keys.push((index, values));
                         }
@@ -263,7 +265,14 @@ fn merge_spilled_group_partition(
         let mut start = 0usize;
         let mut prev_seq: Option<u64> = None;
         let mut key_buf: Vec<Vec<Value>> = (0..key_columns).map(|_| Vec::with_capacity(1)).collect();
-        for (group, &end) in part_state.key_ends.iter().enumerate() {
+        let GroupKeyStore::Bytes {
+            keys: part_keys,
+            key_ends: part_key_ends,
+        } = &part_state.key_store
+        else {
+            unreachable!("spilled partition uses Bytes store");
+        };
+        for (group, &end) in part_key_ends.iter().enumerate() {
             let seq = first_seqs[group];
             debug_assert!(prev_seq.is_none_or(|p| p < seq));
             prev_seq = Some(seq);
@@ -271,7 +280,7 @@ fn merge_spilled_group_partition(
             for col in &mut key_buf {
                 col.clear();
             }
-            push_key(&mut key_buf, &part_state.keys[start..end], exact_values)?;
+            push_key(&mut key_buf, &part_keys[start..end], exact_values)?;
             start = end;
             let mut row = Vec::with_capacity(key_columns + stride);
             for col in &mut key_buf {
@@ -385,7 +394,7 @@ impl SpilledGroupOutputStream {
             return Ok(None);
         };
         let num_cols = self.names.len();
-        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
+        let mut cols: Vec<TypedColumnBuilder> = (0..num_cols).map(|_| TypedColumnBuilder::with_capacity(64)).collect();
         let mut row_count = 0usize;
         let mut batch_bytes = 0usize;
         while row_count < SPILL_OUTPUT_BATCH_ROWS && (row_count == 0 || batch_bytes < self.max_batch_bytes) {
@@ -395,7 +404,7 @@ impl SpilledGroupOutputStream {
                         batch_bytes = batch_bytes.saturating_add(size_of::<Value>() + estimate_value(val));
                     }
                     for (col, val) in cols.iter_mut().zip(row) {
-                        col.push(val);
+                        col.push_value(val);
                     }
                     row_count += 1;
                 }
@@ -410,7 +419,7 @@ impl SpilledGroupOutputStream {
             return Ok(None);
         }
         Ok(Some(ColumnBatch {
-            columns: cols.into_iter().map(mixed_column).collect(),
+            columns: cols.into_iter().map(TypedColumnBuilder::finish).collect(),
             names: self.names.clone(),
             selection: SelectionVector::All,
             len: row_count,

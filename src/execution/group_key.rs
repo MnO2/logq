@@ -32,11 +32,17 @@ fn encode_float(value: f64, out: &mut Vec<u8>) {
 
 fn encode_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(3);
-    if bytes.is_ascii() {
-        encode_bytes(bytes, out);
-    } else {
-        encode_bytes(String::from_utf8_lossy(bytes).as_bytes(), out);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => encode_bytes(s.as_bytes(), out),
+        Err(_) => encode_bytes(String::from_utf8_lossy(bytes).as_bytes(), out),
     }
+}
+
+/// Encode a single already-valid UTF-8 string without scanning it for UTF-8 validity.
+#[inline]
+pub(crate) fn encode_valid_utf8(bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(3);
+    encode_bytes(bytes, out);
 }
 
 /// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings exactly when the
@@ -93,7 +99,7 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
             out.push(2);
             out.push(*value as u8);
         }
-        Value::String(value) => encode_string(value.as_bytes(), out),
+        Value::String(value) => encode_valid_utf8(value.as_bytes(), out),
         Value::Null => out.push(4),
         Value::DateTime(value) => {
             out.push(5);

@@ -406,6 +406,124 @@ fn batch_csv_output_matches_the_row_writer_for_every_column_kind() {
 }
 
 #[test]
+fn batch_csv_direct_matches_csv_writer_on_edge_cases_and_large_batches() {
+    use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
+    use crate::execution::types::ExecutionStream;
+    use crate::simd::bitmap::Bitmap;
+    use crate::simd::padded_vec::{PaddedVec, PaddedVecBuilder};
+    use crate::simd::selection::SelectionVector;
+
+    // 1. Single-column edge cases: empty string `""` (csv::Writer quotes it as `""`), comma, quote, CR, LF, NULL, MISSING.
+    let make_utf8 = |vals: &[&[u8]]| -> TypedColumn {
+        let mut data = PaddedVecBuilder::<u8>::new();
+        let mut offsets = PaddedVecBuilder::<u32>::with_capacity(vals.len() + 1);
+        offsets.push(0);
+        for v in vals {
+            data.extend_from_slice(v);
+            offsets.push(data.len() as u32);
+        }
+        TypedColumn::Utf8 {
+            data: data.seal(),
+            offsets: offsets.seal(),
+            null: Bitmap::all_set(vals.len()),
+            missing: Bitmap::all_set(vals.len()),
+        }
+    };
+    let single_col_vals: &[&[u8]] = &[b"", b"plain", b"a,b", b"a\"b", b"a\nb", b"a\rb", b"\"\"", b"\xff"];
+    let single_stream = || {
+        let batch = ColumnBatch {
+            columns: vec![make_utf8(single_col_vals)],
+            names: vec!["s".into()],
+            selection: SelectionVector::All,
+            len: single_col_vals.len(),
+        };
+        Box::new(ScriptedBatches {
+            batches: vec![batch].into(),
+            error: None,
+            schema: BatchSchema {
+                names: vec!["s".into()],
+                types: vec![ColumnType::Utf8],
+            },
+        })
+    };
+    let (expected_single, res) = write_output(
+        ExecutionStream::Rows(Box::new(BatchToRowAdapter::new(single_stream()))),
+        None,
+        1,
+    );
+    res.unwrap();
+    let (actual_single, res) = write_output(ExecutionStream::Batches(single_stream()), None, 4);
+    res.unwrap();
+    assert_eq!(actual_single, expected_single);
+    assert!(
+        expected_single.starts_with(b"\"\"\nplain\n"),
+        "single-column empty field must be quoted like csv::Writer: {:?}",
+        String::from_utf8_lossy(&expected_single)
+    );
+
+    // 2. Two-column empty strings (NOT quoted by csv::Writer) + large 10,000-row batch triggering parallel FormatPool.
+    let large_stream = || {
+        let n = 10_000usize;
+        let mut s_data = PaddedVecBuilder::<u8>::with_capacity(n * 12);
+        let mut s_offsets = PaddedVecBuilder::<u32>::with_capacity(n + 1);
+        s_offsets.push(0);
+        let mut ints = Vec::with_capacity(n);
+        let mut null = Bitmap::all_set(n);
+        for i in 0..n {
+            if i == 0 {
+                // empty string in multi-column row
+            } else if i % 97 == 0 {
+                s_data.extend_from_slice(b"quote\"and,comma");
+            } else if i % 101 == 0 {
+                null.unset(i);
+            } else {
+                s_data.extend_from_slice(format!("req-{i:06}").as_bytes());
+            }
+            s_offsets.push(s_data.len() as u32);
+            ints.push(if i % 3 == 0 { -(i as i64) } else { i as i64 });
+        }
+        let batch = ColumnBatch {
+            columns: vec![
+                TypedColumn::Utf8 {
+                    data: s_data.seal(),
+                    offsets: s_offsets.seal(),
+                    null,
+                    missing: Bitmap::all_set(n),
+                },
+                TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(ints),
+                    null: Bitmap::all_set(n),
+                    missing: Bitmap::all_set(n),
+                },
+            ],
+            names: vec!["k".into(), "cnt".into()],
+            selection: SelectionVector::All,
+            len: n,
+        };
+        Box::new(ScriptedBatches {
+            batches: vec![batch].into(),
+            error: None,
+            schema: BatchSchema {
+                names: vec!["k".into(), "cnt".into()],
+                types: vec![ColumnType::Utf8, ColumnType::Int64],
+            },
+        })
+    };
+    let (expected_large, res) = write_output(
+        ExecutionStream::Rows(Box::new(BatchToRowAdapter::new(large_stream()))),
+        None,
+        1,
+    );
+    res.unwrap();
+    let (actual_large_1t, res) = write_output(ExecutionStream::Batches(large_stream()), None, 1);
+    res.unwrap();
+    let (actual_large_4t, res) = write_output(ExecutionStream::Batches(large_stream()), None, 4);
+    res.unwrap();
+    assert_eq!(actual_large_1t, expected_large);
+    assert_eq!(actual_large_4t, expected_large);
+}
+
+#[test]
 fn native_json_stream_preserves_selection_empty_batches_and_io_failures() {
     use crate::execution::batch::{BatchSchema, ColumnBatch, PrecomputedBatchStream, TypedColumn};
     use crate::execution::types::ExecutionStream;

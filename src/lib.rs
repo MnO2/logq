@@ -52,7 +52,6 @@ pub mod bench_internals {
 
     // SIMD foundation types
     pub use crate::simd::bitmap::Bitmap;
-    pub use crate::simd::filter_cache::evaluate_cached_two_pass;
     pub use crate::simd::kernels::*;
     pub use crate::simd::padded_vec::{PaddedVec, PaddedVecBuilder};
     pub use crate::simd::selection::SelectionVector;
