@@ -17,6 +17,7 @@ use crate::syntax::ast::PathExpr;
 #[cfg(feature = "bench-internals")]
 use crate::syntax::ast::PathSegment;
 use std::collections::VecDeque;
+#[cfg(feature = "bench-internals")]
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 #[cfg(feature = "bench-internals")]
@@ -66,8 +67,7 @@ impl GzipAggregateStream {
     ) -> Self {
         Self::from_reader(
             Box::new(move || {
-                let file = File::open(path).map_err(|_| StreamError::Get(CreateStreamError::Io))?;
-                Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
+                crate::execution::datasource::open_path(&path).map_err(|_| StreamError::Get(CreateStreamError::Io))
             }),
             parser_workers,
             fields,

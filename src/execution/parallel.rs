@@ -25,10 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Plain files at least this large are scanned in parallel; smaller ones sequentially.
 pub(crate) const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024;
 
-/// The file as a parallel scan input: a plain (not gzip) regular file of at least
-/// [`PARALLEL_THRESHOLD`] bytes. Anything else is scanned sequentially.
+/// The file as a parallel scan input: a plain (uncompressed) regular file of at least
+/// [`PARALLEL_THRESHOLD`] bytes. Anything else is scanned sequentially (or via a chunked
+/// stream source).
 pub(crate) fn open_parallel_input(path: &Path) -> Option<Arc<FileInput>> {
-    if crate::execution::datasource::path_is_gzip(path).unwrap_or(true) {
+    if crate::execution::datasource::path_is_compressed(path).unwrap_or(true) {
         return None;
     }
     let input = FileInput::open(path).ok()?;

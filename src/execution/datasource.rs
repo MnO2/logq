@@ -792,30 +792,59 @@ pub trait RecordRead {
     fn read_record(&mut self) -> ReaderResult<Option<Record>>;
 }
 
-pub(crate) fn path_is_gzip(path: &Path) -> io::Result<bool> {
-    let extension_hint = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compression {
+    None,
+    Gzip,
+    Zstd,
+}
+
+fn extension_compression(path: &Path) -> Compression {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("gz") => Compression::Gzip,
+        Some(ext) if ext.eq_ignore_ascii_case("zst") || ext.eq_ignore_ascii_case("zstd") => Compression::Zstd,
+        _ => Compression::None,
+    }
+}
+
+fn detect_compression(path: &Path, magic: &[u8]) -> Compression {
+    if magic.len() >= ZSTD_MAGIC.len() && magic[..ZSTD_MAGIC.len()] == ZSTD_MAGIC {
+        Compression::Zstd
+    } else if magic.len() >= GZIP_MAGIC.len() && magic[..GZIP_MAGIC.len()] == GZIP_MAGIC {
+        Compression::Gzip
+    } else {
+        extension_compression(path)
+    }
+}
+
+pub(crate) fn path_compression(path: &Path) -> io::Result<Compression> {
     let mut file = File::open(path)?;
-    let mut magic = [0_u8; 2];
+    let mut magic = [0_u8; 4];
     let bytes_read = file.read(&mut magic)?;
-    Ok(extension_hint || (bytes_read == magic.len() && magic == [0x1f, 0x8b]))
+    Ok(detect_compression(path, &magic[..bytes_read]))
+}
+
+pub(crate) fn path_is_compressed(path: &Path) -> io::Result<bool> {
+    Ok(path_compression(path)? != Compression::None)
+}
+
+#[allow(dead_code)]
+pub(crate) fn path_is_gzip(path: &Path) -> io::Result<bool> {
+    Ok(path_compression(path)? == Compression::Gzip)
 }
 
 pub(crate) fn open_path(path: &Path) -> ReaderResult<Box<dyn Read>> {
     let mut file = File::open(path)?;
-    let mut magic = [0_u8; 2];
+    let mut magic = [0_u8; 4];
     let bytes_read = file.read(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    let extension_hint = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
-    if extension_hint || (bytes_read == magic.len() && magic == [0x1f, 0x8b]) {
-        Ok(Box::new(MultiGzDecoder::new(file)))
-    } else {
-        Ok(Box::new(file))
+    match detect_compression(path, &magic[..bytes_read]) {
+        Compression::Gzip => Ok(Box::new(MultiGzDecoder::new(file))),
+        Compression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(file)?)),
+        Compression::None => Ok(Box::new(file)),
     }
 }
 

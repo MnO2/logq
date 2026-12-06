@@ -80,7 +80,7 @@ fn hook() -> Option<Hook> {
 fn input_bytes(node: &Node) -> Option<u64> {
     let plain_len = |path: &std::path::PathBuf| {
         let metadata = path.metadata().ok().filter(|metadata| metadata.is_file())?;
-        match crate::execution::datasource::path_is_gzip(path) {
+        match crate::execution::datasource::path_is_compressed(path) {
             Ok(false) => Some(metadata.len()),
             _ => None,
         }

@@ -241,3 +241,145 @@ fn queries_builtin_common_and_combined_log_formats() {
         r#"[{"status":503,"referer":"https://example.com/","user_agent":"Mozilla/5.0"}]"#
     );
 }
+
+#[test]
+fn queries_zstd_inputs_single_multiframe_magic_mixed_globs_and_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let single_zst = dir.path().join("01.jsonl.zst");
+    let multi_zstd = dir.path().join("02.jsonl.zstd");
+    let magic_only = dir.path().join("03.jsonl");
+    let plain_gz = dir.path().join("04.jsonl.gz");
+    let corrupt_zst = dir.path().join("corrupt.jsonl.zst");
+
+    let frame1 = zstd::stream::encode_all(
+        &b"{\"id\":1,\"svc\":\"auth\",\"ms\":10}\n{\"id\":2,\"svc\":\"api\",\"ms\":20}\n"[..],
+        3,
+    )
+    .unwrap();
+    let frame2 = zstd::stream::encode_all(&b"{\"id\":3,\"svc\":\"auth\",\"ms\":30}\n"[..], 3).unwrap();
+    let frame3 = zstd::stream::encode_all(&b"{\"id\":4,\"svc\":\"api\",\"ms\":40}\n"[..], 3).unwrap();
+
+    std::fs::write(&single_zst, &frame1).unwrap();
+    // Concatenated multi-frame .zstd file.
+    let mut concat = Vec::new();
+    concat.extend_from_slice(&frame2);
+    concat.extend_from_slice(&frame3);
+    std::fs::write(&multi_zstd, &concat).unwrap();
+    // Zstd magic bytes with plain .jsonl extension.
+    let magic_frame = zstd::stream::encode_all(&b"{\"id\":5,\"svc\":\"auth\",\"ms\":50}\n"[..], 3).unwrap();
+    std::fs::write(&magic_only, &magic_frame).unwrap();
+    // Mixed gzip file alongside zstd files.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, b"{\"id\":6,\"svc\":\"api\",\"ms\":60}\n").unwrap();
+    std::fs::write(&plain_gz, gz.finish().unwrap()).unwrap();
+    // Corrupted .zst file.
+    std::fs::write(&corrupt_zst, b"not valid zstd bytes at all").unwrap();
+
+    // 1. Single-frame .zst, multi-frame .zstd, magic-only .jsonl across 1 and 4 threads.
+    for (path, expected) in [
+        (&single_zst, r#"[{"id":1,"ms":10},{"id":2,"ms":20}]"#),
+        (&multi_zstd, r#"[{"id":3,"ms":30},{"id":4,"ms":40}]"#),
+        (&magic_only, r#"[{"id":5,"ms":50}]"#),
+    ] {
+        for threads in ["1", "4"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "select id, ms from it",
+                    "--table",
+                    &format!("it:jsonl={}", path.display()),
+                    "--threads",
+                    threads,
+                    "--output",
+                    "json",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "path={} threads={threads} stderr={}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+        }
+    }
+
+    // 2. Mixed .zst + .zstd + magic-only + .gz glob with GROUP BY across 1 and 4 threads.
+    let glob_spec = format!("it:jsonl={}/0*.jsonl*", dir.path().display());
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "select svc, count(*) as c, sum(ms) as total from it group by svc order by svc asc",
+                "--table",
+                &glob_spec,
+                "--threads",
+                threads,
+                "--output",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mixed glob threads={threads} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            r#"[{"svc":"api","c":3,"total":120},{"svc":"auth","c":3,"total":90}]"#
+        );
+    }
+
+    // 3. Single .zst GROUP BY parallel aggregation.
+    let agg_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "select svc, sum(ms) as total from it group by svc order by svc asc",
+            "--table",
+            &format!("it:jsonl={}", multi_zstd.display()),
+            "--threads",
+            "4",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agg_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&agg_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(agg_out.stdout).unwrap().trim(),
+        r#"[{"svc":"api","total":40},{"svc":"auth","total":30}]"#
+    );
+
+    // 4. Corrupted .zst file returns a clean non-zero error.
+    let bad = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "select id from it",
+            "--table",
+            &format!("it:jsonl={}", corrupt_zst.display()),
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "corrupted .zst must fail cleanly");
+
+    // 5. Fixed-format (.elb) compressed with .zst also works seamlessly.
+    let elb_zst = dir.path().join("access.elb.zst");
+    let elb_line = b"2019-06-07T18:45:33.559871Z elb-1 192.0.2.1:1234 10.0.0.1:80 0.001 0.002 0.003 200 200 0 512 \"GET https://example.com:443/ok HTTP/1.1\" \"curl/8.0\" ECDHE TLSv1.2\n";
+    std::fs::write(&elb_zst, zstd::stream::encode_all(&elb_line[..], 3).unwrap()).unwrap();
+    let elb_out = run_query(
+        "select elbname, elb_status_code, sent_bytes from it",
+        &format!("it:elb={}", elb_zst.display()),
+    );
+    assert_eq!(
+        elb_out.trim(),
+        r#"[{"elbname":"elb-1","elb_status_code":"200","sent_bytes":512}]"#
+    );
+}

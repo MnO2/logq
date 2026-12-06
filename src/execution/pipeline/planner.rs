@@ -111,7 +111,7 @@ fn table_source(
                 && allow_gzip
                 && memory.limit().is_none()
                 && path.metadata().is_ok_and(|m| m.is_file())
-                && crate::execution::datasource::path_is_gzip(path).unwrap_or(false)
+                && crate::execution::datasource::path_is_compressed(path).unwrap_or(false)
             {
                 PipelineSource::GzipJson {
                     path: path.clone(),
