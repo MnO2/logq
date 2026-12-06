@@ -984,8 +984,9 @@ impl Node {
     }
 
     /// `batch_support`, or with `fixed_projections` off the rule it had while computed
-    /// projections over fixed-format sources still ran on the row pipeline; that rule decides
-    /// which reader a fixed-format source keeps ([`Node::fixed_scan_below`]).
+    /// projections over fixed-format sources, and every plan over a regex-format source, still
+    /// ran on the row pipeline; that rule decides which reader a fixed-format source keeps
+    /// ([`Node::fixed_scan_below`]).
     fn batch_support_with(
         &self,
         projected_json: bool,
@@ -1022,7 +1023,23 @@ impl Node {
                         });
                     }
                 };
-                if crate::execution::datasource::is_dynamic_format(format) && !(format == "jsonl" && has_json_proj) {
+                if crate::execution::datasource::is_regex_format(format) {
+                    // A regex format's scan reads the captures the query names, or all of them
+                    // when it reads whole records; an aliased table needs its own projection.
+                    // Under the earlier rule these sources were read by the row reader.
+                    if !fixed_projections {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: format!("dynamic format `{format}`"),
+                        });
+                    }
+                    if !bindings.is_empty() && !has_json_proj {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: "table bindings require row projection".to_string(),
+                        });
+                    }
+                } else if crate::execution::datasource::is_dynamic_format(format) && !has_json_proj {
                     return Err(BatchFallback {
                         node: "DataSource",
                         reason: format!("dynamic format `{format}`"),
@@ -1696,6 +1713,13 @@ impl Node {
                     Some((alias, _)) => scoped_projections.and_then(|sp| sp.by_alias.get(alias)),
                     None => json_fields,
                 };
+                let regex_scan = |file_format: &str| {
+                    crate::execution::regex_batch_scan::RegexScan::for_source(
+                        file_format,
+                        single_alias.is_some(),
+                        effective_json,
+                    )
+                };
                 let wrap_scope = |stream: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
                     match &single_alias {
                         Some((alias, preserve_bare)) => Box::new(crate::execution::batch::ScopedBatchStream::new(
@@ -1723,6 +1747,21 @@ impl Node {
                                     .map_err(|_| CreateStreamError::Io),
                             );
                         }
+                        if crate::execution::datasource::is_regex_format(file_format) {
+                            let scan = match regex_scan(file_format)? {
+                                Ok(scan) => scan,
+                                Err(error) => return Some(Err(error)),
+                            };
+                            // The row reader fails a file it cannot open with `Reader Error`.
+                            return Some(
+                                crate::execution::datasource::open_path(path)
+                                    .map(|reader| {
+                                        let reader = std::io::BufReader::with_capacity(64 * 1024, reader);
+                                        wrap_scope(Box::new(scan.open(Box::new(reader))))
+                                    })
+                                    .map_err(|_| CreateStreamError::Reader),
+                            );
+                        }
                         if crate::execution::datasource::is_dynamic_format(file_format) {
                             return None;
                         }
@@ -1746,6 +1785,52 @@ impl Node {
                             }
                             Err(_) => Some(Err(CreateStreamError::Io)),
                         }
+                    }
+                    DataSource::Files(paths, file_format, _)
+                        if crate::execution::datasource::is_regex_format(file_format) =>
+                    {
+                        if paths.is_empty() {
+                            return None;
+                        }
+                        // The definition is compiled once for all shards. Each is opened when
+                        // the one before it ends, and a large plain shard is scanned in
+                        // parallel morsels.
+                        let scan = match regex_scan(file_format)? {
+                            Ok(scan) => scan,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let mut paths = paths.clone().into_iter();
+                        let memory = memory.clone();
+                        let stream = crate::execution::batch::LazyConcatBatchStream::new(scan.schema(), move || {
+                            let Some(path) = paths.next() else {
+                                return Ok(None);
+                            };
+                            let parallel_input = if threads > 1 {
+                                parallel::open_parallel_input(&path)
+                            } else {
+                                None
+                            };
+                            let shard: Box<dyn BatchStream> = match parallel_input {
+                                Some(input) => Box::new(crate::execution::pipeline::sinks::MorselStreamingStream::new(
+                                    crate::execution::pipeline::source::PipelineSource::FileRegex {
+                                        input,
+                                        scan: scan.clone(),
+                                    },
+                                    Vec::new(),
+                                    threads,
+                                    crate::execution::pipeline::source::MorselSplit::DynamicStreaming,
+                                    row_limit,
+                                    memory.clone(),
+                                )),
+                                None => {
+                                    let reader = crate::execution::datasource::open_path(&path)
+                                        .map_err(|_| StreamError::Get(CreateStreamError::Reader))?;
+                                    Box::new(scan.open(Box::new(std::io::BufReader::with_capacity(64 * 1024, reader))))
+                                }
+                            };
+                            Ok(Some(shard))
+                        });
+                        Some(Ok(wrap_scope(Box::new(stream))))
                     }
                     DataSource::Files(paths, file_format, table_name) => {
                         if paths.is_empty()

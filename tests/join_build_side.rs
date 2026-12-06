@@ -696,6 +696,66 @@ fn fixed_format_inputs_match_on_every_build_side() {
     }
 }
 
+/// A `clf` log (the regex-format batch scan) on either side of a JSONL table, as the ELB
+/// case above: duplicate statuses, a `-` byte count (NULL) and a key the other table lacks.
+#[test]
+fn regex_format_inputs_match_on_every_build_side() {
+    let mut clf = String::new();
+    for i in 0..60 {
+        let status = [200, 404, 500, 200, 301][i % 5];
+        let bytes = if i % 7 == 3 {
+            "-".to_string()
+        } else {
+            (i * 37).to_string()
+        };
+        writeln!(
+            clf,
+            "10.0.0.{} - user{} [10/Oct/2000:13:{:02}:36 -0700] \"GET /p/{} HTTP/1.0\" {status} {bytes}",
+            i % 9,
+            i % 4,
+            i % 60,
+            i % 11
+        )
+        .unwrap();
+    }
+    let labels = concat!(
+        "{\"code\": 200, \"label\": \"ok\"}\n",
+        "{\"code\": 500, \"label\": \"error\"}\n",
+        "{\"code\": 200, \"label\": \"fine\"}\n",
+        "{\"code\": null, \"label\": \"none\"}\n",
+        "{\"code\": 418, \"label\": \"teapot\"}\n",
+    );
+    let tables = Tables::new(&[("d", labels)]).with_table("w", "clf", clf.as_bytes());
+    for (select, on, tail) in [
+        (
+            "w.status as status, d.label as label, w.path as path, w.body_bytes_sent as sent",
+            "w.status = d.code",
+            "",
+        ),
+        (
+            "d.label as label, count(*) as n, sum(w.body_bytes_sent) as sent, first(w.timestamp) as f",
+            "w.status = d.code",
+            " group by d.label",
+        ),
+        (
+            "w.remote_addr as addr, d.label as label",
+            "w.status = d.code and w.remote_user != d.label",
+            " where w.body_bytes_sent > 100",
+        ),
+        (
+            "w.path as path, w.body_bytes_sent as sent",
+            "w.status = d.code",
+            " order by sent desc limit 5",
+        ),
+    ] {
+        for (left, right) in [("d", "w"), ("w", "d")] {
+            let sql = format!("select {select} from {left} inner join {right} on {on}{tail}");
+            let rows = rows_everywhere(&tables, left, &sql);
+            assert!(rows.len() > 2, "`{sql}` returned no rows");
+        }
+    }
+}
+
 /// Empty inputs and inputs without a single matching or present key.
 #[test]
 fn empty_and_unmatched_inputs() {

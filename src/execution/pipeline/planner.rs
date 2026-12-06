@@ -19,6 +19,7 @@ use crate::execution::parallel::{self, TopNPruneSpec};
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{
     BatchOptions, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType, Named, NamedAggregate,
     Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
@@ -62,7 +63,7 @@ type TableLeaf = (PipelineSource, Option<(String, bool)>, usize);
 /// The scan of a table as a pipeline source, with the table's alias (attached by the first
 /// worker op) and the number of leading stages the scan takes over: a fixed-format scan
 /// without an alias evaluates the filter directly above it. `None` when the table is not a
-/// parallel input.
+/// parallel input; `Some(Err(_))` when its scan cannot be set up (a regex format's).
 #[allow(clippy::too_many_arguments)]
 fn table_source(
     datasource: &DataSource,
@@ -75,7 +76,7 @@ fn table_source(
     fixed_scan: FixedScanMode,
     allow_gzip: bool,
     allow_multi_files: bool,
-) -> Option<TableLeaf> {
+) -> Option<CreateStreamResult<TableLeaf>> {
     let BatchOptions {
         json_fields,
         scoped_projections,
@@ -95,6 +96,8 @@ fn table_source(
         Some((alias, _)) => scoped_projections.and_then(|sp| sp.by_alias.get(alias)),
         None => json_fields,
     };
+
+    let regex_scan = |format: &str| RegexScan::for_source(format, single_alias.is_some(), leaf_json_proj);
 
     // For fixed-format scans without an alias binding, a Filter directly above DataSource is
     // pushed into BatchScanOperator so rejected rows skip parsing non-filter columns.
@@ -120,6 +123,11 @@ fn table_source(
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
+                    }
+                } else if crate::execution::datasource::is_regex_format(format) {
+                    match regex_scan(format)? {
+                        Ok(scan) => PipelineSource::FileRegex { input, scan },
+                        Err(error) => return Some(Err(error)),
                     }
                 } else {
                     if crate::execution::datasource::is_dynamic_format(format) {
@@ -184,10 +192,38 @@ fn table_source(
                 return None;
             }
         }
+        DataSource::Files(paths, format, _) if crate::execution::datasource::is_regex_format(format) => {
+            if paths.is_empty()
+                || !paths
+                    .iter()
+                    .all(|path| path.metadata().is_ok_and(|metadata| metadata.is_file()))
+            {
+                return None;
+            }
+            // One large plain file is split into ranges; otherwise each shard is one task.
+            let input = match paths.as_slice() {
+                [path] => parallel::open_parallel_input(path),
+                _ => None,
+            };
+            if input.is_none() && !allow_multi_files {
+                return None;
+            }
+            let scan = match regex_scan(format)? {
+                Ok(scan) => scan,
+                Err(error) => return Some(Err(error)),
+            };
+            match input {
+                Some(input) => PipelineSource::FileRegex { input, scan },
+                None => PipelineSource::RegexFiles {
+                    paths: Arc::new(paths.clone()),
+                    scan,
+                },
+            }
+        }
         _ => return None,
     };
 
-    Some((source, single_alias, ops_start_idx))
+    Some(Ok((source, single_alias, ops_start_idx)))
 }
 
 /// Peel off composable `Map`, `Filter`, and `HashJoin` stages down to a parallelizable
@@ -326,7 +362,7 @@ fn extract_pipeline(
                 }
             }
         }
-        Node::DataSource(datasource, bindings) => table_source(
+        Node::DataSource(datasource, bindings) => match table_source(
             datasource,
             bindings,
             &stages_top_down,
@@ -337,7 +373,10 @@ fn extract_pipeline(
             fixed_scan,
             allow_gzip,
             allow_multi_files,
-        )?,
+        )? {
+            Ok(leaf) => leaf,
+            Err(error) => return Some(Err(error)),
+        },
         _ => return None,
     };
 

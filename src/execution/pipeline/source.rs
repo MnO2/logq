@@ -1,5 +1,5 @@
-//! Parallel morsel sources: newline-aligned ranges of one input file and lazy multi-file JSONL
-//! shards.
+//! Parallel morsel sources: newline-aligned ranges of one input file and lazy multi-file
+//! shards (JSONL and the regex formats).
 //!
 //! A plain file is read with positional reads into one window per worker, never mapped: only
 //! the windows in use are resident, a file that shrinks under the query ends its ranges early
@@ -12,6 +12,7 @@ use crate::execution::batch_scan::{BatchScanOperator, FixedScanMode};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
+use crate::execution::regex_batch_scan::{RegexBatchScanOperator, RegexScan};
 use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use std::cell::RefCell;
@@ -321,6 +322,47 @@ impl BatchStream for JsonFileScan {
     }
 }
 
+/// The regex-format counterpart of [`JsonFileScan`]: one shard, plain or gzip, opened by the
+/// worker that scans it.
+struct RegexFileScan {
+    path: PathBuf,
+    schema: BatchSchema,
+    scan: RegexScan,
+    cancelled: Arc<AtomicBool>,
+    stream: Option<RegexBatchScanOperator>,
+}
+
+impl BatchStream for RegexFileScan {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(None);
+        }
+        if self.stream.is_none() {
+            // The row reader fails a shard it cannot open with `Reader Error`.
+            let reader = crate::execution::datasource::open_path(&self.path)
+                .map_err(|_| StreamError::Get(CreateStreamError::Reader))?;
+            self.stream = Some(self.scan.open(Box::new(BufReader::with_capacity(
+                64 * 1024,
+                CancellableReader {
+                    reader,
+                    cancelled: self.cancelled.clone(),
+                },
+            ))));
+        }
+        self.stream.as_mut().unwrap().next_batch()
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn close(&self) {
+        if let Some(stream) = &self.stream {
+            stream.close();
+        }
+    }
+}
+
 /// Parallelizable leaf input of a morsel-driven pipeline.
 #[derive(Clone)]
 pub(crate) enum PipelineSource {
@@ -339,6 +381,16 @@ pub(crate) enum PipelineSource {
     JsonFiles {
         paths: Arc<Vec<PathBuf>>,
         projection: JsonProjection,
+    },
+    /// One plain file of a regex format (`clf`, `combined`, `--format-file`).
+    FileRegex {
+        input: Arc<FileInput>,
+        scan: RegexScan,
+    },
+    /// The shards of a table of a regex format, one per task.
+    RegexFiles {
+        paths: Arc<Vec<PathBuf>>,
+        scan: RegexScan,
     },
     GzipJson {
         path: PathBuf,
@@ -381,6 +433,7 @@ impl PipelineSource {
                     .map(|&index| crate::execution::batch_scan::datatype_to_column_type(&schema.field_type(index)))
                     .collect(),
             },
+            PipelineSource::FileRegex { scan, .. } | PipelineSource::RegexFiles { scan, .. } => scan.schema(),
             PipelineSource::BucketJoin(join) => join.schema().clone(),
         }
     }
@@ -411,7 +464,9 @@ impl PipelineSource {
             threads
         };
         match self {
-            PipelineSource::FileJson { input, .. } | PipelineSource::FileFixed { input, .. } => {
+            PipelineSource::FileJson { input, .. }
+            | PipelineSource::FileFixed { input, .. }
+            | PipelineSource::FileRegex { input, .. } => {
                 if input.is_empty() {
                     return (0, 0, 1);
                 }
@@ -425,7 +480,7 @@ impl PipelineSource {
                     MorselSplit::WorkerRanges => (workers, workers, 0),
                 }
             }
-            PipelineSource::JsonFiles { paths, .. } => {
+            PipelineSource::JsonFiles { paths, .. } | PipelineSource::RegexFiles { paths, .. } => {
                 if paths.is_empty() {
                     return (0, 0, 0);
                 }
@@ -482,6 +537,17 @@ impl PipelineSource {
                 path: paths[morsel_id].clone(),
                 schema: self.schema(),
                 projection: projection.clone(),
+                cancelled,
+                stream: None,
+            }),
+            PipelineSource::FileRegex { input, scan } => {
+                let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
+                Box::new(scan.open(Box::new(FileRangeReader::new(input.clone(), cell, cancelled))))
+            }
+            PipelineSource::RegexFiles { paths, scan } => Box::new(RegexFileScan {
+                path: paths[morsel_id].clone(),
+                schema: scan.schema(),
+                scan: scan.clone(),
                 cancelled,
                 stream: None,
             }),

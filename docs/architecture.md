@@ -31,7 +31,8 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
-| `src/execution/datasource.rs`, `regex_format.rs` | Readers, compression detection, built-in and custom formats |
+| `src/execution/datasource.rs`, `regex_format.rs` | Readers, compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
+| `src/execution/regex_batch_scan.rs` | Batch scan of `clf`, `combined` and `--format-file` tables: one match per line, typed columns for the captures a query reads |
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON projection, and per-alias scoped join projections |
 | `src/execution/parallel.rs`, `json_gzip.rs` | Parallel-input eligibility, parallel framing COUNT, gzip aggregate pipeline |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
@@ -134,6 +135,23 @@ Whole-object references override narrower masks; array/index/wildcard and scoped
 shapes retain their safe full-value fallback. Nested selected values still use
 dynamic `Value` storage.
 
+Files of the regex formats — `clf`, `combined` and `--format-file` definitions — have a
+batch scan of their own (`regex_batch_scan.rs`). It matches each line once and builds typed
+columns (strings, `Int64`, `Float64`, and timestamps as values that keep their UTC offset)
+only for the captures the query reads, or for all of them in the pattern's order when the
+query reads whole records (`SELECT *` above a filter). Everything else is the row reader's
+(`Reader::read_record`): a line is what `read_line` frames and is trimmed before it is
+matched; a group that took no part in the match and `-` in a typed capture are NULL; and a
+line the pattern does not match, or a typed capture that does not convert, ends the scan
+with `Reader Error` at its row, after the rows before it. That holds for a capture the query
+does not read too, so an unread typed capture is still checked — only its value is not
+built. Lines of the built-in formats are split by a tokenizer (`tokenize_access_log`) where
+ASCII alone decides the pattern's one match, and by the pattern otherwise; their timestamp
+is decided without `chrono`'s format interpreter in the spelling servers write and by
+`chrono` in every other. Differential tests pin the tokenizer to the pattern, the timestamp
+path to `chrono`, and every projection of the scan to the row reader. The WHERE is not
+pushed into this scan: it runs as the batch filter above it.
+
 Equi-joins (`Node::HashJoin` for `INNER`, `LEFT`, and `RIGHT`) execute in the batch
 pipeline via `BatchHashJoinOperator` (`src/execution/batch_hash_join.rs`) whenever
 the join has at least one equality key, a batch-supported residual predicate, and
@@ -144,8 +162,9 @@ qualified (`MISSING`) versus bare (`NULL`/left-fallback) semantics. Set operatio
 (`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`) also execute in the batch pipeline
 via `BatchUnionOperator`, `BatchSetFilterOperator`, and multi-schema `BatchDistinctOperator`,
 opening right-hand inputs lazily on `UNION ALL` and computing independent per-branch
-projections. Non-equi cross/outer joins, stdin, complex table bindings, regex formats,
-and unsupported expression shapes retain row operators. Prefix LIMIT paths preserve
+projections. Non-equi cross/outer joins, stdin, complex table bindings, bare scans
+(`SELECT *` over a regex or fixed format with nothing else) and unsupported expression
+shapes retain row operators. Prefix LIMIT paths preserve
 demand-driven parsing and expression evaluation so they need not read later invalid rows.
 
 A join's rows follow its left input — each left row in order, with its matches in the right
@@ -287,7 +306,12 @@ The unified morsel-driven pipeline planner (`src/execution/pipeline/planner.rs`)
 decomposes composable subtrees (`DataSource -> [AttachScope | HashJoinProbe | Filter | Map]*`,
 or the same stages over a join built on its left input)
 into a `PipelineSource` and a bottom-up chain of `WorkerOp` stages executed inside
-parallel workers:
+parallel workers. A source is one plain file of at least 16 MiB read in newline-aligned
+ranges (JSONL, a fixed format, or a regex format: `FileJson`, `FileFixed`, `FileRegex`), the
+shards of a JSONL or regex-format table, one per task and opened by the worker that scans
+it, gzip shards included (`JsonFiles`, `RegexFiles`), or one gzip JSONL file (`GzipJson`).
+A gzip file of a fixed or regex format, and any smaller file, is scanned sequentially by the
+same scan operator, with the batch operators above it:
 
 - **`MorselStreamingStream`** (`sinks.rs`): schedules 256 KiB newline-aligned file
   morsels dynamically across workers with per-slot targeted condition variables,

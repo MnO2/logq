@@ -32,6 +32,40 @@ and equal to DuckDB's.
 - **Lean (`lean/Logq/Join.lean`)**: `bucketJoin_eq_joinSpec` — the join built on its left input by tagging, bucketing and replay returns exactly the nested-loop join's rows, order and first error, for every residual predicate; `tagRows_chunks` and `bucketJoin_chunks` — tagging the right input and emitting the join are the same at every morsel split; `joinSpec_swap_perm` — the swapped join is the same multiset when the residual cannot fail, with `swap_changes_order` and `swap_changes_first` as the counterexamples for order and `FIRST`. `Audit.lean` checks **262** theorems (up from 249). The differential test runs every `INNER` join on both build sides (`batch-left`, `parallel-left`).
 - **Found on the way, not changed** ([verification guide, section 7](docs/verification.md#7-deviations-and-open-findings)): when a join's build input fails, the row reader's JSON writer has already written `[` and the batch pipeline has written nothing; and in a join of three tables the row reader loses the first table's alias when a row of the third has a field of that name.
 
+## Unreleased — Batch scans for `clf`, `combined` and custom regex formats (2026-12-05)
+
+The profile, the row reader's behaviour the scan keeps, method and measurements:
+[`docs/performance/2026-12-05-regex-format-batch-scan.md`](docs/performance/2026-12-05-regex-format-batch-scan.md).
+Combined logs of 104.9 MB (592,678 lines) and 1.07 GB (6,067,084 lines); hyperfine medians of
+paired rounds with output discarded, a run during which a compiler or another benchmark was
+seen repeated; answers byte-identical to the previous binary in every cell.
+
+### Performance
+
+- **Files of the regex formats run on the batch pipeline (`src/execution/regex_batch_scan.rs`, `regex_format.rs`, `types.rs`, `pipeline/planner.rs`, `pipeline/source.rs`)**: `clf`, `combined` and `--format-file` tables were read by the row reader — one thread, and every capture of every line converted into a record (per line: seven strings, ten cloned and hashed capture names, a map and a `chrono` parse — three quarters of the time of a query that reads one integer). `RegexBatchScanOperator` matches a line once and builds typed columns only for the captures the query reads; it is a sequential scan for small, gzip and sharded inputs and the `FileRegex`/`RegexFiles` sources of the morsel pipeline, so filters, projections, GROUP BY, DISTINCT, top-N and join probes run in the scan workers. Lines of the built-in formats are split by a tokenizer where ASCII decides the pattern's one match and by the pattern otherwise (with the conversions pruned, 80% of the scan's samples were in the regex engine); their timestamp is checked without `chrono`'s format interpreter in the usual spelling.
+
+  | 1.07 GB, 6,067,084 lines | Before | After, 12 workers | After, one thread |
+  | --- | ---: | ---: | ---: |
+  | `select count(*) …` | 9,128 ms | 105 ms | 717 ms |
+  | `select path, status, body_bytes_sent … where status >= 500` | 9,265 ms | 134 ms | 841 ms |
+  | `select status, count(*) … group by status` | 10,009 ms | 125 ms | 791 ms |
+  | `select path, body_bytes_sent … order by body_bytes_sent desc limit 10` | 10,358 ms | 137 ms | 926 ms |
+  | `select min(timestamp), max(timestamp) …` | 9,924 ms | 129 ms | 840 ms |
+  | `select status, count(*) … group by status`, the same pattern as a `--format-file` | 9,838 ms | 667 ms | 3,019 ms |
+
+  On the 104.9 MB log the first four take 24–29 ms at default threads and 90–112 ms on one thread instead of 0.9–1.0 s, each run timed as its own invocation; timed back to back, as usual, 15–18 ms and 72–92 ms. Peak footprint over 1 GB goes from 3 MiB to 7–9 MiB with 12 workers and is unchanged on one thread. A gzip file of these formats is still scanned on one thread, and the WHERE is not pushed into the scan.
+
+### Changed
+
+- **`explain` reports `Execution pipeline: batch` for `clf`, `combined` and `regex` files.** Stdin and a bare `SELECT *` keep the row reader and are reported as `row`. The `dynamic format` fallback remains for JSONL queries whose fields cannot be determined (a wildcard path).
+- **What a query can observe is unchanged**, and now pinned: a line is trimmed before it is matched; a group that took no part in the match and `-` in a typed capture are NULL; a line the pattern does not match, or a typed capture that does not convert — whether or not the query reads it — is `Reader Error` at its row, after the rows before it.
+
+### Verification
+
+- **`tests/regex_scan_execution.rs`**: stdout, exit status and error against the stdin row pipeline for plain, gzip and sharded layouts at 1, 4 and default threads — aggregates, filters, projections with and without the timestamp, `SELECT *` above a filter, DISTINCT, top-N, full sorts, prefix LIMITs, joins and set operations over `combined`; `clf`; a custom format with every capture type, optional groups and an unnamed group; fourteen kinds of bad line at the first row, inside the second batch, at the last row and in the middle of a 17 MiB file; an empty table; unusable definition files.
+- **Differential unit tests**: every projection of the scan against `Reader::read_record` on generated and corrupted inputs through reader windows of 1 byte to 64 KiB; the tokenizer's captures against the pattern's on 600,000 lines; the timestamp path against `chrono` over the days of twelve years and single-byte mutations.
+- Two differences between thread settings that this work met, and that JSONL shows on the previous binary as well, are pinned where they hold exactly and described in the report: a float `SUM` grouped in scan workers rounds differently from the sequential sum, and a parallel `SELECT DISTINCT` prints nothing before a later `Reader Error`.
+
 ## Unreleased — `SELECT *` over JSONL in batches with late materialization (2026-12-05)
 
 Measurements, method and a re-measured table of the remaining gaps against DuckDB:
