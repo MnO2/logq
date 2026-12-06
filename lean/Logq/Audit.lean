@@ -93,10 +93,14 @@ assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable
   Join.joinSpec_inner_pure Join.flatMap_filter_swap_perm Join.joinSpec_swap_perm
   Join.joinSpec_swap_count Join.swap_changes_order Join.swap_changes_first
 
--- Semi-join / anti-join (`[NOT] IN (SELECT ...)`) and `EXISTS` short-circuiting, plus Grace Hash Join external spill.
+-- Semi-join / anti-join (`[NOT] IN (SELECT ...)`) and `EXISTS` short-circuiting, Grace Hash Join external spill,
+-- scoped column resolution (`ColumnScope`), and 3-table chained joins.
 assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquery
   Join.antiJoin_naive_null_counterexample Join.exists_eq_limit_one
   Join.lexPairCmp_lawful Join.sortByLexPair_eq_of_perm_strict Join.graceHashJoin_eq_joinSpec
+  Join.scopedJoin_preserves_left_alias Join.scopedJoin_bare_right_shadows
+  Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.chainedHashJoin_eq_chainedJoinSpec
+  Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok
 
 -- Set operations: UNION, INTERSECT, EXCEPT (batch streaming, multiplicities, and partitioned hash spill).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks

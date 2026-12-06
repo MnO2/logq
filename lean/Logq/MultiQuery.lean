@@ -22,6 +22,14 @@ def TableEnv.get (env : TableEnv) (name : String) : List Row :=
   | some (_, rs) => rs
   | none => []
 
+/-- Named table chunk layouts for parallel shard execution. -/
+abbrev ChunkEnv := List (String × List (List Row))
+
+def ChunkEnv.get (env : ChunkEnv) (name : String) : List (List Row) :=
+  match env.find? (·.1 == name) with
+  | some (_, cs) => cs
+  | none => []
+
 /-- Join variants modelled by the multi-table interpreter. -/
 inductive JoinKind where
   | inner
@@ -44,6 +52,10 @@ inductive MultiQuery where
   | single (table : String) (q : Query)
   | join (kind : JoinKind) (leftTbl rightTbl : String)
       (equiKeys : List (String × String)) (residual : Option Cond) (body : Query)
+  | join3 (kind1 : JoinKind) (t1 t2 : String)
+      (keys1 : List (String × String)) (res1 : Option Cond)
+      (kind2 : JoinKind) (t3 : String)
+      (keys2 : List (String × String)) (res2 : Option Cond) (body : Query)
   | setOp (op : SetOpKind) (leftTbl : String) (leftQ : Query) (rightTbl : String) (rightQ : Query)
   | cte (name : String) (defQ : MultiQuery) (body : MultiQuery)
   | inSubquery (neg : Bool) (outerTbl : String) (col : String) (sub : MultiQuery) (body : Query)
@@ -62,6 +74,7 @@ def lastSegment (s : String) : String :=
 def joinBodyColumns : Query → List String
   | .scan _ proj _ _ _ _ => proj.map (·.1)
   | .agg keys aggs _ _ _ _ _ _ => keys.map lastSegment ++ aggs.map (·.1)
+  | .star cols _ _ _ _ => cols
 
 /-- Stream join matches for a single probe row `l` one candidate at a time, invoking `step` on
 each emitted joined row immediately before evaluating the next candidate's residual (and emitting
@@ -201,6 +214,16 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
         let out ← scanJoinList probeKey merge nullPad resFn jt table distinct proj w none probeRows
         let out := orderRows cols order out
         return ⟨cols, applyOffsetLimit off lim out⟩
+    | .star cols w order lim off => do
+      let proj := cols.map fun c => (c, Expr.col c)
+      if order.isEmpty then
+        let budget := lim.map (fun k => off.getD 0 + k)
+        let out ← scanJoinList probeKey merge nullPad resFn jt table false proj w budget probeRows
+        return ⟨cols, applyOffsetLimit off lim out⟩
+      else
+        let out ← scanJoinList probeKey merge nullPad resFn jt table false proj w none probeRows
+        let out := orderRows cols order out
+        return ⟨cols, applyOffsetLimit off lim out⟩
     | .agg keys aggs w order lim off hav hid => do
       let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
       let allAggs := aggs ++ hid
@@ -210,6 +233,173 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
       let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
       let out := if order.isEmpty then out else orderRows visibleCols order out
       return ⟨visibleCols, applyOffsetLimit off lim out⟩
+
+/-- Stream rows through an arbitrary per-outer-row join folder (`foldOne`) into a `scan` body
+(with optional streaming `DISTINCT` and demand-driven `LIMIT`). -/
+def scanFoldStream (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (σ × Bool)) → σ → Row → Except EvalError (σ × Bool))
+    (distinct : Bool) (proj : List (String × Expr)) (w : Option Cond)
+    (lim : Option Nat) (probeRows : List Row) : Except EvalError (List (List Value)) :=
+  if lim == some 0 then .ok []
+  else
+    let step : (List (List Value) × List (List GKey) × Option Nat) → Row →
+        Except EvalError ((List (List Value) × List (List GKey) × Option Nat) × Bool)
+      | (acc, seen, some 0), _ => .ok ((acc, seen, some 0), true)
+      | (acc, seen, rem), r => do
+        if !(← passesWhere r w) then return ((acc, seen, rem), false)
+        let vs ← project r proj
+        let rk := rowKey vs
+        if distinct && seen.contains rk then
+          return ((acc, seen, rem), false)
+        else
+          let seen' := if distinct then seen ++ [rk] else seen
+          let rem' := rem.map (· - 1)
+          return ((acc ++ [vs], seen', rem'), rem' == some 0)
+    let rec go (st : List (List Value) × List (List GKey) × Option Nat) :
+        List Row → Except EvalError (List (List Value))
+      | [] => .ok st.1
+      | l :: ls => do
+        let (st', stop) ← foldOne step st l
+        if stop then .ok st'.1 else go st' ls
+    go ([], [], lim) probeRows
+
+/-- Stream rows through an arbitrary per-outer-row join folder (`foldOne`) into `GROUP BY`
+aggregation (either sequentially on `[probeRows]` or per-chunk for parallel execution). -/
+def aggFoldChunks (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (σ × Bool)) → σ → Row → Except EvalError (σ × Bool))
+    (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
+    (probeChunks : List (List Row)) : Except EvalError (List (List Value)) := do
+  let kinds := aggs.map (·.2.kind)
+  let init : List (Group Float) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
+  let step (gs : List (Group Float)) (r : Row) : Except EvalError (List (Group Float) × Bool) := do
+    if !(← passesWhere r w) then return (gs, false)
+    let kvals := keys.map r.get
+    let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
+    let gs' ← Group.insertRow f64Ops kinds gs (kvals, args)
+    return (gs', false)
+  let states ← probeChunks.mapM fun chunk =>
+    chunk.foldlM (init := init) fun gs l => do
+      let (gs', _) ← foldOne step gs l
+      return gs'
+  let merged := match states with
+    | [] => init
+    | s :: rest => rest.foldl (Group.mergeGroups f64Ops) s
+  merged.mapM fun g => do
+    let vals ← g.accs.mapM finalize
+    return g.rep ++ vals
+
+/-- Execute a left-deep 3-table chained join `((t1 <kind1> t2) <kind2> t3)`, sequentially or
+chunked along the leftmost probe table (matching `src/logical/parser.rs` and `pipeline/planner.rs`). -/
+def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
+    (kind1 : JoinKind) (t1 t2 : String) (keys1 : List (String × String)) (res1 : Option Cond)
+    (kind2 : JoinKind) (t3 : String) (keys2 : List (String × String)) (res2 : Option Cond)
+    (body : Query) : Except EvalError Result :=
+  if body.limit == some 0 then
+    .ok ⟨joinBodyColumns body, []⟩
+  else
+    let rows1 := env.get t1
+    let rows2 := env.get t2
+    let rows3 := env.get t3
+    let (jt1, probe1, probe1Chunks, build1, probeKey1, buildKey1, merge1, nullPad1) :
+        Join.JoinType × List Row × List (List Row) × List Row ×
+          (Row → List Value) × (Row → List Value) × (Row → Row → Row) × (Row → Row) :=
+      match kind1 with
+      | .right =>
+        ( Join.JoinType.left,
+          rows2,
+          match chunksOpt with | some ce => ce.get t2 | none => [rows2],
+          rows1,
+          fun r => keys1.map fun (_, rk) => r.get rk,
+          fun l => keys1.map fun (lk, _) => l.get lk,
+          fun r l => prefixRow t2 r ++ prefixRow t1 l,
+          fun r => prefixRow t2 r )
+      | .inner =>
+        ( Join.JoinType.inner,
+          rows1,
+          match chunksOpt with | some ce => ce.get t1 | none => [rows1],
+          rows2,
+          fun l => keys1.map fun (lk, _) => l.get lk,
+          fun r => keys1.map fun (_, rk) => r.get rk,
+          fun l r => prefixRow t1 l ++ prefixRow t2 r,
+          fun l => prefixRow t1 l )
+      | .left =>
+        ( Join.JoinType.left,
+          rows1,
+          match chunksOpt with | some ce => ce.get t1 | none => [rows1],
+          rows2,
+          fun l => keys1.map fun (lk, _) => l.get lk,
+          fun r => keys1.map fun (_, rk) => r.get rk,
+          fun l r => prefixRow t1 l ++ prefixRow t2 r,
+          fun l => prefixRow t1 l )
+    let resFn1 : Row → Row → Except EvalError Truth := fun l r =>
+      match res1 with
+      | none => .ok (some true)
+      | some c => whereTruth (merge1 l r) c
+    let finish (probeOuter : List Row) (probeOuterChunks : List (List Row))
+        (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (σ × Bool)) → σ → Row → Except EvalError (σ × Bool)) :
+        Except EvalError Result :=
+      match body with
+      | .scan distinct proj w order lim off => do
+        let cols := proj.map Prod.fst
+        if order.isEmpty then
+          let budget := lim.map (fun k => off.getD 0 + k)
+          let out ← scanFoldStream foldOne distinct proj w budget probeOuter
+          return ⟨cols, applyOffsetLimit off lim out⟩
+        else
+          let out ← scanFoldStream foldOne distinct proj w none probeOuter
+          let out := orderRows cols order out
+          return ⟨cols, applyOffsetLimit off lim out⟩
+      | .star cols w order lim off => do
+        let proj := cols.map fun c => (c, Expr.col c)
+        if order.isEmpty then
+          let budget := lim.map (fun k => off.getD 0 + k)
+          let out ← scanFoldStream foldOne false proj w budget probeOuter
+          return ⟨cols, applyOffsetLimit off lim out⟩
+        else
+          let out ← scanFoldStream foldOne false proj w none probeOuter
+          let out := orderRows cols order out
+          return ⟨cols, applyOffsetLimit off lim out⟩
+      | .agg keys aggs w order lim off hav hid => do
+        let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
+        let allAggs := aggs ++ hid
+        let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
+        let out ← aggFoldChunks foldOne keys allAggs w probeOuterChunks
+        let out ← filterHaving allCols hav out
+        let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
+        let out := if order.isEmpty then out else orderRows visibleCols order out
+        return ⟨visibleCols, applyOffsetLimit off lim out⟩
+    match kind2 with
+    | .right => do
+      -- `((t1 <kind1> t2) RIGHT JOIN t3)` lowers to `t3 LEFT JOIN (t1 <kind1> t2)`:
+      -- stage 1 is materialized as the build table for stage 2, then `t3` probes it.
+      let abRows ← Join.hashJoin probeKey1 buildKey1 merge1 nullPad1 resFn1 jt1 probe1 build1
+      let probeKey2 : Row → List Value := fun c => keys2.map fun (_, rk) => c.get rk
+      let buildKey2 : Row → List Value := fun ab => keys2.map fun (lk, _) => ab.get lk
+      let merge2 : Row → Row → Row := fun c ab => prefixRow t3 c ++ ab
+      let nullPad2 : Row → Row := fun c => prefixRow t3 c
+      let resFn2 : Row → Row → Except EvalError Truth := fun c ab =>
+        match res2 with
+        | none => .ok (some true)
+        | some cond => whereTruth (merge2 c ab) cond
+      let table2 := Join.buildTable buildKey2 abRows
+      let probe3Chunks := match chunksOpt with | some ce => ce.get t3 | none => [rows3]
+      finish rows3 probe3Chunks fun step st c =>
+        foldJoinRow probeKey2 merge2 nullPad2 resFn2 .left table2 step st c
+    | .inner | .left =>
+      let jt2 := if kind2 == .left then Join.JoinType.left else Join.JoinType.inner
+      let table1 := Join.buildTable buildKey1 build1
+      let probeKey2 : Row → List Value := fun ab => keys2.map fun (lk, _) => ab.get lk
+      let buildKey2 : Row → List Value := fun c => keys2.map fun (_, rk) => c.get rk
+      let merge2 : Row → Row → Row := fun ab c => ab ++ prefixRow t3 c
+      let nullPad2 : Row → Row := fun ab => ab
+      let resFn2 : Row → Row → Except EvalError Truth := fun ab c =>
+        match res2 with
+        | none => .ok (some true)
+        | some cond => whereTruth (merge2 ab c) cond
+      let table2 := Join.buildTable buildKey2 rows3
+      finish probe1 probe1Chunks fun step st p1 =>
+        foldJoinRow probeKey1 merge1 nullPad1 resFn1 jt1 table1
+          (fun st' ab => foldJoinRow probeKey2 merge2 nullPad2 resFn2 jt2 table2 step st' ab)
+          st p1
 
 /-- Deduplicate named rows by `SetOp.namedRowKey`, preserving first-occurrence order. -/
 def dedupNamedRows (rows : List Row) : List Row :=
@@ -285,18 +475,11 @@ def aggJoinChunked (probeKey : Row → List Value) (merge : Row → Row → Row)
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals
 
-/-- Named table chunk layouts for parallel shard execution. -/
-abbrev ChunkEnv := List (String × List (List Row))
-
-def ChunkEnv.get (env : ChunkEnv) (name : String) : List (List Row) :=
-  match env.find? (·.1 == name) with
-  | some (_, cs) => cs
-  | none => []
-
 /-- Whether the outer query has `LIMIT 0` (so no input or CTE needs to be evaluated). -/
 def MultiQuery.isLimitZero : MultiQuery → Bool
   | .single _ q => q.limit == some 0
   | .join _ _ _ _ _ body => body.limit == some 0
+  | .join3 _ _ _ _ _ _ _ _ _ body => body.limit == some 0
   | .cte _ _ body => body.isLimitZero
   | .inSubquery _ _ _ _ body => body.limit == some 0
   | .existsSubquery _ _ _ body => body.limit == some 0
@@ -306,6 +489,7 @@ def MultiQuery.isLimitZero : MultiQuery → Bool
 def MultiQuery.outputColumns : MultiQuery → List String
   | .single _ q => q.columns
   | .join _ _ _ _ _ body => joinBodyColumns body
+  | .join3 _ _ _ _ _ _ _ _ _ body => joinBodyColumns body
   | .cte _ _ body => body.outputColumns
   | .inSubquery _ _ _ _ body => body.columns
   | .existsSubquery _ _ _ body => body.columns
@@ -320,6 +504,8 @@ def firstColumnValues (res : Result) : Except EvalError (List Value) :=
 def runMultiQuery (env : TableEnv) : MultiQuery → Except EvalError Result
   | .single tbl q => runQuery (env.get tbl) q
   | .join kind l r keys res body => runJoin env kind l r keys res body
+  | .join3 k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body =>
+    runJoin3Body env none k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
   | .cte name defQ body =>
     if body.isLimitZero then .ok ⟨body.outputColumns, []⟩
@@ -351,7 +537,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
     if body.limit == some 0 then
       .ok ⟨joinBodyColumns body, []⟩
     else match body with
-    | .scan .. => runJoin env kind leftTbl rightTbl equiKeys residual body
+    | .scan .. | .star .. => runJoin env kind leftTbl rightTbl equiKeys residual body
     | .agg keys aggs w order lim off hav hid =>
       let (jt, probeChunks, buildRows, probeKey, buildKey, merge, nullPad) :
           Join.JoinType × List (List Row) × List Row × (Row → List Value) × (Row → List Value) ×
@@ -395,6 +581,8 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
         let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
         let out := if order.isEmpty then out else orderRows visibleCols order out
         return ⟨visibleCols, applyOffsetLimit off lim out⟩
+  | .join3 k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body =>
+    runJoin3Body env (some chunks) k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
   | .cte name defQ body =>
     if body.isLimitZero then .ok ⟨body.outputColumns, []⟩

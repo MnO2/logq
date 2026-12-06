@@ -272,6 +272,11 @@ def parseQuery : SExp → Except String Query
       | _ => .error "malformed key"
     return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
       (← parseHaving hav) (← parseHiddenAggs hid)
+  | .list [.atom "star", .list (.atom "cols" :: cs), w, o, l, off] => do
+    let cols ← cs.mapM fun
+      | .atom n => .ok n
+      | _ => .error "malformed star col"
+    return .star cols (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
   | _ => .error "malformed query"
 
 def parseJoinKind : String → Except String JoinKind
@@ -302,6 +307,17 @@ partial def parseMultiQuery : SExp → Except String MultiQuery
       | .list [.atom lk, .atom rk] => .ok (lk, rk)
       | _ => .error "malformed join key pair"
     return .join kind lt rt keys (← parseResidual res) (← parseQuery body)
+  | .list [.atom "join3", .atom k1, .atom t1, .atom t2, .list (.atom "keys" :: ks1), res1,
+      .atom k2, .atom t3, .list (.atom "keys" :: ks2), res2, body] => do
+    let kind1 ← parseJoinKind k1
+    let kind2 ← parseJoinKind k2
+    let keys1 ← ks1.mapM fun
+      | .list [.atom lk, .atom rk] => .ok (lk, rk)
+      | _ => .error "malformed join3 key1 pair"
+    let keys2 ← ks2.mapM fun
+      | .list [.atom lk, .atom rk] => .ok (lk, rk)
+      | _ => .error "malformed join3 key2 pair"
+    return .join3 kind1 t1 t2 keys1 (← parseResidual res1) kind2 t3 keys2 (← parseResidual res2) (← parseQuery body)
   | .list [.atom "setop", .atom op, .atom lt, lq, .atom rt, rq] => do
     return .setOp (← parseSetOpKind op) lt (← parseQuery lq) rt (← parseQuery rq)
   | .list [.atom "cte", .atom name, defQ, body] => do

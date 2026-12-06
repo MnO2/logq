@@ -1308,7 +1308,8 @@ enum M {
     Float(u64),
     Bool(bool),
     Str(String),
-    Absent,
+    Null,
+    Missing,
 }
 
 /// The model's answer to one query.
@@ -1329,7 +1330,8 @@ impl Answer {
 
 fn decode_value(tokens: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) -> M {
     match tokens.next().map(String::as_str) {
-        Some("null") | Some("missing") => M::Absent,
+        Some("null") => M::Null,
+        Some("missing") => M::Missing,
         Some("(") => {
             let tag = tokens.next().unwrap().clone();
             let value = if tokens.peek().map(|t| t.as_str()) == Some(")") {
@@ -1394,7 +1396,7 @@ fn parse_answers(text: &str) -> Vec<Answer> {
 /// binary64 bit pattern (including `-0.0`).
 fn same_value(model: &M, json: &Json) -> bool {
     match model {
-        M::Absent => json.is_null(),
+        M::Null | M::Missing => json.is_null(),
         M::Bool(b) => json.as_bool() == Some(*b),
         M::Str(s) => json.as_str() == Some(s.as_str()),
         M::Int(i) => json.is_i64() && json.as_i64() == Some(*i),
@@ -1407,6 +1409,18 @@ fn same_value(model: &M, json: &Json) -> bool {
             }
         }
     }
+}
+
+/// For `SELECT *` over JSONL: `M::Missing` MUST be omitted from the JSON object, while `M::Null`
+/// MUST be present with value `null` (and any extra nested field like `"meta"` is ignored here
+/// and checked separately via exact byte-for-byte comparison with the row pipeline).
+fn same_star_row(model: &[M], columns: &[String], json: &Json) -> bool {
+    let Some(object) = json.as_object() else { return false };
+    columns.iter().zip(model).all(|(col, expected)| match expected {
+        M::Missing => !object.contains_key(col),
+        M::Null => object.get(col) == Some(&Json::Null),
+        other => object.get(col).is_some_and(|actual| same_value(other, actual)),
+    })
 }
 
 fn same_row(model: &[M], columns: &[String], json: &Json) -> bool {
@@ -2412,6 +2426,212 @@ impl Gen<'_> {
             compare: Compare::Exact,
         }
     }
+
+    /// Generate a 3-table left-deep chained join `((a <kind1> b) <kind2> c)` mixing
+    /// `INNER`/`LEFT`/`RIGHT`, colliding field names (`k`, `x`, `y`, `s`, `b`) across all 3
+    /// tables, optional residuals on both stages, post-join `WHERE`, and either `scan` or
+    /// `GROUP BY` (exercising `ColumnScope` and `chainedHashJoin_eq_chainedJoinSpec`).
+    fn join3_query(&mut self, kind1: &'static str, kind2: &'static str) -> Query {
+        const THIRD_COLS: [&str; 5] = ["c.k", "c.x", "c.y", "c.s", "c.b"];
+        const ALL3_COLS: [&str; 15] = [
+            "a.k", "a.x", "a.y", "a.s", "a.b", "b.k", "b.x", "b.y", "b.s", "b.b", "c.k", "c.x", "c.y", "c.s", "c.b",
+        ];
+        let sql_kind = |k: &str| match k {
+            "inner" => "inner join",
+            "left" => "left join",
+            "right" => "right join",
+            _ => unreachable!(),
+        };
+        let keys1: Vec<(&'static str, &'static str)> = if self.rng.chance(70) {
+            vec![("k", "k")]
+        } else {
+            vec![("k", "k"), ("b", "b")]
+        };
+        let left2_prefix = if self.rng.chance(55) { "a" } else { "b" };
+        let keys2: Vec<(&'static str, &'static str)> = if self.rng.chance(75) {
+            vec![(if left2_prefix == "a" { "a.k" } else { "b.k" }, "k")]
+        } else {
+            vec![
+                (if left2_prefix == "a" { "a.k" } else { "b.k" }, "k"),
+                (if left2_prefix == "a" { "a.b" } else { "b.b" }, "b"),
+            ]
+        };
+        let res1: Option<C> = self.rng.chance(35).then(|| {
+            let rel = self.rng.pick(&["=", "!=", "<", "<=", ">", ">="]);
+            C::Cmp(
+                rel,
+                E::Col(self.rng.pick(&LEFT_COLS)),
+                E::Col(self.rng.pick(&RIGHT_COLS)),
+            )
+        });
+        let res2: Option<C> = self.rng.chance(35).then(|| {
+            let rel = self.rng.pick(&["=", "!=", "<", "<=", ">", ">="]);
+            C::Cmp(
+                rel,
+                E::Col(self.rng.pick(&BOTH_COLS)),
+                E::Col(self.rng.pick(&THIRD_COLS)),
+            )
+        });
+        let post_where: Option<C> = match self.rng.below(6) {
+            0 => None,
+            1 => Some(self.pure_side_cond(&LEFT_COLS)),
+            2 => Some(self.pure_side_cond(&RIGHT_COLS)),
+            3 => Some(self.pure_side_cond(&THIRD_COLS)),
+            4 => Some(C::And(
+                Box::new(self.pure_side_cond(&LEFT_COLS)),
+                Box::new(self.pure_side_cond(&THIRD_COLS)),
+            )),
+            _ => Some(self.scoped_cond(&ALL3_COLS, 1)),
+        };
+
+        let is_agg = self.rng.chance(40);
+        let rng = &mut *self.rng;
+        let mut on1_parts: Vec<String> = keys1.iter().map(|(l, r)| format!("a.{l} = b.{r}")).collect();
+        if let Some(r1) = &res1 {
+            on1_parts.push(format!("({})", r1.sql(rng)));
+        }
+        let mut on2_parts: Vec<String> = keys2.iter().map(|(l, r)| format!("{l} = c.{r}")).collect();
+        if let Some(r2) = &res2 {
+            on2_parts.push(format!("({})", r2.sql(rng)));
+        }
+        let keys1_model = keys1
+            .iter()
+            .map(|(l, r)| format!("({l} {r})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let keys2_model = keys2
+            .iter()
+            .map(|(l, r)| format!("({l} {r})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let res1_model = match &res1 {
+            Some(c) => format!("(res {})", c.model()),
+            None => "(res)".into(),
+        };
+        let res2_model = match &res2 {
+            Some(c) => format!("(res {})", c.model()),
+            None => "(res)".into(),
+        };
+        let from_sql = format!(
+            "from a {} b on {} {} c on {}",
+            sql_kind(kind1),
+            on1_parts.join(" and "),
+            sql_kind(kind2),
+            on2_parts.join(" and "),
+        );
+
+        if !is_agg {
+            let distinct = self.rng.chance(25);
+            let mut proj: Vec<(String, E)> = vec![
+                ("c0".into(), E::Col("a.k")),
+                ("c1".into(), E::Col("b.k")),
+                ("c2".into(), E::Col("c.k")),
+            ];
+            if self.rng.chance(70) {
+                proj.push(("c3".into(), self.scoped_expr(&ALL3_COLS, 1)));
+            }
+            let order: Vec<(String, bool)> = if self.rng.chance(55) {
+                let n = 1 + self.rng.below(proj.len());
+                proj.iter()
+                    .take(n)
+                    .map(|(c, _)| (c.clone(), self.rng.chance(50)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let limit = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 2, 4, 10]));
+            let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2, 5]));
+            let rng = &mut *self.rng;
+            let items: Vec<String> = proj.iter().map(|(n, e)| format!("{} as {n}", e.sql(rng))).collect();
+            let mut sql = format!(
+                "select {}{} {from_sql}",
+                if distinct { "distinct " } else { "" },
+                items.join(", ")
+            );
+            if let Some(w) = &post_where {
+                write!(sql, " where {}", w.sql(rng)).unwrap();
+            }
+            push_order_limit(&mut sql, rng, &order, limit, offset);
+            let proj_model: Vec<String> = proj.iter().map(|(n, e)| format!("({n} {})", e.model())).collect();
+            let body_model = format!(
+                "(scan {} (proj {}) {} {} {} {})",
+                u8::from(distinct),
+                proj_model.join(" "),
+                where_model(&post_where),
+                order_model(&order),
+                limit_model(limit),
+                offset_model(offset)
+            );
+            let model = format!(
+                "(join3 {kind1} a b (keys {keys1_model}) {res1_model} {kind2} c (keys {keys2_model}) {res2_model} {body_model})"
+            );
+            Query {
+                sql,
+                model,
+                compare: Compare::Exact,
+            }
+        } else {
+            let group_keys: Vec<(&'static str, &'static str)> = match self.rng.below(3) {
+                0 => vec![("a.k", "k"), ("c.b", "b")],
+                1 => vec![("b.k", "k"), ("c.s", "s")],
+                _ => vec![("c.k", "k"), ("a.b", "b")],
+            };
+            let aggs: Vec<(String, Agg)> = (0..1 + self.rng.below(2))
+                .map(|i| {
+                    let func = self.rng.pick(&AGG_FUNCS);
+                    let arg = (func != "countstar").then(|| E::Col(self.rng.pick(&ALL3_COLS)));
+                    (format!("a{i}"), Agg { func, arg })
+                })
+                .collect();
+            let mut out_cols: Vec<String> = aggs.iter().map(|(n, _)| n.clone()).collect();
+            out_cols.extend(group_keys.iter().map(|(_, alias)| (*alias).to_string()));
+            let (order, limit, offset, compare) = if self.rng.chance(60) {
+                let n = 1 + self.rng.below(out_cols.len());
+                let order: Vec<_> = out_cols
+                    .iter()
+                    .take(n)
+                    .map(|c| (c.clone(), self.rng.chance(50)))
+                    .collect();
+                let limit = self.rng.chance(50).then(|| self.rng.pick(&[0usize, 1, 2, 4, 20]));
+                let offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
+                (order, limit, offset, Compare::Exact)
+            } else {
+                (Vec::new(), None, None, Compare::Multiset)
+            };
+            let rng = &mut *self.rng;
+            let mut items: Vec<String> = group_keys.iter().map(|(k, _)| (*k).to_string()).collect();
+            for (name, agg) in &aggs {
+                items.push(format!("{} as {name}", agg_sql(agg, rng)));
+            }
+            let mut sql = format!("select {} {from_sql}", items.join(", "));
+            if let Some(w) = &post_where {
+                write!(sql, " where {}", w.sql(rng)).unwrap();
+            }
+            let gb_keys: Vec<&str> = group_keys.iter().map(|(k, _)| *k).collect();
+            write!(sql, " group by {}", gb_keys.join(", ")).unwrap();
+            push_order_limit(&mut sql, rng, &order, limit, offset);
+            let aggs_model: Vec<String> = aggs
+                .iter()
+                .map(|(name, agg)| match &agg.arg {
+                    None => format!("({name} countstar)"),
+                    Some(e) => format!("({name} {} {})", agg.func, e.model()),
+                })
+                .collect();
+            let body_model = format!(
+                "(agg (keys {}) (aggs {}) {} {} {} {})",
+                gb_keys.join(" "),
+                aggs_model.join(" "),
+                where_model(&post_where),
+                order_model(&order),
+                limit_model(limit),
+                offset_model(offset)
+            );
+            let model = format!(
+                "(join3 {kind1} a b (keys {keys1_model}) {res1_model} {kind2} c (keys {keys2_model}) {res2_model} {body_model})"
+            );
+            Query { sql, model, compare }
+        }
+    }
 }
 
 fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, String> {
@@ -2419,9 +2639,10 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
     command.args(["query", "--output", "json"]);
     let full_a = dir.join("a.jsonl");
     let full_b = dir.join("b.jsonl");
+    let full_c = dir.join("c.jsonl");
     let pipeline = spill_base(&mut command, sql, pipeline);
-    // `-left`: every INNER hash join builds its table on its left input whatever the sizes of
-    // the tables (`src/execution/join_build.rs`), and the workers emit it in morsels of one to
+    // `-left`: every INNER/LEFT hash join builds its table on its left input whatever the sizes
+    // of the tables (`src/execution/join_build.rs`), and the workers emit it in morsels of one to
     // three candidate pairs; without it the sizes decide and a small join is one morsel.
     command
         .env_remove("LOGQ_JOIN_BUILD")
@@ -2439,6 +2660,8 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
         "row" => {
             command.args(["--threads", "1", "--table", "a:jsonl=stdin", "--table"]);
             command.arg(format!("b:jsonl={}", full_b.display()));
+            command.arg("--table");
+            command.arg(format!("c:jsonl={}", full_c.display()));
             command.stdin(Stdio::from(std::fs::File::open(&full_a).unwrap()));
         }
         "batch" => {
@@ -2446,6 +2669,8 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
             command.arg(format!("a:jsonl={}", full_a.display()));
             command.arg("--table");
             command.arg(format!("b:jsonl={}", full_b.display()));
+            command.arg("--table");
+            command.arg(format!("c:jsonl={}", full_c.display()));
             command.stdin(Stdio::null());
         }
         "parallel" => {
@@ -2455,10 +2680,15 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
             let shards_b: Vec<String> = (0..3)
                 .map(|i| dir.join(format!("b-part-{i}.jsonl")).display().to_string())
                 .collect();
+            let shards_c: Vec<String> = (0..3)
+                .map(|i| dir.join(format!("c-part-{i}.jsonl")).display().to_string())
+                .collect();
             command.args(["--threads", "4", "--table"]);
             command.arg(format!("a:jsonl={}", shards_a.join(",")));
             command.arg("--table");
             command.arg(format!("b:jsonl={}", shards_b.join(",")));
+            command.arg("--table");
+            command.arg(format!("c:jsonl={}", shards_c.join(",")));
             command.stdin(Stdio::null());
         }
         other => panic!("unknown multi-table pipeline {other}"),
@@ -2506,6 +2736,7 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     };
     let table_a = gen_table(&mut rng, 28);
     let table_b = gen_table(&mut rng, 22);
+    let table_c = gen_table(&mut rng, 18);
 
     let write_sharded = |prefix: &str, table: &[Vec<(&str, V)>], rng: &mut Rng| -> (usize, usize) {
         let rows = table.len();
@@ -2526,12 +2757,23 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     };
     let cuts_a = write_sharded("a", &table_a, &mut rng);
     let cuts_b = write_sharded("b", &table_b, &mut rng);
+    let cuts_c = write_sharded("c", &table_c, &mut rng);
 
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
-        let mut qs = Vec::with_capacity(16);
+        let mut qs = Vec::with_capacity(22);
         for kind in ["inner", "inner", "left", "left", "right", "right"] {
             qs.push(generator.join_query(kind));
+        }
+        for (k1, k2) in [
+            ("inner", "inner"),
+            ("inner", "left"),
+            ("left", "inner"),
+            ("left", "left"),
+            ("right", "inner"),
+            ("left", "right"),
+        ] {
+            qs.push(generator.join3_query(k1, k2));
         }
         for op in [
             "union-all",
@@ -2562,12 +2804,17 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
         writeln!(case, "(row {})", fields.join(" ")).unwrap();
     }
+    writeln!(case, "(table c)").unwrap();
+    for row in &table_c {
+        let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
+        writeln!(case, "(row {})", fields.join(" ")).unwrap();
+    }
     for q in &generated {
         writeln!(case, "(query {})", q.model).unwrap();
         writeln!(
             case,
-            "(query-multi-chunks ((a {} {}) (b {} {})) {})",
-            cuts_a.0, cuts_a.1, cuts_b.0, cuts_b.1, q.model
+            "(query-multi-chunks ((a {} {}) (b {} {}) (c {} {})) {})",
+            cuts_a.0, cuts_a.1, cuts_b.0, cuts_b.1, cuts_c.0, cuts_c.1, q.model
         )
         .unwrap();
     }
@@ -2618,10 +2865,22 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
             // left table's sequential order and keeps the sums of that order at every thread count.
             let bytes_a = shard_bytes(dir.path(), "a");
             let bytes_b = shard_bytes(dir.path(), "b");
-            let auto_left_build = ((q.sql.contains(" inner join ") || q.sql.contains(" left join "))
-                && bytes_b > 0
-                && bytes_a <= bytes_b / 2)
-                || (q.sql.contains(" right join ") && bytes_a > 0 && bytes_b <= bytes_a / 2);
+            let auto_left_build = if q.model.starts_with("(join3 ") {
+                let is_right2 = q.sql.contains(" right join c ");
+                let is_right1 = q.sql.contains(" right join b ");
+                if is_right2 {
+                    false
+                } else if is_right1 {
+                    bytes_a > 0 && bytes_b <= bytes_a / 2
+                } else {
+                    bytes_b > 0 && bytes_a <= bytes_b / 2
+                }
+            } else {
+                ((q.sql.contains(" inner join ") || q.sql.contains(" left join "))
+                    && bytes_b > 0
+                    && bytes_a <= bytes_b / 2)
+                    || (q.sql.contains(" right join ") && bytes_a > 0 && bytes_b <= bytes_a / 2)
+            };
             let seq_join = pipeline.ends_with("-left") || pipeline.ends_with("-jspill") || auto_left_build;
             let answer = if pipeline.starts_with("parallel") && !seq_join {
                 chunked_answer
@@ -2696,9 +2955,9 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
     });
     let join_spill_runs = JOIN_SPILL_RUNS.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "lean multi-table differential: {scenarios} table pairs, {} join/setop/CTE/subquery queries, \
+        "lean multi-table differential: {scenarios} table triples, {} join/join3/setop/CTE/subquery queries, \
          {join_spill_runs} forced-jspill runs (Grace Hash Join + SetOp spill), {} divergences",
-        scenarios * 16,
+        scenarios * 22,
         failures.len()
     );
     assert!(
@@ -2708,6 +2967,344 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
     assert!(
         failures.is_empty(),
         "{} multi-table divergences from the Lean model; first ones:\n{}",
+        failures.len(),
+        failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Run a `SELECT *` query returning raw stdout bytes (so clean-line zero-DOM vs fallback DOM
+/// serialization can be compared byte-for-byte across `row`, `batch`, and `parallel`).
+fn run_logq_star_raw(dir: &Path, sql: &str, pipeline: &str, output_fmt: &str) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+    command.args(["query", "--output", output_fmt]);
+    let full = dir.join("table.jsonl");
+    let pipeline = spill_base(&mut command, sql, pipeline);
+    match pipeline {
+        "row" => {
+            command.args(["--threads", "1", "--table", "it:jsonl=stdin"]);
+            command.stdin(Stdio::from(std::fs::File::open(&full).unwrap()));
+        }
+        "batch" => {
+            command.args(["--threads", "1", "--table"]);
+            command.arg(format!("it:jsonl={}", full.display()));
+            command.stdin(Stdio::null());
+        }
+        "parallel" => {
+            let shards: Vec<String> = (0..3)
+                .map(|i| dir.join(format!("part-{i}.jsonl")).display().to_string())
+                .collect();
+            command.args(["--threads", "4", "--table"]);
+            command.arg(format!("it:jsonl={}", shards.join(",")));
+            command.stdin(Stdio::null());
+        }
+        other => panic!("unknown star pipeline {other}"),
+    }
+    command.arg(sql);
+    let output = command.output().unwrap();
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(output.stdout)
+}
+
+/// Render a JSON value using canonical `serde_json` formatting so clean lines exercise the
+/// zero-DOM `canonical_json_bytes` fast path in `src/execution/star_scan.rs`.
+fn canonical_json_value(v: &V) -> String {
+    match v {
+        V::Int(i) => i.to_string(),
+        V::Float(f) => serde_json::to_string(f).unwrap(),
+        V::Bool(b) => b.to_string(),
+        V::Str(s) => serde_json::to_string(s).unwrap(),
+        V::Null => "null".into(),
+        V::Missing => unreachable!("MISSING is an absent field"),
+    }
+}
+
+/// Build one JSONL line (either clean canonical or deliberately dirty non-canonical) AND the
+/// exact decoded `Row` fields for the Lean model.
+fn generate_star_line(rng: &mut Rng) -> (String, Vec<(&'static str, V)>) {
+    let mut generator = Gen { rng };
+    let mut row: Vec<(&'static str, V)> = Vec::new();
+    for field in ["k", "x", "y", "s", "b"] {
+        let v = generator.value(field);
+        if v != V::Missing {
+            row.push((field, v));
+        }
+    }
+    let dirty_kind = rng.below(10);
+    // 50% clean canonical JSON (zero spaces, canonical escapes/floats) -> zero-DOM fast path!
+    if dirty_kind < 5 {
+        let mut fields: Vec<String> = row
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":{}", canonical_json_value(v)))
+            .collect();
+        if rng.chance(30) {
+            fields.push("\"meta\":{\"a\":1,\"b\":\"ok\"}".to_string());
+        }
+        return (format!("{{{}}}\n", fields.join(",")), row);
+    }
+    // 50% dirty non-canonical JSON variants -> must fall back cleanly & match row oracle byte-for-byte!
+    match dirty_kind {
+        5 => {
+            // Extra interior & exterior whitespace.
+            let fields: Vec<String> = row
+                .iter()
+                .map(|(k, v)| format!(" \"{k}\" : {} ", canonical_json_value(v)))
+                .collect();
+            (format!("  {{ {} }}  \n", fields.join(" , ")), row)
+        }
+        6 => {
+            // Duplicate key (last wins in RecordDecoder; model receives the final value).
+            let mut fields: Vec<String> = Vec::new();
+            if let Some((first_k, _)) = row.first() {
+                fields.push(format!("\"{first_k}\":999999"));
+            }
+            for (k, v) in &row {
+                fields.push(format!("\"{k}\":{}", canonical_json_value(v)));
+            }
+            (format!("{{{}}}\n", fields.join(",")), row)
+        }
+        7 => {
+            // Non-canonical string escapes (`\u0061` for `a`, `\/` for `/`).
+            let mut fields: Vec<String> = Vec::new();
+            for (k, v) in &row {
+                if *k == "s" {
+                    if let V::Str(s) = v {
+                        let escaped = canonical_json_value(v).replace('a', "\\u0061").replace('/', "\\/");
+                        fields.push(format!("\"s\":{escaped}"));
+                        let _ = s;
+                        continue;
+                    }
+                }
+                fields.push(format!("\"{k}\":{}", canonical_json_value(v)));
+            }
+            (format!("{{{}}}\n", fields.join(",")), row)
+        }
+        8 => {
+            // Non-canonical numeric spellings (`-0` -> `-0.0`, `1e2` -> `100.0`, `1.00` -> `1.0`).
+            let (raw_num, model_val) = match rng.below(3) {
+                0 => ("-0", V::Float(-0.0)),
+                1 => ("1e2", V::Float(100.0)),
+                _ => ("1.00", V::Float(1.0)),
+            };
+            row.retain(|(k, _)| *k != "y");
+            row.push(("y", model_val));
+            let mut fields: Vec<String> = Vec::new();
+            for (k, v) in &row {
+                if *k == "y" {
+                    fields.push(format!("\"y\":{raw_num}"));
+                } else {
+                    fields.push(format!("\"{k}\":{}", canonical_json_value(v)));
+                }
+            }
+            (format!("{{{}}}\n", fields.join(",")), row)
+        }
+        _ => {
+            // Nested object with duplicate inner key (canonical_json_bytes must reject & fall back).
+            let mut fields: Vec<String> = row
+                .iter()
+                .map(|(k, v)| format!("\"{k}\":{}", canonical_json_value(v)))
+                .collect();
+            fields.push("\"meta\":{\"a\":1,\"a\":2}".to_string());
+            (format!("{{{}}}\n", fields.join(",")), row)
+        }
+    }
+}
+
+fn star_scenario(model: &Path, seed: u64) -> Vec<String> {
+    let mut rng = Rng(seed ^ 0x57A4_57A4_9E37_79B9);
+    let dir = tempfile::Builder::new().prefix("logq-diff-star-").tempdir().unwrap();
+    let rows = rng.below(36);
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    let mut table: Vec<Vec<(&'static str, V)>> = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        let (line, row) = generate_star_line(&mut rng);
+        lines.push(line);
+        table.push(row);
+    }
+    let cut1 = rng.below(rows + 1);
+    let cut2 = cut1 + rng.below(rows - cut1 + 1);
+    let mut full = String::new();
+    for (i, range) in [0..cut1, cut1..cut2, cut2..rows].into_iter().enumerate() {
+        let mut shard = String::new();
+        for line in &lines[range] {
+            shard.push_str(line);
+        }
+        full.push_str(&shard);
+        std::fs::write(dir.path().join(format!("part-{i}.jsonl")), shard).unwrap();
+    }
+    std::fs::write(dir.path().join("table.jsonl"), &full).unwrap();
+
+    let generated: Vec<Query> = {
+        let mut generator = Gen { rng: &mut rng };
+        let mut qs = Vec::with_capacity(10);
+        for i in 0..10 {
+            let filter = if i == 0 {
+                None
+            } else {
+                generator.rng.chance(80).then(|| generator.cond(1))
+            };
+            let order: Vec<(String, bool)> = if i % 2 == 1 {
+                let n = 1 + generator.rng.below(3);
+                ["k", "x", "s"]
+                    .iter()
+                    .take(n)
+                    .map(|c| ((*c).to_string(), generator.rng.chance(50)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let limit = generator
+                .rng
+                .chance(55)
+                .then(|| generator.rng.pick(&[0usize, 1, 3, 7, 50]));
+            let offset = generator.rng.chance(35).then(|| generator.rng.pick(&[0usize, 1, 2, 5]));
+            let rng = &mut *generator.rng;
+            let mut sql = String::from("select * from it");
+            if let Some(c) = &filter {
+                write!(sql, " where {}", c.sql(rng)).unwrap();
+            }
+            push_order_limit(&mut sql, rng, &order, limit, offset);
+            let model_str = format!(
+                "(star (cols k x y s b) {} {} {} {})",
+                where_model(&filter),
+                order_model(&order),
+                limit_model(limit),
+                offset_model(offset)
+            );
+            qs.push(Query {
+                sql,
+                model: model_str,
+                compare: Compare::Exact,
+            });
+        }
+        qs
+    };
+
+    let (seq_answers, _) = model_answers(
+        model,
+        &dir.path().join("case.txt"),
+        &table,
+        (cut1, cut2),
+        &generated,
+        seed,
+    );
+
+    let mut failures = Vec::new();
+    for (q, answer) in generated.iter().zip(&seq_answers) {
+        let mut pipelines = vec!["row", "batch", "parallel"];
+        if is_full_sort(&q.sql) {
+            pipelines.extend(["batch-spill", "parallel-spill"]);
+        }
+        for output_fmt in ["json", "ndjson"] {
+            let mut row_bytes_ref: Option<Vec<u8>> = None;
+            for &pipeline in &pipelines {
+                let raw = run_logq_star_raw(dir.path(), &q.sql, pipeline, output_fmt);
+                if pipeline == "row" {
+                    if let Ok(bytes) = &raw {
+                        row_bytes_ref = Some(bytes.clone());
+                    }
+                } else if let (Some(expected_bytes), Ok(actual_bytes)) = (&row_bytes_ref, &raw) {
+                    if actual_bytes != expected_bytes {
+                        failures.push(format!(
+                            "star byte diverge ({output_fmt}): seed {seed}, pipeline {pipeline}\n  sql:   {}\n  row:   {:?}\n  pipe:  {:?}\n  dir:   {}",
+                            q.sql,
+                            String::from_utf8_lossy(expected_bytes),
+                            String::from_utf8_lossy(actual_bytes),
+                            dir.path().display()
+                        ));
+                    }
+                }
+                let parsed: Result<Vec<Json>, String> = match raw {
+                    Err(e) => Err(e),
+                    Ok(bytes) if output_fmt == "json" => match serde_json::from_slice::<Json>(&bytes) {
+                        Ok(Json::Array(rows)) => Ok(rows),
+                        other => Err(format!("unparseable json output {other:?}")),
+                    },
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let mut rows = Vec::new();
+                        let mut bad = None;
+                        for line in text.lines() {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            match serde_json::from_str::<Json>(line) {
+                                Ok(v) => rows.push(v),
+                                Err(e) => {
+                                    bad = Some(format!("unparseable ndjson line {line:?}: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                        match bad {
+                            Some(e) => Err(e),
+                            None => Ok(rows),
+                        }
+                    }
+                };
+                let agree = match (answer, &parsed) {
+                    (Answer::Error(kind), Err(stderr)) => error_kind(stderr) == Some(kind.as_str()),
+                    (Answer::Rows(columns, rows), Ok(json)) => {
+                        rows.len() == json.len() && rows.iter().zip(json).all(|(m, j)| same_star_row(m, columns, j))
+                    }
+                    _ => false,
+                };
+                if !agree {
+                    failures.push(format!(
+                        "star diverge ({output_fmt}): seed {seed}, pipeline {pipeline}\n  sql:   {}\n  model: {}\n  lean:  {}\n  rust:  {parsed:?}\n  dir:   {}",
+                        q.sql,
+                        q.model,
+                        answer.describe(),
+                        dir.path().display()
+                    ));
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        let _ = dir.keep();
+    }
+    failures
+}
+
+#[test]
+fn logq_agrees_with_the_lean_model_on_select_star() {
+    let Some(model) = model_path() else { return };
+    let scenarios: u64 = std::env::var("LOGQ_DIFF_SCENARIOS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(48);
+    let first: u64 = std::env::var("LOGQ_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as u64;
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let model = &model;
+                scope.spawn(move || {
+                    let mut failures = Vec::new();
+                    let mut seed = first + w;
+                    while seed < first + scenarios {
+                        failures.extend(star_scenario(model, seed));
+                        seed += workers;
+                    }
+                    failures
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    eprintln!(
+        "lean SELECT * differential: {scenarios} mixed clean/dirty tables, {} queries (json + ndjson, byte-exact vs row oracle), {} divergences",
+        scenarios * 10,
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} SELECT * divergences from the Lean model / row oracle; first ones:\n{}",
         failures.len(),
         failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
     );

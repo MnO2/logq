@@ -1700,4 +1700,279 @@ theorem graceHashJoin_eq_joinSpec (leftKey : α → List Value) (rightKey : β �
 
 end GraceSpill
 
+/-! ## Scoped Column Resolution (`ColumnScope`) and 3-Table Chained Joins
+
+Models `ColumnScope` and `resolve_column_path` (`src/execution/batch.rs`) across multi-way joins
+and proves that:
+1. Appending right-side columns with a distinct alias (or `bareOnly` LEFT JOIN NULL-padding)
+   never shadows an earlier table's qualified alias (`scopedJoin_preserves_left_alias`).
+2. Appending a right-side column that allows bare access shadows an earlier bare column of the
+   same name (`scopedJoin_bare_right_shadows`), whereas `qualifiedOnly` right-side columns never
+   shadow earlier bare columns (`scopedJoin_qualifiedOnly_never_shadows_bare`).
+3. A 3-table left-deep chained hash join `((A ⋈₁ B) ⋈₂ C)` equals the composed nested-loop
+   specification (`chainedHashJoin_eq_chainedJoinSpec`) and commutes with morsel-parallel
+   chunking of the leftmost probe table (`chainedHashJoin_chunks`). -/
+
+/-- Table-scope visibility of a column in a joined batch (`ColumnScope` in `src/execution/batch.rs`). -/
+inductive ColumnScope where
+  | both (alias : String) (preserveBare : Bool)
+  | qualifiedOnly (alias : String)
+  | bareOnly
+  deriving Repr, DecidableEq, Inhabited
+
+def ColumnScope.matchesAlias (alias : String) : ColumnScope → Bool
+  | .both a _ | .qualifiedOnly a => a == alias
+  | .bareOnly => false
+
+def ColumnScope.allowsBare : ColumnScope → Bool
+  | .both _ p => p
+  | .qualifiedOnly _ => false
+  | .bareOnly => true
+
+/-- A scoped column slot: `(name, scope, value)`. -/
+structure ScopedCol where
+  name : String
+  scope : ColumnScope
+  val : Value
+  deriving Repr, DecidableEq
+
+/-- Resolve a qualified reference `alias.col` against a list of scoped columns (rightmost match,
+matching `Iterator::rposition` in `resolve_column_path`). -/
+def resolveQualified (cols : List ScopedCol) (alias col : String) : Value :=
+  match cols.reverse.find? (fun c => c.scope.matchesAlias alias && c.name == col) with
+  | some c => c.val
+  | none => .missing
+
+/-- Resolve a bare reference `col` against a list of scoped columns (rightmost match whose scope
+allows bare access, matching `resolve_column_path`). -/
+def resolveBare (cols : List ScopedCol) (col : String) : Value :=
+  match cols.reverse.find? (fun c => c.scope.allowsBare && c.name == col) with
+  | some c => c.val
+  | none => .missing
+
+private theorem find?_append_of_none {α : Type} (p : α → Bool) (xs ys : List α)
+    (h : xs.find? p = none) : (xs ++ ys).find? p = ys.find? p := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.find?_cons] at h
+    cases hpx : p x with
+    | true => rw [hpx] at h; cases h
+    | false =>
+      rw [hpx] at h
+      simp only [List.cons_append, List.find?_cons, hpx]
+      exact ih h
+
+private theorem find?_append_of_some {α : Type} (p : α → Bool) (xs ys : List α) {a : α}
+    (h : xs.find? p = some a) : (xs ++ ys).find? p = some a := by
+  induction xs with
+  | nil => simp at h
+  | cons x xs ih =>
+    simp only [List.find?_cons] at h
+    cases hpx : p x with
+    | true =>
+      rw [hpx] at h
+      simp only [List.cons_append, List.find?_cons, hpx]
+      exact h
+    | false =>
+      rw [hpx] at h
+      simp only [List.cons_append, List.find?_cons, hpx]
+      exact ih h
+
+private theorem find?_eq_none_of_forall {α : Type} (p : α → Bool) (xs : List α)
+    (h : ∀ x ∈ xs, p x = false) : xs.find? p = none := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.find?_cons, h x List.mem_cons_self]
+    exact ih (fun y hy => h y (List.mem_cons_of_mem _ hy))
+
+/-- **Qualified left aliases are never shadowed across joins.**
+Appending right-side columns whose scopes do not match `alias` (distinct table alias or `bareOnly`
+LEFT JOIN NULL-padding) leaves `alias.col` resolution identical to `leftCols`. -/
+theorem scopedJoin_preserves_left_alias (leftCols rightCols : List ScopedCol) (alias col : String)
+    (hdisj : ∀ c ∈ rightCols, c.scope.matchesAlias alias = false) :
+    resolveQualified (leftCols ++ rightCols) alias col = resolveQualified leftCols alias col := by
+  unfold resolveQualified
+  rw [List.reverse_append]
+  have hnone : rightCols.reverse.find? (fun c => c.scope.matchesAlias alias && c.name == col) = none := by
+    apply find?_eq_none_of_forall
+    intro c hc
+    have hmem : c ∈ rightCols := List.mem_reverse.mp hc
+    simp [hdisj c hmem]
+  rw [find?_append_of_none _ _ _ hnone]
+
+/-- **Bare right-side columns shadow earlier bare columns of the same name** (matching
+`LinkedHashMap::insert` in row-mode `HashJoinStream` and `rposition` in `resolve_column_path`). -/
+theorem scopedJoin_bare_right_shadows (leftCols rightCols : List ScopedCol) (col : String)
+    {c : ScopedCol}
+    (hright : rightCols.reverse.find? (fun x => x.scope.allowsBare && x.name == col) = some c) :
+    resolveBare (leftCols ++ rightCols) col = c.val := by
+  unfold resolveBare
+  rw [List.reverse_append, find?_append_of_some _ _ _ hright]
+
+/-- **`QualifiedOnly` right-side columns (explicit `AS` alias or qualified LEFT JOIN slots) never
+shadow earlier bare columns.** -/
+theorem scopedJoin_qualifiedOnly_never_shadows_bare (leftCols rightCols : List ScopedCol)
+    (col : String) (hqual : ∀ c ∈ rightCols, c.scope.allowsBare = false) :
+    resolveBare (leftCols ++ rightCols) col = resolveBare leftCols col := by
+  unfold resolveBare
+  rw [List.reverse_append]
+  have hnone : rightCols.reverse.find? (fun c => c.scope.allowsBare && c.name == col) = none := by
+    apply find?_eq_none_of_forall
+    intro c hc
+    have hmem : c ∈ rightCols := List.mem_reverse.mp hc
+    simp [hqual c hmem]
+  rw [find?_append_of_none _ _ _ hnone]
+
+section Chained3
+
+variable {α β γ δ ω ε : Type}
+
+/-- Pipelined per-row step of a left-deep 3-table hash join `((A ⋈₁ B) ⋈₂ C)`: probe `tB` for
+one outer row `a`, then immediately probe `tC` for each intermediate row before moving to the
+next outer row (matching `HashJoinStream`, `BatchHashJoinOperator` with `DeferredError`, and
+morsel-parallel `WorkerOp::HashJoinProbe` chains). -/
+def chainedHashRow
+    (kA : α → List Value) (mergeAB : α → β → δ) (nullPadAB : α → δ)
+    (resAB : α → β → Except ε Truth) (jt1 : JoinType) (tB : HashTable β)
+    (kAB : δ → List Value) (mergeABC : δ → γ → ω) (nullPadABC : δ → ω)
+    (resABC : δ → γ → Except ε Truth) (jt2 : JoinType) (tC : HashTable γ)
+    (a : α) : Except ε (List ω) := do
+  let ab ← probeRow kA mergeAB nullPadAB resAB jt1 tB a
+  joinRows (probeRow kAB mergeABC nullPadABC resABC jt2 tC) ab
+
+/-- Left-deep 3-table pipelined hash join `((A ⋈₁ B) ⋈₂ C)`. -/
+def chainedHashJoin
+    (kA : α → List Value) (kB : β → List Value)
+    (mergeAB : α → β → δ) (nullPadAB : α → δ) (resAB : α → β → Except ε Truth) (jt1 : JoinType)
+    (kAB : δ → List Value) (kC : γ → List Value)
+    (mergeABC : δ → γ → ω) (nullPadABC : δ → ω) (resABC : δ → γ → Except ε Truth) (jt2 : JoinType)
+    (as : List α) (bs : List β) (cs : List γ) : Except ε (List ω) :=
+  let tB := buildTable kB bs
+  let tC := buildTable kC cs
+  joinRows (chainedHashRow kA mergeAB nullPadAB resAB jt1 tB kAB mergeABC nullPadABC resABC jt2 tC) as
+
+/-- Pipelined per-row nested-loop specification of `((A ⋈₁ B) ⋈₂ C)`. -/
+def chainedRowSpec
+    (kA : α → List Value) (kB : β → List Value)
+    (mergeAB : α → β → δ) (nullPadAB : α → δ) (resAB : α → β → Except ε Truth) (jt1 : JoinType)
+    (kAB : δ → List Value) (kC : γ → List Value)
+    (mergeABC : δ → γ → ω) (nullPadABC : δ → ω) (resABC : δ → γ → Except ε Truth) (jt2 : JoinType)
+    (bs : List β) (cs : List γ) (a : α) : Except ε (List ω) := do
+  let ab ← joinRowSpec kA kB mergeAB nullPadAB resAB jt1 bs a
+  joinRows (joinRowSpec kAB kC mergeABC nullPadABC resABC jt2 cs) ab
+
+/-- Left-deep 3-table pipelined nested-loop join specification `((A ⋈₁ B) ⋈₂ C)`. -/
+def chainedJoinSpec
+    (kA : α → List Value) (kB : β → List Value)
+    (mergeAB : α → β → δ) (nullPadAB : α → δ) (resAB : α → β → Except ε Truth) (jt1 : JoinType)
+    (kAB : δ → List Value) (kC : γ → List Value)
+    (mergeABC : δ → γ → ω) (nullPadABC : δ → ω) (resABC : δ → γ → Except ε Truth) (jt2 : JoinType)
+    (as : List α) (bs : List β) (cs : List γ) : Except ε (List ω) :=
+  joinRows (chainedRowSpec kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 bs cs) as
+
+/-- **3-table chained hash join equals the pipelined nested-loop specification** in row order,
+values, and exact first failing residual error across both stages. -/
+theorem chainedHashJoin_eq_chainedJoinSpec
+    (kA : α → List Value) (kB : β → List Value)
+    (mergeAB : α → β → δ) (nullPadAB : α → δ) (resAB : α → β → Except ε Truth) (jt1 : JoinType)
+    (kAB : δ → List Value) (kC : γ → List Value)
+    (mergeABC : δ → γ → ω) (nullPadABC : δ → ω) (resABC : δ → γ → Except ε Truth) (jt2 : JoinType)
+    (as : List α) (bs : List β) (cs : List γ) :
+    chainedHashJoin kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 as bs cs =
+      chainedJoinSpec kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 as bs cs := by
+  unfold chainedHashJoin chainedJoinSpec
+  apply joinRows_congr
+  intro a _
+  unfold chainedHashRow chainedRowSpec
+  rw [probeRow_eq_joinRowSpec]
+  cases joinRowSpec kA kB mergeAB nullPadAB resAB jt1 bs a with
+  | error e => rfl
+  | ok ab =>
+    exact joinRows_congr ab (fun d _ => probeRow_eq_joinRowSpec kAB kC mergeABC nullPadABC resABC jt2 cs d)
+
+private theorem joinRows_chunks_general {ι ο : Type} (step : ι → Except ε (List ο))
+    (chunks : List (List ι)) :
+    (chunks.mapM (joinRows step)).map List.flatten = joinRows step chunks.flatten := by
+  induction chunks with
+  | nil => rfl
+  | cons ch rest ih =>
+    simp only [List.mapM_cons, List.flatten_cons, joinRows_append]
+    cases hch : joinRows step ch with
+    | error e => rfl
+    | ok r1 =>
+      simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, Except.map] at ih ⊢
+      cases hrest : rest.mapM (joinRows step) with
+      | error e =>
+        rw [hrest] at ih
+        simp only [← ih]
+      | ok rs =>
+        rw [hrest] at ih
+        simp only [← ih, List.flatten_cons]
+
+/-- **Morsel-parallel 3-table chained join**: splitting the leftmost probe table `A` into chunks,
+running both hash-join stages per chunk, and flattening preserves exact row order and exact first
+failing outer row across both join stages. -/
+theorem chainedHashJoin_chunks
+    (kA : α → List Value) (kB : β → List Value)
+    (mergeAB : α → β → δ) (nullPadAB : α → δ) (resAB : α → β → Except ε Truth) (jt1 : JoinType)
+    (kAB : δ → List Value) (kC : γ → List Value)
+    (mergeABC : δ → γ → ω) (nullPadABC : δ → ω) (resABC : δ → γ → Except ε Truth) (jt2 : JoinType)
+    (asChunks : List (List α)) (bs : List β) (cs : List γ) :
+    (asChunks.mapM fun ch =>
+      chainedHashJoin kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 ch bs cs).map
+        List.flatten =
+      chainedJoinSpec kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2
+        asChunks.flatten bs cs := by
+  have heq : (fun ch =>
+      chainedHashJoin kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 ch bs cs) =
+      joinRows (chainedRowSpec kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 bs cs) := by
+    funext ch
+    exact chainedHashJoin_eq_chainedJoinSpec kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 ch bs cs
+  rw [heq]
+  exact joinRows_chunks_general _ asChunks
+
+/-- **Equivalence with materialized 2-stage join**: whenever stage 1 (`A ⋈₁ B`) succeeds on all
+rows of `A` yielding `ab`, the pipelined 3-table join produces the exact same rows (or first
+stage-2 error) as running stage 2 on the materialized `ab`. -/
+theorem chainedJoin_eq_materialized_of_ok
+    (kA : α → List Value) (kB : β → List Value)
+    (mergeAB : α → β → δ) (nullPadAB : α → δ) (resAB : α → β → Except ε Truth) (jt1 : JoinType)
+    (kAB : δ → List Value) (kC : γ → List Value)
+    (mergeABC : δ → γ → ω) (nullPadABC : δ → ω) (resABC : δ → γ → Except ε Truth) (jt2 : JoinType)
+    (as : List α) (bs : List β) (cs : List γ) (ab : List δ)
+    (h1 : joinSpec kA kB mergeAB nullPadAB resAB jt1 as bs = .ok ab) :
+    chainedJoinSpec kA kB mergeAB nullPadAB resAB jt1 kAB kC mergeABC nullPadABC resABC jt2 as bs cs =
+      joinSpec kAB kC mergeABC nullPadABC resABC jt2 ab cs := by
+  induction as generalizing ab with
+  | nil =>
+    unfold joinSpec joinRows at h1
+    cases h1
+    rfl
+  | cons a rest ih =>
+    unfold joinSpec at h1
+    simp only [joinRows] at h1
+    cases ha : joinRowSpec kA kB mergeAB nullPadAB resAB jt1 bs a with
+    | error e => rw [ha] at h1; cases h1
+    | ok ab1 =>
+      rw [ha] at h1
+      cases hrest : joinRows (joinRowSpec kA kB mergeAB nullPadAB resAB jt1 bs) rest with
+      | error e => rw [hrest] at h1; cases h1
+      | ok abRest =>
+        rw [hrest] at h1
+        cases h1
+        have ih' := ih abRest hrest
+        unfold chainedJoinSpec joinSpec at ih' ⊢
+        simp only [joinRows, chainedRowSpec, ha, joinRows_append, Bind.bind, Except.bind]
+        rw [ih']
+        cases joinRows (joinRowSpec kAB kC mergeABC nullPadABC resABC jt2 cs) ab1 with
+        | error e => rfl
+        | ok out1 =>
+          cases joinRows (joinRowSpec kAB kC mergeABC nullPadABC resABC jt2 cs) abRest with
+          | error e => rfl
+          | ok outRest => rfl
+
+end Chained3
+
 end Logq.Join

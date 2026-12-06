@@ -390,6 +390,11 @@ inductive Query where
   | agg (keys : List String) (aggs : List (String × AggCall)) (where_ : Option Cond)
       (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
       (having : Option Cond := none) (hiddenAggs : List (String × AggCall) := [])
+  /-- `SELECT * FROM it [WHERE p] [ORDER BY …] [LIMIT n] [OFFSET m]` over rows whose field set
+  varies per row (`cols` lists the schema's candidate field names; absent fields evaluate to
+  `Value.missing` and are omitted from JSON objects). -/
+  | star (cols : List String) (where_ : Option Cond)
+      (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
   deriving Inhabited
 
 /-- A result: column names and rows. -/
@@ -538,10 +543,11 @@ def filterHaving (cols : List String) (hav : Option Cond)
 def Query.columns : Query → List String
   | .scan _ proj _ _ _ _ => proj.map (·.1)
   | .agg keys aggs _ _ _ _ _ _ => keys ++ aggs.map (·.1)
+  | .star cols _ _ _ _ => cols
 
 /-- The LIMIT of a query. -/
 def Query.limit : Query → Option Nat
-  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ _ _ => lim
+  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ _ _ | .star _ _ _ lim _ => lim
 
 /-- Run a query whose LIMIT is not 0. -/
 def runQueryRows (rows : List Row) : Query → Except EvalError Result
@@ -563,6 +569,13 @@ def runQueryRows (rows : List Row) : Query → Except EvalError Result
     let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
     let out := if order.isEmpty then out else orderRows visibleCols order out
     return ⟨visibleCols, applyOffsetLimit off lim out⟩
+  | .star cols w order lim off => do
+    let proj := cols.map fun c => (c, Expr.col c)
+    let streaming := order.isEmpty
+    let budget := if streaming then lim.map (fun k => off.getD 0 + k) else none
+    let out ← scanRows proj w budget rows
+    let out := if order.isEmpty then out else orderRows cols order out
+    return ⟨cols, applyOffsetLimit off lim out⟩
 
 /-- Run a query on a table. `LIMIT 0` (with any OFFSET) needs no input row, so nothing is
 evaluated (every pipeline returns before reading the input). -/
@@ -597,7 +610,7 @@ multi-shard pipeline bit-for-bit even on non-associative IEEE-754 float `SUM`/`A
 def runQueryChunked (chunks : List (List Row)) (q : Query) : Except EvalError Result :=
   if q.limit == some 0 then .ok ⟨q.columns, []⟩
   else match q with
-  | .scan .. => runQueryRows chunks.flatten q
+  | .scan .. | .star .. => runQueryRows chunks.flatten q
   | .agg keys aggs w order lim off hav hid => do
     let visibleCols := keys ++ aggs.map (·.1)
     let allAggs := aggs ++ hid
