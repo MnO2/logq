@@ -14,7 +14,7 @@ use crate::execution::pipeline::chunked::{ChunkReceiver, ChunkedStreamSource, ch
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillSegment, choose_hash_partitions, spill_row_threshold};
-use crate::execution::types::{NamedAggregate, StreamError, StreamResult};
+use crate::execution::types::{AggregateDef, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 use std::collections::VecDeque;
@@ -166,6 +166,8 @@ pub(crate) struct MorselAggregateStream {
     output_memory: MemoryReservation,
     pending: VecDeque<(ColumnBatch, MemoryReservation)>,
     spilled: Option<SpilledGroupOutputStream>,
+    /// What the stream was built with, for `explain --analyze` (the source is consumed).
+    plan: String,
 }
 
 impl MorselAggregateStream {
@@ -182,6 +184,21 @@ impl MorselAggregateStream {
         top_n_prune: Option<TopNPruneSpec>,
     ) -> Self {
         let (input_schema, _) = chain_schema_and_scopes(&source, &ops);
+        let (workers, _, _) = source.plan_morsels(threads, MorselSplit::WorkerRanges);
+        let kinds: Vec<String> = aggregates
+            .iter()
+            .map(|aggregate| format!("{:?}", AggregateDef::from_named_aggregate(aggregate).kind))
+            .collect();
+        let plan = format!(
+            "MorselAggregateStream [source {}, {workers} workers, stages [{}], {} keys, aggregates [{}]{}]",
+            source.kind(),
+            ops.iter().map(WorkerOp::name).collect::<Vec<_>>().join(", "),
+            keys.len(),
+            kinds.join(", "),
+            top_n_prune
+                .as_ref()
+                .map_or(String::new(), |spec| format!(", top-N prune {}", spec.limit)),
+        );
         let names = output_names(&keys, &aggregates);
         let schema = BatchSchema {
             types: vec![crate::execution::batch::ColumnType::Mixed; names.len()],
@@ -203,6 +220,7 @@ impl MorselAggregateStream {
             output_memory: MemoryReservation::default(),
             pending: VecDeque::new(),
             spilled: None,
+            plan,
         }
     }
 
@@ -672,6 +690,10 @@ impl MorselAggregateStream {
 }
 
 impl BatchStream for MorselAggregateStream {
+    fn describe(&self) -> String {
+        self.plan.clone()
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if let Some(spilled) = self.spilled.as_mut() {
             return spilled.next_batch();

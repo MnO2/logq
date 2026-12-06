@@ -201,8 +201,8 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
             collect_formula_fields(formula, out);
         }
         Expression::Subquery(_) => {
-            // Conservative: subquery may reference any field
-            out.all();
+            // A subquery is not correlated (it is evaluated once, before the outer query, over
+            // its own FROM), so it reads no field of the outer row.
         }
     }
 }

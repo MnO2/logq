@@ -63,6 +63,19 @@ pub(crate) enum WorkerOp {
 }
 
 impl WorkerOp {
+    /// The stage's name, for `explain --analyze`.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            WorkerOp::AttachScope { alias, .. } => format!("AttachScope({alias})"),
+            WorkerOp::HashJoinProbe { .. } => "HashJoinProbe".into(),
+            WorkerOp::JoinKeyTag { .. } => "JoinKeyTag".into(),
+            WorkerOp::Filter { .. } => "Filter".into(),
+            WorkerOp::SimpleProject { .. } => "SimpleProject".into(),
+            WorkerOp::ExpressionProject { .. } => "ExpressionProject".into(),
+            WorkerOp::TopN { limit, .. } => format!("TopN({limit})"),
+        }
+    }
+
     /// Compute the output `(BatchSchema, Vec<ColumnScope>)` produced by applying this operator.
     pub(crate) fn output_schema_and_scopes(
         &self,

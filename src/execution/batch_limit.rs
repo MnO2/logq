@@ -26,6 +26,10 @@ impl BatchLimitOperator {
 }
 
 impl BatchStream for BatchLimitOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.remaining == 0 {
             return Ok(None);
@@ -96,6 +100,10 @@ impl BatchOffsetOperator {
 }
 
 impl BatchStream for BatchOffsetOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         loop {
             let Some(mut batch) = self.child.next_batch()? else {

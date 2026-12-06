@@ -98,6 +98,10 @@ impl BatchExpressionOperator {
 }
 
 impl BatchStream for BatchExpressionOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.output_memory.resize(0)?;
         self.failed.raise()?;
@@ -382,6 +386,10 @@ impl BatchProjectOperator {
 }
 
 impl BatchStream for BatchProjectOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         match self.child.next_batch()? {
             Some(batch) => {

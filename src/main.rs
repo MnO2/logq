@@ -56,6 +56,9 @@ enum Commands {
         /// TOML definition for tables using the regex format.
         #[arg(long = "format-file")]
         format_file: Option<PathBuf>,
+        /// Run the query, discard its rows, and print the operators that ran (EXPLAIN ANALYZE).
+        #[arg(long)]
+        analyze: bool,
         /// Query string.
         query: Option<String>,
     },
@@ -214,6 +217,7 @@ fn main() {
             threads,
             max_memory,
             format_file,
+            analyze,
             query,
         }) => {
             if let Some(query_str) = query {
@@ -240,7 +244,11 @@ fn main() {
                         }
                     }
                 };
-                let result = app::explain_with_options(&query_str, data_sources, threads.unwrap_or(0), max_memory);
+                let result = if analyze {
+                    app::explain_analyze(&query_str, data_sources, threads.unwrap_or(0), max_memory)
+                } else {
+                    app::explain_with_options(&query_str, data_sources, threads.unwrap_or(0), max_memory)
+                };
 
                 if let Err(e) = result {
                     eprintln!("{}", e);

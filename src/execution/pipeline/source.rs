@@ -456,6 +456,20 @@ pub(crate) enum MorselSplit {
 }
 
 impl PipelineSource {
+    /// The source's kind, for `explain --analyze`.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            PipelineSource::FileJson { .. } => "FileJson",
+            PipelineSource::FileFixed { .. } => "FileFixed",
+            PipelineSource::JsonFiles { .. } => "JsonFiles",
+            PipelineSource::CsvFiles { .. } => "CsvFiles",
+            PipelineSource::FileRegex { .. } => "FileRegex",
+            PipelineSource::RegexFiles { .. } => "RegexFiles",
+            PipelineSource::ChunkedStream(_) => "ChunkedStream",
+            PipelineSource::BucketJoin(_) => "BucketJoin",
+        }
+    }
+
     pub(crate) fn schema(&self) -> BatchSchema {
         match self {
             PipelineSource::FileJson { projection, .. }

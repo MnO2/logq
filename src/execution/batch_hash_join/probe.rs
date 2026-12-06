@@ -520,6 +520,10 @@ impl BatchHashJoinOperator {
 }
 
 impl BatchStream for BatchHashJoinOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.left.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if let Some(batch) = self.pending.pop_front() {
             return Ok(Some(batch));

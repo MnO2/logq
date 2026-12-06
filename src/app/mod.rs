@@ -673,6 +673,62 @@ pub fn explain_with_options(
     Ok(())
 }
 
+/// `explain --analyze`: run the query, discard its rows, and print the tree of operators that
+/// ran, read from the executed streams themselves (`execution::plan_trace`).
+pub fn explain_analyze(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    threads: usize,
+    max_memory: Option<usize>,
+) -> AppResult<()> {
+    use execution::plan_trace::{PlanChild, render};
+    use execution::types::ExecutionStream;
+
+    let q = parse_query_input(query_str)?;
+    let registry = Arc::new(functions::register_all()?);
+    let node = plan_query(query_str, q, data_sources, registry.clone())?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let creation_error = |error: execution::types::CreateStreamError| match error {
+        execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
+        error => AppError::CreateStream(error),
+    };
+    let started = std::time::Instant::now();
+    let stream = physical_plan
+        .get_output_with_memory_limit(variables, registry, threads, max_memory)
+        .map_err(creation_error)?;
+    let runtime_error = |error| render_runtime_error(query_str, error);
+    let (rows, lines) = match stream {
+        ExecutionStream::Rows(mut records) => {
+            let mut rows = 0usize;
+            while records.next().map_err(runtime_error)?.is_some() {
+                rows += 1;
+            }
+            (rows, render(PlanChild::Row(records.as_ref())))
+        }
+        ExecutionStream::Batches(mut batches) | ExecutionStream::StarLines(mut batches) => {
+            let mut rows = 0usize;
+            while let Some(batch) = batches.next_batch().map_err(runtime_error)? {
+                rows += batch.selection.count_active(batch.len);
+            }
+            (rows, render(PlanChild::Batch(batches.as_ref())))
+        }
+    };
+    let elapsed = started.elapsed();
+    println!("Operators (as run):");
+    for line in lines {
+        println!("{line}");
+    }
+    println!("Rows: {rows}");
+    println!("Elapsed: {:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    println!("Requested threads: {threads} (0 = auto)");
+    println!("Resolved thread limit: {}", execution::types::resolve_threads(threads));
+    if let Some(limit) = max_memory {
+        println!("Memory limit: {limit} bytes (retained execution state)");
+    }
+    Ok(())
+}
+
 pub fn run(
     query_str: &str,
     data_sources: common::types::DataSourceRegistry,

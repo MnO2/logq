@@ -206,6 +206,8 @@ pub(crate) struct MorselStreamingStream {
     scopes: Vec<ColumnScope>,
     remaining: Option<usize>,
     drain_slots: bool,
+    /// What the stream was built with, for `explain --analyze` (the source moves to workers).
+    plan: String,
 }
 
 impl MorselStreamingStream {
@@ -223,6 +225,16 @@ impl MorselStreamingStream {
         } else {
             source.plan_morsels(threads, split)
         };
+        let plan = format!(
+            "MorselStreamingStream [source {}, {workers} workers, {} morsels, stages [{}]{}]",
+            source.kind(),
+            match split {
+                MorselSplit::DynamicStreaming => "dynamic",
+                MorselSplit::WorkerRanges => "worker-range",
+            },
+            ops.iter().map(WorkerOp::name).collect::<Vec<_>>().join(", "),
+            row_limit.map_or(String::new(), |limit| format!(", limit {limit}")),
+        );
         let budgeted = memory.limit().is_some();
         let window = if budgeted {
             workers.max(1)
@@ -277,6 +289,7 @@ impl MorselStreamingStream {
             scopes,
             remaining: row_limit,
             drain_slots: !budgeted && row_limit.is_none(),
+            plan,
         }
     }
 
@@ -490,6 +503,10 @@ enum ConsumerEvent {
 }
 
 impl BatchStream for MorselStreamingStream {
+    fn describe(&self) -> String {
+        self.plan.clone()
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.remaining == Some(0) {
             self.stop();

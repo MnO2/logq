@@ -56,6 +56,16 @@ impl BatchUnionOperator {
 }
 
 impl BatchStream for BatchUnionOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        std::iter::once(crate::execution::plan_trace::PlanChild::Batch(self.left.as_ref()))
+            .chain(
+                self.right
+                    .as_deref()
+                    .map(crate::execution::plan_trace::PlanChild::Batch),
+            )
+            .collect()
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if !self.left_exhausted {
             if let Some(batch) = self.left.next_batch()? {

@@ -291,6 +291,10 @@ Budgets below `128 KiB` or unspillable operators (e.g., `approx_percentile`, `GR
 # Inspect planned pipeline (batch vs row), threads, hash-join build side, and memory budget
 logq explain 'select service, count(*) from it group by service' --table it:jsonl=app.jsonl
 
+# Run the query and show the operators that actually ran (parallel sources, worker stages,
+# top-N or full sort, row fallbacks), with the row count and elapsed time
+logq explain --analyze 'select service, count(*) from it group by service' --table it:jsonl=app.jsonl
+
 # Inspect built-in schema for elb, alb, s3, or squid
 logq schema elb
 ```

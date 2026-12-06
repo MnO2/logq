@@ -256,6 +256,16 @@ It does not execute rows or promise that the input will qualify for parallel
 scanning. Pass the same table mappings as the query; otherwise the CLI assumes
 `it:jsonl=stdin`.
 
+`logq explain --analyze` runs the query instead, discards its rows and prints the tree of
+operators that ran, read from the executed streams (`src/execution/plan_trace.rs`): every
+`BatchStream` and `RecordStream` describes itself (`describe`, by default its type name) and
+lists the streams it reads (`plan_children`). The parallel sinks record what they were built
+with — the source kind (`FileJson`, `ChunkedStream`, …), the worker count, how the input is
+cut into morsels, the stages each worker runs, the aggregates and any top-N pruning — and
+`BatchOrderByOperator` whether it is a top-N or a full sort. Because the tree comes from the
+streams that executed, it cannot disagree with what ran; tests use it to pin a query to its
+pipeline (`tests/explain_analyze.rs`).
+
 ### 5. Execution
 
 Both interfaces use a pull model:

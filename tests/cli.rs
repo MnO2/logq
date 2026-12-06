@@ -128,16 +128,17 @@ fn explain_reports_batch_for_bound_function_projection() {
     assert!(stdout.contains("Execution pipeline: batch"), "{stdout}");
 }
 
+/// A scalar subquery is evaluated once before the outer query and replaced by its value, so a
+/// projection that holds one runs in batches.
 #[test]
-fn explain_keeps_subquery_projection_in_row_execution() {
+fn explain_runs_scalar_subquery_projections_in_batches() {
     let stdout = output(&[
         "explain",
         "select x, (select count(*) from it) as total from it",
         "--table",
         "it:jsonl=input.jsonl",
     ]);
-    assert!(stdout.contains("Execution pipeline: row"), "{stdout}");
-    assert!(stdout.contains("unsupported projection expression"), "{stdout}");
+    assert!(stdout.contains("Execution pipeline: batch"), "{stdout}");
 }
 
 #[test]

@@ -62,9 +62,9 @@ impl BoundExpression {
                     .all(|(condition, value)| BoundFormula::supports(condition) && Self::supports(value))
                     && otherwise.as_ref().is_none_or(|value| Self::supports(value))
             }
-            // Subqueries own streams and execution context; keep that boundary
-            // in the row executor rather than invoking a stream per batch row.
-            Expression::Subquery(_) => false,
+            // `Node::materialize_subqueries` replaces every scalar subquery with its value
+            // before streams are built, so the projection that runs holds a constant.
+            Expression::Subquery(_) => true,
         }
     }
 
@@ -131,7 +131,9 @@ impl BoundExpression {
                     .as_ref()
                     .map(|value| Box::new(Self::bind_scoped(value, schema, scopes, scope, registry))),
             ),
-            Expression::Subquery(_) => unreachable!("subqueries stay in row execution"),
+            Expression::Subquery(_) => {
+                unreachable!("Node::materialize_subqueries replaces scalar subqueries before binding")
+            }
         }
     }
 

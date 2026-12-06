@@ -33,6 +33,7 @@ pub(crate) mod memory;
 pub(crate) mod ordered_parallel;
 pub(crate) mod parallel;
 pub(crate) mod pipeline;
+pub mod plan_trace;
 pub mod prefix_sort;
 pub(crate) mod regex_batch_scan;
 pub(crate) mod regex_format;

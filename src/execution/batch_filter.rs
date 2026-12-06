@@ -47,6 +47,10 @@ impl BatchFilterOperator {
 }
 
 impl BatchStream for BatchFilterOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.failed.raise()?;
         while let Some(mut batch) = self.child.next_batch()? {

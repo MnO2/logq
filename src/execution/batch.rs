@@ -478,6 +478,15 @@ pub trait BatchStream {
         &[]
     }
     fn close(&self);
+    /// The operator and the choices it was built with, for `explain --analyze`; by default
+    /// its type name.
+    fn describe(&self) -> String {
+        crate::execution::plan_trace::short_type_name(std::any::type_name_of_val(self))
+    }
+    /// The streams this operator reads, for `explain --analyze`.
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        Vec::new()
+    }
 }
 
 /// Zero-overhead adapter attaching table-alias [`ColumnScope`] metadata to a leaf [`BatchStream`].
@@ -505,6 +514,10 @@ impl ScopedBatchStream {
 }
 
 impl BatchStream for ScopedBatchStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.child.next_batch()
     }
@@ -594,6 +607,13 @@ impl ConcatBatchStream {
 }
 
 impl BatchStream for ConcatBatchStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        self.streams
+            .iter()
+            .map(|stream| crate::execution::plan_trace::PlanChild::Batch(stream.as_ref()))
+            .collect()
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         loop {
             let Some(stream) = self.streams.front_mut() else {
@@ -644,6 +664,14 @@ impl LazyConcatBatchStream {
 }
 
 impl BatchStream for LazyConcatBatchStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        self.current
+            .as_deref()
+            .map(crate::execution::plan_trace::PlanChild::Batch)
+            .into_iter()
+            .collect()
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.closed.get() {
             return Ok(None);
@@ -804,6 +832,10 @@ impl BatchToRowAdapter {
 }
 
 impl RecordStream for BatchToRowAdapter {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         loop {
             // If we have no current batch, fetch the next one
@@ -868,6 +900,10 @@ impl RowToBatchAdapter {
 }
 
 impl BatchStream for RowToBatchAdapter {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.done {
             return Ok(None);

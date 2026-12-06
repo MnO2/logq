@@ -515,6 +515,11 @@ fn extract_pipeline(
             if !is_simple_projection(named_list, scoped_projections) && !BatchExpressionOperator::supports(named_list) {
                 return None;
             }
+            // Workers bind their projections; a subquery is bound only once
+            // `Node::materialize_subqueries` has replaced it by its value.
+            if named_list.iter().any(Named::has_subquery_formula) {
+                return None;
+            }
         }
     }
 

@@ -303,6 +303,10 @@ impl BatchGroupByOperator {
 }
 
 impl BatchStream for BatchGroupByOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if let Some(spilled) = self.spilled.as_mut() {
             return spilled.next_batch();

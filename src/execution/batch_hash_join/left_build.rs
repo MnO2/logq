@@ -84,6 +84,10 @@ impl JoinKeyTagOperator {
 }
 
 impl BatchStream for JoinKeyTagOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         while let Some(mut batch) = self.child.next_batch()? {
             let mut buckets = PaddedVecBuilder::with_capacity(batch.len);

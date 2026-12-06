@@ -74,6 +74,10 @@ impl BatchStreamingGroupByOperator {
 }
 
 impl BatchStream for BatchStreamingGroupByOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(&self.grouped)]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.grouped.next_batch()
     }
@@ -119,6 +123,10 @@ impl TimeBucketProjection {
 }
 
 impl BatchStream for TimeBucketProjection {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.input.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.failed.raise()?;
         let Some(mut batch) = self.input.next_batch()? else {

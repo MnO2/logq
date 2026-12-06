@@ -454,6 +454,17 @@ fn take_value(column: &mut TypedColumn, row: usize) -> Value {
 }
 
 impl BatchStream for BatchOrderByOperator {
+    fn describe(&self) -> String {
+        match self.limit {
+            Some(limit) => format!("BatchOrderByOperator [top-N {limit}]"),
+            None => "BatchOrderByOperator [full sort]".into(),
+        }
+    }
+
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.child.as_ref())]
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if !self.consumed {
             self.consumed = true;

@@ -222,6 +222,15 @@ fn extract_key_with_aliases(record: &Record, key_fields: &[ast::PathExpr], known
 pub trait RecordStream {
     fn next(&mut self) -> StreamResult<Option<Record>>;
     fn close(&self);
+    /// The operator and the choices it was built with, for `explain --analyze`; by default
+    /// its type name.
+    fn describe(&self) -> String {
+        crate::execution::plan_trace::short_type_name(std::any::type_name_of_val(self))
+    }
+    /// The streams this operator reads, for `explain --analyze`.
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        Vec::new()
+    }
 }
 
 pub struct MapStream {
@@ -295,6 +304,10 @@ impl MapStream {
 }
 
 impl RecordStream for MapStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn close(&self) {
         self.source.close();
     }
@@ -372,6 +385,10 @@ impl LimitStream {
 }
 
 impl RecordStream for LimitStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if self.curr >= self.row_count {
             return Ok(None);
@@ -409,6 +426,10 @@ impl OffsetStream {
 }
 
 impl RecordStream for OffsetStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while self.remaining > 0 {
             match self.source.next()? {
@@ -471,6 +492,10 @@ impl FilterStream {
 }
 
 impl RecordStream for FilterStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.source.next()? {
             let vars = record.to_variables();
@@ -576,6 +601,10 @@ impl GroupByStream {
 }
 
 impl RecordStream for GroupByStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if self.group_iterator.is_none() {
             // Each group with the position of its first occurrence.
@@ -720,6 +749,10 @@ impl ProjectionStream {
 }
 
 impl RecordStream for ProjectionStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         loop {
             if self.produced_records.is_none() {
@@ -922,6 +955,10 @@ impl CrossJoinStream {
 }
 
 impl RecordStream for CrossJoinStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         // Materialize right side on first call
         if self.right_rows.is_none() {
@@ -1042,6 +1079,10 @@ impl LeftJoinStream {
 }
 
 impl RecordStream for LeftJoinStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         // Materialize right side on first call
         if self.right_rows.is_none() {
@@ -1332,6 +1373,10 @@ fn add_join_scopes(variables: &mut Variables, record: &Record, key_fields: &[ast
 }
 
 impl RecordStream for HashJoinStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if !self.built {
             self.build()?;
@@ -1426,6 +1471,13 @@ impl UnionStream {
 }
 
 impl RecordStream for UnionStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![
+            crate::execution::plan_trace::PlanChild::Row(self.left.as_ref()),
+            crate::execution::plan_trace::PlanChild::Row(self.right.as_ref()),
+        ]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if !self.left_exhausted {
             if let Some(record) = self.left.next()? {
@@ -1468,6 +1520,10 @@ impl IntersectStream {
 }
 
 impl RecordStream for IntersectStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.left.next()? {
             let key = record.to_tuples();
@@ -1516,6 +1572,10 @@ impl ExceptStream {
 }
 
 impl RecordStream for ExceptStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.left.next()? {
             let key = record.to_tuples();
@@ -1566,6 +1626,10 @@ impl DistinctStream {
 }
 
 impl RecordStream for DistinctStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.source.next()? {
             let key = record.to_tuples();

@@ -164,6 +164,10 @@ impl ParallelCountStream {
 }
 
 impl BatchStream for ParallelCountStream {
+    fn describe(&self) -> String {
+        format!("ParallelCountStream [{} workers]", self.threads)
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if !self.consumed {
             self.consumed = true;

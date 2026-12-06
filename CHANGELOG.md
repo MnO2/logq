@@ -1,12 +1,17 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds (2026-12-06)
+## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds; `explain --analyze` (2026-12-06)
 
 ### Fixed
 
 - **Scalar subqueries returned wrong answers and ran once per row (verification finding #21)**: `(SELECT …)` used as a value was evaluated again for every outer row with that row's fields in scope, so an unqualified column the outer table also has named the outer row's value: `select v, (select max(v) from it) as x from it` returned each row's own `v`, and `where v >= (select max(v) from it)` kept every row (the README's own `sent_bytes > (select avg(sent_bytes) from it)` example was affected). The query also took quadratic time. `Expression::materialize_subqueries` now evaluates each scalar subquery once, before the outer query, like `IN` and `EXISTS` (`SemiJoinSet::eval_scalar`), so the outer query can run in batches and in parallel: on the 1 GB benchmark corpus `select count(*) from it where latency > (select avg(latency) from it)` takes 0.38 s, with DuckDB's answer.
 - **Scalar subqueries with several rows or columns are errors** (SQL's cardinality rule, as DuckDB): a SELECT list of several expressions is rejected while planning (`scalar subquery must return exactly one column, but its SELECT list has N`, also by `explain`); a second row, or a `SELECT *` row with several fields, fails when the subquery runs (`scalar subquery returned more than one row` / `… must return exactly one column`). They used to give the first column of the first row. No row is still `NULL`. Only two rows of the subquery are read.
 - **Queries that read stdin twice answered from an empty second read (finding #22)**: a subquery over the outer stdin table, both sides of a set operation over stdin, or a CTE over stdin used twice saw standard input already consumed (`select v from it union all select v from it` returned 3 rows for 6). The planner now counts every stdin scan of the plan, subqueries included, and rejects a second one (`Stdin can only be read once …`), generalising the existing join check.
+
+### Added
+
+- **`logq explain --analyze`** runs the query, discards its rows, and prints the tree of operators that actually ran, with the row count and elapsed time (`src/execution/plan_trace.rs`). Every batch and row stream describes itself and lists the streams it reads; the parallel sinks report their source kind, worker count, morsel cut, worker stages, aggregates and top-N pruning, and `ORDER BY` whether it is a top-N or a full sort. The tree is read from the executed streams, so unlike the plain `explain` it cannot disagree with execution; `tests/explain_analyze.rs` uses it to pin queries to their pipeline.
+- The plain `explain` now predicts the batch pipeline for scalar subqueries, which are replaced by their value before execution; field analysis no longer treats a scalar subquery as reading every outer field.
 
 ### Performance
 
