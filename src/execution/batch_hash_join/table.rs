@@ -744,42 +744,33 @@ impl HashJoinTable {
             let len = (span as usize) + 1;
             reservation.add(len * 4)?;
             let mut heads = vec![NO_ROW; len];
-            let mut tails = vec![NO_ROW; len];
-            for (idx, &k) in data.iter().enumerate() {
+            // Rows are prepended in reverse, so every chain runs in build order (`prepend_chains`).
+            for (idx, &k) in data.iter().enumerate().rev() {
                 if present.is_some_and(|p| !p[idx]) {
                     continue;
                 }
                 let slot = k.wrapping_sub(min_key) as usize;
-                let row_id = idx as u32;
-                if heads[slot] == NO_ROW {
-                    heads[slot] = row_id;
-                    tails[slot] = row_id;
-                } else {
-                    next[tails[slot] as usize] = row_id;
-                    tails[slot] = row_id;
-                }
+                next[idx] = heads[slot];
+                heads[slot] = idx as u32;
             }
             return Ok(JoinHashIndex::DenseInt64 { min_key, heads, next });
         }
 
-        // Sparse Int64 hash table preserving build order via (key, head, tail).
-        let mut build_table: HashTable<(i64, u32, u32)> = HashTable::with_capacity(data.len());
-        for (idx, &k) in data.iter().enumerate() {
+        // Sparse Int64 hash table; rows are prepended in reverse, so every chain runs in build
+        // order (`prepend_chains`).
+        let mut table: HashTable<(i64, u32)> = HashTable::with_capacity(data.len());
+        for (idx, &k) in data.iter().enumerate().rev() {
             if present.is_some_and(|p| !p[idx]) {
                 continue;
             }
             let row_id = idx as u32;
             let h = hash_i64(k);
-            if let Some((_, _, tail)) = build_table.find_mut(h, |&(ek, _, _)| ek == k) {
-                next[*tail as usize] = row_id;
-                *tail = row_id;
+            if let Some((_, head)) = table.find_mut(h, |&(ek, _)| ek == k) {
+                next[idx] = *head;
+                *head = row_id;
             } else {
-                build_table.insert_unique(h, (k, row_id, row_id), |&(ek, _, _)| hash_i64(ek));
+                table.insert_unique(h, (k, row_id), |&(ek, _)| hash_i64(ek));
             }
-        }
-        let mut table: HashTable<(i64, u32)> = HashTable::with_capacity(build_table.len());
-        for (k, head, _) in build_table {
-            table.insert_unique(hash_i64(k), (k, head), |&(ek, _)| hash_i64(ek));
         }
         Ok(JoinHashIndex::SparseInt64 {
             min_key,
@@ -799,10 +790,11 @@ impl HashJoinTable {
         let hasher = DefaultHashBuilder::default();
         let mut arena: Vec<u8> = Vec::new();
         let mut spans: Vec<(u32, u32)> = Vec::new();
-        let mut build_table: HashTable<(u32, u32, u32)> = HashTable::with_capacity(n);
+        let mut table: HashTable<(u32, u32)> = HashTable::with_capacity(n);
         let mut next = vec![NO_ROW; n];
 
-        for idx in 0..n {
+        // Rows are prepended in reverse, so every chain runs in build order (`prepend_chains`).
+        for idx in (0..n).rev() {
             if present.is_some_and(|p| !p[idx]) {
                 continue;
             }
@@ -811,34 +803,25 @@ impl HashJoinTable {
             let slice = &data[s..e];
             let h = hash_bytes(&hasher, slice);
             let row_id = idx as u32;
-            if let Some((_, _, tail)) = build_table.find_mut(h, |&(span_idx, _, _)| {
+            if let Some((_, head)) = table.find_mut(h, |&(span_idx, _)| {
                 let (as_, ae) = spans[span_idx as usize];
                 &arena[as_ as usize..ae as usize] == slice
             }) {
-                next[*tail as usize] = row_id;
-                *tail = row_id;
+                next[idx] = *head;
+                *head = row_id;
             } else {
                 let span_idx = spans.len() as u32;
                 let a_start = arena.len() as u32;
                 arena.extend_from_slice(slice);
                 let a_end = arena.len() as u32;
                 spans.push((a_start, a_end));
-                build_table.insert_unique(h, (span_idx, row_id, row_id), |&(si, _, _)| {
+                table.insert_unique(h, (span_idx, row_id), |&(si, _)| {
                     let (as_, ae) = spans[si as usize];
                     hash_bytes(&hasher, &arena[as_ as usize..ae as usize])
                 });
             }
         }
         reservation.add(arena.len() + spans.len() * 8)?;
-        let mut table: HashTable<(u32, u32)> = HashTable::with_capacity(build_table.len());
-        for (span_idx, head, _) in build_table {
-            let (as_, ae) = spans[span_idx as usize];
-            let h = hash_bytes(&hasher, &arena[as_ as usize..ae as usize]);
-            table.insert_unique(h, (span_idx, head), |&(si, _)| {
-                let (s, e) = spans[si as usize];
-                hash_bytes(&hasher, &arena[s as usize..e as usize])
-            });
-        }
         Ok(JoinHashIndex::SingleUtf8 {
             arena,
             spans,
@@ -894,41 +877,33 @@ impl HashJoinTable {
         let hasher = DefaultHashBuilder::default();
         let mut arena: Vec<u8> = Vec::new();
         let mut spans: Vec<(u32, u32)> = Vec::new();
-        let mut build_table: HashTable<(u32, u32, u32)> = HashTable::with_capacity(n);
+        let mut table: HashTable<(u32, u32)> = HashTable::with_capacity(n);
         let mut next = vec![NO_ROW; total_rows];
 
-        for (idx, &(rs, re)) in raw_spans.iter().enumerate() {
+        // Rows are prepended in reverse, so every chain runs in build order (`prepend_chains`).
+        for (idx, &(rs, re)) in raw_spans.iter().enumerate().rev() {
             let slice = &raw_arena[rs as usize..re as usize];
             let h = hash_bytes(&hasher, slice);
             let row_id = row_ids.map_or(idx as u32, |ids| ids[idx]);
-            if let Some((_, _, tail)) = build_table.find_mut(h, |&(span_idx, _, _)| {
+            if let Some((_, head)) = table.find_mut(h, |&(span_idx, _)| {
                 let (as_, ae) = spans[span_idx as usize];
                 &arena[as_ as usize..ae as usize] == slice
             }) {
-                next[*tail as usize] = row_id;
-                *tail = row_id;
+                next[row_id as usize] = *head;
+                *head = row_id;
             } else {
                 let span_idx = spans.len() as u32;
                 let a_start = arena.len() as u32;
                 arena.extend_from_slice(slice);
                 let a_end = arena.len() as u32;
                 spans.push((a_start, a_end));
-                build_table.insert_unique(h, (span_idx, row_id, row_id), |&(si, _, _)| {
+                table.insert_unique(h, (span_idx, row_id), |&(si, _)| {
                     let (as_, ae) = spans[si as usize];
                     hash_bytes(&hasher, &arena[as_ as usize..ae as usize])
                 });
             }
         }
         reservation.add(arena.len() + spans.len() * 8)?;
-        let mut table: HashTable<(u32, u32)> = HashTable::with_capacity(build_table.len());
-        for (span_idx, head, _) in build_table {
-            let (as_, ae) = spans[span_idx as usize];
-            let h = hash_bytes(&hasher, &arena[as_ as usize..ae as usize]);
-            table.insert_unique(h, (span_idx, head), |&(si, _)| {
-                let (s, e) = spans[si as usize];
-                hash_bytes(&hasher, &arena[s as usize..e as usize])
-            });
-        }
         Ok(JoinHashIndex::Generic {
             arena,
             spans,
@@ -1352,5 +1327,125 @@ impl HashJoinTable {
                 self.probe_generic_head(key_buf)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chain_order_tests {
+    use super::*;
+
+    /// The rows of the chain that starts at `head`, in chain order.
+    fn chain(next: &[u32], mut head: u32) -> Vec<u32> {
+        let mut rows = Vec::new();
+        while head != NO_ROW {
+            rows.push(head);
+            head = next[head as usize];
+        }
+        rows
+    }
+
+    /// Every index kind chains a key's present rows in build order (`Join.prepend_chains`):
+    /// the probe emits matches in the right input's order, so a chain out of order would
+    /// reorder join output.
+    #[test]
+    fn every_index_chains_duplicate_keys_in_build_order() {
+        let present = [true, true, false, true, true, true, true];
+        let expected = |keys: &[usize]| -> Vec<Vec<u32>> {
+            // Distinct key ids 0, 1, 2 at these row positions; row 2 is absent.
+            (0..3)
+                .map(|id| {
+                    (0..keys.len() as u32)
+                        .filter(|&row| keys[row as usize] == id && present[row as usize])
+                        .collect()
+                })
+                .collect()
+        };
+        let ids = [0, 1, 0, 2, 1, 0, 1];
+        let want = expected(&ids);
+        let mut reservation = MemoryReservation::default();
+
+        for keys in [[5, 3, 9], [5_000_000_000, -7, i64::MIN]] {
+            let data: Vec<i64> = ids.iter().map(|&id| keys[id]).collect();
+            let index = HashJoinTable::build_int64_index(&data, Some(&present), &mut reservation).unwrap();
+            let got: Vec<Vec<u32>> = match &index {
+                JoinHashIndex::DenseInt64 { min_key, heads, next } => keys
+                    .iter()
+                    .map(|&k| chain(next, heads[k.wrapping_sub(*min_key) as usize]))
+                    .collect(),
+                JoinHashIndex::SparseInt64 { table, next, .. } => keys
+                    .iter()
+                    .map(|&k| chain(next, table.find(hash_i64(k), |&(ek, _)| ek == k).unwrap().1))
+                    .collect(),
+                _ => unreachable!("an Int64 key column builds an Int64 index"),
+            };
+            assert_eq!(got, want, "keys {keys:?}");
+        }
+
+        let words = ["b", "", "a\u{0}"];
+        let mut data = Vec::new();
+        let mut offsets = vec![0u32];
+        for &id in &ids {
+            data.extend_from_slice(words[id].as_bytes());
+            offsets.push(data.len() as u32);
+        }
+        let index = HashJoinTable::build_utf8_index(&data, &offsets, Some(&present), &mut reservation).unwrap();
+        let JoinHashIndex::SingleUtf8 {
+            arena,
+            spans,
+            table,
+            next,
+            hasher,
+        } = &index
+        else {
+            unreachable!("a Utf8 key column builds a Utf8 index")
+        };
+        let head = |key: &[u8]| {
+            table
+                .find(hash_bytes(hasher, key), |&(span, _)| {
+                    let (s, e) = spans[span as usize];
+                    &arena[s as usize..e as usize] == key
+                })
+                .unwrap()
+                .1
+        };
+        let got: Vec<Vec<u32>> = words.iter().map(|w| chain(next, head(w.as_bytes()))).collect();
+        assert_eq!(got, want, "utf8");
+
+        // Generic keys arrive as encoded spans of the present rows, with their row ids.
+        let mut raw = Vec::new();
+        let mut raw_spans = Vec::new();
+        let mut row_ids = Vec::new();
+        for (row, &id) in ids.iter().enumerate() {
+            if !present[row] {
+                continue;
+            }
+            let start = raw.len() as u32;
+            raw.extend_from_slice(words[id].as_bytes());
+            raw_spans.push((start, raw.len() as u32));
+            row_ids.push(row as u32);
+        }
+        let index =
+            HashJoinTable::build_generic_index(raw, &raw_spans, Some(&row_ids), ids.len(), &mut reservation).unwrap();
+        let JoinHashIndex::Generic {
+            arena,
+            spans,
+            table,
+            next,
+            hasher,
+        } = &index
+        else {
+            unreachable!("build_generic_index builds a Generic index")
+        };
+        let head = |key: &[u8]| {
+            table
+                .find(hash_bytes(hasher, key), |&(span, _)| {
+                    let (s, e) = spans[span as usize];
+                    &arena[s as usize..e as usize] == key
+                })
+                .unwrap()
+                .1
+        };
+        let got: Vec<Vec<u32>> = words.iter().map(|w| chain(next, head(w.as_bytes()))).collect();
+        assert_eq!(got, want, "generic");
     }
 }

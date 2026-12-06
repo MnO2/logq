@@ -101,7 +101,7 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
   Join.lexPairCmp_lawful Join.sortByLexPair_eq_of_perm_strict Join.graceHashJoin_eq_joinSpec
   Join.scopedJoin_preserves_left_alias Join.scopedJoin_bare_right_shadows
   Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.chainedHashJoin_eq_chainedJoinSpec
-  Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok
+  Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok Join.prepend_chains
 
 -- Scalar subqueries (`(SELECT …)` as a value): evaluated once, NULL without a row, an error for a
 -- second row or a result without exactly one column.

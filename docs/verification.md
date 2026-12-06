@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 315 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 316 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -416,7 +416,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 315 headline theorems depends on anything other than Lean's three standard
+build if any of the 316 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 

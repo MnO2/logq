@@ -1975,4 +1975,19 @@ theorem chainedJoin_eq_materialized_of_ok
 
 end Chained3
 
+/-! ## Building a key's chain by prepending rows in reverse -/
+
+/-- `HashJoinTable::build_*_index` walks the build rows backwards and prepends each row to its
+key's chain (`next[row] = head; head = row`). The chain of every key is then that key's rows in
+build order, the chain the forward build kept with a tail pointer, so the probe still emits a
+probe row's matches in the right input's order. -/
+theorem prepend_chains {κ : Type} [DecidableEq κ] (rows : List (Nat × κ)) (k : κ) :
+    (rows.foldr (fun r (m : κ → List Nat) k' => if r.2 = k' then r.1 :: m k' else m k')
+        (fun _ => [])) k =
+      (rows.filter (fun r => decide (r.2 = k))).map (·.1) := by
+  induction rows with
+  | nil => rfl
+  | cons r rs ih =>
+    by_cases h : r.2 = k <;> simp [List.foldr_cons, h, ih]
+
 end Logq.Join

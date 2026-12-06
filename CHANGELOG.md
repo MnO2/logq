@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` (2026-12-06)
+## Unreleased — Scalar subqueries evaluated once; stdin read at most once; faster `count(*)` and hash join builds (2026-12-06)
 
 ### Fixed
 
@@ -12,9 +12,11 @@
 
 - **JSONL `count(*)` keeps the key prediction (`src/execution/json_reader.rs`)**: with no field to read, `KeyResolver::resolve` returned before remembering any key, so the window scanner's raw-byte key match (`match_predicted_quoted`) never hit and every key was decoded and validated: `count(*)` was 1.5× slower than `count(*) where region is not missing`. Keys are now remembered as `None`. 1 GB JSONL, 4.68M rows: one thread 926 → 531 ms (median of 9; DuckDB 2.0.1 with an explicit schema: 479 ms), default threads 112 → 74.5 ms (DuckDB: 86.8 ms).
 
+- **Hash join tables are built in one pass (`src/execution/batch_hash_join/table.rs`)**: `build_int64_index`, `build_utf8_index` and `build_generic_index` kept a `(key, head, tail)` table to chain each key's rows in build order and then re-hashed every key into a second `(key, head)` table (the dense index kept a `tails` array). They now walk the build rows backwards and prepend each row to its key's chain, which gives the same chains (`Join.prepend_chains`) with one table, one hash per row and no second copy at its peak. A self-join of the 1 GB corpus on `request_id` (4.68M build rows, 425K output rows): default threads 476 → 305 ms (DuckDB 2.0.1: 310 ms), one thread 1,582 → 1,394 ms.
+
 ### Verification
 
-- **Lean 4 (`lean/Logq/Audit.lean` checks 315 theorems, up from 311; standard axioms only)**: `MultiQuery.scalarSubquery`, `scalarValue` and `bindScalar` model a scalar subquery's value; `scalarValue_no_row`, `scalarValue_two_rows`, `scalarValue_columns` state its cardinality rule, and `bindScalar_eq_perRow` proves that evaluating it once equals evaluating it per outer row whenever there is an outer row. `EvalError` gains `subqueryRows` and `subqueryColumns`.
+- **Lean 4 (`lean/Logq/Audit.lean` checks 316 theorems, up from 311; standard axioms only)**: `Join.prepend_chains` proves that prepending rows in reverse chains every key's rows in build order. `MultiQuery.scalarSubquery`, `scalarValue` and `bindScalar` model a scalar subquery's value; `scalarValue_no_row`, `scalarValue_two_rows`, `scalarValue_columns` state its cardinality rule, and `bindScalar_eq_perRow` proves that evaluating it once equals evaluating it per outer row whenever there is an outer row. `EvalError` gains `subqueryRows` and `subqueryColumns`.
 - **Differential testing (`tests/lean_differential.rs`)**: generated scalar subqueries over `b` (which has `a`'s column names) used in `WHERE` comparisons and in the SELECT list, with one row, no row, or several rows, on every pipeline. With the fix reverted the test reports 102 divergences in 40 scenarios; with it, none in 200.
 - **Regression tests**: `scalar_subqueries_read_their_own_table_once`, `scalar_subqueries_reject_several_rows_or_columns` and `stdin_read_more_than_once_is_rejected` in `tests/verified_semantics.rs`; the scalar-subquery tests in `src/app/tests.rs` now check the returned rows instead of only `Ok(())`.
 
