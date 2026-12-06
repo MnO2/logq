@@ -30,7 +30,29 @@ previous measurement rounds; the remaining sections are the historical 0.2.0 dev
 baseline, measured with the `logq 0.1.19` binary listed under Versions, and do not
 describe the current checkout.
 
-## Current measurements (2026-12-02)
+## Current measurements (2026-12-05 — JSONL, CSV, gzip, zstd, and LZ4 external spill vs DuckDB 2.0.1)
+
+Measured on Apple M4 Pro (12-core, macOS, warm filesystem cache), median of 5 runs after warmup, with answers verified 100% identical against DuckDB 2.0.1 (`1,200,000` synthetic log rows, `WHERE status >= 400` + `GROUP BY service, region` + Top-10):
+
+| Dataset | logq (1T) | logq (default) | MT Speedup | DuckDB 2.0.1 | logq vs DuckDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JSONL plain (213.5 MiB) | 209.2 ms | **38.7 ms** | 5.41× | 81.4 ms | **2.10× faster** |
+| JSONL `.gz` (24.8 MiB) | 293.7 ms | **114.2 ms** | 2.57× | 429.4 ms | **3.76× faster** |
+| JSONL `.zst` (17.3 MiB) | 283.5 ms | **102.9 ms** | 2.75× | 319.8 ms | **3.11× faster** |
+| CSV plain (108.2 MiB) | 105.0 ms | **26.3 ms** | 3.99× | 73.5 ms | **2.80× faster** |
+| CSV `.zst` (15.8 MiB) | 155.4 ms | **76.8 ms** | 2.02× | 175.1 ms | **2.28× faster** |
+
+External LZ4-compressed spill under `--max-memory 16MiB` (`300,000` rows, `150,000` distinct keys / `300K × 120K` join, byte-identical to unbudgeted runs; DuckDB 2.0.1 OOMs at `SET memory_limit='16MiB'` on default threads):
+
+| Spill Query (`--max-memory 16MiB`) | logq 16 MiB | logq unbudgeted |
+| --- | ---: | ---: |
+| `ORDER BY ... LIMIT 10` (300K rows) | 12.5 ms | 12.6 ms |
+| `ORDER BY k ASC` (300K rows, LZ4 external sort) | 58.0 ms | 14.6 ms |
+| `GROUP BY` (150K groups, LZ4 hash-partitioned spill) | 232.7 ms | 15.0 ms |
+| `DISTINCT` (150K keys, LZ4 hash-partitioned spill) | 113.8 ms | 15.7 ms |
+| Grace Hash Join (300K × 120K rows, forced spill at `4MiB`) | 220.4 ms (`4MiB`) / 25.2 ms (`16MiB`) | 24.9 ms |
+
+## Previous measurements (2026-12-02)
 
 Same corpus (`jsonl-100mb.jsonl`, 457,048 rows, SHA-256
 `39768e2134e7a47c838700ca84d3dba455960d51d0fdd206b3aeb4fc48971a4a`), host model (Apple M4

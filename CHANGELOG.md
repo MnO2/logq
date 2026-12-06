@@ -1,5 +1,17 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Architecture Cleanup, Module Decomposition & Documentation Overhaul (2026-12-05)
+
+### Changed
+
+- **Codebase & pipeline simplification**:
+  - Removed superseded `src/execution/json_gzip.rs` (replaced by unified `ChunkedStream`) along with its legacy `gzip_phase_probe` / `json_gzip_pipeline_probe` examples and unused `lazy_static` / `anyhow` crate dependencies (migrated all 9 `lazy_static!` blocks to `std::sync::LazyLock` and removed legacy Rust 2015 `extern crate` lines).
+  - Split and deduplicated `src/execution/pipeline/sinks.rs` into `streaming_sink.rs` (`StreamingFeeder::{Fixed, Chunked}`) and `aggregate_sink.rs` (`AggFeeder::{Fixed, Chunked}`), eliminating duplicated worker loops.
+  - Decomposed large source files so every non-test module stays cleanly scoped and readable: `src/execution/batch_groupby/{mod,state,spill,probe,tests}.rs`, `src/app/{mod,tests}.rs`, and extracted test modules for `syntax/parser_tests.rs`, `logical/parser_tests.rs`, `execution/batch_kernels_tests.rs`, and `execution/stream_tests.rs`.
+- **Documentation overhaul**:
+  - Removed 111 obsolete April 2026 draft/review files in `docs/plans/` (history remains in git).
+  - Modernized `README.md`, `CLAUDE.md`, `docs/README.md`, `docs/architecture.md`, `docs/benchmarks.md`, and `CONTRIBUTING.md` to accurately reflect `Int64`/`Float64` numeric semantics, `csv`/`tsv`/`.zst` formats, `WITH`/`IN`/`EXISTS`/`COUNT(DISTINCT)`/`OFFSET`/`<>`, universal LZ4 spill, Dec 2026 DuckDB 2.0.1 comparisons, and 285 Lean 4 theorems.
+
 ## Unreleased — Direction 1 & Direction 4: Universal LZ4-Compressed External Spill (All 5 Stateful Operators + Synchronized Lean 4 Proofs), Native Zstandard (`.zst`), Columnar CSV/TSV, and Unified Parallel `ChunkedStream` (2026-12-05)
 
 ### Added

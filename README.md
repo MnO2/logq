@@ -1,51 +1,41 @@
-# logq - Query server logs with PartiQL, implemented in Rust
+# logq — Fast, Formally Verified PartiQL Engine for Server Logs
 
 [![CI](https://github.com/MnO2/logq/actions/workflows/CI.yml/badge.svg)](https://github.com/MnO2/logq/actions/workflows/CI.yml)
 
-logq is a command-line tool for querying and analyzing server log files using [PartiQL](https://partiql.org/), a SQL-compatible query language designed for semi-structured data. It supports structured log formats (ELB, ALB, S3, Squid) and schema-free JSONL logs with nested field access, aggregations, JOINs, subqueries, and set operations.
+**logq** is a Rust command-line query engine for analyzing server logs and semi-structured files using [PartiQL](https://partiql.org/) (a SQL-compatible query language). It runs vectorized, multi-core columnar execution with automatic LZ4 external spilling under `--max-memory`, native gzip/zstd decompression, and a Lean 4 formal verification suite proving core query semantics across row, batch, parallel, and spilled pipelines.
 
 ## Performance
 
-Historical end-to-end CLI baseline from July 11, 2026, on a reproducible 100 MiB
-JSONL file (Apple M4 Pro, warm filesystem cache, five measured runs; lower is better):
+Answer-checked end-to-end CLI benchmarks on 1,200,000 log rows (Apple M4 Pro 12-core, warm filesystem cache, median of 5 runs after warmup; identical answers verified against DuckDB 2.0.1; lower is better):
 
-| Query | logq | DuckDB | ClickHouse local | angle-grinder |
+| Dataset (`WHERE status >= 400` + `GROUP BY service, region` + Top-10) | logq (1T) | logq (default) | DuckDB 2.0.1 | logq vs DuckDB |
 | --- | ---: | ---: | ---: | ---: |
-| Full-file count | 671 ms | 50 ms | 246 ms | 426 ms |
-| Selective filter | 713 ms | 52 ms | 292 ms | 510 ms |
-| Group by status | 1,017 ms | 55 ms | 298 ms | 425 ms |
-| Top-10 latency | 848 ms | 59 ms | 295 ms | unsupported |
-| User-agent substring | 1,982 ms | 55 ms | 300 ms | 593 ms |
+| JSONL plain (213.5 MiB) | 209.2 ms | **38.7 ms** | 81.4 ms | **2.10× faster** |
+| JSONL `.gz` (24.8 MiB) | 293.7 ms | **114.2 ms** | 429.4 ms | **3.76× faster** |
+| JSONL `.zst` (17.3 MiB) | 283.5 ms | **102.9 ms** | 319.8 ms | **3.11× faster** |
+| CSV plain (108.2 MiB) | 105.0 ms | **26.3 ms** | 73.5 ms | **2.80× faster** |
+| CSV `.zst` (15.8 MiB) | 155.4 ms | **76.8 ms** | 175.1 ms | **2.28× faster** |
 
-logq's streaming queries used 8–9 MiB peak RSS in that run. Re-measured on
-November 30, 2026 with the same corpus, host model, and answer-checked harness,
-logq answers these five queries in 21–32 ms with default threads and 111–155 ms on
-one thread (the other tools were not re-measured). Subsequent execution
-changes are measured in the September 5 [performance results](docs/performance/2026-09-05-results.md),
-[expanded workloads](docs/performance/2026-09-05-expansion.md), and
-[operator and file controls](docs/performance/2026-09-05-next-milestones.md).
-The September 6 [execution milestones](docs/performance/2026-09-06-execution.md)
-cover nested pruning, batch output, arithmetic, plan reuse, and external sorting.
-See the [benchmark guide](docs/benchmarks.md) for versions, methodology, and limitations.
+Streaming queries use ~8–9 MiB peak RSS on one thread, and `--max-memory` keeps high-cardinality `ORDER BY`, `GROUP BY`, `DISTINCT`, `JOIN`, `INTERSECT`, and `EXCEPT` bounded via LZ4-compressed external spill. See the [benchmark guide](docs/benchmarks.md) and [dated performance reports](docs/README.md#performance-reports) for methodology, historical baselines, and full 1 GiB measurements.
 
 ## Supported Log Formats
 
 | Format | Description |
 | --- | --- |
+| `jsonl` | Newline-delimited JSON (schema-free, nested objects & arrays) |
+| `csv` | RFC 4180 comma-separated values with header row & dynamic typing |
+| `tsv` | Tab-separated values with header row & dynamic typing |
 | `elb` | AWS Classic Elastic Load Balancer access logs |
 | `alb` | AWS Application Load Balancer access logs |
 | `s3` | AWS S3 access logs |
 | `squid` | Squid proxy native format |
-| `jsonl` | Newline-delimited JSON (schema-free, nested data) |
-| `regex` | User-defined named-capture regex from a TOML format file |
-| `clf` | Common Log Format used by Apache and nginx |
+| `clf` | Common Log Format (Apache / nginx) |
 | `combined` | Combined Log Format with referer and user-agent fields |
+| `regex` | User-defined named-capture regex from a TOML format file |
 
 ## Installation
 
-Prebuilt archives for Apple Silicon and Intel macOS, x86-64 musl Linux, and x86-64 Windows are
-attached to each [GitHub Release](https://github.com/MnO2/logq/releases). The generated installers
-select the matching archive automatically:
+Prebuilt binaries for Apple Silicon and Intel macOS, x86-64 musl Linux, and x86-64 Windows are attached to each [GitHub Release](https://github.com/MnO2/logq/releases):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
@@ -56,7 +46,7 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/MnO2/logq/releases/latest/download/logq-installer.ps1 | iex"
 ```
 
-Building from crates.io requires Rust 1.85 or newer:
+Or build from crates.io (requires Rust 1.85+):
 
 ```bash
 cargo install logq
@@ -69,14 +59,18 @@ cargo install logq
 logq query 'select timestamp, backend_processing_time from it limit 3' \
   --table it:elb=access.log
 
-# Query JSONL logs with nested fields
+# Query JSONL logs with nested paths
 logq query 'select e.f.g, d[0] from it where a > 1' \
   --table it:jsonl=data.jsonl
+
+# Query CSV / TSV (plain, .gz, or .zst)
+logq query 'select service, count(*) as n from it where status >= 500 group by service order by n desc' \
+  --table it:csv=events.csv.zst
 
 # Read from stdin
 cat access.log | logq query 'select count(*) from it' --table it:elb=stdin
 
-# Query a sharded set of plain and gzipped logs (quote globs for logq to expand)
+# Query a sharded mix of plain, .gz, and .zst logs (quote globs so logq expands them)
 logq query 'select count(*) from it' --table 'it:alb=logs/*'
 
 # Output as JSON, newline-delimited JSON, or CSV
@@ -84,70 +78,42 @@ logq query 'select * from it limit 5' --table it:jsonl=data.jsonl --output json
 logq query 'select * from it limit 5' --table it:jsonl=data.jsonl --output ndjson
 logq query 'select * from it limit 5' --table it:jsonl=data.jsonl --output csv
 
-# Join files by repeating --table
+# Join tables across formats by repeating --table
 logq query 'select a.name, b.value from a join b on a.id = b.aid' \
-  --table a:jsonl=users.jsonl --table b:jsonl=events.jsonl
+  --table a:csv=users.csv --table b:jsonl=events.jsonl.gz
 ```
 
-Each query needs at least one `--table name:format=path` mapping. Table names must
-be unique; use SQL aliases in the query when a shorter name is useful. File paths
-may contain spaces when the complete mapping is quoted. Commas separate files,
-so literal filenames containing commas are unsupported. Shell quoting preserves
-the mapping as one argument; logq still interprets `*`, `?`, and `[` as glob syntax.
+Each query needs at least one `--table name:format=path` mapping. Table names must be unique; use SQL aliases in the query when a shorter name is useful. Commas separate files within one mapping, so literal filenames containing commas are unsupported. Shell quoting keeps the mapping as one argument while logq expands `*`, `?`, and `[` globs.
 
-## Compressed and sharded logs
+## Compressed, Sharded, and Parallel Inputs
 
-Gzip files are supported for every input format. logq recognizes gzip magic bytes, so a
-compressed file does not need a `.gz` suffix. Eligible JSONL aggregate queries can
-overlap gzip decoding with parallel parsing, and independent JSONL shards can be
-processed concurrently. Other compressed queries use a sequential decoder.
-Plain files of 16 MiB or more are scanned in parallel when eligible, through small per-thread read windows.
-Concatenated gzip members are read as one input, and corruption or truncation in
-any consumed member is reported as an error.
-Files ending in `.gz` are always treated as compressed. Stdin accepts decoded
-text; use `gzip -dc access.log.gz | logq query 'select count(*) from it' --table it:elb=stdin`
-when piping a compressed log.
+Gzip (`.gz`) and Zstandard (`.zst` / `.zstd`) files are supported for **every** input format, detected by extension or magic bytes (`1f 8b` for gzip, `28 b5 2f fd` for zstd). Multi-member gzip and multi-frame zstd streams are decoded seamlessly, with truncation or corruption reported as errors. Stdin accepts decoded text (`gzip -dc` / `zstd -dc` before piping).
 
-A table can combine a glob or a comma-separated list of files. Paths are sorted
-and duplicates removed before scanning. Use `ORDER BY` when result order matters;
-path order does not define the output order of grouping or set operations.
+A table mapping may combine globs and comma-separated paths across plain, `.gz`, and `.zst` files; paths are sorted and deduplicated before scanning. Use `ORDER BY` when result order matters.
 
 ```bash
-# Glob (quote it so the shell does not expand it into separate arguments)
-logq query 'select count(*) from it' --table 'it:alb=logs/2026-07-*.log.gz'
+# Glob across compressed shards (quote the argument so logq expands it)
+logq query 'select count(*) from it' --table 'it:alb=logs/2026-12-*.log.zst'
 
-# Explicit mixture of compressed and uncompressed shards
+# Mix plain, gzip, and zstd shards in one table
 logq query 'select * from it limit 20' \
-  --table 'it:jsonl=logs/part-1.jsonl,logs/part-2.jsonl.gz'
+  --table 'it:jsonl=logs/part-1.jsonl,logs/part-2.jsonl.gz,logs/part-3.jsonl.zst'
 ```
 
-An unmatched glob is reported as an error that includes the original pattern.
+Files are read through bounded per-worker windows (`FileRangeReader`), never memory-mapped. Use completed files for queries; modifying a file during execution yields unspecified rows.
 
-Use completed log files for queries: replacing, modifying, or truncating a file during a
-query gives unspecified rows. Files are read, never memory-mapped, so a file that shrinks
-ends the scan early rather than crashing it.
+### Thread Controls
 
-### Thread controls
-
-`query` and `explain` accept `--threads N`: `0` (the default) resolves to the
-available CPU parallelism, `1` selects sequential execution, and larger values
-limit scan workers. Stdin, regex formats, and some query shapes use sequential
-execution even with a larger limit. More threads can increase memory
-use and do not always reduce elapsed time.
+`query` and `explain` accept `--threads N`: `0` (default) uses all available CPU cores, `1` runs sequentially, and larger values cap worker parallelism. Plain files `>= 16 MiB` (`>= 2 MiB` for CSV/TSV), single compressed `.gz`/`.zst` files (via record-aligned `ChunkedStream`), and multi-file shards all run in parallel on eligible batch queries while preserving exact sequential semantics and error ordering.
 
 ```bash
-logq query 'select count(*) from it' --table it:jsonl=data.jsonl --threads 4
-logq explain 'select count(*) from it' --table it:jsonl=data.jsonl --threads 4
+logq query 'select count(*) from it' --table it:jsonl=data.jsonl.zst --threads 4
+logq explain 'select count(*) from it' --table it:jsonl=data.jsonl.zst --threads 4
 ```
 
-## User-defined regex formats
+## User-Defined Regex Formats
 
-Use `regex` when a line-oriented log has fields that are not covered by a built-in format. The
-TOML file supplies a Rust regex with named capture groups; each capture name becomes a queryable
-column. Captures default to strings. The optional `types` table accepts `int`, `float`, and
-`datetime:<chrono format>`.
-
-The repository includes an [nginx combined-log example](examples/formats/nginx-combined.toml):
+Use `regex` for custom line-oriented logs. Supply a TOML file with a Rust regex containing named capture groups (`types` accepts `int`, `float`, and `datetime:<chrono format>`; untyped captures are strings). See [examples/formats/nginx-combined.toml](examples/formats/nginx-combined.toml):
 
 ```bash
 logq query 'select path, status, body_bytes_sent from it where status >= 500' \
@@ -163,483 +129,198 @@ status = "int"
 timestamp = "datetime:%+"
 ```
 
-This minimal definition parses lines such as `2026-09-05T12:00:00Z 503 unavailable`.
-
-Every capture must have a unique name. A non-matching line or a typed value that cannot be parsed
-stops the query with a descriptive error. Regex tables support stdin, gzip, globs, and comma lists
-through the same input layer as built-in formats.
-
-For standard Apache/nginx access logs, the equivalent definitions are built in and need no format
-file:
-
-```bash
-logq query 'select path, status from it where status >= 500' \
-  --table 'it:combined=/var/log/nginx/access.log'
-```
+Every capture must have a unique name. Non-matching lines or unparseable typed captures stop the query with a descriptive error. Standard Apache/nginx logs are built in via `clf` and `combined` without needing a format file.
 
 ## SQL Feature Reference
 
-String literals use single quotes (`'500'`), as in PartiQL; double quotes (`"500"`) are
-also accepted as string literals. `''` is the empty string. As in SQL, a quote inside a
-literal is written twice (`'it''s'`, `"say ""hi"""`), and a backslash is an ordinary
-character, so `'\d+'` reaches `regexp_like` as written.
+String literals use single quotes (`'500'`) as in PartiQL; double quotes (`"500"`) are also accepted. `''` is the empty string. Embedded quotes are doubled (`'it''s'`), and backslashes are literal characters (so `'\d+'` passes straight to `regexp_like`).
 
-### SELECT and Projection
+### SELECT, Projection, and CTEs (`WITH`)
 
 ```sql
--- Column selection and aliases
+-- Column selection, aliases, expressions, star, DISTINCT, SELECT VALUE
 select timestamp, backend_processing_time as bpt from it
-
--- Expressions in SELECT
 select sent_bytes + received_bytes as total from it
-
--- Star projection
 select * from it limit 10
-
--- SELECT DISTINCT
 select distinct elb_status_code from it
-
--- SELECT VALUE with constructors
 select value {'status': elb_status_code, 'time': backend_processing_time} from it
+
+-- Non-recursive Common Table Expressions (WITH)
+with errors as (
+    select service, latency from it where status >= 500
+)
+select service, count(*) as err_count, avg(latency) as avg_lat
+from errors
+group by service
+order by err_count desc
 ```
 
-### Filtering
+### Filtering and Predicates
 
 ```sql
--- Comparisons
 select * from it where backend_processing_time > 1.0
-
--- Boolean logic with AND/OR/NOT
-select * from it where elb_status_code = '500' and sent_bytes > 1000
-
--- LIKE pattern matching (% = any sequence of characters, _ = one character;
--- both also match line breaks)
+select * from it where status <> 200 and status != 204
 select * from it where user_agent like '%Chrome%'
-
--- BETWEEN
 select * from it where backend_processing_time between 0.1 and 0.5
-
--- IN
 select * from it where elb_status_code in ('500', '502', '503')
+select * from it where user_id in (select id from vip_users)
+select * from it where exists (select 1 from alerts where severity = 'high')
+select * from it where c is null or d is missing
 
--- IS NULL / IS MISSING
-select * from it where c is missing
-
--- CASE WHEN
 select case when elb_status_code = '200' then 'ok'
             when elb_status_code = '500' then 'error'
             else 'other' end as status
 from it
 ```
 
-### Aggregation and Grouping
+Operator precedence (loosest to tightest, all left-associative): `OR`; `AND`; `NOT`; `=`, `!=`, `<>`; `<`, `<=`, `>`, `>=`; `IS`, `LIKE`, `IN`, `BETWEEN`; `+`, `-`, `||`; `*`, `/`.
+
+### Aggregation, Grouping, and HAVING
 
 ```sql
--- Aggregate functions
-select count(*), sum(sent_bytes), avg(backend_processing_time),
-       min(backend_processing_time), max(backend_processing_time)
+-- Standard and DISTINCT aggregates
+select count(*), count(distinct user_id), sum(sent_bytes), avg(latency),
+       min(latency), max(latency)
 from it
 
--- GROUP BY
-select elb_status_code, count(*) as cnt from it group by elb_status_code
-
--- GROUP BY with time bucketing (s/m/h/d shorthand is also supported)
-select time_bucket('5m', timestamp) as t, sum(sent_bytes) as s
-from it group by time_bucket('5m', timestamp) as t
-
--- HAVING
-select elb_status_code, count(*) as cnt from it
-group by elb_status_code having cnt > 10
-
--- Percentiles
-select percentile_disc(0.9) within group (order by backend_processing_time asc) as p90
+-- GROUP BY columns, arbitrary expressions, time buckets, or SELECT aliases
+select time_bucket('5m', timestamp) as bucket, service, count(*) as n
 from it
+group by bucket, service
+having count(*) > 10 and sum(sent_bytes) > 100000
 
--- Approximate count distinct (HyperLogLog)
-select approx_count_distinct(user_agent) from it
+-- GROUP BY without aggregates (distinct keys)
+select service, region from it group by service, region
+
+-- Exact and approximate percentiles & HyperLogLog distinct count
+select percentile_disc(0.95) within group (order by latency) as p95,
+       approx_count_distinct(user_agent) as approx_ua
+from it
 ```
 
-`HAVING` accepts aggregate aliases and aggregate calls, including aggregates not
-returned by SELECT. For example, `select category from it group by category
-having sum(score) > 25` filters groups without adding the sum to the output.
-Without an explicit GROUP BY, SELECT must itself contain an aggregate:
-`select count(*) as n from it having count(*) > 0` is supported.
-`GROUP BY` requires an aggregate in SELECT or HAVING; use `SELECT DISTINCT`
-when only distinct keys are needed. See the [executable SQL examples](tests/conformance/README.md).
+`HAVING` supports aggregate aliases and aggregate calls — including aggregates omitted from `SELECT` (e.g., `select category from it group by category having sum(score) > 25`). See [tests/conformance/README.md](tests/conformance/README.md) for executable PartiQL examples.
 
-Numeric equality currently distinguishes integers from floats. SUM returns a
-float, so use `having sum(score) = 25.0` for equality; ordered comparisons such
-as `sum(score) > 25` compare across numeric types, exactly (an Int is never
-rounded to Float32 for a comparison).
-
-Operator precedence, from loosest to tightest: `OR`; `AND`; `NOT`; `=` and `!=`;
-`<`, `<=`, `>`, and `>=`; `IS`, `LIKE`, `IN`, and `BETWEEN`; `+`, `-`, and `||`;
-`*` and `/`. Every level is left-associative. So `not status = 200 and x > 1` means
-`(not (status = 200)) and (x > 1)`, `flag = status >= 500` means
-`flag = (status >= 500)`, `flag = x in (1, 2)` means `flag = (x in (1, 2))`,
-`a + b is null` means `(a + b) is null`, and `x between y - 1 and y + 1` takes
-arithmetic bounds. PartiQL's reference parser puts all comparisons and these predicates
-on one level, and gives `||` its own level looser than `+` and `-`, so parenthesize
-such expressions in queries meant for other PartiQL engines.
-
-### ORDER BY and LIMIT
+### ORDER BY, LIMIT, and OFFSET
 
 ```sql
-select * from it order by backend_processing_time desc limit 10
+-- ASC is the default sort direction
+select service, latency from it order by service, latency desc limit 20 offset 40
 ```
 
-`ORDER BY ... LIMIT k` uses a bounded top-N heap in both execution pipelines, retaining at most
-`k` candidate rows instead of materializing and sorting the complete input.
+`ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
-### JOINs
-
-```sql
--- Cross join (explicit)
-select * from a cross join b
-
--- Cross join (comma syntax)
-select * from a, b where a.id = b.id
-
--- Left outer join
-select a.name, b.value from a left join b on a.id = b.aid
-
--- Inner join (`join` and `inner join` are equivalent)
-select a.name, b.value from a inner join b on a.id = b.aid
-
--- Aliases and additional residual predicates
-select request.path, route.service
-from requests as request
-join routes as route
-  on request.route_id = route.id and request.status >= route.min_status
-
--- Preserve every row from the right table
-select a.name, b.value from a right outer join b on a.id = b.aid
-```
-
-### Subqueries
+### JOINs, Subqueries, and Set Operations
 
 ```sql
--- Scalar subquery in WHERE
+-- INNER, LEFT [OUTER], RIGHT [OUTER], CROSS, and comma joins (with aliases & residuals)
+select req.path, rt.service
+from requests as req
+left join routes as rt
+  on req.route_id = rt.id and req.status >= rt.min_status
+
+-- Scalar, IN, and EXISTS subqueries (non-correlated)
 select * from it where sent_bytes > (select avg(sent_bytes) from it)
+select * from it where route_id not in (select id from ignored_routes)
 
--- Scalar subquery in SELECT
-select *, (select max(sent_bytes) from it) as max_bytes from it
-```
-
-### Set Operations
-
-```sql
--- Union (deduplicates)
+-- Set operations (DISTINCT default, or ALL)
 select a from t1 union select a from t2
-
--- Union all (preserves duplicates)
 select a from t1 union all select a from t2
-
--- Intersect / Except
 select a from t1 intersect select a from t2
 select a from t1 except select a from t2
 ```
 
 ### JSONL Nested Data
 
-For JSONL input like:
-```json
-{"a": 1, "b": "hello", "d": [0, 1, 2], "e": {"f": {"g": 1}}}
-```
+For JSONL objects such as `{"a": 1, "b": "hello", "d": [0, 1, 2], "e": {"f": {"g": 1}}}`:
 
 ```sql
--- Nested field access
-select e.f.g from it
-
--- Array indexing
-select d[0], d[1] from it
-
--- Path wildcards
-select d[*] from it       -- iterate array elements
-select e.* from it         -- iterate object fields
-
--- GROUP BY on nested fields
+select e.f.g, d[0] from it              -- nested path & array index
+select d[*] from it                     -- array wildcard
+select e.* from it                      -- object wildcard
 select x, count(*) from it group by d[0] as x
 ```
 
-### Type Casting and String Operations
+### Type Casting and Functions
 
 ```sql
--- CAST
-select cast(elb_status_code as int) from it
-
--- String concatenation
-select 'status: ' || elb_status_code from it
-
--- String functions
-select upper(user_agent), lower(elbname), char_length(user_agent) from it
-select substring(user_agent from 1 for 10) from it
-select trim(both ' ' from user_agent) from it
-
--- COALESCE / NULLIF
-select coalesce(c, 0) from it
-select nullif(a, 0) from it
+select cast(elb_status_code as int), 'status: ' || elb_status_code from it
+select coalesce(c, 0), nullif(a, 0) from it
 ```
 
-## Functions
+**Scalar functions:** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_path_segments`, `url_path_bucket`, `time_bucket`, `date_part`, `host_name`, `host_port`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`.
 
-### Scalar Functions
-
-| Function | Description | Example |
-| --- | --- | --- |
-| `url_host(request)` | Extract host from HTTP request | `url_host(request)` |
-| `url_port(request)` | Extract port from HTTP request | `url_port(request)` |
-| `url_path(request)` | Extract path from HTTP request | `url_path(request)` |
-| `url_fragment(request)` | Extract fragment from HTTP request | `url_fragment(request)` |
-| `url_query(request)` | Extract query string from HTTP request | `url_query(request)` |
-| `url_path_segments(request)` | Extract path segments | `url_path_segments(request)` |
-| `url_path_bucket(request, depth, placeholder)` | Canonicalize URL path for grouping | `url_path_bucket(request, 1, "_")` |
-| `time_bucket(interval, datetime)` | Bucket timestamps by second, minute, hour, or day | `time_bucket('5m', timestamp)` |
-| `date_part(unit, datetime)` | Extract part of datetime | `date_part('hour', timestamp)` |
-| `host_name(host)` | Extract hostname from host field | `host_name(backend_and_port)` |
-| `host_port(host)` | Extract port from host field | `host_port(backend_and_port)` |
-| `upper(string)` | Convert to uppercase | `upper(user_agent)` |
-| `lower(string)` | Convert to lowercase | `lower(elbname)` |
-| `char_length(string)` | Number of Unicode scalar values | `char_length(user_agent)` |
-| `substring(string from start for length)` | Extract substring | `substring(user_agent from 1 for 10)` |
-| `trim(both char from string)` | Trim characters | `trim(both ' ' from user_agent)` |
-
-### Aggregate Functions
-
-| Function | Description |
-| --- | --- |
-| `count(*)` / `count(expr)` | Count all rows / values that are neither NULL nor MISSING |
-| `sum(expr)` | Sum of numeric values |
-| `avg(expr)` | Average of numeric values |
-| `min(expr)` | Minimum value |
-| `max(expr)` | Maximum value |
-| `first(expr)` | First value in group |
-| `last(expr)` | Last value in group |
-| `percentile_disc(p) within group (order by expr)` | Exact percentile |
-| `approx_percentile(p) within group (order by expr)` | Approximate percentile (t-digest) |
-| `approx_count_distinct(expr)` | Approximate distinct count (HyperLogLog) |
+**Aggregate functions:** `count(*)` / `count([distinct] expr)`, `sum([distinct] expr)`, `avg([distinct] expr)`, `min(expr)`, `max(expr)`, `first(expr)`, `last(expr)`, `percentile_disc(p) within group (order by expr)`, `approx_percentile(p) within group (order by expr)`, `approx_count_distinct(expr)`.
 
 ## Output Formats
 
-logq supports four output modes via `--output`:
+Select output mode with `--output`:
 
-- **`table`** (default) -- formatted ASCII table, buffered until the query completes
-- **`csv`** -- comma-separated values without a header row, streamed as rows are produced
-- **`json`** -- JSON array of objects, written incrementally
-- **`ndjson`** -- one JSON object per line, streamed as rows are produced
+- **`table`** (default) — formatted ASCII table (buffers rows until completion)
+- **`csv`** — comma-separated values without header row (streamed)
+- **`json`** — JSON array of objects (written incrementally)
+- **`ndjson`** — one JSON object per line (streamed)
 
-JSON and NDJSON encode both explicitly projected MISSING values and NULL as
-`null`; JSON output cannot distinguish them. `SELECT *` only includes fields
-present in each source record. A query or output error exits nonzero and writes
-a diagnostic to stderr. Streaming output may already contain rows when a later
-input error occurs; an incomplete
-`json` result may lack its closing bracket. Check the exit status before accepting
-the output as complete.
+JSON and NDJSON encode both `NULL` and explicitly projected `MISSING` as `null`; `SELECT *` omits absent fields. Errors exit nonzero with a diagnostic on stderr. Streaming formats may emit rows before a later input error occurs, so check the exit status before treating output as complete.
 
-## Memory ceiling
+## Memory Ceiling and External Spill (`--max-memory`)
 
-Materializing queries can use substantial RAM on high-cardinality or multi-gigabyte inputs. Set a
-soft query ceiling with a byte count or a `KiB`/`MiB`/`GiB` suffix:
+Set a soft budget on retained execution state using a byte count or `KiB`/`MiB`/`GiB` suffix:
 
 ```bash
 logq query 'select request_id, count(*) from it group by request_id' \
-  --table it:jsonl=large.jsonl --max-memory 512MiB --output ndjson
+  --table it:jsonl=large.jsonl --max-memory 128MiB --output ndjson
 ```
 
-The ceiling covers sorting (including top-N candidates), grouping, deduplication, set operations,
-and materialized join inputs through one query-wide tracker. logq stops with
-`query exceeded memory budget (--max-memory)` when the combined conservative estimate crosses the
-limit — except for `ORDER BY` without `LIMIT`, which spills: once its rows outgrow the budget it
-writes sorted runs to an unnamed temporary file in the system temporary directory (`TMPDIR`) and
-merges them, returning the same rows in the same order. The file needs about the size of the
-sorted rows, more when a small budget forces several merge passes, and disappears when the query
-ends. The budget works with both row and batch execution; it does not force all
-queries onto a sequential row path. A budgeted single-file gzip aggregate uses
-the sequential decoder rather than the extra decoded-chunk pipeline.
+When `--max-memory` is at least `128 KiB`, all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
 
-This is a retained-execution-state estimate, not a hard operating-system allocation
-cap. Input buffers, output formatting, and allocator overhead
-can make RSS larger than the limit. Only `ORDER BY` spills to disk; grouping, `DISTINCT`, set
-operations and joins stop at the limit. Prefer `--output ndjson`
-or `csv` for large results: the default table output buffers every displayed row
-outside this estimate. Omitting `--max-memory` leaves execution state unbounded.
+- **`ORDER BY`** — external k-way merge sort (`sort_spill.rs`)
+- **`GROUP BY`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration
+- **`DISTINCT`** — hash-partitioned spill restoring exact first-occurrence order
+- **`HashJoin` (`INNER`/`LEFT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
+- **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order and multiset counts
 
-### Piping to Visualization Tools
-
-```bash
-# Bar chart with termgraph
-logq query --output csv 'select backend_and_port, sum(sent_bytes) from it group by backend_and_port' \
-  --table it:elb=data/AWSELB.log | termgraph
-
-# Sparkline with spark
-logq query --output csv 'select backend_processing_time from it' \
-  --table it:elb=data/AWSELB.log | cut -d, -f1 | spark
-```
+Budgets below `128 KiB` or unspillable operators (e.g., `approx_percentile`, `GROUP AS`) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
 
 ## Other Commands
 
-### Explain
+```bash
+# Inspect planned pipeline (batch vs row), threads, hash-join build side, and memory budget
+logq explain 'select service, count(*) from it group by service' --table it:jsonl=app.jsonl
 
-Print the query plan without reading rows:
-
-```
-logq explain 'select t, sum(sent_bytes) as s from it group by time_bucket("5 seconds", timestamp) as t' \
-  --table it:elb=access.log --threads 4 --max-memory 512MiB
-```
-
-`explain` reports whether the query uses the batch or row pipeline. When a query falls back to row
-execution, it also names the first unsupported plan node and the reason. It shows
-the requested/resolved thread limit and optional memory budget. Batch capability
-does not guarantee that a particular file will use parallel workers. Supply the
-same table mappings and options as `query`; without `--table`, `explain` assumes
-an `it:jsonl=stdin` source.
-
-### Schema
-
-Show field names and types for `elb`, `alb`, `s3`, or `squid`:
-
-```
+# Inspect built-in schema for elb, alb, s3, or squid
 logq schema elb
-logq schema alb
 ```
 
-## Log Format Schemas
+## Numeric Semantics and Compatibility
 
-### ELB (Classic Elastic Load Balancer)
+- Runtime integers are signed 64-bit (`Int64`) and floating-point values are IEEE 754 binary64 (`Float64`).
+- Equality, hashing, grouping, joins, and ordering unify `Int64` and `Float64` exactly without rounding `i64` through `f64` (`1 = 1.0`, `0 = 0.0 = -0.0`, `9007199254740993 > 9007199254740992.0`).
+- Integer-only `SUM` accumulates in exact checked `i128` and finalizes to checked `Int64`; mixed/float `SUM` and `AVG` return `Float64`.
+- Integer arithmetic uses checked operations (overflow is an explicit error in debug and release builds). JSON integers outside `i64::MIN..=i64::MAX` and non-finite floats return range errors even inside pruned fields.
+- Excluded from the PartiQL subset: correlated subqueries, window functions, `PIVOT`, Ion literals, bag literals (`<<>>`), and `LIKE ... ESCAPE`.
 
-| Field | Type |
-| --- | --- |
-| `timestamp` | DateTime |
-| `elbname` | String |
-| `client_and_port` | Host |
-| `backend_and_port` | Host |
-| `request_processing_time` | Float |
-| `backend_processing_time` | Float |
-| `response_processing_time` | Float |
-| `elb_status_code` | String |
-| `backend_status_code` | String |
-| `received_bytes` | Int |
-| `sent_bytes` | Int |
-| `request` | HttpRequest |
-| `user_agent` | String |
-| `ssl_cipher` | String |
-| `ssl_protocol` | String |
-| `target_group_arn` | String |
-| `trace_id` | String |
+## Formal Verification (Lean 4)
 
-### ALB (Application Load Balancer)
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **285 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `DISTINCT`, stable sorting & top-N, left-build and Grace Hash Join, set operations, and optimizer rewrite soundness.
 
-| Field | Type |
-| --- | --- |
-| `type` | String |
-| `timestamp` | DateTime |
-| `elb` | String |
-| `client_and_port` | Host |
-| `target_and_port` | Host |
-| `request_processing_time` | Float |
-| `target_processing_time` | Float |
-| `response_processing_time` | Float |
-| `elb_status_code` | String |
-| `target_status_code` | String |
-| `received_bytes` | Int |
-| `sent_bytes` | Int |
-| `request` | HttpRequest |
-| `user_agent` | String |
-| `ssl_cipher` | String |
-| `ssl_protocol` | String |
-| `target_group_arn` | String |
-| `trace_id` | String |
-| `domain_name` | String |
-| `chosen_cert_arn` | String |
-| `matched_rule_priority` | String |
-| `request_creation_time` | String |
-| `action_executed` | String |
-| `redirect_url` | String |
-| `error_reason` | String |
-
-### JSONL
-
-No fixed schema. Each line must contain one JSON object. Nested objects and arrays
-are supported with path access (`a.b.c`, `d[0]`); a nonexistent field is MISSING.
-Top-level arrays and scalars, blank lines, and malformed JSON are errors. Selecting
-only a few fields reduces retained data but still validates the other fields in
-each consumed line. `LIMIT` may stop before later lines are read.
-
-## Limits and compatibility
-
-Runtime integers are signed 32-bit values and floating-point values use IEEE
-Float32 precision. JSON integers outside the 32-bit range become floats and can
-lose precision; keep large identifiers as strings. Numeric sums and averages also
-return Float32 values, so logq is unsuitable for exact decimal accounting or
-lossless arbitrary-width integer arithmetic.
-Integer arithmetic and `abs` report an error when the result is outside
-the Int32 range. Bitwise shifts require a width between 0 and 31.
-
-The implemented PartiQL subset excludes correlated subqueries, window functions,
-PIVOT, Ion literals, and bag literals (`<<>>`). See the
-[conformance fixtures and explicit skips](tests/conformance/README.md) for tested
-coverage. Equality joins use hash joins where supported; other join predicates
-can require nested loops. Full sorts, high-cardinality groups, exact percentiles,
-and deduplication may retain substantial state. See [the architecture](docs/architecture.md)
-for execution and memory behavior. LIKE has no `ESCAPE` clause. String literals have
-no backslash escapes: as in SQL, a backslash is an ordinary character, and a quote
-inside a literal is written twice (`'it''s'`, `"say ""hi"""`).
-
-## Verification
-
-The core query semantics are modelled in Lean 4 and proved correct: three-valued
-logic and predicate evaluation (including errors and short-circuiting), the batch
-pipeline's bitmap evaluator, exact value comparison, LIKE, aggregation and the merge
-of parallel partial results, stable sorting, top-N, the IEEE-754 sort keys, and the
-bitmap kernels. The model also compiles to a reference interpreter: a differential
-test runs random queries over random tables through the row, batch, and parallel
-pipelines and requires all three to return the model's answer. See
-[docs/verification.md](docs/verification.md) for what is proved, what is tested, and
-the defects this work found and fixed.
+The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh        # lake build (proofs + axiom audit) + cargo test with the differential test
+./scripts/verify.sh   # lake build (285 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development
 
-Build from the checkout with Rust 1.85 or newer:
-
 ```bash
 cargo build --release --locked
-target/release/logq query 'select count(*) from it' --table it:elb=data/AWSELB.log
-```
-
-Run the core checks used by CI:
-
-```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-features
-cargo check --all-features
 python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'
-(cd lean && lake build)   # proofs, axiom audit, and the reference model (needs elan)
+./scripts/verify.sh
 ```
 
-`cargo test` skips the differential test when the Lean model has not been built;
-`./scripts/verify.sh` builds it and makes the test mandatory. The repository layout is
-described in [CONTRIBUTING.md](CONTRIBUTING.md), and [docs/README.md](docs/README.md)
-indexes the documentation.
-
-The `bench-internals` feature exposes benchmark helpers and probe examples; it is
-not required to run the CLI. See the [benchmark harness](scripts/bench_e2e/README.md)
-for reproducible performance work and [fuzzing instructions](fuzz/README.md) for
-parser fuzz tests.
-
-## Motivation
-
-When troubleshooting production issues, you often need metrics not provided by CloudWatch or ELK. Downloading access logs and writing one-off scripts has several drawbacks:
-
-1. **Time wasted on parsing** -- common log formats should be handled automatically
-2. **No reuse** -- each script is thrown away
-3. **Performance** -- scripting languages are too slow for multi-GB log files
-
-logq addresses these by providing a fast, Rust-based query engine with built-in parsers for common formats. A modern laptop can comfortably analyze gigabytes of logs without setting up Athena or ELK.
+See [docs/README.md](docs/README.md) for the documentation index, [docs/architecture.md](docs/architecture.md) for internals, and [CONTRIBUTING.md](CONTRIBUTING.md) for repository layout and release workflow.
 
 ## License
 

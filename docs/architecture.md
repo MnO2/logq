@@ -13,7 +13,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
                                                ↙          ↘
                                        RecordStream    BatchStream
                                                ↖          ↙
-                                           output in app.rs
+                                           output in app/
 ```
 
 ## Source Layout
@@ -21,22 +21,22 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | Location | Responsibility |
 | --- | --- |
 | `src/main.rs` | clap commands, table specifications, thread and memory options |
-| `src/app.rs` | Parse/plan orchestration, diagnostics, output, library entry points |
+| `src/app/` | Parse/plan orchestration (`mod.rs`), diagnostics, library entry points, batch-native output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction, safe optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction, `HAVING` binding (`having.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator.rs`) |
 | `src/execution/stream.rs` | Row records and pull operators |
-| `src/execution/batch*.rs` | Typed batches, scans, predicates, projection, grouping, sorting, limits, hash joins (`batch_hash_join/`), set operations (`batch_setop.rs`) |
+| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `state.rs`, `spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels.rs` | Bound scalar expressions for batch projections; typed column kernels (string functions, formulas as values, `CAST`, checked `Int64` arithmetic, `CASE`) with the error frontier |
-| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `sinks.rs`, `planner.rs`) |
+| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `planner.rs`) |
 | `src/execution/json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | JSON validation, selective retention, direct column construction |
 | `src/execution/csv_batch_scan.rs` | Shared RFC 4180 CSV/TSV parser, dynamic cell typer, row reader, and columnar batch scanner with column pruning |
 | `src/execution/datasource.rs`, `regex_format.rs` | Readers, gzip/zstd compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
 | `src/execution/regex_batch_scan.rs` | Batch scan of `clf`, `combined` and `--format-file` tables: one match per line, typed columns for the captures a query reads |
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON/CSV/TSV projection, and per-alias scoped join projections |
-| `src/execution/parallel.rs`, `json_gzip.rs` | Parallel-input eligibility, parallel framing COUNT, gzip probe |
+| `src/execution/parallel.rs` | Parallel-input eligibility, parallel framing `COUNT(*)` |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
 | `src/execution/prefix_sort.rs` | Sort-key encoding and bounded top-N heap |
 | `src/execution/spill.rs`, `columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Zero-dependency LZ4-compressed external spill layer (framed `SpillSegment` with per-pass disk reclamation); columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
@@ -344,7 +344,7 @@ preserving exact chunk order, earliest-error precedence, demand-driven cancellat
 available to stateful operators). Smaller plain files are scanned sequentially by the same batch
 scan operator:
 
-- **`MorselStreamingStream`** (`sinks.rs`): schedules 256 KiB newline-aligned file
+- **`MorselStreamingStream`** (`streaming_sink.rs`): schedules 256 KiB newline-aligned file
   morsels dynamically across workers with per-slot targeted condition variables,
   bounded reorder queues, sparse-batch compaction (`compact_if_sparse`), exact
   first-failing-row error cutoff, demand-driven `LIMIT` cancellation, and shared
@@ -364,8 +364,8 @@ scan operator:
   thread that stores and chains them (the one sequential step); the join is then a
   `PipelineSource::BucketJoin`, whose morsels are ranges of left rows, and the same
   workers emit it and run the stages above it.
-- **`MorselAggregateStream`** (`sinks.rs`): schedules one contiguous file range
-  per worker (or lazy per-file JSONL shards, including gzip shards), runs the
+- **`MorselAggregateStream`** (`aggregate_sink.rs`): schedules one contiguous file range
+  per worker (or lazy per-file shards, or `ChunkedStream` segments), runs the
   worker operator chain directly into worker-local `PartialAggregateState`s, and
   merges states in exact morsel order.
 
@@ -428,7 +428,7 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   LZ4-compressed run, then merged in one or more passes (`kWayMerge_eq_stableSort`,
   `kWayMerge_passes`), reclaiming each pass's temporary file immediately when the next pass
   consumes it. The row pipeline's `ORDER BY` spills the same way.
-- **External `GROUP BY` (`batch_groupby.rs`, `MorselAggregateStream`)**: when retained groups
+- **External `GROUP BY` (`batch_groupby/spill.rs`, `MorselAggregateStream`)**: when retained groups
   exceed the budget (or a per-worker soft flush threshold), partial states (including lossless
   encoded states for all 13 exact SQL/PartiQL accumulators) are hash-partitioned into `P`
   LZ4-compressed partitions, recursively repartitioned on skew (up to depth 4 under fresh
