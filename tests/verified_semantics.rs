@@ -2882,3 +2882,102 @@ fn count_distinct_adds_partition_counts_across_chunks() {
         }
     }
 }
+
+/// `countDistinct_partitioned_merge` and `sumDistinct_intOnly_partitioned_merge`:
+/// mixed aggregates (`COUNT(*)`, `SUM`, `COUNT(DISTINCT)`), multiple `COUNT(DISTINCT)`s,
+/// integer-only `SUM(DISTINCT)`, and mixed int+float `SUM(DISTINCT)`/`AVG(DISTINCT)` across
+/// low-group-count high-distinct-cardinality workloads agree identically at every thread count
+/// and under external spill, including all-NULL/MISSING groups and `1 = 1.0` unification.
+#[test]
+fn mixed_count_distinct_and_sum_distinct_partitioned_merge_matches_sequential() {
+    use std::io::Write as _;
+    let mut text = String::new();
+    // 160,000 rows (> 40,000 distinct strings & ints) so partitioned parallel distinct merge runs.
+    // Groups appear in first-occurrence order: "b", "a", "c", "n" (all-absent distinct fields).
+    for i in 0..160_000u64 {
+        let g = ["b", "a", "c", "n"][(i % 4) as usize];
+        let v = (i % 50_000) as i64;
+        if g == "n" {
+            if i % 8 == 3 {
+                text.push_str(&format!("{{\"g\":\"n\",\"s\":null,\"x\":null,\"v\":{v}}}\n"));
+            } else {
+                text.push_str(&format!("{{\"g\":\"n\",\"v\":{v}}}\n"));
+            }
+        } else {
+            let s = match i % 20_000 {
+                0 => String::new(),
+                1 => "café-β".to_string(),
+                k => format!("req-{k:06}"),
+            };
+            // Repeat x with float spellings (`k.0`) in second half to verify `1 == 1.0`.
+            let x_val = if i >= 80_000 {
+                format!("{}.0", i % 40_000)
+            } else {
+                format!("{}", i % 40_000)
+            };
+            let m_val = if i % 5 == 0 {
+                format!("{}.5", i % 500)
+            } else {
+                format!("{}", i % 500)
+            };
+            text.push_str(&format!(
+                "{{\"g\":\"{g}\",\"s\":\"{s}\",\"x\":{x_val},\"v\":{v},\"m\":{m_val}}}\n"
+            ));
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("mixed.jsonl");
+    let gz = directory.path().join("mixed.jsonl.gz");
+    std::fs::write(&plain, text.as_bytes()).unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(text.as_bytes()).unwrap();
+    std::fs::write(&gz, encoder.finish().unwrap()).unwrap();
+
+    let queries = [
+        "select count(*) as cnt, count(distinct s) as ds from it",
+        "select g, count(*) as cnt, sum(v) as sv, count(distinct s) as ds from it group by g",
+        "select count(distinct s) as ds, count(distinct x) as dx from it",
+        "select g, count(distinct s) as ds, count(distinct x) as dx from it group by g",
+        "select sum(distinct v) as sv, avg(distinct v) as av from it",
+        "select g, sum(distinct x) as sx from it group by g",
+        "select g, sum(distinct m) as sm, avg(distinct m) as am from it group by g",
+    ];
+
+    for sql in queries {
+        let ref_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--threads", "1", "--table"])
+            .arg(format!("it:jsonl={}", plain.display()))
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            ref_out.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&ref_out.stderr)
+        );
+        let expected: serde_json::Value = serde_json::from_slice(&ref_out.stdout).unwrap();
+
+        for (label, path, extra) in [
+            ("plain-t2", &plain, &["--threads", "2"][..]),
+            ("plain-t4", &plain, &["--threads", "4"][..]),
+            ("plain-t8", &plain, &["--threads", "8"][..]),
+            ("gz-t4", &gz, &["--threads", "4"][..]),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "json"])
+                .args(extra)
+                .arg("--table")
+                .arg(format!("it:jsonl={}", path.display()))
+                .arg(sql)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{sql} ({label}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(actual, expected, "{sql} ({label}) differed from 1-thread reference");
+        }
+    }
+}

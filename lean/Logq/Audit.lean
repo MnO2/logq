@@ -108,8 +108,10 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
 assert_standard_axioms Logq.scalarValue_no_row Logq.scalarValue_two_rows Logq.scalarValue_columns
   Logq.bindScalar_eq_perRow
 
--- `COUNT(DISTINCT x)` planned as two groupings (`rewrite_count_distinct`).
+-- `COUNT(DISTINCT x)` planned as two groupings (`rewrite_count_distinct`), and partitioned
+-- parallel merge of worker-local distinct sets (`DistinctKeySet`, integer-only `DistinctNumState`).
 assert_standard_axioms Logq.countDistinct_eq_count_of_dedup Logq.countDistinct_eq_sum_partition_counts
+  Logq.countDistinct_partitioned_merge Logq.sumDistinct_intOnly_partitioned_merge
 
 -- `PERCENTILE_DISC` by selection under (value, input position).
 assert_standard_axioms Sort.stableSort_get_eq_ranked

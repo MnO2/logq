@@ -11,7 +11,7 @@ logq is a Rust CLI tool implementing a PartiQL subset for JSONL, CSV, TSV, ELB, 
 - **Common Types** (`src/common/`): `Value` enum, path evaluation, data sources
 - **Functions** (`src/functions/`): Scalar registry and bound function handles
 - **Typed Kernels** (`src/simd/`): Bitmaps, selection vectors, padded columns, numeric kernels
-- **Lean Model** (`lean/`): 320 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
+- **Lean Model** (`lean/`): 322 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
 
 See `docs/architecture.md` for pipeline selection, source ownership, numeric representation, and memory/spill behavior.
 

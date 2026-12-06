@@ -782,11 +782,14 @@ struct HighCardinalityTail {
     enabled: bool,
     /// Whether chunk states now go to the tail.
     active: bool,
+    /// True when the tail was triggered by high-cardinality `CountDistinct`/`SumDistinct` sets
+    /// rather than outer grouping keys, so repeat-rate probing samples distinct key hashes.
+    distinct_mode: bool,
     states: Vec<PartialAggregateState>,
     probe: RepeatProbe,
 }
 
-/// A chunk state must hold at least this many groups for the tail to start.
+/// A chunk state must hold at least this many groups (or distinct elements) for the tail to start.
 const TAIL_MIN_STATE_GROUPS: usize = 4096;
 
 impl HighCardinalityTail {
@@ -794,6 +797,7 @@ impl HighCardinalityTail {
         Self {
             enabled,
             active: false,
+            distinct_mode: false,
             states: Vec::new(),
             probe: RepeatProbe::default(),
         }
@@ -802,13 +806,23 @@ impl HighCardinalityTail {
     /// Merge `state`, the next chunk's, into `merged`, or keep it in the tail.
     fn take(&mut self, merged: &mut PartialAggregateState, state: PartialAggregateState) -> StreamResult<()> {
         if self.active {
-            let repeated = self.probe.repeated_share(state.group_hashes());
+            let repeated = if self.distinct_mode {
+                let mut probe_sampled = 0usize;
+                let mut probe_repeated = 0usize;
+                state.for_each_distinct_hash(|hash| {
+                    self.probe.record_hash(hash, &mut probe_sampled, &mut probe_repeated);
+                });
+                RepeatProbe::share(probe_sampled, probe_repeated)
+            } else {
+                self.probe.repeated_share(state.group_hashes())
+            };
             self.states.push(state);
             if repeated.is_some_and(|share| share > 0.5) {
                 for state in self.states.drain(..) {
                     merged.merge(state)?;
                 }
                 self.active = false;
+                self.distinct_mode = false;
                 self.enabled = false;
                 self.probe = RepeatProbe::default();
             }
@@ -816,11 +830,29 @@ impl HighCardinalityTail {
         }
         let incoming = state.len();
         let before = merged.len();
+        let incoming_distinct = state.distinct_elem_count();
+        let before_distinct = merged.distinct_elem_count();
         merged.merge(state)?;
-        // A chunk whose groups were mostly new: the keys hardly recur.
+        // A chunk whose groups or distinct sets were mostly new: keys hardly recur.
         if self.enabled && incoming >= TAIL_MIN_STATE_GROUPS && (merged.len() - before).saturating_mul(2) > incoming {
             self.active = true;
+            self.distinct_mode = false;
             self.probe.repeated_share(merged.group_hashes());
+        } else if self.enabled
+            && incoming_distinct >= TAIL_MIN_STATE_GROUPS
+            && merged
+                .distinct_elem_count()
+                .saturating_sub(before_distinct)
+                .saturating_mul(2)
+                > incoming_distinct
+        {
+            self.active = true;
+            self.distinct_mode = true;
+            let mut s = 0;
+            let mut r = 0;
+            merged.for_each_distinct_hash(|hash| {
+                self.probe.record_hash(hash, &mut s, &mut r);
+            });
         }
         Ok(())
     }
@@ -839,19 +871,29 @@ impl RepeatProbe {
     /// Fewer sampled groups than this make no estimate.
     const MIN_SAMPLE: usize = 32;
 
-    /// Record `hashes` and return the share of the sampled ones that were recorded before.
-    fn repeated_share(&mut self, hashes: &[u64]) -> Option<f64> {
+    #[inline]
+    fn record_hash(&mut self, hash: u64, sampled: &mut usize, repeated: &mut usize) {
         let mask = (1u64 << Self::SAMPLE_BITS) - 1;
-        let (mut sampled, mut repeated) = (0usize, 0usize);
-        for &hash in hashes {
-            if (hash >> 40) & mask == 0 {
-                sampled += 1;
-                if !self.seen.insert(hash) {
-                    repeated += 1;
-                }
+        if (hash >> 40) & mask == 0 {
+            *sampled += 1;
+            if !self.seen.insert(hash) {
+                *repeated += 1;
             }
         }
+    }
+
+    #[inline]
+    fn share(sampled: usize, repeated: usize) -> Option<f64> {
         (sampled >= Self::MIN_SAMPLE).then(|| repeated as f64 / sampled as f64)
+    }
+
+    /// Record `hashes` and return the share of the sampled ones that were recorded before.
+    fn repeated_share(&mut self, hashes: &[u64]) -> Option<f64> {
+        let (mut sampled, mut repeated) = (0usize, 0usize);
+        for &hash in hashes {
+            self.record_hash(hash, &mut sampled, &mut repeated);
+        }
+        Self::share(sampled, repeated)
     }
 }
 

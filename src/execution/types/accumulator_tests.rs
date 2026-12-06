@@ -697,3 +697,102 @@ fn percentile_selection_returns_the_stable_sort_element() {
         }
     }
 }
+
+#[test]
+fn distinct_key_set_arena_promotions_merge_and_spill_roundtrip() {
+    use crate::execution::spill::{SpillBlockReader, SpillBlockWriter};
+
+    assert!(
+        std::mem::size_of::<AccumulatorState>() <= 40,
+        "AccumulatorState grew to {} bytes",
+        std::mem::size_of::<AccumulatorState>()
+    );
+
+    // String arena deduplication: empty string, UTF-8, duplicates, growth.
+    let mut a = DistinctKeySet::new();
+    let mut b = DistinctKeySet::new();
+    for i in 0..2000usize {
+        a.insert_str(&format!("k-{}", i % 1000));
+        b.insert_str(&format!("k-{}", (i + 500) % 1000));
+    }
+    a.insert_str("");
+    b.insert_str("");
+    a.insert_str("β-utf8");
+    b.insert_str("β-utf8");
+    assert_eq!(a.len(), 1002);
+    assert_eq!(b.len(), 1002);
+    a.merge_from(b);
+    assert_eq!(a.len(), 1002);
+
+    // Spill round-trip preserves exact cardinality across Empty, Int, Str, Generic.
+    let mut int_set = DistinctKeySet::new();
+    for i in [-5i64, 0, 1, 1, i64::MAX, i64::MIN] {
+        int_set.insert_i64(i);
+    }
+    int_set.insert_f64(-0.0);
+    int_set.insert_f64(1.0);
+    assert_eq!(int_set.len(), 5);
+
+    let mut mixed_set = int_set.clone();
+    mixed_set.insert_str("1");
+    mixed_set.insert_f64(1.5);
+    mixed_set.insert_f64(f64::NAN);
+    mixed_set.insert_f64(-f64::NAN);
+    assert_eq!(mixed_set.len(), 8);
+
+    let sets = [DistinctKeySet::new(), int_set, a, mixed_set];
+    let mut writer = SpillBlockWriter::create(4096).unwrap();
+    for set in &sets {
+        set.encode_spill(writer.buf());
+    }
+    let seg = writer.finish().unwrap().unwrap();
+    let mut reader = SpillBlockReader::open(seg);
+    for orig in &sets {
+        let decoded = DistinctKeySet::decode_spill(&mut reader).unwrap();
+        assert_eq!(decoded.len(), orig.len());
+    }
+    assert!(reader.is_exhausted());
+}
+
+#[test]
+fn distinct_num_state_int_only_fast_path_and_float_promotion() {
+    use crate::execution::spill::{SpillBlockReader, SpillBlockWriter};
+
+    let mut a = DistinctNumState::new();
+    let mut b = DistinctNumState::new();
+    for i in [1i64, 2, 3, 2, -10] {
+        a.insert_i64(i);
+    }
+    for i in [3i64, 4, 5, -10] {
+        b.insert_i64(i);
+    }
+    a.merge_from(b);
+    assert_eq!(a.finalize_sum().unwrap(), Value::Int(5));
+    assert_eq!(a.finalize_avg().unwrap(), Value::Float(OrderedFloat(5.0 / 6.0)));
+
+    // Promoting to mixed with integral float `1.0` does not double-count `1`.
+    let mut m = a.clone();
+    m.insert_f64(1.0);
+    m.insert_f64(2.5);
+    assert_eq!(m.finalize_sum().unwrap(), Value::Float(OrderedFloat(7.5)));
+
+    // Spill round-trip for both int-only and mixed states.
+    let mut writer = SpillBlockWriter::create(4096).unwrap();
+    a.encode_spill(writer.buf());
+    m.encode_spill(writer.buf());
+    let seg = writer.finish().unwrap().unwrap();
+    let mut reader = SpillBlockReader::open(seg);
+    let dec_a = DistinctNumState::decode_spill(&mut reader).unwrap();
+    let dec_m = DistinctNumState::decode_spill(&mut reader).unwrap();
+    assert_eq!(dec_a.finalize_sum().unwrap(), a.finalize_sum().unwrap());
+    assert_eq!(dec_a.finalize_avg().unwrap(), a.finalize_avg().unwrap());
+    assert_eq!(dec_m.finalize_sum().unwrap(), m.finalize_sum().unwrap());
+    assert_eq!(dec_m.finalize_avg().unwrap(), m.finalize_avg().unwrap());
+    assert!(reader.is_exhausted());
+
+    // Overflow check on Int64::MAX + 1.
+    let mut ov = DistinctNumState::new();
+    ov.insert_i64(i64::MAX);
+    ov.insert_i64(1);
+    assert_eq!(ov.finalize_sum(), Err(AggregateError::NumericOverflow));
+}

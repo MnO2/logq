@@ -179,6 +179,31 @@ impl PartialAggregateState {
         self.reservation.bytes()
     }
 
+    /// Total number of deduplicated keys held across all `CountDistinct` and `SumDistinct`
+    /// accumulators in this state.
+    pub(crate) fn distinct_elem_count(&self) -> usize {
+        self.accumulators
+            .iter()
+            .map(|acc| match acc {
+                AccumulatorState::CountDistinct(set) => set.len(),
+                AccumulatorState::SumDistinct(num) => num.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Visit one 64-bit hash per deduplicated key held across all `CountDistinct` / `SumDistinct`
+    /// accumulators in this state (used by `HighCardinalityTail` sampling on stream sources).
+    pub(crate) fn for_each_distinct_hash(&self, mut f: impl FnMut(u64)) {
+        for acc in &self.accumulators {
+            match acc {
+                AccumulatorState::CountDistinct(set) => set.for_each_hash(&mut f),
+                AccumulatorState::SumDistinct(num) => num.for_each_hash(&mut f),
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn base_bytes(&self) -> usize {
         size_of::<Self>()
             + self
@@ -417,13 +442,21 @@ impl PartialAggregateState {
             let batches = Self::finish_partitioned_with_top_n(states, threads, fused)?;
             return Ok((batches, fused.is_some()));
         }
-        let mut states = states.into_iter();
-        let Some(mut merged) = states.next() else {
-            return Ok((Vec::new(), top_n.is_some()));
+        let merged = if threads > 1
+            && states.len() > 1
+            && states.iter().map(Self::distinct_elem_count).sum::<usize>() >= PARALLEL_DISTINCT_MIN_ELEMS
+        {
+            Self::merge_states_parallel_distinct(states, threads)?
+        } else {
+            let mut states = states.into_iter();
+            let Some(mut acc) = states.next() else {
+                return Ok((Vec::new(), top_n.is_some()));
+            };
+            for state in states {
+                acc.merge(state)?;
+            }
+            acc
         };
-        for state in states {
-            merged.merge(state)?;
-        }
         if let (Some(spec), Some(sort_cols)) = (top_n, fused_cols.as_deref()) {
             if merged.len() > spec.limit {
                 return Ok((merged.finish_top_n(spec, sort_cols)?.into_iter().collect(), true));
@@ -447,6 +480,194 @@ impl PartialAggregateState {
             },
             false,
         ))
+    }
+
+    /// Merge chunk states in task order while deferring `CountDistinct` and `SumDistinct`
+    /// accumulators so large per-group distinct sets are deduplicated and summed in parallel by
+    /// radix partitioning (`countDistinct_partitioned_merge`,
+    /// `sumDistinct_intOnly_partitioned_merge` in `lean/Logq/Aggregate.lean`).
+    fn merge_states_parallel_distinct(states: Vec<Self>, threads: usize) -> StreamResult<Self> {
+        use crate::execution::types::{DistinctKeySet, DistinctNumState};
+
+        enum DeferredDistinct {
+            None,
+            CountDistinct(Vec<DistinctKeySet>),
+            SumDistinct(Vec<DistinctNumState>),
+        }
+
+        let mut iter = states.into_iter();
+        let mut merged = iter.next().expect("caller checked states.len() > 1");
+        let stride = merged.stride;
+        let mut deferred: Vec<DeferredDistinct> = Vec::with_capacity(merged.accumulators.len());
+        for acc in &mut merged.accumulators {
+            match acc {
+                AccumulatorState::CountDistinct(set) => {
+                    let taken = std::mem::replace(set.as_mut(), DistinctKeySet::new());
+                    deferred.push(DeferredDistinct::CountDistinct(vec![taken]));
+                }
+                AccumulatorState::SumDistinct(num) => {
+                    let taken = std::mem::replace(num.as_mut(), DistinctNumState::new());
+                    deferred.push(DeferredDistinct::SumDistinct(vec![taken]));
+                }
+                _ => deferred.push(DeferredDistinct::None),
+            }
+        }
+
+        for mut later in iter {
+            later.reservation.resize(0)?;
+            merged.table.reserve(later.len(), slot_hash);
+            merged.hashes.reserve(later.len());
+            merged.key_ends.reserve(later.len());
+            merged.keys.reserve(later.keys.len());
+            merged.accumulators.reserve(later.accumulators.len());
+            let mut later_exact = later.exact_keys.into_iter().peekable();
+            let mut later_accs = later.accumulators.into_iter();
+            let mut start = 0;
+            for (group, (&hash, &end)) in later.hashes.iter().zip(&later.key_ends).enumerate() {
+                let bytes = &later.keys[start..end];
+                start = end;
+                let exact = later_exact
+                    .next_if(|(index, _)| *index == group)
+                    .map(|(_, values)| values);
+                let entry = merged.table.entry(
+                    table_hash(hash),
+                    |slot| slot.matches(hash) && stored_key(&merged.keys, &merged.key_ends, slot.index()) == bytes,
+                    slot_hash,
+                );
+                match entry {
+                    Entry::Occupied(entry) => {
+                        let index = entry.get().index();
+                        let base = index * stride;
+                        let charge_enabled = merged.reservation.is_enabled();
+                        for offset in 0..stride {
+                            let right = later_accs.next().expect("stride matches accumulator count");
+                            let slot = base + offset;
+                            match (&mut deferred[slot], right) {
+                                (DeferredDistinct::CountDistinct(sets), AccumulatorState::CountDistinct(set)) => {
+                                    sets.push(*set);
+                                }
+                                (DeferredDistinct::SumDistinct(nums), AccumulatorState::SumDistinct(num)) => {
+                                    nums.push(*num);
+                                }
+                                (_, right) => {
+                                    let left = &mut merged.accumulators[slot];
+                                    let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
+                                    merge_accumulator(left, right)?;
+                                    if charge_enabled {
+                                        update_charge(&mut merged.reservation, left, before)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        let index = merged.hashes.len();
+                        check_group_count(index)?;
+                        let first = merged.accumulators.len();
+                        for right in later_accs.by_ref().take(stride) {
+                            match right {
+                                AccumulatorState::CountDistinct(set) => {
+                                    deferred.push(DeferredDistinct::CountDistinct(vec![*set]));
+                                    merged
+                                        .accumulators
+                                        .push(AccumulatorState::CountDistinct(Box::new(DistinctKeySet::new())));
+                                }
+                                AccumulatorState::SumDistinct(num) => {
+                                    deferred.push(DeferredDistinct::SumDistinct(vec![*num]));
+                                    merged
+                                        .accumulators
+                                        .push(AccumulatorState::SumDistinct(Box::new(DistinctNumState::new())));
+                                }
+                                other => {
+                                    deferred.push(DeferredDistinct::None);
+                                    merged.accumulators.push(other);
+                                }
+                            }
+                        }
+                        if merged.reservation.is_enabled() {
+                            let charge = estimate_group(bytes.len(), &merged.accumulators[first..], exact.as_deref());
+                            if let Err(error) = merged.reservation.add(charge) {
+                                merged.accumulators.truncate(first);
+                                deferred.truncate(first);
+                                return Err(error);
+                            }
+                        }
+                        entry.insert(GroupSlot::new(hash, index));
+                        merged.hashes.push(hash);
+                        merged.keys.extend_from_slice(bytes);
+                        merged.key_ends.push(merged.keys.len());
+                        if let Some(values) = exact {
+                            merged.exact_keys.push((index, values));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve large deferred distinct sets via parallel radix partitioning; batch smaller
+        // multi-worker slots and resolve them in parallel across slots.
+        let mut small_slots: Vec<(usize, DeferredDistinct)> = Vec::new();
+        for (slot, item) in deferred.into_iter().enumerate() {
+            match item {
+                DeferredDistinct::None => {}
+                DeferredDistinct::CountDistinct(mut sets) => {
+                    let total_elems: usize = sets.iter().map(DistinctKeySet::len).sum();
+                    if sets.len() > 1 && total_elems >= PARALLEL_DISTINCT_MIN_ELEMS {
+                        let count = DistinctKeySet::parallel_count_union(sets, threads);
+                        merged.accumulators[slot] =
+                            AccumulatorState::CountDistinct(Box::new(DistinctKeySet::from_count(count)));
+                    } else if sets.len() == 1 {
+                        merged.accumulators[slot] = AccumulatorState::CountDistinct(Box::new(sets.pop().unwrap()));
+                    } else {
+                        small_slots.push((slot, DeferredDistinct::CountDistinct(sets)));
+                    }
+                }
+                DeferredDistinct::SumDistinct(mut nums) => {
+                    let total_elems: usize = nums.iter().map(DistinctNumState::len).sum();
+                    if nums.len() > 1 && total_elems >= PARALLEL_DISTINCT_MIN_ELEMS {
+                        if let Some(res) = DistinctNumState::parallel_sum_int_only(&nums, threads) {
+                            merged.accumulators[slot] = AccumulatorState::Sum(res?);
+                        } else {
+                            small_slots.push((slot, DeferredDistinct::SumDistinct(nums)));
+                        }
+                    } else if nums.len() == 1 {
+                        merged.accumulators[slot] = AccumulatorState::SumDistinct(Box::new(nums.pop().unwrap()));
+                    } else {
+                        small_slots.push((slot, DeferredDistinct::SumDistinct(nums)));
+                    }
+                }
+            }
+        }
+
+        if !small_slots.is_empty() {
+            let resolved: Vec<(usize, AccumulatorState)> = run_parallel(threads, small_slots, |_, (slot, item)| {
+                let acc = match item {
+                    DeferredDistinct::CountDistinct(sets) => {
+                        let mut iter = sets.into_iter();
+                        let mut acc = iter.next().unwrap_or_else(DistinctKeySet::new);
+                        for s in iter {
+                            acc.merge_from(s);
+                        }
+                        AccumulatorState::CountDistinct(Box::new(acc))
+                    }
+                    DeferredDistinct::SumDistinct(nums) => {
+                        let mut iter = nums.into_iter();
+                        let mut acc = iter.next().unwrap_or_else(DistinctNumState::new);
+                        for n in iter {
+                            acc.merge_from(n);
+                        }
+                        AccumulatorState::SumDistinct(Box::new(acc))
+                    }
+                    DeferredDistinct::None => unreachable!(),
+                };
+                Ok((slot, acc))
+            })?;
+            for (slot, acc) in resolved {
+                merged.accumulators[slot] = acc;
+            }
+        }
+
+        Ok(merged)
     }
 
     /// Resolve `spec` to output column indices when every sort key is a simple column name
@@ -949,6 +1170,11 @@ pub(crate) struct TopNPruneSpec {
 
 /// From this many groups in all chunk states, `finish_merged` merges partitions in parallel.
 pub(crate) const PARALLEL_MERGE_MIN_GROUPS: usize = 1 << 16;
+
+/// From this many distinct elements across chunk states (when outer group count is below
+/// `PARALLEL_MERGE_MIN_GROUPS`), `finish_merged_with_top_n` merges `CountDistinct` and
+/// integer-only `SumDistinct` sets in parallel by radix partitioning.
+pub(crate) const PARALLEL_DISTINCT_MIN_ELEMS: usize = 1 << 14;
 
 /// The partition of a key hash: the low half of the hash scaled to `0..partitions`. Table
 /// entries keep only the high half, so each partition's table sees well-mixed hashes.

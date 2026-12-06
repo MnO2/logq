@@ -578,6 +578,239 @@ theorem countDistinct_eq_sum_partition_counts (vs : List Value) (parts : List (L
       (parts.map fun part => part.countP fun k => !k.isAbsent).sum := by
   rw [countDistinct_eq_count_of_dedup, ← hperm.countP_eq, List.countP_flatten]
 
+/-! ## Partitioned parallel merge of worker-local distinct sets -/
+
+private theorem filter_mergeDistinctKeys (p : GKey → Bool) (a b : List GKey) :
+    (mergeDistinctKeys a b).filter p = mergeDistinctKeys (a.filter p) (b.filter p) := by
+  unfold mergeDistinctKeys
+  rw [filter_foldl_insertDistinctKey]
+  induction b generalizing a with
+  | nil => rfl
+  | cons k ks ih =>
+    simp only [List.foldl_cons, List.filter_cons]
+    by_cases hk : p k = true
+    · simp only [hk, ite_true, List.foldl_cons]
+      have := ih (insertDistinctKey a k)
+      rw [filter_insertDistinctKey, ite_eq_left hk] at this
+      exact this
+    · simp only [hk, Bool.false_eq_true, ite_false]
+      exact ih a
+
+private theorem filter_foldl_mergeDistinctKeys (p : GKey → Bool)
+    (chunks : List (List GKey)) (init : List GKey) :
+    (chunks.foldl mergeDistinctKeys init).filter p =
+      chunks.foldl (fun acc c => mergeDistinctKeys acc (c.filter p)) (init.filter p) := by
+  induction chunks generalizing init with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [List.foldl_cons]
+    rw [ih, filter_mergeDistinctKeys]
+
+private theorem length_eq_sum_filter_range {α : Type} (xs : List α) (P : Nat) (part : α → Nat)
+    (hP : ∀ x ∈ xs, part x < P) :
+    xs.length = ((List.range P).map fun p => (xs.filter fun x => part x == p).length).sum := by
+  induction xs with
+  | nil =>
+    have hzero : ∀ n, ((List.range n).map fun _ => (0 : Nat)).sum = 0 := by
+      intro n; induction n with
+      | zero => rfl
+      | succ k ih => simp [List.range_succ, ih]
+    simpa using (hzero P).symm
+  | cons x xs ih =>
+    have hx : part x < P := hP x (List.mem_cons_self ..)
+    have hxs : ∀ y ∈ xs, part y < P := fun y hy => hP y (List.mem_cons_of_mem _ hy)
+    have hstep : ∀ n (hn : part x < n),
+        ((List.range n).map fun p => ((x :: xs).filter fun y => part y == p).length).sum =
+          ((List.range n).map fun p => (xs.filter fun y => part y == p).length).sum + 1 := by
+      intro n
+      induction n with
+      | zero => intro h; omega
+      | succ k ihk =>
+        intro hk
+        simp only [List.range_succ, List.map_append, List.map_singleton, List.sum_append,
+          List.sum_singleton]
+        by_cases heq : part x = k
+        · have hne : ∀ p ∈ List.range k, (part x == p) = false := by
+            intro p hp
+            rw [List.mem_range] at hp
+            simp [heq]; omega
+          have hmap : (List.range k).map (fun p => ((x :: xs).filter fun y => part y == p).length) =
+              (List.range k).map (fun p => (xs.filter fun y => part y == p).length) := by
+            apply List.map_congr_left
+            intro p hp
+            simp [hne p hp]
+          rw [hmap]
+          simp [heq]
+          omega
+        · have hlt : part x < k := by omega
+          have hne : (part x == k) = false := by simp; omega
+          rw [ihk hlt]
+          simp [hne]
+          omega
+    rw [hstep P hx, ← ih hxs]
+    simp
+
+/-- **Partitioned parallel merge for `COUNT(DISTINCT)` (`DistinctKeySet`):**
+when worker-local deduplicated sets `chunks` are split by any hash partition `part k < P`,
+deduplicated independently per partition, and their counts summed, the total equals
+sequentially merging all worker sets (`mergeDistinctKeys`). Works for ungrouped,
+grouped, mixed-aggregate (`COUNT(*), COUNT(DISTINCT x)`), and multi-distinct queries alike. -/
+theorem countDistinct_partitioned_merge (P : Nat) (part : GKey → Nat) (hP : ∀ k, part k < P)
+    (chunks : List (List GKey)) :
+    (chunks.foldl mergeDistinctKeys []).length =
+      ((List.range P).map fun p =>
+        (chunks.foldl (fun acc c => mergeDistinctKeys acc (c.filter fun k => part k == p)) []).length).sum := by
+  rw [length_eq_sum_filter_range _ P part (fun k _ => hP k)]
+  congr 1
+  apply List.map_congr_left
+  intro p _
+  rw [filter_foldl_mergeDistinctKeys]
+  rfl
+
+private def insertDistinctInt (s : List Int) (x : Int) : List Int :=
+  if x ∈ s then s else s ++ [x]
+
+private def mergeDistinctInts (a b : List Int) : List Int :=
+  b.foldl insertDistinctInt a
+
+private theorem filter_insertDistinctInt (p : Int → Bool) (s : List Int) (x : Int) :
+    (insertDistinctInt s x).filter p = if p x then insertDistinctInt (s.filter p) x else s.filter p := by
+  unfold insertDistinctInt
+  by_cases hx : p x = true
+  · by_cases hs : x ∈ s
+    · have hf : x ∈ s.filter p := List.mem_filter.mpr ⟨hs, hx⟩
+      simp [hx, hs, hf]
+    · have hf : x ∉ s.filter p := fun h => hs (List.mem_filter.mp h).1
+      simp [hx, hs, hf, List.filter_append]
+  · by_cases hs : x ∈ s <;> simp [hx, hs, List.filter_append]
+
+private theorem filter_foldl_insertDistinctInt (p : Int → Bool) (xs s : List Int) :
+    (xs.foldl insertDistinctInt s).filter p =
+      xs.foldl (fun t x => if p x then insertDistinctInt t x else t) (s.filter p) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    rw [ih, filter_insertDistinctInt]
+
+private theorem filter_mergeDistinctInts (p : Int → Bool) (a b : List Int) :
+    (mergeDistinctInts a b).filter p = mergeDistinctInts (a.filter p) (b.filter p) := by
+  unfold mergeDistinctInts
+  rw [filter_foldl_insertDistinctInt]
+  induction b generalizing a with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons, List.filter_cons]
+    by_cases hx : p x = true
+    · simp only [hx, ite_true, List.foldl_cons]
+      have := ih (insertDistinctInt a x)
+      rw [filter_insertDistinctInt, ite_eq_left hx] at this
+      exact this
+    · simp only [hx, Bool.false_eq_true, ite_false]
+      exact ih a
+
+private theorem filter_foldl_mergeDistinctInts (p : Int → Bool)
+    (chunks : List (List Int)) (init : List Int) :
+    (chunks.foldl mergeDistinctInts init).filter p =
+      chunks.foldl (fun acc c => mergeDistinctInts acc (c.filter p)) (init.filter p) := by
+  induction chunks generalizing init with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [List.foldl_cons]
+    rw [ih, filter_mergeDistinctInts]
+
+private def intSum (xs : List Int) : Int :=
+  xs.foldl (· + ·) 0
+
+private theorem intSum_foldl (acc : Int) (xs : List Int) :
+    xs.foldl (· + ·) acc = acc + intSum xs := by
+  induction xs generalizing acc with
+  | nil => simp [intSum]
+  | cons x xs ih =>
+    unfold intSum
+    simp only [List.foldl_cons, Int.zero_add]
+    rw [ih (acc + x), ih x]
+    omega
+
+private theorem intSum_cons (x : Int) (xs : List Int) :
+    intSum (x :: xs) = x + intSum xs := by
+  unfold intSum
+  simp only [List.foldl_cons, Int.zero_add]
+  exact intSum_foldl x xs
+
+private theorem intSum_append (xs ys : List Int) :
+    intSum (xs ++ ys) = intSum xs + intSum ys := by
+  unfold intSum
+  rw [List.foldl_append]
+  exact intSum_foldl _ ys
+
+private theorem intSum_eq_sum_filter_range (xs : List Int) (P : Nat) (part : Int → Nat)
+    (hP : ∀ x ∈ xs, part x < P) :
+    intSum xs = intSum ((List.range P).map fun p => intSum (xs.filter fun x => part x == p)) := by
+  induction xs with
+  | nil =>
+    have hzero : ∀ n, intSum ((List.range n).map fun _ => (0 : Int)) = 0 := by
+      intro n; induction n with
+      | zero => rfl
+      | succ k ih =>
+        simp only [List.range_succ, List.map_append, List.map_singleton]
+        rw [intSum_append, ih, intSum_cons]
+        rfl
+    simpa [intSum] using (hzero P).symm
+  | cons x xs ih =>
+    have hx : part x < P := hP x (List.mem_cons_self ..)
+    have hxs : ∀ y ∈ xs, part y < P := fun y hy => hP y (List.mem_cons_of_mem _ hy)
+    have hstep : ∀ n (hn : part x < n),
+        intSum ((List.range n).map fun p => intSum ((x :: xs).filter fun y => part y == p)) =
+          intSum ((List.range n).map fun p => intSum (xs.filter fun y => part y == p)) + x := by
+      intro n
+      induction n with
+      | zero => intro h; omega
+      | succ k ihk =>
+        intro hk
+        simp only [List.range_succ, List.map_append, List.map_singleton]
+        rw [intSum_append, intSum_append, intSum_cons, intSum_cons]
+        have hnil : intSum [] = 0 := rfl
+        rw [hnil, Int.add_zero, Int.add_zero]
+        by_cases heq : part x = k
+        · have hne : ∀ p ∈ List.range k, (part x == p) = false := by
+            intro p hp
+            rw [List.mem_range] at hp
+            simp [heq]; omega
+          have hmap : (List.range k).map (fun p => intSum ((x :: xs).filter fun y => part y == p)) =
+              (List.range k).map (fun p => intSum (xs.filter fun y => part y == p)) := by
+            apply List.map_congr_left
+            intro p hp
+            simp [hne p hp]
+          rw [hmap]
+          simp only [List.filter_cons, heq, beq_self_eq_true, ite_true]
+          rw [intSum_cons]
+          omega
+        · have hlt : part x < k := by omega
+          have hne : (part x == k) = false := by simp; omega
+          rw [ihk hlt]
+          simp only [List.filter_cons, hne, Bool.false_eq_true, ite_false]
+          omega
+    rw [hstep P hx, ← ih hxs, intSum_cons]
+    omega
+
+/-- **Partitioned parallel merge for integer-only `SUM(DISTINCT)` (`DistinctNumState`):**
+when all values are exact integers (`Int64`), exact integer addition (`i128` in Rust) is
+commutative and associative, so partitioning the worker-local integer sets by any `part x < P`,
+deduplicating and summing each partition independently, and adding the partition sums equals
+sequential `SUM(DISTINCT)`. -/
+theorem sumDistinct_intOnly_partitioned_merge (P : Nat) (part : Int → Nat) (hP : ∀ x, part x < P)
+    (chunks : List (List Int)) :
+    intSum (chunks.foldl mergeDistinctInts []) =
+      intSum ((List.range P).map fun p =>
+        intSum (chunks.foldl (fun acc c => mergeDistinctInts acc (c.filter fun x => part x == p)) [])) := by
+  rw [intSum_eq_sum_filter_range _ P part (fun x _ => hP x)]
+  congr 1
+  apply List.map_congr_left
+  intro p _
+  rw [filter_foldl_mergeDistinctInts]
+  rfl
+
 /-! ## Accumulators -/
 
 /-- The aggregate functions of the reference fragment. -/

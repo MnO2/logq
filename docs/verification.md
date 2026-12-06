@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 320 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 322 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -920,6 +920,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |
 | `rewrite_count_distinct` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup` |
 | `PartialAggregateState::finish_distinct_counts`, `MorselAggregateStream::with_distinct_counts` | `countDistinct_eq_sum_partition_counts`, `countDistinct_eq_count_of_dedup` |
+| `DistinctKeySet::parallel_count_union`, `DistinctNumState::parallel_sum_int_only`, `PartialAggregateState::merge_states_parallel_distinct` | `countDistinct_partitioned_merge`, `sumDistinct_intOnly_partitioned_merge` |
 | `select_discrete_percentile` (`types/accumulator.rs`) | `Sort.stableSort_get_eq_ranked`, `Sort.map_fst_eq_stableSort` |
 | `HashJoinTable::build_int64_index`, `build_utf8_index`, `build_generic_index` | `Join.prepend_chains` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
