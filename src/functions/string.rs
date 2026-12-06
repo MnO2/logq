@@ -6,19 +6,22 @@ use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegi
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // Concat: binary string concatenation operator
-    registry.register(FunctionDef {
-        name: "Concat".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(a), Value::String(b)) => {
-                let mut result = a.clone();
-                result.push_str(b);
-                Ok(Value::String(result))
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Concat,
+        FunctionDef {
+            name: "Concat".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(a), Value::String(b)) => {
+                    let mut result = a.clone();
+                    result.push_str(b);
+                    Ok(Value::String(result))
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // upper: convert string to uppercase
     registry.register_builtin(
@@ -49,69 +52,81 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     )?;
 
     // char_length: return character length of string
-    registry.register(FunctionDef {
-        name: "char_length".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => i64::try_from(s.chars().count())
-                .map(Value::Int)
-                .map_err(|_| ExpressionError::NumericOverflow),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::CharLength,
+        FunctionDef {
+            name: "char_length".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => i64::try_from(s.chars().count())
+                    .map(Value::Int)
+                    .map_err(|_| ExpressionError::NumericOverflow),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // character_length: alias for char_length
-    registry.register(FunctionDef {
-        name: "character_length".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => i64::try_from(s.chars().count())
-                .map(Value::Int)
-                .map_err(|_| ExpressionError::NumericOverflow),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::CharLength,
+        FunctionDef {
+            name: "character_length".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => i64::try_from(s.chars().count())
+                    .map(Value::Int)
+                    .map_err(|_| ExpressionError::NumericOverflow),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // substring: SUBSTRING(str, start) or SUBSTRING(str, start, length)
     // SQL SUBSTRING uses 1-based indexing
-    registry.register(FunctionDef {
-        name: "substring".to_string(),
-        arity: Arity::Range(2, 3),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => {
-                let start = match &args[1] {
-                    Value::Int(i) => i.saturating_sub(1).max(0) as usize, // 1-based to 0-based
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                if args.len() == 3 {
-                    let len = match &args[2] {
-                        Value::Int(i) => (*i).max(0) as usize,
+    registry.register_builtin(
+        BuiltinKernel::Substring,
+        FunctionDef {
+            name: "substring".to_string(),
+            arity: Arity::Range(2, 3),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => {
+                    let start = match &args[1] {
+                        Value::Int(i) => i.saturating_sub(1).max(0) as usize, // 1-based to 0-based
                         _ => return Err(ExpressionError::InvalidArguments),
                     };
-                    let result: String = s.chars().skip(start).take(len).collect();
-                    Ok(Value::String(result.into()))
-                } else {
-                    let result: String = s.chars().skip(start).collect();
-                    Ok(Value::String(result.into()))
+                    if args.len() == 3 {
+                        let len = match &args[2] {
+                            Value::Int(i) => (*i).max(0) as usize,
+                            _ => return Err(ExpressionError::InvalidArguments),
+                        };
+                        let result: String = s.chars().skip(start).take(len).collect();
+                        Ok(Value::String(result.into()))
+                    } else {
+                        let result: String = s.chars().skip(start).collect();
+                        Ok(Value::String(result.into()))
+                    }
                 }
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // trim: trim whitespace from both ends
-    registry.register(FunctionDef {
-        name: "trim".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => Ok(Value::String(s.trim().into())),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Trim,
+        FunctionDef {
+            name: "trim".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => Ok(Value::String(s.trim().into())),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // replace: replace(string, search, replacement) → String
     registry.register(FunctionDef {
@@ -237,26 +252,32 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // ltrim: trim leading whitespace
-    registry.register(FunctionDef {
-        name: "ltrim".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => Ok(Value::String(s.trim_start().into())),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::LTrim,
+        FunctionDef {
+            name: "ltrim".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => Ok(Value::String(s.trim_start().into())),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // rtrim: trim trailing whitespace
-    registry.register(FunctionDef {
-        name: "rtrim".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => Ok(Value::String(s.trim_end().into())),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::RTrim,
+        FunctionDef {
+            name: "rtrim".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(s) => Ok(Value::String(s.trim_end().into())),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // position / strpos: position(string, substring) → Int (1-based, 0 if not found)
     registry.register(FunctionDef {

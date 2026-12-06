@@ -332,11 +332,42 @@ impl Node {
                 ) {
                     return Some(stream);
                 }
-                // Try sequential predicate pushdown into fixed-format DataSource
+                // Try sequential predicate pushdown into regex-format or fixed-format DataSource
                 if let Node::DataSource(ds, bindings) = &**source {
                     if bindings.is_empty() {
                         if let DataSource::File(path, file_format, _) = ds {
-                            if !crate::execution::datasource::is_dynamic_format(file_format) {
+                            if crate::execution::datasource::is_regex_format(file_format) {
+                                if let Some(scan_res) = crate::execution::regex_batch_scan::RegexScan::for_source(
+                                    file_format,
+                                    false,
+                                    json_fields,
+                                ) {
+                                    let scan = match scan_res {
+                                        Ok(scan) => scan,
+                                        Err(error) => return Some(Err(error)),
+                                    };
+                                    let (scan, covers_all) = scan.with_pushed_filter(formula, variables, None);
+                                    return Some(
+                                        crate::execution::datasource::open_path(path)
+                                            .map(|file| {
+                                                let reader: Box<dyn std::io::BufRead> =
+                                                    Box::new(std::io::BufReader::with_capacity(64 * 1024, file));
+                                                let stream: Box<dyn BatchStream> = Box::new(scan.open(reader));
+                                                if covers_all {
+                                                    stream
+                                                } else {
+                                                    Box::new(BatchFilterOperator::new(
+                                                        stream,
+                                                        *formula.clone(),
+                                                        variables.clone(),
+                                                        registry.clone(),
+                                                    ))
+                                                }
+                                            })
+                                            .map_err(|_| CreateStreamError::Io),
+                                    );
+                                }
+                            } else if !crate::execution::datasource::is_dynamic_format(file_format) {
                                 let schema = LogSchema::from_format(file_format);
                                 let filter_fields =
                                     crate::execution::field_analysis::extract_fields_from_formula(formula, &schema);

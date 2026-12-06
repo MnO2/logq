@@ -154,7 +154,18 @@ fn table_source(
         None => json_fields,
     };
 
-    let regex_scan = |format: &str| RegexScan::for_source(format, single_alias.is_some(), leaf_json_proj);
+    let regex_scan = |format: &str| -> Option<CreateStreamResult<(RegexScan, usize)>> {
+        let scan = match RegexScan::for_source(format, single_alias.is_some(), leaf_json_proj)? {
+            Ok(scan) => scan,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some(RawStage::Filter(formula)) = stages_top_down.first() {
+            let (scan, covers_all) = scan.with_pushed_filter(formula, variables, single_alias.as_ref());
+            Some(Ok((scan, usize::from(covers_all))))
+        } else {
+            Some(Ok((scan, 0)))
+        }
+    };
     let chunked_budget_ok = memory.limit().is_none_or(|b| b >= MIN_CHUNKED_STREAM_BUDGET);
 
     let build_chunked_source =
@@ -175,11 +186,11 @@ fn table_source(
                     0,
                 )
             } else if crate::execution::datasource::is_regex_format(format) {
-                let scan = match regex_scan(format)? {
-                    Ok(scan) => scan,
+                let (scan, start) = match regex_scan(format)? {
+                    Ok(pair) => pair,
                     Err(error) => return Some(Err(error)),
                 };
-                (ChunkFormat::Regex { scan }, 0)
+                (ChunkFormat::Regex { scan }, start)
             } else {
                 if crate::execution::datasource::is_dynamic_format(format) {
                     return None;
@@ -242,7 +253,10 @@ fn table_source(
                     }
                 } else if crate::execution::datasource::is_regex_format(format) {
                     match regex_scan(format)? {
-                        Ok(scan) => PipelineSource::FileRegex { input, scan },
+                        Ok((scan, start)) => {
+                            ops_start_idx = start;
+                            PipelineSource::FileRegex { input, scan }
+                        }
                         Err(error) => return Some(Err(error)),
                     }
                 } else {
@@ -366,16 +380,18 @@ fn table_source(
                         Err(error) => return Some(Err(error)),
                     }
                 } else if let Some(input) = parallel::open_parallel_input(single) {
-                    let scan = match regex_scan(format)? {
-                        Ok(scan) => scan,
+                    let (scan, start) = match regex_scan(format)? {
+                        Ok(pair) => pair,
                         Err(error) => return Some(Err(error)),
                     };
+                    ops_start_idx = start;
                     PipelineSource::FileRegex { input, scan }
                 } else if allow_multi_files {
-                    let scan = match regex_scan(format)? {
-                        Ok(scan) => scan,
+                    let (scan, start) = match regex_scan(format)? {
+                        Ok(pair) => pair,
                         Err(error) => return Some(Err(error)),
                     };
+                    ops_start_idx = start;
                     PipelineSource::RegexFiles {
                         paths: Arc::new(paths.clone()),
                         scan,
@@ -384,10 +400,11 @@ fn table_source(
                     return None;
                 }
             } else if allow_multi_files {
-                let scan = match regex_scan(format)? {
-                    Ok(scan) => scan,
+                let (scan, start) = match regex_scan(format)? {
+                    Ok(pair) => pair,
                     Err(error) => return Some(Err(error)),
                 };
+                ops_start_idx = start;
                 PipelineSource::RegexFiles {
                     paths: Arc::new(paths.clone()),
                     scan,

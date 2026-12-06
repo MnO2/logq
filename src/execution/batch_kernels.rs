@@ -320,6 +320,53 @@ impl BoundExpression {
                         };
                         arithmetic(kernel, left, right, len, active, frontier)?
                     }
+                    BuiltinKernel::Trim | BuiltinKernel::LTrim | BuiltinKernel::RTrim => {
+                        let [Operand::Column(column)] = operands.as_slice() else {
+                            return None;
+                        };
+                        map_strings(column, len, active, |bytes, out| trim_into(kernel, bytes, out))?
+                    }
+                    BuiltinKernel::Substring => {
+                        let (column, start, take) = match operands.as_slice() {
+                            [Operand::Column(column), Operand::Scalar(Value::Int(start))] => (column, *start, None),
+                            [
+                                Operand::Column(column),
+                                Operand::Scalar(Value::Int(start)),
+                                Operand::Scalar(Value::Int(count)),
+                            ] => (column, *start, Some((*count).max(0) as usize)),
+                            _ => return None,
+                        };
+                        let start = start.saturating_sub(1).max(0) as usize;
+                        map_strings(column, len, active, |bytes, out| {
+                            substring_into(bytes, start, take, out)
+                        })?
+                    }
+                    BuiltinKernel::CharLength => {
+                        let [Operand::Column(column)] = operands.as_slice() else {
+                            return None;
+                        };
+                        char_length_column(column, len, active)?
+                    }
+                    BuiltinKernel::Concat => {
+                        let [left, right] = operands.as_slice() else {
+                            return None;
+                        };
+                        concat_strings(left, right, len, active)?
+                    }
+                    BuiltinKernel::DatePart => {
+                        let [Operand::Scalar(Value::String(unit)), Operand::Column(column)] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        date_part_column(unit.as_str(), column, len, active, frontier)?
+                    }
+                    BuiltinKernel::TimeBucket => {
+                        let [Operand::Scalar(Value::String(interval)), Operand::Column(column)] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        time_bucket_column(interval.as_str(), column, len, active, frontier)?
+                    }
                 };
                 Some(Operand::Column(Cow::Owned(column)))
             }
@@ -1015,6 +1062,313 @@ fn uppercase_into(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// `trim`/`ltrim`/`rtrim`: matches `str::trim`/`trim_start`/`trim_end` over UTF-8 (with lossy
+/// decoding for invalid bytes, matching `Value::String`).
+fn trim_into(kernel: BuiltinKernel, bytes: &[u8], out: &mut Vec<u8>) {
+    fn apply(kernel: BuiltinKernel, s: &str) -> &str {
+        match kernel {
+            BuiltinKernel::LTrim => s.trim_start(),
+            BuiltinKernel::RTrim => s.trim_end(),
+            _ => s.trim(),
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => out.extend_from_slice(apply(kernel, s).as_bytes()),
+        Err(_) => {
+            let owned = String::from_utf8_lossy(bytes);
+            out.extend_from_slice(apply(kernel, &owned).as_bytes());
+        }
+    }
+}
+
+/// `substring(s, start[, len])` with 0-based `start` and optional `take` character count.
+fn substring_into(bytes: &[u8], start: usize, take: Option<usize>, out: &mut Vec<u8>) {
+    if bytes.is_ascii() {
+        let s = start.min(bytes.len());
+        let e = match take {
+            Some(n) => s.saturating_add(n).min(bytes.len()),
+            None => bytes.len(),
+        };
+        out.extend_from_slice(&bytes[s..e]);
+        return;
+    }
+    let slice_utf8 = |text: &str, out: &mut Vec<u8>| {
+        let mut iter = text.char_indices();
+        let Some((start_byte, _)) = iter.nth(start) else {
+            return;
+        };
+        match take {
+            Some(0) => {}
+            Some(n) => match iter.nth(n - 1) {
+                Some((end_byte, _)) => out.extend_from_slice(&text.as_bytes()[start_byte..end_byte]),
+                None => out.extend_from_slice(&text.as_bytes()[start_byte..]),
+            },
+            None => out.extend_from_slice(&text.as_bytes()[start_byte..]),
+        }
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(text) => slice_utf8(text, out),
+        Err(_) => {
+            let owned = String::from_utf8_lossy(bytes);
+            slice_utf8(&owned, out);
+        }
+    }
+}
+
+#[inline]
+fn utf8_char_len(bytes: &[u8]) -> i64 {
+    if bytes.is_ascii() {
+        bytes.len() as i64
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.chars().count() as i64,
+            Err(_) => String::from_utf8_lossy(bytes).chars().count() as i64,
+        }
+    }
+}
+
+/// `char_length(s)` / `character_length(s)` over `Utf8` or `DictUtf8` columns.
+fn char_length_column(column: &TypedColumn, len: usize, active: &Bitmap) -> Option<TypedColumn> {
+    match column {
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            null,
+            missing,
+        } => {
+            let entries = dict_offsets.len().saturating_sub(1);
+            let mut lens = Vec::with_capacity(entries);
+            for entry in 0..entries {
+                let bytes = &dict_data[dict_offsets[entry] as usize..dict_offsets[entry + 1] as usize];
+                lens.push(utf8_char_len(bytes));
+            }
+            let mut present = null.and(missing);
+            present.and_inplace(active);
+            let dense = present.count_ones() == len;
+            let mut out = vec![0i64; len];
+            for (row, dst) in out.iter_mut().enumerate() {
+                if dense || present.is_set(row) {
+                    *dst = lens[codes[row] as usize];
+                }
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        TypedColumn::Utf8 {
+            data,
+            offsets,
+            null,
+            missing,
+        } => {
+            let mut present = null.and(missing);
+            present.and_inplace(active);
+            let dense = present.count_ones() == len;
+            let mut out = vec![0i64; len];
+            for (row, dst) in out.iter_mut().enumerate() {
+                if dense || present.is_set(row) {
+                    *dst = utf8_char_len(&data[offsets[row] as usize..offsets[row + 1] as usize]);
+                }
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn string_cell_bytes(column: &TypedColumn, row: usize) -> &[u8] {
+    match column {
+        TypedColumn::Utf8 { data, offsets, .. } => &data[offsets[row] as usize..offsets[row + 1] as usize],
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            ..
+        } => {
+            let code = codes[row] as usize;
+            &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize]
+        }
+        _ => unreachable!("validated string column"),
+    }
+}
+
+/// Binary string concatenation (`a || b`) over string columns and/or string constants.
+fn concat_strings(left: &Operand<'_>, right: &Operand<'_>, len: usize, active: &Bitmap) -> Option<TypedColumn> {
+    match (left, right) {
+        (Operand::Column(col), Operand::Scalar(Value::String(suffix))) => {
+            let suffix = suffix.as_bytes();
+            map_strings(col, len, active, |bytes, out| {
+                out.extend_from_slice(bytes);
+                out.extend_from_slice(suffix);
+            })
+        }
+        (Operand::Scalar(Value::String(prefix)), Operand::Column(col)) => {
+            let prefix = prefix.as_bytes();
+            map_strings(col, len, active, |bytes, out| {
+                out.extend_from_slice(prefix);
+                out.extend_from_slice(bytes);
+            })
+        }
+        (Operand::Column(left_col), Operand::Column(right_col)) => {
+            let is_str = |c: &TypedColumn| matches!(c, TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. });
+            if !is_str(left_col) || !is_str(right_col) {
+                return None;
+            }
+            let (l_null, l_missing) = validity(left_col);
+            let (r_null, r_missing) = validity(right_col);
+            let null = l_null.and(r_null);
+            let missing = l_missing.and(r_missing);
+            let mut present = null.and(&missing);
+            present.and_inplace(active);
+            let dense = present.count_ones() == len;
+            let mut out = Vec::with_capacity(present.count_ones().saturating_mul(16) + 8);
+            let mut offsets = Vec::with_capacity(len + 1);
+            offsets.push(0u32);
+            for row in 0..len {
+                if dense || present.is_set(row) {
+                    out.extend_from_slice(string_cell_bytes(left_col, row));
+                    out.extend_from_slice(string_cell_bytes(right_col, row));
+                }
+                offsets.push(u32::try_from(out.len()).ok()?);
+            }
+            Some(TypedColumn::Utf8 {
+                data: PaddedVec::from_vec(out),
+                offsets: PaddedVec::from_vec(offsets),
+                null,
+                missing,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `date_part(unit, dt)` over a `TypedColumn::DateTime` (UTC microseconds).
+fn date_part_column(
+    unit_str: &str,
+    column: &TypedColumn,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    use crate::common::types::{DatePartUnit, parse_date_part_unit};
+    use chrono::Datelike;
+
+    let TypedColumn::DateTime { data, null, missing } = column else {
+        return None;
+    };
+    let rows = evaluated_rows(column, active, frontier);
+    let unit = match parse_date_part_unit(unit_str) {
+        Ok(unit) => unit,
+        Err(error) => {
+            if let Some(row) = first_set_below(&rows, frontier.limit()) {
+                frontier.fail(row, error.into());
+            }
+            return Some(TypedColumn::Float64 {
+                data: PaddedVec::from_vec(vec![0.0; len]),
+                null: null.clone(),
+                missing: missing.clone(),
+            });
+        }
+    };
+    let mut out = vec![0.0f64; len];
+    for row in set_rows(&rows) {
+        let secs = data[row].div_euclid(1_000_000);
+        out[row] = match unit {
+            DatePartUnit::Second => secs.rem_euclid(60) as f64,
+            DatePartUnit::Minute => (secs.rem_euclid(3600) / 60) as f64,
+            DatePartUnit::Hour => (secs.rem_euclid(86400) / 3600) as f64,
+            DatePartUnit::Day => chrono::DateTime::from_timestamp(secs, 0)
+                .expect("valid timestamp")
+                .day() as f64,
+            DatePartUnit::Month => chrono::DateTime::from_timestamp(secs, 0)
+                .expect("valid timestamp")
+                .month() as f64,
+            DatePartUnit::Year => chrono::DateTime::from_timestamp(secs, 0)
+                .expect("valid timestamp")
+                .year() as f64,
+        };
+    }
+    Some(TypedColumn::Float64 {
+        data: PaddedVec::from_vec(out),
+        null: null.clone(),
+        missing: missing.clone(),
+    })
+}
+
+/// `time_bucket(interval, dt)` over a `TypedColumn::DateTime` (UTC microseconds).
+fn time_bucket_column(
+    interval: &str,
+    column: &TypedColumn,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    use crate::functions::datetime::CompiledTimeBucket;
+
+    let TypedColumn::DateTime { data, null, missing } = column else {
+        return None;
+    };
+    let rows = evaluated_rows(column, active, frontier);
+    let compiled = match CompiledTimeBucket::parse(interval) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            if let Some(row) = first_set_below(&rows, frontier.limit()) {
+                frontier.fail(row, error);
+            }
+            return Some(TypedColumn::DateTime {
+                data: PaddedVec::from_vec(vec![0i64; len]),
+                null: null.clone(),
+                missing: missing.clone(),
+            });
+        }
+    };
+    let mut out = vec![0i64; len];
+    let step_secs = match compiled {
+        CompiledTimeBucket::Seconds(n) => Some(i64::from(n)),
+        CompiledTimeBucket::Minutes(n) => Some(i64::from(n) * 60),
+        CompiledTimeBucket::Hours(n) => Some(i64::from(n) * 3600),
+        CompiledTimeBucket::Days(_) => None,
+    };
+    for row in set_rows(&rows) {
+        let micros = data[row];
+        let secs = micros.div_euclid(1_000_000);
+        if let Some(step) = step_secs {
+            if let Some(bucket_micros) = secs
+                .div_euclid(step)
+                .checked_mul(step)
+                .and_then(|s| s.checked_mul(1_000_000))
+            {
+                out[row] = bucket_micros;
+                continue;
+            }
+        }
+        let nanos = (micros.rem_euclid(1_000_000) * 1000) as u32;
+        let dt = chrono::DateTime::from_timestamp(secs, nanos)
+            .expect("valid timestamp")
+            .fixed_offset();
+        match compiled.apply(&dt) {
+            Ok(bucketed) => out[row] = bucketed.timestamp_micros(),
+            Err(error) => {
+                frontier.fail(row, error);
+                break;
+            }
+        }
+    }
+    Some(TypedColumn::DateTime {
+        data: PaddedVec::from_vec(out),
+        null: null.clone(),
+        missing: missing.clone(),
+    })
+}
+
 /// A string function of one string column and constants, as a column: applied once per
 /// dictionary entry of a `DictUtf8` column, whose rows keep their codes, and once per present
 /// active row of a `Utf8` column. NULL and MISSING rows stay NULL and MISSING, which is the
@@ -1058,8 +1412,14 @@ fn map_strings(
         } => {
             let mut present = null.and(missing);
             present.and_inplace(active);
-            let dense = present.count_ones() == len;
-            let mut out = Vec::with_capacity(data.len() + 8);
+            let active_count = present.count_ones();
+            let dense = active_count == len;
+            let init_cap = if dense {
+                data.len() + 8
+            } else {
+                active_count.saturating_mul(16).min(data.len()) + 8
+            };
+            let mut out = Vec::with_capacity(init_cap);
             let mut out_offsets = Vec::with_capacity(len + 1);
             out_offsets.push(0u32);
             for row in 0..len {

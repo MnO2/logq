@@ -3,7 +3,7 @@
 use crate::common;
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
-use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
+use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use chrono::Datelike;
 use chrono::Duration;
 use chrono::NaiveDate;
@@ -72,39 +72,45 @@ impl CompiledTimeBucket {
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // date_part: extract a date component from a DateTime
-    registry.register(FunctionDef {
-        name: "date_part".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(date_part_unit_str), Value::DateTime(dt)) => {
-                let date_part_unit = common::types::parse_date_part_unit(date_part_unit_str)?;
+    registry.register_builtin(
+        BuiltinKernel::DatePart,
+        FunctionDef {
+            name: "date_part".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(date_part_unit_str), Value::DateTime(dt)) => {
+                    let date_part_unit = common::types::parse_date_part_unit(date_part_unit_str)?;
 
-                match date_part_unit {
-                    common::types::DatePartUnit::Second => Ok(Value::Float(OrderedFloat::from(dt.second() as f64))),
-                    common::types::DatePartUnit::Minute => Ok(Value::Float(OrderedFloat::from(dt.minute() as f64))),
-                    common::types::DatePartUnit::Hour => Ok(Value::Float(OrderedFloat::from(dt.hour() as f64))),
-                    common::types::DatePartUnit::Day => Ok(Value::Float(OrderedFloat::from(dt.day() as f64))),
-                    common::types::DatePartUnit::Month => Ok(Value::Float(OrderedFloat::from(dt.month() as f64))),
-                    common::types::DatePartUnit::Year => Ok(Value::Float(OrderedFloat::from(dt.year() as f64))),
+                    match date_part_unit {
+                        common::types::DatePartUnit::Second => Ok(Value::Float(OrderedFloat::from(dt.second() as f64))),
+                        common::types::DatePartUnit::Minute => Ok(Value::Float(OrderedFloat::from(dt.minute() as f64))),
+                        common::types::DatePartUnit::Hour => Ok(Value::Float(OrderedFloat::from(dt.hour() as f64))),
+                        common::types::DatePartUnit::Day => Ok(Value::Float(OrderedFloat::from(dt.day() as f64))),
+                        common::types::DatePartUnit::Month => Ok(Value::Float(OrderedFloat::from(dt.month() as f64))),
+                        common::types::DatePartUnit::Year => Ok(Value::Float(OrderedFloat::from(dt.year() as f64))),
+                    }
                 }
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // time_bucket: scalar and batch execution share exactly the same bucketing rules.
-    registry.register(FunctionDef {
-        name: "time_bucket".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(interval), Value::DateTime(timestamp)) => CompiledTimeBucket::parse(interval)?
-                .apply(timestamp)
-                .map(Value::DateTime),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::TimeBucket,
+        FunctionDef {
+            name: "time_bucket".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(interval), Value::DateTime(timestamp)) => CompiledTimeBucket::parse(interval)?
+                    .apply(timestamp)
+                    .map(Value::DateTime),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // year: extract year component from DateTime
     registry.register(FunctionDef {

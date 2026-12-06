@@ -80,6 +80,14 @@ pub(crate) enum BuiltinKernel {
     Lower,
     Upper,
     SplitPart,
+    Concat,
+    Trim,
+    LTrim,
+    RTrim,
+    Substring,
+    CharLength,
+    DatePart,
+    TimeBucket,
 }
 
 pub(crate) struct ResolvedFunction(Arc<RegisteredFunction>);

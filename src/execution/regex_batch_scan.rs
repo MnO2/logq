@@ -15,7 +15,7 @@
 //! Only the conversions' results are skipped for captures nobody reads: an unread typed
 //! capture is still checked, so a query fails on the same line whichever columns it names.
 
-use crate::common::types::Value;
+use crate::common::types::{Value, Variables};
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
@@ -24,10 +24,13 @@ use crate::execution::regex_format::{
     ACCESS_LOG_TIME_FORMAT, CaptureType, LineMatcher, RegexFormat, RegexFormatError, is_access_log_time,
     parse_access_log_time,
 };
-use crate::execution::types::{CreateStreamError, CreateStreamResult, StreamError, StreamResult};
+use crate::execution::types::{
+    CreateStreamError, CreateStreamResult, Expression, Formula, Relation, StreamError, StreamResult,
+};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
 use crate::simd::selection::SelectionVector;
+use crate::syntax::ast::{PathExpr, PathSegment};
 use std::io::BufRead;
 use std::sync::Arc;
 
@@ -67,12 +70,252 @@ pub(crate) fn scan_schema(format: &RegexFormat, fields: &[usize]) -> BatchSchema
     }
 }
 
+/// A single pure comparison pushed into [`RegexBatchScanOperator`] so rejected lines avoid
+/// copying projected string captures or constructing `DateTime` values while still validating
+/// every line's regex match and typed captures identically to the row reader.
+#[derive(Clone)]
+enum RegexClause {
+    IntCmp {
+        field: usize,
+        op: Relation,
+        rhs: i64,
+    },
+    FloatCmp {
+        field: usize,
+        op: Relation,
+        rhs: f64,
+    },
+    StrCmp {
+        field: usize,
+        op: Relation,
+        rhs: Vec<u8>,
+    },
+    StrContains {
+        field: usize,
+        needle: Vec<u8>,
+        negated: bool,
+    },
+}
+
+/// Prefix of pure leading `AND`-conjuncts pushed into [`RegexBatchScanOperator`].
+#[derive(Clone)]
+pub(crate) struct RegexPrefilter {
+    clauses: Vec<RegexClause>,
+    /// True iff every conjunct of the `WHERE` formula was translated into `clauses`, allowing
+    /// both `FALSE` and `UNKNOWN` rows to be dropped and the downstream `BatchFilterOperator`
+    /// to be omitted. When false, only strictly `FALSE` rows are dropped so `UNKNOWN AND error`
+    /// still reaches downstream evaluation.
+    covers_all: bool,
+}
+
+impl RegexPrefilter {
+    /// Extract a pure leading conjunct prefix from `formula` against `format`.
+    pub(crate) fn compile(
+        format: &RegexFormat,
+        formula: &Formula,
+        variables: &Variables,
+        single_alias: Option<&(String, bool)>,
+    ) -> Option<Self> {
+        let mut conjuncts = Vec::new();
+        flatten_and(formula, &mut conjuncts);
+        let mut clauses = Vec::new();
+        let mut covers_all = true;
+        for conjunct in conjuncts {
+            if let Some(clause) = compile_clause(format, conjunct, variables, single_alias) {
+                clauses.push(clause);
+            } else {
+                covers_all = false;
+                break;
+            }
+        }
+        if clauses.is_empty() {
+            return None;
+        }
+        Some(Self { clauses, covers_all })
+    }
+
+    pub(crate) fn covers_all(&self) -> bool {
+        self.covers_all
+    }
+
+    /// Returns `true` if the row must be retained (either `TRUE`, or `UNKNOWN` when
+    /// `!self.covers_all`), and `false` if the row can be safely skipped without copying strings.
+    #[inline]
+    fn keep(
+        &self,
+        format: &RegexFormat,
+        matcher: &LineMatcher,
+        text: &[u8],
+        parsed_ints: &[Option<i64>],
+        parsed_floats: &[Option<f64>],
+    ) -> bool {
+        let mut saw_unknown = false;
+        for clause in &self.clauses {
+            let outcome: Option<bool> = match clause {
+                RegexClause::IntCmp { field, op, rhs } => parsed_ints[*field].map(|lhs| eval_rel_ord(op, lhs.cmp(rhs))),
+                RegexClause::FloatCmp { field, op, rhs } => {
+                    parsed_floats[*field].and_then(|lhs| lhs.partial_cmp(rhs).map(|o| eval_rel_ord(op, o)))
+                }
+                RegexClause::StrCmp { field, op, rhs } => matcher
+                    .span(format, *field)
+                    .map(|(s, e)| eval_rel_ord(op, text[s..e].cmp(rhs.as_slice()))),
+                RegexClause::StrContains { field, needle, negated } => matcher.span(format, *field).map(|(s, e)| {
+                    let found = memchr::memmem::find(&text[s..e], needle).is_some();
+                    if *negated { !found } else { found }
+                }),
+            };
+            match outcome {
+                Some(true) => {}
+                Some(false) => return false,
+                None => {
+                    if self.covers_all {
+                        return false;
+                    }
+                    saw_unknown = true;
+                }
+            }
+        }
+        let _ = saw_unknown;
+        true
+    }
+}
+
+#[inline]
+fn eval_rel_ord(op: &Relation, ord: std::cmp::Ordering) -> bool {
+    match op {
+        Relation::Equal => ord.is_eq(),
+        Relation::NotEqual => ord.is_ne(),
+        Relation::LessThan => ord.is_lt(),
+        Relation::LessEqual => ord.is_le(),
+        Relation::MoreThan => ord.is_gt(),
+        Relation::GreaterEqual => ord.is_ge(),
+    }
+}
+
+#[inline]
+fn flip_relation(op: &Relation) -> Relation {
+    match op {
+        Relation::Equal => Relation::Equal,
+        Relation::NotEqual => Relation::NotEqual,
+        Relation::LessThan => Relation::MoreThan,
+        Relation::MoreThan => Relation::LessThan,
+        Relation::LessEqual => Relation::GreaterEqual,
+        Relation::GreaterEqual => Relation::LessEqual,
+    }
+}
+
+fn flatten_and<'a>(formula: &'a Formula, out: &mut Vec<&'a Formula>) {
+    match formula {
+        Formula::And(l, r) => {
+            flatten_and(l, out);
+            flatten_and(r, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn resolve_regex_field(
+    format: &RegexFormat,
+    path: &PathExpr,
+    variables: &Variables,
+    single_alias: Option<&(String, bool)>,
+) -> Option<usize> {
+    match path.path_segments.as_slice() {
+        [PathSegment::AttrName(name)] => {
+            if variables.contains_key(name) {
+                return None;
+            }
+            if let Some((_, preserve_bare)) = single_alias {
+                if !preserve_bare {
+                    return None;
+                }
+            }
+            format.field_index(name)
+        }
+        [PathSegment::AttrName(prefix), PathSegment::AttrName(name)] => {
+            let (alias, _) = single_alias?;
+            if prefix != alias {
+                return None;
+            }
+            format.field_index(name)
+        }
+        _ => None,
+    }
+}
+
+fn compile_clause(
+    format: &RegexFormat,
+    formula: &Formula,
+    variables: &Variables,
+    single_alias: Option<&(String, bool)>,
+) -> Option<RegexClause> {
+    match formula {
+        Formula::Predicate(op, lhs, rhs) => {
+            let (field, effective_op, constant) = match (lhs.as_ref(), rhs.as_ref()) {
+                (Expression::Variable(path), Expression::Constant(val)) => (
+                    resolve_regex_field(format, path, variables, single_alias)?,
+                    op.clone(),
+                    val,
+                ),
+                (Expression::Constant(val), Expression::Variable(path)) => (
+                    resolve_regex_field(format, path, variables, single_alias)?,
+                    flip_relation(op),
+                    val,
+                ),
+                _ => return None,
+            };
+            match (format.field_type(field), constant) {
+                (CaptureType::Integer, Value::Int(rhs)) => Some(RegexClause::IntCmp {
+                    field,
+                    op: effective_op,
+                    rhs: *rhs,
+                }),
+                (CaptureType::Float, Value::Float(rhs)) if !rhs.into_inner().is_nan() => Some(RegexClause::FloatCmp {
+                    field,
+                    op: effective_op,
+                    rhs: rhs.into_inner(),
+                }),
+                (CaptureType::String, Value::String(rhs)) => Some(RegexClause::StrCmp {
+                    field,
+                    op: effective_op,
+                    rhs: rhs.as_bytes().to_vec(),
+                }),
+                _ => None,
+            }
+        }
+        Formula::Like(lhs, rhs) | Formula::NotLike(lhs, rhs) => {
+            let negated = matches!(formula, Formula::NotLike(..));
+            let (Expression::Variable(path), Expression::Constant(Value::String(pattern))) =
+                (lhs.as_ref(), rhs.as_ref())
+            else {
+                return None;
+            };
+            let field = resolve_regex_field(format, path, variables, single_alias)?;
+            if !matches!(format.field_type(field), CaptureType::String) {
+                return None;
+            }
+            // Fast substring match for `%<literal>%` with no inner wildcards.
+            let inner = pattern.strip_prefix('%')?.strip_suffix('%')?;
+            if inner.is_empty() || inner.contains('%') || inner.contains('_') {
+                return None;
+            }
+            Some(RegexClause::StrContains {
+                field,
+                needle: inner.as_bytes().to_vec(),
+                negated,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// What a plan needs to scan the files of one table: the compiled format, shared by every
-/// worker and shard, and the fields the query reads.
+/// worker and shard, the fields the query reads, and an optional pushed-down prefilter.
 #[derive(Clone)]
 pub(crate) struct RegexScan {
     format: Arc<RegexFormat>,
     fields: Vec<usize>,
+    prefilter: Option<Arc<RegexPrefilter>>,
 }
 
 impl RegexScan {
@@ -82,7 +325,27 @@ impl RegexScan {
     pub(crate) fn new(file_format: &str, names: Option<&[String]>) -> Result<Self, RegexFormatError> {
         let format = RegexFormat::shared(file_format)?;
         let fields = projected_fields(&format, names);
-        Ok(Self { format, fields })
+        Ok(Self {
+            format,
+            fields,
+            prefilter: None,
+        })
+    }
+
+    /// Try to push leading pure conjuncts of `formula` into this scan. Returns `(scan, covers_all)`.
+    pub(crate) fn with_pushed_filter(
+        mut self,
+        formula: &Formula,
+        variables: &Variables,
+        single_alias: Option<&(String, bool)>,
+    ) -> (Self, bool) {
+        if let Some(prefilter) = RegexPrefilter::compile(&self.format, formula, variables, single_alias) {
+            let covers_all = prefilter.covers_all();
+            self.prefilter = Some(Arc::new(prefilter));
+            (self, covers_all)
+        } else {
+            (self, false)
+        }
     }
 
     /// The scan of one source of a plan. `projection` is what the query reads of this source,
@@ -107,7 +370,12 @@ impl RegexScan {
 
     /// The scan of the lines of `reader`.
     pub(crate) fn open(&self, reader: Box<dyn BufRead>) -> RegexBatchScanOperator {
-        RegexBatchScanOperator::new(reader, self.format.clone(), self.fields.clone())
+        RegexBatchScanOperator::new_with_prefilter(
+            reader,
+            self.format.clone(),
+            self.fields.clone(),
+            self.prefilter.clone(),
+        )
     }
 }
 
@@ -268,11 +536,25 @@ fn capture_text(value: &[u8]) -> Option<&str> {
     std::str::from_utf8(value).ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineOutcome {
+    Keep,
+    Skip,
+    Error,
+}
+
 /// Matches lines and appends their rows to the batch being built.
 struct LineDecoder {
     format: Arc<RegexFormat>,
     matcher: LineMatcher,
     plans: Vec<FieldPlan>,
+    /// Typed plans validated on every line before evaluating `prefilter`.
+    typed_plans: Vec<FieldPlan>,
+    /// Projected string plans copied only for lines passing `prefilter`.
+    text_plans: Vec<FieldPlan>,
+    prefilter: Option<Arc<RegexPrefilter>>,
+    parsed_ints: Vec<Option<i64>>,
+    parsed_floats: Vec<Option<f64>>,
     /// The projected fields, one per column.
     fields: Vec<usize>,
     columns: Vec<ColumnBuilder>,
@@ -280,29 +562,46 @@ struct LineDecoder {
 }
 
 impl LineDecoder {
-    fn new(format: Arc<RegexFormat>, fields: Vec<usize>) -> Self {
-        let plans = (0..format.field_count())
-            .filter_map(|field| {
-                let column = fields.iter().position(|&projected| projected == field);
-                let conversion = match format.field_type(field) {
-                    CaptureType::String => Conversion::Text,
-                    CaptureType::Integer => Conversion::Integer,
-                    CaptureType::Float => Conversion::Float,
-                    CaptureType::DateTime(pattern) if pattern == ACCESS_LOG_TIME_FORMAT => Conversion::AccessLogTime,
-                    CaptureType::DateTime(pattern) => Conversion::DateTime(pattern.clone()),
-                };
-                // A string capture nobody reads cannot fail and is never looked at.
-                (column.is_some() || !matches!(conversion, Conversion::Text)).then_some(FieldPlan {
-                    field,
-                    conversion,
-                    column,
-                })
+    fn new(format: Arc<RegexFormat>, fields: Vec<usize>, prefilter: Option<Arc<RegexPrefilter>>) -> Self {
+        let make_plan = |field: usize| {
+            let column = fields.iter().position(|&projected| projected == field);
+            let conversion = match format.field_type(field) {
+                CaptureType::String => Conversion::Text,
+                CaptureType::Integer => Conversion::Integer,
+                CaptureType::Float => Conversion::Float,
+                CaptureType::DateTime(pattern) if pattern == ACCESS_LOG_TIME_FORMAT => Conversion::AccessLogTime,
+                CaptureType::DateTime(pattern) => Conversion::DateTime(pattern.clone()),
+            };
+            (column.is_some() || !matches!(conversion, Conversion::Text)).then_some(FieldPlan {
+                field,
+                conversion,
+                column,
             })
-            .collect();
+        };
+        let plans: Vec<FieldPlan> = (0..format.field_count()).filter_map(make_plan).collect();
+        let mut typed_plans = Vec::new();
+        let mut text_plans = Vec::new();
+        if prefilter.is_some() {
+            for field in 0..format.field_count() {
+                if let Some(plan) = make_plan(field) {
+                    if matches!(plan.conversion, Conversion::Text) {
+                        text_plans.push(plan);
+                    } else {
+                        typed_plans.push(plan);
+                    }
+                }
+            }
+        }
+        let field_count = format.field_count();
         let mut decoder = Self {
             matcher: format.matcher(),
             format,
             plans,
+            typed_plans,
+            text_plans,
+            prefilter,
+            parsed_ints: vec![None; field_count],
+            parsed_floats: vec![None; field_count],
             fields,
             columns: Vec::new(),
             len: 0,
@@ -324,21 +623,28 @@ impl LineDecoder {
     /// reader fails on the line; the batch then holds the rows before it.
     #[inline]
     fn push_line(&mut self, line: &[u8]) -> bool {
-        if self.decode(line) {
-            self.len += 1;
-            true
-        } else {
-            for column in &mut self.columns {
-                column.truncate(self.len);
+        match self.decode(line) {
+            LineOutcome::Keep => {
+                self.len += 1;
+                true
             }
-            false
+            LineOutcome::Skip => true,
+            LineOutcome::Error => {
+                for column in &mut self.columns {
+                    column.truncate(self.len);
+                }
+                false
+            }
         }
     }
 
     #[inline]
-    fn decode(&mut self, line: &[u8]) -> bool {
+    fn decode(&mut self, line: &[u8]) -> LineOutcome {
+        if self.prefilter.is_some() {
+            return self.decode_prefiltered(line);
+        }
         let Some(text) = self.matcher.matches(&self.format, line, !self.plans.is_empty()) else {
-            return false;
+            return LineOutcome::Error;
         };
         for plan in &self.plans {
             let value = self
@@ -366,7 +672,7 @@ impl LineDecoder {
                 Conversion::Text => unreachable!("handled above"),
                 Conversion::Integer => {
                     let Some(parsed) = capture_text(value).and_then(|value| value.parse::<i64>().ok()) else {
-                        return false;
+                        return LineOutcome::Error;
                     };
                     if let Some(column) = column {
                         column.push_int(parsed);
@@ -377,7 +683,7 @@ impl LineDecoder {
                         .and_then(|value| value.parse::<f64>().ok())
                         .filter(|parsed| parsed.is_finite())
                     else {
-                        return false;
+                        return LineOutcome::Error;
                     };
                     if let Some(column) = column {
                         column.push_float(parsed);
@@ -388,7 +694,7 @@ impl LineDecoder {
                         let Some(parsed) = parse_access_log_time(value).or_else(|| {
                             chrono::DateTime::parse_from_str(capture_text(value)?, ACCESS_LOG_TIME_FORMAT).ok()
                         }) else {
-                            return false;
+                            return LineOutcome::Error;
                         };
                         column.push_datetime(parsed);
                     }
@@ -398,7 +704,7 @@ impl LineDecoder {
                                 chrono::DateTime::parse_from_str(value, ACCESS_LOG_TIME_FORMAT).is_ok()
                             });
                         if !accepted {
-                            return false;
+                            return LineOutcome::Error;
                         }
                     }
                 },
@@ -406,7 +712,7 @@ impl LineDecoder {
                     let Some(parsed) =
                         capture_text(value).and_then(|value| chrono::DateTime::parse_from_str(value, pattern).ok())
                     else {
-                        return false;
+                        return LineOutcome::Error;
                     };
                     if let Some(column) = column {
                         column.push_datetime(parsed);
@@ -414,7 +720,135 @@ impl LineDecoder {
                 }
             }
         }
-        true
+        LineOutcome::Keep
+    }
+
+    #[inline]
+    fn decode_prefiltered(&mut self, line: &[u8]) -> LineOutcome {
+        let Some(text) = self.matcher.matches(&self.format, line, true) else {
+            return LineOutcome::Error;
+        };
+        // Phase 1: validate every typed capture (matching row-reader error semantics on every
+        // consumed line) and save parsed integers/floats for prefilter evaluation.
+        for plan in &self.typed_plans {
+            let value = self
+                .matcher
+                .span(&self.format, plan.field)
+                .map(|(start, end)| &text[start..end]);
+            match &plan.conversion {
+                Conversion::Text => unreachable!("only typed plans"),
+                Conversion::Integer => match value {
+                    None | Some(b"-") => self.parsed_ints[plan.field] = None,
+                    Some(val) => {
+                        let Some(parsed) = capture_text(val).and_then(|s| s.parse::<i64>().ok()) else {
+                            return LineOutcome::Error;
+                        };
+                        self.parsed_ints[plan.field] = Some(parsed);
+                    }
+                },
+                Conversion::Float => match value {
+                    None | Some(b"-") => self.parsed_floats[plan.field] = None,
+                    Some(val) => {
+                        let Some(parsed) = capture_text(val)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                        else {
+                            return LineOutcome::Error;
+                        };
+                        self.parsed_floats[plan.field] = Some(parsed);
+                    }
+                },
+                Conversion::AccessLogTime => {
+                    if let Some(val) = value {
+                        if val != b"-" {
+                            let accepted = is_access_log_time(val)
+                                || capture_text(val).is_some_and(|s| {
+                                    chrono::DateTime::parse_from_str(s, ACCESS_LOG_TIME_FORMAT).is_ok()
+                                });
+                            if !accepted {
+                                return LineOutcome::Error;
+                            }
+                        }
+                    }
+                }
+                Conversion::DateTime(pattern) => {
+                    if let Some(val) = value {
+                        if val != b"-"
+                            && capture_text(val)
+                                .and_then(|s| chrono::DateTime::parse_from_str(s, pattern).ok())
+                                .is_none()
+                        {
+                            return LineOutcome::Error;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: evaluate pushed prefilter before copying any string captures or building DateTimes.
+        let prefilter = self.prefilter.as_deref().expect("prefilter present");
+        if !prefilter.keep(
+            &self.format,
+            &self.matcher,
+            text,
+            &self.parsed_ints,
+            &self.parsed_floats,
+        ) {
+            return LineOutcome::Skip;
+        }
+
+        // Phase 3: emit projected columns for the surviving row.
+        for plan in &self.typed_plans {
+            let Some(col_idx) = plan.column else {
+                continue;
+            };
+            let column = &mut self.columns[col_idx];
+            match &plan.conversion {
+                Conversion::Text => unreachable!("only typed plans"),
+                Conversion::Integer => match self.parsed_ints[plan.field] {
+                    Some(v) => column.push_int(v),
+                    None => column.push_null(),
+                },
+                Conversion::Float => match self.parsed_floats[plan.field] {
+                    Some(v) => column.push_float(v),
+                    None => column.push_null(),
+                },
+                Conversion::AccessLogTime => {
+                    match self.matcher.span(&self.format, plan.field).map(|(s, e)| &text[s..e]) {
+                        None | Some(b"-") => column.push_null(),
+                        Some(val) => {
+                            let parsed = parse_access_log_time(val)
+                                .or_else(|| {
+                                    chrono::DateTime::parse_from_str(capture_text(val)?, ACCESS_LOG_TIME_FORMAT).ok()
+                                })
+                                .expect("validated in phase 1");
+                            column.push_datetime(parsed);
+                        }
+                    }
+                }
+                Conversion::DateTime(pattern) => {
+                    match self.matcher.span(&self.format, plan.field).map(|(s, e)| &text[s..e]) {
+                        None | Some(b"-") => column.push_null(),
+                        Some(val) => {
+                            let parsed = chrono::DateTime::parse_from_str(
+                                capture_text(val).expect("validated in phase 1"),
+                                pattern,
+                            )
+                            .expect("validated in phase 1");
+                            column.push_datetime(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        for plan in &self.text_plans {
+            let column = &mut self.columns[plan.column.expect("text plans are projected")];
+            match self.matcher.span(&self.format, plan.field).map(|(s, e)| &text[s..e]) {
+                Some(val) => column.push_text(val),
+                None => column.push_null(),
+            }
+        }
+        LineOutcome::Keep
     }
 
     fn finish_batch(&mut self, names: &[String]) -> ColumnBatch {
@@ -447,11 +881,21 @@ pub(crate) struct RegexBatchScanOperator {
 
 impl RegexBatchScanOperator {
     /// A scan of `fields` ([`projected_fields`]) of the lines of `reader`.
+    #[cfg(test)]
     pub(crate) fn new(reader: Box<dyn BufRead>, format: Arc<RegexFormat>, fields: Vec<usize>) -> Self {
+        Self::new_with_prefilter(reader, format, fields, None)
+    }
+
+    pub(crate) fn new_with_prefilter(
+        reader: Box<dyn BufRead>,
+        format: Arc<RegexFormat>,
+        fields: Vec<usize>,
+        prefilter: Option<Arc<RegexPrefilter>>,
+    ) -> Self {
         let schema = scan_schema(&format, &fields);
         Self {
             reader,
-            decoder: LineDecoder::new(format, fields),
+            decoder: LineDecoder::new(format, fields, prefilter),
             schema,
             spill: Vec::new(),
             failed: DeferredError::default(),
@@ -477,7 +921,8 @@ impl RegexBatchScanOperator {
     /// frames them: split after each newline, the last line as far as the input goes. An
     /// error is the failing line's; the batch holds the rows of the lines before it.
     fn fill(&mut self) -> StreamResult<()> {
-        while self.decoder.len < BATCH_SIZE {
+        let mut lines_scanned = 0usize;
+        while self.decoder.len < BATCH_SIZE && !(self.decoder.len > 0 && lines_scanned >= BATCH_SIZE) {
             let window = Self::window(&mut *self.reader)?;
             if window.is_empty() {
                 self.done = true;
@@ -486,12 +931,13 @@ impl RegexBatchScanOperator {
             // The complete lines of the window, straight from the reader's buffer.
             let mut consumed = 0;
             let mut failed = false;
-            while self.decoder.len < BATCH_SIZE {
+            while self.decoder.len < BATCH_SIZE && !(self.decoder.len > 0 && lines_scanned >= BATCH_SIZE) {
                 let Some(newline) = memchr::memchr(b'\n', &window[consumed..]) else {
                     break;
                 };
                 let line = &window[consumed..=consumed + newline];
                 consumed += newline + 1;
+                lines_scanned += 1;
                 if !self.decoder.push_line(line) {
                     failed = true;
                     break;
@@ -530,6 +976,7 @@ impl RegexBatchScanOperator {
                     }
                 }
             }
+            lines_scanned += 1;
             if !self.decoder.push_line(&self.spill) {
                 return Err(StreamError::Reader);
             }
@@ -945,5 +1392,94 @@ n = "float"
         assert_eq!(batch.len, 2);
         assert_eq!(scan.next_batch().err(), Some(StreamError::Reader));
         assert!(matches!(scan.next_batch(), Ok(None)));
+    }
+
+    #[test]
+    fn prefilter_skips_rejected_rows_while_preserving_validation_and_3vl_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("access.log");
+        let corrupt = dir.path().join("corrupt.log");
+        let lines = [
+            "10.0.0.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /ok HTTP/1.1\" 200 10 \"-\" \"curl/8\"",
+            "10.0.0.2 - - [10/Oct/2000:13:55:37 -0700] \"GET /api/err HTTP/1.1\" 500 20 \"-\" \"Mozilla/5.0 Chrome\"",
+            "10.0.0.3 - - [10/Oct/2000:13:55:38 -0700] \"POST /api/miss HTTP/1.1\" 404 10 \"-\" \"Chrome/120\"",
+            "10.0.0.4 - - [10/Oct/2000:13:55:39 -0700] \"GET /api/null HTTP/1.1\" 200 - \"-\" \"Chrome/120\"",
+            "10.0.0.5 - - [10/Oct/2000:13:55:40 -0700] \"GET /api/boom HTTP/1.1\" 503 40 \"-\" \"Safari\"",
+        ];
+        std::fs::write(&clean, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let corrupt_lines = [
+            lines[1], // passes status >= 500
+            // Rejected by status >= 500, BUT has corrupt unread timestamp -> must still error!
+            "10.0.0.9 - - [99/Zzz/2000:99:99:99 -0700] \"GET /bad HTTP/1.1\" 200 10 \"-\" \"curl\"",
+            lines[4],
+        ];
+        std::fs::write(&corrupt, format!("{}\n", corrupt_lines.join("\n"))).unwrap();
+
+        let queries = [
+            (
+                "select path, status, user_agent from it where status >= 500",
+                Some(vec![("/api/err", 500i64), ("/api/boom", 503i64)]),
+            ),
+            (
+                "select path, status from it where status >= 400 and path like '%api%'",
+                Some(vec![("/api/err", 500i64), ("/api/miss", 404i64), ("/api/boom", 503i64)]),
+            ),
+            (
+                "select path, status from it where 500 <= status and user_agent not like '%Safari%'",
+                Some(vec![("/api/err", 500i64)]),
+            ),
+            // Partial pushdown with erroring trailing conjunct: row 0 (`body_bytes_sent=10`, `path='/ok'`)
+            // must short-circuit without casting `path`, while row 3 (`body_bytes_sent=NULL`, `path='/api/null'`)
+            // MUST stay alive (`UNKNOWN AND error = error`) and raise `TypeMismatch`!
+            (
+                "select path, status from it where body_bytes_sent >= 100 and cast(path as int) > 0",
+                None,
+            ),
+        ];
+
+        for (query, expected) in queries {
+            let sources = [(
+                "it".to_string(),
+                crate::common::types::DataSource::File(clean.clone(), "combined".to_string(), "it".to_string()),
+            )]
+            .into_iter()
+            .collect();
+            let batch_res = crate::app::run_to_vec(query, sources, 1);
+            match (batch_res, expected) {
+                (Ok(rows), Some(exp)) => {
+                    let got: Vec<(String, i64)> = rows
+                        .into_iter()
+                        .map(|r| {
+                            let p = match &r[0].1 {
+                                Value::String(s) => s.to_string(),
+                                other => panic!("expected string, got {other:?}"),
+                            };
+                            let s = match &r[1].1 {
+                                Value::Int(i) => *i,
+                                other => panic!("expected int, got {other:?}"),
+                            };
+                            (p, s)
+                        })
+                        .collect();
+                    let exp: Vec<(String, i64)> = exp.into_iter().map(|(p, s)| (p.to_string(), s)).collect();
+                    assert_eq!(got, exp, "query=`{query}`");
+                }
+                (Err(_), None) => {}
+                (got, exp) => panic!("mismatch for query=`{query}`: got={got:?}, expected={exp:?}"),
+            }
+        }
+
+        // Corrupt rejected line must still raise Reader error!
+        let corrupt_sources = [(
+            "it".to_string(),
+            crate::common::types::DataSource::File(corrupt.clone(), "combined".to_string(), "it".to_string()),
+        )]
+        .into_iter()
+        .collect();
+        assert!(
+            crate::app::run_to_vec("select path from it where status >= 500", corrupt_sources, 1).is_err(),
+            "corrupt unread capture on rejected line must still error"
+        );
     }
 }

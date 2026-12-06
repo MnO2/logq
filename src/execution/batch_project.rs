@@ -126,10 +126,14 @@ impl BatchStream for BatchExpressionOperator {
         let mut evaluated = vec![false; self.bound.len()];
         // The first failure in row order, then SELECT-list order: (row, position, error).
         let mut failure: Option<(usize, usize, ExpressionError)> = None;
-        // Moving an arena can retain inactive rows or spare capacity that the
-        // old materialization discarded. Preserve budgeted-query behavior until
-        // ownership transfer and compaction have shared memory accounting.
-        if !self.output_memory.is_enabled() {
+        // Under `--max-memory` on a sparse selection, moving an uncompacted input arena
+        // (`passthrough` or a borrowed column returned directly by an identity kernel)
+        // would retain inactive rows' payload bytes. Keep vectorized kernels enabled for
+        // budgeted queries while only moving uncompacted input arenas when all rows are active
+        // (or no budget is set).
+        let allow_uncompacted_move =
+            !self.output_memory.is_enabled() || matches!(batch.selection, crate::simd::selection::SelectionVector::All);
+        {
             // The expression whose value each output column holds: its last occurrence.
             let mut final_expressions = vec![None; self.schema.names.len()];
             for (position, output) in self.output_positions.iter().enumerate() {
@@ -140,7 +144,7 @@ impl BatchStream for BatchExpressionOperator {
                 let Some(position) = *position else { continue };
                 let expression = &self.bound[position];
                 if let Some(source) = expression.direct_column() {
-                    if !used[source] {
+                    if allow_uncompacted_move && !used[source] {
                         passthrough[output] = Some(source);
                         used[source] = true;
                     }
@@ -170,6 +174,10 @@ impl BatchStream for BatchExpressionOperator {
                     // A plain column read cannot fail, and its value is moved or not kept.
                     continue;
                 }
+                if !allow_uncompacted_move && expression.direct_column().is_some() {
+                    // Sparse budgeted batch: materialize only active rows in the row loop.
+                    continue;
+                }
                 if !expression.has_kernel_shape() {
                     continue;
                 }
@@ -177,6 +185,17 @@ impl BatchStream for BatchExpressionOperator {
                 let Some(operand) = expression.evaluate_column(&input, &active, &mut frontier) else {
                     continue;
                 };
+                // On a sparse budgeted batch, decline an identity kernel that borrowed an
+                // uncompacted input column directly so inactive rows are dropped.
+                if !allow_uncompacted_move
+                    && is_final
+                    && matches!(
+                        &operand,
+                        crate::execution::batch_kernels::Operand::Column(std::borrow::Cow::Borrowed(_))
+                    )
+                {
+                    continue;
+                }
                 evaluated[position] = true;
                 if let Some((row, error)) = frontier.into_failure() {
                     failure = Some((row, position, error));
@@ -708,9 +727,11 @@ mod tests {
             expression_operator(make_batch(), named.clone(), registry.clone()).with_memory_tracker(tracker.clone());
         let output = budgeted.next_batch().unwrap().unwrap();
         assert!(
-            matches!(&output.columns[0], TypedColumn::Mixed { .. }),
-            "budgeted materialization retains its existing allocation shape"
+            matches!(&output.columns[0], TypedColumn::Float64 { .. }),
+            "budgeted queries now also run typed column kernels"
         );
+        assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 0), Value::Null);
+        assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 1), Value::Missing);
         assert_eq!(tracker.used(), estimate_batch(&output));
         assert!(
             expression_operator(make_batch(), named, registry)

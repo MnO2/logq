@@ -343,7 +343,7 @@ fn string_kernels_leave_other_shapes_to_the_row_evaluator() {
             strings.clone(),
         ),
         // Not a kernel function.
-        (call("trim", vec![field("s")]), strings.clone()),
+        (call("reverse", vec![field("s")]), strings.clone()),
         // A nested path.
         (
             call(
@@ -1149,7 +1149,7 @@ fn case_kernel_leaves_branches_of_different_types_to_the_row_evaluator() {
         case(vec![(positive(), field("n"))], Some(text("none"))),
         case(vec![(positive(), field("m"))], Some(int(0))),
         // A value without a kernel in a branch some row takes.
-        case(vec![(positive(), call("trim", vec![field("m")]))], Some(text("-"))),
+        case(vec![(positive(), call("reverse", vec![field("m")]))], Some(text("-"))),
         // Only absent constants: nothing fixes a type.
         case(
             vec![(positive(), Expression::Constant(Value::Null))],
@@ -1216,6 +1216,14 @@ fn kernel_shape_is_decided_without_a_batch() {
             true,
         ),
         (logic(like(call("trim", vec![field("s")]), "a%")), true),
+        (call("trim", vec![field("s")]), true),
+        (call("ltrim", vec![field("s")]), true),
+        (call("rtrim", vec![field("s")]), true),
+        (call("substring", vec![field("s"), int(2), int(3)]), true),
+        (call("char_length", vec![field("s")]), true),
+        (call("Concat", vec![field("s"), text("!")]), true),
+        (call("date_part", vec![text("hour"), field("a")]), true),
+        (call("time_bucket", vec![text("5m"), field("a")]), true),
         (
             call(
                 "plus",
@@ -1223,15 +1231,163 @@ fn kernel_shape_is_decided_without_a_batch() {
             ),
             false,
         ),
-        (call("lower", vec![call("trim", vec![field("s")])]), false),
+        (call("lower", vec![call("reverse", vec![field("s")])]), false),
         (call("lower", vec![nested]), false),
         (
-            case(vec![(positive(), call("trim", vec![field("s")]))], Some(text("-"))),
+            case(vec![(positive(), call("reverse", vec![field("s")]))], Some(text("-"))),
             false,
         ),
         (cast_to(call("nosuchfunction", vec![field("a")]), CastType::Int), false),
     ] {
         let bound = BoundExpression::bind(&expression, &schema, &Variables::new(), &registry);
         assert_eq!(bound.has_kernel_shape(), expected, "{expression:?}");
+    }
+}
+
+#[test]
+fn expanded_string_and_datetime_kernels_match_row_evaluator_and_preserve_dict() {
+    use chrono::TimeZone;
+
+    let strings_raw = vec![
+        Some("  hello world  "),
+        Some("  日本語🚀  "),
+        None,
+        Some("\tfoo\n"),
+        Some(""),
+        Some("abcdef"),
+    ];
+    let mut null = Bitmap::all_set(6);
+    let mut missing = Bitmap::all_set(6);
+    null.unset(2);
+    missing.unset(4);
+
+    let utf8_col = {
+        let mut data = Vec::new();
+        let mut offsets = vec![0u32];
+        for s in &strings_raw {
+            if let Some(s) = s {
+                data.extend_from_slice(s.as_bytes());
+            }
+            offsets.push(data.len() as u32);
+        }
+        TypedColumn::Utf8 {
+            data: PaddedVec::from_vec(data),
+            offsets: PaddedVec::from_vec(offsets),
+            null: null.clone(),
+            missing: missing.clone(),
+        }
+    };
+    let dict_col = {
+        let entries = ["  hello world  ", "  日本語🚀  ", "\tfoo\n", "abcdef"];
+        let mut dict_data = Vec::new();
+        let mut dict_offsets = vec![0u32];
+        for e in entries {
+            dict_data.extend_from_slice(e.as_bytes());
+            dict_offsets.push(dict_data.len() as u32);
+        }
+        TypedColumn::DictUtf8 {
+            dict_data: PaddedVec::from_vec(dict_data),
+            dict_offsets: PaddedVec::from_vec(dict_offsets),
+            codes: PaddedVec::from_vec(vec![0, 1, 0, 2, 0, 3]),
+            null: null.clone(),
+            missing: missing.clone(),
+        }
+    };
+    let dt_micros = vec![
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 5, 14, 37, 52)
+            .unwrap()
+            .timestamp_micros()
+            + 123_456,
+        -1i64, // 1969-12-31 23:59:59.999999 UTC (pre-epoch negative)
+        0i64,  // NULL slot
+        chrono::Utc
+            .with_ymd_and_hms(2024, 2, 29, 0, 0, 0)
+            .unwrap()
+            .timestamp_micros(),
+        0i64, // MISSING slot
+        chrono::Utc
+            .with_ymd_and_hms(2026, 1, 1, 23, 59, 59)
+            .unwrap()
+            .timestamp_micros(),
+    ];
+    let dt_col = TypedColumn::DateTime {
+        data: PaddedVec::from_vec(dt_micros),
+        null: null.clone(),
+        missing: missing.clone(),
+    };
+
+    let expressions = [
+        call("trim", vec![field("s")]),
+        call("trim", vec![field("d")]),
+        call("ltrim", vec![field("s")]),
+        call("ltrim", vec![field("d")]),
+        call("rtrim", vec![field("s")]),
+        call("rtrim", vec![field("d")]),
+        call("substring", vec![field("s"), int(3)]),
+        call("substring", vec![field("s"), int(3), int(4)]),
+        call("substring", vec![field("d"), int(3), int(4)]),
+        call("substring", vec![field("s"), int(0), int(2)]),
+        call("substring", vec![field("s"), int(2), int(-5)]),
+        call("substring", vec![field("s"), int(50), int(5)]),
+        call("char_length", vec![field("s")]),
+        call("char_length", vec![field("d")]),
+        call("character_length", vec![field("d")]),
+        call("Concat", vec![field("s"), text("!")]),
+        call("Concat", vec![text("pre:"), field("d")]),
+        call("Concat", vec![field("s"), field("d")]),
+        call("date_part", vec![text("second"), field("ts")]),
+        call("date_part", vec![text("minute"), field("ts")]),
+        call("date_part", vec![text("hour"), field("ts")]),
+        call("date_part", vec![text("day"), field("ts")]),
+        call("date_part", vec![text("month"), field("ts")]),
+        call("date_part", vec![text("year"), field("ts")]),
+        call("date_part", vec![text("bogus"), field("ts")]),
+        call("time_bucket", vec![text("5 seconds"), field("ts")]),
+        call("time_bucket", vec![text("5m"), field("ts")]),
+        call("time_bucket", vec![text("6 hours"), field("ts")]),
+        call("time_bucket", vec![text("2 days"), field("ts")]),
+        call("time_bucket", vec![text("0 seconds"), field("ts")]),
+    ];
+
+    let columns = [("s", utf8_col), ("d", dict_col), ("ts", dt_col)];
+    for expression in &expressions {
+        assert!(
+            kernel_matches_rows(expression, &columns),
+            "expected typed kernel to run for {expression:?}"
+        );
+    }
+
+    // Verify dictionary encoding is preserved for dict-pushed string kernels.
+    let batch = ColumnBatch {
+        columns: columns.iter().map(|(_, c)| c.clone()).collect(),
+        names: columns.iter().map(|(n, _)| (*n).to_string()).collect(),
+        selection: SelectionVector::All,
+        len: 6,
+    };
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let schema = BatchSchema {
+        names: batch.names.clone(),
+        types: vec![ColumnType::Mixed; 3],
+    };
+    let active = Bitmap::all_set(6);
+    let input = KernelInput {
+        batch: &batch,
+        scopes: &[],
+        variables: &Variables::new(),
+        registry: &registry,
+    };
+    for dict_expr in [
+        call("trim", vec![field("d")]),
+        call("substring", vec![field("d"), int(2), int(3)]),
+        call("Concat", vec![text("p:"), field("d")]),
+    ] {
+        let mut bound = BoundExpression::bind(&dict_expr, &schema, &Variables::new(), &registry);
+        let mut frontier = Frontier::new(6);
+        let operand = bound.evaluate_column(&input, &active, &mut frontier).unwrap();
+        assert!(
+            matches!(operand.into_output(6, &active), TypedColumn::DictUtf8 { .. }),
+            "expected DictUtf8 output for {dict_expr:?}"
+        );
     }
 }
