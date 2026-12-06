@@ -19,6 +19,12 @@ use crate::execution::group_key::{
 };
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
 use crate::execution::prefix_sort::{BoundedTopN, compare_values};
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::spill::{
+    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, SpillBlockReader, SpillBlockWriter, SpillSegment,
+    choose_hash_partitions, encode_value as spill_encode_value, partition_hash, put_bytes, put_len, spill_io_error,
+    spill_output_batch_bytes, spill_row_threshold,
+};
 use crate::execution::stream::Record;
 use crate::execution::types::{
     AccumulatorKind, AccumulatorState, AggregateDef, Expression, ExtractionStrategy, NamedAggregate, StreamError,
@@ -38,6 +44,8 @@ use std::sync::{Arc, OnceLock};
 #[path = "group_probe.rs"]
 pub mod probe;
 
+const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
+
 pub(crate) struct BatchGroupByOperator {
     child: Box<dyn BatchStream>,
     group_keys: Vec<PathExpr>,
@@ -48,6 +56,7 @@ pub(crate) struct BatchGroupByOperator {
     schema: BatchSchema,
     memory: MemoryTracker,
     output_memory: MemoryReservation,
+    spilled: Option<SpilledGroupOutputStream>,
 }
 
 impl BatchGroupByOperator {
@@ -72,6 +81,7 @@ impl BatchGroupByOperator {
             },
             memory: MemoryTracker::default(),
             output_memory: MemoryReservation::default(),
+            spilled: None,
         }
     }
 
@@ -79,6 +89,13 @@ impl BatchGroupByOperator {
         self.output_memory = MemoryReservation::new(memory.clone());
         self.memory = memory;
         self
+    }
+
+    pub(crate) fn supports_spill(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> bool {
+        !keys.is_empty()
+            && aggregates
+                .iter()
+                .all(|agg| AccumulatorState::supports_spill(&AggregateDef::from_named_aggregate(agg).kind))
     }
 
     /// Supports parallel worker-local partial aggregation for all eleven verified
@@ -111,17 +128,50 @@ impl BatchGroupByOperator {
     }
 
     pub(crate) fn consume_partial(mut self) -> StreamResult<PartialAggregateState> {
-        self.consume_state()
+        match self.consume_state_with_spill(None, None)? {
+            GroupConsumeResult::InMemory(state) => Ok(*state),
+            GroupConsumeResult::Spilled(_) => unreachable!("spill disabled when spill_cfg is None"),
+        }
     }
 
-    fn consume_state(&mut self) -> StreamResult<PartialAggregateState> {
+    /// Consume input into either an in-memory [`PartialAggregateState`] or LZ4-compressed
+    /// hash-partitioned spill segments when the budget (or soft `flush_bytes_limit` / test
+    /// hook) is exceeded.
+    pub(crate) fn consume_partial_or_spill(
+        mut self,
+        spill_cfg: Option<(usize, usize)>,
+        soft_flush_bytes: Option<usize>,
+    ) -> StreamResult<GroupConsumeResult> {
+        self.consume_state_with_spill(spill_cfg, soft_flush_bytes)
+    }
+
+    fn group_spill_hook_rows(&self) -> Option<usize> {
+        if self.aggregates.is_empty() {
+            spill_row_threshold("LOGQ_SPILL_GROUP_ROWS").or_else(|| spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS"))
+        } else {
+            spill_row_threshold("LOGQ_SPILL_GROUP_ROWS")
+        }
+    }
+
+    fn consume_state_with_spill(
+        &mut self,
+        spill_cfg: Option<(usize, usize)>,
+        soft_flush_bytes: Option<usize>,
+    ) -> StreamResult<GroupConsumeResult> {
         let defs: Vec<_> = self.aggregates.iter().map(AggregateDef::from_named_aggregate).collect();
+        let spill_hook_rows = self.group_spill_hook_rows();
+        let can_spill = spill_cfg.is_some()
+            && !self.group_keys.is_empty()
+            && defs.iter().all(|def| AccumulatorState::supports_spill(&def.kind))
+            && (spill_hook_rows.is_some() || self.memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET));
+
         let mut state = PartialAggregateState::new(
             self.schema.names.clone(),
             &defs,
             self.group_keys.is_empty(),
             self.memory.clone(),
         )?;
+        let mut spill: Option<GroupSpillPartitions> = None;
         let mut key_bytes = Vec::new();
         let mut row_vars = Variables::new();
         while let Some(batch) = self.child.next_batch()? {
@@ -161,7 +211,19 @@ impl BatchGroupByOperator {
                     0
                 } else {
                     let hash = state.hash_key(&key_bytes);
-                    state.find_or_insert(hash, &key_bytes, &defs, || {
+                    if can_spill && state.len() > 0 {
+                        let hook_hit = spill_hook_rows.is_some_and(|n| state.len() >= n);
+                        let soft_hit = soft_flush_bytes.is_some_and(|limit| state.reservation.bytes() >= limit);
+                        if (hook_hit || soft_hit) && !state.contains_key(hash, &key_bytes) {
+                            let (num_parts, flush_bytes) = spill_cfg.unwrap();
+                            let sp = match spill.as_mut() {
+                                Some(sp) => sp,
+                                None => spill.insert(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?),
+                            };
+                            sp.flush_state(&mut state)?;
+                        }
+                    }
+                    let make_exact = || {
                         let exact = keys
                             .iter()
                             .all(|source| key_is_exact(source, &batch, row, &row_vars, &self.variables));
@@ -170,9 +232,24 @@ impl BatchGroupByOperator {
                                 .map(|source| key_value(source, &batch, row, &row_vars, &self.variables))
                                 .collect()
                         })
-                    })?
+                    };
+                    match state.find_or_insert(hash, &key_bytes, &defs, make_exact) {
+                        Ok(idx) => idx,
+                        Err(StreamError::MemoryBudgetExceeded) if can_spill && state.len() > 0 => {
+                            let (num_parts, flush_bytes) = spill_cfg.unwrap();
+                            let sp = match spill.as_mut() {
+                                Some(sp) => sp,
+                                None => spill.insert(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?),
+                            };
+                            sp.flush_state(&mut state)?;
+                            state.find_or_insert(hash, &key_bytes, &defs, make_exact)?
+                        }
+                        Err(error) => return Err(error),
+                    }
                 };
                 let stride = state.stride;
+                let group_count = state.len();
+                let mut need_post_row_flush = false;
                 let accumulators = &mut state.accumulators[group_index * stride..(group_index + 1) * stride];
                 for (accumulator, source) in accumulators.iter_mut().zip(&sources) {
                     let previous = if state.reservation.is_enabled() {
@@ -191,34 +268,119 @@ impl BatchGroupByOperator {
                             accumulator.accumulate(&Value::Object(Box::new(row_vars.clone())))?
                         }
                     }
-                    update_charge(&mut state.reservation, accumulator, previous)?;
+                    match update_charge(&mut state.reservation, accumulator, previous) {
+                        Ok(()) => {}
+                        Err(StreamError::MemoryBudgetExceeded) if can_spill && group_count > 1 => {
+                            need_post_row_flush = true;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if need_post_row_flush
+                    || (can_spill
+                        && state.len() > 1
+                        && soft_flush_bytes.is_some_and(|limit| state.reservation.bytes() >= limit))
+                {
+                    let (num_parts, flush_bytes) = spill_cfg.unwrap();
+                    let sp = match spill.as_mut() {
+                        Some(sp) => sp,
+                        None => spill.insert(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?),
+                    };
+                    sp.flush_state(&mut state)?;
                 }
             }
         }
-        Ok(state)
+        if let Some(mut sp) = spill {
+            if state.len() > 0 {
+                sp.flush_state(&mut state)?;
+            }
+            drop(state);
+            Ok(GroupConsumeResult::Spilled(sp.finish()?))
+        } else {
+            Ok(GroupConsumeResult::InMemory(Box::new(state)))
+        }
     }
 }
 
 impl BatchStream for BatchGroupByOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if let Some(spilled) = self.spilled.as_mut() {
+            return spilled.next_batch();
+        }
         if self.consumed {
             self.output_memory.resize(0)?;
             return Ok(None);
         }
         self.consumed = true;
-        let state = match self.consume_state() {
-            Ok(state) => state,
+        let spill_cfg = Some(choose_hash_partitions(self.memory.limit()));
+        let consumed = match self.consume_state_with_spill(spill_cfg, None) {
+            Ok(res) => res,
             Err(error) => {
                 self.child.close();
                 return Err(error);
             }
         };
-        if state.len() == 0 {
-            return Ok(None);
+        match consumed {
+            GroupConsumeResult::InMemory(mut state) => {
+                if state.len() == 0 {
+                    return Ok(None);
+                }
+                // If finalizing the whole hash table into one ColumnBatch would exceed the
+                // budget, spill the finalized partitions so output streams in 4096-row batches.
+                let can_spill_output = Self::supports_spill(&self.group_keys, &self.aggregates)
+                    && self.memory.limit().is_some_and(|limit| {
+                        limit >= MIN_HASH_SPILL_BUDGET && state.reservation.bytes() * 2 + 16 * 1024 > limit
+                    });
+                if can_spill_output {
+                    let (num_parts, flush_bytes) = choose_hash_partitions(self.memory.limit());
+                    let mut sp = GroupSpillPartitions::new(num_parts, flush_bytes, 0)?;
+                    sp.flush_state(&mut state)?;
+                    let names = state.names.clone();
+                    let key_columns = state.key_columns;
+                    let stride = state.stride;
+                    drop(state);
+                    let spilled = sp.finish()?;
+                    let part_lists = spilled
+                        .segments
+                        .into_iter()
+                        .map(|seg| seg.into_iter().map(|s| (s, 0u64)).collect())
+                        .collect();
+                    let mut stream = SpilledGroupOutputStream::from_partitions(
+                        part_lists,
+                        names,
+                        key_columns,
+                        stride,
+                        self.memory.clone(),
+                    )?;
+                    let first = stream.next_batch()?;
+                    self.spilled = Some(stream);
+                    return Ok(first);
+                }
+                let (batch, reservation) = state.finish()?;
+                self.output_memory = reservation;
+                Ok(Some(batch))
+            }
+            GroupConsumeResult::Spilled(spilled) => {
+                let names = self.schema.names.clone();
+                let stride = self.aggregates.len();
+                let key_columns = names.len().saturating_sub(stride);
+                let part_lists = spilled
+                    .segments
+                    .into_iter()
+                    .map(|seg| seg.into_iter().map(|s| (s, 0u64)).collect())
+                    .collect();
+                let mut stream = SpilledGroupOutputStream::from_partitions(
+                    part_lists,
+                    names,
+                    key_columns,
+                    stride,
+                    self.memory.clone(),
+                )?;
+                let first = stream.next_batch()?;
+                self.spilled = Some(stream);
+                Ok(first)
+            }
         }
-        let (batch, reservation) = state.finish()?;
-        self.output_memory = reservation;
-        Ok(Some(batch))
     }
     fn schema(&self) -> &BatchSchema {
         &self.schema
@@ -371,6 +533,42 @@ impl PartialAggregateState {
     /// The number of groups.
     pub(crate) fn len(&self) -> usize {
         self.hashes.len()
+    }
+
+    pub(crate) fn reservation_bytes(&self) -> usize {
+        self.reservation.bytes()
+    }
+
+    fn base_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .names
+                .iter()
+                .map(|s| size_of::<String>() + s.capacity())
+                .sum::<usize>()
+    }
+
+    fn contains_key(&self, hash: u64, bytes: &[u8]) -> bool {
+        self.table
+            .find(table_hash(hash), |slot| {
+                slot.matches(hash) && stored_key(&self.keys, &self.key_ends, slot.index()) == bytes
+            })
+            .is_some()
+    }
+
+    /// Clear all accumulated groups and release their memory reservation while preserving schema.
+    pub(crate) fn clear_groups(&mut self) -> StreamResult<()> {
+        self.table = hashbrown::HashTable::new();
+        self.hashes = Vec::new();
+        self.keys = Vec::new();
+        self.key_ends = Vec::new();
+        self.accumulators = Vec::new();
+        self.exact_keys = Vec::new();
+        if self.reservation.is_enabled() {
+            let base = self.base_bytes();
+            self.reservation.resize(base)?;
+        }
+        Ok(())
     }
 
     /// Whether a SUM of this state has added a float. Such a sum is the result of float
@@ -1140,9 +1338,408 @@ fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorState) -> St
         | (AccumulatorState::AvgDistinct(a), AccumulatorState::AvgDistinct(b)) => {
             a.merge_from(*b);
         }
-        _ => unreachable!("parallel planning only permits verified mergeable aggregates"),
+        (AccumulatorState::GroupAs(a), AccumulatorState::GroupAs(b)) => {
+            a.extend(b);
+        }
+        (AccumulatorState::PercentileDisc(a), AccumulatorState::PercentileDisc(b)) => {
+            a.values.extend(b.values);
+        }
+        _ => unreachable!("parallel and spill planning only permit mergeable aggregates"),
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Partitioned Hash Spill for GROUP BY & parallel DISTINCT
+// (`spillGroupBy_eq_groupAcc` and `partMerge_repartition` in `lean/Logq/GroupMerge.lean`)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct SpilledGroupPartitions {
+    pub(crate) segments: Vec<Option<SpillSegment>>,
+    pub(crate) seq_count: u64,
+    pub(crate) has_float_sum: bool,
+}
+
+pub(crate) enum GroupConsumeResult {
+    InMemory(Box<PartialAggregateState>),
+    Spilled(SpilledGroupPartitions),
+}
+
+pub(crate) struct GroupSpillPartitions {
+    writers: Vec<SpillBlockWriter>,
+    seed: u64,
+    next_seq: u64,
+    has_float_sum: bool,
+}
+
+impl GroupSpillPartitions {
+    pub(crate) fn new(num_parts: usize, flush_bytes: usize, seed: u64) -> StreamResult<Self> {
+        let mut writers = Vec::with_capacity(num_parts);
+        for _ in 0..num_parts {
+            writers.push(SpillBlockWriter::create(flush_bytes)?);
+        }
+        Ok(Self {
+            writers,
+            seed,
+            next_seq: 0,
+            has_float_sum: false,
+        })
+    }
+
+    pub(crate) fn flush_state(&mut self, state: &mut PartialAggregateState) -> StreamResult<()> {
+        let num_parts = self.writers.len();
+        let stride = state.stride;
+        let mut exact_iter = state.exact_keys.iter().peekable();
+        let mut start = 0usize;
+        for (group, &end) in state.key_ends.iter().enumerate() {
+            let key_bytes = &state.keys[start..end];
+            start = end;
+            let exact = exact_iter
+                .next_if(|(idx, _)| *idx == group)
+                .map(|(_, vals)| vals.as_ref());
+            let p = (partition_hash(key_bytes, self.seed) as usize) % num_parts;
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            let buf = self.writers[p].buf();
+            buf.extend_from_slice(&seq.to_le_bytes());
+            put_bytes(buf, key_bytes);
+            match exact {
+                None => buf.push(0),
+                Some(vals) => {
+                    buf.push(1);
+                    put_len(buf, vals.len());
+                    for val in vals {
+                        spill_encode_value(val, buf);
+                    }
+                }
+            }
+            for acc in &state.accumulators[group * stride..(group + 1) * stride] {
+                acc.encode_spill(buf);
+            }
+            self.writers[p].maybe_flush()?;
+        }
+        self.has_float_sum |= state.has_float_sum();
+        state.clear_groups()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> StreamResult<SpilledGroupPartitions> {
+        let mut segments = Vec::with_capacity(self.writers.len());
+        for writer in self.writers {
+            segments.push(writer.finish()?);
+        }
+        Ok(SpilledGroupPartitions {
+            segments,
+            seq_count: self.next_seq,
+            has_float_sum: self.has_float_sum,
+        })
+    }
+}
+
+type DecodedSpillGroup = (u64, Vec<u8>, Option<Box<[Value]>>, Vec<AccumulatorState>);
+
+struct GroupMergeSchema<'a> {
+    names: &'a [String],
+    key_columns: usize,
+    stride: usize,
+}
+
+fn decode_spilled_group_record(reader: &mut SpillBlockReader, stride: usize) -> std::io::Result<DecodedSpillGroup> {
+    let seq = u64::from_le_bytes(reader.fixed()?);
+    let key_bytes = reader.bytes()?;
+    let exact = match reader.byte()? {
+        0 => None,
+        1 => {
+            let n = reader.len()?;
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                vals.push(reader.value()?);
+            }
+            Some(vals.into_boxed_slice())
+        }
+        _ => return Err(crate::execution::spill::corrupt("group exact_keys tag")),
+    };
+    let mut accs = Vec::with_capacity(stride);
+    for _ in 0..stride {
+        accs.push(AccumulatorState::decode_spill(reader)?);
+    }
+    Ok((seq, key_bytes, exact, accs))
+}
+
+fn encode_spilled_group_record(
+    seq: u64,
+    key_bytes: &[u8],
+    exact: Option<&[Value]>,
+    accs: &[AccumulatorState],
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(&seq.to_le_bytes());
+    put_bytes(out, key_bytes);
+    match exact {
+        None => out.push(0),
+        Some(vals) => {
+            out.push(1);
+            put_len(out, vals.len());
+            for val in vals {
+                spill_encode_value(val, out);
+            }
+        }
+    }
+    for acc in accs {
+        acc.encode_spill(out);
+    }
+}
+
+enum PartitionMergeOutcome {
+    Done(Option<SpillSegment>),
+    NeedRepartition(usize),
+}
+
+fn merge_spilled_group_partition(
+    segments: Vec<(SpillSegment, u64)>,
+    schema: &GroupMergeSchema<'_>,
+    seed: u64,
+    depth: usize,
+    runs: &mut SpilledRuns,
+    tracker: &MemoryTracker,
+) -> StreamResult<()> {
+    let names = schema.names;
+    let key_columns = schema.key_columns;
+    let stride = schema.stride;
+    let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
+    let outcome: StreamResult<PartitionMergeOutcome> = (|| {
+        let mut part_state = PartialAggregateState {
+            hasher: key_hasher().clone(),
+            table: hashbrown::HashTable::new(),
+            hashes: Vec::new(),
+            keys: Vec::new(),
+            key_ends: Vec::new(),
+            accumulators: Vec::new(),
+            stride,
+            key_columns,
+            exact_keys: Vec::new(),
+            names: names.to_vec(),
+            reservation: MemoryReservation::new(tracker.clone()),
+        };
+        let mut first_seqs: Vec<u64> = Vec::new();
+        if part_state.reservation.is_enabled() && part_state.reservation.add(part_state.base_bytes()).is_err() {
+            return Ok(PartitionMergeOutcome::NeedRepartition(0));
+        }
+
+        for (seg, seq_base) in &segments {
+            let mut reader = SpillBlockReader::open(seg.clone());
+            while !reader.is_exhausted() {
+                let (local_seq, key_bytes, exact, accs) =
+                    decode_spilled_group_record(&mut reader, stride).map_err(spill_io_error)?;
+                let global_seq = seq_base.saturating_add(local_seq);
+                let hash = part_state.hash_key(&key_bytes);
+                let entry = part_state.table.entry(
+                    table_hash(hash),
+                    |slot| {
+                        slot.matches(hash)
+                            && stored_key(&part_state.keys, &part_state.key_ends, slot.index()) == key_bytes.as_slice()
+                    },
+                    slot_hash,
+                );
+                match entry {
+                    Entry::Occupied(entry) => {
+                        let idx = entry.get().index();
+                        let earlier = &mut part_state.accumulators[idx * stride..(idx + 1) * stride];
+                        let charge_enabled = part_state.reservation.is_enabled();
+                        for (left, right) in earlier.iter_mut().zip(accs) {
+                            let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
+                            merge_accumulator(left, right)?;
+                            if charge_enabled && update_charge(&mut part_state.reservation, left, before).is_err() {
+                                return Ok(PartitionMergeOutcome::NeedRepartition(part_state.len()));
+                            }
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        let index = part_state.hashes.len();
+                        check_group_count(index)?;
+                        let first = part_state.accumulators.len();
+                        part_state.accumulators.extend(accs);
+                        if part_state.reservation.is_enabled() {
+                            let charge =
+                                estimate_group(key_bytes.len(), &part_state.accumulators[first..], exact.as_deref())
+                                    .saturating_add(size_of::<u64>());
+                            if part_state.reservation.add(charge).is_err() {
+                                part_state.accumulators.truncate(first);
+                                return Ok(PartitionMergeOutcome::NeedRepartition(part_state.len()));
+                            }
+                        }
+                        entry.insert(GroupSlot::new(hash, index));
+                        part_state.hashes.push(hash);
+                        part_state.keys.extend_from_slice(&key_bytes);
+                        part_state.key_ends.push(part_state.keys.len());
+                        if let Some(values) = exact {
+                            part_state.exact_keys.push((index, values));
+                        }
+                        first_seqs.push(global_seq);
+                    }
+                }
+            }
+        }
+
+        if part_state.len() == 0 {
+            return Ok(PartitionMergeOutcome::Done(None));
+        }
+
+        // Groups in `part_state` were inserted in strictly ascending `global_seq` order; emit
+        // one finalized run directly to disk without buffering all output rows in RAM.
+        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut exact_iter = std::mem::take(&mut part_state.exact_keys).into_iter().peekable();
+        let mut start = 0usize;
+        let mut prev_seq: Option<u64> = None;
+        let mut key_buf: Vec<Vec<Value>> = (0..key_columns).map(|_| Vec::with_capacity(1)).collect();
+        for (group, &end) in part_state.key_ends.iter().enumerate() {
+            let seq = first_seqs[group];
+            debug_assert!(prev_seq.is_none_or(|p| p < seq));
+            prev_seq = Some(seq);
+            let exact_values = exact_iter.next_if(|(idx, _)| *idx == group).map(|(_, values)| values);
+            for col in &mut key_buf {
+                col.clear();
+            }
+            push_key(&mut key_buf, &part_state.keys[start..end], exact_values)?;
+            start = end;
+            let mut row = Vec::with_capacity(key_columns + stride);
+            for col in &mut key_buf {
+                row.push(col.pop().unwrap_or(Value::Missing));
+            }
+            let accumulators = &mut part_state.accumulators[group * stride..(group + 1) * stride];
+            for acc in accumulators {
+                row.push(acc.finalize()?);
+            }
+            (seq, row).encode(run_writer.buf());
+            run_writer.maybe_flush()?;
+        }
+        Ok(PartitionMergeOutcome::Done(run_writer.finish()?))
+    })();
+
+    match outcome? {
+        PartitionMergeOutcome::Done(maybe_run) => {
+            // `segments` drops immediately here, reclaiming partition disk space.
+            if let Some(run_seg) = maybe_run {
+                runs.push_segment(run_seg);
+            }
+            Ok(())
+        }
+        PartitionMergeOutcome::NeedRepartition(groups_loaded) => {
+            if depth >= MAX_SPILL_RECURSION_DEPTH || groups_loaded <= 1 {
+                return Err(StreamError::MemoryBudgetExceeded);
+            }
+            let next_seed = seed + 1;
+            let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
+            let mut sub_writers = Vec::with_capacity(sub_parts);
+            for _ in 0..sub_parts {
+                sub_writers.push(SpillBlockWriter::create(sub_flush)?);
+            }
+            for (seg, seq_base) in segments {
+                let mut reader = SpillBlockReader::open(seg);
+                while !reader.is_exhausted() {
+                    let (local_seq, key_bytes, exact, accs) =
+                        decode_spilled_group_record(&mut reader, stride).map_err(spill_io_error)?;
+                    let global_seq = seq_base.saturating_add(local_seq);
+                    let q = (partition_hash(&key_bytes, next_seed) as usize) % sub_parts;
+                    encode_spilled_group_record(global_seq, &key_bytes, exact.as_deref(), &accs, sub_writers[q].buf());
+                    sub_writers[q].maybe_flush()?;
+                }
+                // `seg` drops at end of loop iteration, reclaiming disk space incrementally.
+            }
+            let mut sub_segs = Vec::with_capacity(sub_parts);
+            for writer in sub_writers {
+                sub_segs.push(writer.finish()?);
+            }
+            for sub_seg in sub_segs.into_iter().flatten() {
+                merge_spilled_group_partition(vec![(sub_seg, 0)], schema, next_seed, depth + 1, runs, tracker)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Streaming output over spilled, hash-partition-merged `GROUP BY` / `DISTINCT` rows restored
+/// to exact global first-occurrence order (`spillGroupBy_eq_groupAcc`).
+pub(crate) struct SpilledGroupOutputStream {
+    merge: Option<RunMerge<(u64, Vec<Value>)>>,
+    names: Vec<String>,
+    max_batch_bytes: usize,
+    done: bool,
+}
+
+impl SpilledGroupOutputStream {
+    pub(crate) fn from_partitions(
+        partition_segments: Vec<Vec<(SpillSegment, u64)>>,
+        names: Vec<String>,
+        key_columns: usize,
+        stride: usize,
+        tracker: MemoryTracker,
+    ) -> StreamResult<Self> {
+        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        let schema = GroupMergeSchema {
+            names: &names,
+            key_columns,
+            stride,
+        };
+        for segs in partition_segments {
+            if !segs.is_empty() {
+                merge_spilled_group_partition(segs, &schema, 0, 0, &mut runs, &tracker)?;
+            }
+        }
+        let max_batch_bytes = spill_output_batch_bytes(tracker.limit());
+        let merge = if runs.is_empty() {
+            None
+        } else {
+            Some(runs.into_merge(&tracker, Box::new(|a: &(u64, Vec<Value>), b| a.0.cmp(&b.0)))?)
+        };
+        Ok(Self {
+            done: merge.is_none(),
+            merge,
+            names,
+            max_batch_bytes,
+        })
+    }
+
+    pub(crate) fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let Some(merge) = self.merge.as_mut() else {
+            self.done = true;
+            return Ok(None);
+        };
+        let num_cols = self.names.len();
+        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
+        let mut row_count = 0usize;
+        let mut batch_bytes = 0usize;
+        while row_count < SPILL_OUTPUT_BATCH_ROWS && (row_count == 0 || batch_bytes < self.max_batch_bytes) {
+            match merge.next()? {
+                Some((_, row)) => {
+                    for val in &row {
+                        batch_bytes = batch_bytes.saturating_add(size_of::<Value>() + estimate_value(val));
+                    }
+                    for (col, val) in cols.iter_mut().zip(row) {
+                        col.push(val);
+                    }
+                    row_count += 1;
+                }
+                None => {
+                    self.done = true;
+                    self.merge = None;
+                    break;
+                }
+            }
+        }
+        if row_count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ColumnBatch {
+            columns: cols.into_iter().map(mixed_column).collect(),
+            names: self.names.clone(),
+            selection: SelectionVector::All,
+            len: row_count,
+        }))
+    }
 }
 
 pub(crate) fn output_names(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> Vec<String> {
@@ -3452,5 +4049,167 @@ mod tests {
         assert!(!fused);
         drop(batches);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn accumulator_spill_codec_round_trips_every_exact_variant() {
+        use crate::execution::spill::{SpillBlockReader, SpillBlockWriter};
+        use crate::execution::types::{AccumulatorKind, Ordering};
+
+        let mut accs = vec![
+            AccumulatorState::new(&AccumulatorKind::Count),
+            AccumulatorState::new(&AccumulatorKind::CountStar),
+            AccumulatorState::new(&AccumulatorKind::Sum),
+            AccumulatorState::new(&AccumulatorKind::Avg),
+            AccumulatorState::new(&AccumulatorKind::Min),
+            AccumulatorState::new(&AccumulatorKind::Max),
+            AccumulatorState::new(&AccumulatorKind::First),
+            AccumulatorState::new(&AccumulatorKind::Last),
+            AccumulatorState::new(&AccumulatorKind::CountDistinct),
+            AccumulatorState::new(&AccumulatorKind::SumDistinct),
+            AccumulatorState::new(&AccumulatorKind::AvgDistinct),
+            AccumulatorState::new(&AccumulatorKind::GroupAs),
+            AccumulatorState::new(&AccumulatorKind::PercentileDisc {
+                percentile: OrderedFloat(0.5),
+                ordering: Ordering::Desc,
+            }),
+        ];
+        accs[0].accumulate(&Value::Int(1)).unwrap();
+        accs[0].accumulate(&Value::Null).unwrap();
+        accs[1].accumulate_row().unwrap();
+        accs[1].accumulate_row().unwrap();
+        accs[2].accumulate(&Value::Int(10)).unwrap();
+        accs[2].accumulate(&Value::Int(25)).unwrap();
+        accs[3].accumulate(&Value::Float(OrderedFloat(2.5))).unwrap();
+        accs[3].accumulate(&Value::Int(5)).unwrap();
+        // Multi-family MIN/MAX
+        accs[4].accumulate(&Value::Int(7)).unwrap();
+        accs[4].accumulate(&Value::String("alpha".into())).unwrap();
+        accs[4].accumulate(&Value::Int(3)).unwrap();
+        accs[5].accumulate(&Value::String("beta".into())).unwrap();
+        accs[5].accumulate(&Value::Int(9)).unwrap();
+        accs[5].accumulate(&Value::String("omega".into())).unwrap();
+        accs[6].accumulate(&Value::String("first".into())).unwrap();
+        accs[6].accumulate(&Value::String("second".into())).unwrap();
+        accs[7].accumulate(&Value::String("first".into())).unwrap();
+        accs[7].accumulate(&Value::String("last".into())).unwrap();
+        accs[8].accumulate(&Value::Int(1)).unwrap();
+        accs[8].accumulate(&Value::Float(OrderedFloat(1.0))).unwrap();
+        accs[8].accumulate(&Value::String("s".into())).unwrap();
+        accs[9].accumulate(&Value::Int(4)).unwrap();
+        accs[9].accumulate(&Value::Float(OrderedFloat(4.0))).unwrap();
+        accs[9].accumulate(&Value::Float(OrderedFloat(1.5))).unwrap();
+        accs[10].accumulate(&Value::Int(2)).unwrap();
+        accs[10].accumulate(&Value::Int(6)).unwrap();
+        accs[11].accumulate(&Value::Int(1)).unwrap();
+        accs[11].accumulate(&Value::Null).unwrap();
+        accs[12].accumulate(&Value::Int(10)).unwrap();
+        accs[12].accumulate(&Value::Int(30)).unwrap();
+        accs[12].accumulate(&Value::Int(20)).unwrap();
+
+        let mut writer = SpillBlockWriter::create(4096).unwrap();
+        for acc in &accs {
+            acc.encode_spill(writer.buf());
+        }
+        let seg = writer.finish().unwrap().unwrap();
+        let mut reader = SpillBlockReader::open(seg);
+        for orig in &mut accs {
+            let mut decoded = AccumulatorState::decode_spill(&mut reader).unwrap();
+            assert_eq!(decoded.finalize().unwrap(), orig.finalize().unwrap());
+        }
+        assert!(reader.is_exhausted());
+    }
+
+    #[test]
+    fn batch_groupby_spills_under_tight_budget_and_preserves_first_occurrence_order() {
+        use crate::execution::batch::PrecomputedBatchStream;
+        use crate::execution::types::{Aggregate, CountDistinctAggregate, MinAggregate, SumAggregate};
+        use crate::functions::register_all;
+
+        let p = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.to_string())]);
+        let registry = Arc::new(register_all().unwrap());
+        let mut key_vals = Vec::new();
+        let mut num_vals = Vec::new();
+        for i in 0..3500usize {
+            let g = i % 2200;
+            key_vals.push(Value::String(format!("group-key-{g:05}-padding-abcdefghij").into()));
+            num_vals.push(Value::Int((i as i64) % 100));
+        }
+        let schema = BatchSchema {
+            names: vec!["k".into(), "v".into()],
+            types: vec![ColumnType::Mixed, ColumnType::Mixed],
+        };
+        let make_batches = || -> Vec<ColumnBatch> {
+            key_vals
+                .chunks(256)
+                .zip(num_vals.chunks(256))
+                .map(|(ks, vs)| ColumnBatch {
+                    columns: vec![mixed_column(ks.to_vec()), mixed_column(vs.to_vec())],
+                    names: vec!["k".into(), "v".into()],
+                    selection: SelectionVector::All,
+                    len: ks.len(),
+                })
+                .collect()
+        };
+        let aggs = vec![
+            NamedAggregate::new(Aggregate::Count(CountAggregate::new(), Named::Star), Some("cnt".into())),
+            NamedAggregate::new(
+                Aggregate::Sum(
+                    SumAggregate::new(),
+                    Named::Expression(Expression::Variable(p("v")), None),
+                ),
+                Some("s".into()),
+            ),
+            NamedAggregate::new(
+                Aggregate::Min(
+                    MinAggregate::new(),
+                    Named::Expression(Expression::Variable(p("v")), None),
+                ),
+                Some("mn".into()),
+            ),
+            NamedAggregate::new(
+                Aggregate::CountDistinct(
+                    CountDistinctAggregate,
+                    Named::Expression(Expression::Variable(p("v")), None),
+                ),
+                Some("cd".into()),
+            ),
+        ];
+
+        let run = |tracker: MemoryTracker| -> (Vec<Vec<Value>>, bool) {
+            let mut op = BatchGroupByOperator::new(
+                Box::new(PrecomputedBatchStream::new(make_batches(), schema.clone())),
+                vec![p("k")],
+                aggs.clone(),
+                Variables::new(),
+                registry.clone(),
+            )
+            .with_memory_tracker(tracker);
+            let mut rows = Vec::new();
+            while let Some(batch) = op.next_batch().unwrap() {
+                for r in 0..batch.len {
+                    if batch.selection.is_active(r, batch.len) {
+                        rows.push(
+                            batch
+                                .columns
+                                .iter()
+                                .map(|c| BatchToRowAdapter::extract_value(c, r))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            (rows, op.spilled.is_some())
+        };
+
+        let (expected, was_spilled_unbudgeted) = run(MemoryTracker::default());
+        assert!(!was_spilled_unbudgeted);
+        assert_eq!(expected.len(), 2200);
+
+        let tracker = MemoryTracker::new(Some(192 * 1024));
+        let (actual, was_spilled) = run(tracker.clone());
+        assert!(was_spilled, "expected GROUP BY to spill under 192 KiB budget");
+        assert_eq!(actual, expected);
+        assert_eq!(tracker.used(), 0);
     }
 }

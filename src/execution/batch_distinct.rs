@@ -12,10 +12,17 @@
 //! The key is encoded from the borrowed column values into a reused buffer; only a row not seen
 //! before allocates, to store its key.
 
+use crate::common::types::Value;
 use crate::execution::batch::*;
 use crate::execution::group_key::encode_column;
-use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
-use crate::execution::types::StreamResult;
+use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::spill::{
+    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, SpillBlockReader, SpillBlockWriter, SpillSegment,
+    choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error, spill_output_batch_bytes,
+    spill_row_threshold,
+};
+use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use hashbrown::HashMap;
@@ -24,9 +31,20 @@ use hashbrown::hash_map::EntryRef;
 /// Retained bytes of a stored key besides its encoding: its hash-table slot with spare
 /// capacity, and its allocation.
 const KEY_OVERHEAD: usize = 64;
+const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
+
+struct SpilledDistinctStream {
+    merge: Option<RunMerge<(u64, u32, Vec<Value>)>>,
+    peeked: Option<(u64, u32, Vec<Value>)>,
+    max_batch_bytes: usize,
+    done: bool,
+}
 
 /// Batch-native DISTINCT operator. Tracks seen row keys and deselects
-/// duplicate rows by updating the selection bitmap.
+/// duplicate rows by updating the selection bitmap. When `--max-memory`
+/// (`>= MIN_HASH_SPILL_BUDGET`) fills, transitions cleanly to LZ4-compressed
+/// partitioned hash spill (`spillDistinct_eq_dedup` in `lean/Logq/Distinct.lean`),
+/// preserving exact first-occurrence row order.
 pub(crate) struct BatchDistinctOperator {
     child: Box<dyn BatchStream>,
     schema: BatchSchema,
@@ -38,6 +56,8 @@ pub(crate) struct BatchDistinctOperator {
     /// The current row's encoded key, reused from row to row.
     key: Vec<u8>,
     memory: MemoryReservation,
+    spilled: Option<SpilledDistinctStream>,
+    spill_hook_rows: Option<usize>,
 }
 
 impl BatchDistinctOperator {
@@ -53,12 +73,23 @@ impl BatchDistinctOperator {
             seen: HashMap::new(),
             key: Vec::new(),
             memory: MemoryReservation::default(),
+            spilled: None,
+            spill_hook_rows: spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS"),
         }
     }
 
     pub(crate) fn with_memory_tracker(mut self, memory: MemoryTracker) -> Self {
         self.memory = MemoryReservation::new(memory);
         self
+    }
+
+    fn can_spill(&self) -> bool {
+        self.spill_hook_rows.is_some()
+            || self
+                .memory
+                .tracker()
+                .limit()
+                .is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET)
     }
 
     fn schema_id(&mut self, names: &[String]) -> u32 {
@@ -69,34 +100,359 @@ impl BatchDistinctOperator {
         self.seen_schemas.push(names.to_vec());
         idx
     }
+
+    fn encode_row_key(batch: &ColumnBatch, sid: u32, row: usize, out: &mut Vec<u8>) {
+        out.clear();
+        if sid != 0 {
+            // Only tag secondary schemas so the common single-schema case keeps the
+            // exact original key bytes and memory footprint.
+            out.push(0xFF);
+            out.extend_from_slice(&sid.to_le_bytes());
+        }
+        for column in &batch.columns {
+            encode_column(column, row, out);
+        }
+    }
+
+    fn spill_batch_from(
+        batch: &ColumnBatch,
+        sid: u32,
+        start_row: usize,
+        seq: &mut u64,
+        row_writers: &mut [SpillBlockWriter],
+        key_buf: &mut Vec<u8>,
+    ) -> StreamResult<()> {
+        let num_parts = row_writers.len();
+        for row in start_row..batch.len {
+            if !batch.selection.is_active(row, batch.len) {
+                continue;
+            }
+            Self::encode_row_key(batch, sid, row, key_buf);
+            let p = (partition_hash(key_buf, 0) as usize) % num_parts;
+            let buf = row_writers[p].buf();
+            buf.extend_from_slice(&seq.to_le_bytes());
+            buf.extend_from_slice(&sid.to_le_bytes());
+            put_bytes(buf, key_buf);
+            put_len(buf, batch.columns.len());
+            for column in &batch.columns {
+                let value = BatchToRowAdapter::extract_value(column, row);
+                encode_value(&value, buf);
+            }
+            row_writers[p].maybe_flush()?;
+            *seq += 1;
+        }
+        Ok(())
+    }
+
+    fn transition_to_spill(&mut self, current_batch: Option<(&ColumnBatch, u32, usize)>) -> StreamResult<()> {
+        let tracker = self.memory.tracker();
+        let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
+        let mut key_writers = Vec::with_capacity(num_parts);
+        let mut row_writers = Vec::with_capacity(num_parts);
+        for _ in 0..num_parts {
+            key_writers.push(SpillBlockWriter::create(flush_bytes)?);
+            row_writers.push(SpillBlockWriter::create(flush_bytes)?);
+        }
+
+        for (key_bytes, ()) in self.seen.drain() {
+            let p = (partition_hash(&key_bytes, 0) as usize) % num_parts;
+            put_bytes(key_writers[p].buf(), &key_bytes);
+            key_writers[p].maybe_flush()?;
+        }
+        self.seen = HashMap::new();
+        self.memory.resize(0)?;
+
+        let mut seq: u64 = 0;
+        let mut key_buf = Vec::new();
+        if let Some((batch, sid, start_row)) = current_batch {
+            Self::spill_batch_from(batch, sid, start_row, &mut seq, &mut row_writers, &mut key_buf)?;
+        }
+        while let Some(batch) = self.child.next_batch()? {
+            let sid = self.schema_id(&batch.names);
+            Self::spill_batch_from(&batch, sid, 0, &mut seq, &mut row_writers, &mut key_buf)?;
+        }
+
+        let mut key_segs = Vec::with_capacity(num_parts);
+        for writer in key_writers {
+            key_segs.push(writer.finish()?);
+        }
+        let mut row_segs = Vec::with_capacity(num_parts);
+        for writer in row_writers {
+            row_segs.push(writer.finish()?);
+        }
+
+        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        for (key_seg, row_seg) in key_segs.into_iter().zip(row_segs) {
+            if let Some(row_seg) = row_seg {
+                dedup_spilled_partition(key_seg, row_seg, 0, 0, &mut runs, &tracker)?;
+            }
+        }
+
+        let max_batch_bytes = spill_output_batch_bytes(tracker.limit());
+        let merge = if runs.is_empty() {
+            None
+        } else {
+            Some(runs.into_merge(&tracker, Box::new(|a: &(u64, u32, Vec<Value>), b| a.0.cmp(&b.0)))?)
+        };
+        self.spilled = Some(SpilledDistinctStream {
+            done: merge.is_none(),
+            merge,
+            peeked: None,
+            max_batch_bytes,
+        });
+        Ok(())
+    }
+
+    fn next_spilled_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        let Some(state) = self.spilled.as_mut() else {
+            return Ok(None);
+        };
+        if state.done {
+            return Ok(None);
+        }
+        let Some(merge) = state.merge.as_mut() else {
+            state.done = true;
+            return Ok(None);
+        };
+        let first = match state.peeked.take() {
+            Some(row) => row,
+            None => match merge.next()? {
+                Some(row) => row,
+                None => {
+                    state.done = true;
+                    state.merge = None;
+                    return Ok(None);
+                }
+            },
+        };
+        let target_sid = first.1;
+        let num_cols = first.2.len();
+        let mut batch_bytes: usize = first
+            .2
+            .iter()
+            .map(|v| std::mem::size_of::<Value>() + estimate_value(v))
+            .sum();
+        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
+        for (col, val) in cols.iter_mut().zip(first.2) {
+            col.push(val);
+        }
+        let mut row_count = 1usize;
+        while row_count < SPILL_OUTPUT_BATCH_ROWS && batch_bytes < state.max_batch_bytes {
+            match merge.next()? {
+                Some(row) if row.1 == target_sid && row.2.len() == num_cols => {
+                    for val in &row.2 {
+                        batch_bytes = batch_bytes.saturating_add(std::mem::size_of::<Value>() + estimate_value(val));
+                    }
+                    for (col, val) in cols.iter_mut().zip(row.2) {
+                        col.push(val);
+                    }
+                    row_count += 1;
+                }
+                Some(other) => {
+                    state.peeked = Some(other);
+                    break;
+                }
+                None => {
+                    state.done = true;
+                    state.merge = None;
+                    break;
+                }
+            }
+        }
+        let names = self
+            .seen_schemas
+            .get(target_sid as usize)
+            .cloned()
+            .unwrap_or_else(|| self.schema.names.clone());
+        let columns = cols
+            .into_iter()
+            .map(|data| {
+                let mut null = Bitmap::all_set(row_count);
+                let mut missing = Bitmap::all_set(row_count);
+                for (i, v) in data.iter().enumerate() {
+                    match v {
+                        Value::Missing => missing.unset(i),
+                        Value::Null => null.unset(i),
+                        _ => {}
+                    }
+                }
+                TypedColumn::Mixed { data, null, missing }
+            })
+            .collect();
+        Ok(Some(ColumnBatch {
+            columns,
+            names,
+            selection: SelectionVector::All,
+            len: row_count,
+        }))
+    }
+}
+
+fn decode_spilled_distinct_row(reader: &mut SpillBlockReader) -> std::io::Result<(u64, u32, Vec<u8>, Vec<Value>)> {
+    let seq = u64::from_le_bytes(reader.fixed()?);
+    let sid = u32::from_le_bytes(reader.fixed()?);
+    let key = reader.bytes()?;
+    let col_count = reader.len()?;
+    let mut values = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        values.push(reader.value()?);
+    }
+    Ok((seq, sid, key, values))
+}
+
+fn dedup_spilled_partition(
+    key_seg: Option<SpillSegment>,
+    row_seg: SpillSegment,
+    seed: u64,
+    depth: usize,
+    runs: &mut SpilledRuns,
+    tracker: &MemoryTracker,
+) -> StreamResult<()> {
+    let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
+    let attempt: StreamResult<Option<Option<SpillSegment>>> = (|| {
+        let mut part_seen: HashMap<Vec<u8>, ()> = HashMap::new();
+        let mut part_mem = MemoryReservation::new(tracker.clone());
+
+        if let Some(ref kseg) = key_seg {
+            let mut reader = SpillBlockReader::open(kseg.clone());
+            while !reader.is_exhausted() {
+                let key = reader.bytes().map_err(spill_io_error)?;
+                let EntryRef::Vacant(entry) = part_seen.entry_ref(key.as_slice()) else {
+                    continue;
+                };
+                if part_mem.is_enabled() && part_mem.add(KEY_OVERHEAD.saturating_add(key.len())).is_err() {
+                    return Ok(None);
+                }
+                entry.insert(());
+            }
+        }
+
+        let mut row_reader = SpillBlockReader::open(row_seg.clone());
+        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut prev_seq: Option<u64> = None;
+        while !row_reader.is_exhausted() {
+            let (seq, sid, key, values) = decode_spilled_distinct_row(&mut row_reader).map_err(spill_io_error)?;
+            debug_assert!(prev_seq.is_none_or(|p| p < seq));
+            let EntryRef::Vacant(entry) = part_seen.entry_ref(key.as_slice()) else {
+                continue;
+            };
+            if part_mem.is_enabled() && part_mem.add(KEY_OVERHEAD.saturating_add(key.len())).is_err() {
+                return Ok(None);
+            }
+            entry.insert(());
+            prev_seq = Some(seq);
+            (seq, sid, values).encode(run_writer.buf());
+            run_writer.maybe_flush()?;
+        }
+        Ok(Some(run_writer.finish()?))
+    })();
+
+    match attempt? {
+        Some(maybe_run) => {
+            if let Some(run_seg) = maybe_run {
+                runs.push_segment(run_seg);
+            }
+            Ok(())
+        }
+        None => {
+            if depth >= MAX_SPILL_RECURSION_DEPTH {
+                return Err(StreamError::MemoryBudgetExceeded);
+            }
+            let next_seed = seed + 1;
+            let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
+            let mut sub_key_writers = Vec::with_capacity(sub_parts);
+            let mut sub_row_writers = Vec::with_capacity(sub_parts);
+            for _ in 0..sub_parts {
+                sub_key_writers.push(SpillBlockWriter::create(sub_flush)?);
+                sub_row_writers.push(SpillBlockWriter::create(sub_flush)?);
+            }
+
+            if let Some(kseg) = key_seg {
+                let mut reader = SpillBlockReader::open(kseg);
+                while !reader.is_exhausted() {
+                    let key = reader.bytes().map_err(spill_io_error)?;
+                    let p = (partition_hash(&key, next_seed) as usize) % sub_parts;
+                    put_bytes(sub_key_writers[p].buf(), &key);
+                    sub_key_writers[p].maybe_flush()?;
+                }
+            }
+            {
+                let mut reader = SpillBlockReader::open(row_seg);
+                while !reader.is_exhausted() {
+                    let (seq, sid, key, values) = decode_spilled_distinct_row(&mut reader).map_err(spill_io_error)?;
+                    let p = (partition_hash(&key, next_seed) as usize) % sub_parts;
+                    let buf = sub_row_writers[p].buf();
+                    buf.extend_from_slice(&seq.to_le_bytes());
+                    buf.extend_from_slice(&sid.to_le_bytes());
+                    put_bytes(buf, &key);
+                    put_len(buf, values.len());
+                    for value in &values {
+                        encode_value(value, buf);
+                    }
+                    sub_row_writers[p].maybe_flush()?;
+                }
+            }
+
+            let mut sub_key_segs = Vec::with_capacity(sub_parts);
+            for writer in sub_key_writers {
+                sub_key_segs.push(writer.finish()?);
+            }
+            let mut sub_row_segs = Vec::with_capacity(sub_parts);
+            for writer in sub_row_writers {
+                sub_row_segs.push(writer.finish()?);
+            }
+            for (sk, sr) in sub_key_segs.into_iter().zip(sub_row_segs) {
+                if let Some(sr) = sr {
+                    dedup_spilled_partition(sk, sr, next_seed, depth + 1, runs, tracker)?;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 impl BatchStream for BatchDistinctOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.spilled.is_some() {
+            return self.next_spilled_batch();
+        }
         while let Some(batch) = self.child.next_batch()? {
             let sid = self.schema_id(&batch.names);
-            let sid_bytes = sid.to_le_bytes();
             // Allocated at the batch's first new row; a batch of duplicates allocates nothing.
             let mut selected: Option<Bitmap> = None;
             for row in 0..batch.len {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
                 }
-                self.key.clear();
-                if sid != 0 {
-                    // Only tag secondary schemas so the common single-schema case keeps the
-                    // exact original key bytes and memory footprint.
-                    self.key.push(0xFF);
-                    self.key.extend_from_slice(&sid_bytes);
-                }
-                for column in &batch.columns {
-                    encode_column(column, row, &mut self.key);
-                }
+                Self::encode_row_key(&batch, sid, row, &mut self.key);
+                let hook_spill = self.spill_hook_rows.is_some_and(|limit| self.seen.len() >= limit);
+                let can_spill_now = self.can_spill() && !self.seen.is_empty();
                 let EntryRef::Vacant(entry) = self.seen.entry_ref(self.key.as_slice()) else {
                     continue;
                 };
-                if self.memory.is_enabled() {
-                    self.memory.add(KEY_OVERHEAD.saturating_add(self.key.len()))?;
+                let key_charge = KEY_OVERHEAD.saturating_add(self.key.len());
+                let need_spill = if hook_spill {
+                    true
+                } else if self.memory.is_enabled() {
+                    match self.memory.add(key_charge) {
+                        Ok(()) => false,
+                        Err(StreamError::MemoryBudgetExceeded) if can_spill_now => true,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    false
+                };
+                if need_spill {
+                    self.transition_to_spill(Some((&batch, sid, row)))?;
+                    if let Some(selected) = selected {
+                        return Ok(Some(ColumnBatch {
+                            columns: batch.columns,
+                            names: batch.names,
+                            selection: SelectionVector::Bitmap(selected),
+                            len: batch.len,
+                        }));
+                    }
+                    return self.next_spilled_batch();
                 }
                 entry.insert(());
                 selected.get_or_insert_with(|| Bitmap::all_unset(batch.len)).set(row);
@@ -113,7 +469,14 @@ impl BatchStream for BatchDistinctOperator {
             if self.memory.is_enabled() {
                 // Keep emitted storage conservatively charged along with the
                 // keys, since ColumnBatch has no reservation of its own.
-                self.memory.add(estimate_batch(&result))?;
+                match self.memory.add(estimate_batch(&result)) {
+                    Ok(()) => {}
+                    Err(StreamError::MemoryBudgetExceeded) if self.can_spill() && !self.seen.is_empty() => {
+                        self.transition_to_spill(None)?;
+                        return Ok(Some(result));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             return Ok(Some(result));
         }
@@ -758,5 +1121,66 @@ mod tests {
         }));
 
         assert!(op.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn distinct_spills_under_tight_budget_and_keeps_exact_first_occurrence_order() {
+        use crate::execution::memory::MemoryTracker;
+        // ~4,000 unique strings (~400 KiB+ of keys) with interspersed duplicates, under a 192 KiB budget.
+        let mut values = Vec::new();
+        for i in 0..4000usize {
+            values.push(Value::String(
+                format!("row-key-{i:06}-payload-padding-0123456789abcdef").into(),
+            ));
+            if i % 3 == 0 {
+                let dup = i / 2;
+                values.push(Value::String(
+                    format!("row-key-{dup:06}-payload-padding-0123456789abcdef").into(),
+                ));
+            }
+        }
+        let make_batches = || -> Vec<ColumnBatch> {
+            values
+                .chunks(256)
+                .map(|chunk| ColumnBatch {
+                    columns: vec![TypedColumn::Mixed {
+                        data: chunk.to_vec(),
+                        null: Bitmap::all_set(chunk.len()),
+                        missing: Bitmap::all_set(chunk.len()),
+                    }],
+                    names: vec!["x".into()],
+                    selection: SelectionVector::All,
+                    len: chunk.len(),
+                })
+                .collect()
+        };
+
+        let expected = distinct_rows(make_batches());
+        assert_eq!(expected.len(), 4000);
+
+        let tracker = MemoryTracker::new(Some(192 * 1024));
+        let schema = BatchSchema {
+            names: vec!["x".into()],
+            types: vec![ColumnType::Mixed],
+        };
+        let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
+            batches: make_batches(),
+            idx: 0,
+            schema,
+        }))
+        .with_memory_tracker(tracker.clone());
+
+        let mut actual = Vec::new();
+        while let Some(b) = op.next_batch().unwrap() {
+            for r in 0..b.len {
+                if b.selection.is_active(r, b.len) {
+                    actual.push(vec![BatchToRowAdapter::extract_value(&b.columns[0], r)]);
+                }
+            }
+        }
+        assert!(op.spilled.is_some(), "expected DISTINCT to spill under 192 KiB budget");
+        assert_eq!(actual, expected);
+        drop(op);
+        assert_eq!(tracker.used(), 0);
     }
 }

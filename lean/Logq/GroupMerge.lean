@@ -1307,7 +1307,7 @@ private theorem filter_not_append_filter_perm {α : Type} (p : α → Bool) :
 
 /-- Partitioning a list into `n` hash buckets (`0..n-1`) by any `f` bounded by `n` yields a
 permutation of the original list. -/
-private theorem range_filter_flatten_perm {α : Type} (f : α → Nat) :
+theorem range_filter_flatten_perm {α : Type} (f : α → Nat) :
     ∀ (n : Nat) (l : List α), (∀ x ∈ l, f x < n) →
       ((List.range n).map fun p => l.filter fun x => f x == p).flatten.Perm l
   | 0, [], _ => by simp
@@ -1429,5 +1429,318 @@ theorem topN_mergePartition_groupAcc {σ γ : Type} (ops : SumOps σ) (hl : ops.
           Sort.topNLazy (fun x y => cmp x.1 y.1) k (b.map fun e => (emit e.1, e.2))).flatten).map Prod.fst)
     rw [hpruned_eq]
     exact (Sort.topN_partition_prune hcmp k xs ebuckets hperm hmono).symm
+
+/-- In a list whose second coordinates strictly increase, the second coordinate uniquely
+determines the element. -/
+theorem pairwise_snd_lt_inj {α : Type} :
+    ∀ {l : List (α × Nat)}, l.Pairwise (fun a b => a.2 < b.2) →
+      ∀ a ∈ l, ∀ b ∈ l, a.2 = b.2 → a = b
+  | [], _, _, ha, _, _, _ => nomatch ha
+  | x :: xs, hp, a, ha, b, hb, heq => by
+    obtain ⟨hhead, htail⟩ := List.pairwise_cons.mp hp
+    rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+    · rfl
+    · exact absurd heq (Nat.ne_of_lt (hhead b hb'))
+    · exact absurd heq.symm (Nat.ne_of_lt (hhead a ha'))
+    · exact pairwise_snd_lt_inj htail a ha' b hb' heq
+
+/-- Sorting any permutation of a list whose sequence numbers strictly increase by `compare`
+on the sequence number recovers the exact original list. -/
+theorem sortBySeq_eq_of_perm_strict {α : Type} {l m : List (α × Nat)}
+    (hp : m.Perm l) (hstrict : l.Pairwise (fun a b => a.2 < b.2)) :
+    Sort.stableSort (fun a b => compare a.2 b.2) m = l := by
+  have hcmp : Sort.Lawful (fun a b : α × Nat => compare a.2 b.2) := Sort.Lawful.nat.comap Prod.snd
+  have hperm : (Sort.stableSort (fun a b => compare a.2 b.2) m).Perm l :=
+    (Sort.stableSort_perm _ m).trans hp
+  have hsorted₁ := Sort.stableSort_sorted hcmp m
+  have hsorted₂ : l.Pairwise (fun a b => compare a.2 b.2 ≠ .gt) :=
+    hstrict.imp fun {a b} hlt => by rw [Nat.compare_ne_gt]; omega
+  refine Sort.eq_of_perm_of_sorted hcmp ?_ hperm hsorted₁ hsorted₂
+  intro a ha b hb hcmpEq
+  have ha' : a ∈ l := hperm.mem_iff.mp ha
+  have heq : a.2 = b.2 := Nat.compare_eq_eq.mp hcmpEq
+  exact pairwise_snd_lt_inj hstrict a ha' b hb heq
+
+namespace Group
+
+/-- Global 0-based index of the first input row whose group key equals `k`. -/
+def firstSeqIn (rows : List (List Value × List Value)) (k : List GKey) : Nat :=
+  rows.findIdx (fun r => r.1.map gkey == k)
+
+private theorem firstSeqIn_append_of_mem (pre suf : List (List Value × List Value))
+    (k : List GKey) (h : ∃ r ∈ pre, r.1.map gkey = k) :
+    firstSeqIn (pre ++ suf) k = firstSeqIn pre k := by
+  induction pre with
+  | nil => obtain ⟨_, hmem, _⟩ := h; cases hmem
+  | cons r rs ih =>
+    simp only [firstSeqIn, List.cons_append, List.findIdx_cons]
+    cases heq : (r.1.map gkey == k) with
+    | true => rfl
+    | false =>
+      have hne : r.1.map gkey ≠ k := by simpa using heq
+      obtain ⟨r', hr', hk⟩ := h
+      rcases List.mem_cons.mp hr' with rfl | hr''
+      · exact absurd hk hne
+      · simp only [firstSeqIn] at ih
+        rw [ih ⟨r', hr'', hk⟩]
+
+private theorem firstSeqIn_lt_length (pre : List (List Value × List Value)) (k : List GKey)
+    (h : ∃ r ∈ pre, r.1.map gkey = k) : firstSeqIn pre k < pre.length := by
+  obtain ⟨r, hr, hk⟩ := h
+  exact List.findIdx_lt_length_of_exists ⟨r, hr, by simp [hk]⟩
+
+private theorem firstSeqIn_append_singleton_new (pre : List (List Value × List Value))
+    (r : List Value × List Value) (hnone : ∀ x ∈ pre, x.1.map gkey ≠ r.1.map gkey) :
+    firstSeqIn (pre ++ [r]) (r.1.map gkey) = pre.length := by
+  induction pre with
+  | nil => simp [firstSeqIn]
+  | cons x xs ih =>
+    have hne : (x.1.map gkey == r.1.map gkey) = false := by
+      simp [hnone x List.mem_cons_self]
+    simp only [firstSeqIn, List.cons_append, List.findIdx_cons, hne, Bool.false_eq_true,
+      ↓reduceIte, List.length_cons]
+    simp only [firstSeqIn] at ih
+    rw [ih (fun y hy => hnone y (List.mem_cons_of_mem _ hy))]
+
+/-- Every group produced by `groupAcc` appears in the input at its `firstSeqIn`, and those
+first-occurrence indices strictly increase in group-output order. -/
+theorem firstSeqIn_inv {σ : Type} (ops : SumOps σ) (kinds : List AggKind) :
+    ∀ (pre suf : List (List Value × List Value)) (gs gs' : List (Group σ)),
+      Distinct gs →
+      (∀ k, (∃ g ∈ gs, g.key = k) ↔ (∃ r ∈ pre, r.1.map gkey = k)) →
+      (gs.map fun g => (g, firstSeqIn pre g.key)).Pairwise (fun a b => a.2 < b.2) →
+      suf.foldlM (insertRow ops kinds) gs = .ok gs' →
+      (gs'.map fun g => (g, firstSeqIn (pre ++ suf) g.key)).Pairwise (fun a b => a.2 < b.2)
+  | pre, [], gs, gs', _, _, hpw, hok => by
+    simp only [List.foldlM_nil] at hok
+    have : gs = gs' := by simpa [pure, Except.pure] using hok
+    subst this
+    simpa using hpw
+  | pre, r :: suf, gs, gs', hdist, hkeys, hpw, hok => by
+    simp only [List.foldlM_cons] at hok
+    cases hstep : insertRow ops kinds gs r with
+    | error e => rw [hstep] at hok; cases hok
+    | ok gs1 =>
+      rw [hstep] at hok
+      have hok' : suf.foldlM (insertRow ops kinds) gs1 = .ok gs' := by
+        simpa [bind, Except.bind] using hok
+      have hpre_eq : pre ++ r :: suf = (pre ++ [r]) ++ suf := by simp [List.append_assoc]
+      rw [hpre_eq]
+      rcases hl : lookup (r.1.map gkey) gs with _ | g0
+      · -- New group appended at the end; its firstSeqIn is `pre.length`.
+        rw [insertRow_of_lookup_none ops kinds gs r hl] at hstep
+        cases hinit : stepAll ops (kinds.map (Acc.init ops)) r.2 with
+        | error e => rw [hinit] at hstep; cases hstep
+        | ok accs =>
+          rw [hinit] at hstep
+          have hgs1 : gs1 = gs ++ [⟨r.1.map gkey, r.1, accs⟩] := by
+            simpa [Except.map] using hstep.symm
+          subst hgs1
+          have hdist1 : Distinct (gs ++ [⟨r.1.map gkey, r.1, accs⟩]) :=
+            distinct_append_singleton hdist hl
+          have hnone_pre : ∀ x ∈ pre, x.1.map gkey ≠ r.1.map gkey := by
+            intro x hx hxe
+            have : ∃ g ∈ gs, g.key = r.1.map gkey := (hkeys _).mpr ⟨x, hx, hxe⟩
+            obtain ⟨g, hg, hgk⟩ := this
+            exact lookup_eq_none_iff.mp hl g hg hgk
+          have hkeys1 : ∀ k, (∃ g ∈ gs ++ [⟨r.1.map gkey, r.1, accs⟩], g.key = k) ↔
+              (∃ x ∈ pre ++ [r], x.1.map gkey = k) := by
+            intro k
+            constructor
+            · rintro ⟨g, hg, rfl⟩
+              rcases List.mem_append.mp hg with hg | hg
+              · obtain ⟨x, hx, hxk⟩ := (hkeys g.key).mp ⟨g, hg, rfl⟩
+                exact ⟨x, List.mem_append_left _ hx, hxk⟩
+              · simp at hg; subst hg
+                exact ⟨r, List.mem_append_right _ List.mem_cons_self, rfl⟩
+            · rintro ⟨x, hx, hxk⟩
+              rcases List.mem_append.mp hx with hx | hx
+              · obtain ⟨g, hg, hgk⟩ := (hkeys _).mpr ⟨x, hx, hxk⟩
+                exact ⟨g, List.mem_append_left _ hg, hgk⟩
+              · simp only [List.mem_singleton] at hx
+                rw [hx] at hxk
+                exact ⟨⟨r.1.map gkey, r.1, accs⟩, List.mem_append_right _ List.mem_cons_self, hxk⟩
+          have hpw_pre : (gs.map fun g => (g, firstSeqIn (pre ++ [r]) g.key)).Pairwise
+              (fun a b => a.2 < b.2) := by
+            have heq : gs.map (fun g => (g, firstSeqIn (pre ++ [r]) g.key)) =
+                gs.map (fun g => (g, firstSeqIn pre g.key)) := by
+              apply List.map_congr_left
+              intro g hg
+              have hmem := (hkeys g.key).mp ⟨g, hg, rfl⟩
+              rw [firstSeqIn_append_of_mem pre [r] g.key hmem]
+            rw [heq]; exact hpw
+          have hpw1 : ((gs ++ [Group.mk (r.1.map gkey) r.1 accs]).map
+              fun g => (g, firstSeqIn (pre ++ [r]) g.key)).Pairwise (fun a b => a.2 < b.2) := by
+            rw [List.map_append, List.map_singleton, List.pairwise_append]
+            refine ⟨hpw_pre, List.pairwise_singleton _ _, ?_⟩
+            intro a ha b hb
+            simp only [List.mem_singleton] at hb; subst hb
+            obtain ⟨g, hg, rfl⟩ := List.mem_map.mp ha
+            have hmem := (hkeys g.key).mp ⟨g, hg, rfl⟩
+            rw [firstSeqIn_append_of_mem pre [r] g.key hmem,
+              firstSeqIn_append_singleton_new pre r hnone_pre]
+            exact firstSeqIn_lt_length pre g.key hmem
+          exact firstSeqIn_inv ops kinds (pre ++ [r]) suf _ gs' hdist1 hkeys1 hpw1 hok'
+      · -- Existing group updated in place; keys and their positions are unchanged.
+        rw [insertRow_of_lookup_some ops kinds gs r hdist hl] at hstep
+        cases hst : stepAll ops g0.accs r.2 with
+        | error e => rw [hst] at hstep; cases hstep
+        | ok accs' =>
+          rw [hst] at hstep
+          have hgs1 : gs1 = gs.map (setAccs (r.1.map gkey) accs') := by
+            simpa [Except.map] using hstep.symm
+          subst hgs1
+          have hdist1 : Distinct (gs.map (setAccs (r.1.map gkey) accs')) :=
+            List.pairwise_map.mpr (hdist.imp fun {a b} h => by
+              simpa [setAccs_key] using h)
+          have hkeys_same : ∀ k, (∃ g ∈ gs.map (setAccs (r.1.map gkey) accs'), g.key = k) ↔
+              (∃ g ∈ gs, g.key = k) := by
+            intro k
+            constructor
+            · rintro ⟨g, hg, rfl⟩
+              obtain ⟨g', hg', rfl⟩ := List.mem_map.mp hg
+              exact ⟨g', hg', (setAccs_key _ _ _).symm⟩
+            · rintro ⟨g, hg, rfl⟩
+              exact ⟨setAccs (r.1.map gkey) accs' g, List.mem_map_of_mem hg, setAccs_key _ _ _⟩
+          have hkeys1 : ∀ k, (∃ g ∈ gs.map (setAccs (r.1.map gkey) accs'), g.key = k) ↔
+              (∃ x ∈ pre ++ [r], x.1.map gkey = k) := by
+            intro k
+            rw [hkeys_same, hkeys]
+            constructor
+            · rintro ⟨x, hx, hxk⟩; exact ⟨x, List.mem_append_left _ hx, hxk⟩
+            · rintro ⟨x, hx, hxk⟩
+              rcases List.mem_append.mp hx with hx | hx
+              · exact ⟨x, hx, hxk⟩
+              · simp at hx; subst hx
+                exact (hkeys _).mp ⟨g0, (lookup_eq_some hl).1, (lookup_eq_some hl).2.trans hxk⟩
+          have hpw1 : ((gs.map (setAccs (r.1.map gkey) accs')).map
+              fun g => (g, firstSeqIn (pre ++ [r]) g.key)).Pairwise (fun a b => a.2 < b.2) := by
+            have hpw_raw : gs.Pairwise (fun a b => firstSeqIn pre a.key < firstSeqIn pre b.key) := by
+              simpa [List.pairwise_map] using hpw
+            rw [List.map_map, List.pairwise_map]
+            refine List.Pairwise.imp_of_mem ?_ hpw_raw
+            intro a b ha hb hlt
+            simp only [Function.comp_def, setAccs_key]
+            rw [firstSeqIn_append_of_mem pre [r] a.key ((hkeys a.key).mp ⟨a, ha, rfl⟩),
+              firstSeqIn_append_of_mem pre [r] b.key ((hkeys b.key).mp ⟨b, hb, rfl⟩)]
+            exact hlt
+          exact firstSeqIn_inv ops kinds (pre ++ [r]) suf _ gs' hdist1 hkeys1 hpw1 hok'
+
+theorem firstSeqIn_strict_of_groupAcc {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (rows : List (List Value × List Value)) (gs : List (Group σ))
+    (h : groupAcc ops kinds rows = .ok gs) :
+    (gs.map fun g => (g, firstSeqIn rows g.key)).Pairwise (fun a b => a.2 < b.2) :=
+  firstSeqIn_inv ops kinds [] rows [] gs distinct_nil (by simp) List.Pairwise.nil h
+
+/-- **Recursive repartitioning of a hot partition.** Re-hashing a single spilled partition `p`
+with a fresh salted hash function `part₂` into `numSub` sub-partitions and merging each
+sub-partition produces a permutation of `partMerge ops part₁ states p` (the exact same merged
+groups with identical representatives and accumulators). -/
+theorem partMerge_repartition {σ : Type} (ops : SumOps σ)
+    (part₁ part₂ : List GKey → Nat) (numSub : Nat)
+    (hpart₂ : ∀ k, part₂ k < numSub)
+    (states : List (List (Group σ))) (hs : ∀ s ∈ states, Distinct s) (p : Nat) :
+    ((List.range numSub).map fun q =>
+      partMerge ops part₂ (states.map fun s => s.filter fun g => part₁ g.key == p) q).flatten.Perm
+      (partMerge ops part₁ states p) := by
+  have hs_sub : ∀ s ∈ states.map (fun s => s.filter fun g => part₁ g.key == p), Distinct s := by
+    intro s hs'
+    obtain ⟨s0, hs0, rfl⟩ := List.mem_map.mp hs'
+    exact distinct_filter _ (hs s0 hs0)
+  have hfold_sub :
+      (states.map fun s => s.filter fun g => part₁ g.key == p).foldl (mergeGroups ops) [] =
+        partMerge ops part₁ states p := by
+    rw [List.foldl_map]
+    rfl
+  have hmap : ((List.range numSub).map fun q =>
+      partMerge ops part₂ (states.map fun s => s.filter fun g => part₁ g.key == p) q) =
+      ((List.range numSub).map fun q =>
+        (partMerge ops part₁ states p).filter fun g => part₂ g.key == q) := by
+    apply List.map_congr_left
+    intro q _
+    rw [partMerge_eq ops part₂ _ hs_sub q, hfold_sub]
+  rw [hmap]
+  exact range_filter_flatten_perm (fun g => part₂ g.key) numSub
+    (partMerge ops part₁ states p) (fun g _ => hpart₂ g.key)
+
+end Group
+
+private theorem mem_mapM_except_ok {ε α β : Type} {f : α → Except ε β} :
+    ∀ {xs : List α} {ys : List β}, xs.mapM f = .ok ys → ∀ y ∈ ys, ∃ x ∈ xs, f x = .ok y
+  | [], ys, h, y, hy => by
+    have : ys = [] := by simpa [List.mapM_nil, pure, Except.pure] using h.symm
+    subst this; cases hy
+  | x :: xs, ys, h, y, hy => by
+    simp only [List.mapM_cons] at h
+    cases hx : f x with
+    | error e => rw [hx] at h; simp [bind, Except.bind] at h
+    | ok y0 =>
+      rw [hx] at h
+      cases hxs : xs.mapM f with
+      | error e => rw [hxs] at h; simp [bind, Except.bind] at h
+      | ok ys0 =>
+        rw [hxs] at h
+        have hys : ys = y0 :: ys0 := by simpa [bind, Except.bind, pure, Except.pure] using h.symm
+        subst hys
+        rcases List.mem_cons.mp hy with rfl | hy'
+        · exact ⟨x, List.mem_cons_self, hx⟩
+        · obtain ⟨x', hx', hfx'⟩ := mem_mapM_except_ok hxs y hy'
+          exact ⟨x', List.mem_cons_of_mem _ hx', hfx'⟩
+
+open Group in
+/-- **Partitioned hash spill for `GROUP BY` equals sequential `GROUP BY`.**
+Pre-aggregating memory-bounded chunks into partial states, partitioning spilled partial states
+into `numParts` buckets via `part`, merging each partition independently in flush order
+(`partMerge`), tagging each merged group with its first-seen ordinal (`firstSeqIn`), and
+sorting all partition outputs by that ordinal yields the exact sequential `Group.groupAcc`
+result — same groups, same representatives, same accumulators, and exact first-occurrence order.
+Combined with `Sort.externalSort_eq_stableSort` and `Group.partMerge_repartition`, this covers
+multi-pass external merge and arbitrary recursive repartitioning of skewed partitions. -/
+theorem spillGroupBy_eq_groupAcc {σ : Type} (ops : SumOps σ) (hl : ops.Lawful)
+    (kinds : List AggKind) (numParts : Nat) (part : List GKey → Nat)
+    (hpart : ∀ k, part k < numParts)
+    (chunks : List (List (List Value × List Value)))
+    (hargs : ∀ c ∈ chunks, ∀ r ∈ c, r.2.length = kinds.length) :
+    Group.groupAcc ops kinds chunks.flatten =
+      (chunks.mapM (Group.groupAcc ops kinds)).map fun states =>
+        let mergedParts := ((List.range numParts).map fun p =>
+          (Group.partMerge ops part states p).map fun g =>
+            (g, Group.firstSeqIn chunks.flatten g.key)).flatten
+        (Sort.stableSort (fun a b => compare a.2 b.2) mergedParts).map Prod.fst := by
+  have hchunks := groupAcc_chunks ops hl kinds chunks hargs
+  rcases hm : chunks.mapM (Group.groupAcc ops kinds) with e | states
+  · rw [hchunks, hm]; rfl
+  · have hfull : Group.groupAcc ops kinds chunks.flatten = .ok (states.foldl (mergeGroups ops) []) := by
+      rw [hchunks, hm]; rfl
+    rw [hfull]
+    simp only [Except.map, Except.ok.injEq]
+    have hsd : ∀ s ∈ states, Distinct s := by
+      intro s hs
+      obtain ⟨c, _, hc⟩ := mem_mapM_except_ok hm s hs
+      exact groupAcc_distinct ops kinds c s hc
+    let full := states.foldl (mergeGroups ops) []
+    let tagged := full.map fun g => (g, firstSeqIn chunks.flatten g.key)
+    have hparts_eq :
+        ((List.range numParts).map fun p =>
+          (partMerge ops part states p).map fun g => (g, firstSeqIn chunks.flatten g.key)).flatten =
+        ((List.range numParts).map fun p =>
+          full.filter fun g => part g.key == p).flatten.map
+          (fun g => (g, firstSeqIn chunks.flatten g.key)) := by
+      rw [List.map_flatten, List.map_map]
+      congr 1
+      apply List.map_congr_left
+      intro p _
+      simp only [Function.comp_def, partMerge_eq ops part states hsd p, full]
+    have hperm :
+        (((List.range numParts).map fun p =>
+          (partMerge ops part states p).map fun g => (g, firstSeqIn chunks.flatten g.key)).flatten).Perm
+          tagged := by
+      rw [hparts_eq]
+      exact (range_filter_flatten_perm (fun g => part g.key) numParts full
+        (fun g _ => hpart g.key)).map _
+    have hstrict : tagged.Pairwise (fun a b => a.2 < b.2) :=
+      firstSeqIn_strict_of_groupAcc ops kinds chunks.flatten full hfull
+    rw [sortBySeq_eq_of_perm_strict hperm hstrict]
+    simp [tagged, full, List.map_map, Function.comp_def]
 
 end Logq

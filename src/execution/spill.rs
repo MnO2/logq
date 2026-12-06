@@ -26,6 +26,44 @@ const FLAG_COMPRESSED: u32 = 1 << 31;
 const STORED_LEN_MASK: u32 = !FLAG_COMPRESSED;
 /// Hard ceiling on a single decompressed frame so a corrupt spill file cannot OOM.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Minimum `--max-memory` budget required to activate external hash-partitioned spill
+/// (`GROUP BY`, `DISTINCT`, `HashJoin`, `INTERSECT`/`EXCEPT`). Smaller budgets fail
+/// cleanly with `MemoryBudgetExceeded` instead of thrashing tiny buffers.
+pub(crate) const MIN_HASH_SPILL_BUDGET: usize = 128 * 1024;
+/// Maximum recursive repartitioning depth for skewed hash-spill partitions.
+pub(crate) const MAX_SPILL_RECURSION_DEPTH: usize = 4;
+
+/// Choose `(num_partitions, flush_bytes_per_partition)` so total write-buffer memory across
+/// all partition writers stays comfortably within a fraction of `budget`.
+pub(crate) fn choose_hash_partitions(budget: Option<usize>) -> (usize, usize) {
+    match budget {
+        None => (8, 16 * 1024),
+        Some(b) if b < 512 * 1024 => (4, 8 * 1024),
+        Some(b) if b < 2 * 1024 * 1024 => (8, 16 * 1024),
+        Some(b) if b < 16 * 1024 * 1024 => (16, 32 * 1024),
+        Some(_) => (32, 64 * 1024),
+    }
+}
+
+/// Target maximum estimated bytes for one spilled output batch so downstream operators
+/// (like `BatchOrderByOperator::new_top_n`) that reserve each incoming batch stay comfortably
+/// inside `--max-memory`.
+pub(crate) fn spill_output_batch_bytes(budget: Option<usize>) -> usize {
+    match budget {
+        None => 2 * 1024 * 1024,
+        Some(b) => (b / 8).clamp(8 * 1024, 2 * 1024 * 1024),
+    }
+}
+
+/// Optional test hook (`LOGQ_SPILL_*_ROWS=n`) forcing hash-partitioned spill after `n` items
+/// even without a tight `--max-memory` budget, so small tests and differential fuzzing
+/// exercise the full spill + partition-merge + order-restoration pipeline.
+pub(crate) fn spill_row_threshold(env_var: &str) -> Option<usize> {
+    std::env::var(env_var)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
 
 // Lossless Value encoding tags (shared with sort_spill, groupby spill, join spill).
 const TAG_MISSING: u8 = 0;
@@ -416,7 +454,6 @@ impl SpillFile {
 }
 
 /// Buffered writer that compresses accumulated raw bytes into LZ4 frames inside a [`SpillFile`].
-#[allow(dead_code)]
 pub(crate) struct SpillBlockWriter {
     file: SpillFile,
     raw_buf: Vec<u8>,
@@ -424,7 +461,6 @@ pub(crate) struct SpillBlockWriter {
     flush_bytes: usize,
 }
 
-#[allow(dead_code)]
 impl SpillBlockWriter {
     pub(crate) fn create(flush_bytes: usize) -> StreamResult<Self> {
         Ok(Self {
@@ -1105,7 +1141,6 @@ pub(crate) fn decode_batch(reader: &mut SpillBlockReader, names: Vec<String>) ->
 /// Compute a deterministic 64-bit hash of `key_bytes` salted by `seed` for recursive hash
 /// partitioning (identical key bytes always map to the same partition at any recursion depth).
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn partition_hash(key_bytes: &[u8], seed: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325_u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64);
     for &b in key_bytes {

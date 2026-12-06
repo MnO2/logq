@@ -73,8 +73,9 @@ assert_standard_axioms intOps_lawful SumState.combine_empty SumState.combine_add
 assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons groupAcc_append_chunks
   groupAcc_distinct Group.mergeGroups_nil_left
 
--- Parallel DISTINCT: grouping without aggregates, merged in task order, is DISTINCT.
-assert_standard_axioms dedup_eq_groupAcc dedup_chunks
+-- Parallel DISTINCT and partitioned hash-spill DISTINCT.
+assert_standard_axioms dedup_eq_groupAcc dedup_chunks dedupAfterKeys_filter_comm
+  spillDistinct_eq_dedup
 
 -- Hash join, morsel-parallel probing, and optimizer filter pushdown.
 assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
@@ -99,10 +100,11 @@ assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count
   SetOp.except_distinct_spec
 
--- Partitioned parallel merging and fused per-segment / per-partition lazy top-N pruning.
+-- Partitioned parallel merging, fused per-segment / per-partition lazy top-N pruning, and partitioned hash-spill GROUP BY.
 assert_standard_axioms groupAcc_chunks_partitioned Group.restore_partMerge Group.partMerge_eq
   Group.filter_mergeSpec Group.restore_foldl Group.restoreSegments_flatten topN_partitioned_groupAcc
-  topN_mergePartition_groupAcc
+  topN_mergePartition_groupAcc sortBySeq_eq_of_perm_strict Group.firstSeqIn_strict_of_groupAcc
+  Group.partMerge_repartition spillGroupBy_eq_groupAcc
 
 -- The interpreter's float order is OrderedFloat<f64> and Int64/Float64 prefix-sort is sound.
 assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f64Mag_eq

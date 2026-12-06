@@ -411,3 +411,42 @@ fn fixed_format_distinct_keeps_typed_values_and_order_at_every_thread_count() {
         }
     }
 }
+
+#[test]
+fn high_cardinality_distinct_and_groupby_spill_under_tight_max_memory_at_every_thread_count() {
+    // ~4,500 distinct string keys (~500 KiB+ in RAM) across multiple shards and a plain file.
+    let mut lines: Vec<String> = Vec::with_capacity(7000);
+    for i in 0..7000usize {
+        let k = (i * 37) % 4500;
+        let v = (i % 19) as i64 - 5;
+        let tag = ["alpha", "beta", "gamma"][i % 3];
+        lines.push(format!(
+            "{{\"k\":\"high-card-key-{k:05}-padding-0123456789abcdef\",\"v\":{v},\"tag\":\"{tag}\"}}\n"
+        ));
+    }
+    let layouts = layouts(&lines, 4);
+    let plain = layouts.plain.display().to_string();
+
+    let queries = [
+        "select distinct k, tag from it",
+        "select k, count(*) as c, sum(v) as s, min(v) as mn, max(v) as mx, count(distinct v) as cd from it group by k",
+        "select k, count(*) as c from it group by k order by c desc, k asc limit 15",
+    ];
+    for sql in queries {
+        let unbudgeted = rows(&logq("jsonl", Some(&plain), None, sql, &["--threads", "1"]), sql);
+        assert!(!unbudgeted.is_empty());
+        for (name, table) in [("plain", plain.as_str()), ("shards", layouts.shards.as_str())] {
+            for threads in ["1", "4"] {
+                let context = format!("{sql} ({name}, {threads} threads, --max-memory 256KiB)");
+                let output = logq(
+                    "jsonl",
+                    Some(table),
+                    None,
+                    sql,
+                    &["--threads", threads, "--max-memory", "256KiB"],
+                );
+                assert_eq!(rows(&output, &context), unbudgeted, "{context}");
+            }
+        }
+    }
+}

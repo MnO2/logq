@@ -161,6 +161,15 @@ impl SpilledRuns {
         self.runs.len()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Appends a pre-built sorted [`SpillSegment`] as one run without copying.
+    pub(crate) fn push_segment(&mut self, seg: SpillSegment) {
+        self.runs.push(seg);
+    }
+
     /// Starts the next run; rows must be written in sorted order.
     pub(crate) fn begin_run(&mut self) -> RunWriter<'_> {
         let start = self.file.len();

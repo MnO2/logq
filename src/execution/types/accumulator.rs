@@ -77,6 +77,18 @@ impl ValueFamily {
     fn idx(self) -> usize {
         self as usize
     }
+
+    #[inline]
+    fn from_u8(tag: u8) -> std::io::Result<Self> {
+        match tag {
+            0 => Ok(Self::Number),
+            1 => Ok(Self::String),
+            2 => Ok(Self::Boolean),
+            3 => Ok(Self::DateTime),
+            4 => Ok(Self::Other),
+            _ => Err(crate::execution::spill::corrupt("ValueFamily tag")),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +277,51 @@ impl ExtremumState {
             }
         }
     }
+
+    pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
+        use crate::execution::spill::encode_value;
+        match self {
+            Self::Empty => out.push(0),
+            Self::Single(v) => {
+                out.push(1);
+                encode_value(v, out);
+            }
+            Self::Multi(multi) => {
+                out.push(2);
+                out.push(multi.first as u8);
+                for slot in &multi.slots {
+                    match slot {
+                        None => out.push(0),
+                        Some(v) => {
+                            out.push(1);
+                            encode_value(v, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_spill(reader: &mut crate::execution::spill::SpillBlockReader) -> std::io::Result<Self> {
+        use crate::execution::spill::corrupt;
+        match reader.byte()? {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::Single(reader.value()?)),
+            2 => {
+                let first = ValueFamily::from_u8(reader.byte()?)?;
+                let mut slots: [Option<Value>; 5] = std::array::from_fn(|_| None);
+                for slot in &mut slots {
+                    match reader.byte()? {
+                        0 => *slot = None,
+                        1 => *slot = Some(reader.value()?),
+                        _ => return Err(corrupt("ExtremumState slot tag")),
+                    }
+                }
+                Ok(Self::Multi(Box::new(FamilyExtremum { first, slots })))
+            }
+            _ => Err(corrupt("ExtremumState tag")),
+        }
+    }
 }
 
 /// Exact integer / IEEE 754 binary64 sum accumulator state, matching
@@ -376,6 +433,37 @@ impl SumState {
                 .map(|_| ())
                 .map_err(|_| AggregateError::NumericOverflow),
             Self::Empty | Self::Float(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Empty => out.push(0),
+            Self::IntOnly(lo, hi) => {
+                out.push(1);
+                out.extend_from_slice(&lo.to_le_bytes());
+                out.extend_from_slice(&hi.to_le_bytes());
+            }
+            Self::Float(f) => {
+                out.push(2);
+                out.extend_from_slice(&f.into_inner().to_bits().to_le_bytes());
+            }
+        }
+    }
+
+    pub(crate) fn decode_spill(reader: &mut crate::execution::spill::SpillBlockReader) -> std::io::Result<Self> {
+        use crate::execution::spill::corrupt;
+        match reader.byte()? {
+            0 => Ok(Self::Empty),
+            1 => {
+                let lo = u64::from_le_bytes(reader.fixed()?);
+                let hi = u64::from_le_bytes(reader.fixed()?);
+                Ok(Self::IntOnly(lo, hi))
+            }
+            2 => Ok(Self::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(
+                reader.fixed()?,
+            ))))),
+            _ => Err(corrupt("SumState tag")),
         }
     }
 }
@@ -672,6 +760,109 @@ impl DistinctKeySet {
         };
         size_of::<Self>() + table_bytes + self.extra_bytes
     }
+
+    pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
+        use crate::execution::spill::{put_bytes, put_len};
+        match &self.inner {
+            DistinctKeySetInner::Empty => out.push(0),
+            DistinctKeySetInner::Int(s) => {
+                out.push(1);
+                put_len(out, s.len());
+                for &i in s {
+                    out.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+            DistinctKeySetInner::Str(s) => {
+                out.push(2);
+                put_len(out, s.len());
+                for st in s {
+                    put_bytes(out, st.as_bytes());
+                }
+            }
+            DistinctKeySetInner::Generic(s) => {
+                out.push(3);
+                put_len(out, s.len());
+                for key in s {
+                    match key {
+                        DistinctKey::Int(i) => {
+                            out.push(0);
+                            out.extend_from_slice(&i.to_le_bytes());
+                        }
+                        DistinctKey::Float(bits) => {
+                            out.push(1);
+                            out.extend_from_slice(&bits.to_le_bytes());
+                        }
+                        DistinctKey::Bool(b) => {
+                            out.push(2);
+                            out.push(u8::from(*b));
+                        }
+                        DistinctKey::Str(st) => {
+                            out.push(3);
+                            put_bytes(out, st.as_bytes());
+                        }
+                        DistinctKey::Bytes(bytes) => {
+                            out.push(4);
+                            put_bytes(out, bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_spill(reader: &mut crate::execution::spill::SpillBlockReader) -> std::io::Result<Self> {
+        use crate::execution::spill::corrupt;
+        match reader.byte()? {
+            0 => Ok(Self::new()),
+            1 => {
+                let n = reader.len()?;
+                let mut set = hashbrown::HashSet::with_capacity(n);
+                for _ in 0..n {
+                    set.insert(i64::from_le_bytes(reader.fixed()?));
+                }
+                Ok(Self {
+                    inner: DistinctKeySetInner::Int(set),
+                    extra_bytes: 0,
+                })
+            }
+            2 => {
+                let n = reader.len()?;
+                let mut set = hashbrown::HashSet::with_capacity(n);
+                let mut extra_bytes: usize = 0;
+                for _ in 0..n {
+                    let s: Box<str> = reader.string()?.into_boxed_str();
+                    extra_bytes = extra_bytes.saturating_add(s.len());
+                    set.insert(s);
+                }
+                Ok(Self {
+                    inner: DistinctKeySetInner::Str(set),
+                    extra_bytes,
+                })
+            }
+            3 => {
+                let n = reader.len()?;
+                let mut set = hashbrown::HashSet::with_capacity(n);
+                let mut extra_bytes: usize = 0;
+                for _ in 0..n {
+                    let key = match reader.byte()? {
+                        0 => DistinctKey::Int(i64::from_le_bytes(reader.fixed()?)),
+                        1 => DistinctKey::Float(u64::from_le_bytes(reader.fixed()?)),
+                        2 => DistinctKey::Bool(reader.byte()? != 0),
+                        3 => DistinctKey::Str(reader.string()?.into_boxed_str()),
+                        4 => DistinctKey::Bytes(reader.bytes()?.into_boxed_slice()),
+                        _ => return Err(corrupt("DistinctKey tag")),
+                    };
+                    extra_bytes = extra_bytes.saturating_add(key.extra_bytes());
+                    set.insert(key);
+                }
+                Ok(Self {
+                    inner: DistinctKeySetInner::Generic(set),
+                    extra_bytes,
+                })
+            }
+            _ => Err(corrupt("DistinctKeySet tag")),
+        }
+    }
 }
 
 /// Canonical numeric deduplication key matching `Logq.gkey` (`Int` and integral `Float` share
@@ -784,9 +975,206 @@ impl DistinctNumState {
             + self.seen.capacity() * (size_of::<NumDistinctKey>() + 1)
             + self.values.capacity() * size_of::<DistinctNumVal>()
     }
+
+    pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
+        use crate::execution::spill::put_len;
+        put_len(out, self.values.len());
+        for &val in &self.values {
+            match val {
+                DistinctNumVal::Int(i) => {
+                    out.push(0);
+                    out.extend_from_slice(&i.to_le_bytes());
+                }
+                DistinctNumVal::Float(f) => {
+                    out.push(1);
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_spill(reader: &mut crate::execution::spill::SpillBlockReader) -> std::io::Result<Self> {
+        use crate::execution::spill::corrupt;
+        let n = reader.len()?;
+        let mut state = Self {
+            seen: hashbrown::HashSet::with_capacity(n),
+            values: Vec::with_capacity(n),
+        };
+        for _ in 0..n {
+            match reader.byte()? {
+                0 => state.insert_i64(i64::from_le_bytes(reader.fixed()?)),
+                1 => state.insert_f64(f64::from_bits(u64::from_le_bytes(reader.fixed()?))),
+                _ => return Err(corrupt("DistinctNumVal tag")),
+            }
+        }
+        Ok(state)
+    }
 }
 
 impl AccumulatorState {
+    /// Whether this accumulator kind supports lossless partitioned hash spill to disk.
+    pub(crate) fn supports_spill(kind: &AccumulatorKind) -> bool {
+        !matches!(
+            kind,
+            AccumulatorKind::ApproxCountDistinct | AccumulatorKind::ApproxPercentile { .. }
+        )
+    }
+
+    /// Losslessly serialize a partial accumulator state into a compressed spill partition.
+    pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
+        use crate::execution::spill::{encode_value, put_len};
+        match self {
+            AccumulatorState::Count(c) => {
+                out.push(0);
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            AccumulatorState::CountStar(c) => {
+                out.push(1);
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            AccumulatorState::Sum(s) => {
+                out.push(2);
+                s.encode_spill(out);
+            }
+            AccumulatorState::Avg { sum, count } => {
+                out.push(3);
+                out.extend_from_slice(&sum.into_inner().to_bits().to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+            }
+            AccumulatorState::Min(ext) => {
+                out.push(4);
+                ext.encode_spill(out);
+            }
+            AccumulatorState::Max(ext) => {
+                out.push(5);
+                ext.encode_spill(out);
+            }
+            AccumulatorState::First(v) => {
+                out.push(6);
+                match v {
+                    None => out.push(0),
+                    Some(val) => {
+                        out.push(1);
+                        encode_value(val, out);
+                    }
+                }
+            }
+            AccumulatorState::Last(v) => {
+                out.push(7);
+                match v {
+                    None => out.push(0),
+                    Some(val) => {
+                        out.push(1);
+                        encode_value(val, out);
+                    }
+                }
+            }
+            AccumulatorState::CountDistinct(set) => {
+                out.push(8);
+                set.encode_spill(out);
+            }
+            AccumulatorState::SumDistinct(state) => {
+                out.push(9);
+                state.encode_spill(out);
+            }
+            AccumulatorState::AvgDistinct(state) => {
+                out.push(10);
+                state.encode_spill(out);
+            }
+            AccumulatorState::GroupAs(vals) => {
+                out.push(11);
+                put_len(out, vals.len());
+                for v in vals {
+                    encode_value(v, out);
+                }
+            }
+            AccumulatorState::PercentileDisc(state) => {
+                out.push(12);
+                out.extend_from_slice(&state.percentile.into_inner().to_bits().to_le_bytes());
+                out.push(match state.ordering {
+                    Ordering::Asc => 0,
+                    Ordering::Desc => 1,
+                });
+                put_len(out, state.values.len());
+                for v in &state.values {
+                    encode_value(v, out);
+                }
+            }
+            AccumulatorState::ApproxCountDistinct(_) | AccumulatorState::ApproxPercentile(_) => {
+                unreachable!("caller checked AccumulatorState::supports_spill")
+            }
+        }
+    }
+
+    /// Decode a partial accumulator state written by [`Self::encode_spill`].
+    pub(crate) fn decode_spill(reader: &mut crate::execution::spill::SpillBlockReader) -> std::io::Result<Self> {
+        use crate::execution::spill::corrupt;
+        match reader.byte()? {
+            0 => Ok(AccumulatorState::Count(u64::from_le_bytes(reader.fixed()?))),
+            1 => Ok(AccumulatorState::CountStar(u64::from_le_bytes(reader.fixed()?))),
+            2 => Ok(AccumulatorState::Sum(SumState::decode_spill(reader)?)),
+            3 => {
+                let sum = OrderedFloat(f64::from_bits(u64::from_le_bytes(reader.fixed()?)));
+                let count = u64::from_le_bytes(reader.fixed()?);
+                Ok(AccumulatorState::Avg { sum, count })
+            }
+            4 => Ok(AccumulatorState::Min(ExtremumState::decode_spill(reader)?)),
+            5 => Ok(AccumulatorState::Max(ExtremumState::decode_spill(reader)?)),
+            6 => {
+                let v = match reader.byte()? {
+                    0 => None,
+                    1 => Some(reader.value()?),
+                    _ => return Err(corrupt("First Option tag")),
+                };
+                Ok(AccumulatorState::First(v))
+            }
+            7 => {
+                let v = match reader.byte()? {
+                    0 => None,
+                    1 => Some(reader.value()?),
+                    _ => return Err(corrupt("Last Option tag")),
+                };
+                Ok(AccumulatorState::Last(v))
+            }
+            8 => Ok(AccumulatorState::CountDistinct(Box::new(DistinctKeySet::decode_spill(
+                reader,
+            )?))),
+            9 => Ok(AccumulatorState::SumDistinct(Box::new(DistinctNumState::decode_spill(
+                reader,
+            )?))),
+            10 => Ok(AccumulatorState::AvgDistinct(Box::new(DistinctNumState::decode_spill(
+                reader,
+            )?))),
+            11 => {
+                let n = reader.len()?;
+                let mut vals = Vec::with_capacity(n);
+                for _ in 0..n {
+                    vals.push(reader.value()?);
+                }
+                Ok(AccumulatorState::GroupAs(vals))
+            }
+            12 => {
+                let percentile = OrderedFloat(f64::from_bits(u64::from_le_bytes(reader.fixed()?)));
+                let ordering = match reader.byte()? {
+                    0 => Ordering::Asc,
+                    1 => Ordering::Desc,
+                    _ => return Err(corrupt("PercentileDisc ordering")),
+                };
+                let n = reader.len()?;
+                let mut values = Vec::with_capacity(n);
+                for _ in 0..n {
+                    values.push(reader.value()?);
+                }
+                Ok(AccumulatorState::PercentileDisc(Box::new(PercentileDiscState {
+                    values,
+                    percentile,
+                    ordering,
+                })))
+            }
+            _ => Err(corrupt("AccumulatorState tag")),
+        }
+    }
+
     /// Create a fresh accumulator from its kind tag.
     pub(crate) fn new(kind: &AccumulatorKind) -> Self {
         match kind {

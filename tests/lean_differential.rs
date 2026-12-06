@@ -1194,22 +1194,45 @@ fn error_kind(stderr: &str) -> Option<&'static str> {
 
 /// Runs made on a `-spill` pipeline, to report and to notice if no query ever qualified.
 static SPILL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Runs made on a `-hspill` pipeline (forced partitioned hash spill for GROUP BY & DISTINCT).
+static HASH_SPILL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A pipeline named `<base>-spill` is `<base>` with the full sort forced through the external
 /// merge sort: `LOGQ_SORT_RUN_ROWS` cuts a sorted run every one to three rows and
 /// `LOGQ_SORT_FAN_IN=2` makes the merge take several passes (`kWayMerge_passes`).
+/// A pipeline named `<base>-hspill` forces partitioned hash spill on GROUP BY and DISTINCT
+/// (`LOGQ_SPILL_GROUP_ROWS=2`, `LOGQ_SPILL_DISTINCT_ROWS=2`, `LOGQ_SORT_FAN_IN=2`).
 fn spill_base<'a>(command: &mut Command, sql: &str, pipeline: &'a str) -> &'a str {
-    command.env_remove("LOGQ_SORT_RUN_ROWS").env_remove("LOGQ_SORT_FAN_IN");
-    match pipeline.strip_suffix("-spill") {
-        Some(base) => {
-            SPILL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            command
-                .env("LOGQ_SORT_RUN_ROWS", (1 + sql.len() % 3).to_string())
-                .env("LOGQ_SORT_FAN_IN", "2");
-            base
-        }
-        None => pipeline,
+    command
+        .env_remove("LOGQ_SORT_RUN_ROWS")
+        .env_remove("LOGQ_SORT_FAN_IN")
+        .env_remove("LOGQ_SPILL_GROUP_ROWS")
+        .env_remove("LOGQ_SPILL_DISTINCT_ROWS");
+    if let Some(base) = pipeline.strip_suffix("-spill") {
+        SPILL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        command
+            .env("LOGQ_SORT_RUN_ROWS", (1 + sql.len() % 3).to_string())
+            .env("LOGQ_SORT_FAN_IN", "2");
+        base
+    } else if let Some(base) = pipeline.strip_suffix("-hspill") {
+        HASH_SPILL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        command
+            .env("LOGQ_SPILL_GROUP_ROWS", "2")
+            .env("LOGQ_SPILL_DISTINCT_ROWS", "2")
+            .env("LOGQ_SORT_FAN_IN", "2");
+        base
+    } else {
+        pipeline
     }
+}
+
+/// Whether the query can be forced through exact partitioned hash spill (`DISTINCT`, or
+/// `GROUP BY` without non-associative float `SUM`/`AVG`).
+fn is_exact_hash_spill_query(sql: &str) -> bool {
+    if sql.starts_with("select distinct ") {
+        return true;
+    }
+    sql.contains(" group by ") && !sql.contains("sum(") && !sql.contains("avg(")
 }
 
 /// Whether the query sorts its whole output: an ORDER BY without LIMIT.
@@ -1369,6 +1392,9 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
         }
+        if is_exact_hash_spill_query(&q.sql) {
+            pipelines.extend(["batch-hspill", "parallel-hspill"]);
+        }
         // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
         if q.sql.contains(" inner join ") {
             pipelines.extend(["batch-left", "parallel-left"]);
@@ -1447,15 +1473,20 @@ fn logq_agrees_with_the_lean_model_on_every_pipeline() {
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
     let spill_runs = SPILL_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+    let hash_spill_runs = HASH_SPILL_RUNS.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
         "lean differential: {scenarios} tables, {} queries, 3 pipelines each (top-N: 5), \
-         {spill_runs} forced-spill runs of full sorts so far, {} divergences",
+         {spill_runs} forced-spill sort runs, {hash_spill_runs} forced-hspill group/distinct runs, {} divergences",
         scenarios * (12 + (DISTINCT_QUERIES + TOPN_QUERIES) as u64),
         failures.len()
     );
     assert!(
         scenarios < 48 || spill_runs > 0,
         "no generated query was a full sort: the forced-spill pipelines never ran"
+    );
+    assert!(
+        scenarios < 48 || hash_spill_runs > 0,
+        "no generated query qualified for forced hash spill"
     );
     assert!(
         failures.is_empty(),
@@ -2285,6 +2316,9 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         let mut pipelines = vec!["row", "batch", "parallel"];
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
+        }
+        if is_exact_hash_spill_query(&q.sql) {
+            pipelines.extend(["batch-hspill", "parallel-hspill"]);
         }
         // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
         if q.sql.contains(" inner join ") {
