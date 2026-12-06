@@ -153,21 +153,11 @@ fn outcome(output: &Output) -> Outcome {
 
 /// The row reader's outcome for `sql`, after checking that the batch pipeline writes the same
 /// bytes and reports the same error at one and four threads on every build side.
-///
-/// One difference predates the choice of a build side and is not this file's subject: the row
-/// reader's JSON writer has opened the array (`[`) before a join reads its build input, while
-/// the batch pipeline reads it before any output, so a failing build input leaves `[` on the
-/// row reader and nothing on the batch pipeline. The batch runs are compared with each other
-/// byte for byte, and with the row reader up to that opening bracket.
 fn same_everywhere(tables: &Tables, leftmost: &str, sql: &str, extra: &[&str]) -> Outcome {
     let expected = outcome(&tables.rows(sql, leftmost, extra));
     let reference = outcome(&tables.files(sql, 1, Build::Right, extra));
-    let mut comparable = expected.clone();
-    if !expected.success && expected.stdout == "[" && reference.stdout.is_empty() {
-        comparable.stdout.clear();
-    }
     assert_eq!(
-        reference, comparable,
+        reference, expected,
         "`{sql}` on the batch pipeline and on the row reader"
     );
     for threads in [1, 4] {

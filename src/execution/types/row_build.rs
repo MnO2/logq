@@ -79,6 +79,9 @@ impl Node {
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(child, memory)))
             }
             Node::Limit(count, source) => {
+                if *count == 0 {
+                    return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
+                }
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 Ok(Box::new(LimitStream::new(*count, child)))
             }
@@ -172,6 +175,11 @@ impl Node {
         required_roots: Option<&JsonProjection>,
     ) -> CreateStreamResult<ExecutionStream> {
         if let Node::Limit(count, source) = self {
+            if *count == 0 {
+                return Ok(ExecutionStream::Rows(Box::new(InMemoryStream::new(
+                    std::collections::VecDeque::new(),
+                ))));
+            }
             if source.prefix_requires_row_scan() {
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
@@ -287,14 +295,13 @@ impl Node {
                 Ok(Box::new(stream))
             }
             Node::Limit(row_count, source) => {
+                if *row_count == 0 {
+                    // No row is needed, so none is read, built or evaluated (`Logq.runQuery_limit_zero`).
+                    return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
+                }
                 if let Node::OrderBy(column_names, orderings, order_source) = source.as_ref() {
                     let mut record_stream =
                         order_source.get_with_context(variables, registry, threads, memory.clone(), required_roots)?;
-                    if *row_count == 0 {
-                        // No row is needed, so none is read or evaluated, as on every other
-                        // LIMIT 0 path (row LimitStream, batch limit operator).
-                        return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
-                    }
                     let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
                         *row_count as usize,
                         column_names.clone(),
@@ -327,6 +334,8 @@ impl Node {
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(record_stream, memory)))
             }
             Node::CrossJoin(left, right) => {
+                let mut left_aliases = Vec::new();
+                collect_table_aliases(left, &mut left_aliases);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -336,16 +345,21 @@ impl Node {
                 )?;
                 let right_node = *right.clone();
                 let right_variables = variables;
-                Ok(Box::new(CrossJoinStream::new_with_memory_tracker(
-                    left_stream,
-                    right_node,
-                    right_variables,
-                    registry,
-                    threads,
-                    memory,
-                )))
+                Ok(Box::new(
+                    CrossJoinStream::new_with_memory_tracker(
+                        left_stream,
+                        right_node,
+                        right_variables,
+                        registry,
+                        threads,
+                        memory,
+                    )
+                    .with_left_aliases(left_aliases),
+                ))
             }
             Node::LeftJoin(left, right, condition) => {
+                let mut left_aliases = Vec::new();
+                collect_table_aliases(left, &mut left_aliases);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -355,15 +369,18 @@ impl Node {
                 )?;
                 let right_node = *right.clone();
                 let right_variables = variables;
-                Ok(Box::new(LeftJoinStream::new_with_memory_tracker(
-                    left_stream,
-                    right_node,
-                    right_variables,
-                    *condition.clone(),
-                    registry,
-                    threads,
-                    memory,
-                )))
+                Ok(Box::new(
+                    LeftJoinStream::new_with_memory_tracker(
+                        left_stream,
+                        right_node,
+                        right_variables,
+                        *condition.clone(),
+                        registry,
+                        threads,
+                        memory,
+                    )
+                    .with_left_aliases(left_aliases),
+                ))
             }
             Node::HashJoin {
                 left,
@@ -372,6 +389,8 @@ impl Node {
                 residual,
                 join_type,
             } => {
+                let mut left_aliases = Vec::new();
+                collect_table_aliases(left, &mut left_aliases);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -399,7 +418,7 @@ impl Node {
                 } else {
                     crate::execution::memory::MemoryTracker::new(Some(512 * 1024 * 1024))
                 };
-                Ok(Box::new(HashJoinStream::new_with_memory_tracker(
+                let mut stream = HashJoinStream::new_with_memory_tracker(
                     left_stream,
                     right_stream,
                     left_key_fields,
@@ -408,7 +427,15 @@ impl Node {
                     *join_type,
                     hash_memory,
                     registry,
-                )))
+                )
+                .with_left_aliases(left_aliases);
+                // Build eagerly before streaming output starts, matching BatchHashJoinOperator,
+                // IntersectStream, ExceptStream and OrderBy so failing build inputs do not emit
+                // partial JSON (`[`).
+                stream
+                    .build_eagerly()
+                    .map_err(|e| CreateStreamError::Stream(Box::new(e)))?;
+                Ok(Box::new(stream))
             }
             Node::Union(left, right) => {
                 let left_roots = left.required_json_projection(&variables);
@@ -462,6 +489,35 @@ impl Node {
                     memory,
                 )?))
             }
+        }
+    }
+}
+
+/// Collect every table alias binding defined anywhere beneath `node` so multi-way row joins can
+/// preserve all earlier left-side alias scope objects across colliding right-side fields.
+fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
+    match node {
+        Node::DataSource(_, bindings) => {
+            for binding in bindings {
+                if !out.contains(&binding.name) {
+                    out.push(binding.name.clone());
+                }
+            }
+        }
+        Node::Filter(child, _)
+        | Node::Map(_, child)
+        | Node::GroupBy(_, _, child)
+        | Node::Limit(_, child)
+        | Node::OrderBy(_, _, child)
+        | Node::Distinct(child) => collect_table_aliases(child, out),
+        Node::CrossJoin(left, right)
+        | Node::LeftJoin(left, right, _)
+        | Node::HashJoin { left, right, .. }
+        | Node::Union(left, right)
+        | Node::Intersect(left, right, _)
+        | Node::Except(left, right, _) => {
+            collect_table_aliases(left, out);
+            collect_table_aliases(right, out);
         }
     }
 }

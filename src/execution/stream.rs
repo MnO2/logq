@@ -813,6 +813,7 @@ pub(crate) struct CrossJoinStream {
     current_left: Option<Record>,
     right_rows: Option<Vec<Record>>,
     right_index: usize,
+    left_aliases: Vec<String>,
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
@@ -834,10 +835,16 @@ impl CrossJoinStream {
             current_left: None,
             right_rows: None,
             right_index: 0,
+            left_aliases: Vec::new(),
             registry,
             threads,
             memory,
         }
+    }
+
+    pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
+        self.left_aliases = left_aliases;
+        self
     }
 
     fn materialize_right(&mut self) -> StreamResult<()> {
@@ -875,8 +882,9 @@ impl RecordStream for CrossJoinStream {
                 if self.right_index < right_rows.len() {
                     let right_record = &right_rows[self.right_index];
                     self.right_index += 1;
-                    let merged = left.merge(right_record);
-                    return Ok(Some(merged));
+                    let mut variables = left.merge(right_record).into_variables();
+                    restore_left_scopes(&mut variables, left, &[], &self.left_aliases);
+                    return Ok(Some(Record::new_with_variables(variables)));
                 }
             }
 
@@ -906,6 +914,7 @@ pub(crate) struct LeftJoinStream {
     right_index: usize,
     matched: bool,
     right_field_names: Option<Vec<String>>,
+    left_aliases: Vec<String>,
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
@@ -932,10 +941,16 @@ impl LeftJoinStream {
             right_index: 0,
             matched: false,
             right_field_names: None,
+            left_aliases: Vec::new(),
             registry,
             threads,
             memory,
         }
+    }
+
+    pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
+        self.left_aliases = left_aliases;
+        self
     }
 
     fn materialize_right(&mut self) -> StreamResult<()> {
@@ -987,7 +1002,9 @@ impl RecordStream for LeftJoinStream {
                 if self.right_index < right_rows.len() {
                     let right_record = &right_rows[self.right_index];
                     self.right_index += 1;
-                    let merged = left.merge(right_record);
+                    let mut variables = left.merge(right_record).into_variables();
+                    restore_left_scopes(&mut variables, left, &[], &self.left_aliases);
+                    let merged = Record::new_with_variables(variables);
 
                     // Evaluate ON condition
                     let merged_vars = common::types::merge(&self.right_variables, merged.to_variables());
@@ -1007,7 +1024,9 @@ impl RecordStream for LeftJoinStream {
             if self.current_left.is_some() && !self.matched {
                 let left = self.current_left.take().unwrap();
                 let null_right = self.null_padded_right_record();
-                let merged = left.merge(&null_right);
+                let mut variables = left.merge(&null_right).into_variables();
+                restore_left_scopes(&mut variables, &left, &[], &self.left_aliases);
+                let merged = Record::new_with_variables(variables);
                 // Now fall through to get next left row on next call
                 // But first return this result
                 return Ok(Some(merged));
@@ -1039,6 +1058,7 @@ pub(crate) struct HashJoinStream {
     join_type: LogicalJoinType,
     left_key_fields: Vec<ast::PathExpr>,
     right_key_fields: Vec<ast::PathExpr>,
+    left_aliases: Vec<String>,
     residual: Option<Formula>,
     registry: Arc<FunctionRegistry>,
     // Iteration state
@@ -1097,6 +1117,7 @@ impl HashJoinStream {
             join_type,
             left_key_fields,
             right_key_fields,
+            left_aliases: Vec::new(),
             residual,
             registry,
             current_left: None,
@@ -1108,6 +1129,18 @@ impl HashJoinStream {
             memory,
             build_input: Some(right),
         }
+    }
+
+    pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
+        self.left_aliases = left_aliases;
+        self
+    }
+
+    pub(crate) fn build_eagerly(&mut self) -> StreamResult<()> {
+        if !self.built {
+            self.build()?;
+        }
+        Ok(())
     }
 
     fn build(&mut self) -> StreamResult<()> {
@@ -1168,13 +1201,13 @@ impl HashJoinStream {
 
     fn merge_records(&self, left: &Record, right: &Record) -> Record {
         let mut variables = left.merge(right).into_variables();
-        restore_left_scopes(&mut variables, left, &self.left_key_fields);
+        restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
         Record::new_with_variables(variables)
     }
 
     fn residual_variables(&self, left: &Record, right: &Record) -> Variables {
         let mut variables = left.merge(right).into_variables();
-        restore_left_scopes(&mut variables, left, &self.left_key_fields);
+        restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
         add_join_scopes(&mut variables, left, &self.left_key_fields);
         add_join_scopes(&mut variables, right, &self.right_key_fields);
         variables
@@ -1190,10 +1223,20 @@ fn join_value(record: &Record, path: &ast::PathExpr) -> Value {
     }
 }
 
-/// Preserve the left table's alias scope object when a right-side bare field (or NULL-padded
-/// unmatched record) happens to share the same name as the left table's alias (e.g. `a RIGHT
-/// JOIN b` where table `a` has a JSON field named `"b"`).
-fn restore_left_scopes(variables: &mut Variables, left: &Record, key_fields: &[ast::PathExpr]) {
+/// Preserve every left-side table alias scope object when a right-side bare field (or NULL-padded
+/// unmatched record) happens to share the same name as a left table's alias (including earlier
+/// tables in multi-way joins like `s JOIN c ON s.k = c.k JOIN b ON c.y = b.y` where `b` has `"s"`).
+fn restore_left_scopes(
+    variables: &mut Variables,
+    left: &Record,
+    key_fields: &[ast::PathExpr],
+    left_aliases: &[String],
+) {
+    for scope in left_aliases {
+        if let Some(val @ Value::Object(_)) = left.to_variables().get(scope) {
+            variables.insert(scope.clone(), val.clone());
+        }
+    }
     for path in key_fields {
         let [PathSegment::AttrName(scope), ..] = path.path_segments.as_slice() else {
             continue;

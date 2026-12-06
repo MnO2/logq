@@ -567,6 +567,20 @@ that runs on all three pipelines and names the theorem it checks.
     and `left.merge(&null_right)` replaced table `b`'s alias object with `a`'s field (or `NULL`),
     turning every qualified `b.*` lookup into `MISSING`. Fixed by restoring left alias scope
     objects after merging (`join_left_alias_survives_colliding_right_field_name`).
+16. **Multi-way row joins lost earlier table aliases when a later table had a colliding field.**
+    In `s JOIN c ON s.k = c.k JOIN b ON c.y = b.y` where `b` held a bare field `"s"`,
+    `restore_left_scopes` only restored aliases named in the outer join's keys (`c`), losing
+    `s`'s scope object on the row pipeline. Fixed by collecting all table aliases from the left
+    subtree (`collect_table_aliases`) and restoring every left alias object across `HashJoinStream`,
+    `LeftJoinStream`, and `CrossJoinStream`
+    (`three_table_join_preserves_first_table_alias_when_third_table_collides`).
+17. **Row-pipeline `HashJoinStream` emitted `[` before a failing build input.**
+    `HashJoinStream` built its right hash table lazily on the first `next()` after the JSON
+    writer had already emitted `[`, whereas the batch pipeline, `IntersectStream`, `ExceptStream`,
+    and `OrderBy` built before streaming output. Fixed by short-circuiting `LIMIT 0` before
+    constructing blocking children (`limit_zero_over_join_does_not_evaluate_corrupt_build_input`)
+    and building `HashJoinStream` eagerly in `row_build.rs`
+    (`failing_join_build_input_writes_no_partial_json_on_any_pipeline`).
 
 Findings 4–15 came from the differential test: its first version worked around 10 and 12 with
 parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
@@ -633,16 +647,6 @@ deliberate or need a product decision:
   distinct row for `1`/`1.0` shows the first. `tests/join_build_side.rs` pins each of these
   on the three pipelines. The side a join's hash table is built on is a physical choice that
   changes none of them (`Join.bucketJoin_eq_joinSpec`).
-* **The row reader and the batch pipeline differ in two join cases** (open; found while
-  comparing the build sides, present before that work). When a join's build (right) input
-  fails, the row reader's JSON writer has already written the opening `[` — it builds the
-  table on the first `next()` — while the batch pipeline builds it before any output and
-  writes nothing; the error and exit status are the same. And in a join of three tables the
-  row reader loses the first table's alias when a row of the third table has a field of that
-  name: with `s JOIN c ON s.k = c.k JOIN b ON c.y = b.y` and a row of `b` holding
-  `"s": "..."`, `s.t` reads NULL from stdin and the value from a file. `restore_left_scopes`
-  (finding 15) restores only the aliases named in the join's own keys, here `c`; the batch
-  pipeline's column scopes keep `s`.
 * **Numeric equality unifies `Int64` and `Float64`** (`1 = 1.0` and `0 = 0.0 = -0.0` are true)
   consistently across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, joins, and `ORDER BY`
   without rounding `i64` through `f64` (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`).

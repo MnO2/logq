@@ -5,6 +5,7 @@
 //! threads) pipelines. `docs/verification.md` describes how the model was used to find these
 //! cases.
 
+use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 /// Run `sql` over a JSONL table on one pipeline: `row` reads stdin (the row reader), otherwise
@@ -1164,4 +1165,205 @@ fn a_fixed_format_line_that_fails_to_read_fails_the_parallel_scan_at_its_row() {
         "[{\"elbname\":\"elb1\"}",
         &pipelines,
     );
+}
+
+/// In a three-table join `s JOIN c ON s.k = c.k JOIN b ON c.y = b.y`, a field named `"s"` on `b`
+/// must not overwrite `s`'s alias scope object in the row pipeline (`restore_left_scopes`).
+#[test]
+fn three_table_join_preserves_first_table_alias_when_third_table_collides() {
+    let dir = tempfile::tempdir().unwrap();
+    let s_path = dir.path().join("s.jsonl");
+    let c_path = dir.path().join("c.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&s_path, "{\"k\":1,\"t\":\"from-s\"}\n").unwrap();
+    std::fs::write(&c_path, "{\"k\":1,\"y\":10}\n").unwrap();
+    std::fs::write(&b_path, "{\"y\":10,\"s\":\"shadow\",\"u\":\"from-b\"}\n").unwrap();
+
+    for sql in [
+        "select s.t as st, b.u as bu, b.s as bs from s inner join c on s.k = c.k inner join b on c.y = b.y",
+        "select s.t as st, b.u as bu, b.s as bs from s inner join c on s.k = c.k left join b on c.y = b.y",
+        "select s.t as st, b.u as bu from s inner join c on s.k = c.k left join b on c.y = b.y and b.y = 999",
+    ] {
+        let expected_row = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                "s:jsonl=stdin",
+                "--table",
+                &format!("c:jsonl={}", c_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                sql,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child.stdin.take().unwrap().write_all(b"{\"k\":1,\"t\":\"from-s\"}\n")?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert!(
+            expected_row.status.success(),
+            "row pipeline failed for `{sql}`: {}",
+            String::from_utf8_lossy(&expected_row.stderr)
+        );
+        let row_stdout = String::from_utf8(expected_row.stdout).unwrap();
+        assert!(
+            row_stdout.contains(r#""st":"from-s""#),
+            "row pipeline lost `s.t` for `{sql}`: {row_stdout}"
+        );
+        for threads in ["1", "4"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--table",
+                    &format!("s:jsonl={}", s_path.display()),
+                    "--table",
+                    &format!("c:jsonl={}", c_path.display()),
+                    "--table",
+                    &format!("b:jsonl={}", b_path.display()),
+                    sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "batch ({threads}t) failed for `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                row_stdout,
+                "row vs batch ({threads}t) mismatch for `{sql}`"
+            );
+        }
+    }
+}
+
+/// A failing join build input must not emit an unclosed `[` in JSON output on any pipeline.
+#[test]
+fn failing_join_build_input_writes_no_partial_json_on_any_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, "{\"k\":1}\n").unwrap();
+    std::fs::write(&b_path, "{bad json\n").unwrap();
+    let sql = "select a.k as k from a inner join b on a.k = b.k";
+
+    let row_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "a:jsonl=stdin",
+            "--table",
+            &format!("b:jsonl={}", b_path.display()),
+            sql,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(b"{\"k\":1}\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(!row_out.status.success());
+    assert_eq!(
+        String::from_utf8(row_out.stdout).unwrap(),
+        "",
+        "row pipeline emitted partial JSON before build failure"
+    );
+
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("a:jsonl={}", a_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "");
+    }
+}
+
+/// `LIMIT 0` over a join must not read or build the right input (`Logq.runQuery_limit_zero`).
+#[test]
+fn limit_zero_over_join_does_not_evaluate_corrupt_build_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, "{bad left\n").unwrap();
+    std::fs::write(&b_path, "{bad right\n").unwrap();
+    let sql = "select a.k as k from a inner join b on a.k = b.k limit 0";
+
+    let row_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "a:jsonl=stdin",
+            "--table",
+            &format!("b:jsonl={}", b_path.display()),
+            sql,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(b"{bad left\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(
+        row_out.status.success(),
+        "row LIMIT 0 failed: {}",
+        String::from_utf8_lossy(&row_out.stderr)
+    );
+    assert_eq!(String::from_utf8(row_out.stdout).unwrap().trim(), "[]");
+
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("a:jsonl={}", a_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "batch ({threads}t) LIMIT 0 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
+    }
 }

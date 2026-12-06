@@ -370,6 +370,18 @@ impl Node {
                 }
             }
             Node::Limit(count, source) => {
+                if *count == 0 {
+                    // LIMIT 0 yields no rows and must not eagerly build blocking children
+                    // (joins, set operations, sorts) (`Logq.runQuery_limit_zero`).
+                    let empty = crate::execution::batch::PrecomputedBatchStream::new(
+                        vec![],
+                        BatchSchema {
+                            names: vec![],
+                            types: vec![],
+                        },
+                    );
+                    return Some(Ok(Box::new(empty) as Box<dyn BatchStream>));
+                }
                 let child_limit = Some(*count as usize);
                 // Merge: use the tighter of the two limits
                 let effective_limit = match (row_limit, child_limit) {
