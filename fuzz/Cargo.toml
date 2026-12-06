@@ -20,3 +20,10 @@ path = "fuzz_targets/parse_query.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "json_scan"
+path = "fuzz_targets/json_scan.rs"
+test = false
+doc = false
+bench = false

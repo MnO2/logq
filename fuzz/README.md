@@ -1,4 +1,6 @@
-# Parser fuzzing
+# Fuzzing
+
+## Parser
 
 The `parse_query` target feeds arbitrary UTF-8 to the production nom parser and
 allows normal parse failures. Its only assertion is that parsing never panics or
@@ -30,3 +32,21 @@ The 512-byte ceiling accommodates the checked-in seed queries, while avoiding a 
 the recursive nom grammar for multi-kilobyte, parenthesis-only adversarial input.
 An unbounded soak found and fixed integer and `LIMIT` overflow panics before it
 reached that structural limit.
+
+## JSONL scan
+
+The `json_scan` target is differential: it runs the JSONL batch scan — the SIMD window
+fast path, its bail to the framed path, and serde_json — and the row reader's full decode
+over the same bytes (`bench_internals::json_scan_differential`). The first input byte
+picks which fields the scan projects and whether it dictionary-encodes strings; the rest
+is the JSONL input. Both must return the same rows with the same values (type and bits:
+`Int64` against `Float64`, `-0`, NULL against MISSING), and the batch scan must fail
+exactly when the row reader fails, never returning a row the row reader does not.
+
+```sh
+cargo +nightly fuzz run json_scan fuzz/corpus/json_scan -- -dict=fuzz/json_scan.dict \
+  -max_len=4096 -max_total_time=3600 -jobs=4 -workers=4
+```
+
+`json_scan.dict` holds JSON structure, escapes, surrogates, and the numbers at the edges
+of the `Int64` and finite `Float64` ranges.

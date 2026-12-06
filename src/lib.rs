@@ -62,6 +62,95 @@ pub mod bench_internals {
     pub use crate::execution::batch_groupby::probe::{GroupProbeConfig, GroupProbeReport, profile_group_phases};
     pub use crate::execution::expression_probe::{ExpressionProbeConfig, ExpressionProbeReport, profile_expressions};
 
+    /// Differential check of the JSONL batch scan (its SIMD window fast path, the bail to the
+    /// framed path and serde_json) against the row reader's full decode, for the cargo-fuzz
+    /// target `json_scan`: the same rows with the same values (type and bits) for `fields`, and a
+    /// failure exactly where the row reader fails. Returns a description of the first divergence.
+    pub fn json_scan_differential(input: &[u8], fields: &[&str], dictionary: bool) -> Result<(), String> {
+        use crate::execution::batch::BatchToRowAdapter;
+        use crate::execution::datasource::RecordRead;
+
+        let names: Vec<String> = fields.iter().map(|field| field.to_string()).collect();
+        let mut expected: Vec<Vec<String>> = Vec::new();
+        let mut row_reader = crate::execution::datasource::ReaderBuilder::new("jsonl".to_string())
+            .with_reader(std::io::Cursor::new(input))
+            .map_err(|error| format!("row reader: {error:?}"))?;
+        let row_failed = loop {
+            match row_reader.read_record() {
+                Ok(Some(record)) => expected.push(
+                    names
+                        .iter()
+                        .map(|name| {
+                            let path = crate::syntax::ast::PathExpr::new(vec![crate::syntax::ast::PathSegment::AttrName(
+                                name.clone(),
+                            )]);
+                            format!("{:?}", record.get(&path))
+                        })
+                        .collect(),
+                ),
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
+        };
+
+        let mut scan = crate::execution::json_batch_scan::JsonBatchScanOperator::new(
+            Box::new(std::io::BufReader::with_capacity(64, std::io::Cursor::new(input.to_vec()))),
+            names.clone(),
+        )
+        .with_dictionary_encoding(dictionary);
+        let mut actual: Vec<Vec<String>> = Vec::new();
+        let batch_failed = loop {
+            match scan.next_batch() {
+                Ok(Some(batch)) => {
+                    for row in 0..batch.len {
+                        if !batch.selection.is_active(row, batch.len) {
+                            continue;
+                        }
+                        actual.push(
+                            names
+                                .iter()
+                                .map(|name| {
+                                    let index = batch.names.iter().rposition(|column| column == name);
+                                    format!(
+                                        "{:?}",
+                                        index.map_or(Value::Missing, |index| {
+                                            BatchToRowAdapter::extract_value(&batch.columns[index], row)
+                                        })
+                                    )
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
+        };
+        if row_failed != batch_failed {
+            return Err(format!(
+                "row reader failed: {row_failed}, batch scan failed: {batch_failed} (after {} / {} rows)",
+                expected.len(),
+                actual.len()
+            ));
+        }
+        // A failing batch may withhold the rows of its own batch before the bad line; it must
+        // never invent rows, and every row it returns must be the row reader's.
+        let comparable = if batch_failed { actual.len() } else { expected.len().max(actual.len()) };
+        if batch_failed && actual.len() > expected.len() {
+            return Err(format!("batch scan returned {} rows, row reader {} before failing", actual.len(), expected.len()));
+        }
+        for row in 0..comparable {
+            if expected.get(row) != actual.get(row) {
+                return Err(format!(
+                    "row {row}: row reader {:?}, batch scan {:?}",
+                    expected.get(row),
+                    actual.get(row)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Exercise the same JSON scanner with controlled reader and dictionary choices.
     /// This diagnostic surface is available only in benchmark builds.
     pub fn json_batch_scanner(
