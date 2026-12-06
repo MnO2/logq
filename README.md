@@ -231,6 +231,8 @@ select a from t1 intersect select a from t2
 select a from t1 except select a from t2
 ```
 
+Subqueries are not correlated: each is evaluated once, before the outer query, and an unqualified column inside one names a column of the subquery's own table. A scalar subquery must return one column and at most one row (no row is `NULL`); a second row, or several columns, is an error. Standard input can be read only once per query, so a query that reads a stdin table in two places (a subquery and its outer query, both sides of a set operation, or a CTE used twice) is rejected.
+
 ### JSONL Nested Data
 
 For JSONL objects such as `{"a": 1, "b": "hello", "d": [0, 1, 2], "e": {"f": {"g": 1}}}`:
@@ -303,12 +305,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **311 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting & top-N, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **315 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting & top-N, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
 The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table, `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join, CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (311 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (315 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

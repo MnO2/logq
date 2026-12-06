@@ -14,6 +14,7 @@ import Logq.Bitmap
 import Logq.IEEE
 import Logq.ValueIEEE
 import Logq.Kernel
+import Logq.MultiQuery
 
 /-!
 # Axiom audit
@@ -101,6 +102,11 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
   Join.scopedJoin_preserves_left_alias Join.scopedJoin_bare_right_shadows
   Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.chainedHashJoin_eq_chainedJoinSpec
   Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok
+
+-- Scalar subqueries (`(SELECT …)` as a value): evaluated once, NULL without a row, an error for a
+-- second row or a result without exactly one column.
+assert_standard_axioms Logq.scalarValue_no_row Logq.scalarValue_two_rows Logq.scalarValue_columns
+  Logq.bindScalar_eq_perRow
 
 -- Set operations: UNION, INTERSECT, EXCEPT (batch streaming, multiplicities, partitioned hash spill, and LIMIT pushdown).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks

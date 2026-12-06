@@ -326,6 +326,8 @@ partial def parseMultiQuery : SExp → Except String MultiQuery
     return .inSubquery (← parseBool01 neg) tbl col (← parseMultiQuery sub) (← parseQuery body)
   | .list [.atom "exists-sub", .atom neg, .atom tbl, sub, body] => do
     return .existsSubquery (← parseBool01 neg) tbl (← parseMultiQuery sub) (← parseQuery body)
+  | .list [.atom "scalar-sub", .atom tbl, sub, body] => do
+    return .scalarSubquery tbl (← parseMultiQuery sub) (← parseQuery body)
   | other => return .single "it" (← parseQuery other)
 
 def parseRow : SExp → Except String Row
@@ -363,6 +365,8 @@ def showError : EvalError → String
   | .invalidArguments => "invalid-arguments"
   | .numericOverflow => "numeric-overflow"
   | .invalidType => "invalid-type"
+  | .subqueryRows => "subquery-rows"
+  | .subqueryColumns => "subquery-columns"
 
 def sliceChunks (rows : List Row) (cuts : List Nat) : List (List Row) :=
   let rec go (prev : Nat) : List Nat → List (List Row)

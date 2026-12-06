@@ -256,6 +256,16 @@ fn render_planning_error(
             "query type mismatch",
             Some("check expression and aggregate types".to_string()),
         ),
+        ParseError::ScalarSubqueryColumns(_) => (
+            subquery_offset(query),
+            "scalar subquery with several columns",
+            Some("select a single expression in the subquery".to_string()),
+        ),
+        ParseError::StdinReadMoreThanOnce(_) => (
+            0,
+            "stdin read more than once",
+            Some("save the input to a file and query the file, or read stdin in one place only".to_string()),
+        ),
     };
 
     crate::diagnostic::render(query, offset, &error.to_string(), label, hint.as_deref())
@@ -267,6 +277,16 @@ fn expression_error(error: &execution::types::StreamError) -> Option<&execution:
         StreamError::Evaluate(EvaluateError::Expression(error)) | StreamError::Expression(error) => Some(error),
         _ => None,
     }
+}
+
+/// The first parenthesized `SELECT`, where a subquery starts.
+fn subquery_offset(query: &str) -> usize {
+    let lowered = query.to_ascii_lowercase();
+    lowered
+        .match_indices('(')
+        .map(|(offset, _)| offset)
+        .find(|&offset| lowered[offset + 1..].trim_start().starts_with("select"))
+        .unwrap_or(0)
 }
 
 fn expression_offset(query: &str) -> usize {
@@ -336,6 +356,11 @@ fn render_runtime_error(query: &str, error: execution::types::StreamError) -> Ap
             expression_offset(query),
             "unknown column",
             Some("check the column name"),
+        ),
+        Some(ExpressionError::SubqueryMultipleRows | ExpressionError::SubqueryColumns) => (
+            subquery_offset(query),
+            "scalar subquery",
+            Some("a scalar subquery must return at most one row and exactly one column"),
         ),
         _ => (
             0,

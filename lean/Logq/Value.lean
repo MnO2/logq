@@ -60,6 +60,11 @@ inductive EvalError where
   | invalidArguments
   | numericOverflow
   | invalidType
+  /-- A scalar subquery produced a second row (`ExpressionError::SubqueryMultipleRows`). -/
+  | subqueryRows
+  /-- A scalar subquery's result does not have exactly one column
+  (`ExpressionError::SubqueryColumns`). -/
+  | subqueryColumns
   deriving Repr, DecidableEq, Inhabited
 
 namespace Value

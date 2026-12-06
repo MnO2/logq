@@ -60,6 +60,9 @@ inductive MultiQuery where
   | cte (name : String) (defQ : MultiQuery) (body : MultiQuery)
   | inSubquery (neg : Bool) (outerTbl : String) (col : String) (sub : MultiQuery) (body : Query)
   | existsSubquery (neg : Bool) (outerTbl : String) (sub : MultiQuery) (body : Query)
+  /-- `body` over `outerTbl`, where `(col __sq)` ([`scalarField`]) is the value of the scalar
+  subquery `sub` (`(SELECT …)` used as a value). -/
+  | scalarSubquery (outerTbl : String) (sub : MultiQuery) (body : Query)
   deriving Inhabited
 
 /-- Qualify every field name of a row with `pfx ++ "."`, matching aliased join scopes (`a.k`). -/
@@ -483,6 +486,7 @@ def MultiQuery.isLimitZero : MultiQuery → Bool
   | .cte _ _ body => body.isLimitZero
   | .inSubquery _ _ _ _ body => body.limit == some 0
   | .existsSubquery _ _ _ body => body.limit == some 0
+  | .scalarSubquery _ _ body => body.limit == some 0
   | .setOp .. => false
 
 /-- Output column names of a multi-table query (used when `LIMIT 0` returns no rows). -/
@@ -493,12 +497,31 @@ def MultiQuery.outputColumns : MultiQuery → List String
   | .cte _ _ body => body.outputColumns
   | .inSubquery _ _ _ _ body => body.columns
   | .existsSubquery _ _ _ body => body.columns
+  | .scalarSubquery _ _ body => body.columns
   | .setOp _ _ lq _ _ => lq.columns
 
 /-- Extract the first column value from each row of a single-column subquery result. -/
 def firstColumnValues (res : Result) : Except EvalError (List Value) :=
   if res.columns.length != 1 then .error .invalidArguments
   else .ok (res.rows.map fun vs => vs.getD 0 .missing)
+
+/-- The field that carries a scalar subquery's value in each outer row. No table column has
+this name, so it shadows nothing and nothing shadows it. -/
+def scalarField : String := "__sq"
+
+/-- The value of a scalar subquery's result (`SemiJoinSet::eval_scalar`): NULL when there is no
+row, the value of the one row otherwise. A second row, or a result that does not have exactly
+one column, is an error (SQL's cardinality rule). -/
+def scalarValue (res : Result) : Except EvalError Value :=
+  if res.columns.length != 1 then .error .subqueryColumns
+  else match res.rows with
+    | [] => .ok .null
+    | [vs] => .ok (vs.getD 0 .missing)
+    | _ :: _ :: _ => .error .subqueryRows
+
+/-- Give every outer row the scalar subquery's value. -/
+def bindScalar (v : Value) (rows : List Row) : List Row :=
+  rows.map (· ++ [(scalarField, v)])
 
 /-- Run any single-table or multi-table query over `env`. -/
 def runMultiQuery (env : TableEnv) : MultiQuery → Except EvalError Result
@@ -529,6 +552,11 @@ def runMultiQuery (env : TableEnv) : MultiQuery → Except EvalError Result
       let hasRows := !subRes.rows.isEmpty
       let pass := if neg then !hasRows else hasRows
       runQuery (if pass then env.get outerTbl else []) body
+  | .scalarSubquery outerTbl sub body =>
+    if body.limit == some 0 then .ok ⟨body.columns, []⟩
+    else do
+      let v ← scalarValue (← runMultiQuery env sub)
+      runQuery (bindScalar v (env.get outerTbl)) body
 
 /-- Run any single-table or multi-table query over explicit per-table shard partitions. -/
 def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → Except EvalError Result
@@ -608,5 +636,52 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
       let hasRows := !subRes.rows.isEmpty
       let pass := if neg then !hasRows else hasRows
       runQueryChunked (if pass then chunks.get outerTbl else []) body
+  | .scalarSubquery outerTbl sub body =>
+    if body.limit == some 0 then .ok ⟨body.columns, []⟩
+    else do
+      let v ← scalarValue (← runMultiQueryChunked env chunks sub)
+      runQueryChunked ((chunks.get outerTbl).map (bindScalar v)) body
+
+/-! ## Scalar subqueries are evaluated once -/
+
+/-- A scalar subquery with no row is NULL. -/
+theorem scalarValue_no_row (cols : List String) (h : cols.length = 1) :
+    scalarValue ⟨cols, []⟩ = .ok .null := by
+  simp [scalarValue, h]
+
+/-- A scalar subquery with a second row is an error, whatever its rows hold. -/
+theorem scalarValue_two_rows (cols : List String) (h : cols.length = 1) (a b : List Value)
+    (rest : List (List Value)) : scalarValue ⟨cols, a :: b :: rest⟩ = .error .subqueryRows := by
+  simp [scalarValue, h]
+
+/-- A scalar subquery whose result does not have exactly one column is an error. -/
+theorem scalarValue_columns (res : Result) (h : res.columns.length ≠ 1) :
+    scalarValue res = .error .subqueryColumns := by
+  simp [scalarValue, h]
+
+/-- Evaluating a scalar subquery once and binding its value to every outer row
+(`SemiJoinSet::eval_scalar`, then a constant) equals evaluating it again for each outer row,
+as the row executor used to: the subquery reads no field of the outer row, so every evaluation
+has one and the same outcome, an error included. The two differ only when there is no outer
+row and the subquery fails: evaluated once, as `IN` and `EXISTS` subqueries are, its error is
+reported; evaluated per row, it is never run. -/
+theorem bindScalar_eq_perRow (sv : Except EvalError Value) (rows : List Row)
+    (h : rows ≠ [] ∨ ∃ v, sv = .ok v) :
+    (do let v ← sv; pure (bindScalar v rows)) =
+      rows.mapM (fun r => do let v ← sv; pure (r ++ [(scalarField, v)])) := by
+  cases sv with
+  | error e =>
+    cases rows with
+    | nil => simp at h
+    | cons r rs => simp [List.mapM_cons]; rfl
+  | ok v =>
+    simp only [bind, Except.bind, pure, Except.pure, bindScalar]
+    induction rows with
+    | nil => rfl
+    | cons r rs ih =>
+      simp only [List.mapM_cons, List.map_cons]
+      have ih' := ih (Or.inr ⟨v, rfl⟩)
+      simp only [bind, Except.bind, pure, Except.pure] at ih' ⊢
+      rw [← ih']
 
 end Logq

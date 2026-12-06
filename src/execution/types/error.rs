@@ -106,6 +106,12 @@ pub enum ExpressionError {
     DatePartUnitNotSupported,
     #[error("{0}")]
     ParseDatePart(#[from] common::types::ParseDatePartError),
+    /// A scalar subquery produced a second row (SQL requires at most one).
+    #[error("scalar subquery returned more than one row")]
+    SubqueryMultipleRows,
+    /// A scalar subquery row (`SELECT *`) had several fields (SQL requires exactly one column).
+    #[error("scalar subquery must return exactly one column")]
+    SubqueryColumns,
 }
 
 /// A predicate evaluated as a value (`Expression::Logic`, a CASE condition) keeps its error, as

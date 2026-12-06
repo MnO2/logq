@@ -1467,6 +1467,8 @@ fn error_kind(stderr: &str) -> Option<&'static str> {
         "Invalid Arguments" => Some("invalid-arguments"),
         "Numeric result exceeds the 64-bit integer range" => Some("numeric-overflow"),
         "Invalid Type" => Some("invalid-type"),
+        "scalar subquery returned more than one row" => Some("subquery-rows"),
+        "scalar subquery must return exactly one column" => Some("subquery-columns"),
         _ => None,
     }
 }
@@ -2377,6 +2379,100 @@ impl Gen<'_> {
         }
     }
 
+    /// Generate a scalar subquery `(SELECT …)` over `b`, used as a value in the WHERE or the
+    /// SELECT list of a query over `a`. `b` has `a`'s column names, so an unqualified column in
+    /// the subquery must name `b`'s column and never the outer row's (finding #21). The subquery
+    /// has one row (an ungrouped aggregate, or `LIMIT 1`), none (an always-false filter), or
+    /// possibly several (an error). In the model the value is the outer rows' field `__sq`.
+    fn scalar_subquery_query(&mut self) -> Query {
+        const BARE_COLS: [&str; 5] = ["k", "x", "y", "s", "b"];
+        let sub_col = self.rng.pick(&BARE_COLS);
+        let sub_where: Option<C> = match self.rng.below(4) {
+            0 => None,
+            1 => Some(C::Cmp("=", E::Col("k"), E::Lit(V::Int(-999)))),
+            _ => Some(self.pure_side_cond(&BARE_COLS)),
+        };
+        let shape = self.rng.below(3);
+        let aggregate = self.rng.pick(&["max", "min", "count"]);
+        let in_where = self.rng.chance(65);
+        let outer_col = self.rng.pick(&BARE_COLS);
+        let (rel, _) = self.rng.pick(&RELS);
+        let extra_where: Option<C> = self.rng.chance(45).then(|| self.pure_side_cond(&BARE_COLS));
+        let order = if self.rng.chance(55) {
+            vec![("c0".to_string(), self.rng.chance(50))]
+        } else {
+            Vec::new()
+        };
+        let limit = self.rng.chance(40).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+        let offset = self.rng.chance(25).then(|| self.rng.pick(&[0usize, 1, 2]));
+
+        let rng = &mut *self.rng;
+        let (mut sub_sql, sub_body) = match shape {
+            0 => (
+                format!("select {aggregate}({sub_col}) as v from b"),
+                format!("(agg (keys) (aggs (v {aggregate} (col {sub_col}))) {{where}} (order) (limit) (offset))"),
+            ),
+            _ => (
+                format!("select {sub_col} as v from b"),
+                format!("(scan 0 (proj (v (col {sub_col}))) {{where}} (order) {{limit}} (offset))"),
+            ),
+        };
+        if let Some(w) = &sub_where {
+            write!(sub_sql, " where {}", w.sql(rng)).unwrap();
+        }
+        if shape == 1 {
+            sub_sql.push_str(" limit 1");
+        }
+        let sub_model = format!(
+            "(from b {})",
+            sub_body
+                .replace("{where}", &where_model(&sub_where))
+                .replace("{limit}", &limit_model((shape == 1).then_some(1)))
+        );
+
+        let (projection_sql, projection_model, where_sql, where_model_text) = if in_where {
+            let scalar_sql = format!("{outer_col} {rel} ({sub_sql})");
+            let scalar_model = format!("(cmp {} (col {outer_col}) (col __sq))", rel_model(rel));
+            let (sql, model) = match &extra_where {
+                Some(w) => (
+                    format!(" where {scalar_sql} and ({})", w.sql(rng)),
+                    format!("(where (and {scalar_model} {}))", w.model()),
+                ),
+                None => (format!(" where {scalar_sql}"), format!("(where {scalar_model})")),
+            };
+            (
+                "k as c0, x as c1".to_string(),
+                "(c0 (col k)) (c1 (col x))".to_string(),
+                sql,
+                model,
+            )
+        } else {
+            let sql = match &extra_where {
+                Some(w) => format!(" where {}", w.sql(rng)),
+                None => String::new(),
+            };
+            (
+                format!("k as c0, ({sub_sql}) as c1"),
+                "(c0 (col k)) (c1 (col __sq))".to_string(),
+                sql,
+                where_model(&extra_where),
+            )
+        };
+        let mut sql = format!("select {projection_sql} from a{where_sql}");
+        push_order_limit(&mut sql, rng, &order, limit, offset);
+        let body_model = format!(
+            "(scan 0 (proj {projection_model}) {where_model_text} {} {} {})",
+            order_model(&order),
+            limit_model(limit),
+            offset_model(offset)
+        );
+        Query {
+            sql,
+            model: format!("(scalar-sub a {sub_model} {body_model})"),
+            compare: Compare::Exact,
+        }
+    }
+
     /// Generate a random `WHERE [NOT] EXISTS (SELECT ...)` query against `b`.
     fn exists_subquery_query(&mut self, negated: bool) -> Query {
         const BARE_COLS: [&str; 5] = ["k", "x", "y", "s", "b"];
@@ -2790,6 +2886,8 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         qs.push(generator.in_subquery_query(true));
         let neg_exists = generator.rng.chance(50);
         qs.push(generator.exists_subquery_query(neg_exists));
+        qs.push(generator.scalar_subquery_query());
+        qs.push(generator.scalar_subquery_query());
         qs
     };
 

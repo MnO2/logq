@@ -477,6 +477,43 @@ impl SemiJoinSet {
         }
     }
 
+    /// Evaluate a scalar subquery once, before the outer query runs: NULL when it yields no
+    /// row, the single value of its one row otherwise. It is not correlated, so it runs with the
+    /// query's variables, never an outer row's. A second row, a SELECT list of several
+    /// expressions, or a `SELECT *` row with several fields is an error (SQL's cardinality
+    /// rule); only two rows are read, so later rows are not evaluated.
+    pub(crate) fn eval_scalar(
+        subquery: &Node,
+        variables: &Variables,
+        registry: &Arc<FunctionRegistry>,
+        threads: usize,
+        memory: &MemoryTracker,
+    ) -> CreateStreamResult<Value> {
+        let fail = |error: ExpressionError| CreateStreamError::Stream(Box::new(StreamError::Expression(error)));
+        if static_output_arity(subquery).is_some_and(|arity| arity != 1) {
+            return Err(fail(ExpressionError::SubqueryColumns));
+        }
+        let limited = Node::Limit(2, Box::new(subquery.clone()));
+        let mut rows = limited
+            .get_execution_stream_with_memory_tracker(variables.clone(), registry.clone(), threads, memory.clone())?
+            .into_rows();
+        let next = |rows: &mut Box<dyn crate::execution::stream::RecordStream>| {
+            rows.next().map_err(|e| CreateStreamError::Stream(Box::new(e)))
+        };
+        let Some(first) = next(&mut rows)? else {
+            return Ok(Value::Null);
+        };
+        if next(&mut rows)?.is_some() {
+            rows.close();
+            return Err(fail(ExpressionError::SubqueryMultipleRows));
+        }
+        let fields = first.into_variables();
+        if fields.len() > 1 {
+            return Err(fail(ExpressionError::SubqueryColumns));
+        }
+        Ok(fields.into_iter().next().map_or(Value::Missing, |(_, value)| value))
+    }
+
     /// Build a `SemiJoinSet` directly from values (for unit tests).
     #[cfg(test)]
     pub(crate) fn from_values(values: impl IntoIterator<Item = Value>) -> Self {

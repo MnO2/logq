@@ -105,8 +105,14 @@ builds each `[NOT] IN (SELECT ...)` once into an immutable `Arc<SemiJoinSet>`
 (`src/execution/semi_join.rs`, specialized to `DenseInt64` bitsets for small integer
 spans, `HashSet<i64>`, `HashSet<Box<str>>`, or unified `HashSet<Value>` with
 `has_absent` / `is_empty` tracking) and evaluates each `EXISTS (SELECT ...)` via
-`LIMIT 1` into `Formula::Constant(bool)`, keeping `BatchFilterOperator`,
-`BatchExpressionOperator`, and parallel morsel workers lock-free and vectorized.
+`LIMIT 1` into `Formula::Constant(bool)`, and each scalar subquery (`(SELECT ...)` used as a
+value) into `Expression::Constant` (`SemiJoinSet::eval_scalar`: NULL without a row, an error for
+a second row or for a row of several fields; only two rows are read), keeping `BatchFilterOperator`,
+`BatchExpressionOperator`, and parallel morsel workers lock-free and vectorized. Subqueries are
+not correlated: each runs with the query's variables, never an outer row's, so an unqualified
+column inside one names its own table's column. The planner rejects a scalar subquery whose
+SELECT list has several expressions, and any plan that scans standard input more than once
+(a subquery, set-operation branch or second CTE use over stdin would read it already consumed).
 
 `logical/having.rs` binds aggregate calls in HAVING to aggregate outputs before
 ordinary planning. It reuses unambiguous SELECT aggregates or adds collision-free

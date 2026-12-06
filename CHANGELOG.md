@@ -1,5 +1,19 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased — Scalar subqueries evaluated once; stdin read at most once (2026-12-06)
+
+### Fixed
+
+- **Scalar subqueries returned wrong answers and ran once per row (verification finding #21)**: `(SELECT …)` used as a value was evaluated again for every outer row with that row's fields in scope, so an unqualified column the outer table also has named the outer row's value: `select v, (select max(v) from it) as x from it` returned each row's own `v`, and `where v >= (select max(v) from it)` kept every row (the README's own `sent_bytes > (select avg(sent_bytes) from it)` example was affected). The query also took quadratic time. `Expression::materialize_subqueries` now evaluates each scalar subquery once, before the outer query, like `IN` and `EXISTS` (`SemiJoinSet::eval_scalar`), so the outer query can run in batches and in parallel: on the 1 GB benchmark corpus `select count(*) from it where latency > (select avg(latency) from it)` takes 0.38 s, with DuckDB's answer.
+- **Scalar subqueries with several rows or columns are errors** (SQL's cardinality rule, as DuckDB): a SELECT list of several expressions is rejected while planning (`scalar subquery must return exactly one column, but its SELECT list has N`, also by `explain`); a second row, or a `SELECT *` row with several fields, fails when the subquery runs (`scalar subquery returned more than one row` / `… must return exactly one column`). They used to give the first column of the first row. No row is still `NULL`. Only two rows of the subquery are read.
+- **Queries that read stdin twice answered from an empty second read (finding #22)**: a subquery over the outer stdin table, both sides of a set operation over stdin, or a CTE over stdin used twice saw standard input already consumed (`select v from it union all select v from it` returned 3 rows for 6). The planner now counts every stdin scan of the plan, subqueries included, and rejects a second one (`Stdin can only be read once …`), generalising the existing join check.
+
+### Verification
+
+- **Lean 4 (`lean/Logq/Audit.lean` checks 315 theorems, up from 311; standard axioms only)**: `MultiQuery.scalarSubquery`, `scalarValue` and `bindScalar` model a scalar subquery's value; `scalarValue_no_row`, `scalarValue_two_rows`, `scalarValue_columns` state its cardinality rule, and `bindScalar_eq_perRow` proves that evaluating it once equals evaluating it per outer row whenever there is an outer row. `EvalError` gains `subqueryRows` and `subqueryColumns`.
+- **Differential testing (`tests/lean_differential.rs`)**: generated scalar subqueries over `b` (which has `a`'s column names) used in `WHERE` comparisons and in the SELECT list, with one row, no row, or several rows, on every pipeline. With the fix reverted the test reports 102 divergences in 40 scenarios; with it, none in 200.
+- **Regression tests**: `scalar_subqueries_read_their_own_table_once`, `scalar_subqueries_reject_several_rows_or_columns` and `stdin_read_more_than_once_is_rejected` in `tests/verified_semantics.rs`; the scalar-subquery tests in `src/app/tests.rs` now check the returned rows instead of only `Ok(())`.
+
 ## Unreleased — Direction 3 & Direction 5: Final Performance Polish (SIMD JSON, Zero-DOM `SELECT *`, Left-Build `LEFT JOIN`, Expanded Kernels & `RegexPrefilter`) and Deep Formal Verification (311 Lean 4 Theorems + Verified Optimizer Passes) (2026-12-05)
 
 ### Added

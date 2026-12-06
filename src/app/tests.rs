@@ -1027,14 +1027,20 @@ fn test_run_subquery_in_where() {
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    // Subquery: select rows where x equals the max x
-    let result = run(
-        r#"select x from it where x = (select max(x) from it)"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
-    );
-    assert_eq!(result, Ok(()));
+    // Subquery: select rows where x equals the max x. The subquery's `x` is its own table's
+    // column, not the outer row's, so only the row holding the maximum passes.
+    for threads in [1, 4] {
+        let rows = run_to_vec(
+            r#"select x from it where x = (select max(x) from it)"#,
+            data_sources.clone(),
+            threads,
+        );
+        assert_eq!(
+            rows,
+            Ok(vec![vec![("x".to_string(), common::types::Value::Int(3))]]),
+            "threads {threads}"
+        );
+    }
 
     dir.close().unwrap();
 }
@@ -1054,14 +1060,20 @@ fn test_run_subquery_in_select() {
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    // Scalar subquery in SELECT
-    let result = run(
+    // Scalar subquery in SELECT: evaluated once, the same total on every row.
+    let total = |x: i64| {
+        vec![
+            ("x".to_string(), common::types::Value::Int(x)),
+            ("total".to_string(), common::types::Value::Int(2)),
+        ]
+    };
+    for query in [
         r#"select x, (select count(*) from it) as total from it"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
-    );
-    assert_eq!(result, Ok(()));
+        r#"select x, (select max(x) from it) as total from it"#,
+    ] {
+        let rows = run_to_vec(query, data_sources.clone(), 1);
+        assert_eq!(rows, Ok(vec![total(1), total(2)]), "{query}");
+    }
 
     dir.close().unwrap();
 }
@@ -1479,14 +1491,13 @@ fn test_integration_subquery_and_union() {
     let data_source = common::types::DataSource::File(file_path, file_format, table_name);
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    // Subquery in WHERE
-    let result = run(
+    // Subquery in WHERE: only the row holding the maximum passes.
+    let rows = run_to_vec(
         r#"select x from it where x = (select max(x) from it)"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
     );
-    assert_eq!(result, Ok(()));
+    assert_eq!(rows, Ok(vec![vec![("x".to_string(), common::types::Value::Int(3))]]));
 
     // UNION
     let result = run(

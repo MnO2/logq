@@ -15,7 +15,7 @@ are connected. The short version:
   testing: the model is compiled into a reference interpreter, and on random tables and
   queries the row, batch and parallel pipelines of the logq CLI must all return the model's
   answer, including when the answer is an error.
-* Building the model and running the differential test found **nineteen defects** in logq
+* Building the model and running the differential test found **twenty-one defects** in logq
   (section 6). All are fixed, each with a regression test that names the theorem it checks
   where the defect is in modelled semantics.
 
@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 311 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 315 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -416,7 +416,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 311 headline theorems depends on anything other than Lean's three standard
+build if any of the 315 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -696,6 +696,29 @@ that runs on all three pipelines and names the theorem it checks.
     `join3` forced-jspill Lean differential suite (`Join.chainedJoin_eq_materialized_of_ok`); fixed
     by recording the upstream error at `earliest_error = Some((left_seq, err))` and probing/draining
     the prefix `0..left_seq` first (`grace_hash_join_preserves_pipelined_error_precedence_and_limit_over_fallible_left`).
+21. **Scalar subqueries read the outer row's fields and ran once per row.** `(SELECT …)` used as
+    a value was left in the plan by `Expression::materialize_subqueries`, which builds `IN` and
+    `EXISTS` subqueries once, and evaluated for every outer row with that row's variables in
+    scope. An unqualified column of the subquery that the outer table also has resolved to the
+    outer row's value, so `select v, (select max(v) from it) as x from it` returned each row's own
+    `v`, a filter `v >= (select max(v) from it)` kept every row, and the query took quadratic time
+    (a 4,000-row table took 3.7 s; a 1 GB table would have taken days). A subquery yielding
+    several rows or columns silently gave the first. Found while benchmarking against DuckDB on
+    2026-12-06; outside the model until then. The subquery is now evaluated once, before the
+    outer query, with the query's variables (`SemiJoinSet::eval_scalar`): NULL without a row, an
+    error for a second row or for not exactly one column (a SELECT list of several expressions
+    is rejected while planning). The model's `scalarSubquery` and `scalarValue` state this, and
+    `bindScalar_eq_perRow` proves that evaluating once equals evaluating per outer row whenever
+    there is an outer row. The differential test generates scalar subqueries over a table with
+    the outer table's column names, in WHERE and in the SELECT list; with the fix reverted it
+    reports 102 divergences in 40 scenarios (`scalar_subqueries_read_their_own_table_once`,
+    `scalar_subqueries_reject_several_rows_or_columns`).
+22. **A query that read stdin twice answered from an empty second read.** A subquery over the
+    outer stdin table, a set operation with stdin on both sides, or a CTE over stdin used twice
+    consumed standard input in its first reader, so `select v from it union all select v from it`
+    returned 3 rows for 6 and `v in (select v from it)` returned none. Only a join with stdin on
+    its right side was rejected. The planner now counts the stdin scans of the whole plan,
+    subqueries included, and rejects a second one (`stdin_read_more_than_once_is_rejected`).
 
 Findings 4–15 came from the differential test: its first version worked around 10 and 12 with
 parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
@@ -811,7 +834,9 @@ deliberate or need a product decision:
   generated query is parsed by the real parser, and printed with minimal parentheses, so the
   grouping of operators is checked against the model's explicit trees) but not modelled;
   neither is planning.
-* **Language outside the differential fragment**: scalar subqueries, non-equi/cross joins,
+* **Language outside the differential fragment**: scalar subqueries over the outer table itself
+  (the row pipeline of the test reads that table from stdin, which can be read only once; the
+  generated subqueries read another table with the same column names), non-equi/cross joins,
   GROUP AS, percentiles, approximate aggregates, DateTime/Host/HttpRequest values, object and
   array paths, and the function library beyond arithmetic and CAST remain outside the Lean model.
 * **Input formats**: JSON validation and selective parsing, ELB/ALB/S3/Squid/CLF/regex
@@ -863,6 +888,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `HashJoinTable`, `BatchHashJoinOperator`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.join_push_left_filter_pure` |
 | `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
+| `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort`, `BatchOffsetOperator`, `OffsetStream` | `Sort.compareRecords`, `Sort.topN`, `Sort.topN_offset_eq`, `Sort.prefixSort`, `prefixKey64_exact_interior`, `scanRows_offset_prefix` |
 | `Node::try_star_stream`, `JsonProjection::with_line`, `star_scan::decode_row` | `Sort.lateFilter`, `Sort.lateSort`, `Sort.lateTopN`, `Sort.lateFilterSort`, `Sort.lateFilterTopN` |

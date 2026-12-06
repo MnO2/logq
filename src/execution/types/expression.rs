@@ -105,21 +105,10 @@ impl Expression {
                 let val = inner.expression_value_impl(variables, scope, registry)?;
                 cast_value(val, cast_type)
             }
-            Expression::Subquery(node) => {
-                let mut stream = node
-                    .get(variables.clone(), registry.clone(), 0)
-                    .map_err(|_| ExpressionError::InvalidArguments)?;
-                if let Some(record) = stream.next().map_err(|_| ExpressionError::InvalidArguments)? {
-                    let tuples = record.to_tuples();
-                    if let Some((_, val)) = tuples.into_iter().next() {
-                        Ok(val)
-                    } else {
-                        Ok(Value::Null)
-                    }
-                } else {
-                    Ok(Value::Null)
-                }
-            }
+            // `Node::materialize_subqueries` replaces every scalar subquery with its value before
+            // a stream is built, so none reaches row evaluation. Evaluating it here with this
+            // row's variables would let the row's fields shadow the subquery's own columns.
+            Expression::Subquery(_) => Err(ExpressionError::InvalidArguments),
         }
     }
 }
@@ -718,7 +707,8 @@ impl Formula {
 impl Expression {
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
-            Expression::Constant(_) | Expression::Variable(_) | Expression::Subquery(_) => false,
+            Expression::Subquery(_) => true,
+            Expression::Constant(_) | Expression::Variable(_) => false,
             Expression::Logic(f) => f.has_subquery_formula(),
             Expression::Function(_, args) => args.iter().any(Named::has_subquery_formula),
             Expression::Branch(branches, else_expr) => {
@@ -741,7 +731,9 @@ impl Expression {
         match self {
             Expression::Constant(v) => Ok(Expression::Constant(v.clone())),
             Expression::Variable(p) => Ok(Expression::Variable(p.clone())),
-            Expression::Subquery(node) => Ok(Expression::Subquery(node.clone())),
+            Expression::Subquery(node) => Ok(Expression::Constant(
+                crate::execution::semi_join::SemiJoinSet::eval_scalar(node, variables, registry, threads, memory)?,
+            )),
             Expression::Logic(f) => Ok(Expression::Logic(Box::new(
                 f.materialize_subqueries(variables, registry, threads, memory)?,
             ))),

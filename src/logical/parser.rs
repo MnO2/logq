@@ -45,6 +45,12 @@ pub enum ParseError {
     StarGroupByUnsupported,
     #[error("{0}")]
     UnsupportedJoinType(String),
+    #[error("scalar subquery must return exactly one column, but its SELECT list has {0}")]
+    ScalarSubqueryColumns(usize),
+    #[error(
+        "Stdin can only be read once, but this query reads it {0} times (a subquery, a set operation or a repeated CTE reads it again)"
+    )]
+    StdinReadMoreThanOnce(usize),
 }
 
 impl From<RegistryError> for ParseError {
@@ -484,6 +490,9 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
             )?;
+            if let Some(columns) = output_arity(&inner_node).filter(|&columns| columns != 1) {
+                return Err(ParseError::ScalarSubqueryColumns(columns));
+            }
             Ok(Box::new(types::Expression::Subquery(Box::new(inner_node))))
         }
     }
@@ -960,6 +969,110 @@ fn rebuild_and_tree(conjuncts: Vec<ast::Expression>) -> Option<ast::Expression> 
     }
 }
 
+/// The number of columns a plan returns when its SELECT list fixes it (no `*`), as
+/// `semi_join::static_output_arity` computes it for the physical plan.
+fn output_arity(node: &types::Node) -> Option<usize> {
+    match node {
+        types::Node::Map(named_list, _) => {
+            (!named_list.iter().any(|named| matches!(named, types::Named::Star))).then_some(named_list.len())
+        }
+        types::Node::GroupBy(keys, aggregates, _) => Some(keys.len() + aggregates.len()),
+        types::Node::Filter(_, child)
+        | types::Node::Limit(_, child)
+        | types::Node::Offset(_, child)
+        | types::Node::OrderBy(_, _, child)
+        | types::Node::Distinct(child) => output_arity(child),
+        types::Node::Union(left, _) | types::Node::Intersect(left, _, _) | types::Node::Except(left, _, _) => {
+            output_arity(left)
+        }
+        _ => None,
+    }
+}
+
+/// How many times the plan reads standard input: every stdin scan, including those of
+/// subqueries, set-operation branches and each use of a CTE.
+fn stdin_reads(node: &types::Node) -> usize {
+    fn named(named: &types::Named) -> usize {
+        match named {
+            types::Named::Expression(e, _) => expression(e),
+            types::Named::Star => 0,
+        }
+    }
+    fn expression(e: &types::Expression) -> usize {
+        match e {
+            types::Expression::Constant(_) | types::Expression::Variable(_) => 0,
+            types::Expression::Logic(f) => formula(f),
+            types::Expression::Function(_, args) => args.iter().map(named).sum(),
+            types::Expression::Branch(branches, otherwise) => {
+                branches.iter().map(|(f, e)| formula(f) + expression(e)).sum::<usize>()
+                    + otherwise.as_deref().map_or(0, expression)
+            }
+            types::Expression::Cast(inner, _) => expression(inner),
+            types::Expression::Subquery(node) => stdin_reads(node),
+        }
+    }
+    fn formula(f: &types::Formula) -> usize {
+        match f {
+            types::Formula::InfixOperator(_, l, r) => formula(l) + formula(r),
+            types::Formula::PrefixOperator(_, inner) => formula(inner),
+            types::Formula::Constant(_) => 0,
+            types::Formula::Predicate(_, l, r) | types::Formula::Like(l, r) | types::Formula::NotLike(l, r) => {
+                expression(l) + expression(r)
+            }
+            types::Formula::IsNull(e)
+            | types::Formula::IsNotNull(e)
+            | types::Formula::IsMissing(e)
+            | types::Formula::IsNotMissing(e)
+            | types::Formula::ExpressionPredicate(e) => expression(e),
+            types::Formula::In(e, list) | types::Formula::NotIn(e, list) => {
+                expression(e) + list.iter().map(expression).sum::<usize>()
+            }
+            types::Formula::InSubquery(e, node) | types::Formula::NotInSubquery(e, node) => {
+                expression(e) + stdin_reads(node)
+            }
+            types::Formula::Exists(node) => stdin_reads(node),
+        }
+    }
+    fn aggregate(a: &types::NamedAggregate) -> usize {
+        match &a.aggregate {
+            types::Aggregate::Avg(n)
+            | types::Aggregate::Count(n)
+            | types::Aggregate::First(n)
+            | types::Aggregate::Last(n)
+            | types::Aggregate::Max(n)
+            | types::Aggregate::Min(n)
+            | types::Aggregate::Sum(n)
+            | types::Aggregate::CountDistinct(n)
+            | types::Aggregate::SumDistinct(n)
+            | types::Aggregate::AvgDistinct(n)
+            | types::Aggregate::ApproxCountDistinct(n)
+            | types::Aggregate::GroupAs(n) => named(n),
+            types::Aggregate::PercentileDisc(..) | types::Aggregate::ApproxPercentile(..) => 0,
+        }
+    }
+    match node {
+        types::Node::DataSource(ds, _) => usize::from(matches!(ds, common::DataSource::Stdin(..))),
+        types::Node::Filter(f, child) => formula(f) + stdin_reads(child),
+        types::Node::Map(list, child) => list.iter().map(named).sum::<usize>() + stdin_reads(child),
+        types::Node::GroupBy(_, aggregates, child) => {
+            aggregates.iter().map(aggregate).sum::<usize>() + stdin_reads(child)
+        }
+        types::Node::Limit(_, child)
+        | types::Node::Offset(_, child)
+        | types::Node::OrderBy(_, _, child)
+        | types::Node::Distinct(child)
+        | types::Node::Alias(_, _, child) => stdin_reads(child),
+        types::Node::CrossJoin(l, r)
+        | types::Node::Union(l, r)
+        | types::Node::Intersect(l, r, _)
+        | types::Node::Except(l, r, _) => stdin_reads(l) + stdin_reads(r),
+        types::Node::LeftJoin(l, r, on) => stdin_reads(l) + stdin_reads(r) + formula(on),
+        types::Node::HashJoin {
+            left, right, residual, ..
+        } => stdin_reads(left) + stdin_reads(right) + residual.as_deref().map_or(0, formula),
+    }
+}
+
 fn node_reads_stdin(node: &types::Node) -> bool {
     match node {
         types::Node::DataSource(ds, _) => matches!(ds, common::DataSource::Stdin(..)),
@@ -1107,7 +1220,12 @@ pub(crate) fn parse_query_top(
     registry: Arc<FunctionRegistry>,
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
-    parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes)
+    let node = parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes)?;
+    // A second read of stdin would see it already consumed and answer from no rows.
+    match stdin_reads(&node) {
+        reads if reads > 1 => Err(ParseError::StdinReadMoreThanOnce(reads)),
+        _ => Ok(node),
+    }
 }
 
 fn parse_query_top_with_ctes(

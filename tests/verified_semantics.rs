@@ -2472,3 +2472,196 @@ fn grace_hash_join_preserves_pipelined_error_precedence_and_limit_over_fallible_
         );
     }
 }
+
+/// Run `sql` over JSONL tables `(name, content, read from stdin)`; at most one reads stdin.
+fn query_tables(tables: &[(&str, &str, bool)], sql: &str, threads: usize, command: &str) -> Output {
+    let directory = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+    cmd.arg(command);
+    if command == "query" {
+        cmd.args(["--output", "json", "--threads", &threads.to_string()]);
+    }
+    cmd.stdin(Stdio::null());
+    for (name, content, stdin) in tables {
+        let path = directory.path().join(format!("{name}.jsonl"));
+        std::fs::write(&path, content).unwrap();
+        if *stdin {
+            cmd.args(["--table", &format!("{name}:jsonl=stdin")]);
+            cmd.stdin(Stdio::from(std::fs::File::open(&path).unwrap()));
+        } else {
+            cmd.args(["--table", &format!("{name}:jsonl={}", path.display())]);
+        }
+    }
+    cmd.arg(sql).output().unwrap()
+}
+
+const SCALAR_ROWS: &str = "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n";
+
+/// A scalar subquery is not correlated: it is evaluated once, over its own FROM, and an
+/// unqualified column inside it names that table's column, never the outer row's. It used to
+/// be run again for every outer row with the outer row's fields in scope, so
+/// `(select max(v) from it)` returned each row's own `v`, and the query took quadratic time.
+#[test]
+fn scalar_subqueries_read_their_own_table_once() {
+    // (query, the same query with its subquery over `f`, expected). The second form runs the
+    // outer query on the row pipeline: its table is stdin, which can be read only once, and `f`
+    // is a file of the same rows.
+    let cases = [
+        (
+            "select v, (select max(v) from it) as x from it",
+            "select v, (select max(v) from f) as x from it",
+            r#"[{"v":1,"x":3},{"v":2,"x":3},{"v":3,"x":3}]"#,
+        ),
+        (
+            "select v from it where v >= (select max(v) from it)",
+            "select v from it where v >= (select max(v) from f)",
+            r#"[{"v":3}]"#,
+        ),
+        (
+            "select v from it where v > (select avg(v) from it) order by v",
+            "select v from it where v > (select avg(v) from f) order by v",
+            r#"[{"v":3}]"#,
+        ),
+        (
+            "with m as (select max(v) as mv from it) select v from it where v >= (select mv from m)",
+            "with m as (select max(v) as mv from f) select v from it where v >= (select mv from m)",
+            r#"[{"v":3}]"#,
+        ),
+        (
+            "select v, count(*) as n from it group by v having v >= (select max(v) from it)",
+            "select v, count(*) as n from it group by v having v >= (select max(v) from f)",
+            r#"[{"v":3,"n":1}]"#,
+        ),
+        (
+            "select v, (select v from it where v > 100) as x from it",
+            "select v, (select v from f where v > 100) as x from it",
+            r#"[{"v":1,"x":null},{"v":2,"x":null},{"v":3,"x":null}]"#,
+        ),
+        (
+            "select v from it where v = (select v from it where v = 2)",
+            "select v from it where v = (select v from f where v = 2)",
+            r#"[{"v":2}]"#,
+        ),
+    ];
+    for (sql, row_sql, expected) in cases {
+        for threads in [1, 4] {
+            let output = query_tables(&[("it", SCALAR_ROWS, false)], sql, threads, "query");
+            assert!(
+                output.status.success(),
+                "threads {threads}: `{sql}` failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                expected,
+                "threads {threads}: `{sql}`"
+            );
+        }
+        let output = query_tables(
+            &[("it", SCALAR_ROWS, true), ("f", SCALAR_ROWS, false)],
+            row_sql,
+            1,
+            "query",
+        );
+        assert!(
+            output.status.success(),
+            "row: `{row_sql}` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected,
+            "row: `{row_sql}`"
+        );
+    }
+}
+
+/// SQL requires a scalar subquery to yield at most one row and exactly one column. A SELECT
+/// list of several expressions is rejected while planning (so `explain` rejects it too); more
+/// than one row, or a `SELECT *` row with several fields, is an error when the subquery runs.
+/// Both used to take the first column of the first row silently.
+#[test]
+fn scalar_subqueries_reject_several_rows_or_columns() {
+    let two_fields = "{\"v\":1,\"w\":2}\n";
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            SCALAR_ROWS,
+            "select v, (select v from it) as x from it",
+            "more than one row",
+        ),
+        (
+            SCALAR_ROWS,
+            "select v from it where v = (select v from it)",
+            "more than one row",
+        ),
+        (
+            SCALAR_ROWS,
+            "select (select v, v + 1 as w from it) as x from it",
+            "exactly one column",
+        ),
+        (
+            two_fields,
+            "select (select * from it) as x from it",
+            "exactly one column",
+        ),
+    ];
+    for (input, sql, message) in cases {
+        for threads in [1, 4] {
+            let output = query_tables(&[("it", input, false)], sql, threads, "query");
+            assert!(
+                !output.status.success(),
+                "threads {threads}: `{sql}` unexpectedly succeeded"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(message), "threads {threads}: `{sql}`: {stderr}");
+        }
+    }
+    let output = query_tables(
+        &[("it", SCALAR_ROWS, false)],
+        "select (select v, v + 1 as w from it) as x from it",
+        1,
+        "explain",
+    );
+    assert!(
+        !output.status.success(),
+        "explain accepted a two-column scalar subquery"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exactly one column"));
+    // `LIMIT 0` evaluates nothing, the subquery included (`Sort.topN_zero`-style short circuit).
+    let output = query_tables(
+        &[("it", SCALAR_ROWS, false)],
+        "select v, (select v from it) as x from it limit 0",
+        1,
+        "query",
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[]");
+}
+
+/// Standard input can be read only once. A query that reads it twice — a subquery over the
+/// outer stdin table, a set operation, a CTE used twice — used to see an empty second read
+/// and answer wrongly (`union all` returned 3 rows for 6). It is now rejected while planning,
+/// as a join over stdin on its right side already was. Reading stdin once, anywhere, is fine.
+#[test]
+fn stdin_read_more_than_once_is_rejected() {
+    for sql in [
+        "select v from it where v in (select v from it)",
+        "select v from it where exists (select v from it)",
+        "select v from it where v >= (select max(v) from it)",
+        "select v from it union all select v from it",
+        "with c as (select v from it) select v from c union all select v from c",
+    ] {
+        let output = query_tables(&[("it", SCALAR_ROWS, true)], sql, 1, "query");
+        assert!(!output.status.success(), "`{sql}` read stdin twice without an error");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Stdin can only be read once"), "`{sql}`: {stderr}");
+    }
+    let output = query_tables(
+        &[("f", SCALAR_ROWS, false), ("it", SCALAR_ROWS, true)],
+        "select v from f where v >= (select max(v) from it)",
+        1,
+        "query",
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), r#"[{"v":3}]"#);
+}
