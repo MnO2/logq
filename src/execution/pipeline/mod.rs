@@ -10,3 +10,4 @@ pub(crate) mod planner;
 pub(crate) mod sinks;
 pub(crate) mod source;
 pub(crate) mod streaming_sink;
+pub(crate) mod top_n_sink;

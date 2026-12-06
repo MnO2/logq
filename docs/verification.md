@@ -74,7 +74,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); left-side bucketed build (`INNER` and `LEFT`) and the swapped join as a permutation (with order and `FIRST` counterexamples); batch semi-join / anti-join (`IN`/`NOT IN (SELECT …)`) with NULL/MISSING counterexample and `EXISTS` `LIMIT 1`; external Grace Hash Join spill with `(left_seq, match_idx)` order & earliest-error restoration; `ColumnScope` scoped column resolution and pipelined 3-table chained hash joins | `HashJoinTable`, `BatchHashJoinOperator`, `GraceHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `resolve_column_path` (`src/execution/batch.rs`), `SemiJoinSet` (`src/execution/semi_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution, multiset multiplicities, partitioned hash-spill execution, and verified `LIMIT [OFFSET]` pushdown into `UNION ALL` (with unsound `UNION` distinct counterexample) | `BatchUnionOperator`, `RightRowBag`, `RightRowIndex::Spilled`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`), `push_limit_into_union_all` (`src/logical/optimizer.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
-| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, top-N with `OFFSET`, hash-partitioned top-N, prefix sort, external k-way merge sort, late materialization | `compare_records`, `direct_sort`, `BoundedTopN`, `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
+| [`Sort`](../lean/Logq/Sort.lean) | Comparators, stable sort, top-N, top-N with `OFFSET`, hash-partitioned top-N, prefix sort, external k-way merge sort, late materialization | `compare_records`, `direct_sort`, `BoundedTopN`, `ColumnTopN` and `MorselTopNStream` (per-worker top-N), `PrefixSortEncoder::sort`, `RowStore::sorted_order` (`columnar_sort.rs`), `SpilledRuns::into_merge` and `Merger` (`sort_spill.rs`) |
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
@@ -92,7 +92,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 318 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 319 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -170,7 +170,15 @@ f64):
   including 0; `topNLazy_eq_take`: the same with lazy materialisation of rejected rows
   (`try_push_lazy`), which decides acceptance without ordinals exactly as `try_push` does
   (`topNAcceptsLazy_eq`); `topN_offset_eq` and `topN_offset_zero`: `(topN (m + k)).drop m`
-  equals `((stable sort).drop m).take k` for every offset `m` and limit `k`.
+  equals `((stable sort).drop m).take k` for every offset `m` and limit `k`. The batch heap
+  `ColumnTopN` admits a row exactly when `topNAccepts` does — its keys against the worst
+  held row's, its position on a full tie — and keeps rows as `(values, position)`.
+* `topN_worker_heaps`: one heap per scan worker over *any* share of the input (the morsels it
+  happens to claim, not a contiguous range), comparing `(keys, position)`, and a merge of the
+  workers' candidates by `(keys, position)` return `topN` of the whole input, ties included.
+  `MorselTopNStream` positions a row by `(morsel, row in morsel)`, which orders rows as their
+  input indices do. With two contiguous shares this is `topN_merge`, the statement that the
+  top `k` of `xs ++ ys` is the top `k` of `topN k xs ++ topN k ys`.
 * `prefixSort_eq_stableSort`, `strategies_agree`: for any threshold, the prefix sort — phase 2
   comparing encoded slots, falling back to `compare_records` for the incomplete string,
   timestamp, host and request tags — returns the stable sort, given sound slot encodings
@@ -427,7 +435,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 318 headline theorems depends on anything other than Lean's three standard
+build if any of the 319 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -446,7 +454,7 @@ info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- partition
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- interpreter (LIMIT/OFFSET), HAVING rewrite/counterexamples & nested JSON pruning
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
-info: Logq/Audit.lean: 29 theorems checked: standard axioms only    -- sorting, top-N & hash-partitioned top-N
+info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- sorting, top-N, hash-partitioned & per-worker top-N
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- external merge sort
 info: Logq/Audit.lean:  7 theorems checked: standard axioms only    -- late materialization & top-N with OFFSET
 info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- bitmaps & i64/f64 kernels
@@ -905,6 +913,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `HashJoinTable::build_int64_index`, `build_utf8_index`, `build_generic_index` | `Join.prepend_chains` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort`, `BatchOffsetOperator`, `OffsetStream` | `Sort.compareRecords`, `Sort.topN`, `Sort.topN_offset_eq`, `Sort.prefixSort`, `prefixKey64_exact_interior`, `scanRows_offset_prefix` |
+| `ColumnTopN::push_batch`, `ColumnTopN::merge`, `MorselTopNStream` | `Sort.topNPush`, `Sort.topNAccepts`, `Sort.topN_eq_take`, `Sort.topN_worker_heaps` |
 | `Node::try_star_stream`, `JsonProjection::with_line`, `star_scan::decode_row` | `Sort.lateFilter`, `Sort.lateSort`, `Sort.lateTopN`, `Sort.lateFilterSort`, `Sort.lateFilterTopN` |
 | `RowStore::sorted_order`, `BatchOrderByOperator::spill`, `sort_records`, `SpilledRuns::into_merge`, `Merger` | `Sort.sortedRun_eq_stableSort`, `Sort.kWayMerge`, `Sort.MergePasses`, `Sort.externalSort`, `Sort.selectMin` |
 | `encode_number`, `encode_value` | `IEEE.encodeNumber64`, `IEEE.numericSlot` |

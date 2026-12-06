@@ -188,3 +188,40 @@ fn analyze_shows_approx_count_distinct_aggregating_in_parallel() {
         assert_eq!(answers(4), answers(1), "{sql}");
     }
 }
+
+/// `ORDER BY … LIMIT k` over a chunked source (plain CSV, `.gz`, `.zst`) keeps one bounded heap
+/// per scan worker across all of its chunks, comparing typed sort keys in place, instead of a
+/// fresh heap per chunk whose first `k` rows all become candidates; one heap merges the
+/// workers' candidates by their `(chunk, row)` positions.
+#[test]
+fn analyze_shows_top_n_keeping_one_heap_per_worker_over_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.csv");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    writeln!(file, "k,v,pad").unwrap();
+    for i in 0..60_000 {
+        writeln!(file, "{},{},{}", i % 7, (i * 7_919) % 10_007, "p".repeat(30)).unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    let spec = format!("csv={}", path.display());
+    let sql = "select k, v from it order by v desc, k asc limit 10";
+
+    let parallel = explain_analyze(&[("it", &spec)], sql, 4, None);
+    assert!(
+        parallel.contains("MorselTopNStream [source ChunkedStream, 3 workers, stages [SimpleProject], top-N 10"),
+        "{parallel}"
+    );
+    assert!(!parallel.contains("TopN(10)"), "no per-chunk heap: {parallel}");
+    assert!(parallel.contains("Rows: 10"), "{parallel}");
+    let answers = |threads: usize| {
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "csv", "--threads", &threads.to_string()])
+            .args(["--table", &format!("it:{spec}"), sql])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    assert_eq!(answers(4), answers(1), "{sql}");
+}

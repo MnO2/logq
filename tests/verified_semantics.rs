@@ -2762,3 +2762,68 @@ fn computed_comparisons_in_where_match_the_row_evaluator() {
         assert_all_fail(input, sql, "Type Mismatch");
     }
 }
+
+/// `topN_worker_heaps`: over a compressed table the parallel scan deals record-aligned chunks
+/// to its workers as they come, and each worker keeps one bounded heap across all of its
+/// chunks, comparing `(keys, input position)`; merging the heaps' candidates by
+/// `(keys, input position)` returns the sequential stable sort's first rows, ties across
+/// chunks included, at every thread count.
+#[test]
+fn top_n_worker_heaps_break_ties_by_input_position_across_chunks() {
+    use std::io::Write as _;
+    // About 1.9 MiB of rows, several chunks. `k` cycles with period 5; `n` is MISSING exactly
+    // on rows 998, 1998, …, which all have k = 4.
+    let mut text = String::new();
+    for i in 0..30_000u64 {
+        let k = (i * 3) % 5;
+        let n = if i % 1000 == 998 {
+            String::new()
+        } else {
+            format!(",\"n\":{}", i % 3)
+        };
+        text.push_str(&format!("{{\"i\":{i},\"k\":{k}{n},\"pad\":\"{}\"}}\n", "x".repeat(24)));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("t.jsonl.gz");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(text.as_bytes()).unwrap();
+    std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+    let rows = |rows: Vec<serde_json::Value>| serde_json::Value::Array(rows);
+    for (sql, expected) in [
+        (
+            "select i, k from it order by k asc limit 4",
+            rows([0, 5, 10, 15].map(|i| serde_json::json!({ "i": i, "k": 0 })).to_vec()),
+        ),
+        // DESC puts MISSING first; the 25 tied rows span the chunks, in input order.
+        (
+            "select i, k, n from it order by k desc, n desc limit 25",
+            rows(
+                (0..25u64)
+                    .map(|j| serde_json::json!({ "i": 998 + 1000 * j, "k": 4, "n": null }))
+                    .collect(),
+            ),
+        ),
+        // Every row ties: the first rows of the input.
+        (
+            "select i, pad from it order by pad limit 3",
+            rows(
+                (0..3)
+                    .map(|i| serde_json::json!({ "i": i, "pad": "x".repeat(24) }))
+                    .collect(),
+            ),
+        ),
+    ] {
+        for threads in [1, 2, 4, 8] {
+            let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "json", "--threads", &threads.to_string()])
+                .arg("--table")
+                .arg(format!("it:jsonl={}", path.display()))
+                .arg(sql)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(actual, expected, "{sql} at --threads {threads}");
+        }
+    }
+}

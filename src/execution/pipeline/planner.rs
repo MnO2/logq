@@ -20,7 +20,7 @@ use crate::execution::pipeline::chunked::{
     ChunkFormat, ChunkInput, ChunkedStreamSource, MIN_CHUNKED_STREAM_BUDGET, csv_parallel_threshold,
 };
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes};
-use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream};
+use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingStream, MorselTopNStream};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{
@@ -938,6 +938,20 @@ pub(crate) fn try_build_parallel_top_n(
                     Ok(pair) => pair,
                     Err(err) => return Some(Err(err)),
                 };
+            // Single-name keys: one heap per worker across all of its morsels, merged by
+            // `(keys, position)` into the final rows (`MorselTopNStream`).
+            if MorselTopNStream::supports_keys(sort_columns) {
+                let stream = MorselTopNStream::new(
+                    pipeline_source,
+                    ops,
+                    sort_columns,
+                    orderings,
+                    limit,
+                    options.threads,
+                    options.memory.clone(),
+                );
+                return Some(Ok(Box::new(stream) as Box<dyn BatchStream>));
+            }
             ops.push(WorkerOp::TopN {
                 sort_columns: sort_columns.to_vec(),
                 orderings: orderings.to_vec(),

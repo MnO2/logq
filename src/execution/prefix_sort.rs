@@ -298,6 +298,7 @@ impl BoundedTopN {
     /// The supplied keys must describe the record returned by `materialize`, in
     /// sort-key order. Rejected rows do not construct their payload; equal keys
     /// retain earlier input rows exactly as the eager heap does.
+    #[cfg(test)]
     pub(crate) fn try_push_lazy(
         &mut self,
         keys: &[Value],

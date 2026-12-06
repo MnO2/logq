@@ -459,3 +459,142 @@ fn top_n_surfaces_input_errors_like_one_thread() {
         }
     }
 }
+
+fn zstd(bytes: &[u8]) -> Vec<u8> {
+    zstd::stream::encode_all(bytes, 1).unwrap()
+}
+
+/// About 6 MiB of CSV records (the header first), which the chunked stream reader (plain CSV,
+/// `.csv.gz`, `.csv.zst`) cuts into a dozen record-aligned chunks of 512 KiB to 1 MiB. `k` has
+/// seven values and `n` a few (an empty field, NULL, in every ninth row), so every sort key
+/// ties across chunks; `s` needs quoting (commas, quotes, a line break); `id` is the input
+/// ordinal.
+fn chunked_csv_records() -> Vec<String> {
+    const STRINGS: [&str; 5] = ["alpha", "\"quoted, \"\"comma\"\"\"", "β", "\"two\nlines\"", "zeta"];
+    let mut rng = Rng(20_261_206);
+    let mut records = vec!["k,id,n,s,pad\n".to_string()];
+    let mut bytes = 0;
+    let mut row = 0u64;
+    while bytes < 6 * 1024 * 1024 {
+        let k = rng.below(7);
+        let n = match row % 9 {
+            0 => String::new(),
+            1 => "1.5".into(),
+            2 => "1".into(),
+            3 => "1.0".into(),
+            4 => "-0.0".into(),
+            _ => (row % 4).to_string(),
+        };
+        let s = STRINGS[rng.below(STRINGS.len() as u64) as usize];
+        let pad = "x".repeat(40 + (row % 13) as usize);
+        let record = format!("{k},{row},{n},{s},{pad}\n");
+        bytes += record.len();
+        records.push(record);
+        row += 1;
+    }
+    records
+}
+
+/// `ORDER BY … LIMIT k` over chunked sources keeps one heap per worker across its chunks; the
+/// candidates carry their `(chunk, row)` position, so ties resolve exactly as the sequential
+/// stable sort does (`topN_worker_heaps` in `lean/Logq/Sort.lean`), at every thread count and
+/// for every compression, and for limits that span several chunks.
+#[test]
+fn chunked_top_n_keeps_the_sequential_order_across_chunks() {
+    let records = chunked_csv_records();
+    let text = records.concat();
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().join("table.csv");
+    let gz = directory.path().join("table.csv.gz");
+    let zst = directory.path().join("table.csv.zst");
+    std::fs::write(&plain, &text).unwrap();
+    std::fs::write(&gz, gzip(text.as_bytes())).unwrap();
+    std::fs::write(&zst, zstd(text.as_bytes())).unwrap();
+    let (plain, gz, zst) = (
+        plain.display().to_string(),
+        gz.display().to_string(),
+        zst.display().to_string(),
+    );
+
+    for sql in [
+        "select k, id from it order by k asc limit 10",
+        "select k, n, id from it order by k desc, n asc limit 3000",
+        "select id, n from it order by n desc limit 25",
+        "select s, k, id from it order by s asc, k desc limit 7",
+        "select k, id, n from it where k >= 3 order by n asc, k asc limit 16384",
+        "select id, k from it order by id desc limit 5",
+        "select k, id from it order by k asc limit 0",
+    ] {
+        let stdin = rows(&logq("csv", None, Some(Path::new(&plain)), sql, &[]), sql);
+        let reference = rows(&logq("csv", Some(plain.as_str()), None, sql, &["--threads", "1"]), sql);
+        assert_eq!(reference, stdin, "{sql}: one thread differs from the stdin row reader");
+        for (name, table, settings) in [
+            ("csv", plain.as_str(), &["2", "4", "0"][..]),
+            ("csv.gz", gz.as_str(), &["3"][..]),
+            ("csv.zst", zst.as_str(), &["8"][..]),
+        ] {
+            for &threads in settings {
+                let actual = rows(
+                    &logq("csv", Some(table), None, sql, &["--threads", threads]),
+                    &format!("{sql} ({name}, {threads} threads)"),
+                );
+                assert_eq!(
+                    actual, reference,
+                    "{sql}: {name} with --threads {threads} differs from one thread"
+                );
+            }
+        }
+    }
+
+    // A limit above the input returns the whole stable sort.
+    let sql = format!("select k, id from it order by k desc limit {}", records.len() + 5);
+    let reference = rows(
+        &logq("csv", Some(plain.as_str()), None, &sql, &["--threads", "1"]),
+        &sql,
+    );
+    assert_eq!(reference.len(), records.len() - 1);
+    let actual = rows(&logq("csv", Some(gz.as_str()), None, &sql, &["--threads", "4"]), &sql);
+    assert_eq!(actual, reference, "{sql}: gzip with four threads");
+}
+
+/// The per-worker heaps read every chunk; when several chunks fail, the error is the first
+/// failing row's in input order, as on one thread, whichever worker meets it first.
+#[test]
+fn chunked_top_n_reports_the_first_error_in_input_order() {
+    let mut records = chunked_csv_records();
+    // Only the two rows with `k = 9` pass the filter: `n + 1` fails on a word (Invalid
+    // Arguments), `cast(s as int)` on another (Type Mismatch). They sit chunks apart; both
+    // orders are checked.
+    let early = records.len() / 10;
+    let late = records.len() - records.len() / 10;
+    let directory = tempfile::tempdir().unwrap();
+    let mut cases = Vec::new();
+    for (first, second, expected) in [
+        ("9,0,word,7,x\n", "9,0,1,zzz,x\n", "Invalid Arguments"),
+        ("9,0,1,zzz,x\n", "9,0,word,7,x\n", "Type Mismatch"),
+    ] {
+        records[early] = first.to_string();
+        records[late] = second.to_string();
+        let body = records.concat();
+        let index = cases.len();
+        let plain = directory.path().join(format!("bad-{index}.csv"));
+        let gz = directory.path().join(format!("bad-{index}.csv.gz"));
+        std::fs::write(&plain, &body).unwrap();
+        std::fs::write(&gz, gzip(body.as_bytes())).unwrap();
+        cases.push((plain.display().to_string(), gz.display().to_string(), expected));
+    }
+    let sql = "select k, id, n + 1 as m, cast(s as int) as c from it where k = 9 order by k asc limit 5";
+    for (plain, gz, expected) in cases {
+        let mut failures = Vec::new();
+        for (table, threads) in [(&plain, "1"), (&plain, "4"), (&plain, "0"), (&gz, "3")] {
+            let output = logq("csv", Some(table.as_str()), None, sql, &["--threads", threads]);
+            assert!(!output.status.success(), "{table} --threads {threads} must fail");
+            assert!(output.stdout.is_empty(), "no rows before the error");
+            failures.push(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        assert!(failures[0].contains(expected), "{expected}: {}", failures[0]);
+        for failure in &failures[1..] {
+            assert_eq!(failure, &failures[0], "the error depends on the thread count or layout");
+        }
+    }
+}

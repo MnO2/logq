@@ -1,11 +1,13 @@
 //! Batch ORDER BY. Without LIMIT it retains the input batches as columns, sorts normalized key
 //! entries in parallel and gathers sorted batches on demand (`columnar_sort`); when the retained
 //! rows outgrow `--max-memory` it spills sorted runs and merges them (`sort_spill`). With LIMIT
-//! it keeps a bounded top-N and materializes only accepted rows (`try_push_lazy`).
+//! it keeps a bounded top-N that compares typed keys in place and copies out only admitted rows
+//! (`ColumnTopN`).
 
 use crate::common::types::Value;
 use crate::execution::batch::*;
 use crate::execution::columnar_sort::{RowStore, SortKey};
+use crate::execution::columnar_top_n::{ColumnTopN, held_rows_to_columns};
 use crate::execution::json_batch_scan::typed_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::ordered_parallel::OrderedParallel;
@@ -312,22 +314,15 @@ impl BatchOrderByOperator {
     }
 
     fn consume_top_n(&mut self, limit: usize) -> StreamResult<()> {
-        let mut top_n = BoundedTopN::new(limit, self.sort_columns.clone(), self.orderings.clone());
         let simple_keys = self
             .sort_columns
             .iter()
             .all(|path| matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]));
-        let key_indices: Vec<_> = self
-            .sort_columns
-            .iter()
-            .map(|path| {
-                path.path_segments.first().and_then(|part| match part {
-                    PathSegment::AttrName(name) => self.schema.names.iter().rposition(|column| column == name),
-                    _ => None,
-                })
-            })
-            .collect();
-        let mut keys = Vec::with_capacity(self.sort_columns.len());
+        if simple_keys {
+            return self.consume_column_top_n(limit);
+        }
+        // Nested-path keys are evaluated on rows, as the row pipeline evaluates them.
+        let mut top_n = BoundedTopN::new(limit, self.sort_columns.clone(), self.orderings.clone());
         let track_memory = self.memory.is_enabled();
         while let Some(mut batch) = self.child.next_batch()? {
             let mut input_memory = MemoryReservation::new(self.memory.tracker());
@@ -338,25 +333,9 @@ impl BatchOrderByOperator {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
                 }
-                let admitted = if simple_keys {
-                    keys.clear();
-                    keys.extend(key_indices.iter().map(|index| {
-                        index.map_or(Value::Missing, |index| {
-                            BatchToRowAdapter::extract_value(&batch.columns[index], row)
-                        })
-                    }));
-                    top_n.try_push_lazy(&keys, || {
-                        let values = batch.columns.iter_mut().map(|column| take_value(column, row)).collect();
-                        Record::new(&self.schema.names, values)
-                    })?
-                } else {
-                    // Preserve nested-path semantics until a column-native
-                    // path evaluator is available for these less common keys.
-                    let values = batch.columns.iter_mut().map(|column| take_value(column, row)).collect();
-                    top_n.try_push(Record::new(&self.schema.names, values))?;
-                    true
-                };
-                if track_memory && admitted {
+                let values = batch.columns.iter_mut().map(|column| take_value(column, row)).collect();
+                top_n.try_push(Record::new(&self.schema.names, values))?;
+                if track_memory {
                     self.memory.resize(top_n.estimated_bytes())?;
                 }
             }
@@ -393,29 +372,31 @@ impl BatchOrderByOperator {
         Ok(())
     }
 
-    fn emit_sorted_values(&mut self, sorted_values: Vec<Vec<Value>>, total_rows: usize) -> StreamResult<()> {
-        let num_cols = self.schema.names.len();
-        let mut values: Vec<_> = sorted_values.into_iter().map(Vec::into_iter).collect();
-        let mut offset = 0;
-        while offset < total_rows {
-            let chunk_len = (total_rows - offset).min(BATCH_SIZE);
-            let mut columns = Vec::with_capacity(num_cols);
-            for column in values.iter_mut().take(num_cols) {
-                let chunk: Vec<Value> = column.by_ref().take(chunk_len).collect();
-                columns.push(TypedColumn::Mixed {
-                    data: chunk,
-                    null: Bitmap::all_set(chunk_len),
-                    missing: Bitmap::all_set(chunk_len),
-                });
+    /// Top-N on single-name keys: typed keys are compared in place and only admitted rows are
+    /// copied out of their batches (`ColumnTopN`); a row's position is its input index.
+    fn consume_column_top_n(&mut self, limit: usize) -> StreamResult<()> {
+        let mut top_n = ColumnTopN::new(limit, self.sort_keys());
+        let track_memory = self.memory.is_enabled();
+        let mut first_row = 0u64;
+        while let Some(mut batch) = self.child.next_batch()? {
+            let mut input_memory = MemoryReservation::new(self.memory.tracker());
+            if track_memory {
+                input_memory.add(estimate_batch(&batch))?;
             }
-            self.result_batches.push(ColumnBatch {
-                columns,
-                names: self.schema.names.clone(),
-                selection: SelectionVector::All,
-                len: chunk_len,
-            });
-            offset += chunk_len;
+            top_n.push_batch(0, first_row, &mut batch, &mut self.memory)?;
+            first_row += batch.len as u64;
         }
+        #[cfg(test)]
+        {
+            self.peak_retained_rows = top_n.peak_rows();
+        }
+        let rows = top_n.finish();
+        let total_rows = rows.len();
+        self.emit_sorted_values(held_rows_to_columns(rows, &self.schema.names), total_rows)
+    }
+
+    fn emit_sorted_values(&mut self, sorted_values: Vec<Vec<Value>>, total_rows: usize) -> StreamResult<()> {
+        self.result_batches = mixed_batches(sorted_values, total_rows, &self.schema.names);
         if self.memory.is_enabled() {
             let output_bytes = self
                 .result_batches
@@ -434,6 +415,33 @@ impl BatchOrderByOperator {
     fn peak_retained_rows(&self) -> usize {
         self.peak_retained_rows
     }
+}
+
+/// Sorted output columns cut into batches of `BATCH_SIZE` rows, each column `Mixed`.
+pub(crate) fn mixed_batches(sorted_values: Vec<Vec<Value>>, total_rows: usize, names: &[String]) -> Vec<ColumnBatch> {
+    let mut values: Vec<_> = sorted_values.into_iter().map(Vec::into_iter).collect();
+    let mut batches = Vec::with_capacity(total_rows.div_ceil(BATCH_SIZE));
+    let mut offset = 0;
+    while offset < total_rows {
+        let chunk_len = (total_rows - offset).min(BATCH_SIZE);
+        let columns = values
+            .iter_mut()
+            .take(names.len())
+            .map(|column| TypedColumn::Mixed {
+                data: column.by_ref().take(chunk_len).collect(),
+                null: Bitmap::all_set(chunk_len),
+                missing: Bitmap::all_set(chunk_len),
+            })
+            .collect();
+        batches.push(ColumnBatch {
+            columns,
+            names: names.to_vec(),
+            selection: SelectionVector::All,
+            len: chunk_len,
+        });
+        offset += chunk_len;
+    }
+    batches
 }
 
 /// Mixed columns already own Values; moving them avoids re-cloning strings,

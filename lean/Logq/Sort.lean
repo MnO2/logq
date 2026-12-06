@@ -35,6 +35,8 @@ Headline results:
   bounded heap per task and merging the tasks' candidates in task order through one more
   bounded heap returns exactly the sequential run over the whole input — order-exact with
   duplicate keys, the arrival ordinal standing in for the `(task, row)` tie-break.
+* `topN_worker_heaps`: one heap per worker over any share of the input, comparing by
+  `(keys, position)`, and a merge of the candidates by `(keys, position)` return the same.
 * `rankedCmp_lt_iff_of_lt`, `topNAcceptsLazy_eq`, `topNLazy_eq_take`: the lazy admission test
   without ordinals decides exactly as `try_push` does.
 * `popMax_unique`: the list abstraction of the heap picks the same root as any correct
@@ -1393,6 +1395,28 @@ theorem topN_partition_prune {cmp : α → α → Ordering} (hc : Lawful cmp) (k
   rw [take_stableSort_ranked_prune_flatten hc k buckets hnd_flat]
   rw [stableSort_ranked_eq_of_perm hc hperm hnd_flat]
   rw [List.map_take, ← stableSort_eq_map_ranked hc xs]
+
+/-- **One heap per worker across its morsels (`MorselTopNStream`, `ColumnTopN`).** Each scan
+worker keeps one bounded heap for all the morsels it claims — an arbitrary, not necessarily
+contiguous, share of the input — and compares rows by `(keys, position)` (`rankedCmp`), the
+position being the row's place in the input. The consumer sorts the workers' candidates by
+`(keys, position)` and takes `k`. That is exactly `topN cmp k xs`, ties included, for every way
+of dealing rows to workers: the workers' shares are any buckets whose union is the indexed
+input. (Rust's `(morsel, row in morsel)` positions order rows as their input indices do, so
+they compare exactly as the indices here.) With two contiguous shares this is `topN_merge`. -/
+theorem topN_worker_heaps {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat)
+    (xs : List α) (buckets : List (List (α × Nat)))
+    (hperm : buckets.flatten.Perm (xs.zipIdx 0)) :
+    ((stableSort (rankedCmp cmp)
+        (buckets.map (topN (rankedCmp cmp) k)).flatten).take k).map Prod.fst = topN cmp k xs := by
+  have hnd_flat : (buckets.flatten.map Prod.snd).Nodup :=
+    (hperm.map Prod.snd).nodup_iff.mpr (nodup_zipIdx_snd xs 0)
+  have heq : buckets.map (topN (rankedCmp cmp) k) =
+      buckets.map fun b => (stableSort (rankedCmp cmp) b).take k :=
+    List.map_congr_left fun b _ => topN_eq_take hc.ranked k b
+  rw [heq, take_stableSort_ranked_prune_flatten hc k buckets hnd_flat,
+    stableSort_ranked_eq_of_perm hc hperm hnd_flat, List.map_take, ← stableSort_eq_map_ranked hc xs,
+    topN_eq_take hc]
 
 end Merge
 

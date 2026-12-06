@@ -38,7 +38,8 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON/CSV/TSV projection, and per-alias scoped join projections |
 | `src/execution/parallel.rs` | Parallel-input eligibility, parallel framing `COUNT(*)` |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
-| `src/execution/prefix_sort.rs` | Sort-key encoding and bounded top-N heap |
+| `src/execution/prefix_sort.rs` | Sort-key encoding and the row-wise bounded top-N heap (nested-path sort keys, the row pipeline) |
+| `src/execution/columnar_top_n.rs` | `ColumnTopN`: bounded top-N over column batches, typed keys compared in place, rows positioned by `(chunk, row)` |
 | `src/execution/spill.rs`, `columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Zero-dependency LZ4-compressed external spill layer (framed `SpillSegment` with per-pass disk reclamation); columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
 | `src/app/batch_output.rs` | Batch-native NDJSON/JSON/CSV formatting, parallel for large results |
 | `src/execution/star_scan.rs` | `SELECT *` over JSONL files: zero-DOM `canonical_json_bytes` fast path for clean lines, falling back to full record decode for non-canonical lines |
@@ -382,7 +383,7 @@ file (`.gz` or `.zst` across JSONL, CSV, TSV, regex, and fixed formats), standar
 CSV/TSV and regex formats (`ChunkInput::Stdin`, read once; `stdin_reads_in_batches`), as well as single plain
 CSV/TSV files of at least 2 MiB (using a 3-state quote-aware RFC 4180 framer so multiline quoted
 fields are never split across chunks). `ChunkedStream` feeds `MorselStreamingStream`,
-`MorselAggregateStream`, `DISTINCT`, `ORDER BY ... LIMIT k` top-N, and `HashJoin` probing while
+`MorselAggregateStream`, `DISTINCT`, `MorselTopNStream` (`ORDER BY ... LIMIT k`), and `HashJoin` probing while
 preserving exact chunk order, earliest-error precedence, demand-driven cancellation, and
 `--max-memory` accounting (falling back to sequential streaming below 2 MiB so tight budgets stay
 available to stateful operators). Smaller plain files are scanned sequentially by the same batch
@@ -410,8 +411,8 @@ scan operator:
   workers emit it and run the stages above it.
 - **Chunk sizes and high-cardinality merging of a `ChunkedStream`**: streaming pipelines cut
   256 KiB chunks; aggregation, DISTINCT and top-N start at 512 KiB and, without a memory budget,
-  double every 8 chunks up to 2 MiB (`ramped_chunk_bytes`), since every chunk costs them a
-  partial state or a heap of candidates. The sizes depend on the chunk index only, so the chunk
+  double every 8 chunks up to 2 MiB (`ramped_chunk_bytes`), since every chunk costs aggregation
+  a partial state. The sizes depend on the chunk index only, so the chunk
   boundaries — and the order of float additions — are the same at every thread count. The
   consumer merges each chunk's partial state into the states before it; once a chunk's keys are
   mostly new, the following states are held unmerged and merged at the end by the partitioned
@@ -421,6 +422,13 @@ scan operator:
   per worker (or lazy per-file shards, or `ChunkedStream` segments), runs the
   worker operator chain directly into worker-local `PartialAggregateState`s, and
   merges states in exact morsel order.
+- **`MorselTopNStream`** (`top_n_sink.rs`): `ORDER BY … LIMIT k` with single-name sort keys.
+  Each worker keeps one `ColumnTopN` across every morsel it claims (a file range, a shard, the
+  chunks of a stream source in whatever order the workers win them) and offers it the
+  batches of its operator chain; the consumer merges the workers' candidates by
+  `(keys, position)`. A failing morsel stops later morsels from being claimed or finished,
+  while every earlier one is read to its end, so the error is the first failing row's in
+  input order.
 
 `COUNT(DISTINCT x)` is planned as two groupings when every aggregate of a GROUP BY is
 `COUNT(DISTINCT x)` of one plain column that is not a key (`rewrite_count_distinct` in
@@ -522,15 +530,24 @@ batches adaptively via `spill_output_batch_bytes(budget)` so downstream operator
 `ORDER BY ... LIMIT k`) stay comfortably inside the shared budget.
 
 Eligible `ORDER BY … LIMIT k` plans (k ≤ 16,384) run one bounded top-N heap per
-worker over the projected rows — each worker scans one contiguous range, one chunked stream
-segment, or one shard per task — and send only the candidates, in the worker's stable order;
-the consumer's own heap merges at most k rows per task, in task order, which returns
-exactly the sequential rows at every thread setting, duplicate keys included
-(`topN_flatten` in [verification](verification.md)). When the same plan shape
-sits above an eligible parallel GROUP BY, the merged output batches are instead
-each pruned to their local top k in parallel before the consumer's heap. Larger
-LIMITs keep the single consumer heap: per-worker heaps would multiply retained
-rows by the worker count.
+worker over the projected rows (`MorselTopNStream`). A worker keeps its heap across all the
+morsels it claims — its contiguous file range, its shards, or any of a stream source's
+record-aligned chunks — so a chunk's rows are only admitted when they beat the worst of the
+`k` best rows that worker has seen, rather than starting a new heap whose first `k` rows all
+become candidates. The heap (`ColumnTopN`, `columnar_top_n.rs`) compares a candidate's sort
+keys in place against its worst row's — typed cells, strings borrowed from the column — and
+copies only admitted rows out of the batch, as one `Vec<Value>` each. Every row carries its
+input position `(morsel, row in morsel)`; rows tied on every key are ordered by it, inside
+the heaps and in the consumer's merge of the workers' candidates by `(keys, position)`, so the
+result is exactly the sequential stable sort's first `k` rows at every thread setting and for
+every assignment of morsels to workers, duplicate keys included (`topN_worker_heaps` in
+[verification](verification.md)). The one-thread `BatchOrderByOperator` top-N and the
+per-batch pruning above a parallel GROUP BY use the same heap, with the input index as the
+position. Nested-path sort keys keep the row-wise heap (`BoundedTopN`) per task, merged by
+the consumer's heap in task order (`topN_flatten`). When the same plan shape sits above an
+eligible parallel GROUP BY, the merged output batches are instead each pruned to their local
+top k in parallel before the consumer's heap. Larger LIMITs keep the single consumer heap:
+per-worker heaps would multiply retained rows by the worker count.
 
 Input files must not change during a query. Plain non-CSV files are read at offsets into
 one 264 KiB window per worker (`FileRangeReader`), never mapped: only the windows
