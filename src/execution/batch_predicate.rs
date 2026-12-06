@@ -17,12 +17,85 @@ use crate::execution::batch_expression::BoundFormula;
 use crate::execution::types::{Expression, Formula, Relation, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::simd::bitmap::Bitmap;
-use crate::simd::filter_cache::evaluate_cached_two_pass;
 use crate::simd::kernels;
 use crate::syntax::ast::{PathExpr, PathSegment};
 use std::sync::Arc;
 
 type BytePredicate<'a> = dyn Fn(&[u8]) -> bool + 'a;
+
+/// `predicate` on the bytes of every row of a string column, in one pass. Comparing a row's
+/// bytes with a constant costs less than hashing them, which a cache of results per distinct
+/// value (`filter_cache`) did twice per row; low-cardinality columns arrive as `DictUtf8` and
+/// are evaluated per dictionary entry instead.
+fn evaluate_utf8_rows(data: &[u8], offsets: &[u32], predicate: &BytePredicate<'_>, len: usize) -> Bitmap {
+    let mut result = Bitmap::all_unset(len);
+    for row in 0..len {
+        if predicate(&data[offsets[row] as usize..offsets[row + 1] as usize]) {
+            result.set(row);
+        }
+    }
+    result
+}
+
+/// The membership test of a string `IN` list: a scan of up to eight items, a set beyond.
+fn utf8_membership<'a>(needles: &'a [&'a [u8]]) -> Box<BytePredicate<'a>> {
+    if needles.len() <= 8 {
+        Box::new(move |field: &[u8]| needles.contains(&field))
+    } else {
+        let set: hashbrown::HashSet<&[u8]> = needles.iter().copied().collect();
+        Box::new(move |field: &[u8]| set.contains(field))
+    }
+}
+
+/// A `LIKE` pattern that needs no regex: without `_`, and with its literal text in one piece
+/// between `%`s, it is an equality (`like_lits_iff` in `lean/Logq/Like.lean`), a prefix test
+/// (`like_prefix_iff`), a suffix test (`like_suffix_iff`), a substring test (`like_infix_iff`),
+/// or true for every string (`like_any`); runs of `%` act as one (`like_collapse_any_iff`).
+/// The theorems are over characters; on valid UTF-8 — every `Utf8` cell, and the pattern — a
+/// byte-level prefix, suffix or substring match of a valid UTF-8 needle is a match on character
+/// boundaries, so the byte tests decide the same.
+enum LikeShape<'p> {
+    Exact(&'p [u8]),
+    Prefix(&'p [u8]),
+    Suffix(&'p [u8]),
+    Contains(memchr::memmem::Finder<'p>),
+    Any,
+}
+
+impl<'p> LikeShape<'p> {
+    fn of(pattern: &'p str) -> Option<Self> {
+        if pattern.contains('_') {
+            return None;
+        }
+        let mut pieces = pattern.split('%').filter(|piece| !piece.is_empty());
+        let literal = pieces.next();
+        if pieces.next().is_some() {
+            return None;
+        }
+        let leading = pattern.starts_with('%');
+        let trailing = pattern.ends_with('%');
+        Some(match literal {
+            None if pattern.is_empty() => LikeShape::Exact(b""),
+            None => LikeShape::Any,
+            Some(text) => match (leading, trailing) {
+                (false, false) => LikeShape::Exact(text.as_bytes()),
+                (false, true) => LikeShape::Prefix(text.as_bytes()),
+                (true, false) => LikeShape::Suffix(text.as_bytes()),
+                (true, true) => LikeShape::Contains(memchr::memmem::Finder::new(text.as_bytes())),
+            },
+        })
+    }
+
+    fn matches(&self, text: &[u8]) -> bool {
+        match self {
+            LikeShape::Exact(literal) => text == *literal,
+            LikeShape::Prefix(literal) => text.starts_with(literal),
+            LikeShape::Suffix(literal) => text.ends_with(literal),
+            LikeShape::Contains(finder) => finder.find(text).is_some(),
+            LikeShape::Any => true,
+        }
+    }
+}
 
 /// TRUE and UNKNOWN must remain distinct until the complete WHERE formula is
 /// evaluated. In particular, NOT UNKNOWN is UNKNOWN, and an UNKNOWN left side
@@ -640,7 +713,7 @@ fn evaluate_column_in_truth(
             let matched = if needles.is_empty() {
                 Bitmap::all_unset(len)
             } else {
-                evaluate_cached_two_pass(data, offsets, &|field: &[u8]| needles.contains(&field), len)
+                evaluate_utf8_rows(data, offsets, &*utf8_membership(&needles), len)
             };
             (matched, null.and(missing))
         }
@@ -695,7 +768,7 @@ fn evaluate_column_vs_constant(
     len: usize,
 ) -> StreamResult<Bitmap> {
     match (col, constant) {
-        // String equality -- use filter cache for dedup
+        // String equality: compare each row's bytes.
         (
             TypedColumn::Utf8 {
                 data,
@@ -706,7 +779,7 @@ fn evaluate_column_vs_constant(
             Value::String(needle),
         ) if matches!(relation, Relation::Equal) => {
             let needle_bytes = needle.as_bytes();
-            let bm = evaluate_cached_two_pass(data, offsets, &|field: &[u8]| field == needle_bytes, len);
+            let bm = evaluate_utf8_rows(data, offsets, &|field: &[u8]| field == needle_bytes, len);
             if col.all_present(len) {
                 Ok(bm)
             } else {
@@ -725,7 +798,7 @@ fn evaluate_column_vs_constant(
             Value::String(needle),
         ) if matches!(relation, Relation::NotEqual) => {
             let needle_bytes = needle.as_bytes();
-            let bm = evaluate_cached_two_pass(data, offsets, &|field: &[u8]| field != needle_bytes, len);
+            let bm = evaluate_utf8_rows(data, offsets, &|field: &[u8]| field != needle_bytes, len);
             if col.all_present(len) {
                 Ok(bm)
             } else {
@@ -733,7 +806,7 @@ fn evaluate_column_vs_constant(
                 Ok(bm.and(&valid))
             }
         }
-        // String ordering comparisons -- use filter cache with byte comparison
+        // String ordering comparisons: compare each row's bytes.
         (
             TypedColumn::Utf8 {
                 data,
@@ -755,7 +828,7 @@ fn evaluate_column_vs_constant(
                 Relation::LessEqual => Box::new(|field: &[u8]| field <= needle_bytes),
                 _ => unreachable!(),
             };
-            let bm = evaluate_cached_two_pass(data, offsets, &*cmp_fn, len);
+            let bm = evaluate_utf8_rows(data, offsets, &*cmp_fn, len);
             if col.all_present(len) {
                 Ok(bm)
             } else {
@@ -887,6 +960,38 @@ fn try_dict_like_pushdown(
             yes: Bitmap::all_unset(batch.len),
             unknown,
         }));
+    }
+    if let Some(shape) = LikeShape::of(&pattern) {
+        let mut yes = Bitmap::all_unset(batch.len);
+        match col {
+            TypedColumn::DictUtf8 {
+                dict_data,
+                dict_offsets,
+                codes,
+                ..
+            } => {
+                let matches: Vec<bool> = dict_offsets
+                    .windows(2)
+                    .map(|entry| shape.matches(&dict_data[entry[0] as usize..entry[1] as usize]) != is_not_like)
+                    .collect();
+                for row in 0..batch.len {
+                    if valid.is_set(row) && matches[codes[row] as usize] {
+                        yes.set(row);
+                    }
+                }
+            }
+            TypedColumn::Utf8 { data, offsets, .. } => {
+                for row in 0..batch.len {
+                    if valid.is_set(row)
+                        && shape.matches(&data[offsets[row] as usize..offsets[row + 1] as usize]) != is_not_like
+                    {
+                        yes.set(row);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        return Ok(Some(PredicateTruth { yes, unknown }));
     }
     let yes = crate::execution::types::with_like_regex(&pattern, |re| {
         let mut yes = Bitmap::all_unset(batch.len);
@@ -1037,6 +1142,37 @@ fn flip_relation(r: &Relation) -> Relation {
         Relation::LessThan => Relation::MoreThan,
         Relation::GreaterEqual => Relation::LessEqual,
         Relation::LessEqual => Relation::GreaterEqual,
+    }
+}
+
+#[cfg(test)]
+mod like_shape_tests {
+    use super::LikeShape;
+
+    /// Every pattern the byte tests take decides like the LIKE regex, on strings with
+    /// multibyte characters, line breaks and the pattern's own characters.
+    #[test]
+    fn like_shapes_decide_like_the_regex() {
+        let pieces = ["", "a", "é", "ab", "\n", ".", "*", "%", "_", "%%", "b\\"];
+        let texts = [
+            "", "a", "b", "ab", "ba", "aab", "é", "aé", "éa", "a\nb", "\na", "a.b", "a*", "%", "b\\", "xé%y",
+        ];
+        let mut checked = 0;
+        for first in pieces {
+            for second in pieces {
+                for third in pieces {
+                    let pattern = format!("{first}{second}{third}");
+                    let Some(shape) = LikeShape::of(&pattern) else { continue };
+                    checked += 1;
+                    for text in texts {
+                        let expected =
+                            crate::execution::types::with_like_regex(&pattern, |re| re.is_match(text)).unwrap();
+                        assert_eq!(shape.matches(text.as_bytes()), expected, "{pattern:?} on {text:?}");
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
     }
 }
 
