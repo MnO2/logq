@@ -11,7 +11,7 @@ use chrono::TimeZone;
 use chrono::Timelike;
 use ordered_float::OrderedFloat;
 
-/// Parsed local calendar fields and UTC offset of timestamp text ([`parse_rfc3339_bytes`]).
+/// Parsed local calendar fields and UTC offset of timestamp text ([`parse_timestamp_spellings`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParsedRfc3339 {
     pub(crate) year: i32,
@@ -114,39 +114,115 @@ fn parse_offset_suffix(suffix: &[u8]) -> Option<i32> {
     Some(if sign == b'+' { magnitude } else { -magnitude })
 }
 
-/// Fast ASCII parser of ISO 8601 / RFC 3339 timestamp text, the spellings DuckDB's
-/// `CAST(… AS TIMESTAMP)` reads: `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
-/// `hh:mm:ss` with an optional `.` fraction, then an optional offset ([`parse_offset_suffix`]),
-/// possibly after one space, so the text logq prints for a timestamp reads back.
-/// No offset is UTC and a date alone its midnight, UTC; the first nine fraction digits are
-/// kept and further ones dropped, as `chrono` drops them. A leap second (`:60`) and a comma
-/// before the fraction are rejected, as DuckDB rejects them. Text this path does not read goes
-/// to `chrono`'s RFC 3339 reader ([`parse_rfc3339_slow`]), which adds the Unicode minus sign
-/// in an `−HH:MM` offset.
+/// Timestamp text ([`parse_timestamp_spellings`]), read first by a fast ASCII path for the
+/// usual RFC 3339 spellings (`Z` or `±HH:MM`, up to nine fraction digits), which keeps this
+/// function small enough to inline into the column kernels; every other spelling goes on to
+/// [`parse_timestamp_spellings`].
 #[inline]
 pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
-    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
-        if let (Some(y_hi), Some(y_lo), Some(month), Some(day)) = (
+    if bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && matches!(bytes[10], b'T' | b't' | b' ')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+    {
+        if let (Some(y_hi), Some(y_lo), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
             parse_2_digits(bytes, 0),
             parse_2_digits(bytes, 2),
             parse_2_digits(bytes, 5),
             parse_2_digits(bytes, 8),
+            parse_2_digits(bytes, 11),
+            parse_2_digits(bytes, 14),
+            parse_2_digits(bytes, 17),
         ) {
             let year = (y_hi * 100 + y_lo) as i32;
-            if (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month) {
-                return Ok(ParsedRfc3339 {
-                    year,
-                    month,
-                    day,
-                    hour: 0,
-                    minute: 0,
-                    second: 0,
-                    nanos: 0,
-                    offset_secs: 0,
-                });
+            if (1..=12).contains(&month)
+                && day >= 1
+                && day <= days_in_month(year, month)
+                && hour <= 23
+                && minute <= 59
+                && second <= 59
+            {
+                let mut pos = 19usize;
+                let mut nanos = 0u32;
+                let mut frac_ok = true;
+                if bytes.get(pos) == Some(&b'.') {
+                    pos += 1;
+                    let start = pos;
+                    let mut scale = 100_000_000u32;
+                    while let Some(&b) = bytes.get(pos) {
+                        let d = b.wrapping_sub(b'0');
+                        if d >= 10 {
+                            break;
+                        }
+                        if scale > 0 {
+                            nanos += u32::from(d) * scale;
+                            scale /= 10;
+                        } else {
+                            // >9 fractional digits: the other spellings' path drops the rest.
+                            frac_ok = false;
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    if pos == start {
+                        frac_ok = false;
+                    }
+                }
+                if frac_ok {
+                    match bytes.get(pos) {
+                        Some(b'Z' | b'z') if pos + 1 == bytes.len() => {
+                            return Ok(ParsedRfc3339 {
+                                year,
+                                month,
+                                day,
+                                hour,
+                                minute,
+                                second,
+                                nanos,
+                                offset_secs: 0,
+                            });
+                        }
+                        Some(&sign @ (b'+' | b'-')) if pos + 6 == bytes.len() && bytes[pos + 3] == b':' => {
+                            if let (Some(oh), Some(om)) =
+                                (parse_2_digits(bytes, pos + 1), parse_2_digits(bytes, pos + 4))
+                            {
+                                if oh <= 23 && om <= 59 {
+                                    let mag = (oh * 3600 + om * 60) as i32;
+                                    let offset_secs = if sign == b'+' { mag } else { -mag };
+                                    return Ok(ParsedRfc3339 {
+                                        year,
+                                        month,
+                                        day,
+                                        hour,
+                                        minute,
+                                        second,
+                                        nanos,
+                                        offset_secs,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
+    parse_timestamp_spellings(bytes)
+}
+
+/// ISO 8601 / RFC 3339 timestamp text, the spellings DuckDB's `CAST(… AS TIMESTAMP)` reads: `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
+/// `hh:mm:ss` with an optional `.` fraction, then an optional offset ([`parse_offset_suffix`]),
+/// possibly after one space, so the text logq prints for a timestamp reads back.
+/// No offset is UTC and a date alone its midnight, UTC; the first nine fraction digits are
+/// kept and further ones dropped, as `chrono` drops them. A leap second (`:60`) and a comma
+/// before the fraction are rejected, as DuckDB rejects them. Text this does not read goes to
+/// `chrono`'s RFC 3339 reader ([`parse_rfc3339_slow`]), which adds the Unicode minus sign in
+/// an `−HH:MM` offset. Out of line, so that [`parse_rfc3339_bytes`] stays small.
+#[inline(never)]
+fn parse_timestamp_spellings(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
     if bytes.len() >= 19
         && bytes[4] == b'-'
         && bytes[7] == b'-'
@@ -193,13 +269,18 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
                     }
                 }
                 if frac_ok {
-                    // One space may precede a written offset, as in the text logq prints for a
-                    // timestamp (`2026-07-11 00:05:00 +00:00`).
-                    let suffix = match &bytes[pos..] {
-                        [b' ', offset @ ..] if !offset.is_empty() => offset,
-                        suffix => suffix,
+                    // `Z`, the usual ending, first; then the other offsets, of which one space may
+                    // precede a written one, as in the text logq prints for a timestamp
+                    // (`2026-07-11 00:05:00 +00:00`).
+                    let offset = if pos + 1 == bytes.len() && matches!(bytes[pos], b'Z' | b'z') {
+                        Some(0)
+                    } else {
+                        match &bytes[pos..] {
+                            [b' ', offset @ ..] if !offset.is_empty() => parse_offset_suffix(offset),
+                            suffix => parse_offset_suffix(suffix),
+                        }
                     };
-                    if let Some(offset_secs) = parse_offset_suffix(suffix) {
+                    if let Some(offset_secs) = offset {
                         return Ok(ParsedRfc3339 {
                             year,
                             month,
@@ -212,6 +293,29 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
                         });
                     }
                 }
+            }
+        }
+    }
+    // A date alone: its midnight, UTC.
+    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        if let (Some(y_hi), Some(y_lo), Some(month), Some(day)) = (
+            parse_2_digits(bytes, 0),
+            parse_2_digits(bytes, 2),
+            parse_2_digits(bytes, 5),
+            parse_2_digits(bytes, 8),
+        ) {
+            let year = (y_hi * 100 + y_lo) as i32;
+            if (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month) {
+                return Ok(ParsedRfc3339 {
+                    year,
+                    month,
+                    day,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    nanos: 0,
+                    offset_secs: 0,
+                });
             }
         }
     }
@@ -239,7 +343,7 @@ fn parse_rfc3339_slow(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
     })
 }
 
-/// Parses ISO 8601 / RFC 3339 timestamp text ([`parse_rfc3339_bytes`]) into a `DateTime<FixedOffset>`.
+/// Parses ISO 8601 / RFC 3339 timestamp text ([`parse_timestamp_spellings`]) into a `DateTime<FixedOffset>`.
 #[inline]
 pub(crate) fn parse_timestamp_str(s: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
     parse_rfc3339_bytes(s.as_bytes())?.to_datetime()

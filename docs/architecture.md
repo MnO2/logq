@@ -664,9 +664,11 @@ timestamp, and `CAST(x AS TIMESTAMP)` (alias `DATETIME`) turns into one, with th
 `±HH:MM`, `±HHMM` or `±HH`, possibly after a space (as logq prints timestamps, so its output
 reads back); none means UTC, and a date alone is its midnight, UTC. Text that is
 not a timestamp is the function's `Invalid Arguments`, or the cast's `Type Mismatch`
-(`try_cast(x, 'timestamp')` gives NULL). A fast ASCII path reads every such spelling; what it
-does not read goes to `chrono`'s RFC 3339 reader, which adds only the Unicode minus sign in a
-`−HH:MM` offset. The ELB/ALB time-bucket grouping (`TimeBucketProjection`) reads text the same
+(`try_cast(x, 'timestamp')` gives NULL). A fast ASCII path, small enough to inline into the
+column kernels, reads the usual RFC 3339 spellings (`Z` or `±HH:MM`, up to nine fraction
+digits); every other spelling goes to an out-of-line reader of the whole grammar
+(`parse_timestamp_spellings`), and what that does not read to `chrono`'s RFC 3339 reader, which
+adds only the Unicode minus sign in a `−HH:MM` offset. The ELB/ALB time-bucket grouping (`TimeBucketProjection`) reads text the same
 way, so ALB's `request_creation_time` string buckets on every pipeline.
 
 DuckDB 2.0.1's `ts::timestamp` reads such text too but drops the offset (keeping the local
