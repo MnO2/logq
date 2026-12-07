@@ -653,7 +653,8 @@ impl CsvBatchScanOperator {
                 let mut headers = Vec::with_capacity(self.record.len());
                 for i in 0..self.record.len() {
                     let (bytes, _) = self.record.field_bytes(i);
-                    let name = std::str::from_utf8(bytes).map_err(|_| StreamError::Reader)?;
+                    let name = std::str::from_utf8(bytes)
+                        .map_err(|_| StreamError::Reader("invalid CSV/TSV input".to_string()))?;
                     headers.push(name.to_string());
                 }
                 let (col_map, has_projected_cols) = Self::build_col_map(&headers, &self.schema.names);
@@ -661,9 +662,9 @@ impl CsvBatchScanOperator {
                 self.has_projected_cols = has_projected_cols;
                 Ok(true)
             }
-            Err(_) => {
+            Err(err) => {
                 self.done = true;
-                Err(StreamError::Reader)
+                Err(StreamError::from(err))
             }
         }
     }
@@ -676,7 +677,7 @@ impl CsvBatchScanOperator {
         let col_map = self.col_map.as_ref().expect("headers initialized");
 
         if !self.record_reader.has_pending() {
-            let window = await_fill_buf(&mut *self.reader).map_err(|_| StreamError::Reader)?;
+            let window = await_fill_buf(&mut *self.reader).map_err(|err| StreamError::Reader(err.to_string()))?;
             if window.is_empty() {
                 return Ok(None);
             }
@@ -686,7 +687,7 @@ impl CsvBatchScanOperator {
                     let line_end = if nl > 0 && line[nl - 1] == b'\r' { nl - 1 } else { nl };
                     let Ok(line_str) = std::str::from_utf8(&line[..line_end]) else {
                         self.reader.consume(nl + 1);
-                        return Err(StreamError::Reader);
+                        return Err(StreamError::Reader("invalid CSV/TSV input".to_string()));
                     };
                     for col in columns.iter_mut() {
                         col.begin_row();
@@ -726,7 +727,7 @@ impl CsvBatchScanOperator {
         let read_ok = self
             .record_reader
             .read_record(&mut *self.reader, &mut self.record)
-            .map_err(|_| StreamError::Reader)?;
+            .map_err(StreamError::from)?;
         if !read_ok {
             return Ok(None);
         }
@@ -735,7 +736,7 @@ impl CsvBatchScanOperator {
         for i in 0..num_fields {
             let (bytes, _) = self.record.field_bytes(i);
             if std::str::from_utf8(bytes).is_err() {
-                return Err(StreamError::Reader);
+                return Err(StreamError::Reader("invalid CSV/TSV input".to_string()));
             }
         }
 

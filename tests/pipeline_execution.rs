@@ -188,28 +188,36 @@ fn morsel_streaming_respects_max_memory_budget() {
     );
     assert_eq!(budgeted_ok.stdout, single.stdout);
 
-    // Tiny budget fails cleanly without deadlock.
-    let budgeted_fail = run_cli(
-        &[
-            "query",
-            "--output",
-            "csv",
-            "--threads",
-            "4",
-            "--max-memory",
-            "1KiB",
-            "--table",
-            &table,
-            sql,
-        ],
-        None,
-    );
-    assert!(!budgeted_fail.status.success());
-    assert!(
-        String::from_utf8_lossy(&budgeted_fail.stderr).contains("memory budget"),
-        "expected memory budget error, got: {}",
-        String::from_utf8_lossy(&budgeted_fail.stderr)
-    );
+    // Tight budgets (256KiB, 1KiB) must still succeed deterministically at every thread count
+    // for pure streaming filter+project queries without emitting partial output and failing.
+    for budget in ["256KiB", "1KiB"] {
+        for threads in ["1", "4", "12"] {
+            let budgeted = run_cli(
+                &[
+                    "query",
+                    "--output",
+                    "csv",
+                    "--threads",
+                    threads,
+                    "--max-memory",
+                    budget,
+                    "--table",
+                    &table,
+                    sql,
+                ],
+                None,
+            );
+            assert!(
+                budgeted.status.success(),
+                "streaming query failed under --max-memory {budget} --threads {threads}: {}",
+                String::from_utf8_lossy(&budgeted.stderr)
+            );
+            assert_eq!(
+                budgeted.stdout, single.stdout,
+                "output mismatch under --max-memory {budget} --threads {threads}"
+            );
+        }
+    }
 }
 
 /// An ungrouped `COUNT(*)` over a fixed format frames lines without building columns, one

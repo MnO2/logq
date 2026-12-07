@@ -102,11 +102,8 @@ impl ChunkFormat {
         }
     }
 
-    fn open_error(&self) -> StreamError {
-        match self {
-            ChunkFormat::Regex { .. } => StreamError::Get(CreateStreamError::Reader),
-            _ => StreamError::Get(CreateStreamError::Io),
-        }
+    fn open_error(&self, err: crate::execution::datasource::ReaderError) -> StreamError {
+        StreamError::Get(CreateStreamError::from(err))
     }
 
     pub(crate) fn open_chunk(&self, chunk: StreamChunk, cancelled: Arc<AtomicBool>) -> Box<dyn BatchStream> {
@@ -176,9 +173,10 @@ impl ChunkedStreamSource {
 pub(crate) struct StreamChunk {
     pub(crate) data: Vec<u8>,
     pub(crate) reservation: MemoryReservation,
-    /// When true, an underlying I/O or decompression error occurred immediately after `data`;
-    /// the scanner processes every valid record in `data` first, then raises `StreamError::Reader`.
-    pub(crate) terminal_read_error: bool,
+    /// When `Some(msg)`, an underlying I/O or decompression error occurred immediately after
+    /// `data`; the scanner processes every valid record in `data` first, then raises
+    /// `StreamError::Reader(msg)`.
+    pub(crate) terminal_read_error: Option<String>,
     pub(crate) csv_headers: Option<Arc<Vec<String>>>,
 }
 
@@ -189,7 +187,7 @@ struct ChunkReader {
     cursor: io::Cursor<Vec<u8>>,
     _reservation: MemoryReservation,
     cancelled: Arc<AtomicBool>,
-    terminal_read_error: bool,
+    terminal_read_error: Option<String>,
 }
 
 impl Read for ChunkReader {
@@ -198,8 +196,10 @@ impl Read for ChunkReader {
             return Ok(0);
         }
         let n = self.cursor.read(output)?;
-        if n == 0 && self.terminal_read_error {
-            return Err(io::Error::other("stream read error"));
+        if n == 0 {
+            if let Some(msg) = &self.terminal_read_error {
+                return Err(io::Error::other(msg.clone()));
+            }
         }
         Ok(n)
     }
@@ -211,8 +211,10 @@ impl BufRead for ChunkReader {
             return Ok(&[]);
         }
         let buf = self.cursor.fill_buf()?;
-        if buf.is_empty() && self.terminal_read_error {
-            return Err(io::Error::other("stream read error"));
+        if buf.is_empty() {
+            if let Some(msg) = &self.terminal_read_error {
+                return Err(io::Error::other(msg.clone()));
+            }
         }
         Ok(buf)
     }
@@ -267,13 +269,15 @@ pub(crate) fn chunk_params(base_bytes: usize, workers: usize, memory: &MemoryTra
     }
 }
 
+type FramedChunk = (Vec<u8>, MemoryReservation, Option<String>);
+
 /// Read complete `\n`-terminated lines into a chunk of at least `target_bytes`.
 fn read_line_chunk(
     reader: &mut dyn BufRead,
     target_bytes: usize,
     memory: &MemoryTracker,
     cancelled: &AtomicBool,
-) -> StreamResult<Option<(Vec<u8>, MemoryReservation, bool)>> {
+) -> StreamResult<Option<FramedChunk>> {
     let mut data = Vec::new();
     let mut reservation = MemoryReservation::new(memory.clone());
 
@@ -284,10 +288,10 @@ fn read_line_chunk(
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Ok(Some((data, reservation, true))),
+            Err(err) => return Ok(Some((data, reservation, Some(err.to_string())))),
         };
         if buf.is_empty() {
-            return Ok((!data.is_empty()).then_some((data, reservation, false)));
+            return Ok((!data.is_empty()).then_some((data, reservation, None)));
         }
 
         let (take, finished) = if data.len() >= target_bytes {
@@ -316,7 +320,7 @@ fn read_line_chunk(
         reader.consume(take);
 
         if finished {
-            return Ok(Some((data, reservation, false)));
+            return Ok(Some((data, reservation, None)));
         }
     }
 }
@@ -337,7 +341,7 @@ fn read_csv_chunk(
     target_bytes: usize,
     memory: &MemoryTracker,
     cancelled: &AtomicBool,
-) -> StreamResult<Option<(Vec<u8>, MemoryReservation, bool)>> {
+) -> StreamResult<Option<FramedChunk>> {
     let mut data = Vec::new();
     let mut reservation = MemoryReservation::new(memory.clone());
     let mut state = QuoteState::Unquoted { field_start: true };
@@ -349,10 +353,10 @@ fn read_csv_chunk(
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Ok(Some((data, reservation, true))),
+            Err(err) => return Ok(Some((data, reservation, Some(err.to_string())))),
         };
         if buf.is_empty() {
-            return Ok((!data.is_empty()).then_some((data, reservation, false)));
+            return Ok((!data.is_empty()).then_some((data, reservation, None)));
         }
 
         let mut cursor = 0usize;
@@ -431,7 +435,7 @@ fn read_csv_chunk(
         reader.consume(cursor);
 
         if finished {
-            return Ok(Some((data, reservation, false)));
+            return Ok(Some((data, reservation, None)));
         }
     }
 }
@@ -484,8 +488,8 @@ pub(crate) fn spawn_chunked_feeder(
                 };
                 let raw = match opened {
                     Ok(reader) => reader,
-                    Err(_) => {
-                        if tx.send((0, Err(source.format.open_error()))).is_ok() {
+                    Err(err) => {
+                        if tx.send((0, Err(source.format.open_error(err)))).is_ok() {
                             guard.produced = 1;
                         }
                         return;
@@ -497,8 +501,8 @@ pub(crate) fn spawn_chunked_feeder(
                     ChunkFormat::Delimited { delimiter, .. } => match read_csv_header(&mut reader, *delimiter) {
                         Ok(Some(headers)) => (Some(*delimiter), Some(Arc::new(headers))),
                         Ok(None) => return, // empty or BOM-only file -> 0 chunks
-                        Err(_) => {
-                            if tx.send((0, Err(StreamError::Reader))).is_ok() {
+                        Err(err) => {
+                            if tx.send((0, Err(StreamError::from(err)))).is_ok() {
                                 guard.produced = 1;
                             }
                             return;
@@ -519,6 +523,7 @@ pub(crate) fn spawn_chunked_feeder(
                     match next {
                         Ok(Some((data, reservation, terminal_read_error))) => {
                             let id = guard.produced;
+                            let had_error = terminal_read_error.is_some();
                             let chunk = StreamChunk {
                                 data,
                                 reservation,
@@ -529,7 +534,7 @@ pub(crate) fn spawn_chunked_feeder(
                                 break;
                             }
                             guard.produced += 1;
-                            if terminal_read_error {
+                            if had_error {
                                 break;
                             }
                         }
@@ -631,13 +636,13 @@ mod tests {
                 while let Some((chunk_bytes, res, terminal)) =
                     read_csv_chunk(&mut rdr, b',', target, &memory, &cancelled).unwrap()
                 {
-                    assert!(!terminal);
+                    assert!(terminal.is_none());
                     let mut scan = CsvBatchScanOperator::new_projected_with_headers(
                         Box::new(ChunkReader {
                             cursor: io::Cursor::new(chunk_bytes),
                             _reservation: res,
                             cancelled: Arc::new(AtomicBool::new(false)),
-                            terminal_read_error: false,
+                            terminal_read_error: None,
                         }),
                         b',',
                         headers.clone(),
@@ -682,13 +687,13 @@ mod tests {
             },
         );
         let (chunk_bytes, res, terminal) = read_line_chunk(&mut rdr, 1024, &memory, &cancelled).unwrap().unwrap();
-        assert!(terminal);
+        assert!(terminal.is_some());
         let mut scan = JsonBatchScanOperator::new_projected(
             Box::new(ChunkReader {
                 cursor: io::Cursor::new(chunk_bytes),
                 _reservation: res,
                 cancelled: Arc::new(AtomicBool::new(false)),
-                terminal_read_error: true,
+                terminal_read_error: terminal,
             }),
             JsonProjection::from_roots(vec!["a".into()]),
         );

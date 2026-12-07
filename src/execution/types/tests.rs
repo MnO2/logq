@@ -172,7 +172,7 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
     );
     let query = Node::GroupBy(vec![], aggregates, Box::new(input));
     let mut stream = query.get(Variables::new(), registry, 4).unwrap();
-    assert!(matches!(stream.next(), Err(StreamError::Reader)));
+    assert!(matches!(stream.next(), Err(StreamError::Reader(_))));
 }
 
 #[test]
@@ -478,7 +478,7 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
                         Err(error) => break error,
                     }
                 };
-                assert!(matches!(error, StreamError::Reader), "{error:?}");
+                assert!(matches!(error, StreamError::Reader(_)), "{error:?}");
                 assert_eq!(actual, expected, "streamed rows precede the error");
             }
         }

@@ -264,3 +264,128 @@ fn parser_rejects_empty_order_by_unclosed_comment_and_deep_nesting_cleanly() {
         "expected depth limit diagnostic, got {output:#?}"
     );
 }
+
+#[test]
+fn input_io_and_cli_errors_include_context_without_query_caret() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Missing file reports the path and OS error without a bogus `--> query:1:1`.
+    let missing = dir.path().join("does-not-exist.jsonl");
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={}", missing.display()),
+            "select a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("does-not-exist.jsonl"), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    // 2. Directory passed as file reports the path and OS error without `--> query:1:1`.
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={}", dir.path().display()),
+            "select a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(&dir.path().display().to_string()), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    // 3. Missing second shard reports the missing shard path without `--> query:1:1`.
+    let good = dir.path().join("good.jsonl");
+    std::fs::write(&good, "{\"a\":1}\n").unwrap();
+    let missing2 = dir.path().join("missing-shard-2.jsonl");
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={},{}", good.display(), missing2.display()),
+            "select a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("missing-shard-2.jsonl"), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    // 4. Corrupt JSON line reports JSON detail without `--> query:1:1`.
+    let bad_json = dir.path().join("bad.jsonl");
+    std::fs::write(&bad_json, "{not valid json\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={}", bad_json.display()),
+            "select a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("Reader Error: invalid JSON input"), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    // 5. Corrupt CSV quotes report CSV detail without `--> query:1:1`.
+    let bad_csv = dir.path().join("bad.csv");
+    std::fs::write(&bad_csv, "a,b\n\"unterminated,1\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:csv={}", bad_csv.display()),
+            "select a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("Reader Error: invalid CSV/TSV input"), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    // 6. Truncated `.gz` file reports the gzip/IO reason without `--> query:1:1`.
+    let bad_gz = dir.path().join("trunc.jsonl.gz");
+    // Valid 10-byte gzip header followed by truncated body.
+    std::fs::write(&bad_gz, [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0x03]).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={}", bad_gz.display()),
+            "select a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("Reader Error:"), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    // 7. Invalid --table spec and invalid format name include the offending token.
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--table", "bad_spec_no_colon", "select a from it"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("'bad_spec_no_colon'"), "{stderr:#?}");
+    assert!(stderr.contains("NAME:FORMAT=PATH"), "{stderr:#?}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--table", "it:xml=a.xml", "select a from it"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("'xml'"), "{stderr:#?}");
+    assert!(stderr.contains("supported formats"), "{stderr:#?}");
+}

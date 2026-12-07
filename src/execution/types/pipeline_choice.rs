@@ -448,6 +448,21 @@ impl Node {
         }
     }
 
+    pub(super) fn has_hash_join(&self) -> bool {
+        match self {
+            Node::HashJoin { .. } => true,
+            Node::Map(_, source)
+            | Node::Filter(source, _)
+            | Node::Distinct(source)
+            | Node::Limit(_, source)
+            | Node::Offset(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::GroupBy(_, _, source)
+            | Node::Alias(_, _, source) => source.has_hash_join(),
+            _ => false,
+        }
+    }
+
     pub(super) fn prefix_requires_row_scan(&self) -> bool {
         match self {
             Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), _) => {

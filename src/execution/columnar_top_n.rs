@@ -16,7 +16,7 @@ use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ColumnValueRef, Ty
 use crate::execution::columnar_sort::SortKey;
 use crate::execution::memory::{MemoryReservation, estimate_values};
 use crate::execution::prefix_sort::{compare_value_with_str, compare_values};
-use crate::execution::types::StreamResult;
+use crate::execution::types::{StreamError, StreamResult};
 use std::cmp::Ordering as CmpOrdering;
 
 /// A row's place in the input: the chunk (morsel) it was read in and its index there. Pairs
@@ -132,6 +132,8 @@ impl ColumnTopN {
 
     /// Offer every active row of `batch`; row `i` is at `(chunk, first_row + i)`. Rows that
     /// are admitted are moved out of the batch. `memory` is resized to the retained bytes after
+    /// Offer every active row of `batch`. Admitted rows are moved out of `batch` via
+    /// `take_value`, leaving placeholders behind. `memory` is updated to [`Self::retained_bytes`] on
     /// each admission, so a budget fails at the same row as the row-wise heap.
     pub(crate) fn push_batch(
         &mut self,
@@ -140,8 +142,29 @@ impl ColumnTopN {
         batch: &mut ColumnBatch,
         memory: &mut MemoryReservation,
     ) -> StreamResult<()> {
+        if self
+            .push_batch_or_spill_at(chunk, first_row, batch, memory, false)?
+            .is_some()
+        {
+            return Err(StreamError::MemoryBudgetExceeded);
+        }
+        Ok(())
+    }
+
+    /// Offer every active row of `batch`. When `allow_spill` is true and growing `memory` exceeds
+    /// the budget after admitting `row`, returns `Ok(Some(row + 1))` (with rows `0..=row` already
+    /// held in the heap and rows `row + 1..batch.len` untouched in `batch`) so the caller can
+    /// spill the heap and continue into external merge sort without losing or duplicating rows.
+    pub(crate) fn push_batch_or_spill_at(
+        &mut self,
+        chunk: u64,
+        first_row: u64,
+        batch: &mut ColumnBatch,
+        memory: &mut MemoryReservation,
+        allow_spill: bool,
+    ) -> StreamResult<Option<usize>> {
         if self.limit == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let track = memory.is_enabled();
         for row in 0..batch.len {
@@ -174,10 +197,16 @@ impl ColumnTopN {
             }
             self.retained_bytes = self.retained_bytes.saturating_add(bytes);
             if track {
-                memory.resize(self.retained_bytes())?;
+                match memory.resize(self.retained_bytes()) {
+                    Ok(()) => {}
+                    Err(StreamError::MemoryBudgetExceeded) if allow_spill => {
+                        return Ok(Some(row + 1));
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn sift_up(&mut self, mut index: usize) {

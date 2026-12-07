@@ -298,7 +298,7 @@ impl BatchStream for JsonFileScan {
         }
         if self.stream.is_none() {
             let reader = crate::execution::datasource::open_path(&self.path)
-                .map_err(|_| StreamError::Get(CreateStreamError::Io))?;
+                .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
             self.stream = Some(JsonBatchScanOperator::new_projected(
                 Box::new(BufReader::with_capacity(
                     64 * 1024,
@@ -342,7 +342,7 @@ impl BatchStream for CsvFileScan {
         }
         if self.stream.is_none() {
             let reader = crate::execution::datasource::open_path(&self.path)
-                .map_err(|_| StreamError::Get(CreateStreamError::Io))?;
+                .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
             self.stream = Some(CsvBatchScanOperator::new_projected(
                 Box::new(BufReader::with_capacity(
                     64 * 1024,
@@ -385,9 +385,8 @@ impl BatchStream for RegexFileScan {
             return Ok(None);
         }
         if self.stream.is_none() {
-            // The row reader fails a shard it cannot open with `Reader Error`.
             let reader = crate::execution::datasource::open_path(&self.path)
-                .map_err(|_| StreamError::Get(CreateStreamError::Reader))?;
+                .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
             self.stream = Some(self.scan.open(Box::new(BufReader::with_capacity(
                 64 * 1024,
                 CancellableReader {

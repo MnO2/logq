@@ -65,6 +65,7 @@ struct StreamingShared {
     state: Mutex<ReorderState>,
     consumer_cv: Condvar,
     claim_cv: Condvar,
+    mem_cv: Condvar,
     cancelled_atomic: Arc<AtomicBool>,
 }
 
@@ -264,6 +265,7 @@ impl MorselStreamingStream {
             }),
             consumer_cv: Condvar::new(),
             claim_cv: Condvar::new(),
+            mem_cv: Condvar::new(),
             cancelled_atomic: Arc::new(AtomicBool::new(false)),
         });
         let pending = if workers > 0 && total_morsels > 0 {
@@ -381,7 +383,10 @@ impl MorselStreamingStream {
                     let batch = batch.compact_if_sparse(compact_divisor);
                     let mut reservation = MemoryReservation::new(memory.clone());
                     if reservation.is_enabled() {
-                        reservation.add(estimate_batch(&batch))?;
+                        let bytes = estimate_batch(&batch);
+                        if !Self::reserve_with_backpressure(&shared, morsel, bytes, &memory, &mut reservation)? {
+                            break;
+                        }
                     }
                     if !Self::push_batch(&shared, morsel, batch, reservation) {
                         break;
@@ -393,6 +398,44 @@ impl MorselStreamingStream {
             .unwrap_or_else(|_| Err(StreamError::General("parallel pipeline worker panicked".into())));
 
             Self::finish_morsel(&shared, morsel, result);
+        }
+    }
+
+    /// Reserve `bytes` for a batch on `morsel` with deadlock-free memory backpressure.
+    ///
+    /// Lookahead morsels (`morsel > next_emit`) leave at least half of `--max-memory` free for
+    /// the head morsel and downstream stateful operators; if headroom is temporarily tight,
+    /// they wait on `mem_cv` until the consumer drains earlier batches or advances `next_emit`.
+    /// Returns `Ok(false)` if the stream was cancelled or cut off by an earlier error.
+    fn reserve_with_backpressure(
+        shared: &StreamingShared,
+        morsel: usize,
+        bytes: usize,
+        memory: &MemoryTracker,
+        reservation: &mut MemoryReservation,
+    ) -> StreamResult<bool> {
+        let Some(limit) = memory.limit() else {
+            return Ok(true);
+        };
+        let lookahead_floor = (limit / 4).saturating_mul(3);
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.cancelled || morsel >= st.error_cutoff || morsel < st.next_emit {
+                return Ok(false);
+            }
+            let ahead_of_head = morsel > st.next_emit;
+            let head_queued = !st.slots.is_empty() && !st.slots[0].batches.is_empty();
+            if ahead_of_head && memory.available().unwrap_or(0) < bytes.saturating_add(lookahead_floor) {
+                st = shared.mem_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            match reservation.add(bytes) {
+                Ok(()) => return Ok(true),
+                Err(StreamError::MemoryBudgetExceeded) if ahead_of_head || head_queued => {
+                    st = shared.mem_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -464,6 +507,7 @@ impl MorselStreamingStream {
         if wake_claim {
             shared.claim_cv.notify_all();
         }
+        shared.mem_cv.notify_all();
         if wake_consumer {
             shared.consumer_cv.notify_one();
         }
@@ -487,6 +531,7 @@ impl MorselStreamingStream {
             cv.notify_all();
         }
         self.shared.claim_cv.notify_all();
+        self.shared.mem_cv.notify_all();
         self.shared.consumer_cv.notify_all();
         for handle in self.workers.borrow_mut().drain(..) {
             let _ = handle.join();
@@ -515,6 +560,7 @@ impl BatchStream for MorselStreamingStream {
         }
         if let Some((batch, reservation)) = self.local_batches.borrow_mut().pop_front() {
             drop(reservation);
+            self.shared.mem_cv.notify_all();
             return Ok(Some(batch));
         }
         if let Err(error) = self.start_workers() {
@@ -524,6 +570,7 @@ impl BatchStream for MorselStreamingStream {
 
         let mut wake_space: Option<Arc<Condvar>> = None;
         let mut wake_claims: usize = 0;
+        let mut advanced_emit = false;
         let event = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -539,6 +586,10 @@ impl BatchStream for MorselStreamingStream {
                     while wake_claims > 0 {
                         self.shared.claim_cv.notify_one();
                         wake_claims -= 1;
+                    }
+                    if advanced_emit {
+                        self.shared.mem_cv.notify_all();
+                        advanced_emit = false;
                     }
                     st.consumer_waiting = true;
                     st = self.shared.consumer_cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -561,6 +612,7 @@ impl BatchStream for MorselStreamingStream {
                     {
                         let slot = st.slots.pop_front().unwrap();
                         st.next_emit += 1;
+                        advanced_emit = true;
                         st.free_cvs.push(slot.space_cv);
                         if st.claim_waiters > wake_claims {
                             wake_claims += 1;
@@ -571,6 +623,7 @@ impl BatchStream for MorselStreamingStream {
                 if st.slots[0].done {
                     let slot = st.slots.pop_front().unwrap();
                     st.next_emit += 1;
+                    advanced_emit = true;
                     st.free_cvs.push(slot.space_cv);
                     if st.claim_waiters > wake_claims {
                         wake_claims += 1;
@@ -589,6 +642,10 @@ impl BatchStream for MorselStreamingStream {
                     self.shared.claim_cv.notify_one();
                     wake_claims -= 1;
                 }
+                if advanced_emit {
+                    self.shared.mem_cv.notify_all();
+                    advanced_emit = false;
+                }
                 st.consumer_waiting = true;
                 st = self.shared.consumer_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 st.consumer_waiting = false;
@@ -600,10 +657,14 @@ impl BatchStream for MorselStreamingStream {
         for _ in 0..wake_claims {
             self.shared.claim_cv.notify_one();
         }
+        if advanced_emit {
+            self.shared.mem_cv.notify_all();
+        }
 
         match event {
             ConsumerEvent::Batch(mut batch, reservation) => {
                 drop(reservation);
+                self.shared.mem_cv.notify_all();
                 if let Some(remaining) = self.remaining {
                     let active = batch.selection.count_active(batch.len);
                     if active >= remaining {
@@ -656,5 +717,77 @@ impl BatchStream for MorselStreamingStream {
 impl Drop for MorselStreamingStream {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::field_analysis::JsonProjection;
+    use crate::execution::pipeline::source::{FileInput, MorselSplit, PipelineSource};
+    use std::io::Write;
+
+    #[test]
+    fn morsel_streaming_tiny_budget_fails_without_deadlock_and_tight_budget_backpressures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.jsonl");
+        {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            for i in 0..4_000usize {
+                writeln!(file, "{{\"id\":{i},\"msg\":\"payload-{i:06}-0123456789abcdef\"}}").unwrap();
+            }
+        }
+
+        let proj = JsonProjection::from_roots(vec!["id".into(), "msg".into()]);
+        let input = Arc::new(FileInput::open(&path).expect("temp file opens"));
+
+        // A budget smaller than a single batch must fail cleanly with MemoryBudgetExceeded (no deadlock).
+        let tiny_mem = MemoryTracker::new(Some(1024));
+        let mut tiny_stream = MorselStreamingStream::new(
+            PipelineSource::FileJson {
+                input: input.clone(),
+                projection: proj.clone(),
+            },
+            Vec::new(),
+            4,
+            MorselSplit::DynamicStreaming,
+            None,
+            tiny_mem.clone(),
+        );
+        let mut saw_budget_err = false;
+        while let Some(res) = match tiny_stream.next_batch() {
+            Ok(Some(b)) => Some(Ok(b)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        } {
+            if let Err(StreamError::MemoryBudgetExceeded) = res {
+                saw_budget_err = true;
+                break;
+            }
+        }
+        assert!(saw_budget_err, "tiny budget must fail with MemoryBudgetExceeded");
+        drop(tiny_stream);
+        assert_eq!(tiny_mem.used(), 0);
+
+        // A tight budget that fits >= 2 batches must backpressure and succeed without failing.
+        let tight_mem = MemoryTracker::new(Some(512 * 1024));
+        let mut ok_stream = MorselStreamingStream::new(
+            PipelineSource::FileJson {
+                input,
+                projection: proj,
+            },
+            Vec::new(),
+            4,
+            MorselSplit::DynamicStreaming,
+            None,
+            tight_mem.clone(),
+        );
+        let mut rows = 0usize;
+        while let Some(batch) = ok_stream.next_batch().unwrap() {
+            rows += batch.selection.count_active(batch.len);
+        }
+        assert_eq!(rows, 4_000);
+        drop(ok_stream);
+        assert_eq!(tight_mem.used(), 0);
     }
 }

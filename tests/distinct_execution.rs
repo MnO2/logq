@@ -563,3 +563,41 @@ fn grouped_count_distinct_counts_in_the_parallel_merge_at_every_thread_count() {
         );
     }
 }
+
+#[test]
+fn low_cardinality_distinct_succeeds_deterministically_under_256kib_at_12_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("distinct_12.jsonl");
+    let mut text = String::new();
+    let mut i = 0usize;
+    while text.len() < 4 * 1024 * 1024 {
+        text.push_str(&format!(
+            "{{\"s\":\"val-{:02}\",\"pad\":\"padding-0123456789abcdef\"}}\n",
+            i % 12
+        ));
+        i += 1;
+    }
+    std::fs::write(&path, &text).unwrap();
+    let table = path.display().to_string();
+    let sql = "select distinct s from it";
+
+    let reference = rows(&logq("jsonl", Some(&table), None, sql, &["--threads", "1"]), sql);
+    assert_eq!(reference.len(), 12);
+
+    for run in 0..3 {
+        for threads in ["1", "4", "12"] {
+            let output = logq(
+                "jsonl",
+                Some(&table),
+                None,
+                sql,
+                &["--threads", threads, "--max-memory", "256KiB"],
+            );
+            assert_eq!(
+                rows(&output, &format!("run {run}, --threads {threads}, 256KiB")),
+                reference,
+                "SELECT DISTINCT under 256KiB failed or drifted at --threads {threads} (run {run})"
+            );
+        }
+    }
+}

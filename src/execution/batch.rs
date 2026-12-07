@@ -1203,7 +1203,7 @@ mod tests {
             assert_eq!(factory_active.get(), 0, "previous file remains open");
             opened += 1;
             if opened == 3 {
-                return Err(crate::execution::types::StreamError::Reader);
+                return Err(crate::execution::types::StreamError::Reader("test error".to_string()));
             }
             factory_active.set(1);
             Ok(Some(Box::new(TrackedBatch {
@@ -1216,7 +1216,7 @@ mod tests {
         assert_eq!(active.get(), 1);
         assert!(matches!(
             stream.next_batch(),
-            Err(crate::execution::types::StreamError::Reader)
+            Err(crate::execution::types::StreamError::Reader(_))
         ));
         assert_eq!(active.get(), 0);
     }

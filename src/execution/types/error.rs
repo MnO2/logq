@@ -17,10 +17,10 @@ pub(crate) type CreateStreamResult<T> = result::Result<T, CreateStreamError>;
 
 #[derive(thiserror::Error, PartialEq, Eq, Debug)]
 pub enum CreateStreamError {
-    #[error("Io Error")]
-    Io,
-    #[error("Reader Error")]
-    Reader,
+    #[error("Io Error: {0}")]
+    Io(String),
+    #[error("Reader Error: {0}")]
+    Reader(String),
     /// A row error raised while a blocking operator (sort, top-N, grouping) consumed its input
     /// during stream construction; it keeps the original error for the diagnostic.
     #[error("{0}")]
@@ -30,14 +30,18 @@ pub enum CreateStreamError {
 }
 
 impl From<io::Error> for CreateStreamError {
-    fn from(_: io::Error) -> CreateStreamError {
-        CreateStreamError::Io
+    fn from(error: io::Error) -> CreateStreamError {
+        CreateStreamError::Io(error.to_string())
     }
 }
 
 impl From<ReaderError> for CreateStreamError {
-    fn from(_: ReaderError) -> CreateStreamError {
-        CreateStreamError::Reader
+    fn from(error: ReaderError) -> CreateStreamError {
+        match error {
+            ReaderError::IoPath(path, err) => CreateStreamError::Io(format!("{}: {err}", path.display())),
+            ReaderError::Io(err) => CreateStreamError::Io(err.to_string()),
+            other => CreateStreamError::Reader(other.detail()),
+        }
     }
 }
 
@@ -60,8 +64,8 @@ pub enum StreamError {
     Evaluate(#[from] EvaluateError),
     #[error("{0}")]
     Expression(#[from] ExpressionError),
-    #[error("Reader Error")]
-    Reader,
+    #[error("Reader Error: {0}")]
+    Reader(String),
     /// An aggregate's own error, with its kind and message (`Acc.step` in
     /// `lean/Logq/Aggregate.lean` for `InvalidType`).
     #[error("{0}")]
@@ -73,8 +77,13 @@ pub enum StreamError {
 }
 
 impl From<ReaderError> for StreamError {
-    fn from(_: ReaderError) -> StreamError {
-        StreamError::Reader
+    fn from(error: ReaderError) -> StreamError {
+        match error {
+            ReaderError::IoPath(path, err) => {
+                StreamError::Get(CreateStreamError::Io(format!("{}: {err}", path.display())))
+            }
+            other => StreamError::Reader(other.detail()),
+        }
     }
 }
 

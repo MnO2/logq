@@ -110,7 +110,7 @@ impl Node {
                                             );
                                         wrap_scope(Box::new(scan))
                                     })
-                                    .map_err(|_| CreateStreamError::Io),
+                                    .map_err(CreateStreamError::from),
                             );
                         }
                         if let Some(delim) = crate::execution::datasource::delimited_separator(file_format) {
@@ -126,7 +126,7 @@ impl Node {
                                             );
                                         wrap_scope(Box::new(scan))
                                     })
-                                    .map_err(|_| CreateStreamError::Io),
+                                    .map_err(CreateStreamError::from),
                             );
                         }
                         if crate::execution::datasource::is_regex_format(file_format) {
@@ -134,14 +134,13 @@ impl Node {
                                 Ok(scan) => scan,
                                 Err(error) => return Some(Err(error)),
                             };
-                            // The row reader fails a file it cannot open with `Reader Error`.
                             return Some(
                                 open(data_source)
                                     .map(|reader| {
                                         let reader = std::io::BufReader::with_capacity(64 * 1024, reader);
                                         wrap_scope(Box::new(scan.open(Box::new(reader))))
                                     })
-                                    .map_err(|_| CreateStreamError::Reader),
+                                    .map_err(CreateStreamError::from),
                             );
                         }
                         if crate::execution::datasource::is_dynamic_format(file_format) {
@@ -164,7 +163,7 @@ impl Node {
                                 let scan = BatchScanOperator::new(reader, schema, fields, vec![], None);
                                 Some(Ok(wrap_scope(Box::new(scan))))
                             }
-                            Err(_) => Some(Err(CreateStreamError::Io)),
+                            Err(err) => Some(Err(CreateStreamError::from(err))),
                         }
                     }
                     DataSource::Files(paths, file_format, _)
@@ -205,7 +204,7 @@ impl Node {
                                 )),
                                 None => {
                                     let reader = crate::execution::datasource::open_path(&path)
-                                        .map_err(|_| StreamError::Get(CreateStreamError::Reader))?;
+                                        .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
                                     Box::new(scan.open(Box::new(std::io::BufReader::with_capacity(64 * 1024, reader))))
                                 }
                             };
@@ -345,7 +344,7 @@ impl Node {
                                                     ))
                                                 }
                                             })
-                                            .map_err(|_| CreateStreamError::Io),
+                                            .map_err(CreateStreamError::from),
                                     );
                                 }
                             } else if !crate::execution::datasource::is_dynamic_format(file_format) {
@@ -377,7 +376,7 @@ impl Node {
                                         );
                                         return Some(Ok(Box::new(scan) as Box<dyn BatchStream>));
                                     }
-                                    Err(_) => return Some(Err(CreateStreamError::Io)),
+                                    Err(err) => return Some(Err(CreateStreamError::from(err))),
                                 }
                             }
                         }

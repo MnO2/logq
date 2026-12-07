@@ -361,7 +361,7 @@ impl RegexScan {
             return None;
         }
         let names = projection.map(JsonProjection::names);
-        Some(Self::new(file_format, names).map_err(|_| CreateStreamError::Reader))
+        Some(Self::new(file_format, names).map_err(|err| CreateStreamError::Reader(err.to_string())))
     }
 
     pub(crate) fn schema(&self) -> BatchSchema {
@@ -910,11 +910,21 @@ impl RegexBatchScanOperator {
             match reader.fill_buf() {
                 Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(StreamError::Reader),
+                Err(error) => return Err(StreamError::Reader(error.to_string())),
             }
         }
         // The readers here answer this second call from what the first one buffered.
-        reader.fill_buf().map_err(|_| StreamError::Reader)
+        reader
+            .fill_buf()
+            .map_err(|error| StreamError::Reader(error.to_string()))
+    }
+
+    fn line_error(line: &[u8]) -> StreamError {
+        if std::str::from_utf8(line).is_err() {
+            StreamError::Reader("stream did not contain valid UTF-8".to_string())
+        } else {
+            StreamError::Reader("input line failed regex format parsing".to_string())
+        }
     }
 
     /// Append rows until the batch is full or the input ends. Lines are framed as `read_line`
@@ -930,7 +940,7 @@ impl RegexBatchScanOperator {
             }
             // The complete lines of the window, straight from the reader's buffer.
             let mut consumed = 0;
-            let mut failed = false;
+            let mut failed_error = None;
             while self.decoder.len < BATCH_SIZE && !(self.decoder.len > 0 && lines_scanned >= BATCH_SIZE) {
                 let Some(newline) = memchr::memchr(b'\n', &window[consumed..]) else {
                     break;
@@ -939,13 +949,13 @@ impl RegexBatchScanOperator {
                 consumed += newline + 1;
                 lines_scanned += 1;
                 if !self.decoder.push_line(line) {
-                    failed = true;
+                    failed_error = Some(Self::line_error(line));
                     break;
                 }
             }
-            if failed {
+            if let Some(err) = failed_error {
                 self.reader.consume(consumed);
-                return Err(StreamError::Reader);
+                return Err(err);
             }
             if consumed > 0 {
                 self.reader.consume(consumed);
@@ -978,7 +988,7 @@ impl RegexBatchScanOperator {
             }
             lines_scanned += 1;
             if !self.decoder.push_line(&self.spill) {
-                return Err(StreamError::Reader);
+                return Err(Self::line_error(&self.spill));
             }
             if self.done {
                 return Ok(());
@@ -1071,7 +1081,7 @@ mod tests {
                 }
                 Ok(None) => return Outcome { rows, failed: false },
                 Err(error) => {
-                    assert_eq!(error, StreamError::Reader);
+                    assert!(matches!(error, StreamError::Reader(_)), "{error:?}");
                     assert!(matches!(scan.next_batch(), Ok(None)), "a failed scan has ended");
                     return Outcome { rows, failed: true };
                 }
@@ -1390,7 +1400,7 @@ n = "float"
         let mut scan = RegexBatchScanOperator::new(Box::new(reader), format, vec![6]);
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 2);
-        assert_eq!(scan.next_batch().err(), Some(StreamError::Reader));
+        assert!(matches!(scan.next_batch(), Err(StreamError::Reader(_))));
         assert!(matches!(scan.next_batch(), Ok(None)));
     }
 

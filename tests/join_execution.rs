@@ -499,3 +499,60 @@ fn join_predicate_pushdown_and_groupby_projection_dedup() {
         assert_eq!(actual.stdout, oracle.stdout, "mismatch for `{sql}`");
     }
 }
+
+#[test]
+fn limit_over_hash_join_spills_under_tight_max_memory() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let mut a_buf = String::new();
+    let mut b_buf = String::new();
+    for i in 0..3_000usize {
+        a_buf.push_str(&format!(
+            "{{\"k\":{i},\"apay\":\"left-payload-{i:05}-0123456789abcdef0123456789abcdef\"}}\n"
+        ));
+        b_buf.push_str(&format!(
+            "{{\"k\":{i},\"bpay\":\"right-payload-{i:05}-0123456789abcdef0123456789abcdef\"}}\n"
+        ));
+    }
+    fs::write(&a_path, &a_buf).unwrap();
+    fs::write(&b_path, &b_buf).unwrap();
+
+    let a_arg = format!("a:jsonl={}", a_path.display());
+    let b_arg = format!("b:jsonl={}", b_path.display());
+    let sql = "select a.k, a.apay, b.bpay from a inner join b on a.k = b.k limit 5";
+
+    for threads in ["1", "4"] {
+        let out = run_cli(
+            &[
+                "query",
+                "--output",
+                "csv",
+                "--threads",
+                threads,
+                "--max-memory",
+                "256KiB",
+                "--table",
+                &a_arg,
+                "--table",
+                &b_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "LIMIT over HashJoin must spill instead of failing under --max-memory 256KiB --threads {threads}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines.len(), 5, "expected 5 joined rows, got: {lines:?}");
+        for line in lines {
+            let parts: Vec<&str> = line.split(',').collect();
+            assert_eq!(parts.len(), 3);
+            let k: usize = parts[0].parse().unwrap();
+            assert!(parts[1].contains(&format!("left-payload-{k:05}")));
+            assert!(parts[2].contains(&format!("right-payload-{k:05}")));
+        }
+    }
+}

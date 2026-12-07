@@ -9,10 +9,13 @@ use crate::execution::batch::*;
 use crate::execution::columnar_sort::{RowStore, SortKey};
 use crate::execution::columnar_top_n::{ColumnTopN, held_rows_to_columns};
 use crate::execution::json_batch_scan::typed_column;
-use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
+use crate::execution::memory::{
+    MemoryReservation, MemoryTracker, STREAMING_WORKER_BUDGET, budgeted_workers, estimate_batch,
+};
 use crate::execution::ordered_parallel::OrderedParallel;
 use crate::execution::prefix_sort::{BoundedTopN, compare_values};
-use crate::execution::sort_spill::{RunMerge, SpillHook, SpilledRuns};
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::stream::Record;
 use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -53,6 +56,8 @@ pub(crate) struct BatchOrderByOperator {
     sorted: Option<SortedRows>,
     /// Output of the full sort that spilled: the merge of its runs.
     merged: Option<RunMerge<Vec<Value>>>,
+    /// Rows already emitted from `merged` (bounds spilled `ORDER BY ... LIMIT k`).
+    emitted_merged: usize,
     /// `None` reads the test hook from the environment when a full sort starts.
     spill_hook: Option<SpillHook>,
     limit: Option<usize>,
@@ -96,6 +101,7 @@ impl BatchOrderByOperator {
             emit_idx: 0,
             sorted: None,
             merged: None,
+            emitted_merged: 0,
             spill_hook: None,
             limit,
             threads: 1,
@@ -151,17 +157,35 @@ impl BatchOrderByOperator {
         if let Some(limit) = self.limit {
             return self.consume_top_n(limit);
         }
+        let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
+        self.consume_into_runs(None, None, hook)
+    }
 
+    /// Collect `initial_batch` (if any) and all remaining child batches into `RowStore`, spilling
+    /// sorted runs to `runs` whenever retained state outgrows `--max-memory` (or `hook.run_rows`).
+    /// Shared by full `ORDER BY` and spilled `ORDER BY ... LIMIT k`.
+    fn consume_into_runs(
+        &mut self,
+        mut initial_batch: Option<ColumnBatch>,
+        mut runs: Option<SpilledRuns>,
+        hook: SpillHook,
+    ) -> StreamResult<()> {
         let mut keys = self.sort_keys();
         let mut columns = self.schema.names.len();
-        let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
         let mut store = RowStore::new(keys.clone(), columns);
-        let mut runs: Option<SpilledRuns> = None;
         let track_memory = self.memory.is_enabled();
         let tracker = self.memory.tracker();
         let limit = tracker.limit().unwrap_or(usize::MAX);
+        let sort_threads = budgeted_workers(self.threads, &tracker, STREAMING_WORKER_BUDGET);
         let mut largest_batch = 0;
-        while let Some(batch) = self.child.next_batch()? {
+        loop {
+            let batch = match initial_batch.take() {
+                Some(batch) => batch,
+                None => match self.child.next_batch()? {
+                    Some(batch) => batch,
+                    None => break,
+                },
+            };
             if columns == 0 && !batch.names.is_empty() {
                 self.adopt_schema(&batch);
                 keys = self.sort_keys();
@@ -192,11 +216,11 @@ impl BatchOrderByOperator {
                             // hold ready, and keep running while we spill. Cap retained sort state
                             // to at most half the budget when parallel workers are active, and
                             // spill early whenever available headroom drops below worker demand.
-                            let headroom = (limit / 2).min(largest_batch.saturating_mul(4 * self.threads));
+                            let headroom = (limit / 2).min(largest_batch.saturating_mul(4 * sort_threads));
                             let min_run = headroom / 2;
                             (store.retained_bytes() >= min_run
                                 && tracker.available().is_some_and(|available| available < headroom))
-                                || (self.threads > 1 && store.retained_bytes() >= limit / 2)
+                                || (sort_threads > 1 && store.retained_bytes() >= limit / 2)
                         }
                         Err(StreamError::MemoryBudgetExceeded) => true,
                         Err(error) => return Err(error),
@@ -212,7 +236,7 @@ impl BatchOrderByOperator {
         }
         let Some(runs) = runs else {
             if !store.is_empty() {
-                let order = store.sorted_order(self.threads);
+                let order = store.sorted_order(sort_threads);
                 self.sorted = Some(self.sorted_rows(store, order)?);
             }
             return Ok(());
@@ -297,15 +321,19 @@ impl BatchOrderByOperator {
 
     /// The next batch of merged rows; a column of one scalar type is rebuilt typed.
     fn next_merged(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        let max_rows = match self.limit {
+            Some(limit) => {
+                if self.emitted_merged >= limit {
+                    return Ok(None);
+                }
+                BATCH_SIZE.min(limit - self.emitted_merged)
+            }
+            None => BATCH_SIZE,
+        };
         let merge = self.merged.as_mut().expect("a spilled sort is being emitted");
-        let mut columns: Vec<Vec<Value>> = self
-            .schema
-            .names
-            .iter()
-            .map(|_| Vec::with_capacity(BATCH_SIZE))
-            .collect();
+        let mut columns: Vec<Vec<Value>> = self.schema.names.iter().map(|_| Vec::with_capacity(max_rows)).collect();
         let mut len = 0;
-        while len < BATCH_SIZE {
+        while len < max_rows {
             let Some(row) = merge.next()? else { break };
             if row.len() != columns.len() {
                 return Err(StreamError::General(
@@ -320,6 +348,7 @@ impl BatchOrderByOperator {
         if len == 0 {
             return Ok(None);
         }
+        self.emitted_merged += len;
         Ok(Some(ColumnBatch {
             columns: columns.into_iter().map(typed_column).collect(),
             names: self.schema.names.clone(),
@@ -395,6 +424,11 @@ impl BatchOrderByOperator {
 
     /// Top-N on single-name keys: typed keys are compared in place and only admitted rows are
     /// copied out of their batches (`ColumnTopN`); a row's position is its input index.
+    ///
+    /// When `--max-memory` (`>= MIN_HASH_SPILL_BUDGET`) fills while collecting `limit` rows,
+    /// spills the sorted heap contents as run #0 into `SpilledRuns` and continues into external
+    /// merge sort, capping `next_merged` to `limit` rows. Every row already evicted by the heap
+    /// was strictly worse than at least `limit` earlier rows, so the merged prefix is exact.
     fn consume_column_top_n(&mut self, limit: usize) -> StreamResult<()> {
         let mut top_n: Option<ColumnTopN> = if self.schema.names.is_empty() {
             None
@@ -402,6 +436,11 @@ impl BatchOrderByOperator {
             Some(ColumnTopN::new(limit, self.sort_keys()))
         };
         let track_memory = self.memory.is_enabled();
+        let can_spill = self
+            .memory
+            .tracker()
+            .limit()
+            .is_some_and(|budget| budget >= MIN_HASH_SPILL_BUDGET);
         let mut first_row = 0u64;
         while let Some(mut batch) = self.child.next_batch()? {
             if self.schema.names.is_empty() && !batch.names.is_empty() {
@@ -410,12 +449,51 @@ impl BatchOrderByOperator {
             if self.schema.names.is_empty() {
                 continue;
             }
-            let top_n = top_n.get_or_insert_with(|| ColumnTopN::new(limit, self.sort_keys()));
+            let top_n_ref = top_n.get_or_insert_with(|| ColumnTopN::new(limit, self.sort_keys()));
             let mut input_memory = MemoryReservation::new(self.memory.tracker());
-            if track_memory {
-                input_memory.add(estimate_batch(&batch))?;
+            let spill_from = if track_memory {
+                match input_memory.add(estimate_batch(&batch)) {
+                    Ok(()) => {
+                        top_n_ref.push_batch_or_spill_at(0, first_row, &mut batch, &mut self.memory, can_spill)?
+                    }
+                    Err(StreamError::MemoryBudgetExceeded) if can_spill => Some(0),
+                    Err(err) => return Err(err),
+                }
+            } else {
+                top_n_ref.push_batch_or_spill_at(0, first_row, &mut batch, &mut self.memory, false)?
+            };
+            if let Some(next_row) = spill_from {
+                drop(input_memory);
+                let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
+                let mut runs = SpilledRuns::create(hook)?;
+                if let Some(heap) = top_n.take() {
+                    let held = heap.finish();
+                    if !held.is_empty() {
+                        let mut writer = runs.begin_run();
+                        for row in held {
+                            row.values.encode(writer.row());
+                            writer.end_row()?;
+                        }
+                        writer.finish()?;
+                    }
+                }
+                self.memory.resize(0)?;
+                let remaining = if next_row < batch.len {
+                    if next_row > 0 {
+                        let mut active = Bitmap::all_unset(batch.len);
+                        for r in next_row..batch.len {
+                            if batch.selection.is_active(r, batch.len) {
+                                active.set(r);
+                            }
+                        }
+                        batch.selection = SelectionVector::Bitmap(active);
+                    }
+                    batch.selection.any_active(batch.len).then_some(batch)
+                } else {
+                    None
+                };
+                return self.consume_into_runs(remaining, Some(runs), hook);
             }
-            top_n.push_batch(0, first_row, &mut batch, &mut self.memory)?;
             first_row += batch.len as u64;
         }
         let Some(top_n) = top_n else {

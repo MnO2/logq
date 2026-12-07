@@ -269,7 +269,12 @@ impl Node {
             );
         }
         if let Node::Limit(count, source) = self {
-            if source.prefix_requires_row_scan() {
+            let join_may_spill = source.has_hash_join()
+                && (memory
+                    .limit()
+                    .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
+                    || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
+            if source.prefix_requires_row_scan() && !join_may_spill {
                 let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
             }

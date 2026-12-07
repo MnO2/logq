@@ -91,7 +91,18 @@ pub(crate) struct BatchScanOperator {
     failed: DeferredError,
     /// The line after the arena's lines failed to read (an I/O error or invalid UTF-8). The
     /// row reader returns the rows before it first, so its Reader Error follows theirs.
-    read_failed: bool,
+    read_failed: Option<String>,
+}
+
+fn bad_field_detail(datatype: &DataType) -> &'static str {
+    match datatype {
+        DataType::DateTime => "invalid timestamp field",
+        DataType::Integral => "invalid integer field",
+        DataType::Float => "invalid float field",
+        DataType::Host => "invalid host field",
+        DataType::HttpRequest => "invalid HTTP request field",
+        DataType::String => "invalid string field",
+    }
 }
 
 impl BatchScanOperator {
@@ -132,7 +143,7 @@ impl BatchScanOperator {
             arena: BatchLineArena::new(),
             scan_aggregation: None,
             failed: DeferredError::default(),
-            read_failed: false,
+            read_failed: None,
         }
     }
 
@@ -159,9 +170,9 @@ impl BatchScanOperator {
                         self.arena.push_line(trimmed);
                     }
                 }
-                Err(_) => {
+                Err(err) => {
                     self.done = true;
-                    self.read_failed = true;
+                    self.read_failed = Some(err.to_string());
                     break;
                 }
             }
@@ -186,14 +197,18 @@ impl BatchScanOperator {
     /// across buffers need temporary storage.
     fn count_unfiltered_rows(&mut self) -> StreamResult<i128> {
         fn nonblank(line: &[u8]) -> StreamResult<bool> {
-            let text = std::str::from_utf8(line).map_err(|_| StreamError::Reader)?;
+            let text = std::str::from_utf8(line)
+                .map_err(|_| StreamError::Reader("stream did not contain valid UTF-8".to_string()))?;
             Ok(!text.trim_end().is_empty())
         }
 
         let mut count: i128 = 0;
         let mut partial = Vec::new();
         loop {
-            let input = self.reader.fill_buf().map_err(|_| StreamError::Reader)?;
+            let input = self
+                .reader
+                .fill_buf()
+                .map_err(|err| StreamError::Reader(err.to_string()))?;
             if input.is_empty() {
                 break;
             }
@@ -251,7 +266,7 @@ impl BatchScanOperator {
                 let (mut filter_columns, parse_failed) =
                     Self::parse_typed_columns(&self.schema, &self.filter_field_indices, &lines, &line_fields);
                 let len = match parse_failed {
-                    Some(bad) => {
+                    Some((bad, _)) => {
                         self.done = true;
                         (filter_columns, _) = Self::parse_typed_columns(
                             &self.schema,
@@ -277,13 +292,13 @@ impl BatchScanOperator {
                 count += evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry)
                     .map_err(|failure| failure.error)?
                     .count_ones() as i128;
-                if parse_failed.is_some() {
-                    return Err(StreamError::Reader);
+                if let Some((_, reason)) = parse_failed {
+                    return Err(StreamError::Reader(reason.to_string()));
                 }
             }
             // Every row before the line that failed to read was evaluated without error.
-            if self.read_failed {
-                return Err(StreamError::Reader);
+            if let Some(reason) = self.read_failed.take() {
+                return Err(StreamError::Reader(reason));
             }
             count
         };
@@ -309,14 +324,17 @@ impl BatchScanOperator {
         indices: &[usize],
         lines: &[&[u8]],
         line_fields: &[&[(usize, usize)]],
-    ) -> (Vec<TypedColumn>, Option<usize>) {
+    ) -> (Vec<TypedColumn>, Option<(usize, &'static str)>) {
         let mut columns = Vec::with_capacity(indices.len());
-        let mut first_bad: Option<usize> = None;
+        let mut first_bad: Option<(usize, &'static str)> = None;
         for &field_idx in indices {
             let datatype = schema.field_type(field_idx);
             let parsed = parse_field_column(lines, line_fields, field_idx, &datatype);
             if let Some(bad) = parsed.first_bad_row {
-                first_bad = Some(first_bad.map_or(bad, |first| first.min(bad)));
+                let reason = bad_field_detail(&datatype);
+                if first_bad.is_none_or(|(first, _)| bad < first) {
+                    first_bad = Some((bad, reason));
+                }
             }
             columns.push(parsed.column);
         }
@@ -358,15 +376,15 @@ impl BatchStream for BatchScanOperator {
 
             self.read_lines();
             if self.arena.len() == 0 {
-                return if self.read_failed {
-                    Err(StreamError::Reader)
+                return if let Some(reason) = self.read_failed.take() {
+                    Err(StreamError::Reader(reason))
                 } else {
                     Ok(None)
                 };
             }
             // When the line after this batch's lines failed to read, its Reader Error follows
             // their rows, unless one of them fails first.
-            let read_failed = self.read_failed;
+            let read_failed = self.read_failed.take();
 
             self.tokenize_lines();
             let lines = self.arena.to_slices();
@@ -386,7 +404,7 @@ impl BatchStream for BatchScanOperator {
                 let (mut filter_columns, parse_failed) =
                     Self::parse_typed_columns(&self.schema, &self.filter_field_indices, &lines, &line_fields);
                 let len = match parse_failed {
-                    Some(bad) => {
+                    Some((bad, _)) => {
                         self.done = true;
                         (filter_columns, _) = Self::parse_typed_columns(
                             &self.schema,
@@ -413,10 +431,10 @@ impl BatchStream for BatchScanOperator {
                 // A failing row ends the scan: the rows before it that pass come first. A
                 // WHERE error is on a row before the unparseable or unreadable line, so it
                 // wins; when no row passes, that line's error is raised now, not skipped.
-                let line_failed = parse_failed.is_some() || read_failed;
+                let line_error = parse_failed.map(|(_, reason)| reason.to_string()).or(read_failed);
                 let (bitmap, failed) =
                     match evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry) {
-                        Ok(bitmap) => (bitmap, line_failed.then_some(StreamError::Reader)),
+                        Ok(bitmap) => (bitmap, line_error.map(StreamError::Reader)),
                         Err(failure) => {
                             self.done = true;
                             (failure.passed, Some(failure.error))
@@ -444,7 +462,7 @@ impl BatchStream for BatchScanOperator {
 
                 let mut columns = Vec::with_capacity(self.projected_fields.len());
                 let mut names = Vec::with_capacity(self.projected_fields.len());
-                let mut phase2_failed: Option<usize> = None;
+                let mut phase2_failed: Option<(usize, &'static str)> = None;
                 for &field_idx in &self.projected_fields {
                     // Check if this field was already parsed in Phase 1
                     let reuse_pos = self.filter_field_indices.iter().position(|&fi| fi == field_idx);
@@ -462,7 +480,10 @@ impl BatchStream for BatchScanOperator {
                             &selection,
                         );
                         if let Some(bad) = parsed.first_bad_row {
-                            phase2_failed = Some(phase2_failed.map_or(bad, |first| first.min(bad)));
+                            let reason = bad_field_detail(&datatype);
+                            if phase2_failed.is_none_or(|(first, _)| bad < first) {
+                                phase2_failed = Some((bad, reason));
+                            }
                         }
                         columns.push(parsed.column);
                     }
@@ -473,14 +494,14 @@ impl BatchStream for BatchScanOperator {
                 // failing one above (matching rows precede it), so its error comes first:
                 // the matching rows before it, then its line's Reader Error.
                 let failed = match phase2_failed {
-                    Some(bad) => {
+                    Some((bad, reason)) => {
                         self.done = true;
                         let mut active = selection.to_bitmap(len);
                         for row in bad..len {
                             active.unset(row);
                         }
                         selection = SelectionVector::Bitmap(active);
-                        Some(StreamError::Reader)
+                        Some(StreamError::Reader(reason.to_string()))
                     }
                     None => failed,
                 };
@@ -502,7 +523,7 @@ impl BatchStream for BatchScanOperator {
                 let (mut columns, parse_failed) =
                     Self::parse_typed_columns(&self.schema, &self.projected_fields, &lines, &line_fields);
                 let len = match parse_failed {
-                    Some(bad) => {
+                    Some((bad, _)) => {
                         self.done = true;
                         (columns, _) = Self::parse_typed_columns(
                             &self.schema,
@@ -525,8 +546,8 @@ impl BatchStream for BatchScanOperator {
                     selection: SelectionVector::All,
                     len,
                 };
-                return if parse_failed.is_some() || read_failed {
-                    self.failed.defer(batch, StreamError::Reader)
+                return if let Some(reason) = parse_failed.map(|(_, r)| r.to_string()).or(read_failed) {
+                    self.failed.defer(batch, StreamError::Reader(reason))
                 } else {
                     Ok(Some(batch))
                 };
@@ -641,7 +662,7 @@ mod tests {
         );
         assert!(matches!(
             scan.next_batch(),
-            Err(crate::execution::types::StreamError::Reader)
+            Err(crate::execution::types::StreamError::Reader(_))
         ));
         assert!(scan.next_batch().unwrap().is_none());
         // With nothing read before it, the failure is the first pull's answer.
@@ -649,7 +670,7 @@ mod tests {
         let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![0], vec![], None);
         assert!(matches!(
             scan.next_batch(),
-            Err(crate::execution::types::StreamError::Reader)
+            Err(crate::execution::types::StreamError::Reader(_))
         ));
         // The COUNT(*) path fails the same way instead of counting the rows before it.
         let mut scan = BatchScanOperator::new(
@@ -665,7 +686,7 @@ mod tests {
         );
         assert!(matches!(
             scan.consume_count(),
-            Err(crate::execution::types::StreamError::Reader)
+            Err(crate::execution::types::StreamError::Reader(_))
         ));
     }
 
@@ -674,7 +695,7 @@ mod tests {
         let mut scan = count_scan(Box::new(FailingAfterData(Cursor::new(b"first row\n".to_vec()))));
         assert!(matches!(
             scan.next_batch(),
-            Err(crate::execution::types::StreamError::Reader)
+            Err(crate::execution::types::StreamError::Reader(_))
         ));
         assert!(scan.next_batch().unwrap().is_none());
     }
@@ -697,7 +718,7 @@ mod tests {
             let mut scan = count_scan(Box::new(Cursor::new(data.to_vec())));
             assert!(matches!(
                 scan.next_batch(),
-                Err(crate::execution::types::StreamError::Reader)
+                Err(crate::execution::types::StreamError::Reader(_))
             ));
         }
     }

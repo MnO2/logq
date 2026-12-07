@@ -39,12 +39,14 @@ pub enum AppError {
     CreateStream(#[from] execution::types::CreateStreamError),
     #[error("{0}")]
     Stream(#[from] execution::types::StreamError),
-    #[error("Invalid Log File Format")]
-    InvalidLogFileFormat,
+    #[error(
+        "Invalid Log File Format '{0}': supported formats are elb, alb, squid, s3, jsonl, csv, tsv, clf, combined, regex"
+    )]
+    InvalidLogFileFormat(String),
     #[error("--format-file is required for regex tables")]
     RegexFormatFileRequired,
-    #[error("Invalid Table Spec String")]
-    InvalidTableSpecString,
+    #[error("Invalid Table Spec String '{0}': expected NAME:FORMAT=PATH (e.g. it:jsonl=data.log)")]
+    InvalidTableSpecString(String),
     #[error("No files matched pattern: {0}")]
     NoFilesMatched(String),
     #[error("Invalid glob pattern: {0}")]
@@ -73,9 +75,9 @@ impl PartialEq for AppError {
                 | (AppError::PhysicalPlan(_), AppError::PhysicalPlan(_))
                 | (AppError::CreateStream(_), AppError::CreateStream(_))
                 | (AppError::Stream(_), AppError::Stream(_))
-                | (AppError::InvalidLogFileFormat, AppError::InvalidLogFileFormat)
+                | (AppError::InvalidLogFileFormat(_), AppError::InvalidLogFileFormat(_))
                 | (AppError::RegexFormatFileRequired, AppError::RegexFormatFileRequired)
-                | (AppError::InvalidTableSpecString, AppError::InvalidTableSpecString)
+                | (AppError::InvalidTableSpecString(_), AppError::InvalidTableSpecString(_))
                 | (AppError::WriteCsv(_), AppError::WriteCsv(_))
                 | (AppError::WriteJson(_), AppError::WriteJson(_))
                 | (AppError::WriteIo(_), AppError::WriteIo(_))
@@ -349,8 +351,20 @@ fn aggregate_offset(query: &str) -> usize {
 }
 
 fn render_runtime_error(query: &str, error: execution::types::StreamError) -> AppError {
-    use execution::types::{AggregateError, ExpressionError, StreamError};
+    use execution::types::{AggregateError, CreateStreamError, ExpressionError, StreamError};
 
+    // Input/reader/I/O and resource-limit failures belong to the input data, files, or runtime
+    // budget, not to column 1 of the SQL query.
+    if matches!(
+        error,
+        StreamError::Reader(_)
+            | StreamError::MemoryBudgetExceeded
+            | StreamError::Get(
+                CreateStreamError::Io(_) | CreateStreamError::Reader(_) | CreateStreamError::MemoryBudgetExceeded
+            )
+    ) {
+        return AppError::Runtime(format!("error: {error}"));
+    }
     if matches!(error, StreamError::Aggregate(AggregateError::InvalidType)) {
         return AppError::Runtime(crate::diagnostic::render(
             query,

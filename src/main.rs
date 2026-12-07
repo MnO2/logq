@@ -100,19 +100,19 @@ where
     for table_spec_string in values {
         let (table_and_format, path_spec) = table_spec_string
             .split_once('=')
-            .ok_or(AppError::InvalidTableSpecString)?;
+            .ok_or_else(|| AppError::InvalidTableSpecString(table_spec_string.to_string()))?;
         let (table_name, file_format) = table_and_format
             .split_once(':')
-            .ok_or(AppError::InvalidTableSpecString)?;
+            .ok_or_else(|| AppError::InvalidTableSpecString(table_spec_string.to_string()))?;
         if table_name.is_empty() || !table_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(AppError::InvalidTableSpecString);
+            return Err(AppError::InvalidTableSpecString(table_spec_string.to_string()));
         }
         if ![
             "elb", "alb", "squid", "s3", "jsonl", "csv", "tsv", "regex", "clf", "combined",
         ]
         .contains(&file_format)
         {
-            return Err(AppError::InvalidLogFileFormat);
+            return Err(AppError::InvalidLogFileFormat(file_format.to_string()));
         }
         let file_format = if file_format == "regex" {
             let path = format_file.ok_or(AppError::RegexFormatFileRequired)?;
@@ -130,7 +130,7 @@ where
             let mut paths: Vec<PathBuf> = Vec::new();
             for item in path_spec.split(',') {
                 if item.is_empty() || item == "stdin" {
-                    return Err(AppError::InvalidTableSpecString);
+                    return Err(AppError::InvalidTableSpecString(table_spec_string.to_string()));
                 }
                 if item.bytes().any(|b| matches!(b, b'*' | b'?' | b'[')) {
                     let entries = glob::glob(item).map_err(|_| AppError::InvalidGlobPattern(item.to_string()))?;
@@ -194,7 +194,7 @@ fn main() {
                 };
 
                 let result = if tables.is_empty() {
-                    Err(AppError::InvalidTableSpecString)
+                    Err(AppError::InvalidTableSpecString("missing --table argument".to_string()))
                 } else {
                     match parse_table_specs(tables.iter().map(String::as_str), format_file.as_deref()) {
                         Ok(data_sources) => {

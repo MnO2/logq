@@ -723,12 +723,24 @@ pub(crate) fn try_build_parallel_streaming(
     row_limit: Option<usize>,
     ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    let workers = crate::execution::memory::budgeted_workers(
+        ctx.options.threads,
+        ctx.options.memory,
+        crate::execution::memory::STREAMING_WORKER_BUDGET,
+    );
+    if workers <= 1 {
+        return None;
+    }
     // Preserve sequential prefix-LIMIT evaluation semantics above computed expressions. The
     // plan says so before anything is built: a join that is the pipeline's source has read
     // both of its inputs by the time the operators exist.
     if row_limit.is_some() && has_computed_projection(node, ctx.options.scoped_projections) {
         return None;
     }
+    let ctx = ctx.with_options(BatchOptions {
+        threads: workers,
+        ..ctx.options
+    });
     let (source, ops) = match extract_pipeline(node, ctx, false, true)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
@@ -739,7 +751,7 @@ pub(crate) fn try_build_parallel_streaming(
     let stream = MorselStreamingStream::new(
         source,
         ops,
-        ctx.options.threads,
+        workers,
         MorselSplit::DynamicStreaming,
         row_limit,
         ctx.options.memory.clone(),
@@ -759,6 +771,18 @@ pub(crate) fn try_build_parallel_tagged(
     report_first_active: bool,
     ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+    let workers = crate::execution::memory::budgeted_workers(
+        ctx.options.threads,
+        ctx.options.memory,
+        crate::execution::memory::STREAMING_WORKER_BUDGET,
+    );
+    if workers <= 1 {
+        return None;
+    }
+    let ctx = ctx.with_options(BatchOptions {
+        threads: workers,
+        ..ctx.options
+    });
     let (source, mut ops) = match extract_pipeline(node, ctx, false, false)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
@@ -771,7 +795,7 @@ pub(crate) fn try_build_parallel_tagged(
     let stream = MorselStreamingStream::new(
         source,
         ops,
-        ctx.options.threads,
+        workers,
         MorselSplit::DynamicStreaming,
         None,
         ctx.options.memory.clone(),
@@ -799,9 +823,18 @@ fn parallel_aggregation_stream(
     ctx: BatchPlanCtx<'_>,
     top_n_prune: Option<TopNPruneSpec>,
 ) -> Option<CreateStreamResult<MorselAggregateStream>> {
-    if ctx.options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
+    let workers = crate::execution::memory::budgeted_workers(
+        ctx.options.threads,
+        ctx.options.memory,
+        crate::execution::memory::AGGREGATE_WORKER_BUDGET,
+    );
+    if workers <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
         return None;
     }
+    let ctx = ctx.with_options(BatchOptions {
+        threads: workers,
+        ..ctx.options
+    });
     // Over a join built on its left input the aggregate is that of the join's rows in order,
     // float additions included. AVG accumulates in `f64` whatever its input, so it is taken
     // on the consumer from the rows the workers emit in order; the other aggregates merge
@@ -830,7 +863,7 @@ fn parallel_aggregation_stream(
             registry: ctx.registry.clone(),
         },
         ctx.options.memory.clone(),
-        ctx.options.threads,
+        workers,
         top_n_prune,
     )))
 }
@@ -916,9 +949,24 @@ pub(crate) fn try_build_parallel_top_n(
     ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
     let limit = row_limit?;
-    if ctx.options.threads <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
+    let workers = crate::execution::memory::budgeted_workers(
+        ctx.options.threads,
+        ctx.options.memory,
+        crate::execution::memory::STREAMING_WORKER_BUDGET,
+    );
+    // Tight/medium budgets (< 16 MiB) route to `BatchOrderByOperator::new_top_n`, which spills
+    // sorted runs cleanly instead of failing when `workers` parallel heaps outgrow `--max-memory`.
+    if workers <= 1
+        || limit == 0
+        || limit > PARALLEL_TOP_N_MAX_LIMIT
+        || ctx.options.memory.limit().is_some_and(|b| b < 16 * 1024 * 1024)
+    {
         return None;
     }
+    let ctx = ctx.with_options(BatchOptions {
+        threads: workers,
+        ..ctx.options
+    });
     let candidates = match source_node {
         Node::GroupBy(keys, aggregates, group_source) if !keys.is_empty() => {
             let materialized = Node::materialized_aggregate_inputs(aggregates, group_source, ctx.variables);

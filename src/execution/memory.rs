@@ -8,6 +8,25 @@ use crate::execution::types::{StreamError, StreamResult};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Per-worker memory floor for parallel streaming / top-N pipelines (reorder and lookahead buffers).
+pub(crate) const STREAMING_WORKER_BUDGET: usize = 1024 * 1024;
+
+/// Per-worker memory floor for parallel aggregation sinks (partial hash table + spill buffers).
+pub(crate) const AGGREGATE_WORKER_BUDGET: usize = 512 * 1024;
+
+/// Cap parallel worker count so per-worker working sets and reorder/spill buffers stay inside
+/// `--max-memory` rather than failing only at higher `--threads`.
+///
+/// Without a budget, returns `requested.max(1)`. With a budget, allows at most
+/// `budget / per_worker_bytes` workers (clamped to `1..=requested.max(1)`).
+pub(crate) fn budgeted_workers(requested: usize, memory: &MemoryTracker, per_worker_bytes: usize) -> usize {
+    let requested = requested.max(1);
+    match memory.limit() {
+        None => requested,
+        Some(budget) => (budget / per_worker_bytes.max(1)).clamp(1, requested),
+    }
+}
+
 #[derive(Debug)]
 struct MemoryState {
     limit: usize,

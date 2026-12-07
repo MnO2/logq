@@ -651,6 +651,8 @@ pub type ReaderResult<T> = result::Result<T, ReaderError>;
 pub enum ReaderError {
     #[error("{0}")]
     Io(#[from] io::Error),
+    #[error("{0}: {1}")]
+    IoPath(PathBuf, io::Error),
     #[error("{0}")]
     ParseDateTime(#[from] chrono::format::ParseError),
     #[error("{0}")]
@@ -671,6 +673,33 @@ pub enum ReaderError {
     CsvParse(String),
     #[error("{0}")]
     RegexFormat(#[from] RegexFormatError),
+}
+
+impl ReaderError {
+    /// Canonical user-facing error detail shared across row, batch, and parallel scanners so
+    /// every pipeline reports informative context while preserving exact cross-pipeline parity.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            ReaderError::IoPath(path, err) => format!("{}: {err}", path.display()),
+            ReaderError::Io(err) => err.to_string(),
+            ReaderError::ParseDateTime(_) => "invalid timestamp field".to_string(),
+            ReaderError::ParseIntegral(_) => "invalid integer field".to_string(),
+            ReaderError::ParseFloat(_) | ReaderError::NumericOutOfRange => "invalid float field".to_string(),
+            ReaderError::ParseUrl(err) => err.to_string(),
+            ReaderError::ParseHost(_) => "invalid host field".to_string(),
+            ReaderError::ParseHttpRequest(_) => "invalid HTTP request field".to_string(),
+            ReaderError::ParseJson(_) => "invalid JSON input".to_string(),
+            ReaderError::CsvParse(_) => "invalid CSV/TSV input".to_string(),
+            ReaderError::RegexFormat(err) => match err {
+                RegexFormatError::LineMismatch
+                | RegexFormatError::ParseInteger { .. }
+                | RegexFormatError::ParseFloat { .. }
+                | RegexFormatError::NonFiniteFloat { .. }
+                | RegexFormatError::ParseDateTime { .. } => "input line failed regex format parsing".to_string(),
+                other => other.to_string(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -724,13 +753,14 @@ pub(crate) fn path_is_compressed(path: &Path) -> io::Result<bool> {
 }
 
 pub(crate) fn open_path(path: &Path) -> ReaderResult<Box<dyn Read>> {
-    let mut file = File::open(path)?;
+    let io_err = |err: io::Error| ReaderError::IoPath(path.to_path_buf(), err);
+    let mut file = File::open(path).map_err(io_err)?;
     let mut magic = [0_u8; 4];
-    let bytes_read = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
+    let bytes_read = file.read(&mut magic).map_err(io_err)?;
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
     match detect_compression(path, &magic[..bytes_read]) {
         Compression::Gzip => Ok(Box::new(MultiGzDecoder::new(file))),
-        Compression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(file)?)),
+        Compression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(file).map_err(io_err)?)),
         Compression::None => Ok(Box::new(file)),
     }
 }

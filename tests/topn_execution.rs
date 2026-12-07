@@ -598,3 +598,40 @@ fn chunked_top_n_reports_the_first_error_in_input_order() {
         }
     }
 }
+
+#[test]
+fn top_n_spills_under_tight_max_memory_and_matches_at_every_thread_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large_topn.jsonl");
+    let mut text = String::new();
+    for i in 0..8_000usize {
+        let k = (i * 2_654_435_761) % 10_000;
+        text.push_str(&format!(
+            "{{\"k\":{k},\"id\":{i},\"payload\":\"value-{i:06}-abcdefghijklmnopqrstuvwxyz0123456789\"}}\n"
+        ));
+    }
+    std::fs::write(&path, &text).unwrap();
+    let table = path.display().to_string();
+
+    for sql in [
+        "select k, id, payload from it order by k asc, id asc limit 4000",
+        "select k, id, payload from it order by k desc, id asc limit 3500 offset 250",
+    ] {
+        let reference = rows(&logq("jsonl", Some(&table), None, sql, &["--threads", "1"]), sql);
+        assert_eq!(reference.len(), if sql.contains("3500") { 3500 } else { 4000 });
+        for threads in ["1", "4", "12"] {
+            let output = logq(
+                "jsonl",
+                Some(&table),
+                None,
+                sql,
+                &["--threads", threads, "--max-memory", "256KiB"],
+            );
+            let actual = rows(&output, &format!("{sql} (--threads {threads} --max-memory 256KiB)"));
+            assert_eq!(
+                actual, reference,
+                "{sql}: spilling top-N at --threads {threads} differs from unbudgeted sort"
+            );
+        }
+    }
+}

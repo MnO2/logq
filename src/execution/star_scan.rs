@@ -63,7 +63,7 @@ pub(crate) fn decode_line(decoder: &mut RecordDecoder, line: &str) -> StreamResu
     decoder
         .decode(line)
         .map(Record::new_with_variables)
-        .map_err(|_| StreamError::Reader)
+        .map_err(|_| StreamError::Reader("invalid JSON input".to_string()))
 }
 
 /// Decodes the record of one row of a star batch from its line, the batch's last column.

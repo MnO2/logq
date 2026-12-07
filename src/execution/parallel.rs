@@ -291,7 +291,7 @@ mod tests {
             let memory = MemoryTracker::new(Some(if invalid_utf8 { 128 * 1024 } else { 1 }));
             let mut stream = count_stream(&input, 4, "elb", vec![], None, &memory);
             if invalid_utf8 {
-                assert!(matches!(stream.next_batch(), Err(StreamError::Reader)));
+                assert!(matches!(stream.next_batch(), Err(StreamError::Reader(_))));
             } else {
                 assert!(matches!(stream.next_batch(), Err(StreamError::MemoryBudgetExceeded)));
             }

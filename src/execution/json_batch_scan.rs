@@ -120,7 +120,7 @@ fn await_data(reader: &mut dyn BufRead) -> StreamResult<()> {
         match reader.fill_buf() {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(StreamError::Reader),
+            Err(error) => return Err(StreamError::Reader(error.to_string())),
         }
     }
 }
@@ -143,7 +143,7 @@ fn scan_line(
     mut lines: Option<&mut Lines>,
 ) -> StreamResult<Option<()>> {
     await_data(reader)?;
-    let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
+    let window = reader.fill_buf().map_err(|err| StreamError::Reader(err.to_string()))?;
     if window.is_empty() {
         return Ok(None);
     }
@@ -159,9 +159,11 @@ fn scan_line(
     // The window scan refused the line: frame it as read_line would and let
     // the line parsers decide.
     await_data(reader)?;
-    let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
+    let window = reader.fill_buf().map_err(|err| StreamError::Reader(err.to_string()))?;
     if let Some(end) = memchr::memchr(b'\n', window) {
-        let parsed = std::str::from_utf8(&window[..=end])
+        let utf8 = std::str::from_utf8(&window[..=end]);
+        let is_utf8 = utf8.is_ok();
+        let parsed = utf8
             .ok()
             .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
         let kept = match (parsed, lines.as_deref_mut()) {
@@ -169,9 +171,10 @@ fn scan_line(
             _ => Ok(()),
         };
         reader.consume(end + 1);
-        return match parsed {
-            Some(true) => kept.map(Some),
-            _ => Err(StreamError::Reader),
+        return match (is_utf8, parsed) {
+            (true, Some(true)) => kept.map(Some),
+            (false, _) => Err(StreamError::Reader("stream did not contain valid UTF-8".to_string())),
+            _ => Err(StreamError::Reader("invalid JSON input".to_string())),
         };
     }
     spill.clear();
@@ -180,7 +183,7 @@ fn scan_line(
     reader.consume(taken);
     loop {
         await_data(reader)?;
-        let window = reader.fill_buf().map_err(|_| StreamError::Reader)?;
+        let window = reader.fill_buf().map_err(|err| StreamError::Reader(err.to_string()))?;
         if window.is_empty() {
             break;
         }
@@ -202,15 +205,16 @@ fn scan_line(
         // cancelled scan): end of input, as read_line would report it.
         return Ok(None);
     }
-    let parsed = std::str::from_utf8(spill)
-        .ok()
-        .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
-    match parsed {
-        Some(true) => match lines {
+    let Ok(line) = std::str::from_utf8(spill) else {
+        return Err(StreamError::Reader("stream did not contain valid UTF-8".to_string()));
+    };
+    if parse_targeted_columns_framed(line, keys, targets, columns).is_ok() {
+        match lines {
             Some(lines) => lines.push(spill).map(Some),
             None => Ok(Some(())),
-        },
-        _ => Err(StreamError::Reader),
+        }
+    } else {
+        Err(StreamError::Reader("invalid JSON input".to_string()))
     }
 }
 
@@ -610,11 +614,11 @@ mod tests {
         ] {
             for fields in [&["x"][..], &[][..]] {
                 let mut scan = scanner(input, fields);
-                assert!(matches!(scan.next_batch(), Err(StreamError::Reader)), "{input}");
+                assert!(matches!(scan.next_batch(), Err(StreamError::Reader(_))), "{input}");
             }
         }
         let mut scan = scanner(vec![b'{', b'"', b'x', b'"', b':', b'"', 0xff, b'"', b'}'], &["x"]);
-        assert!(matches!(scan.next_batch(), Err(StreamError::Reader)));
+        assert!(matches!(scan.next_batch(), Err(StreamError::Reader(_))));
     }
 
     #[test]

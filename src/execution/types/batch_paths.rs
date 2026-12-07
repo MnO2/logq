@@ -200,7 +200,7 @@ impl Node {
                     .with_scan_aggregation(scan_agg, batch_schema);
                 Some(Ok(Box::new(scan) as Box<dyn BatchStream>))
             }
-            Err(_) => Some(Err(CreateStreamError::Io)),
+            Err(err) => Some(Err(CreateStreamError::from(err))),
         }
     }
 
