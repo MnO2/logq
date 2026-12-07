@@ -342,11 +342,7 @@ When several rows fail, every pipeline reports the error of the first failing ro
 input order, as the row pipeline does by processing each row completely before the
 next. The bitmap evaluator alone does not determine that row, because it evaluates one
 operand over the whole batch before the next, so on its error path the batch WHERE is
-evaluated again row by row up to the first failing row. A comparison of a computed expression
-with a batch constant (`lower(method) = 'get'`, `bytes * 2 > 1000000`) evaluates the expression
-with the column kernels of computed projections (below) over the rows the predicate evaluates,
-and compares the resulting column like a scanned one; where one of those rows fails, or the
-expression has no kernel for the batch's columns, the bound row evaluator decides. A batch stage that fails on a
+evaluated again row by row up to the first failing row. A comparison of a computed expression with a batch constant (`lower(method) = 'get'`, `bytes * 2 > 1000000`), as well as computed `LIKE`/`NOT LIKE`, `IN`/`NOT IN` (including single-pass `Int64` membership), `InSet`, and `IS [NOT] NULL/MISSING` predicates, evaluates the operand with the column kernels of computed projections (below) over the rows the predicate evaluates, and evaluates the resulting column like a scanned one; where one of those rows fails, or the expression has no kernel for the batch's columns, the bound row evaluator decides. A batch stage that fails on a
 row (WHERE, a pushed-down WHERE, a computed projection, time-bucket keys) passes on the
 rows before it and raises the error on the next pull. Later stages can still fail on
 those rows first, and a LIMIT they satisfy never sees the error.
@@ -354,7 +350,7 @@ those rows first, and a LIMIT they satisfy never sees the error.
 A computed projection (`BatchExpressionOperator`) evaluates each SELECT-list expression
 with typed column kernels where it has them (`batch_kernels.rs`): `lower`, `upper`, `trim`,
 `ltrim`, `rtrim`, `substring`, `char_length`, `split_part`, `concat` (`||`), `date_part`,
-and `time_bucket` (with `DictUtf8` dictionary pushdown for unary string kernels), formulas
+and `time_bucket` (accepting both `DateTime` and ISO-8601 / RFC 3339 `Utf8`/`DictUtf8` string timestamps, with `DictUtf8` dictionary pushdown for unary string and timestamp kernels), formulas
 used as values (through the bitmap evaluator), `CAST` between the scalar types, checked
 `Int64` arithmetic and its `Float64` mixes, and `CASE` on selection bitmaps. A kernel exists
 only where the operand columns' types determine the result column; nested paths, other
@@ -399,7 +395,9 @@ scan operator:
 - **Parallel Batch Hash Join** (`batch_hash_join/` + `WorkerOp::HashJoinProbe`):
   builds a read-only `Arc<HashJoinTable>` once from the right-hand batch stream
   (using specialized `Empty`, `DenseInt64` L1 array lookup, `SparseInt64`,
-  `SingleUtf8`, or `Generic` hash indices with compact columnar build storage
+  zero-copy `SingleUtf8`, 64-way parallel radix-partitioned `PartitionedUtf8` /
+  `PartitionedInt64` for large build sides `>= 65,536` rows when `threads > 1`,
+  or `Generic` hash indices with compact columnar build storage
   and cross-type `f64_to_exact_i64` float probing),
   then probes it lock-free across all left-side morsel workers — fusing scan,
   probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)

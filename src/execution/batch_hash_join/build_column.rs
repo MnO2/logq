@@ -192,6 +192,169 @@ impl BuildColumn {
         *self = Self::Mixed { data, null, missing };
     }
 
+    /// Bulk-append an entire dense, all-present batch (`len` rows, `SelectionVector::All`,
+    /// `col.all_present(len)`) directly into a matching `BuildColumn`, returning approximate
+    /// incremental bytes retained. Returns `None` if types differ, `col` is `Mixed`, or a `Utf8`
+    /// arena would overflow `u32` offsets, in which case the caller falls back to `append_from`.
+    pub(super) fn append_dense_all_present_batch(&mut self, col: &TypedColumn, len: usize) -> Option<usize> {
+        if len == 0 {
+            return Some(0);
+        }
+        match col {
+            TypedColumn::Int64 { data: src, .. } => {
+                if let Self::Absent { null: pn, missing: pm } = self {
+                    let prev = pn.len();
+                    *self = Self::Int64 {
+                        data: vec![0; prev],
+                        null: std::mem::take(pn),
+                        missing: std::mem::take(pm),
+                    };
+                }
+                if let Self::Int64 { data, null, missing } = self {
+                    data.extend_from_slice(&src[..len]);
+                    null.resize(null.len() + len, true);
+                    missing.resize(missing.len() + len, true);
+                    return Some(len * 10);
+                }
+                None
+            }
+            TypedColumn::Float64 { data: src, .. } => {
+                if let Self::Absent { null: pn, missing: pm } = self {
+                    let prev = pn.len();
+                    *self = Self::Float64 {
+                        data: vec![0.0; prev],
+                        null: std::mem::take(pn),
+                        missing: std::mem::take(pm),
+                    };
+                }
+                if let Self::Float64 { data, null, missing } = self {
+                    data.extend_from_slice(&src[..len]);
+                    null.resize(null.len() + len, true);
+                    missing.resize(missing.len() + len, true);
+                    return Some(len * 10);
+                }
+                None
+            }
+            TypedColumn::DateTime { data: src, .. } => {
+                if let Self::Absent { null: pn, missing: pm } = self {
+                    let prev = pn.len();
+                    *self = Self::DateTime {
+                        data: vec![0; prev],
+                        null: std::mem::take(pn),
+                        missing: std::mem::take(pm),
+                    };
+                }
+                if let Self::DateTime { data, null, missing } = self {
+                    data.extend_from_slice(&src[..len]);
+                    null.resize(null.len() + len, true);
+                    missing.resize(missing.len() + len, true);
+                    return Some(len * 10);
+                }
+                None
+            }
+            TypedColumn::Boolean { data: src, .. } => {
+                if let Self::Absent { null: pn, missing: pm } = self {
+                    let prev = pn.len();
+                    *self = Self::Boolean {
+                        data: vec![false; prev],
+                        null: std::mem::take(pn),
+                        missing: std::mem::take(pm),
+                    };
+                }
+                if let Self::Boolean { data, null, missing } = self {
+                    data.reserve(len);
+                    for row in 0..len {
+                        data.push(src.is_set(row));
+                    }
+                    null.resize(null.len() + len, true);
+                    missing.resize(missing.len() + len, true);
+                    return Some(len * 3);
+                }
+                None
+            }
+            TypedColumn::Utf8 {
+                data: src_data,
+                offsets: src_offsets,
+                ..
+            } => {
+                let first = src_offsets[0] as usize;
+                let last = src_offsets[len] as usize;
+                let added_bytes = last - first;
+                if let Self::Absent { null: pn, missing: pm } = self {
+                    let prev = pn.len();
+                    *self = Self::Utf8 {
+                        data: Vec::new(),
+                        offsets: vec![0u32; prev + 1],
+                        null: std::mem::take(pn),
+                        missing: std::mem::take(pm),
+                    };
+                }
+                if let Self::Utf8 {
+                    data,
+                    offsets,
+                    null,
+                    missing,
+                } = self
+                {
+                    let base = data.len();
+                    u32::try_from(base.checked_add(added_bytes)?).ok()?;
+                    data.extend_from_slice(&src_data[first..last]);
+                    let delta = (base as u32).wrapping_sub(src_offsets[0]);
+                    offsets.reserve(len);
+                    offsets.extend(src_offsets[1..=len].iter().map(|&o| o.wrapping_add(delta)));
+                    null.resize(null.len() + len, true);
+                    missing.resize(missing.len() + len, true);
+                    return Some(added_bytes + len * 6);
+                }
+                None
+            }
+            TypedColumn::DictUtf8 {
+                dict_data,
+                dict_offsets,
+                codes,
+                ..
+            } => {
+                let mut added_bytes = 0usize;
+                for &code in &codes[..len] {
+                    let c = code as usize;
+                    added_bytes = added_bytes.checked_add((dict_offsets[c + 1] - dict_offsets[c]) as usize)?;
+                }
+                if let Self::Absent { null: pn, missing: pm } = self {
+                    let prev = pn.len();
+                    *self = Self::Utf8 {
+                        data: Vec::new(),
+                        offsets: vec![0u32; prev + 1],
+                        null: std::mem::take(pn),
+                        missing: std::mem::take(pm),
+                    };
+                }
+                if let Self::Utf8 {
+                    data,
+                    offsets,
+                    null,
+                    missing,
+                } = self
+                {
+                    u32::try_from(data.len().checked_add(added_bytes)?).ok()?;
+                    data.reserve(added_bytes);
+                    offsets.reserve(len);
+                    for &code in &codes[..len] {
+                        let c = code as usize;
+                        let s = dict_offsets[c] as usize;
+                        let e = dict_offsets[c + 1] as usize;
+                        data.extend_from_slice(&dict_data[s..e]);
+                        offsets.push(data.len() as u32);
+                    }
+                    null.resize(null.len() + len, true);
+                    missing.resize(missing.len() + len, true);
+                    return Some(added_bytes + len * 6);
+                }
+                None
+            }
+            TypedColumn::Mixed { .. } => None,
+        }
+    }
+
     /// Append a single row from `col` and return approximate incremental bytes retained.
     pub(super) fn append_from(&mut self, col: &TypedColumn, row: usize) -> usize {
         // Check absence first so Absent columns stay polymorphic until first present value.

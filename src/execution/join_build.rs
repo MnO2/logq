@@ -236,8 +236,14 @@ fn build_tables(
     let left_stream = left
         .try_get_batch_limited(variables, registry, &left_fields, None, options)?
         .ok()?;
-    let left_table =
-        HashJoinTable::build_in_with_unmatched(left_stream, left_keys, tracker.clone(), is_left_outer).ok()?;
+    let left_table = HashJoinTable::build_in_with_unmatched_with_threads(
+        left_stream,
+        left_keys,
+        tracker.clone(),
+        is_left_outer,
+        options.threads,
+    )
+    .ok()?;
 
     let right_fields = right.compute_required_fields_for_batch();
     let tagged = match crate::execution::pipeline::planner::try_build_parallel_tagged(

@@ -1391,3 +1391,117 @@ fn expanded_string_and_datetime_kernels_match_row_evaluator_and_preserve_dict() 
         );
     }
 }
+
+#[test]
+fn iso_string_date_part_and_time_bucket_kernels_match_rows() {
+    let make_dict = |entries: &[&str], cells: &[Cell<u16>]| -> TypedColumn {
+        let mut dict_data = Vec::new();
+        let mut dict_offsets = vec![0u32];
+        for e in entries {
+            dict_data.extend_from_slice(e.as_bytes());
+            dict_offsets.push(dict_data.len() as u32);
+        }
+        let (null, missing) = bitmaps(cells);
+        let codes: Vec<u16> = cells
+            .iter()
+            .map(|c| match c {
+                Is(code) => *code,
+                Null | Missing => 0,
+            })
+            .collect();
+        TypedColumn::DictUtf8 {
+            dict_data: PaddedVec::from_vec(dict_data),
+            dict_offsets: PaddedVec::from_vec(dict_offsets),
+            codes: PaddedVec::from_vec(codes),
+            null,
+            missing,
+        }
+    };
+    let utc_utf8 = utf8(&[
+        Is(b"2026-07-11T00:03:45.123Z"),
+        Null,
+        Missing,
+        Is(b"2024-02-29T23:58:01Z"),
+        Is(b"2026-07-11 12:34:56.789012Z"),
+        Is(b"1969-12-31T23:59:59Z"),
+    ]);
+    let utc_dict = make_dict(
+        &["2026-07-11T00:03:45.123Z", "2024-02-29T23:58:01Z"],
+        &[Is(0), Null, Missing, Is(1), Is(0), Is(1)],
+    );
+    let offset_utf8 = utf8(&[
+        Is(b"2026-07-11T00:03:45+02:00"),
+        Null,
+        Missing,
+        Is(b"2026-07-11T23:58:01-05:30"),
+        Is(b"2026-07-11T12:00:00Z"),
+        Is(b"2026-07-11T05:15:30+00:00"),
+    ]);
+    let with_bad_utf8 = utf8(&[
+        Is(b"2026-07-11T00:03:45Z"),
+        Null,
+        Is(b"not-a-timestamp"),
+        Missing,
+        Is(b"2026-07-11T01:02:03Z"),
+        Is(b"2023-02-29T00:00:00Z"),
+    ]);
+    let with_bad_dict = make_dict(
+        &["2026-07-11T00:03:45Z", "bad-ts"],
+        &[Is(0), Null, Is(1), Missing, Is(0), Is(1)],
+    );
+
+    let columns = [
+        ("u", utc_utf8),
+        ("d", utc_dict),
+        ("o", offset_utf8),
+        ("bad_u", with_bad_utf8),
+        ("bad_d", with_bad_dict),
+    ];
+
+    for col in ["u", "d", "o", "bad_u", "bad_d"] {
+        for unit in ["second", "minute", "hour", "day", "month", "year", "bogus"] {
+            let expr = call("date_part", vec![text(unit), field(col)]);
+            assert!(
+                kernel_matches_rows(&expr, &columns),
+                "date_part({unit}, {col}) kernel disagreed with rows"
+            );
+        }
+        for interval in ["5 seconds", "5m", "6 hours", "2 days", "0 seconds"] {
+            let expr = call("time_bucket", vec![text(interval), field(col)]);
+            assert!(
+                kernel_matches_rows(&expr, &columns),
+                "time_bucket({interval}, {col}) kernel disagreed with rows"
+            );
+        }
+    }
+
+    // Verify all-UTC Utf8 / DictUtf8 time_bucket returns compact TypedColumn::DateTime (no Mixed fallback).
+    let batch = ColumnBatch {
+        columns: columns.iter().map(|(_, c)| c.clone()).collect(),
+        names: columns.iter().map(|(n, _)| (*n).to_string()).collect(),
+        selection: SelectionVector::All,
+        len: 6,
+    };
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let schema = BatchSchema {
+        names: batch.names.clone(),
+        types: vec![ColumnType::Mixed; columns.len()],
+    };
+    let active = Bitmap::all_set(6);
+    let input = KernelInput {
+        batch: &batch,
+        scopes: &[],
+        variables: &Variables::new(),
+        registry: &registry,
+    };
+    for col in ["u", "d"] {
+        let expr = call("time_bucket", vec![text("5m"), field(col)]);
+        let mut bound = BoundExpression::bind(&expr, &schema, &Variables::new(), &registry);
+        let mut frontier = Frontier::new(6);
+        let operand = bound.evaluate_column(&input, &active, &mut frontier).unwrap();
+        assert!(
+            matches!(operand.into_output(6, &active), TypedColumn::DateTime { .. }),
+            "expected TypedColumn::DateTime for UTC time_bucket({col})"
+        );
+    }
+}

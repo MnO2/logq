@@ -11,6 +11,216 @@ use chrono::TimeZone;
 use chrono::Timelike;
 use ordered_float::OrderedFloat;
 
+/// Parsed local calendar fields and UTC offset of an RFC 3339 timestamp string.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParsedRfc3339 {
+    pub(crate) year: i32,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+    pub(crate) second: u32,
+    pub(crate) nanos: u32,
+    pub(crate) offset_secs: i32,
+}
+
+#[inline]
+fn parse_2_digits(bytes: &[u8], i: usize) -> Option<u32> {
+    let d0 = bytes[i].wrapping_sub(b'0');
+    let d1 = bytes[i + 1].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 {
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+#[inline]
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's exact O(1) Gregorian civil date to days since 1970-01-01.
+#[inline]
+pub(crate) fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+impl ParsedRfc3339 {
+    /// Converts this parsed timestamp to a `chrono::DateTime<FixedOffset>`.
+    pub(crate) fn to_datetime(self) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
+        let offset = chrono::FixedOffset::east_opt(self.offset_secs).ok_or(ExpressionError::InvalidArguments)?;
+        let date = NaiveDate::from_ymd_opt(self.year, self.month, self.day).ok_or(ExpressionError::InvalidArguments)?;
+        let naive = date
+            .and_hms_nano_opt(self.hour, self.minute, self.second, self.nanos)
+            .ok_or(ExpressionError::InvalidArguments)?;
+        offset
+            .from_local_datetime(&naive)
+            .single()
+            .ok_or(ExpressionError::InvalidArguments)
+    }
+
+    /// Exact UTC whole seconds since Unix epoch when `self.offset_secs == 0`.
+    #[inline]
+    pub(crate) fn utc_secs(self) -> i64 {
+        days_from_civil(self.year, self.month, self.day) * 86_400
+            + i64::from(self.hour) * 3600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second)
+    }
+}
+
+/// Fast ASCII RFC 3339 parser matching `chrono::DateTime::parse_from_rfc3339` on all inputs
+/// (falling back to `chrono` for leap seconds, >9 fractional digits, or unusual valid forms).
+#[inline]
+pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
+    if bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && matches!(bytes[10], b'T' | b't' | b' ')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+    {
+        if let (Some(y_hi), Some(y_lo), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+            parse_2_digits(bytes, 0),
+            parse_2_digits(bytes, 2),
+            parse_2_digits(bytes, 5),
+            parse_2_digits(bytes, 8),
+            parse_2_digits(bytes, 11),
+            parse_2_digits(bytes, 14),
+            parse_2_digits(bytes, 17),
+        ) {
+            let year = (y_hi * 100 + y_lo) as i32;
+            if (1..=12).contains(&month)
+                && day >= 1
+                && day <= days_in_month(year, month)
+                && hour <= 23
+                && minute <= 59
+                && second <= 59
+            {
+                let mut pos = 19usize;
+                let mut nanos = 0u32;
+                let mut frac_ok = true;
+                if bytes.get(pos) == Some(&b'.') {
+                    pos += 1;
+                    let start = pos;
+                    let mut scale = 100_000_000u32;
+                    while let Some(&b) = bytes.get(pos) {
+                        let d = b.wrapping_sub(b'0');
+                        if d >= 10 {
+                            break;
+                        }
+                        if scale > 0 {
+                            nanos += u32::from(d) * scale;
+                            scale /= 10;
+                        } else {
+                            // >9 fractional digits: defer to chrono for identical behavior.
+                            frac_ok = false;
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    if pos == start {
+                        frac_ok = false;
+                    }
+                }
+                if frac_ok {
+                    match bytes.get(pos) {
+                        Some(b'Z' | b'z') if pos + 1 == bytes.len() => {
+                            return Ok(ParsedRfc3339 {
+                                year,
+                                month,
+                                day,
+                                hour,
+                                minute,
+                                second,
+                                nanos,
+                                offset_secs: 0,
+                            });
+                        }
+                        Some(&sign @ (b'+' | b'-')) if pos + 6 == bytes.len() && bytes[pos + 3] == b':' => {
+                            if let (Some(oh), Some(om)) =
+                                (parse_2_digits(bytes, pos + 1), parse_2_digits(bytes, pos + 4))
+                            {
+                                if oh <= 23 && om <= 59 {
+                                    let mag = (oh * 3600 + om * 60) as i32;
+                                    let offset_secs = if sign == b'+' { mag } else { -mag };
+                                    return Ok(ParsedRfc3339 {
+                                        year,
+                                        month,
+                                        day,
+                                        hour,
+                                        minute,
+                                        second,
+                                        nanos,
+                                        offset_secs,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    parse_rfc3339_slow(bytes)
+}
+
+#[cold]
+fn parse_rfc3339_slow(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ExpressionError::InvalidArguments)?;
+    let dt = chrono::DateTime::parse_from_rfc3339(text).map_err(|_| ExpressionError::InvalidArguments)?;
+    Ok(ParsedRfc3339 {
+        year: dt.year(),
+        month: dt.month(),
+        day: dt.day(),
+        hour: dt.hour(),
+        minute: dt.minute(),
+        second: dt.second(),
+        nanos: dt.nanosecond(),
+        offset_secs: dt.offset().local_minus_utc(),
+    })
+}
+
+/// Parses an RFC 3339 / ISO-8601 timestamp string into a `DateTime<FixedOffset>`.
+#[inline]
+pub(crate) fn parse_timestamp_str(s: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
+    parse_rfc3339_bytes(s.as_bytes())?.to_datetime()
+}
+
+/// Extracts a `DateTime<FixedOffset>` from either `Value::DateTime` or an RFC 3339 `Value::String`.
+#[inline]
+fn extract_timestamp(value: &Value) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
+    match value {
+        Value::DateTime(dt) => Ok(*dt),
+        Value::String(s) => parse_timestamp_str(s),
+        _ => Err(ExpressionError::InvalidArguments),
+    }
+}
+
 /// A validated interval for repeated bucket evaluation. Buckets are aligned to
 /// the timestamp's local clock, including offsets that are not whole hours.
 #[derive(Debug)]
@@ -71,15 +281,16 @@ impl CompiledTimeBucket {
 }
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
-    // date_part: extract a date component from a DateTime
+    // date_part: extract a date component from a DateTime or RFC 3339 timestamp string
     registry.register_builtin(
         BuiltinKernel::DatePart,
         FunctionDef {
             name: "date_part".to_string(),
             arity: Arity::Exact(2),
             null_handling: NullHandling::Propagate,
-            func: Box::new(|args| match (&args[0], &args[1]) {
-                (Value::String(date_part_unit_str), Value::DateTime(dt)) => {
+            func: Box::new(|args| match &args[0] {
+                Value::String(date_part_unit_str) => {
+                    let dt = extract_timestamp(&args[1])?;
                     let date_part_unit = common::types::parse_date_part_unit(date_part_unit_str)?;
 
                     match date_part_unit {
@@ -103,24 +314,24 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             name: "time_bucket".to_string(),
             arity: Arity::Exact(2),
             null_handling: NullHandling::Propagate,
-            func: Box::new(|args| match (&args[0], &args[1]) {
-                (Value::String(interval), Value::DateTime(timestamp)) => CompiledTimeBucket::parse(interval)?
-                    .apply(timestamp)
-                    .map(Value::DateTime),
+            func: Box::new(|args| match &args[0] {
+                Value::String(interval) => {
+                    let timestamp = extract_timestamp(&args[1])?;
+                    CompiledTimeBucket::parse(interval)?
+                        .apply(&timestamp)
+                        .map(Value::DateTime)
+                }
                 _ => Err(ExpressionError::InvalidArguments),
             }),
         },
     )?;
 
-    // year: extract year component from DateTime
+    // year: extract year component from DateTime or RFC 3339 string
     registry.register(FunctionDef {
         name: "year".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.year()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.year())))),
     })?;
 
     // month: extract month (1-12)
@@ -128,10 +339,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "month".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.month()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.month())))),
     })?;
 
     // day: extract day of month (1-31)
@@ -139,10 +347,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "day".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.day()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.day())))),
     })?;
 
     // hour: extract hour (0-23)
@@ -150,10 +355,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "hour".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.hour()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.hour())))),
     })?;
 
     // minute: extract minute (0-59)
@@ -161,10 +363,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "minute".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.minute()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.minute())))),
     })?;
 
     // second: extract second (0-59)
@@ -172,10 +371,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "second".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.second()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.second())))),
     })?;
 
     // millisecond: extract millisecond component
@@ -183,9 +379,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "millisecond".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.timestamp_subsec_millis()))),
-            _ => Err(ExpressionError::InvalidArguments),
+        func: Box::new(|args| {
+            Ok(Value::Int(i64::from(
+                extract_timestamp(&args[0])?.timestamp_subsec_millis(),
+            )))
         }),
     })?;
 
@@ -194,9 +391,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "quarter".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from((dt.month() - 1) / 3 + 1))),
-            _ => Err(ExpressionError::InvalidArguments),
+        func: Box::new(|args| {
+            Ok(Value::Int(i64::from(
+                (extract_timestamp(&args[0])?.month() - 1) / 3 + 1,
+            )))
         }),
     })?;
 
@@ -205,10 +403,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "week".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.iso_week().week()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.iso_week().week())))),
     })?;
 
     // day_of_week: day of week (1=Monday, 7=Sunday)
@@ -216,9 +411,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "day_of_week".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.weekday().num_days_from_monday()) + 1)),
-            _ => Err(ExpressionError::InvalidArguments),
+        func: Box::new(|args| {
+            Ok(Value::Int(
+                i64::from(extract_timestamp(&args[0])?.weekday().num_days_from_monday()) + 1,
+            ))
         }),
     })?;
 
@@ -227,10 +423,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "day_of_year".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(i64::from(dt.ordinal()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.ordinal())))),
     })?;
 
     // date_add: date_add(unit, amount, timestamp) -> DateTime
@@ -238,8 +431,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "date_add".to_string(),
         arity: Arity::Exact(3),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
-            (Value::String(unit), Value::Int(amount), Value::DateTime(dt)) => {
+        func: Box::new(|args| match (&args[0], &args[1]) {
+            (Value::String(unit), Value::Int(amount)) => {
+                let dt = extract_timestamp(&args[2])?;
                 let duration = match unit.as_str() {
                     "second" => Duration::seconds(*amount),
                     "minute" => Duration::minutes(*amount),
@@ -247,8 +441,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     "day" => Duration::days(*amount),
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
-                let new_dt = *dt + duration;
-                Ok(Value::DateTime(new_dt))
+                Ok(Value::DateTime(dt + duration))
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -259,9 +452,11 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "date_diff".to_string(),
         arity: Arity::Exact(3),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
-            (Value::String(unit), Value::DateTime(start), Value::DateTime(end)) => {
-                let diff = *end - *start;
+        func: Box::new(|args| match &args[0] {
+            Value::String(unit) => {
+                let start = extract_timestamp(&args[1])?;
+                let end = extract_timestamp(&args[2])?;
+                let diff = end - start;
                 let result = match unit.as_str() {
                     "second" => diff.num_seconds(),
                     "minute" => diff.num_minutes(),
@@ -280,8 +475,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "date_trunc".to_string(),
         arity: Arity::Exact(2),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(unit), Value::DateTime(dt)) => {
+        func: Box::new(|args| match &args[0] {
+            Value::String(unit) => {
+                let dt = extract_timestamp(&args[1])?;
                 let new_dt = match unit.as_str() {
                     "second" => dt.with_nanosecond(0).unwrap(),
                     "minute" => dt.with_nanosecond(0).and_then(|d| d.with_second(0)).unwrap(),
@@ -325,10 +521,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "to_unixtime".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::DateTime(dt) => Ok(Value::Int(dt.timestamp())),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| Ok(Value::Int(extract_timestamp(&args[0])?.timestamp()))),
     })?;
 
     // now: returns current DateTime
@@ -833,6 +1026,96 @@ mod tests {
             // ok
         } else {
             panic!("Expected DateTime");
+        }
+    }
+
+    #[test]
+    fn iso_string_timestamps_work_across_all_datetime_functions_and_reject_invalid() {
+        let r = make_registry();
+        let utc_str = Value::String("2024-02-29T18:45:37.125000Z".into());
+        let utc_dt = make_datetime("2024-02-29T18:45:37.125000Z");
+        let offset_str = Value::String("2024-02-29T18:45:37+02:00".into());
+        let offset_dt = make_datetime("2024-02-29T18:45:37+02:00");
+        let end_str = Value::String("2024-03-01T18:45:37Z".into());
+        let end_dt = make_datetime("2024-03-01T18:45:37Z");
+
+        for (ts_str, ts_dt) in [(&utc_str, &utc_dt), (&offset_str, &offset_dt)] {
+            for unit in ["year", "month", "day", "hour", "minute", "second"] {
+                assert_eq!(
+                    r.call("date_part", &[Value::String(unit.into()), ts_str.clone()]),
+                    r.call("date_part", &[Value::String(unit.into()), ts_dt.clone()]),
+                    "date_part({unit}, {ts_str:?})"
+                );
+            }
+            for interval in ["5 seconds", "5m", "2 hours", "1d"] {
+                assert_eq!(
+                    r.call("time_bucket", &[Value::String(interval.into()), ts_str.clone()]),
+                    r.call("time_bucket", &[Value::String(interval.into()), ts_dt.clone()]),
+                    "time_bucket({interval}, {ts_str:?})"
+                );
+            }
+            for unary in [
+                "year",
+                "month",
+                "day",
+                "hour",
+                "minute",
+                "second",
+                "millisecond",
+                "quarter",
+                "week",
+                "day_of_week",
+                "day_of_year",
+                "to_unixtime",
+            ] {
+                assert_eq!(
+                    r.call(unary, std::slice::from_ref(ts_str)),
+                    r.call(unary, std::slice::from_ref(ts_dt)),
+                    "{unary}({ts_str:?})"
+                );
+            }
+            for unit in ["second", "minute", "hour", "day"] {
+                assert_eq!(
+                    r.call("date_trunc", &[Value::String(unit.into()), ts_str.clone()]),
+                    r.call("date_trunc", &[Value::String(unit.into()), ts_dt.clone()]),
+                    "date_trunc({unit}, {ts_str:?})"
+                );
+                assert_eq!(
+                    r.call("date_add", &[Value::String(unit.into()), Value::Int(3), ts_str.clone()]),
+                    r.call("date_add", &[Value::String(unit.into()), Value::Int(3), ts_dt.clone()]),
+                    "date_add({unit}, {ts_str:?})"
+                );
+            }
+        }
+        assert_eq!(
+            r.call("date_diff", &[Value::String("hour".into()), utc_str.clone(), end_str]),
+            r.call("date_diff", &[Value::String("hour".into()), utc_dt, end_dt]),
+        );
+
+        // Space-separated RFC 3339 also accepted by chrono::parse_from_rfc3339.
+        assert_eq!(
+            r.call(
+                "date_part",
+                &[
+                    Value::String("hour".into()),
+                    Value::String("2026-07-11 09:15:00Z".into())
+                ]
+            ),
+            Ok(Value::Float(OrderedFloat(9.0)))
+        );
+
+        // Invalid strings return InvalidArguments cleanly.
+        for bad in ["not-a-timestamp", "2023-02-29T00:00:00Z", "2026-13-01T00:00:00Z", ""] {
+            assert_eq!(
+                r.call("time_bucket", &[Value::String("5m".into()), Value::String(bad.into())]),
+                Err(ExpressionError::InvalidArguments),
+                "bad={bad:?}"
+            );
+            assert_eq!(
+                r.call("date_part", &[Value::String("hour".into()), Value::String(bad.into())]),
+                Err(ExpressionError::InvalidArguments),
+                "bad={bad:?}"
+            );
         }
     }
 }

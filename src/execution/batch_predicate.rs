@@ -295,52 +295,75 @@ fn evaluate_truth(
         }
         Formula::IsNull(expr) | Formula::IsNotNull(expr) | Formula::IsMissing(expr) | Formula::IsNotMissing(expr) => {
             if let Some(index) = expr_to_column_index(expr, &batch.names, scopes) {
-                let column = &batch.columns[index];
-                // Mixed columns can contain actual NULL/MISSING values even when
-                // older fixed-format producers mark their validity bits present.
-                if !matches!(column, TypedColumn::Mixed { .. }) {
-                    let (null, missing) = column.masks();
-                    let yes = match formula {
-                        Formula::IsNull(_) => missing.and(&null.not(batch.len)),
-                        Formula::IsNotNull(_) => missing.and(&null.not(batch.len)).not(batch.len),
-                        Formula::IsMissing(_) => missing.not(batch.len),
-                        Formula::IsNotMissing(_) => missing.clone(),
-                        _ => unreachable!(),
-                    };
-                    return Ok(PredicateTruth::known(yes.and(active), batch.len));
+                if let Some(truth) = evaluate_column_absence_truth(formula, &batch.columns[index], batch.len, active) {
+                    return Ok(truth);
+                }
+            } else if let Some(crate::execution::batch_kernels::Operand::Column(column)) =
+                evaluate_kernel_operand(expr, batch, scopes, variables, registry, active)
+            {
+                if let Some(truth) = evaluate_column_absence_truth(formula, &column, batch.len, active) {
+                    return Ok(truth);
                 }
             }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
         Formula::Like(expr, pattern) | Formula::NotLike(expr, pattern) => {
-            if let Some(result) = try_dict_like_pushdown(
-                expr,
-                pattern,
-                matches!(formula, Formula::NotLike(..)),
-                batch,
-                scopes,
-                variables,
-                registry,
-                active,
-            )? {
-                return Ok(result);
+            let is_not_like = matches!(formula, Formula::NotLike(..));
+            if let Some(col_idx) = expr_to_column_index(expr, &batch.names, scopes) {
+                if let Some(result) = evaluate_column_like_truth(
+                    &batch.columns[col_idx],
+                    pattern,
+                    is_not_like,
+                    batch,
+                    scopes,
+                    variables,
+                    registry,
+                    active,
+                )? {
+                    return Ok(result);
+                }
+            } else if let Some(crate::execution::batch_kernels::Operand::Column(column)) =
+                evaluate_kernel_operand(expr, batch, scopes, variables, registry, active)
+            {
+                if let Some(result) = evaluate_column_like_truth(
+                    &column,
+                    pattern,
+                    is_not_like,
+                    batch,
+                    scopes,
+                    variables,
+                    registry,
+                    active,
+                )? {
+                    return Ok(result);
+                }
             }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
         Formula::In(expr, list) | Formula::NotIn(expr, list) => {
-            // A column membership test against batch-invariant items is the OR of the
-            // per-item Equal columns: TRUE on any equal item, UNKNOWN when the row value
-            // or an item is NULL/MISSING and no item matched. Item expressions, which the
-            // row evaluator evaluates per row and only up to the first match, keep the
-            // row fallback, so their errors surface for exactly the same rows.
-            if let Expression::Variable(path) = expr.as_ref() {
-                if let (Some(index), false) = (resolve_direct_column(&batch.names, scopes, path), list.is_empty()) {
-                    if let Some(items) = list
-                        .iter()
-                        .map(|item| invariant_value(item, batch, scopes, variables))
-                        .collect::<Option<Vec<_>>>()
+            // A column (or kernel-computed column) membership test against batch-invariant items is
+            // the OR of the per-item Equal columns: TRUE on any equal item, UNKNOWN when the row
+            // value or an item is NULL/MISSING and no item matched. Item expressions, which the
+            // row evaluator evaluates per row and only up to the first match, keep the row fallback,
+            // so their errors surface for exactly the same rows.
+            if !list.is_empty() {
+                if let Some(items) = list
+                    .iter()
+                    .map(|item| invariant_value(item, batch, scopes, variables))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    let column_truth = if let Expression::Variable(path) = expr.as_ref() {
+                        resolve_direct_column(&batch.names, scopes, path)
+                            .map(|index| evaluate_column_in_truth(&batch.columns[index], &items, batch.len, active))
+                            .transpose()?
+                    } else if let Some(crate::execution::batch_kernels::Operand::Column(column)) =
+                        evaluate_kernel_operand(expr, batch, scopes, variables, registry, active)
                     {
-                        let truth = evaluate_column_in_truth(&batch.columns[index], &items, batch.len, active)?;
+                        Some(evaluate_column_in_truth(&column, &items, batch.len, active)?)
+                    } else {
+                        None
+                    };
+                    if let Some(truth) = column_truth {
                         return Ok(if matches!(formula, Formula::In(..)) {
                             truth
                         } else {
@@ -365,6 +388,10 @@ fn evaluate_truth(
                         active,
                     ));
                 }
+            } else if let Some(crate::execution::batch_kernels::Operand::Column(column)) =
+                evaluate_kernel_operand(expr, batch, scopes, variables, registry, active)
+            {
+                return Ok(evaluate_column_in_set_truth(&column, set, *negated, batch.len, active));
             }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
@@ -553,6 +580,68 @@ fn invariant_value<'a>(
     }
 }
 
+/// Evaluates a non-trivial expression on the typed column kernels of computed projections over
+/// `active` (`Kernel.frontier_eq_rowMajor`). Returns `None` if no kernel applies or if any active
+/// row fails (so the caller falls back to the row evaluator and preserves exact error order).
+fn evaluate_kernel_operand<'a>(
+    expression: &Expression,
+    batch: &'a ColumnBatch,
+    scopes: &'a [ColumnScope],
+    variables: &'a Variables,
+    registry: &'a Arc<FunctionRegistry>,
+    active: &Bitmap,
+) -> Option<crate::execution::batch_kernels::Operand<'a>> {
+    if matches!(expression, Expression::Variable(_) | Expression::Constant(_))
+        || !crate::execution::batch_expression::BoundExpression::supports(expression)
+    {
+        return None;
+    }
+    let schema = BatchSchema {
+        names: batch.names.clone(),
+        types: vec![crate::execution::batch::ColumnType::Mixed; batch.names.len()],
+    };
+    let mut bound = crate::execution::batch_expression::BoundExpression::bind_scoped(
+        expression, &schema, scopes, variables, registry,
+    );
+    if !bound.has_kernel_shape() {
+        return None;
+    }
+    let input = crate::execution::batch_kernels::KernelInput {
+        batch,
+        scopes,
+        variables,
+        registry,
+    };
+    let mut frontier = crate::execution::batch_kernels::Frontier::new(batch.len);
+    let operand = bound.evaluate_column(&input, active, &mut frontier)?;
+    if frontier.into_failure().is_some() {
+        return None;
+    }
+    Some(operand)
+}
+
+fn evaluate_column_absence_truth(
+    formula: &Formula,
+    column: &TypedColumn,
+    len: usize,
+    active: &Bitmap,
+) -> Option<PredicateTruth> {
+    // Mixed columns can contain actual NULL/MISSING values even when
+    // older fixed-format producers mark their validity bits present.
+    if matches!(column, TypedColumn::Mixed { .. }) {
+        return None;
+    }
+    let (null, missing) = column.masks();
+    let yes = match formula {
+        Formula::IsNull(_) => missing.and(&null.not(len)),
+        Formula::IsNotNull(_) => missing.and(&null.not(len)).not(len),
+        Formula::IsMissing(_) => missing.not(len),
+        Formula::IsNotMissing(_) => missing.clone(),
+        _ => unreachable!(),
+    };
+    Some(PredicateTruth::known(yes.and(active), len))
+}
+
 /// A comparison of a computed expression (`lower(method) = 'get'`, `bytes * 2 > 1000000`) with
 /// a batch-invariant value: the expression is evaluated by the typed column kernels of
 /// computed projections over the active rows (`Kernel.frontier_eq_rowMajor`), and the column
@@ -577,34 +666,9 @@ fn kernel_comparison_truth(
     } else {
         return Ok(None);
     };
-    if matches!(expression, Expression::Variable(_) | Expression::Constant(_))
-        || !crate::execution::batch_expression::BoundExpression::supports(expression)
-    {
-        return Ok(None);
-    }
-    let schema = BatchSchema {
-        names: batch.names.clone(),
-        types: vec![crate::execution::batch::ColumnType::Mixed; batch.names.len()],
-    };
-    let mut bound = crate::execution::batch_expression::BoundExpression::bind_scoped(
-        expression, &schema, scopes, variables, registry,
-    );
-    if !bound.has_kernel_shape() {
-        return Ok(None);
-    }
-    let input = crate::execution::batch_kernels::KernelInput {
-        batch,
-        scopes,
-        variables,
-        registry,
-    };
-    let mut frontier = crate::execution::batch_kernels::Frontier::new(batch.len);
-    let Some(operand) = bound.evaluate_column(&input, active, &mut frontier) else {
+    let Some(operand) = evaluate_kernel_operand(expression, batch, scopes, variables, registry, active) else {
         return Ok(None);
     };
-    if frontier.into_failure().is_some() {
-        return Ok(None);
-    }
     match operand {
         crate::execution::batch_kernels::Operand::Column(column) => {
             evaluate_column_truth(&column, &relation, constant, batch.len, active).map(Some)
@@ -734,6 +798,56 @@ fn evaluate_column_in_truth(
             let mut result_bytes = vec![0u8; len];
             kernels::dict_broadcast(codes, &match_table, &mut result_bytes);
             (Bitmap::pack_from_bytes(&result_bytes), null.and(missing))
+        }
+        TypedColumn::Int64 { data, null, missing } => {
+            let mut targets: Vec<i64> = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Int(v) => targets.push(*v),
+                    Value::Float(f) => {
+                        if let Some(exact) = crate::common::types::f64_to_exact_i64(f.into_inner()) {
+                            targets.push(exact);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let valid = null.and(missing);
+            let matched = if targets.is_empty() {
+                Bitmap::all_unset(len)
+            } else if targets.len() <= 8 {
+                let mut bm = Bitmap::all_unset(len);
+                let check = valid.and(active);
+                for (word_idx, &word) in check.words.iter().enumerate() {
+                    let mut w = word;
+                    let base = word_idx * 64;
+                    while w != 0 {
+                        let row = base + w.trailing_zeros() as usize;
+                        if targets.contains(&data[row]) {
+                            bm.set(row);
+                        }
+                        w &= w - 1;
+                    }
+                }
+                bm
+            } else {
+                let set: hashbrown::HashSet<i64> = targets.into_iter().collect();
+                let mut bm = Bitmap::all_unset(len);
+                let check = valid.and(active);
+                for (word_idx, &word) in check.words.iter().enumerate() {
+                    let mut w = word;
+                    let base = word_idx * 64;
+                    while w != 0 {
+                        let row = base + w.trailing_zeros() as usize;
+                        if set.contains(&data[row]) {
+                            bm.set(row);
+                        }
+                        w &= w - 1;
+                    }
+                }
+                bm
+            };
+            (matched, valid)
         }
         column => {
             let mut yes = Bitmap::all_unset(len);
@@ -917,11 +1031,11 @@ fn evaluate_column_vs_constant(
     }
 }
 
-/// Match only active strings, caching compiled patterns across batches and
+/// Match only active strings in `col`, caching compiled patterns across batches and
 /// evaluating each referenced dictionary entry at most once within a batch.
 #[allow(clippy::too_many_arguments)]
-fn try_dict_like_pushdown(
-    expr: &Expression,
+fn evaluate_column_like_truth(
+    col: &TypedColumn,
     pattern_expr: &Expression,
     is_not_like: bool,
     batch: &ColumnBatch,
@@ -930,10 +1044,6 @@ fn try_dict_like_pushdown(
     registry: &Arc<FunctionRegistry>,
     active: &Bitmap,
 ) -> StreamResult<Option<PredicateTruth>> {
-    let Some(col_idx) = expr_to_column_index(expr, &batch.names, scopes) else {
-        return Ok(None);
-    };
-    let col = &batch.columns[col_idx];
     if !matches!(col, TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }) {
         return Ok(None);
     }
@@ -2004,5 +2114,173 @@ mod tests {
                 assert_eq!(actual.is_set(row), expected, "{formula:?} row {row}");
             }
         }
+    }
+
+    #[test]
+    fn computed_like_in_inset_and_is_null_kernels_match_row_evaluator() {
+        use crate::execution::semi_join::SemiJoinSet;
+        use crate::execution::types::Named;
+        use crate::simd::padded_vec::PaddedVec;
+        use crate::syntax::ast::CastType;
+
+        let registry = Arc::new(crate::functions::register_all().unwrap());
+        let s = |v: &str| Value::String(v.into());
+        let str_vals = vec![
+            s("GET"),
+            s("/API/V1/Resource/10"),
+            s("POST"),
+            Value::Null,
+            Value::Missing,
+            s("/api/v2/other"),
+            s("get"),
+        ];
+        let int_vals = vec![
+            Value::Int(100),
+            Value::Int(200),
+            Value::Null,
+            Value::Missing,
+            Value::Int(250),
+            Value::Int(100),
+            Value::Int(0),
+        ];
+        let len = str_vals.len();
+        let utf8_col = crate::execution::json_batch_scan::typed_column(str_vals.clone());
+        let dict_col = {
+            let mut dict_data = Vec::new();
+            let mut dict_offsets = vec![0u32];
+            let entries = ["GET", "/API/V1/Resource/10", "POST", "/api/v2/other", "get"];
+            for e in entries {
+                dict_data.extend_from_slice(e.as_bytes());
+                dict_offsets.push(dict_data.len() as u32);
+            }
+            let mut null = Bitmap::all_set(len);
+            null.unset(3);
+            let mut missing = Bitmap::all_set(len);
+            missing.unset(4);
+            TypedColumn::DictUtf8 {
+                dict_data: PaddedVec::from_vec(dict_data),
+                dict_offsets: PaddedVec::from_vec(dict_offsets),
+                codes: PaddedVec::from_vec(vec![0, 1, 2, 0, 0, 3, 4]),
+                null,
+                missing,
+            }
+        };
+        let int_col = crate::execution::json_batch_scan::typed_column(int_vals);
+
+        let lower_s = Expression::Function("lower".into(), vec![Named::Expression(variable("s"), None)]);
+        let doubled_x = Expression::Function(
+            "Times".into(),
+            vec![
+                Named::Expression(variable("x"), None),
+                Named::Expression(Expression::Constant(Value::Int(2)), None),
+            ],
+        );
+
+        let set_no_null = Arc::new(SemiJoinSet::from_values(vec![s("get"), s("post")]));
+        let set_with_null = Arc::new(SemiJoinSet::from_values(vec![s("get"), Value::Null]));
+
+        let formulas = vec![
+            // Computed LIKE & NOT LIKE (both prefix fast shape and `_` regex shape)
+            Formula::Like(
+                Box::new(lower_s.clone()),
+                Box::new(Expression::Constant(s("/api/v1/%"))),
+            ),
+            Formula::NotLike(
+                Box::new(lower_s.clone()),
+                Box::new(Expression::Constant(s("/api/v1/%"))),
+            ),
+            Formula::Not(Box::new(Formula::Like(
+                Box::new(lower_s.clone()),
+                Box::new(Expression::Constant(s("g_t"))),
+            ))),
+            // Computed IN & NOT IN (strings + NULL in list + Int64 arithmetic + float-equal item)
+            Formula::In(
+                Box::new(lower_s.clone()),
+                vec![Expression::Constant(s("get")), Expression::Constant(s("post"))],
+            ),
+            Formula::NotIn(
+                Box::new(lower_s.clone()),
+                vec![Expression::Constant(s("get")), Expression::Constant(Value::Null)],
+            ),
+            Formula::Not(Box::new(Formula::In(
+                Box::new(doubled_x.clone()),
+                vec![
+                    Expression::Constant(Value::Int(200)),
+                    Expression::Constant(Value::Float(ordered_float::OrderedFloat(400.0))),
+                ],
+            ))),
+            Formula::In(
+                Box::new(doubled_x.clone()),
+                vec![Expression::Constant(Value::Int(200)), Expression::Constant(Value::Null)],
+            ),
+            // Computed InSet (IN / NOT IN subquery)
+            Formula::InSet {
+                expr: Box::new(lower_s.clone()),
+                set: set_no_null.clone(),
+                negated: false,
+            },
+            Formula::InSet {
+                expr: Box::new(lower_s.clone()),
+                set: set_no_null,
+                negated: true,
+            },
+            Formula::InSet {
+                expr: Box::new(lower_s.clone()),
+                set: set_with_null.clone(),
+                negated: false,
+            },
+            Formula::InSet {
+                expr: Box::new(lower_s.clone()),
+                set: set_with_null,
+                negated: true,
+            },
+            // Computed IS [NOT] NULL / MISSING
+            Formula::IsNull(Box::new(lower_s.clone())),
+            Formula::IsNotNull(Box::new(lower_s.clone())),
+            Formula::IsMissing(Box::new(lower_s.clone())),
+            Formula::IsNotMissing(Box::new(lower_s)),
+            Formula::IsNull(Box::new(doubled_x.clone())),
+            Formula::IsMissing(Box::new(doubled_x)),
+        ];
+
+        for (label, s_col) in [("utf8", utf8_col), ("dict", dict_col)] {
+            let batch = ColumnBatch {
+                columns: vec![s_col, int_col.clone()],
+                names: vec!["s".into(), "x".into()],
+                selection: crate::simd::selection::SelectionVector::All,
+                len,
+            };
+            for formula in &formulas {
+                let actual = evaluate_batch_predicate(formula, &batch, &Variables::new(), &registry).unwrap();
+                for row in 0..len {
+                    let vars: Variables = [
+                        ("s".into(), BatchToRowAdapter::extract_value(&batch.columns[0], row)),
+                        ("x".into(), BatchToRowAdapter::extract_value(&batch.columns[1], row)),
+                    ]
+                    .into_iter()
+                    .collect();
+                    let expected = formula.evaluate(&vars, &registry).unwrap() == Some(true);
+                    assert_eq!(actual.is_set(row), expected, "{label} {formula:?} row {row}");
+                }
+            }
+        }
+
+        // Error-order frontier check: failing CAST inside IN falls back cleanly and reports the first active error.
+        let bad_col = crate::execution::json_batch_scan::typed_column(vec![s("10"), s("bad"), s("20")]);
+        let bad_batch = ColumnBatch {
+            columns: vec![bad_col],
+            names: vec!["s".into()],
+            selection: crate::simd::selection::SelectionVector::All,
+            len: 3,
+        };
+        let cast_in = Formula::In(
+            Box::new(Expression::Cast(Box::new(variable("s")), CastType::Int)),
+            vec![Expression::Constant(Value::Int(10))],
+        );
+        let failure = evaluate_batch_predicate_in_row_order(&cast_in, &bad_batch, &Variables::new(), &registry)
+            .expect_err("row 1 CAST('bad' AS INT) must fail");
+        assert_eq!(failure.failed_row, 1);
+        assert!(failure.passed.is_set(0));
+        assert!(!failure.passed.is_set(1));
     }
 }

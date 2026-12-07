@@ -3063,3 +3063,139 @@ a_opt = "int"
         assert_eq!(actual, serde_json::json!([{"tag": "42"}]), "threads {threads}");
     }
 }
+
+/// JSONL and CSV ISO-8601 / RFC 3339 string timestamps work in `time_bucket`, `date_part`,
+/// and all datetime functions across row, 1-thread batch, and parallel batch pipelines,
+/// including UTC (`Z`), non-UTC offsets (`+02:00`), `NULL`/`MISSING`, and invalid-input errors.
+#[test]
+fn jsonl_and_csv_iso_string_timestamps_work_in_time_bucket_and_date_part() {
+    let rows = [
+        r#"{"ts": "2026-07-11T00:03:45.123Z", "v": 1}"#,
+        r#"{"ts": "2026-07-11 00:04:59Z", "v": 2}"#,
+        r#"{"ts": "2026-07-11T02:06:10+02:00", "v": 3}"#,
+        r#"{"ts": null, "v": 4}"#,
+        r#"{"v": 5}"#,
+    ];
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select time_bucket('5m', ts) as b, date_part('hour', ts) as h, count(*) as n from it group by b, h order by b asc, h asc",
+        serde_json::json!([
+            {"b": "2026-07-11 00:00:00 +00:00", "h": 0.0, "n": 2},
+            {"b": "2026-07-11 02:05:00 +02:00", "h": 2.0, "n": 1},
+            // PartiQL keeps NULL and MISSING as separate groups (both serialize as JSON null).
+            {"b": null, "h": null, "n": 1},
+            {"b": null, "h": null, "n": 1},
+        ]),
+    );
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select v, year(ts) as y, to_unixtime(ts) as u from it where ts is not null and ts is not missing order by v asc",
+        serde_json::json!([
+            {"v": 1, "y": 2026, "u": 1783728225},
+            {"v": 2, "y": 2026, "u": 1783728299},
+            {"v": 3, "y": 2026, "u": 1783728370},
+        ]),
+    );
+
+    // CSV source + 1T and 4T.
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("ts.csv");
+    std::fs::write(
+        &csv_path,
+        "ts,v\n2026-07-11T00:03:45Z,1\n2026-07-11T00:04:59Z,2\n2026-07-11T00:06:10Z,3\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("it:csv={}", csv_path.display()),
+                "select time_bucket('5m', ts) as b, count(*) as n from it group by b order by b asc",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CSV ISO timestamp query failed at --threads {threads}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!([
+                {"b": "2026-07-11 00:00:00 +00:00", "n": 2},
+                {"b": "2026-07-11 00:05:00 +00:00", "n": 1},
+            ]),
+            "threads {threads}"
+        );
+    }
+
+    // Invalid timestamp string must raise an error across 1T and 4T.
+    let bad_path = dir.path().join("bad_ts.jsonl");
+    std::fs::write(
+        &bad_path,
+        "{\"ts\":\"2026-07-11T00:03:45Z\"}\n{\"ts\":\"not-a-timestamp\"}\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("it:jsonl={}", bad_path.display()),
+                "select time_bucket('5m', ts) as b from it",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "invalid ISO timestamp must fail at --threads {threads}, stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// Vectorized `WHERE` kernels for computed `LIKE`/`NOT LIKE`, `IN`/`NOT IN`, and
+/// `IS [NOT] NULL/MISSING` agree identically with row execution across 1T and 4T.
+#[test]
+fn where_computed_like_in_and_is_null_match_across_pipelines() {
+    let rows = [
+        r#"{"id": 1, "method": "GET", "path": "/API/v1/users", "bytes": 100, "tag": "OK"}"#,
+        r#"{"id": 2, "method": "POST", "path": "/api/v1/items", "bytes": 200, "tag": "ok"}"#,
+        r#"{"id": 3, "method": "DELETE", "path": "/api/v1/items", "bytes": 100, "tag": "ok"}"#,
+        r#"{"id": 4, "method": "GET", "path": "/api/v2/items", "bytes": 100, "tag": "ok"}"#,
+        r#"{"id": 5, "method": "GET", "path": "/api/v1/items", "bytes": 150, "tag": "ok"}"#,
+        r#"{"id": 6, "method": "GET", "path": "/api/v1/items", "bytes": 100, "tag": null}"#,
+        r#"{"id": 7, "method": "GET", "path": "/api/v1/items", "bytes": 100}"#,
+    ];
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id from it where lower(path) like '/api/v1/%' and lower(method) in ('get', 'post') and bytes * 2 in (200, 400) and lower(tag) is not null and lower(tag) is not missing order by id asc",
+        serde_json::json!([
+            {"id": 1},
+            {"id": 2},
+        ]),
+    );
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id from it where lower(path) not like '/api/v1/%' or lower(tag) is null or lower(tag) is missing order by id asc",
+        serde_json::json!([
+            {"id": 4},
+            {"id": 6},
+            {"id": 7},
+        ]),
+    );
+}

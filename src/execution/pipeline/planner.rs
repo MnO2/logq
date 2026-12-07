@@ -635,7 +635,8 @@ fn extract_pipeline(
                     };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-                let table = match HashJoinTable::build(right_stream, &right_keys, memory.clone()) {
+                let table = match HashJoinTable::build_with_threads(right_stream, &right_keys, memory.clone(), threads)
+                {
                     Ok(t) => t,
                     Err(crate::execution::types::StreamError::MemoryBudgetExceeded)
                         if memory
