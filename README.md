@@ -89,7 +89,7 @@ Each query needs at least one `--table name:format=path` mapping. Table names mu
 
 ## Compressed, Sharded, and Parallel Inputs
 
-Gzip (`.gz`) and Zstandard (`.zst` / `.zstd`) files are supported for **every** input format, detected by extension or magic bytes (`1f 8b` for gzip, `28 b5 2f fd` for zstd). Multi-member gzip and multi-frame zstd streams are decoded seamlessly, with truncation or corruption reported as errors. Stdin accepts decoded text (`gzip -dc` / `zstd -dc` before piping).
+Gzip (`.gz`) and Zstandard (`.zst` / `.zstd`) inputs are supported for **every** input format — both files and `stdin` — detected by extension or magic bytes (`1f 8b` for gzip, `28 b5 2f fd` for zstd). Multi-member gzip and multi-frame zstd streams are decoded seamlessly, with truncation or corruption reported as errors.
 
 A table mapping may combine globs and comma-separated paths across plain, `.gz`, and `.zst` files; paths are sorted and deduplicated before scanning. Use `ORDER BY` when result order matters.
 
@@ -106,7 +106,7 @@ Files are read through bounded per-worker windows (`FileRangeReader`), never mem
 
 ### Thread Controls
 
-`query` and `explain` accept `--threads N`: `0` (default) uses all available CPU cores, `1` runs sequentially, and larger values cap worker parallelism. Plain files `>= 16 MiB` (`>= 2 MiB` for CSV/TSV), single compressed `.gz`/`.zst` files (via record-aligned `ChunkedStream`), multi-file shards, and standard input of JSONL, CSV/TSV, and regex formats (read once by a framer thread, parsed by the workers; `< file` redirection runs as fast as the file) all run in parallel on eligible batch queries while preserving exact sequential semantics and error ordering.
+`query` and `explain` accept `--threads N`: `0` (default) uses all available CPU cores, `1` runs sequentially, and larger values cap worker parallelism. Plain files `>= 16 MiB` (`>= 2 MiB` for CSV/TSV), single compressed `.gz`/`.zst` files (via record-aligned `ChunkedStream`), multi-file shards, and standard input of every format (read once by a framer thread, parsed by the workers; `< file` redirection runs as fast as the file) all run in parallel on eligible batch queries while preserving exact sequential semantics and error ordering.
 
 ```bash
 logq query 'select count(*) from it' --table it:jsonl=data.jsonl.zst --threads 4
@@ -135,7 +135,7 @@ Every capture must have a unique name. Non-matching lines or unparseable typed c
 
 ## SQL Feature Reference
 
-String literals use single quotes (`'500'`) as in PartiQL; double quotes (`"500"`) are also accepted. `''` is the empty string. Embedded quotes are doubled (`'it''s'`), and backslashes are literal characters (so `'\d+'` passes straight to `regexp_like`).
+String literals use single quotes (`'500'`) as in PartiQL; double quotes (`"500"`) are also accepted. `''` is the empty string. Embedded quotes are doubled (`'it''s'`), and backslashes are literal characters (so `'\d+'` passes straight to `regexp_like`). Multiline queries, SQL comments (`-- ...` and `/* ... */`), and an optional trailing `;` are supported.
 
 ### SELECT, Projection, and CTEs (`WITH`)
 
@@ -175,7 +175,7 @@ select case when elb_status_code = '200' then 'ok'
 from it
 ```
 
-Operator precedence (loosest to tightest, all left-associative): `OR`; `AND`; `NOT`; `=`, `!=`, `<>`; `<`, `<=`, `>`, `>=`; `IS`, `LIKE`, `IN`, `BETWEEN`; `+`, `-`, `||`; `*`, `/`.
+Operator precedence (loosest to tightest, all left-associative): `OR`; `AND`; `NOT`; `=`, `!=`, `<>`; `<`, `<=`, `>`, `>=`; `IS`, `LIKE`, `IN`, `BETWEEN`; `+`, `-`, `||`; `*`, `/`, `%`.
 
 ### Aggregation, Grouping, and HAVING
 
@@ -205,11 +205,12 @@ from it
 ### ORDER BY, LIMIT, and OFFSET
 
 ```sql
--- ASC is the default sort direction
+-- ASC is the default sort direction; arbitrary expressions and aggregates are supported
 select service, latency from it order by service, latency desc limit 20 offset 40
+select service, sum(bytes) as total from it group by service order by count(*) desc limit 10
 ```
 
-A sort key is an output column when the `SELECT` list has one by that name, and otherwise an input column, selected or not (`select service from it order by latency desc`), as in SQL; under `DISTINCT` or an aggregate it must name an output column or a `GROUP BY` key. `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
+`ORDER BY` accepts columns, output aliases, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name, and otherwise to an input column (`select service from it order by latency desc`), as in SQL; under `DISTINCT` or an aggregate, column references must resolve to an output column, a `GROUP BY` key, or an aggregate. `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
 ### JOINs, Subqueries, and Set Operations
 
@@ -264,7 +265,7 @@ select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 Select output mode with `--output`:
 
 - **`table`** (default) — formatted ASCII table (buffers rows until completion)
-- **`csv`** — comma-separated values without header row (streamed)
+- **`csv`** — comma-separated values without header row by default (pass `--header` to emit a column-name header row; streamed)
 - **`json`** — JSON array of objects (written incrementally)
 - **`ndjson`** — one JSON object per line (streamed)
 
@@ -279,15 +280,15 @@ logq query 'select request_id, count(*) from it group by request_id' \
   --table it:jsonl=large.jsonl --max-memory 128MiB --output ndjson
 ```
 
-When `--max-memory` is at least `128 KiB`, all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
+When `--max-memory` is at least `128 KiB`, worker parallelism scales to fit the budget (with backpressure on streaming queues) and all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
 
-- **`ORDER BY`** — external k-way merge sort (`sort_spill.rs`)
+- **`ORDER BY` (full sort and `ORDER BY ... LIMIT`)** — external k-way merge sort (`sort_spill.rs`)
 - **`GROUP BY`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration
 - **`DISTINCT`** — hash-partitioned spill restoring exact first-occurrence order
-- **`HashJoin` (`INNER`/`LEFT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
+- **`HashJoin` (`INNER`/`LEFT`, with or without `LIMIT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
 - **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order and multiset counts
 
-Budgets below `128 KiB` or unspillable operators (e.g., `approx_percentile`, `GROUP AS`) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
+Budgets below `128 KiB` or unspillable operators (`percentile_disc`, `approx_count_distinct`, `approx_percentile`, `GROUP AS`, `RIGHT JOIN`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
 
 ## Other Commands
 

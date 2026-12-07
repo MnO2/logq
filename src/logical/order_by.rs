@@ -20,6 +20,8 @@ pub(super) struct OutputColumn {
     pub(super) name: String,
     /// The input path the column passes through unchanged, if it is a bare path.
     pub(super) path: Option<PathExpr>,
+    /// The full logical expression that produces this output column (when non-aggregate).
+    pub(super) expr: Option<Expression>,
 }
 
 impl OutputColumn {
@@ -28,7 +30,11 @@ impl OutputColumn {
             Expression::Variable(path) => Some(path.clone()),
             _ => None,
         };
-        OutputColumn { name, path }
+        OutputColumn {
+            name,
+            path,
+            expr: Some(expression.clone()),
+        }
     }
 }
 
@@ -78,13 +84,41 @@ pub(super) fn resolve(columns: &[OutputColumn], key: &PathExpr) -> OrderKey {
     OrderKey::Input
 }
 
-/// The name of the `index`-th hidden sort column, distinct from every output name.
-pub(super) fn hidden_name(columns: &[OutputColumn], index: usize) -> String {
-    let mut name = format!("__order_{index}");
-    while column(columns, &name).is_some() {
+/// Find a non-overwritten output column whose defining expression equals `expr`.
+pub(super) fn resolve_expression(columns: &[OutputColumn], expr: &Expression) -> Option<PathExpr> {
+    columns
+        .iter()
+        .enumerate()
+        .find(|(position, candidate)| {
+            candidate.expr.as_ref() == Some(expr)
+                && columns.iter().rposition(|other| other.name == candidate.name) == Some(*position)
+        })
+        .map(|(_, selected)| output_path(&selected.name))
+}
+
+/// Look up the effective output column (last column with `name`).
+pub(super) fn find_column<'a>(columns: &'a [OutputColumn], name: &str) -> Option<&'a OutputColumn> {
+    column(columns, name)
+}
+
+/// The name of the `index`-th hidden sort column, distinct from every output name and `extra`.
+pub(super) fn hidden_name_with_prefix(
+    columns: &[OutputColumn],
+    extra: &[String],
+    prefix: &str,
+    index: usize,
+) -> String {
+    let mut name = format!("{prefix}{index}");
+    while column(columns, &name).is_some() || extra.iter().any(|e| e == &name) {
         name.insert(0, '_');
     }
     name
+}
+
+/// The name of the `index`-th hidden sort column, distinct from every output name.
+#[cfg(test)]
+pub(super) fn hidden_name(columns: &[OutputColumn], index: usize) -> String {
+    hidden_name_with_prefix(columns, &[], "__order_", index)
 }
 
 /// The projection that keeps the output columns of a row that also holds hidden sort columns:
@@ -141,6 +175,7 @@ mod tests {
             .map(|(name, source)| OutputColumn {
                 name: name.to_string(),
                 path: source.map(path),
+                expr: source.map(|s| Expression::Variable(path(s))),
             })
             .collect()
     }

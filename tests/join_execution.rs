@@ -469,13 +469,16 @@ fn join_predicate_pushdown_and_groupby_projection_dedup() {
     let plan = String::from_utf8_lossy(&explain.stdout);
     assert!(plan.contains("Execution pipeline: batch"), "{plan}");
     assert!(
-        plan.contains("HashJoin { left: Filter(") && plan.contains("right: Filter("),
+        plan.contains("HashJoin(INNER") && plan.contains("├─ Filter(") && plan.contains("└─ Filter("),
         "expected error-free filters pushed to both sides of INNER JOIN:\n{plan}"
     );
     // Repeated pure projection of `a.lat` for avg/min/max must be deduplicated in Map.
-    let map_section = plan.split("Map([").nth(1).expect("expected Map in plan");
+    let map_line = plan
+        .lines()
+        .find(|line| line.contains("Map(["))
+        .expect("expected Map in plan");
     assert_eq!(
-        map_section.matches("Some(\"lat\")").count(),
+        map_line.matches("AS lat").count(),
         1,
         "expected deduplicated `lat` projection in Map:\n{plan}"
     );
@@ -485,8 +488,12 @@ fn join_predicate_pushdown_and_groupby_projection_dedup() {
     let explain_left = run_cli(&["explain", "--table", &a_arg, "--table", &b_arg, left_sql], None);
     assert!(explain_left.status.success());
     let left_plan = String::from_utf8_lossy(&explain_left.stdout);
+    let filter_pos = left_plan.find("Filter(").expect("outer Filter");
+    let join_pos = left_plan.find("HashJoin(LEFT").expect("HashJoin");
     assert!(
-        left_plan.contains("Filter(HashJoin { left: Filter(") && left_plan.contains("right: DataSource("),
+        filter_pos < join_pos
+            && left_plan[join_pos..].contains("├─ Filter(")
+            && left_plan[join_pos..].contains("└─ DataSource("),
         "LEFT JOIN must push left predicate only and keep right predicate above join:\n{left_plan}"
     );
 

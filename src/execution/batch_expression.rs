@@ -105,7 +105,7 @@ impl BoundExpression {
                         Named::Expression(expression, _) => {
                             Self::bind_scoped(expression, schema, scopes, scope, registry)
                         }
-                        Named::Star => unreachable!("planner checks function arguments"),
+                        Named::Star | Named::StarExcept(_) => unreachable!("planner checks function arguments"),
                     })
                     .collect(),
                 values: Vec::with_capacity(arguments.len()),

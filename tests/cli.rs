@@ -242,3 +242,31 @@ fn max_memory_stops_materializing_queries_cleanly() {
         "composed query did not share its budget: {combined}"
     );
 }
+
+#[test]
+fn explain_renders_readable_indented_tree_without_raw_debug_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.jsonl");
+    std::fs::write(&path, "{\"k\":\"a\",\"v\":1}\n").unwrap();
+    let table = format!("it:jsonl={}", path.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--table",
+            &table,
+            "select k, count(*) as c from it where v > 0 group by k order by c desc limit 5",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Query Plan:\nLimit(5)\n"), "{stdout}");
+    assert!(stdout.contains("└─ OrderBy(c DESC)"), "{stdout}");
+    assert!(stdout.contains("GroupBy(keys=[k], aggs=[count(*) AS c])"), "{stdout}");
+    assert!(stdout.contains("Filter(v > 0)"), "{stdout}");
+    assert!(stdout.contains("DataSource(it:jsonl="), "{stdout}");
+    assert!(
+        !stdout.contains("PathExpr {") && !stdout.contains("AttrName("),
+        "raw Rust Debug leaked into explain output:\n{stdout}"
+    );
+}

@@ -219,6 +219,7 @@ impl Node {
 pub(crate) enum Named {
     Expression(Expression, Option<VariableName>),
     Star,
+    StarExcept(Vec<VariableName>),
 }
 
 impl Named {
@@ -235,6 +236,10 @@ impl Named {
                 ))
             }
             Named::Star => Ok((Box::new(execution::Named::Star), common::empty_variables())),
+            Named::StarExcept(excluded) => Ok((
+                Box::new(execution::Named::StarExcept(excluded.clone())),
+                common::empty_variables(),
+            )),
         }
     }
 }
@@ -556,194 +561,78 @@ impl Aggregate {
     ) -> PhysicalResult<(execution::Aggregate, common::Variables)> {
         match self {
             Aggregate::GroupAs(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => {
-                        unreachable!();
-                    }
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let group_as_aggregate = execution::GroupAsAggregate::new();
-                let aggregate = execution::Aggregate::GroupAs(group_as_aggregate, physical_named);
+                let aggregate = execution::Aggregate::GroupAs(group_as_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::Avg(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let avg_aggregate = execution::AvgAggregate::new();
-                let aggregate = execution::Aggregate::Avg(avg_aggregate, physical_named);
+                let aggregate = execution::Aggregate::Avg(avg_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::Count(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let count_aggregate = execution::CountAggregate::new();
-                let aggregate = execution::Aggregate::Count(count_aggregate, physical_named);
+                let aggregate = execution::Aggregate::Count(count_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::Sum(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let sum_aggregate = execution::SumAggregate::new();
-                let aggregate = execution::Aggregate::Sum(sum_aggregate, physical_named);
+                let aggregate = execution::Aggregate::Sum(sum_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::First(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let first_aggregate = execution::FirstAggregate::new();
-                let aggregate = execution::Aggregate::First(first_aggregate, physical_named);
+                let aggregate = execution::Aggregate::First(first_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::Last(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let last_aggregate = execution::LastAggregate::new();
-                let aggregate = execution::Aggregate::Last(last_aggregate, physical_named);
+                let aggregate = execution::Aggregate::Last(last_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::Min(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let min_aggregate = execution::MinAggregate::new();
-                let aggregate = execution::Aggregate::Min(min_aggregate, physical_named);
+                let aggregate = execution::Aggregate::Min(min_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::Max(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let max_aggregate = execution::MaxAggregate::new();
-                let aggregate = execution::Aggregate::Max(max_aggregate, physical_named);
+                let aggregate = execution::Aggregate::Max(max_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::ApproxCountDistinct(named) => {
-                let mut variables = common::empty_variables();
-
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
-
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 let approx_count_distinct_aggregate = execution::ApproxCountDistinctAggregate::new();
                 let aggregate =
-                    execution::Aggregate::ApproxCountDistinct(approx_count_distinct_aggregate, physical_named);
+                    execution::Aggregate::ApproxCountDistinct(approx_count_distinct_aggregate, *physical_named);
                 Ok((aggregate, variables))
             }
             Aggregate::CountDistinct(named) => {
-                let mut variables = common::empty_variables();
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 Ok((
-                    execution::Aggregate::CountDistinct(execution::CountDistinctAggregate::new(), physical_named),
+                    execution::Aggregate::CountDistinct(execution::CountDistinctAggregate::new(), *physical_named),
                     variables,
                 ))
             }
             Aggregate::SumDistinct(named) => {
-                let mut variables = common::empty_variables();
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 Ok((
-                    execution::Aggregate::SumDistinct(execution::SumDistinctAggregate::new(), physical_named),
+                    execution::Aggregate::SumDistinct(execution::SumDistinctAggregate::new(), *physical_named),
                     variables,
                 ))
             }
             Aggregate::AvgDistinct(named) => {
-                let mut variables = common::empty_variables();
-                let physical_named = match named {
-                    Named::Expression(expr, name) => {
-                        let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                        variables = common::merge(&variables, &expr_variables);
-                        execution::Named::Expression(*physical_expr, name.clone())
-                    }
-                    Named::Star => execution::Named::Star,
-                };
+                let (physical_named, variables) = named.physical(physical_plan_creator)?;
                 Ok((
-                    execution::Aggregate::AvgDistinct(execution::AvgDistinctAggregate::new(), physical_named),
+                    execution::Aggregate::AvgDistinct(execution::AvgDistinctAggregate::new(), *physical_named),
                     variables,
                 ))
             }

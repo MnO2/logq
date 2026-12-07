@@ -257,7 +257,7 @@ impl MapStream {
             .enumerate()
             .map(|(idx, named)| match named {
                 Named::Expression(_, name_opt) => Some(name_opt.clone().unwrap_or_else(|| format!("_{}", idx))),
-                Named::Star => None,
+                Named::Star | Named::StarExcept(_) => None,
             })
             .collect();
         // Pre-compute: can we use the move-based fast path?
@@ -356,6 +356,13 @@ impl RecordStream for MapStream {
                     Named::Star => {
                         for (k, v) in record.to_variables().iter() {
                             out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Named::StarExcept(excluded) => {
+                        for (k, v) in record.to_variables().iter() {
+                            if !excluded.iter().any(|name| name == k) {
+                                out.insert(k.clone(), v.clone());
+                            }
                         }
                     }
                 }

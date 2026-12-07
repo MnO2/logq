@@ -40,6 +40,8 @@ pub(super) enum BatchFormat {
     /// JSON objects separated by commas; the caller writes the brackets.
     JsonArray,
     Csv,
+    /// CSV with a column-name header line written before row 0 (and on empty results with known schema).
+    CsvWithHeader,
     /// [`BatchFormat::Ndjson`] for the batches of a `SELECT *`: each row's record is decoded
     /// from its line, the batch's last column, and written as the row writer writes it.
     StarNdjson,
@@ -50,6 +52,10 @@ pub(super) enum BatchFormat {
 impl BatchFormat {
     fn is_array(self) -> bool {
         matches!(self, BatchFormat::JsonArray | BatchFormat::StarJsonArray)
+    }
+
+    fn has_csv_header(self) -> bool {
+        matches!(self, BatchFormat::CsvWithHeader)
     }
 }
 
@@ -281,7 +287,7 @@ impl BatchFormat {
                     }
                 }
             }
-            BatchFormat::Csv => {
+            BatchFormat::Csv | BatchFormat::CsvWithHeader => {
                 let columns = json_output_columns(batch);
                 let mut scratch = String::new();
                 if columns.is_empty() {
@@ -466,15 +472,47 @@ impl Drop for FormatPool {
     }
 }
 
+fn write_csv_header_line<W: Write>(writer: &mut W, names: &[String]) -> std::io::Result<()> {
+    // Match `json_output_columns` / `LinkedHashMap` semantics: keep each name once, at its last position.
+    let mut visible: Vec<&str> = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        if !names[idx + 1..].iter().any(|later| later == name) {
+            visible.push(name.as_str());
+        }
+    }
+    if visible.is_empty() {
+        return Ok(());
+    }
+    let mut line = Vec::with_capacity(visible.len() * 16);
+    let single_col = visible.len() == 1;
+    for (idx, name) in visible.iter().enumerate() {
+        if idx > 0 {
+            line.push(b',');
+        }
+        write_csv_bytes(name.as_bytes(), single_col, &mut line);
+    }
+    line.push(b'\n');
+    writer.write_all(&line)
+}
+
 /// Writes one formatted batch. JSON-array output defers the opening `[` until the first
 /// non-empty chunk so a row-0 runtime error leaves stdout completely empty rather than a
-/// dangling `[`.
-fn write_chunk<W: Write>(writer: &mut W, format: BatchFormat, chunk: &[u8], first: &mut bool) -> std::io::Result<()> {
+/// dangling `[`. CSV header output similarly defers writing column names until the first
+/// non-empty chunk (or clean EOF).
+fn write_chunk<W: Write>(
+    writer: &mut W,
+    format: BatchFormat,
+    header_names: &[String],
+    chunk: &[u8],
+    first: &mut bool,
+) -> std::io::Result<()> {
     if chunk.is_empty() {
         return Ok(());
     }
     if format.is_array() {
         writer.write_all(if *first { b"[" } else { b"," })?;
+    } else if format.has_csv_header() && *first {
+        write_csv_header_line(writer, header_names)?;
     }
     *first = false;
     writer.write_all(chunk)
@@ -494,6 +532,7 @@ pub(super) fn write_batches<W: Write>(
         BatchFormat::StarNdjson | BatchFormat::StarJsonArray => threads,
         _ => threads.min(MAX_WORKERS),
     };
+    let mut header_names = batches.schema().names.clone();
     let mut first = true;
     let mut buffer = Vec::new();
     let mut inline = 0;
@@ -502,6 +541,9 @@ pub(super) fn write_batches<W: Write>(
     let mut pool = loop {
         match batches.next_batch() {
             Ok(Some(batch)) => {
+                if header_names.is_empty() && !batch.names.is_empty() {
+                    header_names = batch.names.clone();
+                }
                 if may_spawn && (inline == INLINE_BATCHES || batch.len >= PARALLEL_FORMAT_MIN_ROWS) {
                     match FormatPool::spawn(workers, format) {
                         Ok(mut pool) => {
@@ -516,12 +558,14 @@ pub(super) fn write_batches<W: Write>(
                 format
                     .format(&batch, &mut buffer)
                     .map_err(|error| error.into_app(query))?;
-                write_chunk(writer, format, &buffer, &mut first)?;
+                write_chunk(writer, format, &header_names, &buffer, &mut first)?;
                 inline += 1;
             }
             Ok(None) => {
                 if format.is_array() {
                     writer.write_all(if first { b"[]\n" } else { b"]\n" })?;
+                } else if format.has_csv_header() && first {
+                    write_csv_header_line(writer, &header_names)?;
                 }
                 return Ok(());
             }
@@ -536,7 +580,12 @@ pub(super) fn write_batches<W: Write>(
         // Pull while the workers have room, writing whatever is ready in between.
         if !stream_done && pool.pending() < window {
             match batches.next_batch() {
-                Ok(Some(batch)) => pool.submit(batch),
+                Ok(Some(batch)) => {
+                    if header_names.is_empty() && !batch.names.is_empty() {
+                        header_names = batch.names.clone();
+                    }
+                    pool.submit(batch);
+                }
                 Ok(None) => stream_done = true,
                 Err(error) => {
                     stream_error = Some(error);
@@ -545,7 +594,7 @@ pub(super) fn write_batches<W: Write>(
             }
             while let Some(result) = pool.take(false) {
                 let chunk = result.map_err(|error| error.into_app(query))?;
-                write_chunk(writer, format, &chunk, &mut first)?;
+                write_chunk(writer, format, &header_names, &chunk, &mut first)?;
                 pool.recycle(chunk);
             }
             continue;
@@ -557,7 +606,7 @@ pub(super) fn write_batches<W: Write>(
             .take(true)
             .expect("a pending batch has a result")
             .map_err(|error| error.into_app(query))?;
-        write_chunk(writer, format, &chunk, &mut first)?;
+        write_chunk(writer, format, &header_names, &chunk, &mut first)?;
         pool.recycle(chunk);
     }
     match stream_error {
@@ -565,6 +614,8 @@ pub(super) fn write_batches<W: Write>(
         None => {
             if format.is_array() {
                 writer.write_all(if first { b"[]\n" } else { b"]\n" })?;
+            } else if format.has_csv_header() && first {
+                write_csv_header_line(writer, &header_names)?;
             }
             Ok(())
         }

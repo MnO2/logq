@@ -325,7 +325,7 @@ fn expression_offset(query: &str) -> usize {
     if let Some(offset) = lowered.find("cast") {
         return offset;
     }
-    ["||", "+", "-", "*", "/"]
+    ["||", "+", "-", "*", "/", "%"]
         .into_iter()
         .filter_map(|operator| query.find(operator))
         .min()
@@ -634,16 +634,68 @@ fn write_json_stream_threaded<W: Write>(
 
 /// Writes the result as CSV: rows through one `csv` writer, batches formatted natively
 /// (`batch_output`) with the same cell text and quoting.
+fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
+    use execution::types::{Named, Node};
+    match node {
+        Node::Map(named_list, _) => {
+            if named_list
+                .iter()
+                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)))
+            {
+                return None;
+            }
+            Some(
+                named_list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| match n {
+                        Named::Expression(_, Some(name)) => name.clone(),
+                        Named::Expression(_, None) => format!("_{i}"),
+                        Named::Star | Named::StarExcept(_) => unreachable!(),
+                    })
+                    .collect(),
+            )
+        }
+        Node::GroupBy(fields, aggs, _) => {
+            let mut cols: Vec<String> = fields.iter().map(|p| p.unwrap_last()).collect();
+            for (i, agg) in aggs.iter().enumerate() {
+                cols.push(
+                    agg.name_opt
+                        .clone()
+                        .unwrap_or_else(|| format!("_{}", fields.len() + i + 1)),
+                );
+            }
+            Some(cols)
+        }
+        Node::Filter(child, _)
+        | Node::Limit(_, child)
+        | Node::Offset(_, child)
+        | Node::OrderBy(_, _, child)
+        | Node::Distinct(child)
+        | Node::Union(child, _)
+        | Node::Intersect(child, _, _)
+        | Node::Except(child, _, _) => static_plan_columns(child),
+        _ => None,
+    }
+}
+
 fn write_csv_stream<W: Write>(
     writer: W,
     stream: execution::types::ExecutionStream,
     query: &str,
     threads: usize,
+    include_header: bool,
+    static_columns: Option<&[String]>,
 ) -> AppResult<()> {
     match stream {
         execution::types::ExecutionStream::Batches(batches) => {
             let mut writer = std::io::BufWriter::new(writer);
-            batch_output::write_batches(&mut writer, batches, batch_output::BatchFormat::Csv, threads, query)?;
+            let format = if include_header {
+                batch_output::BatchFormat::CsvWithHeader
+            } else {
+                batch_output::BatchFormat::Csv
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
             writer.flush()?;
         }
         // Records, also those of a `SELECT *`: one writer checks that every record has as many
@@ -651,8 +703,23 @@ fn write_csv_stream<W: Write>(
         rows => {
             let mut rows = rows.into_rows();
             let mut writer = Writer::from_writer(writer);
+            let mut wrote_header = false;
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                if include_header && !wrote_header {
+                    let keys: Vec<&str> = record.to_variables().keys().map(String::as_str).collect();
+                    if !keys.is_empty() {
+                        writer.write_record(keys)?;
+                    }
+                    wrote_header = true;
+                }
                 writer.write_record(record.to_csv_record())?;
+            }
+            if include_header && !wrote_header {
+                if let Some(cols) = static_columns {
+                    if !cols.is_empty() {
+                        writer.write_record(cols)?;
+                    }
+                }
             }
             writer.flush()?;
         }
@@ -709,7 +776,9 @@ pub fn explain_with_options(
         println!("Memory limit: {limit} bytes (retained execution state)");
     }
     println!("Query Plan:");
-    println!("{:?}", physical_plan);
+    for line in execution::plan_trace::render_physical_plan(&physical_plan, &variables) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -785,6 +854,17 @@ pub fn run_with_memory_limit(
     threads: usize,
     max_memory: Option<usize>,
 ) -> AppResult<()> {
+    run_with_options(query_str, data_sources, output_mode, threads, max_memory, false)
+}
+
+pub fn run_with_options(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    output_mode: OutputMode,
+    threads: usize,
+    max_memory: Option<usize>,
+    csv_header: bool,
+) -> AppResult<()> {
     let q = parse_query_input(query_str)?;
 
     let registry = Arc::new(functions::register_all()?);
@@ -813,6 +893,7 @@ pub fn run_with_memory_limit(
         );
     }
     if matches!(output_mode, OutputMode::Csv) {
+        let static_cols = csv_header.then(|| static_plan_columns(&physical_plan)).flatten();
         let stream = physical_plan
             .get_output_with_memory_limit(variables, registry, threads, max_memory)
             .map_err(creation_error)?;
@@ -822,6 +903,8 @@ pub fn run_with_memory_limit(
             stream,
             query_str,
             execution::types::resolve_threads(threads),
+            csv_header,
+            static_cols.as_deref(),
         );
     }
     let mut stream = physical_plan

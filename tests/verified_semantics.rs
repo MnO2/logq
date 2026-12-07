@@ -3544,3 +3544,209 @@ fn high_cardinality_tail_preserves_all_groups_when_chunked_spill_triggers() {
     assert_eq!(spilled_lines, total_keys);
     assert_eq!(unspilled.stdout, spilled.stdout);
 }
+
+#[test]
+fn modulo_operator_semantics_precedence_and_edge_cases_across_pipelines() {
+    let rows = [
+        r#"{"id": 1, "a": 7, "b": 3}"#,
+        r#"{"id": 2, "a": -7, "b": 3}"#,
+        r#"{"id": 3, "a": 7, "b": -3}"#,
+        r#"{"id": 4, "a": -7, "b": -3}"#,
+        r#"{"id": 5, "a": 10, "b": 0}"#,
+        r#"{"id": 6, "a": -9223372036854775808, "b": -1}"#,
+        r#"{"id": 7, "a": 5.5, "b": 2.0}"#,
+        r#"{"id": 8, "a": 7, "b": 2.5}"#,
+        r#"{"id": 9, "a": null, "b": 3}"#,
+        r#"{"id": 10, "b": 3}"#,
+    ];
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id, a % b as r from it order by id asc",
+        serde_json::json!([
+            {"id": 1, "r": 1},
+            {"id": 2, "r": -1},
+            {"id": 3, "r": 1},
+            {"id": 4, "r": -1},
+            {"id": 5, "r": null},
+            {"id": 6, "r": 0},
+            {"id": 7, "r": 1.5},
+            {"id": 8, "r": 2.0},
+            {"id": 9, "r": null},
+            {"id": 10, "r": null},
+        ]),
+    );
+
+    // Precedence: `%` shares multiplicative precedence with `*` and `/`, tighter than `+`/`-`.
+    assert_jsonl_pipelines_match_expected(
+        &[r#"{"a": 7, "b": 3}"#],
+        "select 1 + a % b as p1, 10 - a % b as p2, 2 * a % b as p3, a % b * 2 as p4 from it",
+        serde_json::json!([
+            {"p1": 2, "p2": 9, "p3": 2, "p4": 2},
+        ]),
+    );
+
+    // Vectorized WHERE filter with `%`.
+    assert_jsonl_pipelines_match_expected(
+        &[
+            r#"{"n": 1}"#,
+            r#"{"n": 2}"#,
+            r#"{"n": 3}"#,
+            r#"{"n": 4}"#,
+            r#"{"n": 5}"#,
+            r#"{"n": 6}"#,
+        ],
+        "select n from it where n % 2 = 0 order by n asc",
+        serde_json::json!([{"n": 2}, {"n": 4}, {"n": 6}]),
+    );
+}
+
+#[test]
+fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
+    let rows = [
+        r#"{"id": 1, "k": "Beta", "a": 1, "b": 9}"#,
+        r#"{"id": 2, "k": "alpha", "a": 5, "b": 2}"#,
+        r#"{"id": 3, "k": "Beta", "a": 2, "b": 8}"#,
+        r#"{"id": 4, "k": "Gamma", "a": 10, "b": 1}"#,
+        r#"{"id": 5, "k": "Beta", "a": 3, "b": 7}"#,
+        r#"{"id": 6, "k": "alpha", "a": 4, "b": 6}"#,
+    ];
+
+    // 1. Aggregate in ORDER BY without selecting it (hidden aggregate stripped above LIMIT).
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k, sum(a) as total from it group by k order by count(*) desc, k asc limit 2",
+        serde_json::json!([
+            {"k": "Beta", "total": 6},
+            {"k": "alpha", "total": 9},
+        ]),
+    );
+
+    // 2. Aggregate in ORDER BY matching visible aggregate (reuses state).
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k, count(*) as c from it group by k order by count(*) desc, k asc",
+        serde_json::json!([
+            {"k": "Beta", "c": 3},
+            {"k": "alpha", "c": 2},
+            {"k": "Gamma", "c": 1},
+        ]),
+    );
+
+    // 3. Shared hidden aggregate between HAVING and ORDER BY.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k from it group by k having count(*) > 1 order by count(*) desc, k asc",
+        serde_json::json!([
+            {"k": "Beta"},
+            {"k": "alpha"},
+        ]),
+    );
+
+    // 4. Compound expression combining visible and hidden aggregates + expression over renamed group key.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k as grp, sum(a) as total from it group by k order by sum(a) / count(*) desc, lower(k) asc",
+        serde_json::json!([
+            {"grp": "Gamma", "total": 10},
+            {"grp": "alpha", "total": 9},
+            {"grp": "Beta", "total": 6},
+        ]),
+    );
+
+    // 5. Arithmetic and function expressions in non-aggregate ORDER BY + Top-N.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id, a, b from it order by a + b desc, id asc limit 3",
+        serde_json::json!([
+            {"id": 4, "a": 10, "b": 1},
+            {"id": 1, "a": 1, "b": 9},
+            {"id": 3, "a": 2, "b": 8},
+        ]),
+    );
+
+    // 6. Expression referencing a computed SELECT alias + unselected column.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id, a + 1 as s from it order by s * 2 + b desc, id asc limit 2",
+        serde_json::json!([
+            {"id": 4, "s": 11},
+            {"id": 6, "s": 5},
+        ]),
+    );
+
+    // 7. String function expression in ORDER BY and SELECT DISTINCT.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select distinct k from it order by lower(k) asc",
+        serde_json::json!([
+            {"k": "alpha"},
+            {"k": "Beta"},
+            {"k": "Gamma"},
+        ]),
+    );
+
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select distinct a + b as s from it order by a + b desc",
+        serde_json::json!([
+            {"s": 11},
+            {"s": 10},
+            {"s": 7},
+        ]),
+    );
+
+    // 8. SELECT * with expression ORDER BY must NOT leak hidden __order_* columns.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select * from it order by a * 10 - b desc limit 2",
+        serde_json::json!([
+            {"id": 4, "k": "Gamma", "a": 10, "b": 1},
+            {"id": 2, "k": "alpha", "a": 5, "b": 2},
+        ]),
+    );
+
+    // 9. Query::Ordered over UNION ALL with an ORDER BY expression.
+    let dir = tempfile::tempdir().unwrap();
+    let t1 = dir.path().join("t1.jsonl");
+    let t2 = dir.path().join("t2.jsonl");
+    std::fs::write(&t1, "{\"k\":\"a\",\"v\":3}\n{\"k\":\"b\",\"v\":1}\n").unwrap();
+    std::fs::write(&t2, "{\"k\":\"c\",\"v\":5}\n{\"k\":\"d\",\"v\":2}\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("t1:jsonl={}", t1.display()),
+            "--table",
+            &format!("t2:jsonl={}", t2.display()),
+            "(select k, v from t1 union all select k, v from t2) order by v * -1 asc limit 2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(actual, serde_json::json!([{"k": "c", "v": 5}, {"k": "a", "v": 3}]));
+
+    // 10. Reject ungrouped / non-distinct / non-aggregate ORDER BY expressions cleanly.
+    for (bad_sql, expected_err) in [
+        ("select k from it group by k order by a + 1 desc", "ORDER BY"),
+        ("select distinct k from it order by a + 1 desc", "DISTINCT"),
+        (
+            "select a from it order by count(*) desc",
+            "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &format!("it:jsonl={}", t1.display()), bad_sql])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for `{bad_sql}`");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "query `{bad_sql}`: expected {expected_err:?} in {stderr:?}"
+        );
+    }
+}

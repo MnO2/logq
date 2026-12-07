@@ -116,6 +116,7 @@ pub(super) fn arithmetic(
                 BuiltinKernel::Plus => zip_with($l, $r, len, |$x, $y| $left + $right),
                 BuiltinKernel::Minus => zip_with($l, $r, len, |$x, $y| $left - $right),
                 BuiltinKernel::Times => zip_with($l, $r, len, |$x, $y| $left * $right),
+                BuiltinKernel::Modulo => zip_with($l, $r, len, |$x, $y| $left % $right),
                 _ => zip_with($l, $r, len, |$x, $y| $left / $right),
             }
         };
@@ -139,6 +140,27 @@ pub(super) fn arithmetic(
                     overflow |= overflowed;
                     value
                 }),
+                BuiltinKernel::Modulo => {
+                    let mut by_zero = false;
+                    let data = zip_with(left, right, len, |x, y| {
+                        if y == 0 {
+                            by_zero = true;
+                            0
+                        } else {
+                            // MIN % -1 is mathematically zero, while hardware remainder traps.
+                            x.checked_rem(y).unwrap_or(0)
+                        }
+                    });
+                    if by_zero {
+                        // Integer modulo by zero is NULL (where neither operand is MISSING).
+                        for row in 0..len {
+                            if right.at(row) == 0 {
+                                null.unset(row);
+                            }
+                        }
+                    }
+                    data
+                }
                 _ => {
                     let mut by_zero = false;
                     let data = zip_with(left, right, len, |x, y| {

@@ -593,7 +593,7 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
 /// Whether an aggregate argument is guaranteed not to fail during row evaluation.
 fn is_total_named_arg(named: &Named) -> bool {
     match named {
-        Named::Star => true,
+        Named::Star | Named::StarExcept(_) => true,
         Named::Expression(expr, _) => is_error_free_expr(expr),
     }
 }
@@ -622,7 +622,7 @@ fn is_total_aggregate(agg: &Aggregate) -> bool {
 /// Output column name of a `Named` projection item when statically known.
 fn named_output_name(named: &Named) -> Option<&str> {
     match named {
-        Named::Star => None,
+        Named::Star | Named::StarExcept(_) => None,
         Named::Expression(_, Some(alias)) => Some(alias.as_str()),
         Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
             Some(PathSegment::AttrName(name)) => Some(name.as_str()),

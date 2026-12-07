@@ -27,6 +27,9 @@ enum Commands {
         /// Output format.
         #[arg(long)]
         output: Option<String>,
+        /// Include a column header row when --output csv is selected.
+        #[arg(long)]
+        header: bool,
         /// Table-to-file mapping. May be provided more than once.
         #[arg(long = "table")]
         tables: Vec<String>,
@@ -165,6 +168,7 @@ fn main() {
     match Cli::parse().command {
         Some(Commands::Query {
             output,
+            header,
             tables,
             threads,
             max_memory,
@@ -198,7 +202,7 @@ fn main() {
                 } else {
                     match parse_table_specs(tables.iter().map(String::as_str), format_file.as_deref()) {
                         Ok(data_sources) => {
-                            app::run_with_memory_limit(&query_str, data_sources, output_mode, threads, max_memory)
+                            app::run_with_options(&query_str, data_sources, output_mode, threads, max_memory, header)
                         }
                         Err(e) => Err(e),
                     }

@@ -325,7 +325,11 @@ impl BoundExpression {
                             }
                         }
                     }
-                    BuiltinKernel::Plus | BuiltinKernel::Minus | BuiltinKernel::Times | BuiltinKernel::Divide => {
+                    BuiltinKernel::Plus
+                    | BuiltinKernel::Minus
+                    | BuiltinKernel::Times
+                    | BuiltinKernel::Divide
+                    | BuiltinKernel::Modulo => {
                         let [left, right] = operands.as_slice() else {
                             return None;
                         };

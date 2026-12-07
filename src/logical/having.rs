@@ -74,7 +74,7 @@ fn reserve_expression(expression: &Expression, reserved: &mut HashSet<String>) {
                 }
             }
             if let Some(within) = within {
-                reserve_path(&within.ordering_term.column_name, reserved);
+                reserve_expression(&within.ordering_term.expr, reserved);
             }
         }
         Expression::DistinctFuncCall(_, args) => {
@@ -116,7 +116,7 @@ pub(super) fn reserved_names(query: &ast::SelectStatement) -> HashSet<String> {
     }
     if let Some(order) = &query.order_by_expr_opt {
         for term in &order.ordering_terms {
-            reserve_path(&term.column_name, &mut reserved);
+            reserve_expression(&term.expr, &mut reserved);
         }
     }
     for reference in query.from_clause.collect_table_references() {
@@ -157,6 +157,16 @@ fn aggregate_call_parts(expression: &Expression) -> Option<(&str, &[SelectExpres
     }
 }
 
+pub(super) fn has_aggregate(expression: &Expression) -> bool {
+    let mut found = false;
+    visit(expression, &mut |child| {
+        if aggregate_call_parts(child).is_some() {
+            found = true;
+        }
+    });
+    found
+}
+
 struct Binder {
     bindings: Vec<(Expression, String)>,
     reserved: HashSet<String>,
@@ -166,7 +176,7 @@ struct Binder {
 }
 
 impl Binder {
-    fn bind(&mut self, expression: &mut Expression) -> ParseResult<()> {
+    fn bind(&mut self, expression: &mut Expression, bound_out: Option<&mut HashSet<String>>) -> ParseResult<()> {
         if let Some((_, args)) = aggregate_call_parts(expression) {
             for argument in args.iter() {
                 if let SelectExpression::Expression(inner, _) = argument {
@@ -206,51 +216,55 @@ impl Binder {
                 name
             };
             self.referenced.insert(name.clone());
+            if let Some(out) = bound_out {
+                out.insert(name.clone());
+            }
             *expression = Expression::Column(PathExpr::new(vec![PathSegment::AttrName(name)]));
             return Ok(());
         }
+        let mut bound_out = bound_out;
         match expression {
             Expression::BinaryOperator(_, left, right)
             | Expression::Like(left, right)
             | Expression::NotLike(left, right) => {
-                self.bind(left)?;
-                self.bind(right)?;
+                self.bind(left, bound_out.as_deref_mut())?;
+                self.bind(right, bound_out)?;
             }
             Expression::UnaryOperator(_, inner)
             | Expression::IsNull(inner)
             | Expression::IsNotNull(inner)
             | Expression::IsMissing(inner)
             | Expression::IsNotMissing(inner)
-            | Expression::Cast(inner, _) => self.bind(inner)?,
+            | Expression::Cast(inner, _) => self.bind(inner, bound_out)?,
             Expression::In(inner, values) | Expression::NotIn(inner, values) => {
-                self.bind(inner)?;
+                self.bind(inner, bound_out.as_deref_mut())?;
                 for value in values {
-                    self.bind(value)?;
+                    self.bind(value, bound_out.as_deref_mut())?;
                 }
             }
             Expression::InSubquery(inner, _) | Expression::NotInSubquery(inner, _) => {
-                self.bind(inner)?;
+                self.bind(inner, bound_out)?;
             }
             Expression::Exists(_) => {}
             Expression::Between(value, lower, upper) | Expression::NotBetween(value, lower, upper) => {
-                for child in [value, lower, upper] {
-                    self.bind(child)?;
-                }
+                self.bind(value, bound_out.as_deref_mut())?;
+                self.bind(lower, bound_out.as_deref_mut())?;
+                self.bind(upper, bound_out)?;
             }
             Expression::FuncCall(_, args, _) | Expression::DistinctFuncCall(_, args) => {
                 for argument in args {
                     if let SelectExpression::Expression(inner, _) = argument {
-                        self.bind(inner)?;
+                        self.bind(inner, bound_out.as_deref_mut())?;
                     }
                 }
             }
             Expression::CaseWhenExpression(case) => {
                 for (condition, value) in &mut case.branches {
-                    self.bind(condition)?;
-                    self.bind(value)?;
+                    self.bind(condition, bound_out.as_deref_mut())?;
+                    self.bind(value, bound_out.as_deref_mut())?;
                 }
                 if let Some(value) = &mut case.else_expr {
-                    self.bind(value)?;
+                    self.bind(value, bound_out)?;
                 }
             }
             Expression::Subquery(_) | Expression::Column(_) | Expression::Value(_) => {}
@@ -261,15 +275,27 @@ impl Binder {
 
 #[derive(Default)]
 pub(super) struct HavingRewrite {
+    /// Hidden aggregates only needed by HAVING (stripped right after HAVING).
     pub hidden: Vec<String>,
+    /// Hidden aggregates needed by ORDER BY (kept through ORDER BY / LIMIT, then stripped).
+    pub order_hidden: Vec<String>,
     pub referenced: HashSet<String>,
 }
 
 pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRewrite> {
-    let Some(having) = &query.having_expr_opt else {
+    let order_has_agg = query
+        .order_by_expr_opt
+        .as_ref()
+        .is_some_and(|order| order.ordering_terms.iter().any(|t| has_aggregate(&t.expr)));
+    if query.having_expr_opt.is_none() && !order_has_agg {
         return Ok(HavingRewrite::default());
-    };
+    }
     let ast::SelectClause::SelectExpressions(selected) = &query.select_clause else {
+        if order_has_agg {
+            return Err(ParseError::InvalidArguments(
+                "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
+            ));
+        }
         return Ok(HavingRewrite::default());
     };
     let mut reserved = reserved_names(query);
@@ -310,13 +336,15 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
             }
         }
     }
-    reserve_expression(&having.expr, &mut reserved);
+    if let Some(having) = &query.having_expr_opt {
+        reserve_expression(&having.expr, &mut reserved);
+    }
     if let Some(filter) = &query.where_expr_opt {
         reserve_expression(&filter.expr, &mut reserved);
     }
     if let Some(order) = &query.order_by_expr_opt {
         for term in &order.ordering_terms {
-            reserve_path(&term.column_name, &mut reserved);
+            reserve_expression(&term.expr, &mut reserved);
         }
     }
     for reference in query.from_clause.collect_table_references() {
@@ -326,7 +354,7 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
         }
     }
     // A duplicate output alias may hold a different aggregate or a group key.
-    // Reusing it would bind HAVING to the value that happens to overwrite it.
+    // Reusing it would bind HAVING/ORDER BY to the value that happens to overwrite it.
     let has_selected_aggregate = !bindings.is_empty();
     bindings.retain(|(_, name)| output_counts.get(name) == Some(&1));
     reserved.extend(output_counts.into_keys());
@@ -337,18 +365,37 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
         added: vec![],
         referenced: HashSet::new(),
     };
-    binder.bind(&mut query.having_expr_opt.as_mut().unwrap().expr)?;
-    if !binder.hidden.is_empty() && query.group_by_exprs_opt.is_none() && !has_selected_aggregate {
-        return Err(ParseError::InvalidArguments(
-            "HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
-        ));
+    if let Some(having) = query.having_expr_opt.as_mut() {
+        binder.bind(&mut having.expr, None)?;
+        if !binder.hidden.is_empty() && query.group_by_exprs_opt.is_none() && !has_selected_aggregate {
+            return Err(ParseError::InvalidArguments(
+                "HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
+            ));
+        }
+    }
+    let mut order_bound = HashSet::new();
+    if order_has_agg {
+        let hidden_before = binder.hidden.len();
+        if let Some(order) = query.order_by_expr_opt.as_mut() {
+            for term in &mut order.ordering_terms {
+                binder.bind(&mut term.expr, Some(&mut order_bound))?;
+            }
+        }
+        if binder.hidden.len() > hidden_before && query.group_by_exprs_opt.is_none() && !has_selected_aggregate {
+            return Err(ParseError::InvalidArguments(
+                "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
+            ));
+        }
     }
     let ast::SelectClause::SelectExpressions(selected) = &mut query.select_clause else {
         unreachable!()
     };
     selected.extend(binder.added);
+    let (order_hidden, hidden): (Vec<String>, Vec<String>) =
+        binder.hidden.into_iter().partition(|name| order_bound.contains(name));
     Ok(HavingRewrite {
-        hidden: binder.hidden,
+        hidden,
+        order_hidden,
         referenced: binder.referenced,
     })
 }

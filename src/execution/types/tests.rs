@@ -714,7 +714,7 @@ proptest! {
 
     #[test]
     fn prop_arithmetic_propagates_nullish_values(
-        operator in prop::sample::select(vec!["Plus", "Minus", "Times", "Divide"]),
+        operator in prop::sample::select(vec!["Plus", "Minus", "Times", "Divide", "Modulo"]),
         nullish in prop_oneof![Just(Value::Null), Just(Value::Missing)],
         numeric in numeric_value(),
     ) {

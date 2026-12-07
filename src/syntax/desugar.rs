@@ -21,7 +21,7 @@ pub(crate) fn desugar_query(q: Query) -> Query {
             offset,
         } => Query::Ordered {
             query: Box::new(desugar_query(*query)),
-            order_by,
+            order_by: order_by.map(desugar_order_by),
             limit,
             offset,
         },
@@ -59,10 +59,23 @@ pub(crate) fn desugar_statement(stmt: SelectStatement) -> SelectStatement {
             )
         }),
         having_expr_opt: stmt.having_expr_opt.map(|h| WhereExpression::new(desugar_expr(h.expr))),
-        order_by_expr_opt: stmt.order_by_expr_opt,
+        order_by_expr_opt: stmt.order_by_expr_opt.map(desugar_order_by),
         limit_expr_opt: stmt.limit_expr_opt,
         offset_expr_opt: stmt.offset_expr_opt,
     }
+}
+
+fn desugar_order_by(order_by: OrderByExpression) -> OrderByExpression {
+    OrderByExpression::new(
+        order_by
+            .ordering_terms
+            .into_iter()
+            .map(|term| OrderingTerm {
+                expr: desugar_expr(term.expr),
+                ordering: term.ordering,
+            })
+            .collect(),
+    )
 }
 
 fn desugar_from_clause(from: FromClause) -> FromClause {

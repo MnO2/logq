@@ -78,7 +78,7 @@ impl Expression {
                             let value = expr.expression_value_impl(variables, scope, registry)?;
                             values.push(value);
                         }
-                        Named::Star => {
+                        Named::Star | Named::StarExcept(_) => {
                             return Err(ExpressionError::InvalidStar);
                         }
                     }
@@ -233,6 +233,7 @@ impl Relation {
 pub enum Named {
     Expression(Expression, Option<VariableName>),
     Star,
+    StarExcept(Vec<VariableName>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -799,7 +800,7 @@ impl Named {
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
             Named::Expression(e, _) => e.has_subquery_formula(),
-            Named::Star => false,
+            Named::Star | Named::StarExcept(_) => false,
         }
     }
 
@@ -816,6 +817,7 @@ impl Named {
                 name.clone(),
             )),
             Named::Star => Ok(Named::Star),
+            Named::StarExcept(excluded) => Ok(Named::StarExcept(excluded.clone())),
         }
     }
 }

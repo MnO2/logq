@@ -904,8 +904,13 @@ deliberate or need a product decision:
   kernel tests against the row evaluator, and `tests/string_timestamps.rs`, which runs every
   pipeline (row, batch, parallel, parallel stdin, forced spill; JSONL and CSV) and checks errors
   at the same row.
-* **Input formats**: JSON validation and selective parsing, ELB/ALB/S3/Squid/CLF/regex
-  readers, gzip decoding.
+* **Input formats and fuzzing**: JSON validation and selective parsing, SQL parsing, ELB/ALB/S3/Squid/CLF/regex
+  readers, and gzip/zstd decoding are outside the Lean model. Three `cargo-fuzz` targets under `fuzz/fuzz_targets/`
+  exercise parser and scanner invariants directly: `parse_query` (panic-free SQL parsing including depth bounds),
+  `json_scan` (differential checking of `JsonBatchScanOperator` against the row `RecordDecoder`), and `canonical_json`
+  (checking `canonical_json_bytes` against `serde_json`). Memory-safety tooling (`Miri` / `Kani`) applies only to
+  narrow scalar/SWAR helpers (`padded_vec`, SWAR `find_special`, numeric helpers) because NEON/SSE intrinsics are
+  unsupported by those tools.
 * **Resource behaviour**: the `--max-memory` accounting, worker queues, cancellation and
   thread interleavings (the parallel pipeline is tested, not proved).
 * **The plumbing of the left-side join build.** `Join.bucketJoin` names a bucket by its

@@ -402,6 +402,7 @@ static PRECEDENCE_TABLE: std::sync::LazyLock<HashMap<&'static str, (u32, bool)>>
     let mut m = HashMap::new();
     m.insert("*", (7, true));
     m.insert("/", (7, true));
+    m.insert("%", (7, true));
     m.insert("+", (6, true));
     m.insert("-", (6, true));
     m.insert("||", (6, true));
@@ -453,10 +454,6 @@ fn where_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error::
         preceded(tuple((ws0, tag_no_case("where"), keyword_boundary, ws0)), expression),
         ast::WhereExpression::new,
     )(i)
-}
-
-fn column_name_in_group_by(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
-    terminated(path_expr, not(char('(')))(i)
 }
 
 fn column_reference(i: &str) -> IResult<&str, ast::GroupByReference, nom::error::Error<&str>> {
@@ -728,13 +725,13 @@ fn offset_expression(i: &str) -> IResult<&str, ast::OffsetExpression, nom::error
 fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<&str>> {
     map(
         pair(
-            column_name_in_group_by,
+            expression,
             opt(preceded(
-                ws1,
+                ws0,
                 terminated(alt((tag_no_case("asc"), tag_no_case("desc"))), literal_boundary),
             )),
         ),
-        |(column_name, ordering)| ast::OrderingTerm::new(column_name, ordering.unwrap_or("asc")),
+        |(expr, ordering)| ast::OrderingTerm::from_expr(expr, ordering.unwrap_or("asc")),
     )(i)
 }
 
@@ -849,6 +846,7 @@ fn parse_expression_op(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> 
         tag("-"),
         tag("*"),
         tag("/"),
+        tag("%"),
         tag("="),
         tag("!="),
         tag("<>"),

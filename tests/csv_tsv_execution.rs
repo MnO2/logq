@@ -668,3 +668,88 @@ fn chunked_stream_empty_compressed_and_error_precedence() {
         "expected expression error to outrank trailing gzip error, got: {stderr_4t}"
     );
 }
+
+#[test]
+fn csv_header_flag_writes_column_headers_on_batch_row_empty_and_error_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.jsonl");
+    std::fs::write(&path, "{\"a\":1,\"b\":\"hi\"}\n{\"a\":2,\"b\":\"there,world\"}\n").unwrap();
+    let table = format!("it:jsonl={}", path.display());
+
+    // 1. Default `--output csv` omits headers.
+    let no_hdr = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "csv",
+            "--table",
+            &table,
+            "select a, b from it order by a asc",
+        ])
+        .output()
+        .unwrap();
+    assert!(no_hdr.status.success());
+    assert_eq!(String::from_utf8(no_hdr.stdout).unwrap(), "1,hi\n2,\"there,world\"\n");
+
+    // 2. `--output csv --header` writes header row on batch path (1T and 4T) and row path (SELECT *).
+    for (threads, sql, expected) in [
+        (
+            "1",
+            "select a, b from it order by a asc",
+            "a,b\n1,hi\n2,\"there,world\"\n",
+        ),
+        (
+            "4",
+            "select a, b from it order by a asc",
+            "a,b\n1,hi\n2,\"there,world\"\n",
+        ),
+        (
+            "1",
+            "select a as x, b as x from it order by a asc",
+            "x\nhi\n\"there,world\"\n",
+        ),
+        ("1", "select * from it order by a asc", "a,b\n1,hi\n2,\"there,world\"\n"),
+        ("1", "select a, b from it where a > 99", "a,b\n"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "csv",
+                "--header",
+                "--threads",
+                threads,
+                "--table",
+                &table,
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            expected,
+            "{sql} (threads={threads})"
+        );
+    }
+
+    // 3. Row-0 runtime error with `--header` leaves stdout completely empty (no dangling header).
+    let bad = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "csv",
+            "--header",
+            "--table",
+            &table,
+            "select cast(b as int) as x from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(
+        bad.stdout.is_empty(),
+        "row-0 error must not emit a dangling CSV header, got: {:?}",
+        String::from_utf8_lossy(&bad.stdout)
+    );
+}

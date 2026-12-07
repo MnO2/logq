@@ -321,7 +321,9 @@ impl Node {
                         reason: "computed projections over fixed formats ran on rows".into(),
                     });
                 }
-                if named_list.iter().any(|named| matches!(named, Named::Star))
+                if named_list
+                    .iter()
+                    .any(|named| matches!(named, Named::Star | Named::StarExcept(_)))
                     && matches!(source.as_ref(), Node::DataSource(..))
                 {
                     return Err(BatchFallback {

@@ -260,6 +260,7 @@ pub(crate) enum BinaryOperator {
     Minus,
     Times,
     Divide,
+    Modulo,
     Equal,
     NotEqual,
     MoreThan,
@@ -281,6 +282,7 @@ impl FromStr for BinaryOperator {
             "-" => Ok(BinaryOperator::Minus),
             "*" => Ok(BinaryOperator::Times),
             "/" => Ok(BinaryOperator::Divide),
+            "%" => Ok(BinaryOperator::Modulo),
             "=" => Ok(BinaryOperator::Equal),
             "!=" | "<>" => Ok(BinaryOperator::NotEqual),
             ">" => Ok(BinaryOperator::MoreThan),
@@ -400,14 +402,22 @@ impl FromStr for Ordering {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct OrderingTerm {
-    pub(crate) column_name: PathExpr,
+    pub(crate) expr: Expression,
     pub(crate) ordering: Ordering,
 }
 
 impl OrderingTerm {
+    #[cfg(test)]
     pub(crate) fn new(column_name: PathExpr, ordering: &str) -> Self {
         OrderingTerm {
-            column_name,
+            expr: Expression::Column(column_name),
+            ordering: Ordering::from_str(ordering).unwrap(),
+        }
+    }
+
+    pub(crate) fn from_expr(expr: Expression, ordering: &str) -> Self {
+        OrderingTerm {
+            expr,
             ordering: Ordering::from_str(ordering).unwrap(),
         }
     }
@@ -426,13 +436,13 @@ impl OrderByExpression {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct WithinGroupClause {
-    pub(crate) ordering_term: OrderingTerm,
+    pub(crate) ordering_term: Box<OrderingTerm>,
 }
 
 impl WithinGroupClause {
     pub(crate) fn new(order_by_expr: OrderByExpression) -> Self {
         WithinGroupClause {
-            ordering_term: order_by_expr.ordering_terms[0].clone(),
+            ordering_term: Box::new(order_by_expr.ordering_terms[0].clone()),
         }
     }
 }

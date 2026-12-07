@@ -120,6 +120,29 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         },
     )?;
 
+    registry.register_builtin(
+        BuiltinKernel::Modulo,
+        FunctionDef {
+            name: "Modulo".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        Ok(Value::Null)
+                    } else {
+                        // MIN % -1 is mathematically zero, while native i64 remainder traps.
+                        Ok(Value::Int(a.checked_rem(*b).unwrap_or(0)))
+                    }
+                }
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
+
     // ── Basic math (Arity::Exact(1)) ──
 
     // abs
@@ -381,46 +404,52 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // mod
-    registry.register(FunctionDef {
-        name: "mod".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    Ok(Value::Null)
-                } else {
-                    // MIN % -1 is mathematically zero, but the native i64
-                    // remainder instruction overflows along with division.
-                    Ok(Value::Int(a.checked_rem(*b).unwrap_or(0)))
+    registry.register_builtin(
+        BuiltinKernel::Modulo,
+        FunctionDef {
+            name: "mod".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        Ok(Value::Null)
+                    } else {
+                        // MIN % -1 is mathematically zero, but the native i64
+                        // remainder instruction overflows along with division.
+                        Ok(Value::Int(a.checked_rem(*b).unwrap_or(0)))
+                    }
                 }
-            }
-            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // modulus (alias for mod)
-    registry.register(FunctionDef {
-        name: "modulus".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Int(a.checked_rem(*b).unwrap_or(0)))
+    registry.register_builtin(
+        BuiltinKernel::Modulo,
+        FunctionDef {
+            name: "modulus".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(Value::Int(a.checked_rem(*b).unwrap_or(0)))
+                    }
                 }
-            }
-            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
-            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
-            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                (Value::Float(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % b.into_inner()))),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(OrderedFloat(*a as f64 % b.into_inner()))),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(OrderedFloat(a.into_inner() % *b as f64))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // atan2
     registry.register(FunctionDef {
