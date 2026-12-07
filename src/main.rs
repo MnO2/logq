@@ -85,9 +85,75 @@ fn print_help(command: Option<&str>) {
 fn print_schema_table(table: &Table) {
     let mut stdout = std::io::stdout().lock();
     if let Err(error) = table.print(&mut stdout).and_then(|_| stdout.flush()) {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
         eprintln!("{error}");
         std::process::exit(1);
     }
+}
+
+fn is_leading_sql_comment(arg: &std::ffi::OsStr) -> bool {
+    let Some(s) = arg.to_str() else {
+        return false;
+    };
+    let Some(rest) = s.strip_prefix("--") else {
+        return false;
+    };
+    // Match SQL line comments (`-- ...`, `---...`, or multi-line `--comment\nSELECT ...`)
+    // without matching normal CLI flags (`--output`, `--bogus`, `--help`) or bare `--`.
+    rest.starts_with(|c: char| c.is_whitespace() || c == '-') || rest.contains('\n') || rest.contains('\r')
+}
+
+/// Allow SQL queries that begin with a `--` line comment to be passed positionally to `query` or
+/// `explain` without requiring an explicit `--` separator, while leaving unknown CLI flags
+/// (e.g. `--bogus`) to fail clap validation normally.
+fn preprocess_sql_comment_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some(subcmd) = args.get(1).and_then(|s| s.to_str()) else {
+        return args;
+    };
+    let value_flags: &[&str] = match subcmd {
+        "query" => &["--output", "--table", "--threads", "--max-memory", "--format-file"],
+        "explain" => &["--table", "--threads", "--max-memory", "--format-file"],
+        _ => return args,
+    };
+
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(args[0].clone());
+    out.push(args[1].clone());
+
+    let mut comment_query: Option<std::ffi::OsString> = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            return args;
+        }
+        if let Some(s) = arg.to_str() {
+            if value_flags.contains(&s) {
+                out.push(arg.clone());
+                if i + 1 < args.len() {
+                    out.push(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if comment_query.is_none() && is_leading_sql_comment(arg) {
+            comment_query = Some(arg.clone());
+        } else {
+            out.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    if let Some(query) = comment_query {
+        out.push(std::ffi::OsString::from("--"));
+        out.push(query);
+    }
+    out
 }
 
 fn parse_table_specs<'a, I>(
@@ -165,7 +231,8 @@ where
 }
 
 fn main() {
-    match Cli::parse().command {
+    let cli = Cli::parse_from(preprocess_sql_comment_args(std::env::args_os().collect()));
+    match cli.command {
         Some(Commands::Query {
             output,
             header,
@@ -209,6 +276,9 @@ fn main() {
                 };
 
                 if let Err(e) = result {
+                    if e.is_broken_pipe() {
+                        std::process::exit(0);
+                    }
                     eprintln!("{}", e);
                     std::process::exit(1);
                 }
@@ -255,6 +325,9 @@ fn main() {
                 };
 
                 if let Err(e) = result {
+                    if e.is_broken_pipe() {
+                        std::process::exit(0);
+                    }
                     eprintln!("{}", e);
                     std::process::exit(1);
                 }
@@ -309,11 +382,16 @@ fn main() {
                     std::process::exit(1);
                 }
             } else {
-                println!("The supported log format");
-                println!("* elb");
-                println!("* alb");
-                println!("* squid");
-                println!("* s3");
+                let mut stdout = std::io::stdout().lock();
+                if let Err(error) = writeln!(stdout, "The supported log format\n* elb\n* alb\n* squid\n* s3")
+                    .and_then(|_| stdout.flush())
+                {
+                    if error.kind() == std::io::ErrorKind::BrokenPipe {
+                        std::process::exit(0);
+                    }
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
             }
         }
         None => print_help(None),

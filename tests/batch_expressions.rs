@@ -607,8 +607,9 @@ fn limit_masks_projection_errors_after_the_last_requested_active_row() {
     }
 }
 
-/// Runs `sql` over `input` in `format`: from stdin (always the row pipeline) or from a file.
-fn run_bytes(input: &[u8], sql: &str, threads: usize, row: bool, format: &str) -> Output {
+/// Runs `sql` over `input` in `format`: from stdin (always the row pipeline) or from a file,
+/// returning both the process output and the source label (`"stdin"` or the temp file path).
+fn run_bytes_with_source(input: &[u8], sql: &str, threads: usize, row: bool, format: &str) -> (Output, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input.log");
     std::fs::write(&path, input).unwrap();
@@ -617,7 +618,7 @@ fn run_bytes(input: &[u8], sql: &str, threads: usize, row: bool, format: &str) -
     } else {
         (path.display().to_string(), Stdio::null())
     };
-    Command::new(env!("CARGO_BIN_EXE_logq"))
+    let output = Command::new(env!("CARGO_BIN_EXE_logq"))
         .args([
             "query",
             "--output",
@@ -632,7 +633,13 @@ fn run_bytes(input: &[u8], sql: &str, threads: usize, row: bool, format: &str) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .unwrap()
+        .unwrap();
+    (output, source)
+}
+
+/// Runs `sql` over `input` in `format`: from stdin (always the row pipeline) or from a file.
+fn run_bytes(input: &[u8], sql: &str, threads: usize, row: bool, format: &str) -> Output {
+    run_bytes_with_source(input, sql, threads, row, format).0
 }
 
 fn explain_format(sql: &str, format: &str) -> String {
@@ -646,23 +653,26 @@ fn explain_format(sql: &str, format: &str) -> String {
 
 /// A computed projection that reads a fixed-format file directly runs on the batch pipeline and
 /// gives exactly what the row reader gives for the same bytes: the same rows before a failing
-/// line, the same error after them, and the same exit status, sequentially and in parallel.
+/// line, the same error after them (with the file path in place of `stdin`), and the same exit
+/// status, sequentially and in parallel.
 fn assert_fixed_row_parity(format: &str, input: &[u8], sql: &str) {
     let plan = explain_format(sql, format);
     assert!(plan.contains("Execution pipeline: batch"), "{format}: {sql}: {plan}");
     let expected = run_bytes(input, sql, 1, true, format);
+    let expected_stderr = String::from_utf8_lossy(&expected.stderr);
     for threads in [1, 4] {
-        let actual = run_bytes(input, sql, threads, false, format);
+        let (actual, source) = run_bytes_with_source(input, sql, threads, false, format);
+        let actual_stderr = String::from_utf8_lossy(&actual.stderr).replace(&source, "stdin");
         assert_eq!(
             (
                 actual.status.code(),
                 String::from_utf8_lossy(&actual.stdout),
-                String::from_utf8_lossy(&actual.stderr)
+                actual_stderr.as_str()
             ),
             (
                 expected.status.code(),
                 String::from_utf8_lossy(&expected.stdout),
-                String::from_utf8_lossy(&expected.stderr)
+                expected_stderr.as_ref()
             ),
             "{format}, threads={threads}: {sql}"
         );
@@ -806,17 +816,18 @@ fn fixed_format_batches_fail_like_the_row_reader_on_every_kind_of_bad_line() {
                     let plan = explain_format(sql, "elb");
                     assert!(plan.contains("Execution pipeline: batch"), "{sql}: {plan}");
                     let expected = run_bytes(&input, sql, 1, true, "elb");
-                    let actual = run_bytes(&input, sql, 1, false, "elb");
+                    let (actual, source) = run_bytes_with_source(&input, sql, 1, false, "elb");
+                    let actual_stderr = String::from_utf8_lossy(&actual.stderr).replace(&source, "stdin");
                     assert_eq!(
                         (
                             actual.status.code(),
                             String::from_utf8_lossy(&actual.stdout),
-                            String::from_utf8_lossy(&actual.stderr)
+                            actual_stderr.as_str()
                         ),
                         (
                             expected.status.code(),
                             String::from_utf8_lossy(&expected.stdout),
-                            String::from_utf8_lossy(&expected.stderr)
+                            String::from_utf8_lossy(&expected.stderr).as_ref()
                         ),
                         "{name} at line {position}: {sql}"
                     );

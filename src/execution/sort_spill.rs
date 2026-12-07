@@ -185,6 +185,11 @@ impl SpilledRuns {
         self.runs.push(seg);
     }
 
+    /// Consumes this run collection and returns its underlying segments for merging.
+    pub(crate) fn into_segments(self) -> Vec<SpillSegment> {
+        self.runs
+    }
+
     /// Starts the next run; rows must be written in sorted order.
     pub(crate) fn begin_run(&mut self) -> RunWriter<'_> {
         let start = self.file.len();
@@ -424,12 +429,16 @@ pub(crate) fn sort_records(
     keys: &[PathExpr],
     orderings: &[Ordering],
     memory: &MemoryTracker,
+    threads: usize,
 ) -> StreamResult<Box<dyn RecordStream>> {
     let hook = SpillHook::from_env();
     let encoder = PrefixSortEncoder::default();
     let mut records = Vec::new();
     let mut retained = MemoryReservation::new(memory.clone());
     let mut runs: Option<SpilledRuns> = None;
+    let sort_threads =
+        crate::execution::memory::budgeted_workers(threads, memory, crate::execution::memory::STREAMING_WORKER_BUDGET);
+    let mut largest_record = 0usize;
     let spill = |records: Vec<Record>, runs: &mut Option<SpilledRuns>| -> StreamResult<()> {
         if records.is_empty() {
             return Ok(());
@@ -447,9 +456,34 @@ pub(crate) fn sort_records(
     };
     while let Some(record) = source.next()? {
         let bytes = estimate_record(&record);
+        largest_record = largest_record.max(bytes);
         records.push(record);
         let over_budget = match retained.add(bytes) {
-            Ok(()) => false,
+            Ok(()) => {
+                if let Some(limit) = memory.limit() {
+                    // When the child stream is parallel (e.g. a batch scan or hash join under a
+                    // row-only ORDER BY), keep enough headroom free for in-flight child batches
+                    // and worker buffers so increasing `--max-memory` never starves them.
+                    let batch_est = largest_record
+                        .saturating_mul(crate::execution::batch::BATCH_SIZE)
+                        .max(256 * 1024);
+                    let headroom = if sort_threads > 1 {
+                        let cap = if batch_est >= limit / 2 {
+                            (limit / 4).saturating_mul(3)
+                        } else {
+                            limit / 2
+                        };
+                        cap.min(batch_est.saturating_mul(2 * sort_threads))
+                    } else {
+                        (limit / 2).min(batch_est)
+                    };
+                    let min_run = (headroom / 4).max(32 * 1024).min(limit / 4);
+                    (retained.bytes() >= min_run && memory.available().is_some_and(|avail| avail < headroom))
+                        || (sort_threads > 1 && retained.bytes() >= limit.saturating_sub(headroom).max(min_run))
+                } else {
+                    false
+                }
+            }
             Err(StreamError::MemoryBudgetExceeded) => true,
             Err(error) => return Err(error),
         };

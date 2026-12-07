@@ -139,21 +139,31 @@ impl Record {
         Record { variables }
     }
 
+    fn value_to_csv_field(val: &Value) -> String {
+        match val {
+            Value::String(s) => s.to_string(),
+            Value::Int(i) => i.to_string(),
+            Value::Float(f) => f.to_string(),
+            Value::Boolean(b) => b.to_string(),
+            Value::Null | Value::Missing => "<null>".to_string(),
+            Value::DateTime(dt) => dt.to_string(),
+            Value::HttpRequest(request) => request.to_string(),
+            Value::Host(host) => host.to_string(),
+            Value::Object(_) => "{...}".to_string(),
+            Value::Array(_) => "[...]".to_string(),
+        }
+    }
+
     pub(crate) fn to_csv_record(&self) -> Vec<String> {
-        self.variables
-            .values()
-            .map(|val| match val {
-                Value::String(s) => s.to_string(),
-                Value::Int(i) => i.to_string(),
-                Value::Float(f) => f.to_string(),
-                Value::Boolean(b) => b.to_string(),
-                Value::Null => "<null>".to_string(),
-                Value::DateTime(dt) => dt.to_string(),
-                Value::HttpRequest(request) => request.to_string(),
-                Value::Host(host) => host.to_string(),
-                Value::Missing => "<null>".to_string(),
-                Value::Object(_) => "{...}".to_string(),
-                Value::Array(_) => "[...]".to_string(),
+        self.variables.values().map(Self::value_to_csv_field).collect()
+    }
+
+    pub(crate) fn to_csv_record_for_columns(&self, columns: &[String]) -> Vec<String> {
+        columns
+            .iter()
+            .map(|col| match self.variables.get(col) {
+                Some(val) => Self::value_to_csv_field(val),
+                None => "<null>".to_string(),
             })
             .collect()
     }

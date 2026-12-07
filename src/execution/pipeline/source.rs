@@ -10,6 +10,7 @@ use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope
 use crate::execution::batch_hash_join::BucketJoinSource;
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::csv_batch_scan::CsvBatchScanOperator;
+use crate::execution::datasource::InputOrigin;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -23,7 +24,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 /// Target byte size of a dynamic streaming morsel on plain file inputs.
 /// 256 KiB yields ~1–2 batches per morsel on typical JSONL/log records so every
@@ -68,13 +69,18 @@ pub(crate) fn aligned_range(data: &[u8], start: usize, end: usize) -> Range<usiz
 pub(crate) struct FileInput {
     file: File,
     len: u64,
+    path: Option<PathBuf>,
 }
 
 impl FileInput {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Ok(Self { file, len })
+        Ok(Self {
+            file,
+            len,
+            path: Some(path.to_path_buf()),
+        })
     }
 
     /// An anonymous temporary file holding `data`.
@@ -86,7 +92,33 @@ impl FileInput {
         Ok(Self {
             file,
             len: data.len() as u64,
+            path: None,
         })
+    }
+
+    pub(crate) fn path_label(&self) -> Option<String> {
+        self.path.as_ref().map(|p| p.display().to_string())
+    }
+
+    /// Count `\n` bytes strictly before `byte_offset`. Called only on error paths so parallel
+    /// morsels report exact 1-based line numbers with zero happy-path overhead.
+    pub(crate) fn count_newlines_before(&self, byte_offset: u64) -> usize {
+        let target = byte_offset.min(self.len);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut pos = 0u64;
+        let mut newlines = 0usize;
+        while pos < target {
+            let want = ((target - pos) as usize).min(buf.len());
+            match self.read_full_at(&mut buf[..want], pos) {
+                Ok(0) => break,
+                Ok(n) => {
+                    newlines += memchr::memchr_iter(b'\n', &buf[..n]).count();
+                    pos += n as u64;
+                }
+                Err(_) => break,
+            }
+        }
+        newlines
     }
 
     /// The size the file had when it was opened.
@@ -141,6 +173,9 @@ pub(crate) struct FileRangeReader {
     /// Still inside the line that began before the cell.
     skipping: bool,
     finished: bool,
+    /// Exact byte offset of the first line yielded by this range reader (resolved once
+    /// `skipping` clears) so error paths can compute exact 1-based line numbers lazily.
+    aligned_start: Arc<AtomicU64>,
     buffer: Vec<u8>,
     at: usize,
     filled: usize,
@@ -157,6 +192,14 @@ impl FileRangeReader {
         Self::with_window(input, cell, cancelled, buffer)
     }
 
+    pub(crate) fn origin(&self) -> Option<InputOrigin> {
+        self.input.path_label().map(|source| InputOrigin::FileRange {
+            source,
+            input: self.input.clone(),
+            start_byte: self.aligned_start.clone(),
+        })
+    }
+
     fn with_window(input: Arc<FileInput>, cell: Range<usize>, cancelled: Arc<AtomicBool>, buffer: Vec<u8>) -> Self {
         let len = input.len;
         let start = (cell.start as u64).min(len);
@@ -168,6 +211,7 @@ impl FileRangeReader {
             len,
             skipping: start != 0,
             finished: start >= end,
+            aligned_start: Arc::new(AtomicU64::new(if start == 0 { 0 } else { start })),
             buffer,
             at: 0,
             filled: 0,
@@ -199,6 +243,8 @@ impl FileRangeReader {
             match memchr::memchr(b'\n', &self.buffer[..searched]) {
                 Some(newline) => {
                     self.at = newline + 1;
+                    self.aligned_start
+                        .store(chunk_start + newline as u64 + 1, AtomicOrdering::Release);
                     self.skipping = false;
                 }
                 None => {
@@ -311,7 +357,8 @@ impl BatchStream for JsonFileScan {
                     )),
                     self.projection.clone(),
                 )
-                .with_outer_alias_observer(self.outer_alias_observer.clone()),
+                .with_outer_alias_observer(self.outer_alias_observer.clone())
+                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
             );
         }
         self.stream.as_mut().unwrap().next_batch()
@@ -347,17 +394,20 @@ impl BatchStream for CsvFileScan {
         if self.stream.is_none() {
             let reader = crate::execution::datasource::open_path(&self.path)
                 .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
-            self.stream = Some(CsvBatchScanOperator::new_projected(
-                Box::new(BufReader::with_capacity(
-                    64 * 1024,
-                    CancellableReader {
-                        reader,
-                        cancelled: self.cancelled.clone(),
-                    },
-                )),
-                self.delimiter,
-                self.projection.clone(),
-            ));
+            self.stream = Some(
+                CsvBatchScanOperator::new_projected(
+                    Box::new(BufReader::with_capacity(
+                        64 * 1024,
+                        CancellableReader {
+                            reader,
+                            cancelled: self.cancelled.clone(),
+                        },
+                    )),
+                    self.delimiter,
+                    self.projection.clone(),
+                )
+                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
+            );
         }
         self.stream.as_mut().unwrap().next_batch()
     }
@@ -391,13 +441,17 @@ impl BatchStream for RegexFileScan {
         if self.stream.is_none() {
             let reader = crate::execution::datasource::open_path(&self.path)
                 .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
-            self.stream = Some(self.scan.open(Box::new(BufReader::with_capacity(
-                64 * 1024,
-                CancellableReader {
-                    reader,
-                    cancelled: self.cancelled.clone(),
-                },
-            ))));
+            self.stream = Some(
+                self.scan
+                    .open(Box::new(BufReader::with_capacity(
+                        64 * 1024,
+                        CancellableReader {
+                            reader,
+                            cancelled: self.cancelled.clone(),
+                        },
+                    )))
+                    .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
+            );
         }
         self.stream.as_mut().unwrap().next_batch()
     }
@@ -434,19 +488,22 @@ impl BatchStream for FixedFileScan {
         if self.stream.is_none() {
             let reader = crate::execution::datasource::open_path(&self.path)
                 .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
-            self.stream = Some(BatchScanOperator::new(
-                Box::new(BufReader::with_capacity(
-                    64 * 1024,
-                    CancellableReader {
-                        reader,
-                        cancelled: self.cancelled.clone(),
-                    },
-                )),
-                self.log_schema.clone(),
-                self.projected_fields.clone(),
-                self.filter_fields.clone(),
-                self.pushed_predicate.clone(),
-            ));
+            self.stream = Some(
+                BatchScanOperator::new(
+                    Box::new(BufReader::with_capacity(
+                        64 * 1024,
+                        CancellableReader {
+                            reader,
+                            cancelled: self.cancelled.clone(),
+                        },
+                    )),
+                    self.log_schema.clone(),
+                    self.projected_fields.clone(),
+                    self.filter_fields.clone(),
+                    self.pushed_predicate.clone(),
+                )
+                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
+            );
         }
         self.stream.as_mut().unwrap().next_batch()
     }
@@ -654,9 +711,11 @@ impl PipelineSource {
             } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
+                let origin = reader.origin();
                 Box::new(
                     JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
-                        .with_outer_alias_observer(outer_alias_observer.clone()),
+                        .with_outer_alias_observer(outer_alias_observer.clone())
+                        .with_origin(origin),
                 )
             }
             PipelineSource::FileFixed {
@@ -668,13 +727,17 @@ impl PipelineSource {
             } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
-                Box::new(BatchScanOperator::new(
-                    Box::new(reader),
-                    schema.clone(),
-                    projected_fields.clone(),
-                    filter_fields.clone(),
-                    pushed_predicate.clone(),
-                ))
+                let origin = reader.origin();
+                Box::new(
+                    BatchScanOperator::new(
+                        Box::new(reader),
+                        schema.clone(),
+                        projected_fields.clone(),
+                        filter_fields.clone(),
+                        pushed_predicate.clone(),
+                    )
+                    .with_origin(origin),
+                )
             }
             PipelineSource::FixedFiles {
                 paths,
@@ -718,7 +781,9 @@ impl PipelineSource {
             }),
             PipelineSource::FileRegex { input, scan } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
-                Box::new(scan.open(Box::new(FileRangeReader::new(input.clone(), cell, cancelled))))
+                let reader = FileRangeReader::new(input.clone(), cell, cancelled);
+                let origin = reader.origin();
+                Box::new(scan.open(Box::new(reader)).with_origin(origin))
             }
             PipelineSource::RegexFiles { paths, scan } => Box::new(RegexFileScan {
                 path: paths[morsel_id].clone(),

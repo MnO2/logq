@@ -552,3 +552,37 @@ fn large_output_bytes_match_the_row_pipeline_in_every_format() {
         }
     }
 }
+
+/// Row-pipeline `ORDER BY` over a parallel batch child (triggered by `SELECT *` + nested path sort
+/// key) must stay monotonic as `--max-memory` increases across worker-activation boundaries.
+#[test]
+fn row_sort_over_parallel_child_is_monotonic_across_memory_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("nested_sort.jsonl");
+    let pad = "p".repeat(600);
+    let mut body = String::with_capacity(18 * 1024 * 1024);
+    let mut i = 0u64;
+    while body.len() < PARALLEL_BYTES {
+        let k = (i.wrapping_mul(2_654_435_761)) % 50_000;
+        body.push_str(&format!("{{\"id\":{i},\"obj\":{{\"k\":{k}}},\"pad\":\"{pad}\"}}\n"));
+        i += 1;
+    }
+    std::fs::write(&plain, &body).unwrap();
+    let table = plain.display().to_string();
+    let sql = "select * from it order by obj.k asc, id asc";
+
+    let reference = rows(&logq(Some(&table), None, sql, &["--threads", "1"]), sql);
+    assert_eq!(reference.len(), i as usize);
+
+    for budget in ["1MiB", "4MiB", "8MiB", "16MiB", "32MiB", "64MiB"] {
+        let actual = rows(
+            &logq(Some(&table), None, sql, &["--threads", "4", "--max-memory", budget]),
+            &format!("{sql} (--threads 4 --max-memory {budget})"),
+        );
+        assert_rows_eq(
+            &actual,
+            &reference,
+            &format!("row sort over parallel child at --threads 4 --max-memory {budget}"),
+        );
+    }
+}

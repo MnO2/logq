@@ -10,7 +10,7 @@ use crate::common::types::{Value, Variables};
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
-use crate::execution::datasource::{ReaderError, ReaderResult};
+use crate::execution::datasource::{InputOrigin, ReaderError, ReaderResult};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::stream::Record;
@@ -64,6 +64,10 @@ pub(crate) struct CsvRecordReader {
     pending: [u8; 3],
     pending_pos: usize,
     pending_len: usize,
+    /// Number of `\n` bytes consumed so far from the stream.
+    newlines_seen: usize,
+    /// `newlines_seen` at the start of the most recently begun record (0-based line offset).
+    record_start_line: usize,
 }
 
 impl CsvRecordReader {
@@ -74,7 +78,24 @@ impl CsvRecordReader {
             pending: [0; 3],
             pending_pos: 0,
             pending_len: 0,
+            newlines_seen: 0,
+            record_start_line: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn newlines_seen(&self) -> usize {
+        self.newlines_seen
+    }
+
+    #[inline]
+    pub(crate) fn record_start_line(&self) -> usize {
+        self.record_start_line
+    }
+
+    #[inline]
+    pub(crate) fn advance_newlines(&mut self, count: usize) {
+        self.newlines_seen += count;
     }
 
     #[inline]
@@ -142,6 +163,7 @@ impl CsvRecordReader {
                 return Ok(false);
             }
         }
+        self.record_start_line = self.newlines_seen;
         out.data.clear();
         out.spans.clear();
 
@@ -161,19 +183,23 @@ impl CsvRecordReader {
                 self.consume_chunk(reader, from_pending, 1);
                 // Quoted field: copy bytes until `"` is reached.
                 loop {
-                    let (pos_opt, chunk_len, from_pending) = {
+                    let (pos_opt, chunk_len, from_pending, nl_count) = {
                         let (chunk, from_pending) = self.peek_chunk(reader)?;
                         if chunk.is_empty() {
                             return Err(ReaderError::CsvParse("unterminated quoted field".to_string()));
                         }
                         if let Some(pos) = memchr::memchr(b'"', chunk) {
-                            out.data.extend_from_slice(&chunk[..pos]);
-                            (Some(pos), chunk.len(), from_pending)
+                            let slice = &chunk[..pos];
+                            out.data.extend_from_slice(slice);
+                            let nls = memchr::memchr_iter(b'\n', slice).count();
+                            (Some(pos), chunk.len(), from_pending, nls)
                         } else {
                             out.data.extend_from_slice(chunk);
-                            (None, chunk.len(), from_pending)
+                            let nls = memchr::memchr_iter(b'\n', chunk).count();
+                            (None, chunk.len(), from_pending, nls)
                         }
                     };
+                    self.newlines_seen += nl_count;
                     match pos_opt {
                         None => self.consume_chunk(reader, from_pending, chunk_len),
                         Some(pos) => {
@@ -200,6 +226,7 @@ impl CsvRecordReader {
                                 }
                                 Some((b'\n', fp)) => {
                                     self.consume_chunk(reader, fp, 1);
+                                    self.newlines_seen += 1;
                                     out.spans.push((field_start, out.data.len(), true));
                                     return Ok(true);
                                 }
@@ -212,6 +239,7 @@ impl CsvRecordReader {
                                     match after_cr {
                                         Some((b'\n', fp2)) => {
                                             self.consume_chunk(reader, fp2, 1);
+                                            self.newlines_seen += 1;
                                             out.spans.push((field_start, out.data.len(), true));
                                             return Ok(true);
                                         }
@@ -261,6 +289,7 @@ impl CsvRecordReader {
                                 out.spans.push((field_start, out.data.len(), false));
                                 break; // continue to next field
                             }
+                            self.newlines_seen += 1;
                             // LF terminates the record; strip a preceding CR if CRLF.
                             if out.data.len() > field_start && out.data.last() == Some(&b'\r') {
                                 out.data.pop();
@@ -275,9 +304,12 @@ impl CsvRecordReader {
     }
 }
 
-/// Read the header row from a CSV/TSV stream, stripping a leading UTF-8 BOM if present.
-/// Returns `Ok(None)` for an empty (or BOM-only) stream.
-pub(crate) fn read_csv_header(reader: &mut dyn BufRead, delimiter: u8) -> ReaderResult<Option<Vec<String>>> {
+/// Read the header row from a CSV/TSV stream along with the number of `\n` bytes consumed by the
+/// header row, stripping a leading UTF-8 BOM if present. Returns `Ok(None)` for an empty stream.
+pub(crate) fn read_csv_header_with_lines(
+    reader: &mut dyn BufRead,
+    delimiter: u8,
+) -> ReaderResult<Option<(Vec<String>, usize)>> {
     let mut record_reader = CsvRecordReader::new(delimiter, true);
     let mut record = CsvRecord::default();
     if !record_reader.read_record(reader, &mut record)? {
@@ -291,7 +323,14 @@ pub(crate) fn read_csv_header(reader: &mut dyn BufRead, delimiter: u8) -> Reader
         headers.push(name.to_string());
     }
     debug_assert!(!record_reader.has_pending());
-    Ok(Some(headers))
+    Ok(Some((headers, record_reader.newlines_seen())))
+}
+
+/// Read the header row from a CSV/TSV stream, stripping a leading UTF-8 BOM if present.
+/// Returns `Ok(None)` for an empty (or BOM-only) stream.
+#[cfg(test)]
+pub(crate) fn read_csv_header(reader: &mut dyn BufRead, delimiter: u8) -> ReaderResult<Option<Vec<String>>> {
+    Ok(read_csv_header_with_lines(reader, delimiter)?.map(|(headers, _)| headers))
 }
 
 enum CsvScalar<'a> {
@@ -483,12 +522,29 @@ impl CsvRowReader {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn read_record(&mut self, rdr: &mut dyn BufRead) -> ReaderResult<Option<Record>> {
+        self.read_record_with_source(rdr, None)
+    }
+
+    pub(crate) fn read_record_with_source(
+        &mut self,
+        rdr: &mut dyn BufRead,
+        source: Option<&str>,
+    ) -> ReaderResult<Option<Record>> {
+        let wrap = |err: ReaderError, record_start_line: usize| -> ReaderError {
+            let line = (!matches!(err, ReaderError::Io(_))).then_some(record_start_line + 1);
+            err.with_context(source, line)
+        };
         if self.done {
             return Ok(None);
         }
         if self.headers.is_none() {
-            if !self.record_reader.read_record(rdr, &mut self.record)? {
+            if !self
+                .record_reader
+                .read_record(rdr, &mut self.record)
+                .map_err(|e| wrap(e, self.record_reader.record_start_line()))?
+            {
                 self.done = true;
                 return Ok(None);
             }
@@ -496,8 +552,12 @@ impl CsvRowReader {
             let mut keep_col = Vec::with_capacity(self.record.len());
             for i in 0..self.record.len() {
                 let (bytes, _) = self.record.field_bytes(i);
-                let name = std::str::from_utf8(bytes)
-                    .map_err(|_| ReaderError::CsvParse("invalid UTF-8 in CSV header".to_string()))?;
+                let name = std::str::from_utf8(bytes).map_err(|_| {
+                    wrap(
+                        ReaderError::CsvParse("invalid UTF-8 in CSV header".to_string()),
+                        self.record_reader.record_start_line(),
+                    )
+                })?;
                 let keep = self
                     .required_fields
                     .as_ref()
@@ -509,7 +569,11 @@ impl CsvRowReader {
             self.keep_col = keep_col;
         }
 
-        if !self.record_reader.read_record(rdr, &mut self.record)? {
+        if !self
+            .record_reader
+            .read_record(rdr, &mut self.record)
+            .map_err(|e| wrap(e, self.record_reader.record_start_line()))?
+        {
             self.done = true;
             return Ok(None);
         }
@@ -522,7 +586,10 @@ impl CsvRowReader {
         for i in 0..num_fields {
             let (bytes, _) = self.record.field_bytes(i);
             if std::str::from_utf8(bytes).is_err() {
-                return Err(ReaderError::CsvParse("invalid UTF-8 in CSV field".to_string()));
+                return Err(wrap(
+                    ReaderError::CsvParse("invalid UTF-8 in CSV field".to_string()),
+                    self.record_reader.record_start_line(),
+                ));
             }
         }
 
@@ -560,6 +627,7 @@ pub(crate) struct CsvBatchScanOperator {
     failed: DeferredError,
     done: bool,
     dictionary: bool,
+    origin: Option<InputOrigin>,
 }
 
 impl CsvBatchScanOperator {
@@ -609,6 +677,7 @@ impl CsvBatchScanOperator {
             failed: DeferredError::default(),
             done: false,
             dictionary: false,
+            origin: None,
         }
     }
 
@@ -637,7 +706,25 @@ impl CsvBatchScanOperator {
             failed: DeferredError::default(),
             done: false,
             dictionary: false,
+            origin: None,
         }
+    }
+
+    pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    fn format_error(&self, local_line: Option<usize>, detail: &str) -> StreamError {
+        match &self.origin {
+            Some(origin) => StreamError::Reader(origin.format_error(local_line, detail)),
+            None => StreamError::Reader(detail.to_string()),
+        }
+    }
+
+    fn format_reader_error(&self, err: ReaderError) -> StreamError {
+        let line = (!matches!(err, ReaderError::Io(_))).then_some(self.record_reader.record_start_line());
+        self.format_error(line, &err.detail())
     }
 
     fn ensure_headers(&mut self) -> StreamResult<bool> {
@@ -653,8 +740,9 @@ impl CsvBatchScanOperator {
                 let mut headers = Vec::with_capacity(self.record.len());
                 for i in 0..self.record.len() {
                     let (bytes, _) = self.record.field_bytes(i);
-                    let name = std::str::from_utf8(bytes)
-                        .map_err(|_| StreamError::Reader("invalid CSV/TSV input".to_string()))?;
+                    let name = std::str::from_utf8(bytes).map_err(|_| {
+                        self.format_error(Some(self.record_reader.record_start_line()), "invalid CSV/TSV input")
+                    })?;
                     headers.push(name.to_string());
                 }
                 let (col_map, has_projected_cols) = Self::build_col_map(&headers, &self.schema.names);
@@ -664,7 +752,7 @@ impl CsvBatchScanOperator {
             }
             Err(err) => {
                 self.done = true;
-                Err(StreamError::from(err))
+                Err(self.format_reader_error(err))
             }
         }
     }
@@ -677,17 +765,22 @@ impl CsvBatchScanOperator {
         let col_map = self.col_map.as_ref().expect("headers initialized");
 
         if !self.record_reader.has_pending() {
-            let window = await_fill_buf(&mut *self.reader).map_err(|err| StreamError::Reader(err.to_string()))?;
+            let window = match await_fill_buf(&mut *self.reader) {
+                Ok(w) => w,
+                Err(err) => return Err(self.format_error(None, &err.detail())),
+            };
             if window.is_empty() {
                 return Ok(None);
             }
             if let Some(nl) = memchr::memchr(b'\n', window) {
                 let line = &window[..nl];
                 if memchr::memchr(b'"', line).is_none() {
+                    let row_line = self.record_reader.newlines_seen();
                     let line_end = if nl > 0 && line[nl - 1] == b'\r' { nl - 1 } else { nl };
                     let Ok(line_str) = std::str::from_utf8(&line[..line_end]) else {
                         self.reader.consume(nl + 1);
-                        return Err(StreamError::Reader("invalid CSV/TSV input".to_string()));
+                        self.record_reader.advance_newlines(1);
+                        return Err(self.format_error(Some(row_line), "invalid CSV/TSV input"));
                     };
                     for col in columns.iter_mut() {
                         col.begin_row();
@@ -718,6 +811,7 @@ impl CsvBatchScanOperator {
                         }
                     }
                     self.reader.consume(nl + 1);
+                    self.record_reader.advance_newlines(1);
                     return Ok(Some(()));
                 }
             }
@@ -727,7 +821,7 @@ impl CsvBatchScanOperator {
         let read_ok = self
             .record_reader
             .read_record(&mut *self.reader, &mut self.record)
-            .map_err(StreamError::from)?;
+            .map_err(|err| self.format_reader_error(err))?;
         if !read_ok {
             return Ok(None);
         }
@@ -736,7 +830,7 @@ impl CsvBatchScanOperator {
         for i in 0..num_fields {
             let (bytes, _) = self.record.field_bytes(i);
             if std::str::from_utf8(bytes).is_err() {
-                return Err(StreamError::Reader("invalid CSV/TSV input".to_string()));
+                return Err(self.format_error(Some(self.record_reader.record_start_line()), "invalid CSV/TSV input"));
             }
         }
 

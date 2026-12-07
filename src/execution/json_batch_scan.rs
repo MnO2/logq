@@ -5,6 +5,7 @@ use crate::common::types::Value;
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
+use crate::execution::datasource::InputOrigin;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::json_reader::{
@@ -38,6 +39,8 @@ pub(crate) struct JsonBatchScanOperator {
     /// Keep every row's line in a last column (`JsonProjection::with_line`).
     keep_lines: bool,
     outer_alias_observer: Option<Arc<OuterAliasObserver>>,
+    origin: Option<InputOrigin>,
+    lines_read: usize,
 }
 
 /// A batch that keeps lines ends early once they reach this many bytes, so that its string
@@ -106,12 +109,26 @@ impl JsonBatchScanOperator {
             dictionary: false,
             keep_lines: projection.keeps_line(),
             outer_alias_observer: None,
+            origin: None,
+            lines_read: 0,
         }
     }
 
     pub(crate) fn with_outer_alias_observer(mut self, observer: Option<Arc<OuterAliasObserver>>) -> Self {
         self.outer_alias_observer = observer;
         self
+    }
+
+    pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    fn format_error(&self, local_line: Option<usize>, detail: &str) -> StreamError {
+        match &self.origin {
+            Some(origin) => StreamError::Reader(origin.format_error(local_line, detail)),
+            None => StreamError::Reader(detail.to_string()),
+        }
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
@@ -121,15 +138,21 @@ impl JsonBatchScanOperator {
     }
 }
 
+enum ScanLineError {
+    Line(&'static str),
+    Io(String),
+    Other(StreamError),
+}
+
 /// Waits out `Interrupted` reads, as `read_until` does. The caller takes the
 /// window with its own `fill_buf` call right after, which the readers here
 /// then answer from what is already buffered.
-fn await_data(reader: &mut dyn BufRead) -> StreamResult<()> {
+fn await_data(reader: &mut dyn BufRead) -> Result<(), ScanLineError> {
     loop {
         match reader.fill_buf() {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(StreamError::Reader(error.to_string())),
+            Err(error) => return Err(ScanLineError::Io(error.to_string())),
         }
     }
 }
@@ -150,16 +173,16 @@ fn scan_line(
     targets: &mut [CompiledTarget],
     columns: &mut [JsonColumnBuilder],
     mut lines: Option<&mut Lines>,
-) -> StreamResult<Option<()>> {
+) -> Result<Option<()>, ScanLineError> {
     await_data(reader)?;
-    let window = reader.fill_buf().map_err(|err| StreamError::Reader(err.to_string()))?;
+    let window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
     if window.is_empty() {
         return Ok(None);
     }
     if let Ok(consumed) = parse_targeted_columns_window(window, keys, targets, columns) {
         // The bytes the window scan took are the line `read_line` would frame here.
         let kept = match lines.as_deref_mut() {
-            Some(lines) => lines.push(&window[..consumed]),
+            Some(lines) => lines.push(&window[..consumed]).map_err(ScanLineError::Other),
             None => Ok(()),
         };
         reader.consume(consumed);
@@ -168,7 +191,7 @@ fn scan_line(
     // The window scan refused the line: frame it as read_line would and let
     // the line parsers decide.
     await_data(reader)?;
-    let window = reader.fill_buf().map_err(|err| StreamError::Reader(err.to_string()))?;
+    let window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
     if let Some(end) = memchr::memchr(b'\n', window) {
         let utf8 = std::str::from_utf8(&window[..=end]);
         let is_utf8 = utf8.is_ok();
@@ -176,14 +199,14 @@ fn scan_line(
             .ok()
             .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
         let kept = match (parsed, lines.as_deref_mut()) {
-            (Some(true), Some(lines)) => lines.push(&window[..=end]),
+            (Some(true), Some(lines)) => lines.push(&window[..=end]).map_err(ScanLineError::Other),
             _ => Ok(()),
         };
         reader.consume(end + 1);
         return match (is_utf8, parsed) {
             (true, Some(true)) => kept.map(Some),
-            (false, _) => Err(StreamError::Reader("stream did not contain valid UTF-8".to_string())),
-            _ => Err(StreamError::Reader("invalid JSON input".to_string())),
+            (false, _) => Err(ScanLineError::Line("stream did not contain valid UTF-8")),
+            _ => Err(ScanLineError::Line("invalid JSON input")),
         };
     }
     spill.clear();
@@ -192,7 +215,7 @@ fn scan_line(
     reader.consume(taken);
     loop {
         await_data(reader)?;
-        let window = reader.fill_buf().map_err(|err| StreamError::Reader(err.to_string()))?;
+        let window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
         if window.is_empty() {
             break;
         }
@@ -215,15 +238,15 @@ fn scan_line(
         return Ok(None);
     }
     let Ok(line) = std::str::from_utf8(spill) else {
-        return Err(StreamError::Reader("stream did not contain valid UTF-8".to_string()));
+        return Err(ScanLineError::Line("stream did not contain valid UTF-8"));
     };
     if parse_targeted_columns_framed(line, keys, targets, columns).is_ok() {
         match lines {
-            Some(lines) => lines.push(spill).map(Some),
+            Some(lines) => lines.push(spill).map_err(ScanLineError::Other).map(Some),
             None => Ok(Some(())),
         }
     } else {
-        Err(StreamError::Reader("invalid JSON input".to_string()))
+        Err(ScanLineError::Line("invalid JSON input"))
     }
 }
 
@@ -253,12 +276,20 @@ impl BatchStream for JsonBatchScanOperator {
                 &mut columns,
                 lines.as_mut(),
             ) {
-                Ok(Some(())) => len += 1,
+                Ok(Some(())) => {
+                    self.lines_read += 1;
+                    len += 1;
+                }
                 Ok(None) => {
                     self.done = true;
                     break;
                 }
                 Err(error) => {
+                    let error = match error {
+                        ScanLineError::Line(msg) => self.format_error(Some(self.lines_read), msg),
+                        ScanLineError::Io(msg) => self.format_error(None, &msg),
+                        ScanLineError::Other(err) => err,
+                    };
                     // The model reads and evaluates each row before the next line is parsed
                     // (`scanRows`), so the complete lines before a failed one are a batch of
                     // their own: downstream stages evaluate them, and an expression error

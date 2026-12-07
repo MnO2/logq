@@ -635,3 +635,69 @@ fn top_n_spills_under_tight_max_memory_and_matches_at_every_thread_count() {
         }
     }
 }
+
+/// Parallel per-worker-heap top-N (`MorselTopNStream`) spills worker heaps cleanly when wide rows
+/// exceed per-worker share of `--max-memory`, so raising `--max-memory` never regresses from
+/// succeeding to failing across worker-count thresholds.
+#[test]
+fn parallel_top_n_is_monotonic_across_memory_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("wide_topn.jsonl");
+    let pad = "x".repeat(1_800);
+    let mut body = String::with_capacity(18 * 1024 * 1024);
+    let mut i = 0u64;
+    while body.len() < PARALLEL_BYTES {
+        let k = (i.wrapping_mul(2_654_435_761)) % 100_000;
+        body.push_str(&format!("{{\"k\":{k},\"id\":{i},\"pad\":\"{pad}\"}}\n"));
+        i += 1;
+    }
+    std::fs::write(&plain, &body).unwrap();
+    let table = plain.display().to_string();
+    let sql = "select k, id, pad from it order by k asc, id asc limit 3000";
+
+    // Verify `MorselTopNStream` is actually chosen even below the old 16 MiB cutoff.
+    let explain = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--analyze",
+            "--threads",
+            "4",
+            "--max-memory",
+            "4MiB",
+            "--table",
+            &format!("it:jsonl={table}"),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        explain.status.success(),
+        "explain --analyze failed: {}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+    let explain_out = String::from_utf8_lossy(&explain.stdout);
+    assert!(
+        explain_out.contains("MorselTopNStream"),
+        "expected MorselTopNStream at 4MiB, got:\n{explain_out}"
+    );
+
+    let reference = rows(&logq("jsonl", Some(&table), None, sql, &["--threads", "1"]), sql);
+    assert_eq!(reference.len(), 3000);
+
+    for budget in ["2MiB", "4MiB", "8MiB", "12MiB", "16MiB", "24MiB", "32MiB", "64MiB"] {
+        let actual = rows(
+            &logq(
+                "jsonl",
+                Some(&table),
+                None,
+                sql,
+                &["--threads", "4", "--max-memory", budget],
+            ),
+            &format!("{sql} (--threads 4 --max-memory {budget})"),
+        );
+        assert_eq!(
+            actual, reference,
+            "parallel top-N differs at --threads 4 --max-memory {budget}"
+        );
+    }
+}

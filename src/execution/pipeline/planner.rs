@@ -1029,19 +1029,7 @@ pub(crate) fn try_build_parallel_top_n(
         ctx.options.memory,
         crate::execution::memory::STREAMING_WORKER_BUDGET,
     );
-    // Tight/medium budgets (< 16 MiB, or insufficient for `workers * limit` heap entries)
-    // route to `BatchOrderByOperator::new_top_n`, which spills sorted runs cleanly instead of
-    // failing when `workers` parallel heaps outgrow `--max-memory`.
-    let min_parallel_top_n_budget = workers.saturating_mul(limit).saturating_mul(256).max(16 * 1024 * 1024);
-    if workers <= 1
-        || limit == 0
-        || limit > PARALLEL_TOP_N_MAX_LIMIT
-        || ctx
-            .options
-            .memory
-            .limit()
-            .is_some_and(|b| b < min_parallel_top_n_budget)
-    {
+    if workers <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
         return None;
     }
     let ctx = ctx.with_options(BatchOptions {

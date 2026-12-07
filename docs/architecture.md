@@ -544,21 +544,28 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   `HashJoinTable` outgrows `--max-memory`, both build and probe inputs are hash-partitioned
   into `P` LZ4-compressed columnar batches (preserving exact `TypedColumn` layout, with a
   dedicated absent-key lane for `NULL`/`MISSING` left keys on `LEFT JOIN`), probed per
-  partition using `HashJoinTable` + `BatchHashJoinOperator` (recursively repartitioning skewed
-  buckets), and k-way merged by `(left_seq, match_idx)` so output order and globally earliest
-  residual error match in-memory execution (`graceHashJoin_eq_joinSpec`).
+  partition using `HashJoinTable` + `BatchHashJoinOperator` (recursively repartitioning buckets
+  skewed across distinct keys; a single join key whose matching build-side rows alone exceed
+  `--max-memory` cannot be split further by hashing and returns `MemoryBudgetExceeded`), and
+  k-way merged by `(left_seq, match_idx)` so output order and globally earliest residual error
+  match in-memory execution (`graceHashJoin_eq_joinSpec`).
 - **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
   `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
-  per partition with exact multiset/distinct semantics, and k-way merged by left sequence
-  number (`partitionedIntersect_eq_intersect`, `partitionedExcept_eq_except`).
+  per partition with exact multiset/distinct semantics (`EXCEPT` without `ALL` deduplicates
+  left rows in first-occurrence order), and k-way merged by left sequence number
+  (`partitionedIntersect_eq_intersect`, `partitionedExcept_eq_except`).
 
-Budgets below `MIN_HASH_SPILL_BUDGET` (128 KiB), unspillable sketch/capture aggregates, or
-non-spillable operators return `MemoryBudgetExceeded`. Spilled output streams cap emitted
-batches adaptively via `spill_output_batch_bytes(budget)` so downstream operators (such as
-`ORDER BY ... LIMIT k`) stay comfortably inside the shared budget.
+Streaming queries that fit within a tight budget still run below `MIN_HASH_SPILL_BUDGET`
+(128 KiB), whereas stateful hash-spill operators that exceed a budget below 128 KiB, single
+oversized join keys, unspillable sketch/capture aggregates, or non-spillable operators return
+`MemoryBudgetExceeded`. Spilled output streams cap emitted batches adaptively via
+`spill_output_batch_bytes(budget)` so downstream operators (such as `ORDER BY ... LIMIT k`)
+stay comfortably inside the shared budget.
 
 Eligible `ORDER BY … LIMIT k` plans (k ≤ 16,384) run one bounded top-N heap per
-worker over the projected rows (`MorselTopNStream`). A worker keeps its heap across all the
+worker over the projected rows (`MorselTopNStream`), spilling worker heaps to sorted
+`SpilledRuns` and k-way merging them when `--max-memory` is tight so execution remains
+monotonic across budgets and thread counts. A worker keeps its heap across all the
 morsels it claims — its contiguous file range, its shards, or any of a stream source's
 record-aligned chunks — so a chunk's rows are only admitted when they beat the worst of the
 `k` best rows that worker has seen, rather than starting a new heap whose first `k` rows all

@@ -85,6 +85,19 @@ impl ColumnTopN {
             .saturating_add(self.heap.capacity() * std::mem::size_of::<HeldRow>())
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
+    /// Drain all currently retained rows in sorted `(keys, position)` order and reset the heap.
+    pub(crate) fn drain_sorted(&mut self) -> Vec<HeldRow> {
+        let mut rows = std::mem::take(&mut self.heap);
+        self.retained_bytes = 0;
+        let keys = &self.keys;
+        rows.sort_unstable_by(|left, right| Self::compare_rows(keys, left, right));
+        rows
+    }
+
     /// The most rows held at once (at most the limit).
     #[cfg(test)]
     pub(crate) fn peak_rows(&self) -> usize {
@@ -92,7 +105,7 @@ impl ColumnTopN {
     }
 
     /// `(keys, position)` order of two held rows; `Greater` is worse.
-    fn compare_rows(keys: &[SortKey], left: &HeldRow, right: &HeldRow) -> CmpOrdering {
+    pub(crate) fn compare_rows(keys: &[SortKey], left: &HeldRow, right: &HeldRow) -> CmpOrdering {
         for key in keys {
             let Some(column) = key.column else { continue };
             let order = compare_values_ordered(&left.values[column], &right.values[column], key.ordering);
@@ -116,11 +129,10 @@ impl ColumnTopN {
         position < root.position
     }
 
-    /// Offer every active row of `batch`; row `i` is at `(chunk, first_row + i)`. Rows that
-    /// are admitted are moved out of the batch. `memory` is resized to the retained bytes after
-    /// Offer every active row of `batch`. Admitted rows are moved out of `batch` via
-    /// `take_value`, leaving placeholders behind. `memory` is updated to [`Self::retained_bytes`] on
-    /// each admission, so a budget fails at the same row as the row-wise heap.
+    /// Offer every active row of `batch`; row `i` is at `(chunk, first_row + i)`. Admitted rows
+    /// are moved out of `batch` via `take_value`, leaving placeholders behind. `memory` is
+    /// updated to [`Self::retained_bytes`] on each admission.
+    #[cfg(test)]
     pub(crate) fn push_batch(
         &mut self,
         chunk: u64,
@@ -149,11 +161,27 @@ impl ColumnTopN {
         memory: &mut MemoryReservation,
         allow_spill: bool,
     ) -> StreamResult<Option<usize>> {
+        self.push_batch_from_or_spill_at(chunk, first_row, batch, 0, memory, allow_spill, None)
+    }
+
+    /// Like [`Self::push_batch_or_spill_at`], starting from `start_row` and also returning
+    /// `Ok(Some(row + 1))` once `retained_bytes` reaches `soft_cap` (when `allow_spill` is true).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_batch_from_or_spill_at(
+        &mut self,
+        chunk: u64,
+        first_row: u64,
+        batch: &mut ColumnBatch,
+        start_row: usize,
+        memory: &mut MemoryReservation,
+        allow_spill: bool,
+        soft_cap: Option<usize>,
+    ) -> StreamResult<Option<usize>> {
         if self.limit == 0 {
             return Ok(None);
         }
         let track = memory.is_enabled();
-        for row in 0..batch.len {
+        for row in start_row..batch.len {
             if !batch.selection.is_active(row, batch.len) {
                 continue;
             }
@@ -182,9 +210,14 @@ impl ColumnTopN {
                 self.peak_rows = self.peak_rows.max(self.heap.len());
             }
             self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+            let current_bytes = self.retained_bytes();
             if track {
-                match memory.resize(self.retained_bytes()) {
-                    Ok(()) => {}
+                match memory.resize(current_bytes) {
+                    Ok(()) => {
+                        if allow_spill && soft_cap.is_some_and(|cap| current_bytes >= cap) {
+                            return Ok(Some(row + 1));
+                        }
+                    }
                     Err(StreamError::MemoryBudgetExceeded) if allow_spill => {
                         return Ok(Some(row + 1));
                     }
@@ -240,6 +273,26 @@ impl ColumnTopN {
         rows.sort_unstable_by(|left, right| Self::compare_rows(keys, left, right));
         rows.truncate(limit);
         rows
+    }
+}
+
+impl crate::execution::sort_spill::SpillRow for HeldRow {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.position.chunk.to_le_bytes());
+        out.extend_from_slice(&self.position.row.to_le_bytes());
+        self.values.encode(out);
+    }
+
+    fn decode(reader: &mut crate::execution::sort_spill::RunReader) -> std::io::Result<Self> {
+        let chunk = u64::from_le_bytes(reader.fixed()?);
+        let row = u64::from_le_bytes(reader.fixed()?);
+        let values = Vec::<Value>::decode(reader)?;
+        let bytes = std::mem::size_of::<HeldRow>().saturating_add(estimate_values(&values));
+        Ok(HeldRow {
+            values,
+            position: RowPosition { chunk, row },
+            bytes,
+        })
     }
 }
 

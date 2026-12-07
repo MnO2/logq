@@ -173,7 +173,21 @@ fn stdin_fails_like_a_file_and_reads_in_parallel() {
             );
             assert!(!from_file.status.success() && !from_stdin.status.success(), "{sql}");
             assert_eq!(from_stdin.stdout, from_file.stdout, "{threads} threads: {sql}");
-            assert_eq!(from_stdin.stderr, from_file.stderr, "{threads} threads: {sql}");
+            let file_err = String::from_utf8_lossy(&from_file.stderr);
+            let stdin_err = String::from_utf8_lossy(&from_stdin.stderr);
+            assert!(
+                file_err.contains(&format!("{}:30001: invalid JSON input", path.display())),
+                "{threads} threads ({sql}): {file_err}"
+            );
+            assert!(
+                stdin_err.contains("stdin:30001: invalid JSON input"),
+                "{threads} threads ({sql}): {stdin_err}"
+            );
+            assert_eq!(
+                stdin_err,
+                file_err.replace(&path.display().to_string(), "stdin"),
+                "{threads} threads: {sql}"
+            );
         }
     }
     let plan = run(

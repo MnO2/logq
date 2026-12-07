@@ -156,8 +156,13 @@ fn outcome(output: &Output) -> Outcome {
 fn same_everywhere(tables: &Tables, leftmost: &str, sql: &str, extra: &[&str]) -> Outcome {
     let expected = outcome(&tables.rows(sql, leftmost, extra));
     let reference = outcome(&tables.files(sql, 1, Build::Right, extra));
+    let leftmost_path = tables.path(leftmost).display().to_string();
+    let normalized_reference = Outcome {
+        stderr: reference.stderr.replace(&leftmost_path, "stdin"),
+        ..reference.clone()
+    };
     assert_eq!(
-        reference, expected,
+        normalized_reference, expected,
         "`{sql}` on the batch pipeline and on the row reader"
     );
     for threads in [1, 4] {

@@ -197,6 +197,10 @@ impl Node {
                     filter_fields.clone()
                 };
                 let scan = BatchScanOperator::new(reader, schema, projected, filter_fields, pushed_pred)
+                    .with_origin(Some(crate::execution::datasource::InputOrigin::known(
+                        path.display().to_string(),
+                        1,
+                    )))
                     .with_scan_aggregation(scan_agg, batch_schema);
                 Some(Ok(Box::new(scan) as Box<dyn BatchStream>))
             }

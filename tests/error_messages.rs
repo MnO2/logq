@@ -263,6 +263,27 @@ fn parser_rejects_empty_order_by_unclosed_comment_and_deep_nesting_cleanly() {
         output.contains("query nesting depth exceeded"),
         "expected depth limit diagnostic, got {output:#?}"
     );
+
+    // Long flat binary/postfix/set-op chains must also fail cleanly with exit 1, never SIGABRT.
+    let long_add = format!("select 1{} from it", " + 1".repeat(7_000));
+    let long_and = format!("select a from it where a = 1{}", " and a = 1".repeat(10_000));
+    let long_postfix = format!("select a{} from it", " is null".repeat(1_000));
+    let long_union = format!("select a from it{}", " union all select a from it".repeat(1_000));
+    for (name, query) in [
+        ("7000 additions", long_add),
+        ("10000 ANDs", long_and),
+        ("1000 postfix IS NULL", long_postfix),
+        ("1000 UNION ALL", long_union),
+    ] {
+        let out = query_output(&query);
+        assert_eq!(out.status.code(), Some(1), "{name} should exit 1 cleanly");
+        assert!(out.stdout.is_empty(), "{name} should produce no stdout");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("query nesting depth exceeded"),
+            "{name}: expected depth limit diagnostic, got {stderr:#?}"
+        );
+    }
 }
 
 #[test]
@@ -318,7 +339,7 @@ fn input_io_and_cli_errors_include_context_without_query_caret() {
     assert!(stderr.contains("missing-shard-2.jsonl"), "{stderr:#?}");
     assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
 
-    // 4. Corrupt JSON line reports JSON detail without `--> query:1:1`.
+    // 4. Corrupt JSON line reports filename, 1-based line number, and JSON detail without `--> query:1:1`.
     let bad_json = dir.path().join("bad.jsonl");
     std::fs::write(&bad_json, "{not valid json\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_logq"))
@@ -332,10 +353,13 @@ fn input_io_and_cli_errors_include_context_without_query_caret() {
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("Reader Error: invalid JSON input"), "{stderr:#?}");
+    assert!(
+        stderr.contains(&format!("Reader Error: {}:1: invalid JSON input", bad_json.display())),
+        "{stderr:#?}"
+    );
     assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
 
-    // 5. Corrupt CSV quotes report CSV detail without `--> query:1:1`.
+    // 5. Corrupt CSV quotes report filename, 1-based line number, and CSV detail without `--> query:1:1`.
     let bad_csv = dir.path().join("bad.csv");
     std::fs::write(&bad_csv, "a,b\n\"unterminated,1\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_logq"))
@@ -349,10 +373,13 @@ fn input_io_and_cli_errors_include_context_without_query_caret() {
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("Reader Error: invalid CSV/TSV input"), "{stderr:#?}");
+    assert!(
+        stderr.contains(&format!("Reader Error: {}:2: invalid CSV/TSV input", bad_csv.display())),
+        "{stderr:#?}"
+    );
     assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
 
-    // 6. Truncated `.gz` file reports the gzip/IO reason without `--> query:1:1`.
+    // 6. Truncated `.gz` and `.zst` files report the filename and decompression/IO reason without `--> query:1:1`.
     let bad_gz = dir.path().join("trunc.jsonl.gz");
     // Valid 10-byte gzip header followed by truncated body.
     std::fs::write(&bad_gz, [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0x03]).unwrap();
@@ -368,7 +395,29 @@ fn input_io_and_cli_errors_include_context_without_query_caret() {
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("Reader Error:"), "{stderr:#?}");
+    assert!(stderr.contains(&bad_gz.display().to_string()), "{stderr:#?}");
     assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+
+    let bad_zst = dir.path().join("trunc.jsonl.zst");
+    let full_zst = zstd::stream::encode_all(b"{\"a\":1}\n{\"a\":2}\n".as_slice(), 1).unwrap();
+    std::fs::write(&bad_zst, &full_zst[..full_zst.len() - 4]).unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--threads",
+                threads,
+                "--table",
+                &format!("it:jsonl={}", bad_zst.display()),
+                "select a from it",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--threads {threads}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(&bad_zst.display().to_string()), "{stderr:#?}");
+        assert!(!stderr.contains("--> query:1:1"), "{stderr:#?}");
+    }
 
     // 7. Invalid --table spec and invalid format name include the offending token.
     let out = Command::new(env!("CARGO_BIN_EXE_logq"))
@@ -388,4 +437,70 @@ fn input_io_and_cli_errors_include_context_without_query_caret() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("'xml'"), "{stderr:#?}");
     assert!(stderr.contains("supported formats"), "{stderr:#?}");
+}
+
+#[test]
+fn mid_file_reader_errors_include_exact_path_and_line_across_threads_and_formats() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Large JSONL (>16 MiB so --threads 4 uses parallel FileRangeReader) with bad line mid-file.
+    let big_json = dir.path().join("big_mid_bad.jsonl");
+    let pad = "x".repeat(400);
+    let mut body = String::with_capacity(17 * 1024 * 1024);
+    let prefix_lines = 25_000usize;
+    for i in 0..prefix_lines {
+        body.push_str(&format!("{{\"id\":{i},\"pad\":\"{pad}\"}}\n"));
+    }
+    let expected_bad_line = prefix_lines + 1;
+    body.push_str("{\"id\":broken}\n");
+    for i in 0..20_000usize {
+        body.push_str(&format!("{{\"id\":{i},\"pad\":\"{pad}\"}}\n"));
+    }
+    std::fs::write(&big_json, &body).unwrap();
+    assert!(std::fs::metadata(&big_json).unwrap().len() >= 16 * 1024 * 1024);
+
+    let expected_msg = format!(
+        "Reader Error: {}:{expected_bad_line}: invalid JSON input",
+        big_json.display()
+    );
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--threads",
+                threads,
+                "--table",
+                &format!("it:jsonl={}", big_json.display()),
+                "select count(*) as n from it",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "--threads {threads}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(&expected_msg), "--threads {threads}: {stderr:#?}");
+    }
+
+    // 2. Fixed-format ELB with blank lines before a bad timestamp reports physical line number.
+    let bad_elb = dir.path().join("bad_mid.elb");
+    let good_line = "2019-06-07T18:45:33.559871Z elb 1.2.3.4:10 5.6.7.8:80 0.001 0.002 0.003 200 200 0 10 \"GET https://a/ HTTP/1.1\" \"ua\" - -";
+    let bad_line = "not-a-timestamp elb 1.2.3.4:10 5.6.7.8:80 0.001 0.002 0.003 200 200 0 10 \"GET https://a/ HTTP/1.1\" \"ua\" - -";
+    std::fs::write(&bad_elb, format!("\n{good_line}\n\n{bad_line}\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:elb={}", bad_elb.display()),
+            "select timestamp from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "Reader Error: {}:4: invalid timestamp field",
+            bad_elb.display()
+        )),
+        "{stderr:#?}"
+    );
 }

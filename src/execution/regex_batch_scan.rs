@@ -19,6 +19,7 @@ use crate::common::types::{Value, Variables};
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
+use crate::execution::datasource::InputOrigin;
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::regex_format::{
     ACCESS_LOG_TIME_FORMAT, CaptureType, LineMatcher, RegexFormat, RegexFormatError, is_access_log_time,
@@ -877,6 +878,8 @@ pub(crate) struct RegexBatchScanOperator {
     /// The failing line's error, raised after the batch of the rows before it.
     failed: DeferredError,
     done: bool,
+    origin: Option<InputOrigin>,
+    lines_read: usize,
 }
 
 impl RegexBatchScanOperator {
@@ -900,31 +903,48 @@ impl RegexBatchScanOperator {
             spill: Vec::new(),
             failed: DeferredError::default(),
             done: false,
+            origin: None,
+            lines_read: 0,
+        }
+    }
+
+    pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    fn format_error(&self, local_line: Option<usize>, detail: &str) -> StreamError {
+        match &self.origin {
+            Some(origin) => StreamError::Reader(origin.format_error(local_line, detail)),
+            None => StreamError::Reader(detail.to_string()),
         }
     }
 
     /// The reader's next window, waiting out `Interrupted` reads as `read_line` does. An
     /// empty window is the end of the input.
-    fn window(reader: &mut dyn BufRead) -> StreamResult<&[u8]> {
+    fn window<'a>(reader: &'a mut dyn BufRead, origin: Option<&InputOrigin>) -> StreamResult<&'a [u8]> {
+        let wrap = |error: std::io::Error| match origin {
+            Some(origin) => StreamError::Reader(origin.format_error(None, &error.to_string())),
+            None => StreamError::Reader(error.to_string()),
+        };
         loop {
             match reader.fill_buf() {
                 Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(StreamError::Reader(error.to_string())),
+                Err(error) => return Err(wrap(error)),
             }
         }
         // The readers here answer this second call from what the first one buffered.
-        reader
-            .fill_buf()
-            .map_err(|error| StreamError::Reader(error.to_string()))
+        reader.fill_buf().map_err(wrap)
     }
 
-    fn line_error(line: &[u8]) -> StreamError {
-        if std::str::from_utf8(line).is_err() {
-            StreamError::Reader("stream did not contain valid UTF-8".to_string())
+    fn line_error(&self, line: &[u8], local_line: usize) -> StreamError {
+        let detail = if std::str::from_utf8(line).is_err() {
+            "stream did not contain valid UTF-8"
         } else {
-            StreamError::Reader("input line failed regex format parsing".to_string())
-        }
+            "input line failed regex format parsing"
+        };
+        self.format_error(Some(local_line), detail)
     }
 
     /// Append rows until the batch is full or the input ends. Lines are framed as `read_line`
@@ -933,14 +953,14 @@ impl RegexBatchScanOperator {
     fn fill(&mut self) -> StreamResult<()> {
         let mut lines_scanned = 0usize;
         while self.decoder.len < BATCH_SIZE && !(self.decoder.len > 0 && lines_scanned >= BATCH_SIZE) {
-            let window = Self::window(&mut *self.reader)?;
+            let window = Self::window(&mut *self.reader, self.origin.as_ref())?;
             if window.is_empty() {
                 self.done = true;
                 return Ok(());
             }
             // The complete lines of the window, straight from the reader's buffer.
             let mut consumed = 0;
-            let mut failed_error = None;
+            let mut failed_line: Option<(usize, &'static str)> = None;
             while self.decoder.len < BATCH_SIZE && !(self.decoder.len > 0 && lines_scanned >= BATCH_SIZE) {
                 let Some(newline) = memchr::memchr(b'\n', &window[consumed..]) else {
                     break;
@@ -948,14 +968,21 @@ impl RegexBatchScanOperator {
                 let line = &window[consumed..=consumed + newline];
                 consumed += newline + 1;
                 lines_scanned += 1;
+                let line_offset = self.lines_read;
+                self.lines_read += 1;
                 if !self.decoder.push_line(line) {
-                    failed_error = Some(Self::line_error(line));
+                    let detail = if std::str::from_utf8(line).is_err() {
+                        "stream did not contain valid UTF-8"
+                    } else {
+                        "input line failed regex format parsing"
+                    };
+                    failed_line = Some((line_offset, detail));
                     break;
                 }
             }
-            if let Some(err) = failed_error {
+            if let Some((line_offset, detail)) = failed_line {
                 self.reader.consume(consumed);
-                return Err(err);
+                return Err(self.format_error(Some(line_offset), detail));
             }
             if consumed > 0 {
                 self.reader.consume(consumed);
@@ -968,7 +995,7 @@ impl RegexBatchScanOperator {
             let taken = window.len();
             self.reader.consume(taken);
             loop {
-                let window = Self::window(&mut *self.reader)?;
+                let window = Self::window(&mut *self.reader, self.origin.as_ref())?;
                 if window.is_empty() {
                     self.done = true;
                     break;
@@ -987,8 +1014,10 @@ impl RegexBatchScanOperator {
                 }
             }
             lines_scanned += 1;
+            let line_offset = self.lines_read;
+            self.lines_read += 1;
             if !self.decoder.push_line(&self.spill) {
-                return Err(Self::line_error(&self.spill));
+                return Err(self.line_error(&self.spill, line_offset));
             }
             if self.done {
                 return Ok(());

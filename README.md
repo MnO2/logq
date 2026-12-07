@@ -213,14 +213,14 @@ select service, latency from it order by service, latency desc nulls last limit 
 select service, sum(bytes) as total from it group by service order by count(*) desc limit 10
 ```
 
-`ORDER BY` accepts columns, output aliases, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name, and otherwise to an input column (`select service from it order by latency desc`), as in SQL; under `DISTINCT` or an aggregate, column references must resolve to an output column, a `GROUP BY` key, or an aggregate. `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
+`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`) evaluate against input columns, as in PostgreSQL and DuckDB; under `DISTINCT` or an aggregate, column references must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns. `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
 ### JOINs, Subqueries, and Set Operations
 
 ```sql
--- INNER, LEFT [OUTER], RIGHT [OUTER], CROSS, and comma joins (with aliases & residuals)
+-- INNER, LEFT [OUTER], RIGHT [OUTER], CROSS, and comma joins (with optional AS aliases & residuals)
 select req.path, rt.service
-from requests as req
+from requests req
 left join routes as rt
   on req.route_id = rt.id and req.status >= rt.min_status
 
@@ -228,7 +228,7 @@ left join routes as rt
 select * from it where sent_bytes > (select avg(sent_bytes) from it)
 select * from it where route_id not in (select id from ignored_routes)
 
--- Set operations (DISTINCT default, or ALL)
+-- Set operations (DISTINCT default — deduplicating UNION, INTERSECT, and EXCEPT — or ALL)
 select a from t1 union select a from t2
 select a from t1 union all select a from t2
 select a from t1 intersect select a from t2
@@ -289,9 +289,9 @@ When `--max-memory` is at least `128 KiB`, worker parallelism scales to fit the 
 - **`GROUP BY` and ungrouped `DISTINCT`/`PERCENTILE_DISC`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration (`ungrouped_spill.rs` for ungrouped `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC`)
 - **`DISTINCT`** — hash-partitioned spill restoring exact first-occurrence order
 - **`HashJoin` (`INNER`/`LEFT`/`RIGHT`, with or without `LIMIT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
-- **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order and multiset counts
+- **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order, `EXCEPT`/`INTERSECT` deduplication, and `ALL` multiset counts
 
-Budgets below `128 KiB` or unspillable operators (grouped `percentile_disc`, `approx_count_distinct`, `approx_percentile`, `GROUP AS`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
+Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and unspillable operators (grouped `percentile_disc`, `approx_count_distinct`, `approx_percentile`, `GROUP AS`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
 
 ## Other Commands
 
@@ -317,12 +317,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **345 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison, `%` modulo, and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` / `RIGHT JOIN` shadowing & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **346 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison, `%` modulo, and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` / `RIGHT JOIN` shadowing & 3-table chained joins, set operations (`EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
-The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table, `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join (including bare-column `RIGHT JOIN`), CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
+The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table (including `ORDER BY` expressions, 1-based ordinals, `FROM it [AS] t` aliases, and `SELECT VALUE ... ORDER BY`), `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join (including bare-column `RIGHT JOIN`), CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (345 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (346 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

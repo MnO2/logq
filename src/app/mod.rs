@@ -61,6 +61,22 @@ pub enum AppError {
     Registry(#[from] functions::RegistryError),
 }
 
+impl AppError {
+    /// Returns true when the error is a downstream pipe closing (`EPIPE` / `BrokenPipe`), which
+    /// CLI binaries exit silently on instead of printing noise to stderr (e.g. `logq ... | head`).
+    pub fn is_broken_pipe(&self) -> bool {
+        match self {
+            AppError::WriteIo(err) => err.kind() == std::io::ErrorKind::BrokenPipe,
+            AppError::WriteCsv(err) => matches!(
+                err.kind(),
+                csv::ErrorKind::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe
+            ),
+            AppError::WriteJson(err) => err.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe),
+            _ => false,
+        }
+    }
+}
+
 impl PartialEq for AppError {
     fn eq(&self, other: &Self) -> bool {
         matches!(
@@ -904,16 +920,22 @@ fn write_csv_stream<W: Write>(
         rows => {
             let mut rows = rows.into_rows();
             let mut writer = Writer::from_writer(writer);
+            let mut header_columns: Option<Vec<String>> = None;
             let mut wrote_header = false;
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
                 if include_header && !wrote_header {
-                    let keys: Vec<&str> = record.to_variables().keys().map(String::as_str).collect();
+                    let keys: Vec<String> = record.to_variables().keys().cloned().collect();
                     if !keys.is_empty() {
-                        writer.write_record(keys)?;
+                        writer.write_record(&keys)?;
+                        header_columns = Some(keys);
                     }
                     wrote_header = true;
                 }
-                writer.write_record(record.to_csv_record())?;
+                if let Some(cols) = header_columns.as_deref() {
+                    writer.write_record(record.to_csv_record_for_columns(cols))?;
+                } else {
+                    writer.write_record(record.to_csv_record())?;
+                }
             }
             if include_header && !wrote_header {
                 if let Some(cols) = static_columns {

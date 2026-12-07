@@ -98,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 345 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 346 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -465,7 +465,9 @@ found so far (the frontier).
 * `SetOp.unionAll_chunks`, `SetOp.intersect_batch_chunks`, `SetOp.except_batch_chunks`:
   chunked batch execution of `UNION ALL`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` matches
   row-by-row semantics; `intersect_all_count` (`min`), `intersect_distinct_count` (0 or 1),
-  `except_all_count` (`left - right`), and `except_distinct_spec` pin exact multiset counts.
+  `except_all_count` (`left - right`), `except_distinct_count` (0 or 1), and
+  `except_distinct_spec` (`dedupNamed` of left rows absent from right) pin exact set and
+  multiset counts.
   `SetOp.partitionedIntersect_eq_intersect` and `SetOp.partitionedExcept_eq_except` prove that
   external hash-partitioned `INTERSECT [ALL]` and `EXCEPT [ALL]` spill (`RightRowIndex::Spilled`
   in `src/execution/batch_setop.rs`) followed by sequence-order k-way merge reproduce exact
@@ -494,7 +496,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 345 headline theorems depends on anything other than Lean's three standard
+build if any of the 346 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -511,7 +513,7 @@ info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- semi/anti
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- scalar subqueries
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- COUNT(DISTINCT) rewrite & parallel partitioned distinct merge
 info: Logq/Audit.lean:  1 theorems checked: standard axioms only    -- PERCENTILE_DISC selection rank
-info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- set ops, hash-spill INTERSECT/EXCEPT, UNION ALL LIMIT pushdown & outer ORDER BY/precedence
+info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- set ops, EXCEPT deduplication, hash-spill INTERSECT/EXCEPT, UNION ALL LIMIT pushdown & outer ORDER BY/precedence
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- partitioned parallel merging, fused top-N & hash-spill GROUP BY
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- interpreter (LIMIT/OFFSET), ORDER BY input keys, HAVING rewrite & nested JSON pruning
@@ -561,9 +563,11 @@ the wrong type.
 
 **Queries** cover single-table, multi-table, and `SELECT *` SQL:
 * Single-table queries: scans (projection, WHERE, DISTINCT, ORDER BY with optional `ASC` on
-  output columns and on input columns, selected under another name or not at all, LIMIT, OFFSET) and aggregations (global or grouped by one or two keys including no-aggregate `GROUP BY`,
+  output columns, input columns, arithmetic expressions with alias shadowing, and 1-based
+  ordinals, `FROM it [AS] t` mixed qualified/bare references, `SELECT VALUE ... ORDER BY <input>`,
+  LIMIT, OFFSET) and aggregations (global or grouped by one or two keys including no-aggregate `GROUP BY`,
   all 11 aggregates, WHERE, `HAVING` with visible & hidden aggregates and pure group-key pushdown,
-  ORDER BY, LIMIT, OFFSET).
+  ORDER BY including 1-based ordinals, LIMIT, OFFSET).
 * Multi-table queries (`logq_agrees_with_the_lean_model_on_joins_and_set_operations`, evaluated
   by `Logq.MultiQuery`): 2-table and 3-table chained `INNER`, `LEFT`, and `RIGHT` equi-joins
   (colliding field names across `a`, `b`, `c`, including bare-column `RIGHT JOIN` shadowing,

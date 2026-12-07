@@ -11,7 +11,8 @@
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
 use crate::execution::batch_scan::BatchScanOperator;
-use crate::execution::csv_batch_scan::{CsvBatchScanOperator, read_csv_header};
+use crate::execution::csv_batch_scan::{CsvBatchScanOperator, read_csv_header_with_lines};
+use crate::execution::datasource::{InputOrigin, ReaderError};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -109,6 +110,7 @@ impl ChunkFormat {
 
     pub(crate) fn open_chunk(&self, chunk: StreamChunk, cancelled: Arc<AtomicBool>) -> Box<dyn BatchStream> {
         let csv_headers = chunk.csv_headers;
+        let origin = Some(InputOrigin::known(chunk.source_label, chunk.start_line));
         let reader = ChunkReader {
             cursor: io::Cursor::new(chunk.data),
             _reservation: chunk.reservation,
@@ -121,30 +123,37 @@ impl ChunkFormat {
                 outer_alias_observer,
             } => Box::new(
                 JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
-                    .with_outer_alias_observer(outer_alias_observer.clone()),
+                    .with_outer_alias_observer(outer_alias_observer.clone())
+                    .with_origin(origin),
             ),
             ChunkFormat::Delimited { delimiter, projection } => {
                 let headers = csv_headers.expect("delimited chunk carries parsed header row");
-                Box::new(CsvBatchScanOperator::new_projected_with_headers(
-                    Box::new(reader),
-                    *delimiter,
-                    headers,
-                    projection.clone(),
-                ))
+                Box::new(
+                    CsvBatchScanOperator::new_projected_with_headers(
+                        Box::new(reader),
+                        *delimiter,
+                        headers,
+                        projection.clone(),
+                    )
+                    .with_origin(origin),
+                )
             }
-            ChunkFormat::Regex { scan } => Box::new(scan.open(Box::new(reader))),
+            ChunkFormat::Regex { scan } => Box::new(scan.open(Box::new(reader)).with_origin(origin)),
             ChunkFormat::Fixed {
                 schema,
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
-            } => Box::new(BatchScanOperator::new(
-                Box::new(reader),
-                schema.clone(),
-                projected_fields.clone(),
-                filter_fields.clone(),
-                pushed_predicate.clone(),
-            )),
+            } => Box::new(
+                BatchScanOperator::new(
+                    Box::new(reader),
+                    schema.clone(),
+                    projected_fields.clone(),
+                    filter_fields.clone(),
+                    pushed_predicate.clone(),
+                )
+                .with_origin(origin),
+            ),
         }
     }
 }
@@ -167,6 +176,15 @@ pub(crate) enum ChunkInput {
     Stdin,
 }
 
+impl ChunkInput {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            ChunkInput::Path(path) => path.display().to_string(),
+            ChunkInput::Stdin => "stdin".to_string(),
+        }
+    }
+}
+
 impl ChunkedStreamSource {
     pub(crate) fn schema(&self) -> BatchSchema {
         self.format.schema()
@@ -182,6 +200,8 @@ pub(crate) struct StreamChunk {
     /// `StreamError::Reader(msg)`.
     pub(crate) terminal_read_error: Option<String>,
     pub(crate) csv_headers: Option<Arc<Vec<String>>>,
+    pub(crate) source_label: String,
+    pub(crate) start_line: usize,
 }
 
 /// Shared worker receiver handle returned by [`spawn_chunked_feeder`].
@@ -546,19 +566,28 @@ pub(crate) fn spawn_chunked_feeder(
                         return;
                     }
                 };
+                let source_label = source.input.label();
                 let mut reader = BufReader::with_capacity(64 * 1024, raw);
+                let mut current_line = 1usize;
 
                 let (csv_delim, csv_headers) = match &source.format {
-                    ChunkFormat::Delimited { delimiter, .. } => match read_csv_header(&mut reader, *delimiter) {
-                        Ok(Some(headers)) => (Some(*delimiter), Some(Arc::new(headers))),
-                        Ok(None) => return, // empty or BOM-only file -> 0 chunks
-                        Err(err) => {
-                            if tx.send((0, Err(StreamError::from(err)))).is_ok() {
-                                guard.produced = 1;
+                    ChunkFormat::Delimited { delimiter, .. } => {
+                        match read_csv_header_with_lines(&mut reader, *delimiter) {
+                            Ok(Some((headers, header_newlines))) => {
+                                current_line += header_newlines;
+                                (Some(*delimiter), Some(Arc::new(headers)))
                             }
-                            return;
+                            Ok(None) => return, // empty or BOM-only file -> 0 chunks
+                            Err(err) => {
+                                let line = (!matches!(err, ReaderError::Io(_))).then_some(1);
+                                let err = err.with_context(Some(&source_label), line);
+                                if tx.send((0, Err(StreamError::from(err)))).is_ok() {
+                                    guard.produced = 1;
+                                }
+                                return;
+                            }
                         }
-                    },
+                    }
                     _ => (None, None),
                 };
 
@@ -574,12 +603,17 @@ pub(crate) fn spawn_chunked_feeder(
                     match next {
                         Ok(Some((data, reservation, terminal_read_error))) => {
                             let id = guard.produced;
+                            let start_line = current_line;
+                            current_line += memchr::memchr_iter(b'\n', &data).count();
                             let had_error = terminal_read_error.is_some();
+                            let terminal_read_error = terminal_read_error.map(|msg| format!("{source_label}: {msg}"));
                             let chunk = StreamChunk {
                                 data,
                                 reservation,
                                 terminal_read_error,
                                 csv_headers: csv_headers.clone(),
+                                source_label: source_label.clone(),
+                                start_line,
                             };
                             if tx.send((id, Ok(chunk))).is_err() {
                                 break;
@@ -623,7 +657,7 @@ pub(crate) fn spawn_chunked_feeder(
 mod tests {
     use super::*;
     use crate::execution::batch::BatchToRowAdapter;
-    use crate::execution::csv_batch_scan::CsvRowReader;
+    use crate::execution::csv_batch_scan::{CsvRowReader, read_csv_header};
 
     struct TrickleReader<'a> {
         data: &'a [u8],

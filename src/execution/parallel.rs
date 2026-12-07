@@ -109,6 +109,7 @@ impl ParallelCountStream {
         let cancelled = Arc::new(AtomicBool::new(false));
         let count_range = |worker: usize| -> StreamResult<PartialAggregateState> {
             let reader = FileRangeReader::new(input.clone(), point(worker)..point(worker + 1), cancelled.clone());
+            let origin = reader.origin();
             let count = BatchScanOperator::new(
                 Box::new(reader),
                 schema.clone(),
@@ -116,6 +117,7 @@ impl ParallelCountStream {
                 filter_fields.clone(),
                 predicate.clone(),
             )
+            .with_origin(origin)
             .consume_count()?;
             PartialAggregateState::count_star(count, output_name.clone(), memory.clone())
         };

@@ -657,12 +657,70 @@ impl SquidLogField {
 
 pub type ReaderResult<T> = result::Result<T, ReaderError>;
 
+/// Source identity and starting-line origin for a scanner, consulted only when formatting an
+/// input error so happy-path scanning pays zero extra overhead.
+#[derive(Clone)]
+pub(crate) enum InputOrigin {
+    /// Single file, shard, stdin, or framed chunk with a known 1-based starting line.
+    Known { source: String, start_line: usize },
+    /// Byte range of a regular file whose 1-based starting line is computed lazily on error.
+    FileRange {
+        source: String,
+        input: Arc<super::pipeline::source::FileInput>,
+        start_byte: Arc<std::sync::atomic::AtomicU64>,
+    },
+}
+
+impl InputOrigin {
+    pub(crate) fn known(source: impl Into<String>, start_line: usize) -> Self {
+        Self::Known {
+            source: source.into(),
+            start_line,
+        }
+    }
+
+    pub(crate) fn source_name(&self) -> &str {
+        match self {
+            InputOrigin::Known { source, .. } | InputOrigin::FileRange { source, .. } => source,
+        }
+    }
+
+    fn resolve_start_line(&self) -> usize {
+        match self {
+            InputOrigin::Known { start_line, .. } => *start_line,
+            InputOrigin::FileRange { input, start_byte, .. } => {
+                let offset = start_byte.load(std::sync::atomic::Ordering::Acquire);
+                input.count_newlines_before(offset) + 1
+            }
+        }
+    }
+
+    /// Format a reader error with `<source>:<line>: <detail>` (for per-line parse/UTF-8 errors)
+    /// or `<source>: <detail>` (for stream/decompression I/O errors), avoiding double-prefixing.
+    pub(crate) fn format_error(&self, local_line_offset: Option<usize>, detail: &str) -> String {
+        let source = self.source_name();
+        if detail.starts_with(source) && detail[source.len()..].starts_with(':') {
+            return detail.to_string();
+        }
+        match local_line_offset {
+            Some(offset) => format!("{source}:{}: {detail}", self.resolve_start_line() + offset),
+            None => format!("{source}: {detail}"),
+        }
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum ReaderError {
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("{0}: {1}")]
     IoPath(PathBuf, io::Error),
+    #[error("{}", Self::format_context(.origin, *.line, .detail))]
+    WithContext {
+        origin: String,
+        line: Option<usize>,
+        detail: String,
+    },
     #[error("{0}")]
     ParseDateTime(#[from] chrono::format::ParseError),
     #[error("{0}")]
@@ -686,11 +744,37 @@ pub enum ReaderError {
 }
 
 impl ReaderError {
+    fn format_context(source: &str, line: Option<usize>, detail: &str) -> String {
+        if detail.starts_with(source) && detail[source.len()..].starts_with(':') {
+            return detail.to_string();
+        }
+        match line {
+            Some(line) => format!("{source}:{line}: {detail}"),
+            None => format!("{source}: {detail}"),
+        }
+    }
+
+    pub(crate) fn with_context(self, source: Option<&str>, line: Option<usize>) -> Self {
+        let Some(source) = source else {
+            return self;
+        };
+        if matches!(self, ReaderError::WithContext { .. } | ReaderError::IoPath(..)) {
+            return self;
+        }
+        let detail = self.detail();
+        ReaderError::WithContext {
+            origin: source.to_string(),
+            line,
+            detail,
+        }
+    }
+
     /// Canonical user-facing error detail shared across row, batch, and parallel scanners so
     /// every pipeline reports informative context while preserving exact cross-pipeline parity.
     pub(crate) fn detail(&self) -> String {
         match self {
             ReaderError::IoPath(path, err) => format!("{}: {err}", path.display()),
+            ReaderError::WithContext { origin, line, detail } => Self::format_context(origin, *line, detail),
             ReaderError::Io(err) => err.to_string(),
             ReaderError::ParseDateTime(_) => "invalid timestamp field".to_string(),
             ReaderError::ParseIntegral(_) => "invalid integer field".to_string(),
@@ -718,6 +802,7 @@ pub struct ReaderBuilder {
     file_format: String,
     required_fields: Option<Arc<JsonProjection>>,
     outer_alias_observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
+    source_label: Option<String>,
 }
 
 pub trait RecordRead {
@@ -809,7 +894,7 @@ pub(crate) fn open_reader_auto_decompress<R: Read + 'static>(mut rdr: R) -> Read
 
 /// Open standard input with transparent gzip and zstd magic-byte auto-decompression.
 pub(crate) fn open_stdin() -> ReaderResult<Box<dyn Read>> {
-    open_reader_auto_decompress(io::stdin())
+    open_reader_auto_decompress(io::stdin()).map_err(|err| err.with_context(Some("stdin"), None))
 }
 
 pub(crate) struct MultiFileReader {
@@ -842,7 +927,13 @@ impl ReaderBuilder {
             file_format,
             required_fields: None,
             outer_alias_observer: None,
+            source_label: None,
         }
+    }
+
+    pub(crate) fn with_source_label(mut self, label: impl Into<String>) -> Self {
+        self.source_label = Some(label.into());
+        self
     }
 
     pub(crate) fn with_outer_alias_observer(
@@ -867,7 +958,13 @@ impl ReaderBuilder {
     }
 
     pub(crate) fn with_path<P: AsRef<Path>>(&self, path: P) -> ReaderResult<Reader<Box<dyn Read>>> {
-        Reader::new(self, open_path(path.as_ref())?, self.file_format.clone())
+        let path = path.as_ref();
+        Reader::new_with_source(
+            self,
+            open_path(path)?,
+            self.file_format.clone(),
+            Some(path.display().to_string()),
+        )
     }
 
     pub(crate) fn with_paths(&self, paths: &[PathBuf]) -> MultiFileReader {
@@ -879,7 +976,7 @@ impl ReaderBuilder {
     }
 
     pub fn with_reader<R: io::Read>(&self, rdr: R) -> ReaderResult<Reader<R>> {
-        Reader::new(self, rdr, self.file_format.clone())
+        Reader::new_with_source(self, rdr, self.file_format.clone(), self.source_label.clone())
     }
 }
 
@@ -973,10 +1070,21 @@ pub struct Reader<R> {
     json: super::json_reader::RecordDecoder,
     csv: Option<super::csv_batch_scan::CsvRowReader>,
     outer_alias_observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
+    source_label: Option<String>,
+    line_number: usize,
 }
 
 impl<R: io::Read> Reader<R> {
     pub fn new(builder: &ReaderBuilder, rdr: R, file_format: String) -> ReaderResult<Reader<R>> {
+        Self::new_with_source(builder, rdr, file_format, builder.source_label.clone())
+    }
+
+    fn new_with_source(
+        builder: &ReaderBuilder,
+        rdr: R,
+        file_format: String,
+        source_label: Option<String>,
+    ) -> ReaderResult<Reader<R>> {
         let format = LogFormat::from_str(&file_format);
         let (field_names, datatypes, field_count, required_field_mask) = if !matches!(
             format,
@@ -1015,20 +1123,37 @@ impl<R: io::Read> Reader<R> {
             json: super::json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
             csv,
             outer_alias_observer: builder.outer_alias_observer.clone(),
+            source_label,
+            line_number: 0,
         })
+    }
+
+    fn wrap_line_err(&self, err: ReaderError) -> ReaderError {
+        err.with_context(self.source_label.as_deref(), Some(self.line_number))
+    }
+
+    fn wrap_read_err(&self, err: io::Error) -> ReaderError {
+        let line = (err.kind() == io::ErrorKind::InvalidData).then_some(self.line_number + 1);
+        ReaderError::Io(err).with_context(self.source_label.as_deref(), line)
     }
 }
 
 impl<R: io::Read> RecordRead for Reader<R> {
     fn read_record(&mut self) -> ReaderResult<Option<Record>> {
         if let Some(csv) = self.csv.as_mut() {
-            return csv.read_record(&mut self.rdr);
+            return csv.read_record_with_source(&mut self.rdr, self.source_label.as_deref());
         }
         if matches!(self.format, LogFormat::Regex) {
             self.buf.clear();
-            let more_data = self.rdr.read_line(&mut self.buf)?;
+            let more_data = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
             return if more_data > 0 {
-                let variables = self.regex_format.as_ref().unwrap().parse_line(&self.buf)?;
+                self.line_number += 1;
+                let variables = self
+                    .regex_format
+                    .as_ref()
+                    .unwrap()
+                    .parse_line(&self.buf)
+                    .map_err(|e| self.wrap_line_err(e.into()))?;
                 Ok(Some(Record::new_with_variables(variables)))
             } else {
                 Ok(None)
@@ -1036,9 +1161,10 @@ impl<R: io::Read> RecordRead for Reader<R> {
         }
         if matches!(self.format, LogFormat::Jsonl) {
             self.buf.clear();
-            let more_data = self.rdr.read_line(&mut self.buf)?;
+            let more_data = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
             return if more_data > 0 {
-                let variables = self.json.decode(&self.buf)?;
+                self.line_number += 1;
+                let variables = self.json.decode(&self.buf).map_err(|e| self.wrap_line_err(e.into()))?;
                 let record = Record::new_with_variables(variables);
                 if let Some(ref observer) = self.outer_alias_observer {
                     observer.observe_record(&record);
@@ -1053,10 +1179,11 @@ impl<R: io::Read> RecordRead for Reader<R> {
         // batch tokenizer and string quote-stripping rules.
         loop {
             self.buf.clear();
-            let more_data = self.rdr.read_line(&mut self.buf)?;
+            let more_data = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
             if more_data == 0 {
                 return Ok(None);
             }
+            self.line_number += 1;
             let trimmed = self.buf.trim_end();
             if trimmed.is_empty() {
                 continue;
@@ -1087,7 +1214,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
                 let s = &trimmed[start..end];
                 match &datatypes[i] {
                     DataType::DateTime => {
-                        let dt = parse_utc_timestamp(s)?;
+                        let dt = parse_utc_timestamp(s).map_err(|e| self.wrap_line_err(e.into()))?;
                         record_vars.insert(field_names[i].clone(), Value::DateTime(dt));
                     }
                     DataType::String => {
@@ -1097,13 +1224,13 @@ impl<R: io::Read> RecordRead for Reader<R> {
                         record_vars.insert(field_names[i].clone(), Value::String(unquoted.into()));
                     }
                     DataType::Integral => {
-                        let i_val = s.parse::<i64>()?;
+                        let i_val = s.parse::<i64>().map_err(|e| self.wrap_line_err(e.into()))?;
                         record_vars.insert(field_names[i].clone(), Value::Int(i_val));
                     }
                     DataType::Float => {
-                        let f = s.parse::<f64>()?;
+                        let f = s.parse::<f64>().map_err(|e| self.wrap_line_err(e.into()))?;
                         if !f.is_finite() {
-                            return Err(ReaderError::NumericOutOfRange);
+                            return Err(self.wrap_line_err(ReaderError::NumericOutOfRange));
                         }
                         record_vars.insert(field_names[i].clone(), Value::Float(OrderedFloat::from(f)));
                     }
@@ -1111,13 +1238,13 @@ impl<R: io::Read> RecordRead for Reader<R> {
                         if s == "-" {
                             record_vars.insert(field_names[i].clone(), Value::Null);
                         } else {
-                            let host = common::types::parse_host(s)?;
+                            let host = common::types::parse_host(s).map_err(|e| self.wrap_line_err(e.into()))?;
                             record_vars.insert(field_names[i].clone(), Value::Host(Box::new(host)));
                         }
                     }
                     DataType::HttpRequest => {
                         let s = s.trim_matches('"');
-                        let request = common::types::parse_http_request(s)?;
+                        let request = common::types::parse_http_request(s).map_err(|e| self.wrap_line_err(e.into()))?;
                         record_vars.insert(field_names[i].clone(), Value::HttpRequest(Box::new(request)));
                     }
                 }

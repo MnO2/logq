@@ -6,7 +6,7 @@ use crate::common::types::Variables;
 use crate::execution::batch::*;
 use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order;
 use crate::execution::batch_tokenizer::tokenize_line_into;
-use crate::execution::datasource::DataType;
+use crate::execution::datasource::{DataType, InputOrigin};
 use crate::execution::field_parser::{parse_field_column, parse_field_column_selected};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::types::{Formula, StreamError, StreamResult};
@@ -92,6 +92,11 @@ pub(crate) struct BatchScanOperator {
     /// The line after the arena's lines failed to read (an I/O error or invalid UTF-8). The
     /// row reader returns the rows before it first, so its Reader Error follows theirs.
     read_failed: Option<String>,
+    origin: Option<InputOrigin>,
+    /// Physical lines read from `reader` so far (0-based), including blank lines.
+    lines_read: usize,
+    /// Physical 0-based line offset within `reader` for each nonblank line stored in `arena`.
+    line_numbers: Vec<usize>,
 }
 
 fn bad_field_detail(datatype: &DataType) -> &'static str {
@@ -144,7 +149,26 @@ impl BatchScanOperator {
             scan_aggregation: None,
             failed: DeferredError::default(),
             read_failed: None,
+            origin: None,
+            lines_read: 0,
+            line_numbers: Vec::with_capacity(BATCH_SIZE),
         }
+    }
+
+    pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    fn format_detail(&self, local_line: Option<usize>, detail: &str) -> String {
+        match &self.origin {
+            Some(origin) => origin.format_error(local_line, detail),
+            None => detail.to_string(),
+        }
+    }
+
+    fn format_error(&self, local_line: Option<usize>, detail: &str) -> StreamError {
+        StreamError::Reader(self.format_detail(local_line, detail))
     }
 
     pub fn with_scan_aggregation(mut self, agg: ScanAggregation, output_schema: BatchSchema) -> Self {
@@ -157,6 +181,7 @@ impl BatchScanOperator {
     /// after the complete lines before it and sets `read_failed`.
     fn read_lines(&mut self) {
         self.arena.clear();
+        self.line_numbers.clear();
         while self.arena.len() < BATCH_SIZE {
             self.buf.clear();
             match self.reader.read_line(&mut self.buf) {
@@ -165,14 +190,18 @@ impl BatchScanOperator {
                     break;
                 }
                 Ok(_) => {
+                    let line_offset = self.lines_read;
+                    self.lines_read += 1;
                     let trimmed = self.buf.trim_end().as_bytes();
                     if !trimmed.is_empty() {
                         self.arena.push_line(trimmed);
+                        self.line_numbers.push(line_offset);
                     }
                 }
                 Err(err) => {
                     self.done = true;
-                    self.read_failed = Some(err.to_string());
+                    let line = (err.kind() == std::io::ErrorKind::InvalidData).then_some(self.lines_read);
+                    self.read_failed = Some(self.format_detail(line, &err.to_string()));
                     break;
                 }
             }
@@ -196,19 +225,25 @@ impl BatchScanOperator {
     /// Complete lines are inspected in the reader's buffer; only lines split
     /// across buffers need temporary storage.
     fn count_unfiltered_rows(&mut self) -> StreamResult<i128> {
-        fn nonblank(line: &[u8]) -> StreamResult<bool> {
-            let text = std::str::from_utf8(line)
-                .map_err(|_| StreamError::Reader("stream did not contain valid UTF-8".to_string()))?;
+        let nonblank = |origin: Option<&InputOrigin>, line_offset: usize, line: &[u8]| -> StreamResult<bool> {
+            let text = std::str::from_utf8(line).map_err(|_| {
+                let detail = "stream did not contain valid UTF-8";
+                match origin {
+                    Some(origin) => StreamError::Reader(origin.format_error(Some(line_offset), detail)),
+                    None => StreamError::Reader(detail.to_string()),
+                }
+            })?;
             Ok(!text.trim_end().is_empty())
-        }
+        };
 
         let mut count: i128 = 0;
         let mut partial = Vec::new();
+        let mut line_offset = self.lines_read;
         loop {
-            let input = self
-                .reader
-                .fill_buf()
-                .map_err(|err| StreamError::Reader(err.to_string()))?;
+            let input = match self.reader.fill_buf() {
+                Ok(input) => input,
+                Err(err) => return Err(self.format_error(None, &err.to_string())),
+            };
             if input.is_empty() {
                 break;
             }
@@ -217,22 +252,25 @@ impl BatchScanOperator {
             for end in memchr::memchr_iter(b'\n', input) {
                 let line = &input[start..end];
                 let present = if partial.is_empty() {
-                    nonblank(line)?
+                    nonblank(self.origin.as_ref(), line_offset, line)?
                 } else {
                     partial.extend_from_slice(line);
-                    let present = nonblank(&partial)?;
+                    let present = nonblank(self.origin.as_ref(), line_offset, &partial)?;
                     partial.clear();
                     present
                 };
                 count += i128::from(present);
+                line_offset += 1;
                 start = end + 1;
             }
             partial.extend_from_slice(&input[start..]);
             self.reader.consume(consumed);
         }
         if !partial.is_empty() {
-            count += i128::from(nonblank(&partial)?);
+            count += i128::from(nonblank(self.origin.as_ref(), line_offset, &partial)?);
+            line_offset += 1;
         }
+        self.lines_read = line_offset;
         Ok(count)
     }
 
@@ -292,8 +330,8 @@ impl BatchScanOperator {
                 count += evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry)
                     .map_err(|failure| failure.error)?
                     .count_ones() as i128;
-                if let Some((_, reason)) = parse_failed {
-                    return Err(StreamError::Reader(reason.to_string()));
+                if let Some((bad, reason)) = parse_failed {
+                    return Err(self.format_error(Some(self.line_numbers[bad]), reason));
                 }
             }
             // Every row before the line that failed to read was evaluated without error.
@@ -431,7 +469,9 @@ impl BatchStream for BatchScanOperator {
                 // A failing row ends the scan: the rows before it that pass come first. A
                 // WHERE error is on a row before the unparseable or unreadable line, so it
                 // wins; when no row passes, that line's error is raised now, not skipped.
-                let line_error = parse_failed.map(|(_, reason)| reason.to_string()).or(read_failed);
+                let line_error = parse_failed
+                    .map(|(bad, reason)| self.format_detail(Some(self.line_numbers[bad]), reason))
+                    .or(read_failed);
                 let (bitmap, failed) =
                     match evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry) {
                         Ok(bitmap) => (bitmap, line_error.map(StreamError::Reader)),
@@ -501,7 +541,7 @@ impl BatchStream for BatchScanOperator {
                             active.unset(row);
                         }
                         selection = SelectionVector::Bitmap(active);
-                        Some(StreamError::Reader(reason.to_string()))
+                        Some(self.format_error(Some(self.line_numbers[bad]), reason))
                     }
                     None => failed,
                 };
@@ -546,7 +586,10 @@ impl BatchStream for BatchScanOperator {
                     selection: SelectionVector::All,
                     len,
                 };
-                return if let Some(reason) = parse_failed.map(|(_, r)| r.to_string()).or(read_failed) {
+                return if let Some(reason) = parse_failed
+                    .map(|(bad, r)| self.format_detail(Some(self.line_numbers[bad]), r))
+                    .or(read_failed)
+                {
                     self.failed.defer(batch, StreamError::Reader(reason))
                 } else {
                     Ok(Some(batch))

@@ -155,6 +155,31 @@ fn big(lines: &[Vec<u8>]) -> Big {
     }
 }
 
+/// Normalize the source filename in a `Reader Error` first line so single-file (`plain`, `gzip`)
+/// errors are compared with exact line numbers against `stdin`, while multi-file `shards`
+/// (whose line numbers are shard-local) compare the error detail.
+fn normalize_error_line(stderr: &[u8], strip_line: bool) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().next()?.to_string();
+    const PREFIX: &str = "error: Reader Error: ";
+    let Some(rest) = line.strip_prefix(PREFIX) else {
+        return Some(line);
+    };
+    // Format is `<source>:<line>: <detail>` or `<source>: <detail>`.
+    let Some((prefix_part, detail)) = rest.rsplit_once(": ") else {
+        return Some(line);
+    };
+    if strip_line {
+        return Some(format!("{PREFIX}{detail}"));
+    }
+    if let Some((_, line_num)) = prefix_part.rsplit_once(':') {
+        if !line_num.is_empty() && line_num.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("{PREFIX}stdin:{line_num}: {detail}"));
+        }
+    }
+    Some(format!("{PREFIX}stdin: {detail}"))
+}
+
 /// Stdout, exit status and the error line must all equal the reference.
 fn assert_same_output(actual: &Output, reference: &Output, context: &str) {
     assert_eq!(
@@ -180,10 +205,13 @@ fn assert_same_output(actual: &Output, reference: &Output, context: &str) {
             String::from_utf8_lossy(&reference.stdout[from..(position + 160).min(reference.stdout.len())]),
         );
     }
+    let is_shards = context.contains("(shards,");
     assert_eq!(
-        String::from_utf8_lossy(&actual.stderr).lines().next(),
-        String::from_utf8_lossy(&reference.stderr).lines().next(),
-        "{context}: error differs"
+        normalize_error_line(&actual.stderr, is_shards),
+        normalize_error_line(&reference.stderr, is_shards),
+        "{context}: error differs\nactual: {}\nreference: {}",
+        String::from_utf8_lossy(&actual.stderr),
+        String::from_utf8_lossy(&reference.stderr)
     );
 }
 
@@ -575,10 +603,13 @@ fn assert_same_failure(actual: &Output, reference: &Output, context: &str) {
         reference.stdout.starts_with(&actual.stdout),
         "{context}: printed rows the reference does not print"
     );
+    let is_shards = context.contains("(shards,");
     assert_eq!(
-        String::from_utf8_lossy(&actual.stderr).lines().next(),
-        String::from_utf8_lossy(&reference.stderr).lines().next(),
-        "{context}: error differs"
+        normalize_error_line(&actual.stderr, is_shards),
+        normalize_error_line(&reference.stderr, is_shards),
+        "{context}: error differs\nactual: {}\nreference: {}",
+        String::from_utf8_lossy(&actual.stderr),
+        String::from_utf8_lossy(&reference.stderr)
     );
 }
 

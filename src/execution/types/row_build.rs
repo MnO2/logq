@@ -495,6 +495,7 @@ impl Node {
                 DataSource::Stdin(file_format, _table_name) => {
                     let stdin_reader = crate::execution::datasource::open_stdin()?;
                     let reader = projected_reader(file_format, bindings, required_roots, scoped, observer)
+                        .with_source_label("stdin")
                         .with_reader(stdin_reader)?;
                     let stream = LogFileStream::new(Box::new(reader));
                     if bindings.is_empty() {
@@ -617,6 +618,7 @@ impl Node {
                     column_names,
                     orderings,
                     &memory,
+                    threads,
                 )?)
             }
             Node::Distinct(source) => {

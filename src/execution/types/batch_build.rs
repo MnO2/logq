@@ -123,11 +123,22 @@ impl Node {
                 DataSource::Files(..) => unreachable!("a single source"),
             }
         };
+        let origin_for = |data_source: &DataSource| -> Option<crate::execution::datasource::InputOrigin> {
+            match data_source {
+                DataSource::Stdin(..) => Some(crate::execution::datasource::InputOrigin::known("stdin", 1)),
+                DataSource::File(path, ..) => Some(crate::execution::datasource::InputOrigin::known(
+                    path.display().to_string(),
+                    1,
+                )),
+                DataSource::Files(..) => None,
+            }
+        };
         match data_source {
             DataSource::Stdin(file_format, _) if !crate::execution::datasource::stdin_reads_in_batches(file_format) => {
                 None
             }
             DataSource::File(_, file_format, _) | DataSource::Stdin(file_format, _) => {
+                let origin = origin_for(data_source);
                 if file_format == "jsonl" {
                     let fields = effective_json?.clone();
                     let observer = outer_alias_observer.cloned();
@@ -138,7 +149,8 @@ impl Node {
                                     Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)),
                                     fields,
                                 )
-                                .with_outer_alias_observer(observer);
+                                .with_outer_alias_observer(observer)
+                                .with_origin(origin);
                                 wrap_scope(Box::new(scan))
                             })
                             .map_err(CreateStreamError::from),
@@ -153,7 +165,8 @@ impl Node {
                                     Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)),
                                     delim,
                                     fields,
-                                );
+                                )
+                                .with_origin(origin);
                                 wrap_scope(Box::new(scan))
                             })
                             .map_err(CreateStreamError::from),
@@ -168,7 +181,7 @@ impl Node {
                         open(data_source)
                             .map(|reader| {
                                 let reader = std::io::BufReader::with_capacity(64 * 1024, reader);
-                                wrap_scope(Box::new(scan.open(Box::new(reader))))
+                                wrap_scope(Box::new(scan.open(Box::new(reader)).with_origin(origin)))
                             })
                             .map_err(CreateStreamError::from),
                     );
@@ -190,7 +203,7 @@ impl Node {
                 match open(data_source) {
                     Ok(file) => {
                         let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
-                        let scan = BatchScanOperator::new(reader, schema, fields, vec![], None);
+                        let scan = BatchScanOperator::new(reader, schema, fields, vec![], None).with_origin(origin);
                         Some(Ok(wrap_scope(Box::new(scan))))
                     }
                     Err(err) => Some(Err(CreateStreamError::from(err))),
@@ -233,7 +246,14 @@ impl Node {
                         None => {
                             let reader = crate::execution::datasource::open_path(&path)
                                 .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
-                            Box::new(scan.open(Box::new(std::io::BufReader::with_capacity(64 * 1024, reader))))
+                            let origin = Some(crate::execution::datasource::InputOrigin::known(
+                                path.display().to_string(),
+                                1,
+                            ));
+                            Box::new(
+                                scan.open(Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)))
+                                    .with_origin(origin),
+                            )
                         }
                     };
                     Ok(Some(shard))
@@ -362,7 +382,12 @@ impl Node {
                                     .map(|file| {
                                         let reader: Box<dyn std::io::BufRead> =
                                             Box::new(std::io::BufReader::with_capacity(64 * 1024, file));
-                                        let stream: Box<dyn BatchStream> = Box::new(scan.open(reader));
+                                        let origin = Some(crate::execution::datasource::InputOrigin::known(
+                                            path.display().to_string(),
+                                            1,
+                                        ));
+                                        let stream: Box<dyn BatchStream> =
+                                            Box::new(scan.open(reader).with_origin(origin));
                                         if covers_all {
                                             stream
                                         } else {
@@ -402,7 +427,10 @@ impl Node {
                                     all_fields,
                                     filter_fields,
                                     Some((formula.clone(), ctx.variables.clone(), ctx.registry.clone())),
-                                );
+                                )
+                                .with_origin(Some(
+                                    crate::execution::datasource::InputOrigin::known(path.display().to_string(), 1),
+                                ));
                                 return Some(Ok(Box::new(scan) as Box<dyn BatchStream>));
                             }
                             Err(err) => return Some(Err(CreateStreamError::from(err))),

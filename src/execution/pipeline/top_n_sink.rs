@@ -14,7 +14,7 @@
 //! morsel in input order: workers stop claiming morsels after it and abandon later ones, but
 //! every earlier morsel is read to its end, so an earlier failure is never hidden.
 
-use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch};
+use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch};
 use crate::execution::batch_orderby::mixed_batches;
 use crate::execution::columnar_sort::SortKey;
 use crate::execution::columnar_top_n::{ColumnTopN, HeldRow, held_rows_to_columns};
@@ -24,6 +24,8 @@ use crate::execution::pipeline::chunked::{
 };
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::syntax::ast::{PathExpr, PathSegment};
 use std::collections::VecDeque;
@@ -111,16 +113,111 @@ struct WorkerPlan {
     ops: Vec<WorkerOp>,
     keys: Vec<SortKey>,
     limit: usize,
+    workers: usize,
     memory: MemoryTracker,
     cancelled: Arc<AtomicBool>,
     first_error: FirstError,
 }
 
+fn spill_worker_heap(
+    heap: &mut ColumnTopN,
+    worker_runs: &mut Option<SpilledRuns>,
+    reservation: &mut MemoryReservation,
+) -> StreamResult<()> {
+    let rows = heap.drain_sorted();
+    if !rows.is_empty() {
+        let runs = match worker_runs {
+            Some(runs) => runs,
+            None => worker_runs.insert(SpilledRuns::create(SpillHook::from_env())?),
+        };
+        let mut writer = runs.begin_run();
+        for row in rows {
+            row.encode(writer.row());
+            writer.end_row()?;
+        }
+        writer.finish()?;
+    }
+    reservation.resize(0)
+}
+
+/// Reserve transient input-batch bytes cooperatively when multiple workers share a tight
+/// `--max-memory` budget, spilling this worker's own heap first and yielding briefly while
+/// sibling workers finish their current batches.
+fn reserve_worker_batch(
+    input: &mut MemoryReservation,
+    batch_bytes: usize,
+    heap: &mut ColumnTopN,
+    worker_runs: &mut Option<SpilledRuns>,
+    heap_res: &mut MemoryReservation,
+    can_spill: bool,
+    plan: &WorkerPlan,
+) -> StreamResult<()> {
+    if !input.is_enabled() {
+        return Ok(());
+    }
+    if input.add(batch_bytes).is_ok() {
+        return Ok(());
+    }
+    if !can_spill {
+        return Err(StreamError::MemoryBudgetExceeded);
+    }
+    let Some(budget) = plan.memory.limit() else {
+        return Ok(());
+    };
+    if !heap.is_empty() {
+        spill_worker_heap(heap, worker_runs, heap_res)?;
+        if input.add(batch_bytes).is_ok() {
+            return Ok(());
+        }
+    }
+    // A single incoming batch can exceed `--max-memory` on wide rows; once this worker's heap is
+    // spilled to 0 bytes, process the batch row-by-row with per-row spilling instead of failing
+    // spuriously (matching `BatchOrderByOperator::consume_into_runs`).
+    let target_bytes = batch_bytes.min(budget);
+    let mut stagnant_polls = 0u32;
+    let mut last_used = plan.memory.used();
+    loop {
+        if plan.cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(());
+        }
+        if input.add(target_bytes).is_ok() {
+            return Ok(());
+        }
+        let now_used = plan.memory.used();
+        if now_used < last_used {
+            stagnant_polls = 0;
+        } else {
+            stagnant_polls += 1;
+            if stagnant_polls > 256 {
+                // Sibling workers may collectively hold chunks/batches while this worker's heap
+                // is already empty; fall through without stalling forever or spuriously failing.
+                return Ok(());
+            }
+        }
+        last_used = now_used;
+        if stagnant_polls <= 16 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+}
+
 /// One worker: claim morsels until there are none (or they come after a failed one), offering
-/// every batch to one heap. Returns the heap's candidates, best first, with their reservation.
-fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, MemoryReservation) {
+/// every batch to one heap and spilling sorted candidate runs to disk if the worker's share of
+/// `--max-memory` fills.
+fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<SpilledRuns>, MemoryReservation) {
     let mut heap = ColumnTopN::new(plan.limit, plan.keys.clone());
     let mut reservation = MemoryReservation::new(plan.memory.clone());
+    let mut worker_runs: Option<SpilledRuns> = None;
+    let can_spill = plan.memory.limit().is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);
+    let soft_cap = can_spill
+        .then(|| {
+            plan.memory
+                .limit()
+                .map(|b| (b / (plan.workers.saturating_mul(2).max(2))).max(32 * 1024))
+        })
+        .flatten();
     while let Some((morsel, leaf)) = feeder.next_morsel(&plan.cancelled) {
         if plan.first_error.reaches(morsel) {
             break;
@@ -134,9 +231,35 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, MemoryRe
                 };
                 let mut input = MemoryReservation::new(plan.memory.clone());
                 if input.is_enabled() {
-                    input.add(estimate_batch(&batch))?;
+                    let batch_bytes = estimate_batch(&batch);
+                    reserve_worker_batch(
+                        &mut input,
+                        batch_bytes,
+                        &mut heap,
+                        &mut worker_runs,
+                        &mut reservation,
+                        can_spill,
+                        plan,
+                    )?;
                 }
-                heap.push_batch(morsel as u64, first_row, &mut batch, &mut reservation)?;
+                let mut start_row = 0usize;
+                while start_row < batch.len {
+                    match heap.push_batch_from_or_spill_at(
+                        morsel as u64,
+                        first_row,
+                        &mut batch,
+                        start_row,
+                        &mut reservation,
+                        can_spill,
+                        soft_cap,
+                    )? {
+                        None => break,
+                        Some(next_row) => {
+                            spill_worker_heap(&mut heap, &mut worker_runs, &mut reservation)?;
+                            start_row = next_row;
+                        }
+                    }
+                }
                 first_row += batch.len as u64;
             }
             stream.close();
@@ -147,7 +270,12 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, MemoryRe
             plan.first_error.record(morsel, error);
         }
     }
-    (heap.finish(), reservation)
+    (heap.finish(), worker_runs, reservation)
+}
+
+enum TopNConsumed {
+    InMemory(Vec<HeldRow>),
+    Spilled(RunMerge<HeldRow>),
 }
 
 /// Parallel `ORDER BY … LIMIT k` over a pipeline source: per-worker heaps across morsels and
@@ -162,6 +290,7 @@ pub(crate) struct MorselTopNStream {
     schema: BatchSchema,
     output: VecDeque<ColumnBatch>,
     output_memory: MemoryReservation,
+    merged: Option<(RunMerge<HeldRow>, usize)>,
     consumed: bool,
     /// What the stream was built with, for `explain --analyze` (the source is consumed).
     plan: String,
@@ -214,21 +343,23 @@ impl MorselTopNStream {
             schema,
             output: VecDeque::new(),
             output_memory: MemoryReservation::default(),
+            merged: None,
             consumed: false,
             plan,
         }
     }
 
-    fn consume(&mut self) -> StreamResult<Vec<HeldRow>> {
+    fn consume(&mut self) -> StreamResult<TopNConsumed> {
         let source = self.source.take().expect("top-N source consumed once");
         let (workers, total_morsels, morsel_bytes) = source.plan_morsels(self.threads, MorselSplit::WorkerRanges);
         if workers == 0 || total_morsels == 0 || self.limit == 0 {
-            return Ok(Vec::new());
+            return Ok(TopNConsumed::InMemory(Vec::new()));
         }
         let plan = Arc::new(WorkerPlan {
             ops: std::mem::take(&mut self.ops),
             keys: self.keys.clone(),
             limit: self.limit,
+            workers,
             memory: self.memory.clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
             first_error: FirstError {
@@ -282,12 +413,16 @@ impl MorselTopNStream {
         // send fails and it stops.
         drop(feeder);
         let mut parts = Vec::with_capacity(handles.len());
+        let mut worker_spills = Vec::new();
         let mut reservations = Vec::with_capacity(handles.len());
         let mut panicked = false;
         for handle in handles {
             match handle.join() {
-                Ok((rows, reservation)) => {
+                Ok((rows, spilled, reservation)) => {
                     parts.push(rows);
+                    if let Some(runs) = spilled {
+                        worker_spills.push(runs);
+                    }
                     reservations.push(reservation);
                 }
                 Err(_) => panicked = true,
@@ -307,9 +442,42 @@ impl MorselTopNStream {
         if panicked {
             return Err(StreamError::General("parallel top-N worker panicked".into()));
         }
-        let rows = ColumnTopN::merge(self.limit, &self.keys, parts);
+        let total_reserved: usize = reservations.iter().map(MemoryReservation::bytes).sum();
+        let can_spill = self.memory.limit().is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);
+        let need_spill_merge = !worker_spills.is_empty()
+            || (can_spill
+                && self.memory.limit().is_some_and(|b| {
+                    total_reserved > b / 4 || self.memory.available().is_some_and(|avail| avail < total_reserved)
+                }));
+        if !need_spill_merge {
+            let rows = ColumnTopN::merge(self.limit, &self.keys, parts);
+            drop(reservations);
+            return Ok(TopNConsumed::InMemory(rows));
+        }
+
+        let mut combined = SpilledRuns::create(SpillHook::from_env())?;
+        for runs in worker_spills {
+            for seg in runs.into_segments() {
+                combined.push_segment(seg);
+            }
+        }
+        for part in parts {
+            if !part.is_empty() {
+                let mut writer = combined.begin_run();
+                for row in part {
+                    row.encode(writer.row());
+                    writer.end_row()?;
+                }
+                writer.finish()?;
+            }
+        }
         drop(reservations);
-        Ok(rows)
+        let keys = self.keys.clone();
+        let merge = combined.into_merge(
+            &self.memory,
+            Box::new(move |left: &HeldRow, right: &HeldRow| ColumnTopN::compare_rows(&keys, left, right)),
+        )?;
+        Ok(TopNConsumed::Spilled(merge))
     }
 }
 
@@ -321,20 +489,52 @@ impl BatchStream for MorselTopNStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if !self.consumed {
             self.consumed = true;
-            let rows = self.consume()?;
-            let total_rows = rows.len();
-            let batches = mixed_batches(
-                held_rows_to_columns(rows, &self.schema.names),
-                total_rows,
-                &self.schema.names,
-            );
-            if self.memory.limit().is_some() {
-                // The result stays charged until the stream is dropped, as the sequential
-                // operator's does.
-                self.output_memory = MemoryReservation::new(self.memory.clone());
-                self.output_memory.add(batches.iter().map(estimate_batch).sum())?;
+            match self.consume()? {
+                TopNConsumed::InMemory(rows) => {
+                    let total_rows = rows.len();
+                    let batches = mixed_batches(
+                        held_rows_to_columns(rows, &self.schema.names),
+                        total_rows,
+                        &self.schema.names,
+                    );
+                    if self.memory.limit().is_some() {
+                        // The result stays charged until the stream is dropped, as the sequential
+                        // operator's does.
+                        self.output_memory = MemoryReservation::new(self.memory.clone());
+                        self.output_memory.add(batches.iter().map(estimate_batch).sum())?;
+                    }
+                    self.output = batches.into();
+                }
+                TopNConsumed::Spilled(merge) => {
+                    self.merged = Some((merge, self.limit));
+                }
             }
-            self.output = batches.into();
+        }
+        if let Some((merge, remaining)) = &mut self.merged {
+            if *remaining == 0 {
+                self.merged = None;
+                return Ok(None);
+            }
+            let max_rows = BATCH_SIZE.min(*remaining);
+            let max_batch_bytes = crate::execution::spill::spill_output_batch_bytes(self.memory.limit());
+            let mut rows = Vec::new();
+            let mut batch_bytes = 0usize;
+            while rows.len() < max_rows && (rows.is_empty() || batch_bytes < max_batch_bytes) {
+                let Some(row) = merge.next()? else { break };
+                batch_bytes = batch_bytes.saturating_add(
+                    std::mem::size_of::<HeldRow>()
+                        .saturating_add(crate::execution::memory::estimate_values(&row.values)),
+                );
+                rows.push(row);
+            }
+            if rows.is_empty() {
+                self.merged = None;
+                return Ok(None);
+            }
+            *remaining -= rows.len();
+            let len = rows.len();
+            let mut batches = mixed_batches(held_rows_to_columns(rows, &self.schema.names), len, &self.schema.names);
+            return Ok(batches.pop());
         }
         Ok(self.output.pop_front())
     }

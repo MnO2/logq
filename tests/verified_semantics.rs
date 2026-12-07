@@ -1965,11 +1965,17 @@ fn milestone4_with_ctes_across_pipelines_joins_setops_and_elb() {
         ]),
     );
 
-    // CTEs inside set operations (UNION / EXCEPT).
+    // CTEs inside set operations (UNION / EXCEPT / EXCEPT ALL).
     assert_two_table_pipelines_match_expected(
         &rows_a,
         &rows_b,
         "WITH ca AS (SELECT k FROM a WHERE x >= 10), cb AS (SELECT k FROM b WHERE w >= 300) SELECT k FROM ca EXCEPT SELECT k FROM cb",
+        serde_json::json!([{"k": "a"}]),
+    );
+    assert_two_table_pipelines_match_expected(
+        &rows_a,
+        &rows_b,
+        "WITH ca AS (SELECT k FROM a WHERE x >= 10), cb AS (SELECT k FROM b WHERE w >= 300) SELECT k FROM ca EXCEPT ALL SELECT k FROM cb",
         serde_json::json!([{"k": "a"}, {"k": "a"}]),
     );
     assert_two_table_pipelines_match_expected(

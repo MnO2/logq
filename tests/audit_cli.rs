@@ -14,7 +14,7 @@ fn query(input: &str, table: &str, sql: &str) -> Output {
 }
 
 #[cfg(unix)]
-fn closed_stdout() -> Stdio {
+fn broken_pipe_stdout() -> Stdio {
     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
     // macOS sets close-on-exec after creating descriptors. A concurrently
     // spawned child can inherit the reader, so dropping it alone is
@@ -24,13 +24,17 @@ fn closed_stdout() -> Stdio {
     Stdio::from(std::os::fd::OwnedFd::from(writer))
 }
 
-#[cfg(not(unix))]
-fn closed_stdout() -> Stdio {
-    Stdio::piped()
+/// An unconnected Unix datagram socket for stdout so writes fail with `EDESTADDRREQ`/`ENOTCONN`
+/// (a genuine I/O error rather than `BrokenPipe` or `EBADF`, which Rust's `Stdout` ignores).
+#[cfg(unix)]
+fn unwritable_stdout() -> Stdio {
+    let sock = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    Stdio::from(std::os::fd::OwnedFd::from(sock))
 }
 
+#[cfg(unix)]
 #[test]
-fn short_query_output_reports_closed_stdout_in_every_format() {
+fn short_query_output_reports_write_failures_in_every_format() {
     for format in ["json", "ndjson", "csv", "table"] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
             .args([
@@ -42,18 +46,63 @@ fn short_query_output_reports_closed_stdout_in_every_format() {
                 "select x from it",
             ])
             .stdin(Stdio::piped())
-            .stdout(closed_stdout())
+            .stdout(unwritable_stdout())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // Non-Unix platforms use a pipe whose reader is closed before input.
-        drop(child.stdout.take());
         child.stdin.take().unwrap().write_all(b"{\"x\":1}\n").unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(!output.status.success(), "{format} silently discarded an output error");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.is_empty(), "{format}: missing output error");
         assert!(!stderr.contains("panicked"), "{format}: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_pipe_exits_silently_without_stderr() {
+    for format in ["json", "ndjson", "csv", "table"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                format,
+                "--table",
+                "it:jsonl=stdin",
+                "select x from it",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(broken_pipe_stdout())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"{\"x\":1}\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{format}: broken pipe should exit 0, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{format}: broken pipe should not print to stderr, got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    for format in ["elb", "alb", "s3", "squid"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["schema", format])
+            .stdout(broken_pipe_stdout())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "schema {format}: broken pipe should exit 0, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "schema {format}: unexpected stderr");
     }
 }
 
@@ -74,7 +123,7 @@ fn schema_reports_stdout_write_failures() {
     for format in ["elb", "alb", "s3", "squid"] {
         let output = Command::new(env!("CARGO_BIN_EXE_logq"))
             .args(["schema", format])
-            .stdout(closed_stdout())
+            .stdout(unwritable_stdout())
             .output()
             .unwrap();
         assert!(!output.status.success(), "{format} silently discarded an output error");
@@ -356,4 +405,88 @@ fn date_function_overflow_fails_at_its_row_without_panicking() {
             assert_eq!(String::from_utf8_lossy(&output.stdout), written, "{pipeline}: `{sql}`");
         }
     }
+}
+
+#[test]
+fn leading_sql_line_comment_query_is_accepted_while_unknown_flags_still_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.jsonl");
+    std::fs::write(&path, "{\"x\":1}\n").unwrap();
+    let table = format!("it:jsonl={}", path.display());
+
+    for sql in [
+        "-- header comment\nselect x from it",
+        "--comment-no-space\nselect x from it",
+        "---banner\nselect x from it",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "ndjson", "--table", &table, sql])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"{\"x\":1}\n");
+
+        // Also works when query precedes --table and under `explain`.
+        let out_first = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", sql, "--output", "ndjson", "--table", &table])
+            .output()
+            .unwrap();
+        assert!(
+            out_first.status.success(),
+            "query-first `{sql}` failed: {}",
+            String::from_utf8_lossy(&out_first.stderr)
+        );
+        assert_eq!(out_first.stdout, b"{\"x\":1}\n");
+
+        let exp = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["explain", "--table", &table, sql])
+            .output()
+            .unwrap();
+        assert!(
+            exp.status.success(),
+            "explain `{sql}` failed: {}",
+            String::from_utf8_lossy(&exp.stderr)
+        );
+    }
+
+    // Genuine unknown CLI flags must still be rejected by clap.
+    let bogus = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--table", &table, "--bogus"])
+        .output()
+        .unwrap();
+    assert!(!bogus.status.success(), "--bogus must still fail");
+    let stderr = String::from_utf8_lossy(&bogus.stderr);
+    assert!(stderr.contains("--bogus"), "{stderr}");
+}
+
+#[test]
+fn csv_header_aligns_heterogeneous_select_star_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("het.jsonl");
+    std::fs::write(
+        &path,
+        "{\"a\":1,\"b\":2}\n{\"b\":20,\"a\":10}\n{\"a\":30}\n{\"b\":40,\"c\":99}\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "csv",
+            "--header",
+            "--table",
+            &format!("it:jsonl={}", path.display()),
+            "select * from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "a,b\n1,2\n10,20\n30,<null>\n<null>,40\n"
+    );
 }

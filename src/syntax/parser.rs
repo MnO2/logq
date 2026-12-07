@@ -29,9 +29,14 @@ use std::cell::Cell;
 
 /// Maximum recursive nesting depth for expressions, subqueries, and parenthesized query terms.
 const MAX_PARSE_DEPTH: usize = 96;
+/// Maximum cumulative depth of left-associative binary/postfix/set-op/join chains along one AST
+/// spine, preventing stack overflow during recursive planning, evaluation, or `Drop` on flat
+/// chains such as `1 + 1 + ...` or `a = 1 AND a = 1 AND ...`.
+const MAX_CHAIN_LENGTH: usize = 512;
 
 thread_local! {
     static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CHAIN_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 struct DepthGuard;
@@ -53,6 +58,37 @@ impl DepthGuard {
 impl Drop for DepthGuard {
     fn drop(&mut self) {
         PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+struct ChainGuard {
+    added: usize,
+}
+
+impl ChainGuard {
+    fn new() -> Self {
+        Self { added: 0 }
+    }
+
+    fn step<'a>(&mut self, input: &'a str) -> Result<(), nom::Err<nom::error::Error<&'a str>>> {
+        CHAIN_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_CHAIN_LENGTH {
+                Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)))
+            } else {
+                depth.set(current + 1);
+                self.added += 1;
+                Ok(())
+            }
+        })
+    }
+}
+
+impl Drop for ChainGuard {
+    fn drop(&mut self) {
+        if self.added > 0 {
+            CHAIN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(self.added)));
+        }
     }
 }
 
@@ -808,24 +844,32 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("from")(i)?;
     let (i, _) = ws1(i)?;
-    let (i, base) = table_reference_list(i)?;
+    let (mut i, mut result) = table_reference_list(i)?;
 
-    // Try to parse zero or more JOIN clauses (LEFT, RIGHT, INNER, CROSS, `,`, or bare JOIN) chained after the base
-    let (i, joins) = many0(alt((
-        left_join_clause,
-        right_join_clause,
-        inner_join_clause,
-        cross_join_clause,
-    )))(i)?;
-
-    let result = joins
-        .into_iter()
-        .fold(base, |acc, (join_type, right_ref, on_expr)| FromClause::Join {
-            left: Box::new(acc),
-            right: right_ref,
-            join_type,
-            condition: on_expr,
-        });
+    // Parse zero or more JOIN clauses (LEFT, RIGHT, INNER, CROSS, `,`, or bare JOIN) chained after the base
+    let mut chain = ChainGuard::new();
+    loop {
+        match alt((
+            left_join_clause,
+            right_join_clause,
+            inner_join_clause,
+            cross_join_clause,
+        ))(i)
+        {
+            Ok((next_i, (join_type, right_ref, on_expr))) => {
+                chain.step(i)?;
+                result = FromClause::Join {
+                    left: Box::new(result),
+                    right: right_ref,
+                    join_type,
+                    condition: on_expr,
+                };
+                i = next_i;
+            }
+            Err(nom::Err::Error(_)) => break,
+            Err(err) => return Err(err),
+        }
+    }
 
     let (i, _) = ws0(i)?;
     Ok((i, result))
@@ -1155,6 +1199,7 @@ fn parse_expression_at_precedence<'a>(
     } else {
         parse_expression_atom(i0)?
     };
+    let mut chain = ChainGuard::new();
     loop {
         if let Ok((i2, op)) = preceded(ws0, parse_expression_op)(i1) {
             let (op_precedence, op_left_associative) = match precedence_table.get(op) {
@@ -1170,6 +1215,7 @@ fn parse_expression_at_precedence<'a>(
                 break;
             }
 
+            chain.step(i1)?;
             let (i3, b) = if op_left_associative {
                 parse_expression_at_precedence(i2, op_precedence + 1, precedence_table)?
             } else {
@@ -1189,6 +1235,7 @@ fn parse_expression_at_precedence<'a>(
             if i2.len() == i1.len() {
                 break;
             }
+            chain.step(i1)?;
             i1 = i2;
         } else {
             break;
@@ -1399,9 +1446,11 @@ fn set_op_term(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&
 
 fn set_op_intersect(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
     let (mut remaining, (mut result, mut wrapped)) = set_op_term(i)?;
+    let mut chain = ChainGuard::new();
     loop {
         let (i2, _) = ws0(remaining)?;
         if let Ok((i3, (op, all))) = intersect_operator(i2) {
+            chain.step(i2)?;
             let (i4, (right, _)) = set_op_term(i3)?;
             result = ast::Query::SetOp {
                 op,
@@ -1453,9 +1502,11 @@ fn query_inner(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
     let (mut remaining, (mut result, mut wrapped)) = set_op_intersect(i)?;
 
     // SQL precedence: INTERSECT binds tighter than UNION and EXCEPT (each level left-associative).
+    let mut chain = ChainGuard::new();
     loop {
         let (i2, _) = ws0(remaining)?;
         if let Ok((i3, (op, all))) = union_except_operator(i2) {
+            chain.step(i2)?;
             let (i4, (right, _)) = set_op_intersect(i3)?;
             result = ast::Query::SetOp {
                 op,
