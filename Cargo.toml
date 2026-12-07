@@ -94,3 +94,6 @@ required-features = ["bench-internals"]
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

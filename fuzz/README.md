@@ -50,3 +50,16 @@ cargo +nightly fuzz run json_scan fuzz/corpus/json_scan -- -dict=fuzz/json_scan.
 
 `json_scan.dict` holds JSON structure, escapes, surrogates, and the numbers at the edges
 of the `Int64` and finite `Float64` ranges.
+
+## Canonical JSON zero-DOM pass-through
+
+The `canonical_json` target is differential: it feeds arbitrary UTF-8 lines to
+`star_scan::canonical_json_bytes` (`bench_internals::canonical_json_differential`) and
+asserts that every accepted line decodes cleanly through `RecordDecoder` and re-serializes
+through `write_json_record` to the exact same bytes (including float formatting, string
+escapes, integer range edges, `-0` vs `-0.0`, and duplicate-key rejection).
+
+```sh
+cargo +nightly fuzz run canonical_json -- -dict=fuzz/json_scan.dict \
+  -max_len=2048 -max_total_time=3600 -jobs=4 -workers=4
+```

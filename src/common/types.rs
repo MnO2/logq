@@ -757,3 +757,68 @@ mod tests {
         assert_eq!(result, Value::Array(vec![Value::Int(10), Value::Int(20)]));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_f64_to_exact_i64_roundtrips_and_matches_cmp() {
+        let bits: u64 = kani::any();
+        let f = f64::from_bits(bits);
+        if let Some(i) = f64_to_exact_i64(f) {
+            assert!(f.is_finite());
+            assert!(f.trunc() == f);
+            assert!((i as f64) == f);
+            assert_eq!(cmp_i64_f64(i, f), Ordering::Equal);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_f64_trunc_to_checked_i64_in_range() {
+        let bits: u64 = kani::any();
+        let f = f64::from_bits(bits);
+        match f64_trunc_to_checked_i64(f) {
+            Some(i) => {
+                assert!(f.is_finite());
+                assert!(f >= MIN_I64_F64 && f < MAX_I64_EXCL_F64);
+                assert!((i as f64) == f.trunc());
+            }
+            None => {
+                assert!(!f.is_finite() || f < MIN_I64_F64 || f >= MAX_I64_EXCL_F64);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_cmp_i64_f64_properties() {
+        let i: i64 = kani::any();
+        let bits: u64 = kani::any();
+        let f = f64::from_bits(bits);
+        let ord = cmp_i64_f64(i, f);
+        if f.is_nan() {
+            assert_eq!(ord, Ordering::Less);
+        } else if f < MIN_I64_F64 {
+            assert_eq!(ord, Ordering::Greater);
+        } else if f >= MAX_I64_EXCL_F64 {
+            assert_eq!(ord, Ordering::Less);
+        } else {
+            assert_eq!(ord == Ordering::Equal, f64_to_exact_i64(f) == Some(i));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_canonical_f64_bits_equivalence() {
+        let a = f64::from_bits(kani::any());
+        let b = f64::from_bits(kani::any());
+        let ca = canonical_f64_bits(a);
+        let cb = canonical_f64_bits(b);
+        if a.is_nan() && b.is_nan() {
+            assert_eq!(ca, cb);
+        } else if a == 0.0 && b == 0.0 {
+            assert_eq!(ca, cb);
+        } else if !a.is_nan() && !b.is_nan() {
+            assert_eq!(ca == cb, a == b);
+        }
+    }
+}

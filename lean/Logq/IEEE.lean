@@ -1367,6 +1367,44 @@ theorem lexCmp_numericSlot (pad : Nat) {x y : NumValue} (hx : x.Valid) (hy : y.V
     lexCmp_beBytes 8 (by rw [h256]; exact UInt64.toNat_lt _) (by rw [h256]; exact UInt64.toNat_lt _),
     compare_prefixKey hx hy]
 
+/-! ## 9b. Fast decimal parser bounds (`json_tokenizer.rs` / `star_scan.rs`)
+
+Justifies the numeric range thresholds used by:
+* `finish_float` (Clinger's exact binary64 fast path: `significand ≤ 2^53` and `|exponent| ≤ 22`);
+* `skip_number` (skipping ignored JSON integers with `≤ 18` digits and exponent-free floats with
+  `≤ 300` integer digits without full parsing). -/
+
+/-- **Clinger's exact `POW10[0..=22]` mantissa bound.** Every power `10^k = 5^k · 2^k` for
+`k ≤ 22` has odd significand `5^k < 2^53`, so it is represented with zero rounding error in
+IEEE-754 binary64 (53-bit significand), and `k = 22` is tight (`5^23 > 2^53`). -/
+theorem clinger_pow10_exact_mantissa :
+    (∀ k ≤ 22, 10 ^ k = 5 ^ k * 2 ^ k ∧ 5 ^ k < 2 ^ 53) ∧ 2 ^ 53 < 5 ^ 23 := by
+  refine ⟨fun k hk => ⟨by rw [← Nat.mul_pow], ?_⟩, by decide⟩
+  have hmono : 5 ^ k ≤ 5 ^ 22 := Nat.pow_le_pow_right (by decide) hk
+  have h22 : 5 ^ 22 < 2 ^ 53 := by decide
+  exact Nat.lt_of_le_of_lt hmono h22
+
+/-- **`skip_number` integer bound (`int_digits ≤ 18`).** Any decimal integer of at most 18 digits
+has magnitude at most `10^18 - 1 < 2^63 - 1 = i64::MAX`, so both `+n` and `-n` fit in `i64`. -/
+theorem skipNumber_int_18_lt_i64_max : 10 ^ 18 - 1 < 2 ^ 63 - 1 := by
+  decide
+
+/-- **`skip_number` exponent-free float bound (`int_digits ≤ 300`).** Any exponent-free JSON
+decimal with at most 300 integer digits has magnitude `< 10^300`, strictly below `f64::MAX`
+(`(2^53 - 1) · 2^971`), so it is guaranteed finite in IEEE-754 binary64. -/
+theorem skipNumber_float_300_lt_f64_max : 10 ^ 300 < (2 ^ 53 - 1) * 2 ^ 971 := by
+  -- 10^3 = 1000 < 1024 = 2^10, so 10^300 = (10^3)^100 < (2^10)^100 = 2^1000 < (2^53 - 1) * 2^971.
+  have h3 : (10 : Nat) ^ 3 < 2 ^ 10 := by decide
+  have h300 : (10 : Nat) ^ 300 < 2 ^ 1000 := by
+    calc (10 : Nat) ^ 300 = (10 ^ 3) ^ 100 := by rw [← Nat.pow_mul]
+      _ < (2 ^ 10) ^ 100 := Nat.pow_lt_pow_left h3 (by decide)
+      _ = 2 ^ 1000 := by rw [← Nat.pow_mul]
+  have hmax : (2 : Nat) ^ 1000 < (2 ^ 53 - 1) * 2 ^ 971 := by
+    have h29 : (2 : Nat) ^ 29 < 2 ^ 53 - 1 := by decide
+    calc (2 : Nat) ^ 1000 = 2 ^ 29 * 2 ^ 971 := by rw [← Nat.pow_add]
+      _ < (2 ^ 53 - 1) * 2 ^ 971 := Nat.mul_lt_mul_of_pos_right h29 (Nat.two_pow_pos 971)
+  exact Nat.lt_trans h300 hmax
+
 /-! ## 10. Sanity checks against Lean's native floats
 
 These `#eval`s run compiled code, not the kernel. Each should print `true`. -/

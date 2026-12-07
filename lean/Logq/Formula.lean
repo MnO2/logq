@@ -770,5 +770,67 @@ theorem eval_and_split_of_errorFree (leaf : α → Except ε Truth) (a b : Form 
     · rcases Truth.cases3 x with rfl | rfl | rfl <;>
         rcases Truth.cases3 y with rfl | rfl | rfl <;> rfl
 
+/-- Model of `RegexPrefilter::keep` (`src/execution/regex_batch_scan.rs`) over a leading prefix
+of statically error-free AND-conjuncts. When `coversAll = false`, only strictly `FALSE` rows are
+dropped (retaining `TRUE` and `UNKNOWN` so `UNKNOWN AND error` still reaches downstream evaluation).
+When `coversAll = true`, both `FALSE` and `UNKNOWN` are dropped. -/
+def prefilterKeep (leaf : α → Except ε Truth) (coversAll : Bool) : List (Form α) → Bool
+  | [] => true
+  | c :: cs =>
+    match c.eval leaf with
+    | .ok (some true) => prefilterKeep leaf coversAll cs
+    | .ok (some false) => false
+    | .ok none => if coversAll then false else prefilterKeep leaf coversAll cs
+    | .error _ => true
+
+/-- **Partial Kleene prefix pushdown (`RegexPrefilter`, `covers_all = false`).**
+When every conjunct in `pref` is error-free, dropping rows rejected by `prefilterKeep leaf false pref`
+and running `filterConj leaf (pref ++ rest)` on the retained rows yields the exact same result —
+and exact same error — as evaluating `filterConj leaf (pref ++ rest)` on every row. -/
+theorem filterConj_prefilter_prefix (leaf : α → Except ε Truth)
+    (pref rest : List (Form α)) (hfree : ∀ c ∈ pref, ErrorFree leaf c) :
+    (if prefilterKeep leaf false pref then filterConj leaf (pref ++ rest) else .ok false) =
+      filterConj leaf (pref ++ rest) := by
+  induction pref with
+  | nil => simp [prefilterKeep]
+  | cons c cs ih =>
+    have hc : ErrorFree leaf c := hfree c (by simp)
+    have hcs : ∀ x ∈ cs, ErrorFree leaf x := fun x hx => hfree x (by simp [hx])
+    simp only [prefilterKeep, List.cons_append, filterConj]
+    rcases hev : c.eval leaf with e | t
+    · exact absurd ⟨e, hev⟩ hc
+    · rcases Truth.cases3 t with rfl | rfl | rfl
+      · -- UNKNOWN: prefilter keeps unless a later conjunct in `cs` is FALSE.
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have hrec := ih hcs
+        cases hkeep : prefilterKeep leaf false cs
+        · simp only [hkeep, Bool.false_eq_true, ↓reduceIte] at hrec ⊢
+          rw [← hrec]
+        · simp only [↓reduceIte]
+      · -- TRUE: defer directly to `cs`.
+        exact ih hcs
+      · -- FALSE: both sides return `.ok false`.
+        simp
+
+/-- **Full-cover prefilter pushdown (`RegexPrefilter`, `covers_all = true`).**
+When every conjunct of the WHERE formula is covered by an error-free prefilter,
+`filterConj leaf pref` never fails and equals `.ok (prefilterKeep leaf true pref)`, justifying
+omitting the downstream `BatchFilterOperator`. -/
+theorem filterConj_prefilter_all (leaf : α → Except ε Truth)
+    (pref : List (Form α)) (hfree : ∀ c ∈ pref, ErrorFree leaf c) :
+    filterConj leaf pref = .ok (prefilterKeep leaf true pref) := by
+  induction pref with
+  | nil => rfl
+  | cons c cs ih =>
+    have hc : ErrorFree leaf c := hfree c (by simp)
+    have hcs : ∀ x ∈ cs, ErrorFree leaf x := fun x hx => hfree x (by simp [hx])
+    simp only [filterConj, prefilterKeep]
+    rcases hev : c.eval leaf with e | t
+    · exact absurd ⟨e, hev⟩ hc
+    · rcases Truth.cases3 t with rfl | rfl | rfl
+      · rw [ih hcs]; simp
+      · exact ih hcs
+      · rfl
+
 end Form
 end Logq

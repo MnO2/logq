@@ -485,6 +485,7 @@ impl RecordStream for StarRecordStream {
 mod tests {
     use super::*;
     use crate::app::write_json_record;
+    use proptest::strategy::Strategy;
 
     fn oracle_serialize(line: &str) -> Vec<u8> {
         let mut dec = record_decoder();
@@ -573,6 +574,71 @@ mod tests {
                 canonical_json_bytes(line).is_none(),
                 "must never accept invalid line `{line}`"
             );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn canonical_json_bytes_always_matches_oracle_on_generated_objects(
+            entries in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec!["a", "b", "c", "k\"1", "s\\2", "雪", ""]),
+                    proptest::prop_oneof![
+                        proptest::prelude::any::<i64>().prop_map(|n| n.to_string()),
+                        proptest::num::f64::NORMAL.prop_map(|f| serde_json::to_string(&f).unwrap()),
+                        proptest::num::f64::SUBNORMAL.prop_map(|f| serde_json::to_string(&f).unwrap()),
+                        proptest::sample::select(vec![
+                            "0.0".to_string(),
+                            "-0.0".to_string(),
+                            "-0".to_string(),
+                            "1.00".to_string(),
+                            "1e2".to_string(),
+                            "1e+25".to_string(),
+                            "1e-10".to_string(),
+                            "9223372036854775807".to_string(),
+                            "-9223372036854775808".to_string(),
+                            "9223372036854775808".to_string(),
+                            "true".to_string(),
+                            "false".to_string(),
+                            "null".to_string(),
+                            r#""plain""#.to_string(),
+                            r#""a\"b\\c\nd\te""#.to_string(),
+                            r#""https:\/\/example.com""#.to_string(),
+                            r#""\u0041""#.to_string(),
+                            r#"{"nested":[1,2.5,null]}"#.to_string(),
+                            r#"[]"#.to_string(),
+                            r#"{}"#.to_string(),
+                        ]),
+                        "[ -~\\n\\r\\t\\\\\"雪]{0,16}".prop_map(|s| serde_json::to_string(&s).unwrap()),
+                    ],
+                ),
+                0..10
+            ),
+            pad_ws in proptest::prelude::any::<bool>(),
+            inner_space in proptest::prelude::any::<bool>(),
+        ) {
+            let sep = if inner_space { ", " } else { "," };
+            let colon = if inner_space { ": " } else { ":" };
+            let mut body = String::from("{");
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    body.push_str(sep);
+                }
+                body.push_str(&serde_json::to_string(k).unwrap());
+                body.push_str(colon);
+                body.push_str(v);
+            }
+            body.push('}');
+            let line = if pad_ws {
+                format!("  {body}\r\n")
+            } else {
+                body
+            };
+
+            if let Some(fast) = canonical_json_bytes(&line) {
+                let expected = oracle_serialize(&line);
+                proptest::prop_assert_eq!(fast, expected.as_slice());
+            }
         }
     }
 }

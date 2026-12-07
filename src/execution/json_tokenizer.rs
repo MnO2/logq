@@ -93,21 +93,24 @@ const SPACES: u64 = ONES * 0x20;
 /// 8-byte SWAR for tails and other targets.
 #[inline]
 pub(crate) fn find_special(bytes: &[u8], pos: usize) -> (Option<usize>, bool) {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
     {
         find_special_neon(bytes, pos)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         find_special_sse2(bytes, pos)
     }
-    #[cfg(not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")))]
+    #[cfg(any(
+        miri,
+        not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64"))
+    ))]
     {
         find_special_swar(bytes, pos)
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 #[inline]
 fn find_special_neon(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
     use std::arch::aarch64::*;
@@ -144,7 +147,7 @@ fn find_special_neon(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn find_special_sse2(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
     use std::arch::x86_64::*;
@@ -1520,6 +1523,89 @@ mod tests {
                     assert!(!h_simd, "pure ASCII buffer reported high bit");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn find_special_swar_matches_byte_model() {
+        fn byte_model(bytes: &[u8], pos: usize) -> (Option<usize>, bool) {
+            let mut high = false;
+            for (offset, &b) in bytes[pos.min(bytes.len())..].iter().enumerate() {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    return (Some(pos + offset), high);
+                }
+                high |= b >= 0x80;
+            }
+            (None, high)
+        }
+
+        // Every byte value at every position in a 16-byte buffer (covers word + tail + borrows).
+        // Under Miri, test the critical boundary bytes to keep interpreted runtime fast.
+        #[cfg(not(miri))]
+        let bytes_to_test: Vec<u8> = (0u8..=255u8).collect();
+        #[cfg(miri)]
+        let bytes_to_test: Vec<u8> = vec![
+            0x00, 0x01, 0x1f, 0x20, 0x21, b'"', 0x23, 0x5b, b'\\', 0x5d, 0x7f, 0x80, 0xa2, 0xdc, 0xfe, 0xff,
+        ];
+        for byte in bytes_to_test {
+            for idx in 0..16usize {
+                let mut buf = [b'x'; 16];
+                buf[idx] = byte;
+                for start in [0usize, 1, 7, 8, 9, 15, 16] {
+                    let (p_ref, h_ref) = byte_model(&buf, start);
+                    let (p_swar, h_swar) = find_special_swar(&buf, start);
+                    let (p_simd, h_simd) = find_special(&buf, start);
+                    assert_eq!(
+                        p_swar, p_ref,
+                        "swar pos mismatch byte={byte:#x} idx={idx} start={start}"
+                    );
+                    assert_eq!(
+                        p_simd, p_ref,
+                        "simd pos mismatch byte={byte:#x} idx={idx} start={start}"
+                    );
+                    // High-bit flag is conservative: if true in ref, must be true in SWAR & SIMD.
+                    if h_ref {
+                        assert!(h_swar, "swar missed high bit byte={byte:#x} idx={idx} start={start}");
+                        assert!(h_simd, "simd missed high bit byte={byte:#x} idx={idx} start={start}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_find_special_swar_matches_byte_model() {
+        let len: usize = kani::any();
+        let pos: usize = kani::any();
+        kani::assume(len <= 16);
+        kani::assume(pos <= len);
+        let raw: [u8; 16] = kani::any();
+        let bytes = &raw[..len];
+
+        let (actual_pos, actual_high) = find_special_swar(bytes, pos);
+        let mut expected_pos = None;
+        let mut expected_high = false;
+        let mut i = pos;
+        while i < len {
+            let b = bytes[i];
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                expected_pos = Some(i);
+                break;
+            }
+            if b >= 0x80 {
+                expected_high = true;
+            }
+            i += 1;
+        }
+        assert_eq!(actual_pos, expected_pos);
+        if expected_high {
+            assert!(actual_high);
         }
     }
 }

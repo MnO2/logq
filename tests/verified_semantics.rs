@@ -2981,3 +2981,85 @@ fn mixed_count_distinct_and_sum_distinct_partitioned_merge_matches_sequential() 
         }
     }
 }
+
+/// `Form.filterConj_prefilter_prefix` and `Form.filterConj_prefilter_all`:
+/// `RegexPrefilter` drops strictly `FALSE` rows while keeping `UNKNOWN` rows when later
+/// conjuncts remain (`covers_all = false`), so `UNKNOWN AND error` still surfaces identically
+/// across row, single-thread batch, and multi-thread parallel pipelines while `FALSE AND error`
+/// short-circuits without failing.
+#[test]
+fn regex_prefilter_keeps_unknown_and_surfaces_later_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fmt_path = dir.path().join("kv.toml");
+    let log_path = dir.path().join("kv.log");
+    std::fs::write(
+        &fmt_path,
+        r#"
+pattern = '^(?P<a_opt>\S+) (?P<tag>\S+)$'
+
+[types]
+a_opt = "int"
+"#,
+    )
+    .unwrap();
+    // Row 0: a_opt is NULL (`-` in typed int capture), tag = "bad" -> `a_opt = 1` is UNKNOWN,
+    // so `a_opt = 1 AND cast(tag as int) > 0` MUST fail on row 0 on every pipeline.
+    // Row 1: a_opt = 2 (FALSE for `a_opt = 1`), tag = "bad" -> short-circuits to FALSE, no error.
+    let unknown_err_log = "- bad\n2 ok\n";
+    let false_short_circuit_log = "2 bad\n1 42\n";
+
+    std::fs::write(&log_path, unknown_err_log).unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--format-file",
+                fmt_path.to_str().unwrap(),
+                "--table",
+                &format!("it:regex={}", log_path.display()),
+                "select tag from it where a_opt = 1 and cast(tag as int) > 0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "UNKNOWN AND error must fail at --threads {threads}, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cast") || stderr.contains("Cast") || stderr.contains("Invalid"),
+            "expected cast failure, got stderr: {stderr}"
+        );
+    }
+
+    std::fs::write(&log_path, false_short_circuit_log).unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--format-file",
+                fmt_path.to_str().unwrap(),
+                "--table",
+                &format!("it:regex={}", log_path.display()),
+                "select tag from it where a_opt = 1 and cast(tag as int) > 0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "FALSE AND error must short-circuit at --threads {threads}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(actual, serde_json::json!([{"tag": "42"}]), "threads {threads}");
+    }
+}

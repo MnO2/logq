@@ -79,6 +79,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
 | [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, checked `Int64` arithmetic, `DictUtf8` dictionary pushdown, columnar `CAST`, and order-independent disjoint branch merging | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic`, `map_string_unary`, `cast_column`, `merge_branch_pieces` (`src/execution/batch_kernels.rs`), the kernel pass of `BatchExpressionOperator` |
+| [`Split`](../lean/Logq/Split.lean) | Newline-aligned parallel file range partitioning (`alignedRange`, `nextLineStart`, exact byte concatenation and line-boundary preservation) | `aligned_range`, `FileRangeReader` (`src/execution/pipeline/source.rs`) |
 | [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`), including `HAVING` + hidden aggregates (with rewrite soundness and pushdown counterexamples), `SELECT *`, `OFFSET`, no-aggregate `GROUP BY`, `COUNT`/`SUM`/`AVG(DISTINCT)`, and nested JSON projection pruning equivalence | the planner, `having.rs`, `field_analysis.rs`, `json_reader.rs`, and single-table operators |
 | [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (2-table and 3-table chained `INNER`/`LEFT`/`RIGHT` joins, set operations, `WITH` CTEs, `[NOT] IN (SELECT …)`, `[NOT] EXISTS (SELECT …)`, sequential and chunked `runMultiQueryChunked`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator`, `SemiJoinSet`, `Node::Alias` |
 
@@ -92,7 +93,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 322 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 330 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -119,6 +120,10 @@ Statements are summarised; the exact forms are in the files named, and
   satisfy `Form.ErrorFree` (no leaf can fail), `p AND q` and `q AND p` evaluate identically on
   every row and `passes (eval (and p q))` splits cleanly into `passes (eval p) ∧ passes (eval q)`,
   justifying safe reordering and predicate pushdown for statically error-free predicates.
+* `Form.filterConj_prefilter_prefix`, `Form.filterConj_prefilter_all`: `RegexPrefilter`'s partial
+  Kleene prefix pushdown (`covers_all = false`) drops only strictly `FALSE` rows while retaining
+  `TRUE` and `UNKNOWN`, preserving exact filter results and downstream errors (including
+  `UNKNOWN AND error`); when `covers_all = true`, `filterConj` equals `.ok (prefilterKeep true)`.
 
 ### Values and comparison
 
@@ -159,6 +164,19 @@ f64):
   widening sort slots.
 * `compare_prefixKey`, `lexCmp_numericSlot`: comparing whole numeric sort slots bytewise matches
   the numeric order on exact slots.
+* `clinger_pow10_exact_mantissa`, `skipNumber_int_18_lt_i64_max`,
+  `skipNumber_float_300_lt_f64_max`: every power `10^k` for `k ≤ 22` has odd significand
+  `5^k < 2^53 < 5^23` (exact in binary64 for Clinger's `finish_float` fast path), every
+  `≤ 18`-digit integer fits in `i64`, and every exponent-free float with `≤ 300` integer digits
+  is strictly below `f64::MAX` (`Scanner::skip_number`).
+
+### Newline-aligned file splitting (`Split.lean`)
+
+* `Split.alignedSlice_eq_nextLineStart`, `Split.alignedRange_partition_concat`,
+  `Split.alignedRange_nonempty_boundaries`: `FileRangeReader::aligned_range` maps any cell
+  `[s, e)` to the canonical line-bounded slice `[nextLineStart s, nextLineStart e)`; concatenating
+  slices over arbitrary monotone cutpoints from `0` to `bs.length` recovers `bs` verbatim with
+  zero dropped or duplicated bytes, and every non-empty range starts and ends on a line boundary.
 
 ### Sorting and top-N
 
@@ -929,6 +947,9 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `Node::try_star_stream`, `JsonProjection::with_line`, `star_scan::decode_row` | `Sort.lateFilter`, `Sort.lateSort`, `Sort.lateTopN`, `Sort.lateFilterSort`, `Sort.lateFilterTopN` |
 | `RowStore::sorted_order`, `BatchOrderByOperator::spill`, `sort_records`, `SpilledRuns::into_merge`, `Merger` | `Sort.sortedRun_eq_stableSort`, `Sort.kWayMerge`, `Sort.MergePasses`, `Sort.externalSort`, `Sort.selectMin` |
 | `encode_number`, `encode_value` | `IEEE.encodeNumber64`, `IEEE.numericSlot` |
+| `finish_float`, `skip_number` (`json_tokenizer.rs`, `star_scan.rs`) | `IEEE.clinger_pow10_exact_mantissa`, `IEEE.skipNumber_int_18_lt_i64_max`, `IEEE.skipNumber_float_300_lt_f64_max` |
+| `RegexPrefilter::keep` (`regex_batch_scan.rs`) | `Form.prefilterKeep`, `Form.filterConj_prefilter_prefix`, `Form.filterConj_prefilter_all` |
+| `aligned_range`, `FileRangeReader` (`pipeline/source.rs`) | `Split.alignedRange`, `Split.alignedRange_partition_concat`, `Split.alignedRange_nonempty_boundaries` |
 | `Bitmap`, `SelectionVector`, `kernels.rs` | `Bitmap.Bitmap`, `Bitmap.SelectionVector`, `Bitmap.filter*`, `Bitmap.sumI64Selected` |
 
 A change of semantics that the differential test exercises makes it fail until the model is

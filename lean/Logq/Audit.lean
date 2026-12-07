@@ -14,6 +14,7 @@ import Logq.Bitmap
 import Logq.IEEE
 import Logq.ValueIEEE
 import Logq.Kernel
+import Logq.Split
 import Logq.MultiQuery
 
 /-!
@@ -47,11 +48,11 @@ assert_standard_axioms Truth.and3_comm Truth.and3_assoc Truth.or3_comm Truth.or3
   Truth.not3_not3 Truth.not3_and3 Truth.not3_or3 Truth.and3_or3 Truth.and3_or3_self
   Truth.passes_and3 Truth.or3_eq_false Truth.passes_not3
 
--- Predicate evaluation: row filter, constant folding, bitmaps, safe reordering/splitting.
+-- Predicate evaluation: row filter, constant folding, bitmaps, safe reordering/splitting, regex prefilter pushdown.
 assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.filterConjOld_hides_error
   Form.filterConjOld_order_matters Form.fold_invariant Form.eval_fold_of_ok Form.eval_fold_ok
   Form.fold_hides_error Form.evalB_spec Form.evalB_yes Form.eval_and_swap_of_errorFree
-  Form.eval_and_split_of_errorFree
+  Form.eval_and_split_of_errorFree Form.filterConj_prefilter_prefix Form.filterConj_prefilter_all
 
 -- Values: exact Int64/Float64 comparison, unified numeric equality, ORDER BY order, O(1) Rust helpers.
 assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNumKey_lt_trans
@@ -182,7 +183,7 @@ assert_standard_axioms Bitmap.Bitmap.allSet_spec Bitmap.Bitmap.allUnset_spec Bit
   Bitmap.filterCmpF64_spec Bitmap.sumI64Selected_spec Bitmap.sumI64Selected_no_overflow
   Bitmap.countSelected_spec
 
--- IEEE-754 order keys and exact conversions.
+-- IEEE-754 order keys, exact conversions, and fast decimal parser bounds (`finish_float`, `skip_number`).
 assert_standard_axioms IEEE.magOf_lt_magOf IEEE.compare_encodeKey IEEE.specCmp_self IEEE.specCmp_swap
   IEEE.specCmp_trans_lt IEEE.specCmp_trans_le IEEE.encodeKey_eq_iff IEEE.orderedCmp_eq_specCmp
   IEEE.toNat_encodeNumber64 IEEE.compare_encodeNumber64 IEEE.toNat_encodeNumber32
@@ -190,7 +191,12 @@ assert_standard_axioms IEEE.magOf_lt_magOf IEEE.compare_encodeKey IEEE.specCmp_s
   IEEE.specCmp64_widen IEEE.specCmp64_ofInt32_widen IEEE.specCmp64_ofInt32_widen_real
   IEEE.realValue_pack IEEE.realValue_ofInt32 IEEE.realValue_widen IEEE.compare_prefixKey
   IEEE.prefixKey_eq_iff IEEE.compareValues_self IEEE.compareValues_swap IEEE.compareValues_trans_lt
-  IEEE.compareValues_trans_le IEEE.lexCmp_numericSlot
+  IEEE.compareValues_trans_le IEEE.lexCmp_numericSlot IEEE.clinger_pow10_exact_mantissa
+  IEEE.skipNumber_int_18_lt_i64_max IEEE.skipNumber_float_300_lt_f64_max
+
+-- Newline-aligned parallel file range partitioning (`FileRangeReader::aligned_range`).
+assert_standard_axioms Split.alignedSlice_eq_nextLineStart Split.alignedRange_partition_concat
+  Split.alignedRange_nonempty_boundaries
 
 -- Column kernels of computed projections: error frontier, conditions, CASE, checked Int64 arithmetic,
 -- DictUtf8 pushdown, columnar CAST, and disjoint branch merging.

@@ -1358,3 +1358,37 @@ mod tests {
         assert!(decoded.starts_with(line));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(35)]
+    fn verify_lz4_roundtrip_bounded() {
+        let len: usize = kani::any();
+        kani::assume(len <= 32);
+        let raw: [u8; 32] = kani::any();
+        let src = &raw[..len];
+        let mut comp = Vec::new();
+        let mut decomp = Vec::new();
+        lz4_compress(src, &mut comp);
+        let res = lz4_decompress(&comp, len, &mut decomp);
+        assert!(res.is_ok());
+        assert_eq!(decomp.as_slice(), src);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn verify_lz4_decompress_no_panic_on_corrupt() {
+        let src_len: usize = kani::any();
+        let expected_len: usize = kani::any();
+        kani::assume(src_len <= 16);
+        kani::assume(expected_len <= 32);
+        let raw: [u8; 16] = kani::any();
+        let mut out = Vec::new();
+        if lz4_decompress(&raw[..src_len], expected_len, &mut out).is_ok() {
+            assert_eq!(out.len(), expected_len);
+        }
+    }
+}

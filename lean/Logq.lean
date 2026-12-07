@@ -12,6 +12,7 @@ import Logq.IEEE
 import Logq.ValueIEEE
 import Logq.Bitmap
 import Logq.Kernel
+import Logq.Split
 import Logq.Query
 import Logq.MultiQuery
 import Logq.Audit

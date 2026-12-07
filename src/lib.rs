@@ -162,6 +162,51 @@ pub mod bench_internals {
         Ok(())
     }
 
+    /// Differential check of [`crate::execution::star_scan::canonical_json_bytes`] against full
+    /// `RecordDecoder` + `write_json_record` serialization, for the cargo-fuzz target
+    /// `canonical_json`. Whenever `canonical_json_bytes` accepts a line, full decode must succeed
+    /// and re-serialize to the exact same bytes. Also re-checks the serialized canonical form so
+    /// non-canonical mutated inputs still exercise the acceptance path.
+    pub fn canonical_json_differential(input: &[u8]) -> Result<(), String> {
+        let Ok(line) = std::str::from_utf8(input) else {
+            return Ok(());
+        };
+        let mut decoder = crate::execution::json_reader::RecordDecoder::new(None);
+        if let Some(fast_bytes) = crate::execution::star_scan::canonical_json_bytes(line) {
+            let vars = decoder
+                .decode(line)
+                .map_err(|err| format!("canonical_json_bytes accepted invalid JSON: {err:?}"))?;
+            let record = crate::execution::stream::Record::new_with_variables(vars);
+            let mut expected = Vec::new();
+            crate::app::write_json_record(&mut expected, &record)
+                .map_err(|err| format!("write_json_record failed: {err:?}"))?;
+            if fast_bytes != expected.as_slice() {
+                return Err(format!(
+                    "canonical_json_bytes mismatch:\n  fast:     {:?}\n  expected: {:?}",
+                    String::from_utf8_lossy(fast_bytes),
+                    String::from_utf8_lossy(&expected),
+                ));
+            }
+        } else if let Ok(vars) = decoder.decode(line) {
+            let record = crate::execution::stream::Record::new_with_variables(vars);
+            let mut expected = Vec::new();
+            if crate::app::write_json_record(&mut expected, &record).is_ok() {
+                if let Ok(expected_str) = std::str::from_utf8(&expected) {
+                    if let Some(rechecked) = crate::execution::star_scan::canonical_json_bytes(expected_str) {
+                        if rechecked != expected.as_slice() {
+                            return Err(format!(
+                                "canonical_json_bytes mismatch on re-serialized output:\n  fast:     {:?}\n  expected: {:?}",
+                                String::from_utf8_lossy(rechecked),
+                                expected_str,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exercise the same JSON scanner with controlled reader and dictionary choices.
     /// This diagnostic surface is available only in benchmark builds.
     pub fn json_batch_scanner(

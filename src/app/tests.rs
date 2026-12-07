@@ -735,21 +735,26 @@ use std::fs::File;
 use std::io::Write;
 use tempfile::tempdir;
 
-fn run_format_query(format: &str, lines: &[&str], query: &str) -> AppResult<()> {
-    let dir = tempdir().unwrap();
-    let file_path = dir.path().join("test.log");
-    let mut file = File::create(file_path.clone()).unwrap();
-    for line in lines {
-        writeln!(file, "{}", line).unwrap();
+fn run_to_bytes(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    output_mode: OutputMode,
+    threads: usize,
+) -> AppResult<Vec<u8>> {
+    let q = parse_query_input(query_str)?;
+    let registry = Arc::new(functions::register_all()?);
+    let node = plan_query(query_str, q, data_sources, registry.clone())?;
+    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
+    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let stream = physical_plan.get_output_with_memory_limit(variables, registry, threads, None)?;
+    let mut bytes = Vec::new();
+    match output_mode {
+        OutputMode::Json => write_json_stream_threaded(&mut bytes, stream, true, query_str, threads)?,
+        OutputMode::Ndjson => write_json_stream_threaded(&mut bytes, stream, false, query_str, threads)?,
+        OutputMode::Csv => write_csv_stream(&mut bytes, stream, query_str, threads)?,
+        OutputMode::Table => unreachable!("Table output is not captured in bytes tests"),
     }
-    file.sync_all().unwrap();
-    drop(file);
-
-    let data_source = common::types::DataSource::File(file_path, format.to_string(), "it".to_string());
-    let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
-    let result = run(query, data_sources, OutputMode::Csv, 1);
-    dir.close().unwrap();
-    result
+    Ok(bytes)
 }
 
 fn run_format_query_to_vec(
@@ -787,9 +792,26 @@ fn test_run_explain_mode() {
 
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
-    let result = run(query_str, data_sources, OutputMode::Csv, 1);
+    let rows = run_to_vec(query_str, data_sources, 1).unwrap();
 
-    assert_eq!(result, Ok(()));
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("timestamp".to_string(), Value::String("1515734740.494".into())),
+            ("elapsed".to_string(), Value::String("1".into())),
+            ("remote_host".to_string(), Value::String("[MASKEDIPADDRESS]".into())),
+            ("code_and_status".to_string(), Value::String("TCP_DENIED/407".into())),
+            ("bytes".to_string(), Value::String("3922".into())),
+            ("method".to_string(), Value::String("CONNECT".into())),
+            ("url".to_string(), Value::String("d.dropbox.com:443".into())),
+            ("rfc931".to_string(), Value::String("-".into())),
+            (
+                "peer_status_and_peer_host".to_string(),
+                Value::String("HIER_NONE/-".into())
+            ),
+            ("type".to_string(), Value::String("text/html".into())),
+        ]]
+    );
 
     dir.close().unwrap();
 }
@@ -807,37 +829,63 @@ fn test_run_real_flat_log() {
 
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
-    let result = run(
+    let bucket_ts = Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-06-07T18:45:30Z").unwrap());
+
+    let rows = run_to_vec(
         r#"select t, sum(sent_bytes) as s from it group by time_bucket("5 seconds", timestamp) as t order by t asc limit 1"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("t".to_string(), bucket_ts.clone()),
+            ("s".to_string(), Value::Int(42355))
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select time_bucket("5 seconds", timestamp) as t, url_path_bucket(request, 1, "_") as s from it limit 1"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("t".to_string(), bucket_ts.clone()),
+            ("s".to_string(), Value::String("/".into()))
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select time_bucket("5 seconds", timestamp) as t, percentile_disc(0.9) within group (order by backend_processing_time asc) as bps from it group by t"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("t".to_string(), bucket_ts.clone()),
+            ("bps".to_string(), Value::Float(ordered_float::OrderedFloat(0.001035))),
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select time_bucket("5 seconds", timestamp) as t, approx_percentile(0.9) within group (order by backend_processing_time asc) as bps from it group by t"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
-    );
-    assert_eq!(result, Ok(()));
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], ("t".to_string(), bucket_ts));
+    assert_eq!(rows[0][1].0, "bps");
+    match rows[0][1].1 {
+        Value::Float(v) => assert!((v.into_inner() - 0.001035).abs() < 1e-6, "got {v}"),
+        ref other => panic!("expected Float for approx_percentile, got {other:?}"),
+    }
 
     dir.close().unwrap();
 }
@@ -938,29 +986,36 @@ fn test_run_real_jsonl_log() {
 
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
-    let result = run(
-        r#"select b, e.f.g as x from it limit 1"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select b, e.f.g as x from it limit 1"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("b".to_string(), Value::String("123".into())),
+            ("x".to_string(), Value::Int(2)),
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select b, count(e.f.g) as x from it group by b"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("b".to_string(), Value::String("123".into())),
+            ("x".to_string(), Value::Int(1)),
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select x, count(*) as x from it group by d[0] as x"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
-    );
-    assert_eq!(result, Ok(()));
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec![("x".to_string(), Value::Int(1))]]);
 
     dir.close().unwrap();
 }
@@ -981,13 +1036,37 @@ fn test_run_cross_join_jsonl() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // Self cross join: FROM it AS a CROSS JOIN it AS b
-    let result = run(
+    let rows = run_to_vec(
+        r#"select a.x as ax, b.x as bx from it as a cross join it as b"#,
+        data_sources.clone(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(1))],
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(2))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(1))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(2))],
+        ]
+    );
+    // Unaliased colliding output names (`a.x, b.x`) keep the rightmost value in Record.
+    let rows = run_to_vec(
         r#"select a.x, b.x from it as a cross join it as b"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(2))],
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(2))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1008,13 +1087,21 @@ fn test_run_cross_join_comma_syntax() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // Comma-separated FROM items (implicit cross join)
-    let result = run(
-        r#"select a.x, b.x from it as a, it as b"#,
+    let rows = run_to_vec(
+        r#"select a.x as ax, b.x as bx from it as a, it as b"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(1))],
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(2))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(1))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(2))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1036,13 +1123,20 @@ fn test_run_cross_join_with_where() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // Cross join with filter
-    let result = run(
-        r#"select a.x, b.x from it as a cross join it as b where a.x < b.x"#,
+    let rows = run_to_vec(
+        r#"select a.x as ax, b.x as bx from it as a cross join it as b where a.x < b.x"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(2))],
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(3))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1064,13 +1158,20 @@ fn test_run_left_join_jsonl() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // LEFT JOIN with matching condition - all rows match themselves
-    let result = run(
-        r#"select a.x, b.x from it as a left join it as b on a.x = b.x"#,
+    let rows = run_to_vec(
+        r#"select a.x as ax, b.x as bx from it as a left join it as b on a.x = b.x"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(1))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(2))],
+            vec![("ax".to_string(), Value::Int(3)), ("bx".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1090,14 +1191,20 @@ fn test_run_left_join_no_match() {
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    // LEFT JOIN where nothing matches - all right sides should be NULL
-    let result = run(
-        r#"select a.x, b.x from it as a left join it as b on a.x != a.x"#,
+    // LEFT JOIN where nothing matches - all right sides should be MISSING (PartiQL qualified unmatched)
+    let rows = run_to_vec(
+        r#"select a.x as ax, b.x as bx from it as a left join it as b on a.x != a.x"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Missing)],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Missing)],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1118,13 +1225,19 @@ fn test_run_left_outer_join_jsonl() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // LEFT OUTER JOIN - should work identically to LEFT JOIN
-    let result = run(
-        r#"select a.x, b.x from it as a left outer join it as b on a.x = b.x"#,
+    let rows = run_to_vec(
+        r#"select a.x as ax, b.x as bx from it as a left outer join it as b on a.x = b.x"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("ax".to_string(), Value::Int(1)), ("bx".to_string(), Value::Int(1))],
+            vec![("ax".to_string(), Value::Int(2)), ("bx".to_string(), Value::Int(2))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1213,22 +1326,37 @@ fn test_run_union() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // UNION (deduplicates)
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it where x < 3 union select x from it where x > 1"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(2))],
+            vec![("x".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     // UNION ALL (keeps duplicates)
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it where x < 3 union all select x from it where x > 1"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(2))],
+            vec![("x".to_string(), Value::Int(2))],
+            vec![("x".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1249,13 +1377,13 @@ fn test_run_intersect() {
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it where x < 3 intersect select x from it where x > 1"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
-    );
-    assert_eq!(result, Ok(()));
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec![("x".to_string(), Value::Int(2))]]);
 
     dir.close().unwrap();
 }
@@ -1276,13 +1404,19 @@ fn test_run_except() {
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it except select x from it where x > 2"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(2))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1306,31 +1440,30 @@ fn test_integration_mixed_case_keywords() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // Mixed case: SELECT, FROM, WHERE, AND, LIMIT
-    let result = run(
+    let rows = run_to_vec(
         r#"SELECT a, b FROM it WHERE a > 0 AND b > 0 LIMIT 1"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![("a".to_string(), Value::Int(1)), ("b".to_string(), Value::Int(2))]]
     );
-    assert_eq!(result, Ok(()));
 
     // Mixed case: ORDER BY, ASC (lowercase order by to avoid OR prefix match)
-    let result = run(
-        r#"SELECT a FROM it order by a ASC LIMIT 1"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
-    );
-    assert_eq!(result, Ok(()));
+    let rows = run_to_vec(r#"SELECT a FROM it order by a ASC LIMIT 1"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(rows, vec![vec![("a".to_string(), Value::Int(1))]]);
 
     // Mixed case variant with OR
-    let result = run(
-        r#"Select a From it Where a = 1 Or b = 4"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"Select a From it Where a = 1 Or b = 4"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("a".to_string(), Value::Int(1))],
+            vec![("a".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1352,31 +1485,29 @@ fn test_integration_null_missing_propagation() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // IS NULL
-    let result = run(
-        r#"select a from it where b is null"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
-    );
-    assert_eq!(result, Ok(()));
+    let rows = run_to_vec(r#"select a from it where b is null"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(rows, vec![vec![("a".to_string(), Value::Int(1))]]);
 
     // IS NOT MISSING
-    let result = run(
-        r#"select a, b from it where b is not missing"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select a, b from it where b is not missing"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("a".to_string(), Value::Int(1)), ("b".to_string(), Value::Null)],
+            vec![("a".to_string(), Value::Null), ("b".to_string(), Value::Int(2))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     // COALESCE with NULL/MISSING
-    let result = run(
-        r#"select coalesce(b, 0) as b_or_zero from it"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select coalesce(b, 0) as b_or_zero from it"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("b_or_zero".to_string(), Value::Int(0))],
+            vec![("b_or_zero".to_string(), Value::Int(2))],
+            vec![("b_or_zero".to_string(), Value::Int(0))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1398,13 +1529,20 @@ fn test_integration_case_when() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // Multi-branch CASE WHEN with ELSE
-    let result = run(
+    let rows = run_to_vec(
         r#"select case when x < 3 then "low" when x < 8 then "mid" else "high" end as category from it"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("category".to_string(), Value::String("low".into()))],
+            vec![("category".to_string(), Value::String("mid".into()))],
+            vec![("category".to_string(), Value::String("high".into()))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1426,40 +1564,42 @@ fn test_integration_like_between_in() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // LIKE
-    let result = run(
-        r#"select name from it where name like "%ob%""#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
-    );
-    assert_eq!(result, Ok(()));
+    let rows = run_to_vec(r#"select name from it where name like "%ob%""#, data_sources.clone(), 1).unwrap();
+    assert_eq!(rows, vec![vec![("name".to_string(), Value::String("bob".into()))]]);
 
     // BETWEEN
-    let result = run(
+    let rows = run_to_vec(
         r#"select name, age from it where age between 28 and 32"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("name".to_string(), Value::String("bob".into())),
+            ("age".to_string(), Value::Int(30)),
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
     // IN
-    let result = run(
-        r#"select name from it where age in (25, 35)"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select name from it where age in (25, 35)"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("name".to_string(), Value::String("alice".into()))],
+            vec![("name".to_string(), Value::String("carol".into()))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     // NOT LIKE + NOT BETWEEN + NOT IN
-    let result = run(
+    let rows = run_to_vec(
         r#"select name from it where name not like "%a%" and age not between 30 and 40 and age not in (30)"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
-    );
-    assert_eq!(result, Ok(()));
+    )
+    .unwrap();
+    assert!(rows.is_empty(), "expected no matching rows, got {rows:?}");
 
     dir.close().unwrap();
 }
@@ -1480,22 +1620,24 @@ fn test_integration_cast_and_concat() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // CAST to int
-    let result = run(
-        r#"select cast(x as int) as xi from it"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select cast(x as int) as xi from it"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("xi".to_string(), Value::Int(42))],
+            vec![("xi".to_string(), Value::Int(99))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     // String concatenation
-    let result = run(
-        r#"select y || " " || x as combined from it"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select y || " " || x as combined from it"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("combined".to_string(), Value::String("hello 42".into()))],
+            vec![("combined".to_string(), Value::String("world 99".into()))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1515,13 +1657,20 @@ fn test_integration_string_functions() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // UPPER, LOWER, CHAR_LENGTH
-    let result = run(
+    let rows = run_to_vec(
         r#"select upper(name) as u, lower(name) as l, char_length(name) as len from it"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("u".to_string(), Value::String("HELLO WORLD".into())),
+            ("l".to_string(), Value::String("hello world".into())),
+            ("len".to_string(), Value::Int(11)),
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1545,13 +1694,15 @@ fn test_integration_distinct_and_order_by() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // SELECT DISTINCT with ORDER BY
-    let result = run(
-        r#"select distinct x from it order by x asc"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select distinct x from it order by x asc"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(2))],
+            vec![("x".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1573,22 +1724,38 @@ fn test_integration_join_with_aggregation() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // CROSS JOIN
-    let result = run(
+    let rows = run_to_vec(
         r#"select a.id, b.val from it as a cross join it as b limit 3"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(10))],
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(20))],
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(30))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     // LEFT JOIN with ON condition
-    let result = run(
+    let rows = run_to_vec(
         r#"select a.id, b.val from it as a left join it as b on a.id = b.id limit 5"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(10))],
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(20))],
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(10))],
+            vec![("id".to_string(), Value::Int(1)), ("val".to_string(), Value::Int(20))],
+            vec![("id".to_string(), Value::Int(2)), ("val".to_string(), Value::Int(30))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1618,31 +1785,43 @@ fn test_integration_subquery_and_union() {
     assert_eq!(rows, Ok(vec![vec![("x".to_string(), common::types::Value::Int(3))]]));
 
     // UNION
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it where x = 1 union select x from it where x = 3"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     // INTERSECT
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it where x > 1 intersect select x from it where x < 3"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
-    );
-    assert_eq!(result, Ok(()));
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec![("x".to_string(), Value::Int(2))]]);
 
     // EXCEPT
-    let result = run(
+    let rows = run_to_vec(
         r#"select x from it except select x from it where x = 2"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1))],
+            vec![("x".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1663,13 +1842,14 @@ fn test_integration_nullif() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // NULLIF returns NULL when equal, value when not
-    let result = run(
-        r#"select nullif(a, b) as result from it"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"select nullif(a, b) as result from it"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("result".to_string(), Value::Null)],
+            vec![("result".to_string(), Value::Int(2))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1690,12 +1870,22 @@ fn test_integration_json_output_mode() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // JSON output mode
-    let result = run(r#"select x, y from it"#, data_sources.clone(), OutputMode::Json, 1);
-    assert_eq!(result, Ok(()));
+    let json_bytes = run_to_bytes(r#"select x, y from it"#, data_sources.clone(), OutputMode::Json, 1).unwrap();
+    assert_eq!(
+        String::from_utf8(json_bytes).unwrap(),
+        "[{\"x\":1,\"y\":\"hello\"},{\"x\":2,\"y\":\"world\"}]\n"
+    );
+
+    // NDJSON output mode
+    let ndjson_bytes = run_to_bytes(r#"select x, y from it"#, data_sources.clone(), OutputMode::Ndjson, 1).unwrap();
+    assert_eq!(
+        String::from_utf8(ndjson_bytes).unwrap(),
+        "{\"x\":1,\"y\":\"hello\"}\n{\"x\":2,\"y\":\"world\"}\n"
+    );
 
     // CSV output mode (Table mode omitted: prettytable may SIGSEGV without a TTY)
-    let result = run(r#"select x, y from it"#, data_sources.clone(), OutputMode::Csv, 1);
-    assert_eq!(result, Ok(()));
+    let csv_bytes = run_to_bytes(r#"select x, y from it"#, data_sources.clone(), OutputMode::Csv, 1).unwrap();
+    assert_eq!(String::from_utf8(csv_bytes).unwrap(), "1,hello\n2,world\n");
 
     dir.close().unwrap();
 }
@@ -1715,22 +1905,23 @@ fn test_integration_nested_path_and_array() {
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
     // Nested path access
-    let result = run(
-        r#"select a.b.c as deep from it"#,
-        data_sources.clone(),
-        OutputMode::Csv,
-        1,
-    );
-    assert_eq!(result, Ok(()));
+    let rows = run_to_vec(r#"select a.b.c as deep from it"#, data_sources.clone(), 1).unwrap();
+    assert_eq!(rows, vec![vec![("deep".to_string(), Value::Int(42))]]);
 
     // Array index
-    let result = run(
+    let rows = run_to_vec(
         r#"select d[0] as first, d[2] as third from it"#,
         data_sources.clone(),
-        OutputMode::Csv,
         1,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("first".to_string(), Value::Int(10)),
+            ("third".to_string(), Value::Int(30)),
+        ]]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -1764,12 +1955,33 @@ fn test_elb_numeric_aggregation() {
         r#"2019-06-07T18:45:36.559871Z elb1 78.168.134.95:4589 10.0.0.218:80 0.000060 0.004000 0.000040 500 500 0 2048 "GET https://example.com:443/d HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg1/1234 "Root=1-004""#,
         r#"2019-06-07T18:45:37.559871Z elb1 78.168.134.96:4590 10.0.0.219:80 0.000070 0.005000 0.000045 200 200 0 512 "GET https://example.com:443/e HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg1/1234 "Root=1-005""#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "elb",
         lines,
         r#"SELECT elb_status_code, sum(backend_processing_time) as total_bpt, sum(sent_bytes) as total_bytes FROM it GROUP BY elb_status_code"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("elb_status_code".to_string(), Value::String("200".into())),
+                (
+                    "total_bpt".to_string(),
+                    Value::Float(ordered_float::OrderedFloat(0.001035_f64 + 0.002 + 0.005)),
+                ),
+                ("total_bytes".to_string(), Value::Int(43891)),
+            ],
+            vec![
+                ("elb_status_code".to_string(), Value::String("500".into())),
+                (
+                    "total_bpt".to_string(),
+                    Value::Float(ordered_float::OrderedFloat(0.003_f64 + 0.004)),
+                ),
+                ("total_bytes".to_string(), Value::Int(10240)),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1780,8 +1992,24 @@ fn test_elb_order_by_timestamp() {
         r#"2019-06-07T18:45:33.559871Z elb1 78.168.134.92:4586 10.0.0.215:80 0.000036 0.001035 0.000025 200 200 0 42355 "GET https://example.com:443/a HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg1/1234 "Root=1-001""#,
         r#"2019-06-07T18:45:34.559871Z elb1 78.168.134.93:4587 10.0.0.216:80 0.000040 0.002000 0.000030 200 200 0 1024 "GET https://example.com:443/b HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg1/1234 "Root=1-002""#,
     ];
-    let result = run_format_query("elb", lines, r#"SELECT timestamp FROM it ORDER BY timestamp ASC"#);
-    assert_eq!(result, Ok(()));
+    let rows = run_format_query_to_vec("elb", lines, r#"SELECT timestamp FROM it ORDER BY timestamp ASC"#).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![(
+                "timestamp".to_string(),
+                Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-06-07T18:45:33.559871Z").unwrap()),
+            )],
+            vec![(
+                "timestamp".to_string(),
+                Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-06-07T18:45:34.559871Z").unwrap()),
+            )],
+            vec![(
+                "timestamp".to_string(),
+                Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-06-07T18:45:35.559871Z").unwrap()),
+            )],
+        ]
+    );
 }
 
 #[test]
@@ -1793,12 +2021,19 @@ fn test_elb_limit_with_order() {
         r#"2019-06-07T18:45:36.559871Z elb1 78.168.134.95:4589 10.0.0.218:80 0.000060 0.004000 0.000040 200 200 0 900 "GET https://example.com:443/d HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg1/1234 "Root=1-004""#,
         r#"2019-06-07T18:45:37.559871Z elb1 78.168.134.96:4590 10.0.0.219:80 0.000070 0.005000 0.000045 200 200 0 200 "GET https://example.com:443/e HTTP/1.1" "Mozilla/5.0" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/tg1/1234 "Root=1-005""#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "elb",
         lines,
         r#"SELECT sent_bytes FROM it ORDER BY sent_bytes DESC LIMIT 2"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("sent_bytes".to_string(), Value::Int(900))],
+            vec![("sent_bytes".to_string(), Value::Int(500))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1828,12 +2063,31 @@ fn test_alb_aggregate_processing_times() {
         r#"http 2018-07-02T22:23:03.186641Z app/lb/1 192.168.1.4:1003 10.0.0.4:80 0.004 0.040 0.004 500 500 400 4000 "GET http://www.example.com:80/d HTTP/1.1" "curl/7.46.0" - - arn:aws:elasticloadbalancing:us-east-2:123456789012:targetgroup/tg/1 "Root=1-004" "-" "-" 0 2018-07-02T22:22:51.364000Z "forward" "-" "-""#,
         r#"http 2018-07-02T22:23:04.186641Z app/lb/1 192.168.1.5:1004 10.0.0.5:80 0.005 0.050 0.005 200 200 500 5000 "GET http://www.example.com:80/e HTTP/1.1" "curl/7.46.0" - - arn:aws:elasticloadbalancing:us-east-2:123456789012:targetgroup/tg/1 "Root=1-005" "-" "-" 0 2018-07-02T22:22:52.364000Z "forward" "-" "-""#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "alb",
         lines,
         r#"SELECT elb_status_code, sum(request_processing_time) as total_rpt FROM it GROUP BY elb_status_code"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("elb_status_code".to_string(), Value::String("200".into())),
+                (
+                    "total_rpt".to_string(),
+                    Value::Float(ordered_float::OrderedFloat(0.001_f64 + 0.002 + 0.005)),
+                ),
+            ],
+            vec![
+                ("elb_status_code".to_string(), Value::String("500".into())),
+                (
+                    "total_rpt".to_string(),
+                    Value::Float(ordered_float::OrderedFloat(0.003_f64 + 0.004)),
+                ),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1845,12 +2099,20 @@ fn test_alb_order_by_received_bytes() {
         r#"http 2018-07-02T22:23:03.186641Z app/lb/1 192.168.1.4:1003 10.0.0.4:80 0.004 0.040 0.004 200 200 50 4000 "GET http://www.example.com:80/d HTTP/1.1" "curl/7.46.0" - - arn:aws:elasticloadbalancing:us-east-2:123456789012:targetgroup/tg/1 "Root=1-004" "-" "-" 0 2018-07-02T22:22:51.364000Z "forward" "-" "-""#,
         r#"http 2018-07-02T22:23:04.186641Z app/lb/1 192.168.1.5:1004 10.0.0.5:80 0.005 0.050 0.005 200 200 800 5000 "GET http://www.example.com:80/e HTTP/1.1" "curl/7.46.0" - - arn:aws:elasticloadbalancing:us-east-2:123456789012:targetgroup/tg/1 "Root=1-005" "-" "-" 0 2018-07-02T22:22:52.364000Z "forward" "-" "-""#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "alb",
         lines,
         r#"SELECT received_bytes FROM it ORDER BY received_bytes DESC LIMIT 3"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("received_bytes".to_string(), Value::Int(800))],
+            vec![("received_bytes".to_string(), Value::Int(500))],
+            vec![("received_bytes".to_string(), Value::Int(300))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1882,12 +2144,25 @@ fn test_s3_dash_placeholders() {
         r#"owner1 mybucket [06/Feb/2019:00:01:00 +0000] 192.0.2.4 owner1 REQ002 REST.GET.OBJECT key2 "GET /mybucket/key2 HTTP/1.1" 403 AccessDenied 0 0 10 5 "-" "aws-sdk/1.0" - abc2= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader mybucket.s3.amazonaws.com TLSv1.2"#,
         r#"owner1 mybucket [06/Feb/2019:00:02:00 +0000] 192.0.2.5 owner1 REQ003 REST.GET.OBJECT key3 "GET /mybucket/key3 HTTP/1.1" 200 - 2048 2048 60 20 "-" "aws-sdk/1.0" - abc3= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader mybucket.s3.amazonaws.com TLSv1.2"#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "s3",
         lines,
         r#"SELECT error_code, refererr FROM it WHERE error_code = "-""#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("error_code".to_string(), Value::String("-".into())),
+                ("refererr".to_string(), Value::String("-".into())),
+            ],
+            vec![
+                ("error_code".to_string(), Value::String("-".into())),
+                ("refererr".to_string(), Value::String("-".into())),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1902,12 +2177,29 @@ fn test_s3_group_by_http_status() {
         r#"owner1 bkt [01/Jan/2020:00:06:00 +0000] 10.0.0.7 owner1 R7 REST.GET.OBJECT k7 "GET /bkt/k7 HTTP/1.1" 200 - 400 400 40 20 "-" "sdk/1" - g= SigV4 AES AuthHeader bkt.s3.amazonaws.com TLSv1.2"#,
         r#"owner1 bkt [01/Jan/2020:00:07:00 +0000] 10.0.0.8 owner1 R8 REST.GET.OBJECT k8 "GET /bkt/k8 HTTP/1.1" 404 NoSuchKey 0 0 9 4 "-" "sdk/1" - h= SigV4 AES AuthHeader bkt.s3.amazonaws.com TLSv1.2"#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "s3",
         lines,
         r#"SELECT http_status, count(*) as cnt FROM it GROUP BY http_status ORDER BY http_status ASC"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("http_status".to_string(), Value::String("200".into())),
+                ("cnt".to_string(), Value::Int(4)),
+            ],
+            vec![
+                ("http_status".to_string(), Value::String("403".into())),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+            vec![
+                ("http_status".to_string(), Value::String("404".into())),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1917,12 +2209,29 @@ fn test_s3_string_functions() {
         r#"owner1 AnotherBucket [06/Feb/2019:00:01:00 +0000] 192.0.2.4 owner1 REQ002 REST.PUT.OBJECT key2 "PUT /AnotherBucket/key2 HTTP/1.1" 200 - 2048 2048 60 20 "-" "aws-sdk/1.0" - abc2= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader AnotherBucket.s3.amazonaws.com TLSv1.2"#,
         r#"owner1 ThirdBucket [06/Feb/2019:00:02:00 +0000] 192.0.2.5 owner1 REQ003 REST.GET.VERSIONING key3 "GET /ThirdBucket/key3 HTTP/1.1" 200 - 512 512 30 5 "-" "aws-sdk/1.0" - abc3= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader ThirdBucket.s3.amazonaws.com TLSv1.2"#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "s3",
         lines,
         r#"SELECT upper(operation) as op_upper, lower(bucket) as bucket_lower FROM it"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("op_upper".to_string(), Value::String("REST.GET.OBJECT".into())),
+                ("bucket_lower".to_string(), Value::String("mybucket".into())),
+            ],
+            vec![
+                ("op_upper".to_string(), Value::String("REST.PUT.OBJECT".into())),
+                ("bucket_lower".to_string(), Value::String("anotherbucket".into())),
+            ],
+            vec![
+                ("op_upper".to_string(), Value::String("REST.GET.VERSIONING".into())),
+                ("bucket_lower".to_string(), Value::String("thirdbucket".into())),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -1952,13 +2261,19 @@ fn test_squid_like_on_url() {
         r#"1515734743.300      2 [192.168.1.4] TCP_DENIED/407 4100 CONNECT dl.dropbox.com:443 - HIER_NONE/- text/html"#,
         r#"1515734744.400      3 [192.168.1.5] TCP_MISS/200 9200 GET http://slack.com/ - HIER_DIRECT/34.230.68.40 text/html"#,
     ];
-    let result = run_format_query("squid", lines, r#"SELECT url FROM it WHERE url LIKE "%dropbox%""#);
-    assert_eq!(result, Ok(()));
+    let rows = run_format_query_to_vec("squid", lines, r#"SELECT url FROM it WHERE url LIKE "%dropbox%""#).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("url".to_string(), Value::String("d.dropbox.com:443".into()))],
+            vec![("url".to_string(), Value::String("dl.dropbox.com:443".into()))],
+        ]
+    );
 }
 
 #[test]
 fn test_unknown_function_error_at_planning() {
-    let result = run_format_query("jsonl", &[r#"{"a": 1}"#], "SELECT nonexistent_func(a) FROM it");
+    let result = run_format_query_to_vec("jsonl", &[r#"{"a": 1}"#], "SELECT nonexistent_func(a) FROM it");
     assert!(result.is_err());
     let err_msg = format!("{}", result.unwrap_err());
     assert!(
@@ -2000,13 +2315,16 @@ fn test_multi_table_cross_join() {
         common::types::DataSource::File(file_path_b, "jsonl".to_string(), "b".to_string()),
     );
 
-    let result = run(
-        r#"SELECT a.x, b.y FROM a CROSS JOIN b"#,
-        data_sources,
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"SELECT a.x, b.y FROM a CROSS JOIN b"#, data_sources, 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1)), ("y".to_string(), Value::Int(10))],
+            vec![("x".to_string(), Value::Int(1)), ("y".to_string(), Value::Int(20))],
+            vec![("x".to_string(), Value::Int(2)), ("y".to_string(), Value::Int(10))],
+            vec![("x".to_string(), Value::Int(2)), ("y".to_string(), Value::Int(20))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -2042,13 +2360,24 @@ fn test_multi_table_left_join() {
         common::types::DataSource::File(file_path_b, "jsonl".to_string(), "b".to_string()),
     );
 
-    let result = run(
-        r#"SELECT a.x, b.y FROM a LEFT JOIN b ON a.id = b.id"#,
-        data_sources,
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"SELECT a.x, b.y FROM a LEFT JOIN b ON a.id = b.id"#, data_sources, 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("x".to_string(), Value::String("hello".into())),
+                ("y".to_string(), Value::String("alpha".into())),
+            ],
+            vec![
+                ("x".to_string(), Value::String("world".into())),
+                ("y".to_string(), Value::Missing),
+            ],
+            vec![
+                ("x".to_string(), Value::String("foo".into())),
+                ("y".to_string(), Value::String("beta".into())),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -2083,8 +2412,16 @@ fn test_multi_table_comma_join() {
         common::types::DataSource::File(file_path_b, "jsonl".to_string(), "b".to_string()),
     );
 
-    let result = run(r#"SELECT a.x, b.y FROM a, b"#, data_sources, OutputMode::Csv, 1);
-    assert_eq!(result, Ok(()));
+    let rows = run_to_vec(r#"SELECT a.x, b.y FROM a, b"#, data_sources, 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(1)), ("y".to_string(), Value::Int(10))],
+            vec![("x".to_string(), Value::Int(1)), ("y".to_string(), Value::Int(20))],
+            vec![("x".to_string(), Value::Int(2)), ("y".to_string(), Value::Int(10))],
+            vec![("x".to_string(), Value::Int(2)), ("y".to_string(), Value::Int(20))],
+        ]
+    );
 
     dir.close().unwrap();
 }
@@ -2125,8 +2462,8 @@ fn test_multi_table_backward_compat() {
     let data_source = common::types::DataSource::File(file_path, "jsonl".to_string(), "it".to_string());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    let result = run(r#"SELECT * FROM it LIMIT 1"#, data_sources, OutputMode::Csv, 1);
-    assert_eq!(result, Ok(()));
+    let rows = run_to_vec(r#"SELECT * FROM it LIMIT 1"#, data_sources, 1).unwrap();
+    assert_eq!(rows, vec![vec![("x".to_string(), Value::Int(1))]]);
 
     dir.close().unwrap();
 }
@@ -2198,13 +2535,14 @@ fn test_multi_table_with_where_filter() {
         common::types::DataSource::File(file_path_b, "jsonl".to_string(), "b".to_string()),
     );
 
-    let result = run(
-        r#"SELECT a.x, b.y FROM a, b WHERE a.x = b.y"#,
-        data_sources,
-        OutputMode::Csv,
-        1,
+    let rows = run_to_vec(r#"SELECT a.x, b.y FROM a, b WHERE a.x = b.y"#, data_sources, 1).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(2)), ("y".to_string(), Value::Int(2))],
+            vec![("x".to_string(), Value::Int(3)), ("y".to_string(), Value::Int(3))],
+        ]
     );
-    assert_eq!(result, Ok(()));
 
     dir.close().unwrap();
 }
@@ -2244,12 +2582,33 @@ fn test_squid_count_by_status() {
         r#"1515734746.000      7 [10.0.0.7] TCP_HIT/200 12000 GET http://g.com/ - HIER_DIRECT/1.2.3.7 text/html"#,
         r#"1515734747.000      8 [10.0.0.8] TCP_DENIED/403 1800 CONNECT h.com:443 - HIER_NONE/- text/html"#,
     ];
-    let result = run_format_query(
+    let rows = run_format_query_to_vec(
         "squid",
         lines,
         r#"SELECT code_and_status, count(*) as cnt FROM it GROUP BY code_and_status"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ("code_and_status".to_string(), Value::String("TCP_DENIED/407".into())),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+            vec![
+                ("code_and_status".to_string(), Value::String("TCP_MISS/200".into())),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+            vec![
+                ("code_and_status".to_string(), Value::String("TCP_HIT/200".into())),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+            vec![
+                ("code_and_status".to_string(), Value::String("TCP_DENIED/403".into())),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+        ]
     );
-    assert_eq!(result, Ok(()));
 }
 
 #[test]
