@@ -290,6 +290,32 @@ def sortCmp (a b : Value) : Ordering :=
       | some x, some y => cmpNumKey x y
       | _, _ => compare (typeRank a) (typeRank b)
 
+/-- SQL `ORDER BY` direction with explicit NULL/MISSING placement
+(`crate::execution::types::Ordering`). -/
+inductive OrderDir where
+  | asc
+  | desc
+  | ascNullsFirst
+  | descNullsLast
+  deriving DecidableEq, Repr, Inhabited
+
+/-- `compare_values_ordered` (`src/execution/prefix_sort.rs`): applies `OrderDir` to `sortCmp`,
+placing NULL/MISSING first or last independently of ascending/descending order. -/
+def sortCmpDir (d : OrderDir) (a b : Value) : Ordering :=
+  match d with
+  | .asc => sortCmp a b
+  | .desc => (sortCmp a b).swap
+  | .ascNullsFirst =>
+    if a.isAbsent && b.isAbsent then .eq
+    else if a.isAbsent then .lt
+    else if b.isAbsent then .gt
+    else sortCmp a b
+  | .descNullsLast =>
+    if a.isAbsent && b.isAbsent then .eq
+    else if a.isAbsent then .gt
+    else if b.isAbsent then .lt
+    else (sortCmp a b).swap
+
 /-- `value_less_than` (`src/execution/types/accumulator.rs`), the order of the MIN and MAX accumulators:
 numbers exactly, strings, `false < true`; values of different families are incomparable. -/
 def lessThan (a b : Value) : Bool :=
@@ -413,6 +439,16 @@ def arith (op : ArithOp) (a b : Value) : Except EvalError Value :=
     | .int x, .float y => .ok (.float (floatOp op (intToF64 x) y))
     | .float x, .int y => .ok (.float (floatOp op x (intToF64 y)))
     | _, _ => .error .invalidArguments
+
+/-- Unary `-` (`BuiltinKernel::Negate` in `src/functions/arithmetic.rs`): propagates MISSING
+then NULL, checked-negates `Int64` (`i64::MIN` overflows), and flips the IEEE-754 sign bit of
+`Float64` (preserving signed zero and NaN). -/
+def neg : Value → Except EvalError Value
+  | .missing => .ok .missing
+  | .null => .ok .null
+  | .int x => if inI64 (-x) then .ok (.int (-x)) else .error .numericOverflow
+  | .float b => .ok (.float (b ^^^ (0x8000000000000000 : UInt64)))
+  | _ => .error .invalidArguments
 
 end Value
 
@@ -1214,5 +1250,57 @@ theorem arith_mod_no_overflow {x : Int} (hx : inI64 x = true) (y : Int) (hy : y 
     arith .mod (.int x) (.int y) = .ok (.int (x.tmod y)) := by
   have hy0 : (y == 0) = false := beq_false_of_ne hy
   simp [arith, intOp, hy0, inI64_tmod hx y]
+
+/-- Unary negation of `i64::MIN` overflows. -/
+theorem neg_int_min : Value.neg (.int I64Min) = .error .numericOverflow := rfl
+
+theorem sortCmp_refl (a : Value) : sortCmp a a = .eq := by
+  cases a with
+  | int x =>
+    simp only [sortCmp, isAbsent, numKey, Bool.and_self, Bool.false_eq_true, ite_false]
+    exact (cmpNumKey_eq_iff _ _).mpr rfl
+  | float b =>
+    simp only [sortCmp, isAbsent, numKey, Bool.and_self, Bool.false_eq_true, ite_false]
+    exact (cmpNumKey_eq_iff _ _).mpr rfl
+  | str s => exact (strCmp_eq_iff s s).mpr rfl
+  | bool b => cases b <;> rfl
+  | null => rfl
+  | missing => rfl
+
+theorem sortCmp_swap (a b : Value) : sortCmp b a = (sortCmp a b).swap := by
+  cases a <;> cases b <;>
+    simp only [sortCmp, isAbsent, numKey, typeRank, Bool.and_self, Bool.and_false,
+      Bool.false_and, Bool.false_eq_true, ite_true, ite_false]
+  all_goals first | rfl | exact cmpNumKey_swap _ _ | exact strCmp_swap _ _ | (rename_i x y; cases x <;> cases y <;> rfl)
+
+/-- Every `OrderDir` (`ASC`, `DESC`, `ASC NULLS FIRST`, `DESC NULLS LAST`) is reflexive. -/
+theorem sortCmpDir_refl (d : OrderDir) (a : Value) : sortCmpDir d a a = .eq := by
+  cases d with
+  | asc => exact sortCmp_refl a
+  | desc => simp [sortCmpDir, sortCmp_refl]
+  | ascNullsFirst =>
+    simp only [sortCmpDir]
+    cases a.isAbsent <;> simp [sortCmp_refl]
+  | descNullsLast =>
+    simp only [sortCmpDir]
+    cases a.isAbsent <;> simp [sortCmp_refl]
+
+/-- Every `OrderDir` (`ASC`, `DESC`, `ASC NULLS FIRST`, `DESC NULLS LAST`) is swap-antisymmetric. -/
+theorem sortCmpDir_swap (d : OrderDir) (a b : Value) : sortCmpDir d b a = (sortCmpDir d a b).swap := by
+  cases d with
+  | asc => exact sortCmp_swap a b
+  | desc => simp only [sortCmpDir]; rw [sortCmp_swap]
+  | ascNullsFirst =>
+    simp only [sortCmpDir]
+    cases a.isAbsent <;> cases b.isAbsent <;>
+      simp only [Bool.and_self, Bool.and_false, Bool.false_and, Bool.false_eq_true, ite_true, ite_false]
+    · exact sortCmp_swap a b
+    all_goals rfl
+  | descNullsLast =>
+    simp only [sortCmpDir]
+    cases a.isAbsent <;> cases b.isAbsent <;>
+      simp only [Bool.and_self, Bool.and_false, Bool.false_and, Bool.false_eq_true, ite_true, ite_false]
+    · rw [sortCmp_swap]
+    all_goals rfl
 
 end Logq

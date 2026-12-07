@@ -600,6 +600,11 @@ values, as with Rust's `str::chars`. -/
 def likeString (s pat : String) : Bool :=
   likeMatch s.toList (tokenize pat.toList)
 
+/-- Reference semantics of `s ILIKE pat` over ASCII / simple-lowercase-invariant text:
+lowers both operands before applying `likeString`. -/
+def ilikeString (s pat : String) : Bool :=
+  likeString s.toLower pat.toLower
+
 theorem likeString_iff {s pat : String} :
     likeString s pat = true ↔ Like s.toList (tokenize pat.toList) :=
   likeMatch_iff

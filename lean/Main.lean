@@ -163,6 +163,7 @@ mutual
 def parseExpr : SExp → Except String Expr
   | .list [.atom "col", .atom n] => .ok (.col n)
   | .list [.atom "lit", v] => (.lit ·) <$> parseValue v
+  | .list [.atom "neg", a] => (.neg ·) <$> parseExpr a
   | .list [.atom "+", a, b] => return .arith .add (← parseExpr a) (← parseExpr b)
   | .list [.atom "-", a, b] => return .arith .sub (← parseExpr a) (← parseExpr b)
   | .list [.atom "*", a, b] => return .arith .mul (← parseExpr a) (← parseExpr b)
@@ -192,6 +193,7 @@ def parseCond : SExp → Except String Cond
   | .list [.atom "isnull", e, .atom n] => return .isNull (← parseExpr e) (← parseBool01 n)
   | .list [.atom "ismissing", e, .atom n] => return .isMissing (← parseExpr e) (← parseBool01 n)
   | .list [.atom "like", e, p, .atom n] => return .like (← parseExpr e) (← parseExpr p) (← parseBool01 n)
+  | .list [.atom "ilike", e, p, .atom n] => return .ilike (← parseExpr e) (← parseExpr p) (← parseBool01 n)
   | .list (.atom "in" :: e :: .atom n :: items) =>
     return .inList (← parseExpr e) (← parseExprs items) (← parseBool01 n)
   | .list [.atom "truthy", e] => (.truthy ·) <$> parseExpr e
@@ -210,6 +212,8 @@ def parseOrder : SExp → Except String (List (String × Dir))
   | .list (.atom "order" :: items) => items.mapM fun
     | .list [.atom n, .atom "asc"] => .ok (n, .asc)
     | .list [.atom n, .atom "desc"] => .ok (n, .desc)
+    | .list [.atom n, .atom "asc-nf"] => .ok (n, .ascNullsFirst)
+    | .list [.atom n, .atom "desc-nl"] => .ok (n, .descNullsLast)
     | _ => .error "malformed ORDER BY item"
   | _ => .error "malformed ORDER BY"
 
@@ -273,6 +277,16 @@ def parseQuery : SExp → Except String Query
       | _ => .error "malformed key"
     return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
       (← parseHaving hav) (← parseHiddenAggs hid)
+  | .list [.atom "agg-compound", .list (.atom "keys" :: ks), .list (.atom "aggs" :: as),
+      .list (.atom "post" :: postItems), w, o, l, off, hav, hid] => do
+    let keys ← ks.mapM fun
+      | .atom n => .ok n
+      | _ => .error "malformed key"
+    let post ← postItems.mapM fun
+      | .list [.atom n, e] => return (n, ← parseExpr e)
+      | _ => throw "malformed compound post projection"
+    return .agg keys (← as.mapM parseAgg) (← parseWhere w) (← parseOrder o) (← parseLimit l) (← parseOffset off)
+      (← parseHaving hav) (← parseHiddenAggs hid) (some post)
   | .list [.atom "star", .list (.atom "cols" :: cs), w, o, l, off] => do
     let cols ← cs.mapM fun
       | .atom n => .ok n

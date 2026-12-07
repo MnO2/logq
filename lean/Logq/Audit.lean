@@ -59,7 +59,8 @@ assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNum
   eqv_iff_sortCmp_eq compareRel_lt_trans compareRel_eq_sortCmp compareOld_not_transitive
   compareRel_absent compareRel_eq_ok f64TruncToCheckedI64_inI64 f64ToExactI64_iff cmpI64F64_eq
   arith_missing arith_int_add arith_div_zero arith_div_overflow
-  arith_mod_zero arith_mod_min_neg1 inI64_tmod arith_mod_no_overflow
+  arith_mod_zero arith_mod_min_neg1 inI64_tmod arith_mod_no_overflow neg_int_min
+  sortCmpDir_refl sortCmpDir_swap
   strCmp_swap strCmp_le_trans strCmp_lt_trans strCmp_eq_iff lessThan_min_assoc lessThan_max_assoc
 
 -- Aggregation and merging of partial states (including exact integer-only SUM, family-partitioned MIN/MAX, FIRST/LAST, DISTINCT aggregates).

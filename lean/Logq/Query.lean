@@ -52,6 +52,7 @@ the ELSE value NULL. -/
 inductive Expr where
   | col (name : String)
   | lit (v : Value)
+  | neg (e : Expr)
   | arith (op : ArithOp) (a b : Expr)
   | caseWhen (branches : Branches)
   | coalesce (args : Exprs)
@@ -76,6 +77,7 @@ inductive Cond where
   | isNull (e : Expr) (neg : Bool)
   | isMissing (e : Expr) (neg : Bool)
   | like (e p : Expr) (neg : Bool)
+  | ilike (e p : Expr) (neg : Bool)
   | inList (e : Expr) (items : Exprs) (neg : Bool)
   | truthy (e : Expr)
   | and (l r : Cond)
@@ -143,6 +145,10 @@ stops evaluation. -/
 def evalExpr (r : Row) : Expr → Except EvalError Value
   | .col n => .ok (r.get n)
   | .lit v => .ok v
+  | .neg e =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok x => Value.neg x
   | .arith op a b =>
     match evalExpr r a with
     | .error e => .error e
@@ -234,6 +240,17 @@ def evalCond (r : Row) : Cond → Except EvalError Truth
         match v, pv with
         | .str s, .str pat => .ok (some (Like.likeString s pat != neg))
         | _, _ => .error .typeMismatch
+  | .ilike e p neg =>
+    match evalExpr r e with
+    | .error err => .error err
+    | .ok v =>
+      match evalExpr r p with
+      | .error err => .error err
+      | .ok pv =>
+        if v.isAbsent || pv.isAbsent then .ok none else
+        match v, pv with
+        | .str s, .str pat => .ok (some (Like.ilikeString s pat != neg))
+        | _, _ => .error .typeMismatch
   | .inList e items neg =>
     match evalExpr r e with
     | .error err => .error err
@@ -307,6 +324,7 @@ theorem evalCond_eq_eval (r : Row) : (c : Cond) → evalCond r c = c.toForm.eval
   | .isNull .. => rfl
   | .isMissing .. => rfl
   | .like .. => rfl
+  | .ilike .. => rfl
   | .inList .. => rfl
   | .truthy _ => rfl
 
@@ -361,8 +379,18 @@ theorem whereTruth_of_ok (r : Row) (c : Cond) (t : Truth) (h : evalCond r c = .o
 
 /-! ## Queries -/
 
-/-- Sort direction. -/
-abbrev Dir := Sort.Dir
+/-- Sort direction with explicit NULLS FIRST / NULLS LAST (`Value.OrderDir`). -/
+abbrev Dir := Value.OrderDir
+
+/-- Lexicographic comparison over keys using per-key `OrderDir` (`compare_values_ordered`). -/
+def compareRecordsDir {α : Type} : List (α → Value) → List Dir → α → α → Ordering
+  | [], _, _, _ => .eq
+  | k :: ks, ds, a, b =>
+    (sortCmpDir (ds.headD .asc) (k a) (k b)).then (compareRecordsDir ks ds.tail a b)
+
+/-- Stable sort of `rows` by `(keys, dirs)` using `sortCmpDir`. -/
+def directSortDir {α : Type} (keys : List (α → Value)) (dirs : List Dir) (rows : List α) : List α :=
+  rows.mergeSort (fun a b => compareRecordsDir keys dirs a b != .gt)
 
 /-- The aggregate calls of the fragment. -/
 inductive AggCall where
@@ -391,6 +419,7 @@ inductive Query where
   | agg (keys : List String) (aggs : List (String × AggCall)) (where_ : Option Cond)
       (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
       (having : Option Cond := none) (hiddenAggs : List (String × AggCall) := [])
+      (postProj : Option (List (String × Expr)) := none)
   /-- `SELECT * FROM it [WHERE p] [ORDER BY …] [LIMIT n] [OFFSET m]` over rows whose field set
   varies per row (`cols` lists the schema's candidate field names; absent fields evaluate to
   `Value.missing` and are omitted from JSON objects). -/
@@ -438,19 +467,19 @@ def dedup (rows : List (List Value)) : List (List Value) :=
   (rows.foldl (fun (acc : List (List Value) × List (List GKey)) vs =>
     if acc.2.contains (rowKey vs) then acc else (acc.1 ++ [vs], acc.2 ++ [rowKey vs])) ([], [])).1
 
-/-- ORDER BY over output columns: the stable sort of `Logq.Sort` by `compare_values`. -/
+/-- ORDER BY over output columns: stable sort under `sortCmpDir`. -/
 def orderRows (cols : List String) (order : List (String × Dir)) (rows : List (List Value)) :
     List (List Value) :=
   let idx := fun (c : String) => cols.findIdx (· == c)
   let keys : List (List Value → Value) := order.map fun (c, _) => fun vs => vs.getD (idx c) .null
   let dirs : List Dir := order.map (·.2)
-  Sort.directSort sortCmp keys dirs rows
+  directSortDir keys dirs rows
 
-/-- ORDER BY over key positions: the stable sort of `Logq.Sort` by `compare_values` of the values
-at `pos` (a position past the row reads NULL). `orderRows` is the case of output-column names. -/
+/-- ORDER BY over key positions: stable sort under `sortCmpDir` of the values at `pos`
+(a position past the row reads NULL). -/
 def orderRowsAt (pos : List Nat) (dirs : List Dir) (rows : List (List Value)) :
     List (List Value) :=
-  Sort.directSort sortCmp (pos.map fun i (vs : List Value) => vs.getD i .null) dirs rows
+  directSortDir (pos.map fun i (vs : List Value) => vs.getD i .null) dirs rows
 
 /-- Whether a projection item passes the input column `c` through unchanged (`c AS w`). -/
 def selectsCol (c : String) (item : String × Expr) : Bool :=
@@ -583,15 +612,39 @@ def filterHaving (cols : List String) (hav : Option Cond)
     rows.foldlM (init := []) fun acc vs => do
       if ← passesWhere (cols.zip vs) (some c) then return acc ++ [vs] else return acc
 
+/-- Apply optional compound post-projection, `HAVING`, hidden-column stripping, `ORDER BY`,
+and `OFFSET`/`LIMIT` to finalized group rows. -/
+def finishAggRows (allCols visibleCols : List String) (postProj : Option (List (String × Expr)))
+    (hav : Option Cond) (hidEmpty : Bool) (order : List (String × Dir))
+    (lim off : Option Nat) (rows : List (List Value)) : Except EvalError Result := do
+  match postProj with
+  | none =>
+    let out ← filterHaving allCols hav rows
+    let out := if hidEmpty then out else out.map (·.take visibleCols.length)
+    let out := if order.isEmpty then out else orderRows visibleCols order out
+    return ⟨visibleCols, applyOffsetLimit off lim out⟩
+  | some items =>
+    let postCols := items.map (·.1)
+    let combinedCols := postCols ++ allCols
+    let postRows ← rows.mapM fun rawRow => do
+      let env := allCols.zip rawRow
+      let postVals ← project env items
+      return postVals ++ rawRow
+    let filtered ← filterHaving combinedCols hav postRows
+    let visible := filtered.map (·.take postCols.length)
+    let out := if order.isEmpty then visible else orderRows postCols order visible
+    return ⟨postCols, applyOffsetLimit off lim out⟩
+
 /-- The output columns of a query. -/
 def Query.columns : Query → List String
   | .scan _ proj _ _ _ _ => proj.map (·.1)
-  | .agg keys aggs _ _ _ _ _ _ => keys ++ aggs.map (·.1)
+  | .agg keys aggs _ _ _ _ _ _ none => keys ++ aggs.map (·.1)
+  | .agg _ _ _ _ _ _ _ _ (some items) => items.map (·.1)
   | .star cols _ _ _ _ => cols
 
 /-- The LIMIT of a query. -/
 def Query.limit : Query → Option Nat
-  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ _ _ | .star _ _ _ lim _ => lim
+  | .scan _ _ _ _ lim _ | .agg _ _ _ _ lim _ _ _ _ | .star _ _ _ lim _ => lim
 
 /-- Run a query whose LIMIT is not 0. -/
 def runQueryRows (rows : List Row) : Query → Except EvalError Result
@@ -608,15 +661,12 @@ def runQueryRows (rows : List Row) : Query → Except EvalError Result
       let out := if distinct then dedup out else out
       let out := if order.isEmpty then out else orderDistinct proj order out
       return ⟨cols, applyOffsetLimit off lim out⟩
-  | .agg keys aggs w order lim off hav hid => do
+  | .agg keys aggs w order lim off hav hid postProj => do
     let visibleCols := keys ++ aggs.map (·.1)
     let allAggs := aggs ++ hid
     let allCols := keys ++ allAggs.map (·.1)
     let out ← aggregate keys allAggs w rows
-    let out ← filterHaving allCols hav out
-    let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
-    let out := if order.isEmpty then out else orderRows visibleCols order out
-    return ⟨visibleCols, applyOffsetLimit off lim out⟩
+    finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
   | .star cols w order lim off => do
     let proj := cols.map fun c => (c, Expr.col c)
     let streaming := order.isEmpty
@@ -658,15 +708,12 @@ def runQueryChunked (chunks : List (List Row)) (q : Query) : Except EvalError Re
   if q.limit == some 0 then .ok ⟨q.columns, []⟩
   else match q with
   | .scan .. | .star .. => runQueryRows chunks.flatten q
-  | .agg keys aggs w order lim off hav hid => do
+  | .agg keys aggs w order lim off hav hid postProj => do
     let visibleCols := keys ++ aggs.map (·.1)
     let allAggs := aggs ++ hid
     let allCols := keys ++ allAggs.map (·.1)
     let out ← aggregateChunked keys allAggs w chunks
-    let out ← filterHaving allCols hav out
-    let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
-    let out := if order.isEmpty then out else orderRows visibleCols order out
-    return ⟨visibleCols, applyOffsetLimit off lim out⟩
+    finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
 
 /-- `LIMIT 0` never fails and returns no rows, whatever the input. -/
 theorem runQuery_limit_zero (rows : List Row) (q : Query) (h : q.limit = some 0) :
@@ -752,7 +799,7 @@ def orderKeySpec (proj : List (String × Expr)) (c : String) (p : List Value × 
 from each row's projection or input, and keep the projections. -/
 def orderSpec (proj : List (String × Expr)) (order : List (String × Dir))
     (pairs : List (List Value × Row)) : List (List Value) :=
-  (Sort.directSort sortCmp (order.map fun (c, _) => orderKeySpec proj c) (order.map (·.2))
+  (directSortDir (order.map fun (c, _) => orderKeySpec proj c) (order.map (·.2))
     pairs).map (·.1)
 
 private theorem project_ok (r : Row) : ∀ (proj : List (String × Expr)) (vs : List Value),
@@ -893,18 +940,17 @@ private theorem orderExt_key (proj : List (String × Expr)) (order : List (Strin
 
 /-- `compare_records` reads records only through its keys: keys that agree on two records
 compare them alike. -/
-private theorem compareRecords_congr {κ α γ β : Type} (cmpV : β → β → Ordering)
-    (g : κ → α → β) (g' : κ → γ → β) (f : γ → α) (a b : γ) :
+private theorem compareRecords_congr {κ α γ : Type}
+    (g : κ → α → Value) (g' : κ → γ → Value) (f : γ → α) (a b : γ) :
     ∀ (ks : List κ) (dirs : List Dir), (∀ k ∈ ks, g k (f a) = g' k a ∧ g k (f b) = g' k b) →
-      Sort.compareRecords cmpV (ks.map g) dirs (f a) (f b) =
-        Sort.compareRecords cmpV (ks.map g') dirs a b
+      compareRecordsDir (ks.map g) dirs (f a) (f b) =
+        compareRecordsDir (ks.map g') dirs a b
   | [], _, _ => rfl
   | k :: ks, dirs, h => by
     obtain ⟨ha, hb⟩ := h k List.mem_cons_self
-    have ih := compareRecords_congr cmpV g g' f a b ks dirs.tail
+    have ih := compareRecords_congr g g' f a b ks dirs.tail
       (fun k hk => h k (List.mem_cons_of_mem _ hk))
-    simp only [Sort.compareRecords, List.map_cons, Sort.keyCmps, Sort.lexCmp_cons, Sort.keyCmp]
-      at ih ⊢
+    simp only [compareRecordsDir, List.map_cons] at ih ⊢
     rw [ha, hb, ih]
 
 /-- Sorting the rows projected with hidden columns and dropping them is SQL's ORDER BY. -/
@@ -926,19 +972,19 @@ private theorem orderScan_ext (proj : List (String × Expr)) (order : List (Stri
     rw [← h]
     rfl
   have hagree : ∀ a ∈ pairs, ∀ b ∈ pairs,
-      (Sort.compareRecords sortCmp (ks.map g') (order.map (·.2)) a b != .gt) =
-        (Sort.compareRecords sortCmp (ks.map g) (order.map (·.2)) (orderExt order a)
+      (compareRecordsDir (ks.map g') (order.map (·.2)) a b != .gt) =
+        (compareRecordsDir (ks.map g) (order.map (·.2)) (orderExt order a)
           (orderExt order b) != .gt) := by
     intro a ha b hb
-    rw [compareRecords_congr sortCmp g g' (orderExt order) a b ks (order.map (·.2))]
+    rw [compareRecords_congr g g' (orderExt order) a b ks (order.map (·.2))]
     intro x hx
     obtain ⟨⟨c, d⟩, j⟩ := x
     exact ⟨orderExt_key proj order a (hp a ha) c d j hx, orderExt_key proj order b (hp b hb) c d j hx⟩
   show ((pairs.map (orderExt order)).mergeSort fun a b =>
-        Sort.compareRecords sortCmp ((orderPositions proj order).map fun i (vs : List Value) =>
+        compareRecordsDir ((orderPositions proj order).map fun i (vs : List Value) =>
           vs.getD i .null) (order.map (·.2)) a b != .gt).map (·.take proj.length) =
       (pairs.mergeSort fun a b =>
-        Sort.compareRecords sortCmp (order.map fun (c, _) => orderKeySpec proj c)
+        compareRecordsDir (order.map fun (c, _) => orderKeySpec proj c)
           (order.map (·.2)) a b != .gt).map (·.1)
   rw [himpl, hspec, ← List.map_mergeSort hagree, List.map_map]
   apply List.map_congr_left
@@ -1078,7 +1124,7 @@ theorem having_pushdown_sum_error_unsound :
   have h2 : (runQuery rows qWhere).map Result.rows = .ok [] := by
     simp [qWhere, pred, rows, runQuery, Query.limit, runQueryRows, aggregate, passesWhere,
       whereTruth, Cond.toForm, Form.fold, constVal, Form.eval, evalCond, evalExpr, Row.get,
-      compareRel, eqv, Value.isAbsent, gkey, Truth.passes, filterHaving,
+      compareRel, eqv, Value.isAbsent, gkey, Truth.passes, finishAggRows, filterHaving,
       applyOffsetLimit, Bind.bind, Except.bind, Pure.pure, Except.pure, Except.map]
   rw [h1, h2] at h
   cases h

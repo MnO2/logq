@@ -142,7 +142,7 @@ const BIG_INTS: [i64; 8] = [
     i64::MIN,
     1_000_000,
 ];
-const STRINGS: [&str; 15] = [
+const STRINGS: [&str; 18] = [
     "",
     "a",
     "ab",
@@ -158,9 +158,13 @@ const STRINGS: [&str; 15] = [
     "it's",
     "say \"hi\"",
     "a\\d",
+    "Error",
+    "AbC",
+    "CHROME/1",
 ];
-const PATTERNS: [&str; 15] = [
-    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%", "%'%", "%\"%", "a\\_",
+const PATTERNS: [&str; 18] = [
+    "%", "%error%", "a_b", "a%", "%b", "_", "", "%_%", "ab", "日%", "%/1", "%\n%", "%'%", "%\"%", "a\\_", "%ERROR%",
+    "A_c", "chrome/%",
 ];
 
 impl V {
@@ -222,6 +226,7 @@ impl V {
 enum E {
     Col(&'static str),
     Lit(V),
+    Neg(Box<E>),
     Arith(&'static str, Box<E>, Box<E>),
     Case(Vec<(C, E)>, Option<Box<E>>),
     Coalesce(Vec<E>),
@@ -238,6 +243,7 @@ enum C {
     IsNull(E, bool),
     IsMissing(E, bool),
     Like(E, E, bool),
+    ILike(E, E, bool),
     In(E, Vec<E>, bool),
     Truthy(E),
     Between(E, E, E, bool),
@@ -276,7 +282,8 @@ mod level {
     pub const PREDICATE: u8 = 6;
     pub const ADDITIVE: u8 = 7;
     pub const MULTIPLICATIVE: u8 = 8;
-    pub const ATOM: u8 = 9;
+    pub const UNARY: u8 = 9;
+    pub const ATOM: u8 = 10;
 }
 
 /// `text`, which binds at `strength`, in a position that requires `min`: parenthesized where
@@ -299,6 +306,16 @@ impl E {
         match self {
             E::Col(name) => (*name).into(),
             E::Lit(v) => v.sql(rng),
+            E::Neg(inner) => {
+                let operand = inner.sql_at(rng, level::UNARY);
+                // Avoid emitting `--` which starts a SQL line comment.
+                let text = if operand.starts_with('-') {
+                    format!("-({operand})")
+                } else {
+                    format!("-{operand}")
+                };
+                parenthesize(rng, text, level::UNARY, min)
+            }
             E::Arith(op, a, b) => {
                 let strength = if matches!(*op, "+" | "-") {
                     level::ADDITIVE
@@ -333,6 +350,7 @@ impl E {
         match self {
             E::Col(name) => format!("(col {name})"),
             E::Lit(v) => format!("(lit {})", v.model()),
+            E::Neg(a) => format!("(neg {})", a.model()),
             E::Arith(op, a, b) => format!("({op} {} {})", a.model(), b.model()),
             E::Case(branches, otherwise) => {
                 let mut out = String::from("(case");
@@ -386,6 +404,10 @@ impl C {
                 format!("{} {}like {}", e.sql_at(rng, p), not(*neg), pattern.sql_at(rng, p + 1)),
                 p,
             ),
+            C::ILike(e, pattern, neg) => (
+                format!("{} {}ilike {}", e.sql_at(rng, p), not(*neg), pattern.sql_at(rng, p + 1)),
+                p,
+            ),
             C::In(e, items, neg) => {
                 let subject = e.sql_at(rng, p);
                 let items: Vec<_> = items.iter().map(|i| i.sql(rng)).collect();
@@ -422,6 +444,7 @@ impl C {
             C::IsNull(e, n) => format!("(isnull {} {})", e.model(), neg(*n)),
             C::IsMissing(e, n) => format!("(ismissing {} {})", e.model(), neg(*n)),
             C::Like(e, pattern, n) => format!("(like {} {} {})", e.model(), pattern.model(), neg(*n)),
+            C::ILike(e, pattern, n) => format!("(ilike {} {} {})", e.model(), pattern.model(), neg(*n)),
             C::In(e, items, n) => {
                 let items: Vec<_> = items.iter().map(E::model).collect();
                 format!("(in {} {} {})", e.model(), neg(*n), items.join(" "))
@@ -555,7 +578,7 @@ impl Gen<'_> {
     }
 
     fn numeric(&mut self, depth: usize) -> E {
-        match self.rng.below(if depth == 0 { 3 } else { 5 }) {
+        match self.rng.below(if depth == 0 { 3 } else { 6 }) {
             0 => E::Col(self.rng.pick(&["x", "y", "k"])),
             1 => E::Lit(if self.rng.chance(60) {
                 V::Int(self.rng.below(12) as i64 - 3)
@@ -563,6 +586,7 @@ impl Gen<'_> {
                 V::Float(self.rng.pick(&NICE_FLOATS))
             }),
             2 => E::Lit(V::Int(self.rng.pick(&BIG_INTS))),
+            3 => E::Neg(Box::new(self.numeric(depth - 1))),
             _ => E::Arith(
                 self.rng.pick(&["+", "-", "*", "/", "%"]),
                 Box::new(self.numeric(depth - 1)),
@@ -641,7 +665,11 @@ impl Gen<'_> {
                 } else {
                     self.expr(depth)
                 };
-                C::Like(e, pattern, self.rng.chance(30))
+                if self.rng.chance(40) {
+                    C::ILike(e, pattern, self.rng.chance(30))
+                } else {
+                    C::Like(e, pattern, self.rng.chance(30))
+                }
             }
             4 => {
                 let usual = self.column();
@@ -749,7 +777,7 @@ impl Gen<'_> {
             if self.rng.chance(45) {
                 for (c, _) in &columns {
                     if self.rng.chance(70) {
-                        order.push((c.clone(), self.rng.chance(50)));
+                        order.push((c.clone(), random_order_dir(self.rng)));
                     }
                 }
             }
@@ -764,11 +792,11 @@ impl Gen<'_> {
     /// ORDER BY keys on input columns, which the outputs (`c0`, `c1`, …) never name: a key the
     /// SELECT list selects as a bare column reads that output, any other a hidden column
     /// (`runQuery_orderInput`).
-    fn push_input_keys(&mut self, order: &mut Vec<(String, bool)>) {
+    fn push_input_keys(&mut self, order: &mut Vec<(String, OrderDir)>) {
         for _ in 0..1 + self.rng.below(2) {
             let key = (
                 self.rng.pick(&["k", "x", "y", "s", "b"]).to_string(),
-                self.rng.chance(50),
+                random_order_dir(self.rng),
             );
             let at = self.rng.below(order.len() + 1);
             order.insert(at, key);
@@ -777,7 +805,7 @@ impl Gen<'_> {
 
     /// ORDER BY every output column of a DISTINCT scan, a bare column sometimes by its input name
     /// (`SELECT DISTINCT x AS c0 … ORDER BY x`), which reads the same output column.
-    fn distinct_order(&mut self, columns: &[(String, E)]) -> Vec<(String, bool)> {
+    fn distinct_order(&mut self, columns: &[(String, E)]) -> Vec<(String, OrderDir)> {
         columns
             .iter()
             .map(|(c, e)| {
@@ -785,7 +813,7 @@ impl Gen<'_> {
                     E::Col(name) if self.rng.chance(50) => (*name).to_string(),
                     _ => c.clone(),
                 };
-                (key, self.rng.chance(50))
+                (key, random_order_dir(self.rng))
             })
             .collect()
     }
@@ -818,7 +846,7 @@ impl Gen<'_> {
         distinct: bool,
         columns: &[(String, E)],
         filter: &Option<C>,
-        order: &[(String, bool)],
+        order: &[(String, OrderDir)],
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Query {
@@ -873,7 +901,7 @@ impl Gen<'_> {
         let mut order: Vec<_> = columns
             .iter()
             .take(keys)
-            .map(|(c, _)| (c.clone(), self.rng.chance(50)))
+            .map(|(c, _)| (c.clone(), random_order_dir(self.rng)))
             .collect();
         if self.rng.chance(35) {
             self.push_input_keys(&mut order);
@@ -904,7 +932,7 @@ impl Gen<'_> {
         let order: Vec<_> = columns
             .iter()
             .take(prefix)
-            .map(|c| (c.clone(), self.rng.chance(50)))
+            .map(|c| (c.clone(), random_order_dir(self.rng)))
             .collect();
         let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 5, 50]));
         let offset = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 2, 3, 50]));
@@ -969,7 +997,10 @@ impl Gen<'_> {
         let (order, limit, offset, compare) = if keys.is_empty() {
             (Vec::new(), None, None, Compare::Exact)
         } else if self.rng.chance(50) {
-            let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
+            let order: Vec<_> = columns
+                .iter()
+                .map(|c| (c.clone(), random_order_dir(self.rng)))
+                .collect();
             (order, self.limit(), self.offset(), Compare::Exact)
         } else {
             (Vec::new(), None, None, Compare::Multiset)
@@ -1222,7 +1253,10 @@ impl Gen<'_> {
                 Compare::Exact,
             )
         } else if self.rng.chance(65) {
-            let order: Vec<_> = columns.iter().map(|c| (c.clone(), self.rng.chance(50))).collect();
+            let order: Vec<_> = columns
+                .iter()
+                .map(|c| (c.clone(), random_order_dir(self.rng)))
+                .collect();
             (order, self.limit(), self.offset(), Compare::Exact)
         } else {
             (Vec::new(), None, None, Compare::Multiset)
@@ -1271,13 +1305,15 @@ impl Gen<'_> {
         Query { sql, model, compare }
     }
 
-    /// Randomized coverage of modern SQL features added across Batches 1–3:
-    /// 0: `ORDER BY <expr>` with input-row name binding (including SELECT alias shadowing `0 - x AS x`),
-    /// 1: 1-based positional `ORDER BY` ordinals (`ORDER BY 2 DESC, 1 ASC`) on scan and grouped queries,
+    /// Randomized coverage of modern SQL features added across Rounds 1–3:
+    /// 0: `ORDER BY <expr>` with input-row name binding (`+ - * %`, unary `-`, SELECT alias shadowing `0 - x AS x`),
+    /// 1: 1-based positional `ORDER BY` ordinals (`ORDER BY 2 DESC NULLS LAST, 1 ASC NULLS FIRST`) on scan and grouped queries,
     /// 2: `FROM it AS t` and `FROM it t` mixing qualified `t.col` and bare `col`,
-    /// 3: `SELECT VALUE <col> FROM it ... ORDER BY <input_col>`.
+    /// 3: `SELECT VALUE <col> FROM it ... ORDER BY <input_col> [NULLS FIRST/LAST]`,
+    /// 4: Compound `SELECT` aggregate expression + `HAVING` referencing compound alias + `ORDER BY` compound alias,
+    /// 5: `ORDER BY <expr>` referencing a pure `SELECT` alias (`select k, x + 1 as s ... order by (-s) * 2`).
     fn modern_sql_query(&mut self, variant: usize) -> Query {
-        match variant % 4 {
+        match variant % 6 {
             0 => {
                 // `ORDER BY <arith_expr>` with optional shadowing alias `0 - x AS x`.
                 let shadow = self.rng.chance(60);
@@ -1291,14 +1327,19 @@ impl Gen<'_> {
                 };
                 let columns = [("c0".to_string(), self.column()), col1];
                 let filter = self.rng.chance(45).then(|| self.cond(1));
-                let ord_expr = E::Arith(
-                    self.rng.pick(&["+", "-", "*"]),
+                let base_arith = E::Arith(
+                    self.rng.pick(&["+", "-", "*", "%"]),
                     Box::new(E::Col(self.rng.pick(&["x", "y"]))),
                     Box::new(E::Lit(V::Int(self.rng.below(5) as i64 - 1))),
                 );
-                let ord_dir = self.rng.chance(50);
+                let ord_expr = if self.rng.chance(40) {
+                    E::Neg(Box::new(base_arith))
+                } else {
+                    base_arith
+                };
+                let ord_dir = random_order_dir(self.rng);
                 let tie_col = self.rng.pick(&["k", "c0"]).to_string();
-                let tie_dir = self.rng.chance(50);
+                let tie_dir = random_order_dir(self.rng);
                 let limit = self.limit();
                 let offset = self.offset();
                 let rng = &mut *self.rng;
@@ -1311,8 +1352,8 @@ impl Gen<'_> {
                     sql,
                     " order by {} {}, {tie_col} {}",
                     ord_expr.sql(rng),
-                    if ord_dir { "desc" } else { "asc" },
-                    if tie_dir { "desc" } else { "asc" }
+                    ord_dir.sql_explicit(),
+                    tie_dir.sql_explicit()
                 )
                 .unwrap();
                 if let Some(n) = limit {
@@ -1347,8 +1388,8 @@ impl Gen<'_> {
                     let columns: Vec<(String, E)> = (0..3).map(|i| (format!("c{i}"), self.expr(1))).collect();
                     let pos1 = 1 + self.rng.below(3);
                     let pos2 = 1 + (pos1 % 3);
-                    let dir1 = self.rng.chance(50);
-                    let dir2 = self.rng.chance(50);
+                    let dir1 = random_order_dir(self.rng);
+                    let dir2 = random_order_dir(self.rng);
                     let rng = &mut *self.rng;
                     let items: Vec<_> = columns.iter().map(|(c, e)| format!("{} as {c}", e.sql(rng))).collect();
                     let mut sql = format!("select {} from it", items.join(", "));
@@ -1358,8 +1399,8 @@ impl Gen<'_> {
                     write!(
                         sql,
                         " order by {pos1} {}, {pos2} {}",
-                        if dir1 { "desc" } else { "asc" },
-                        if dir2 { "desc" } else { "asc" }
+                        dir1.sql_explicit(),
+                        dir2.sql_explicit()
                     )
                     .unwrap();
                     if let Some(n) = limit {
@@ -1387,8 +1428,8 @@ impl Gen<'_> {
                     let agg_func = self.rng.pick(&["countstar", "count", "min", "max"]);
                     let arg = (agg_func != "countstar").then(|| E::Col(self.rng.pick(&["x", "y", "s"])));
                     let agg = Agg { func: agg_func, arg };
-                    let dir1 = self.rng.chance(50);
-                    let dir2 = self.rng.chance(50);
+                    let dir1 = random_order_dir(self.rng);
+                    let dir2 = random_order_dir(self.rng);
                     let agg_first = self.rng.chance(50);
                     let rng = &mut *self.rng;
                     let agg_text = agg_sql(&agg, rng);
@@ -1404,8 +1445,8 @@ impl Gen<'_> {
                     write!(
                         sql,
                         " group by k order by 2 {}, 1 {}",
-                        if dir1 { "desc" } else { "asc" },
-                        if dir2 { "desc" } else { "asc" }
+                        dir1.sql_explicit(),
+                        dir2.sql_explicit()
                     )
                     .unwrap();
                     if let Some(n) = limit {
@@ -1467,7 +1508,7 @@ impl Gen<'_> {
                     filter_col.to_string()
                 };
                 let filter = use_filter.then(|| C::Cmp("!=", E::Col(filter_col), E::Lit(filter_lit.clone())));
-                let dir = self.rng.chance(50);
+                let dir = random_order_dir(self.rng);
                 let limit = self.limit();
                 let rng = &mut *self.rng;
                 let from = if use_as { "from it as t" } else { "from it t" };
@@ -1475,14 +1516,14 @@ impl Gen<'_> {
                 if use_filter {
                     write!(sql, " where {filter_qual} != {}", filter_lit.sql(rng)).unwrap();
                 }
-                write!(sql, " order by {q_ord} {}", if dir { "desc" } else { "asc" }).unwrap();
+                write!(sql, " order by {q_ord} {}", dir.sql_explicit()).unwrap();
                 if let Some(n) = limit {
                     write!(sql, " limit {n}").unwrap();
                 }
                 let model = format!(
                     "(scan 0 (proj (c0 (col {c0_name})) (c1 (col {c1_name}))) {} (order ({ord_name} {})) {} (offset))",
                     where_model(&filter),
-                    if dir { "desc" } else { "asc" },
+                    dir.model(),
                     limit_model(limit)
                 );
                 Query {
@@ -1491,12 +1532,12 @@ impl Gen<'_> {
                     compare: Compare::Exact,
                 }
             }
-            _ => {
+            3 => {
                 // `SELECT VALUE <col> FROM it [WHERE ...] ORDER BY <input_col> [LIMIT ...]`.
                 let val_col = self.rng.pick(&["k", "x", "y", "s", "b"]);
                 let ord_col = self.rng.pick(&["k", "x", "y", "s", "b"]);
                 let filter = self.rng.chance(50).then(|| self.cond(1));
-                let dir = self.rng.chance(50);
+                let dir = random_order_dir(self.rng);
                 let limit = self.limit();
                 let offset = self.offset();
                 let rng = &mut *self.rng;
@@ -1504,7 +1545,7 @@ impl Gen<'_> {
                 if let Some(c) = &filter {
                     write!(sql, " where {}", c.sql(rng)).unwrap();
                 }
-                write!(sql, " order by {ord_col} {}", if dir { "desc" } else { "asc" }).unwrap();
+                write!(sql, " order by {ord_col} {}", dir.sql_explicit()).unwrap();
                 if let Some(n) = limit {
                     write!(sql, " limit {n}").unwrap();
                 }
@@ -1514,7 +1555,142 @@ impl Gen<'_> {
                 let model = format!(
                     "(scan 0 (proj ({val_col} (col {val_col}))) {} (order ({ord_col} {})) {} {})",
                     where_model(&filter),
-                    if dir { "desc" } else { "asc" },
+                    dir.model(),
+                    limit_model(limit),
+                    offset_model(offset)
+                );
+                Query {
+                    sql,
+                    model,
+                    compare: Compare::Exact,
+                }
+            }
+            4 => {
+                // Compound aggregate in SELECT + HAVING referencing the compound alias + ORDER BY.
+                let agg_func = self.rng.pick(&["countstar", "count", "sum", "avg"]);
+                let agg_col = self.rng.pick(&["y", "x"]);
+                let agg = Agg {
+                    func: agg_func,
+                    arg: (agg_func != "countstar").then_some(E::Col(agg_col)),
+                };
+                let delta = V::Int(self.rng.below(5) as i64 + 1);
+                let op = self.rng.pick(&["+", "-", "*"]);
+                let negate_compound = self.rng.chance(30);
+                let filter = self.rng.chance(40).then(|| self.cond(1));
+                let threshold = V::Int(self.rng.below(8) as i64 - 2);
+                let rel = self.rng.pick(&[">", ">=", "<", "<=", "!="]);
+                let use_null_hav = self.rng.chance(25);
+                let dir_r = random_order_dir(self.rng);
+                let dir_k = random_order_dir(self.rng);
+                let limit = self.limit();
+                let offset = self.offset();
+                let rng = &mut *self.rng;
+                let agg_text = agg_sql(&agg, rng);
+                let compound_sql = if negate_compound {
+                    format!("-({agg_text} {op} {})", delta.sql(rng))
+                } else {
+                    format!("{agg_text} {op} {}", delta.sql(rng))
+                };
+                let (hav_sql, hav_cond) = if use_null_hav {
+                    let neg = rng.chance(50);
+                    (
+                        format!("r is {}null", if neg { "not " } else { "" }),
+                        C::IsNull(E::Col("r"), neg),
+                    )
+                } else {
+                    (
+                        format!("r {rel} {}", threshold.sql(rng)),
+                        C::Cmp(rel, E::Col("r"), E::Lit(threshold.clone())),
+                    )
+                };
+                let mut sql = format!("select k, {compound_sql} as r from it");
+                if let Some(c) = &filter {
+                    write!(sql, " where {}", c.sql(rng)).unwrap();
+                }
+                write!(sql, " group by k having {hav_sql}").unwrap();
+                let order = vec![("r".to_string(), dir_r), ("k".to_string(), dir_k)];
+                push_order_limit(&mut sql, rng, &order, limit, offset);
+                let agg_model = match &agg.arg {
+                    None => "(_a0 countstar)".to_string(),
+                    Some(e) => format!("(_a0 {} {})", agg.func, e.model()),
+                };
+                let base_post = E::Arith(op, Box::new(E::Col("_a0")), Box::new(E::Lit(delta)));
+                let r_expr = if negate_compound {
+                    E::Neg(Box::new(base_post))
+                } else {
+                    base_post
+                };
+                let model = format!(
+                    "(agg-compound (keys k) (aggs {agg_model}) (post (k (col k)) (r {})) {} {} {} {} (having {}) (hidden))",
+                    r_expr.model(),
+                    where_model(&filter),
+                    order_model(&order),
+                    limit_model(limit),
+                    offset_model(offset),
+                    hav_cond.model(),
+                );
+                Query {
+                    sql,
+                    model,
+                    compare: Compare::Exact,
+                }
+            }
+            _ => {
+                // `ORDER BY <expr>` referencing a pure SELECT alias (`alias_v` is not an input column).
+                let base_col = self.rng.pick(&["x", "y"]);
+                let addend = V::Int(self.rng.below(5) as i64 + 1);
+                let alias_expr = E::Arith("+", Box::new(E::Col(base_col)), Box::new(E::Lit(addend)));
+                let mul = V::Int(self.rng.pick(&[2, 3, -2]));
+                let use_neg = self.rng.chance(50);
+                let ord_alias_expr = if use_neg {
+                    E::Arith(
+                        "*",
+                        Box::new(E::Neg(Box::new(E::Col("alias_v")))),
+                        Box::new(E::Lit(mul.clone())),
+                    )
+                } else {
+                    E::Arith("*", Box::new(E::Col("alias_v")), Box::new(E::Lit(mul.clone())))
+                };
+                let ord_model_expr = if use_neg {
+                    E::Arith(
+                        "*",
+                        Box::new(E::Neg(Box::new(alias_expr.clone()))),
+                        Box::new(E::Lit(mul)),
+                    )
+                } else {
+                    E::Arith("*", Box::new(alias_expr.clone()), Box::new(E::Lit(mul)))
+                };
+                let filter = self.rng.chance(40).then(|| self.cond(1));
+                let dir1 = random_order_dir(self.rng);
+                let dir2 = random_order_dir(self.rng);
+                let limit = self.limit();
+                let offset = self.offset();
+                let rng = &mut *self.rng;
+                let mut sql = format!("select k, {} as alias_v from it", alias_expr.sql(rng));
+                if let Some(c) = &filter {
+                    write!(sql, " where {}", c.sql(rng)).unwrap();
+                }
+                write!(
+                    sql,
+                    " order by {} {}, k {}",
+                    ord_alias_expr.sql(rng),
+                    dir1.sql_explicit(),
+                    dir2.sql_explicit()
+                )
+                .unwrap();
+                if let Some(n) = limit {
+                    write!(sql, " limit {n}").unwrap();
+                }
+                if let Some(n) = offset {
+                    write!(sql, " offset {n}").unwrap();
+                }
+                let model_order = vec![("__ok_0".to_string(), dir1), ("k".to_string(), dir2)];
+                let model = format!(
+                    "(scan 0 (proj (k (col k)) (alias_v {}) (__ok_0 {})) {} {} {} {})",
+                    alias_expr.model(),
+                    ord_model_expr.model(),
+                    where_model(&filter),
+                    order_model(&model_order),
                     limit_model(limit),
                     offset_model(offset)
                 );
@@ -1528,23 +1704,100 @@ impl Gen<'_> {
     }
 }
 
-fn push_order_limit(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderDir {
+    Asc,
+    Desc,
+    AscNullsFirst,
+    DescNullsLast,
+}
+
+impl OrderDir {
+    fn sql_explicit(self) -> &'static str {
+        match self {
+            OrderDir::Asc => "asc",
+            OrderDir::Desc => "desc",
+            OrderDir::AscNullsFirst => "asc nulls first",
+            OrderDir::DescNullsLast => "desc nulls last",
+        }
+    }
+
+    fn sql(self, rng: &mut Rng) -> &'static str {
+        match self {
+            OrderDir::Asc => match rng.below(3) {
+                0 => "",
+                1 => "asc",
+                _ => "asc nulls last",
+            },
+            OrderDir::Desc => {
+                if rng.chance(70) {
+                    "desc"
+                } else {
+                    "desc nulls first"
+                }
+            }
+            OrderDir::AscNullsFirst => {
+                if rng.chance(70) {
+                    "asc nulls first"
+                } else {
+                    "nulls first"
+                }
+            }
+            OrderDir::DescNullsLast => "desc nulls last",
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            OrderDir::Asc => "asc",
+            OrderDir::Desc => "desc",
+            OrderDir::AscNullsFirst => "asc-nf",
+            OrderDir::DescNullsLast => "desc-nl",
+        }
+    }
+}
+
+trait IntoOrderDir {
+    fn into_dir(self) -> OrderDir;
+}
+
+impl IntoOrderDir for OrderDir {
+    fn into_dir(self) -> OrderDir {
+        self
+    }
+}
+
+impl IntoOrderDir for bool {
+    fn into_dir(self) -> OrderDir {
+        if self { OrderDir::Desc } else { OrderDir::Asc }
+    }
+}
+
+fn random_order_dir(rng: &mut Rng) -> OrderDir {
+    match rng.below(4) {
+        0 => OrderDir::Asc,
+        1 => OrderDir::Desc,
+        2 => OrderDir::AscNullsFirst,
+        _ => OrderDir::DescNullsLast,
+    }
+}
+
+fn push_order_limit<D: IntoOrderDir + Copy>(
     sql: &mut String,
     rng: &mut Rng,
-    order: &[(String, bool)],
+    order: &[(String, D)],
     limit: Option<usize>,
     offset: Option<usize>,
 ) {
     if !order.is_empty() {
         let items: Vec<_> = order
             .iter()
-            .map(|(c, desc)| {
-                if *desc {
-                    format!("{c} desc")
-                } else if rng.chance(50) {
+            .map(|(c, d)| {
+                let suffix = d.into_dir().sql(rng);
+                if suffix.is_empty() {
                     c.clone()
                 } else {
-                    format!("{c} asc")
+                    format!("{c} {suffix}")
                 }
             })
             .collect();
@@ -1571,10 +1824,10 @@ fn where_model(filter: &Option<C>) -> String {
     }
 }
 
-fn order_model(order: &[(String, bool)]) -> String {
+fn order_model<D: IntoOrderDir + Copy>(order: &[(String, D)]) -> String {
     let items: Vec<_> = order
         .iter()
-        .map(|(c, desc)| format!("({c} {})", if *desc { "desc" } else { "asc" }))
+        .map(|(c, d)| format!("({c} {})", d.into_dir().model()))
         .collect();
     format!("(order {})", items.join(" "))
 }
@@ -1877,8 +2130,9 @@ const TOPN_QUERIES: usize = 4;
 
 /// `GROUP BY … HAVING …` queries per table (covering hidden aggregates and verified pushdown).
 const HAVING_QUERIES: usize = 6;
-/// Modern SQL feature queries per table (`ORDER BY` exprs & ordinals, `FROM it [AS] t`, `SELECT VALUE ... ORDER BY`).
-const MODERN_SQL_QUERIES: usize = 4;
+/// Modern SQL feature queries per table (`ORDER BY` exprs/aliases & ordinals, `FROM it [AS] t`,
+/// `SELECT VALUE ... ORDER BY`, compound aggregates + `HAVING` alias).
+const MODERN_SQL_QUERIES: usize = 6;
 
 /// Run the model on a table and queries; returns `(sequential_answers, chunked_answers)` where
 /// `chunked_answers` models the exact 3-shard parallel task merge at `(cut1, cut2)` so even
@@ -2550,19 +2804,22 @@ impl Gen<'_> {
                 _ => self.rng.pick(&["y", "s", "b"]),
             })
             .collect();
-        let make_branch = |g: &mut Gen<'_>, table: &str, allow_order_limit: bool| -> (String, String) {
+        let hetero_names = self.rng.chance(50);
+        let left_prefix = if hetero_names { "l" } else { "c" };
+        let right_prefix = if hetero_names { "r" } else { "c" };
+        let make_branch = |g: &mut Gen<'_>, table: &str, prefix: &str, allow_order_limit: bool| -> (String, String) {
             let distinct = g.rng.chance(25);
             let proj: Vec<(String, E)> = col_choices
                 .iter()
                 .enumerate()
                 .map(|(i, col)| {
                     let expr = if g.rng.chance(80) { E::Col(col) } else { g.expr(1) };
-                    (format!("c{i}"), expr)
+                    (format!("{prefix}{i}"), expr)
                 })
                 .collect();
             let filter = g.rng.chance(40).then(|| g.cond(1));
             let (order, limit, offset) = if allow_order_limit && g.rng.chance(30) {
-                let order = vec![("c0".to_string(), g.rng.chance(50))];
+                let order = vec![(format!("{prefix}0"), random_order_dir(g.rng))];
                 let limit = g.rng.chance(60).then(|| g.rng.pick(&[0usize, 1, 3, 10]));
                 let offset = g.rng.chance(30).then(|| g.rng.pick(&[0usize, 1, 2]));
                 (order, limit, offset)
@@ -2596,18 +2853,24 @@ impl Gen<'_> {
             );
             (sql, model)
         };
-        let (lsql, lmodel) = make_branch(self, "a", true);
-        let (rsql, rmodel) = make_branch(self, "b", true);
+        let (lsql, lmodel) = make_branch(self, "a", left_prefix, true);
+        let (rsql, rmodel) = make_branch(self, "b", right_prefix, true);
         let mut sql = format!("{lsql} {sql_op} {rsql}");
         let mut model = format!("(setop {model_op} a {lmodel} b {rmodel})");
-        if self.rng.chance(50) {
-            let outer_order = vec![("c0".to_string(), self.rng.chance(50))];
+        if self.rng.chance(60) {
+            let dir = random_order_dir(self.rng);
+            let outer_model_order = vec![(format!("{left_prefix}0"), dir)];
+            let outer_sql_order = if self.rng.chance(50) {
+                vec![("1".to_string(), dir)]
+            } else {
+                outer_model_order.clone()
+            };
             let outer_limit = self.rng.chance(60).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
             let outer_offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
-            push_order_limit(&mut sql, self.rng, &outer_order, outer_limit, outer_offset);
+            push_order_limit(&mut sql, self.rng, &outer_sql_order, outer_limit, outer_offset);
             model = format!(
                 "(ordered {model} {} {} {})",
-                order_model(&outer_order),
+                order_model(&outer_model_order),
                 limit_model(outer_limit),
                 offset_model(outer_offset)
             );
@@ -3727,12 +3990,12 @@ fn star_scenario(model: &Path, seed: u64) -> Vec<String> {
             } else {
                 generator.rng.chance(80).then(|| generator.cond(1))
             };
-            let order: Vec<(String, bool)> = if i % 2 == 1 {
+            let order: Vec<(String, OrderDir)> = if i % 2 == 1 {
                 let n = 1 + generator.rng.below(3);
                 ["k", "x", "s"]
                     .iter()
                     .take(n)
-                    .map(|c| ((*c).to_string(), generator.rng.chance(50)))
+                    .map(|c| ((*c).to_string(), random_order_dir(generator.rng)))
                     .collect()
             } else {
                 Vec::new()
@@ -3743,7 +4006,12 @@ fn star_scenario(model: &Path, seed: u64) -> Vec<String> {
                 .then(|| generator.rng.pick(&[0usize, 1, 3, 7, 50]));
             let offset = generator.rng.chance(35).then(|| generator.rng.pick(&[0usize, 1, 2, 5]));
             let rng = &mut *generator.rng;
-            let mut sql = String::from("select * from it");
+            let from_clause = match rng.below(3) {
+                0 => "from it",
+                1 => "from it as alias_t",
+                _ => "from it alias_t",
+            };
+            let mut sql = format!("select * {from_clause}");
             if let Some(c) = &filter {
                 write!(sql, " where {}", c.sql(rng)).unwrap();
             }
@@ -3890,5 +4158,165 @@ fn logq_agrees_with_the_lean_model_on_select_star() {
         "{} SELECT * divergences from the Lean model / row oracle; first ones:\n{}",
         failures.len(),
         failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Randomized differential parity across fixed-format (`elb`, `squid`) files, `stdin`, and
+/// multi-file shards (with `--threads 1`, `--threads 4`, `--max-memory 256KiB`, `LIMIT`,
+/// `OFFSET`, `COUNT(*)`, `WHERE`, `GROUP BY`, `ORDER BY ... NULLS FIRST/LAST`, and malformed rows).
+#[test]
+fn logq_fixed_format_parity_across_file_stdin_and_shards() {
+    let scenarios: u64 = std::env::var("LOGQ_DIFF_SCENARIOS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16)
+        .min(24);
+    let first: u64 = std::env::var("LOGQ_DIFF_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    let mut failures = Vec::new();
+    for offset in 0..scenarios {
+        let seed = first + offset;
+        let mut rng = Rng(seed ^ 0xF1ED_F04A_7711_55AA);
+        let dir = tempfile::Builder::new().prefix("logq-diff-fixed-").tempdir().unwrap();
+        let use_elb = rng.chance(55);
+        let format = if use_elb { "elb" } else { "squid" };
+        let rows = 3 + rng.below(24);
+        let inject_bad = rng.chance(40);
+        let bad_idx = if inject_bad { Some(rng.below(rows)) } else { None };
+        let mut lines = Vec::with_capacity(rows);
+        for i in 0..rows {
+            if use_elb {
+                let status = rng.pick(&["200", "404", "500", "503"]);
+                let bytes = if bad_idx == Some(i) {
+                    "NOTANINT".to_string()
+                } else {
+                    (rng.below(5000) as i64).to_string()
+                };
+                let sec = i % 59;
+                lines.push(format!(
+                    "2025-11-07T18:45:{sec:02}Z my-elb 10.0.0.1:1234 10.0.0.2:80 0.001 0.002 0.003 {status} 200 10 {bytes} \"GET http://example.com/{i} HTTP/1.1\" \"Agent-{status}\" - -\n"
+                ));
+            } else {
+                let bytes = if bad_idx == Some(i) {
+                    "BADBYTES".to_string()
+                } else {
+                    (rng.below(5000) as i64).to_string()
+                };
+                let code = rng.pick(&["TCP_MISS/200", "TCP_HIT/200", "TCP_DENIED/403"]);
+                let method = rng.pick(&["GET", "POST", "HEAD"]);
+                lines.push(format!(
+                    "170000000{i}.000 12 10.0.0.1 {code} {bytes} {method} http://example.com/{i} - DIRECT/10.0.0.2 text/plain\n"
+                ));
+            }
+        }
+        let cut1 = rng.below(rows + 1);
+        let cut2 = cut1 + rng.below(rows - cut1 + 1);
+        let mut full = String::new();
+        for (idx, range) in [0..cut1, cut1..cut2, cut2..rows].into_iter().enumerate() {
+            let chunk: String = lines[range].concat();
+            full.push_str(&chunk);
+            std::fs::write(dir.path().join(format!("s{idx}.log")), chunk).unwrap();
+        }
+        let full_path = dir.path().join("all.log");
+        std::fs::write(&full_path, &full).unwrap();
+
+        let queries: Vec<String> = if use_elb {
+            let lim = rng.pick(&[0usize, 1, 3, 5, 12]);
+            let off = rng.pick(&[0usize, 1, 2]);
+            vec![
+                "select count(*) as n from it".into(),
+                format!("select elb_status_code, sent_bytes from it limit {lim}"),
+                format!(
+                    "select elb_status_code, sent_bytes from it where elb_status_code = '200' limit {lim} offset {off}"
+                ),
+                format!(
+                    "select elb_status_code, count(*) as c, sum(sent_bytes) as s from it group by elb_status_code order by elb_status_code asc"
+                ),
+                format!(
+                    "select elb_status_code, sent_bytes from it order by sent_bytes desc nulls last, elb_status_code asc limit {lim}"
+                ),
+                format!("select * from it as x limit {lim}"),
+            ]
+        } else {
+            let lim = rng.pick(&[0usize, 1, 3, 5, 12]);
+            vec![
+                "select count(*) as n from it".into(),
+                format!("select method, bytes from it limit {lim}"),
+                format!("select method, bytes from it where method ilike 'get' limit {lim}"),
+                format!("select method, sum(bytes) as total from it group by method order by method asc"),
+                format!("select * from it limit {lim}"),
+            ]
+        };
+
+        let file_spec = format!("it:{format}={}", full_path.display());
+        let shards_spec = format!(
+            "it:{format}={}",
+            (0..3)
+                .map(|i| dir.path().join(format!("s{i}.log")).display().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let stdin_spec = format!("it:{format}=stdin");
+
+        let run_case = |spec: &str, use_stdin: bool, extra: &[&str], sql: &str| -> (bool, Vec<u8>, String) {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args(["query", "--output", "ndjson"]);
+            cmd.args(extra);
+            cmd.args(["--table", spec, sql]);
+            if use_stdin {
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child.stdin.take().unwrap().write_all(full.as_bytes()).unwrap();
+                let out = child.wait_with_output().unwrap();
+                (
+                    out.status.success(),
+                    out.stdout,
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            } else {
+                let out = cmd.output().unwrap();
+                (
+                    out.status.success(),
+                    out.stdout,
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            }
+        };
+
+        for sql in &queries {
+            let (ref_ok, ref_out, ref_err) = run_case(&file_spec, false, &["--threads", "1"], sql);
+            let configs: &[(&str, &str, bool, &[&str])] = &[
+                ("file-4t", &file_spec, false, &["--threads", "4"]),
+                ("stdin-1t", &stdin_spec, true, &["--threads", "1"]),
+                ("stdin-4t", &stdin_spec, true, &["--threads", "4"]),
+                ("shards-1t", &shards_spec, false, &["--threads", "1"]),
+                ("shards-4t", &shards_spec, false, &["--threads", "4"]),
+                (
+                    "shards-1t-256k",
+                    &shards_spec,
+                    false,
+                    &["--threads", "1", "--max-memory", "256KiB"],
+                ),
+            ];
+            for &(label, spec, use_stdin, extra) in configs {
+                let (ok, out, err) = run_case(spec, use_stdin, extra, sql);
+                if ok != ref_ok || (ok && out != ref_out) {
+                    failures.push(format!(
+                        "fixed-format parity diverge ({format}, seed {seed}, {label}):\n  sql: {sql}\n  ref: ok={ref_ok} out={:?} err={ref_err:?}\n  got: ok={ok} out={:?} err={err:?}",
+                        String::from_utf8_lossy(&ref_out),
+                        String::from_utf8_lossy(&out)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} fixed-format parity divergences; first ones:\n{}",
+        failures.len(),
+        failures.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
     );
 }

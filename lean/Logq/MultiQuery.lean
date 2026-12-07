@@ -89,7 +89,8 @@ def lastSegment (s : String) : String :=
 /-- Output column names of a query running over joined rows. -/
 def joinBodyColumns : Query → List String
   | .scan _ proj _ _ _ _ => proj.map (·.1)
-  | .agg keys aggs _ _ _ _ _ _ => keys.map lastSegment ++ aggs.map (·.1)
+  | .agg keys aggs _ _ _ _ _ _ none => keys.map lastSegment ++ aggs.map (·.1)
+  | .agg _ _ _ _ _ _ _ _ (some items) => items.map (·.1)
   | .star cols _ _ _ _ => cols
 
 /-- Stream join matches for a single probe row `l` one candidate at a time, invoking `step` on
@@ -244,15 +245,12 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
         let out ← scanJoinList probeKey merge nullPad resFn jt table false proj w none probeRows
         let out := orderRows cols order out
         return ⟨cols, applyOffsetLimit off lim out⟩
-    | .agg keys aggs w order lim off hav hid => do
+    | .agg keys aggs w order lim off hav hid postProj => do
       let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
       let allAggs := aggs ++ hid
       let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
       let out ← aggJoinList probeKey merge nullPad resFn jt table keys allAggs w probeRows
-      let out ← filterHaving allCols hav out
-      let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
-      let out := if order.isEmpty then out else orderRows visibleCols order out
-      return ⟨visibleCols, applyOffsetLimit off lim out⟩
+      finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
 
 /-- Stream rows through an arbitrary per-outer-row join folder (`foldOne`) into a `scan` body
 (with optional streaming `DISTINCT` and demand-driven `LIMIT`). -/
@@ -380,15 +378,12 @@ def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
           let out ← scanFoldStream foldOne false proj w none probeOuter
           let out := orderRows cols order out
           return ⟨cols, applyOffsetLimit off lim out⟩
-      | .agg keys aggs w order lim off hav hid => do
+      | .agg keys aggs w order lim off hav hid postProj => do
         let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
         let allAggs := aggs ++ hid
         let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
         let out ← aggFoldChunks foldOne keys allAggs w probeOuterChunks
-        let out ← filterHaving allCols hav out
-        let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
-        let out := if order.isEmpty then out else orderRows visibleCols order out
-        return ⟨visibleCols, applyOffsetLimit off lim out⟩
+        finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
     match kind2 with
     | .right => do
       -- `((t1 <kind1> t2) RIGHT JOIN t3)` lowers to `t3 LEFT JOIN (t1 <kind1> t2)`:
@@ -605,7 +600,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
       .ok ⟨joinBodyColumns body, []⟩
     else match body with
     | .scan .. | .star .. => runJoin env kind leftTbl rightTbl equiKeys residual body
-    | .agg keys aggs w order lim off hav hid =>
+    | .agg keys aggs w order lim off hav hid postProj =>
       let (jt, probeChunks, buildRows, probeKey, buildKey, merge, nullPad) :
           Join.JoinType × List (List Row) × List Row × (Row → List Value) × (Row → List Value) ×
             (Row → Row → Row) × (Row → Row) :=
@@ -644,10 +639,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
         let allAggs := aggs ++ hid
         let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
         let out ← aggJoinChunked probeKey merge nullPad resFn jt table keys allAggs w probeChunks
-        let out ← filterHaving allCols hav out
-        let out := if hid.isEmpty then out else out.map (·.take visibleCols.length)
-        let out := if order.isEmpty then out else orderRows visibleCols order out
-        return ⟨visibleCols, applyOffsetLimit off lim out⟩
+        finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
   | .join3 k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body =>
     runJoin3Body env (some chunks) k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
