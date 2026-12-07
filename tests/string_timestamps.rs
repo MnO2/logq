@@ -25,7 +25,7 @@ fn timestamp(row: i64, offsets: bool) -> String {
         let zone = chrono::FixedOffset::east_opt(5 * 3600 + 45 * 60).unwrap();
         instant
             .with_timezone(&zone)
-            .format("%Y-%m-%d %H:%M:%S%.3f%:z")
+            .format("%Y-%m-%d %H:%M:%S%.3f %:z")
             .to_string()
     } else if offsets && row % 7 == 1 {
         let zone = chrono::FixedOffset::east_opt(8 * 3600).unwrap();

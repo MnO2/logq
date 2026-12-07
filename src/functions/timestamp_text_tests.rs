@@ -46,6 +46,12 @@ fn reads_rfc_3339_and_the_iso_8601_spellings_duckdb_reads() {
         ("2026-12-06 10:20:30.25+08", "2026-12-06T10:20:30.25+08:00"),
         ("2026-12-06T10:20:30-07", "2026-12-06T10:20:30-07:00"),
         ("2026-12-06T10:20:30+0000", "2026-12-06T10:20:30Z"),
+        // One space before a written offset: the text logq prints for a timestamp.
+        ("2026-07-11 00:05:00 +00:00", "2026-07-11T00:05:00Z"),
+        ("2026-07-11 00:05:00.137 +05:45", "2026-07-11T00:05:00.137+05:45"),
+        ("2026-12-06T10:20:30 Z", "2026-12-06T10:20:30Z"),
+        ("2026-12-06 10:20:30.5 -0800", "2026-12-06T10:20:30.5-08:00"),
+        ("2026-12-06 10:20:30 +08", "2026-12-06T10:20:30+08:00"),
         // More than nine fraction digits are dropped, as chrono drops them, in every spelling.
         (
             "2026-04-07T10:13:47.987654321999-05:45",
@@ -124,6 +130,10 @@ fn rejects_leap_seconds_comma_fractions_and_text_outside_the_grammar() {
         "2026-12-06T10:20:30.5a",
         "2026-12-06T10:20:30 ",
         "2026-12-06T10:20:30Z ",
+        "2026-12-06T10:20:30  Z",
+        "2026-12-06T10:20:30  +08:00",
+        "2026-12-06T10:20:30 +",
+        "2026-12-06 Z",
         " 2026-12-06T10:20:30Z",
         "2026-12-06T10:20:30ZZ",
         "2026-12-06T10:20:30UTC",
@@ -228,6 +238,7 @@ fn reads_every_spelling_with_every_fraction_length_as_the_instant_it_names() {
             format!("{date}T{time}{fraction}{sign}{hours:02}:{minutes:02}"),
             format!("{date} {time}{fraction}{sign}{hours:02}{minutes:02}"),
             format!("{date}t{time}{fraction}{sign}{hours:02}:{minutes:02}"),
+            format!("{date} {time}{fraction} {sign}{hours:02}:{minutes:02}"),
         ];
         if minutes == 0 {
             spellings.push(format!("{date}T{time}{fraction}{sign}{hours:02}"));
@@ -257,6 +268,10 @@ fn reads_every_spelling_with_every_fraction_length_as_the_instant_it_names() {
             local.date().and_hms_opt(0, 0, 0).unwrap(),
             "{date}"
         );
+        // The text logq prints for a timestamp (chrono's `Display`) reads back as that value.
+        let printed = timestamp.to_string();
+        let actual = parse(&printed).unwrap_or_else(|| panic!("{printed:?} should be a timestamp"));
+        assert!(identical(&actual, &timestamp), "{printed:?}");
         // Every RFC 3339 rendering reads back, as chrono reads it.
         for text in [
             timestamp.to_rfc3339(),

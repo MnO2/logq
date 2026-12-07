@@ -116,7 +116,8 @@ fn parse_offset_suffix(suffix: &[u8]) -> Option<i32> {
 
 /// Fast ASCII parser of ISO 8601 / RFC 3339 timestamp text, the spellings DuckDB's
 /// `CAST(… AS TIMESTAMP)` reads: `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
-/// `hh:mm:ss` with an optional `.` fraction, then an optional offset ([`parse_offset_suffix`]).
+/// `hh:mm:ss` with an optional `.` fraction, then an optional offset ([`parse_offset_suffix`]),
+/// possibly after one space, so the text logq prints for a timestamp reads back.
 /// No offset is UTC and a date alone its midnight, UTC; the first nine fraction digits are
 /// kept and further ones dropped, as `chrono` drops them. A leap second (`:60`) and a comma
 /// before the fraction are rejected, as DuckDB rejects them. Text this path does not read goes
@@ -192,7 +193,13 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
                     }
                 }
                 if frac_ok {
-                    if let Some(offset_secs) = parse_offset_suffix(&bytes[pos..]) {
+                    // One space may precede a written offset, as in the text logq prints for a
+                    // timestamp (`2026-07-11 00:05:00 +00:00`).
+                    let suffix = match &bytes[pos..] {
+                        [b' ', offset @ ..] if !offset.is_empty() => offset,
+                        suffix => suffix,
+                    };
+                    if let Some(offset_secs) = parse_offset_suffix(suffix) {
                         return Ok(ParsedRfc3339 {
                             year,
                             month,

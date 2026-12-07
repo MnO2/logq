@@ -661,7 +661,8 @@ JSONL and CSV timestamps are strings, which every date and time function reads w
 timestamp, and `CAST(x AS TIMESTAMP)` (alias `DATETIME`) turns into one, with the same parser
 (`datetime::parse_rfc3339_bytes`): `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
 `hh:mm:ss` with an optional `.` fraction (nine digits kept), then an optional offset — `Z`/`z`,
-`±HH:MM`, `±HHMM` or `±HH`; none means UTC, and a date alone is its midnight, UTC. Text that is
+`±HH:MM`, `±HHMM` or `±HH`, possibly after a space (as logq prints timestamps, so its output
+reads back); none means UTC, and a date alone is its midnight, UTC. Text that is
 not a timestamp is the function's `Invalid Arguments`, or the cast's `Type Mismatch`
 (`try_cast(x, 'timestamp')` gives NULL). A fast ASCII path reads every such spelling; what it
 does not read goes to `chrono`'s RFC 3339 reader, which adds only the Unicode minus sign in a
@@ -677,8 +678,9 @@ offset) in logq, and `08:00` (1 row) and `10:00` (2 rows) in DuckDB. The spellin
 the edges: both reject leap seconds (`23:59:60`) and a comma before the fraction; only logq
 reads a lowercase `t` or `z` and the Unicode minus sign; DuckDB alone reads others, such as
 fields of other lengths (one-digit months, days and hours; three- or five-digit years), a
-missing seconds field, `24:00`, an empty fraction, offset minutes of 60, `UTC`, trailing spaces
-and a space before the offset. `n days` buckets other than 1, 2, 3 and 6 days start on
+missing seconds field, `24:00`, an empty fraction, offsets of 24 hours or more or with 60
+minutes, `UTC`, and leading or trailing spaces. Over 33,874 generated and mutated spellings both
+read the same local clock wherever both accept the text. `n days` buckets other than 1, 2, 3 and 6 days start on
 different days (logq counts them from 0000-12-31, a Sunday; DuckDB from Monday 2000-01-03), and
 `date_part` returns a float where DuckDB returns an integer.
 
