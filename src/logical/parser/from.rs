@@ -385,6 +385,9 @@ pub(super) fn build_from_node(
             }
             match join_type {
                 JoinType::Cross => Ok(types::Node::CrossJoin(Box::new(left_node), Box::new(right_node))),
+                JoinType::Full => Err(ParseError::UnsupportedJoinType(
+                    "FULL OUTER JOIN is not supported".to_string(),
+                )),
                 JoinType::Left | JoinType::Inner | JoinType::Right => {
                     let on_expr = condition.as_ref().expect("JOIN requires ON condition");
                     let left_aliases = collect_aliases_from_clause(left);
@@ -396,7 +399,7 @@ pub(super) fn build_from_node(
                         JoinType::Inner => types::LogicalJoinType::Inner,
                         JoinType::Left => types::LogicalJoinType::Left,
                         JoinType::Right => types::LogicalJoinType::Right,
-                        JoinType::Cross => unreachable!(),
+                        JoinType::Full | JoinType::Cross => unreachable!(),
                     };
 
                     if equi_keys.is_empty() {

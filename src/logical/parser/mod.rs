@@ -245,6 +245,7 @@ fn parse_query_top_with_ctes(
                     order_agg_hidden: Vec::new(),
                     positional_names: None,
                     table_aliases: &empty_local,
+                    referenced_input_columns: &empty_local,
                 },
             )?;
             Ok(super::optimizer::optimize_plan(root))
@@ -295,6 +296,7 @@ fn parse_query_with_ctes(
         .into_iter()
         .map(get_alias_for_ref)
         .collect();
+    let referenced_input_columns = collect_referenced_input_columns(&query, &local_aliases);
     let forbidden_outer_aliases: HashSet<String> = outer_aliases
         .iter()
         .filter(|alias| !local_aliases.contains(*alias))
@@ -464,6 +466,7 @@ fn parse_query_with_ctes(
             order_agg_hidden,
             positional_names,
             table_aliases: &local_aliases,
+            referenced_input_columns: &referenced_input_columns,
         },
     )?;
 
@@ -476,6 +479,76 @@ fn parse_query_with_ctes(
     }
 
     Ok(super::optimizer::optimize_plan(root))
+}
+
+fn collect_expr_input_columns(expr: &ast::Expression, local_aliases: &HashSet<String>, out: &mut HashSet<String>) {
+    match expr {
+        ast::Expression::Column(path) => match path.path_segments.as_slice() {
+            [PathSegment::AttrName(name)] => {
+                out.insert(name.clone());
+            }
+            [PathSegment::AttrName(first), PathSegment::AttrName(second), ..] if local_aliases.contains(first) => {
+                out.insert(second.clone());
+            }
+            [PathSegment::AttrName(first), PathSegment::ArrayIndex(second, _), ..] if local_aliases.contains(first) => {
+                out.insert(second.clone());
+            }
+            [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..] => {
+                out.insert(first.clone());
+            }
+            _ => {}
+        },
+        other => {
+            let _ = other.clone().map_children(|child| {
+                collect_expr_input_columns(&child, local_aliases, out);
+                child
+            });
+        }
+    }
+}
+
+fn collect_from_input_columns(
+    from_clause: &ast::FromClause,
+    local_aliases: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    if let ast::FromClause::Join { left, condition, .. } = from_clause {
+        collect_from_input_columns(left, local_aliases, out);
+        if let Some(cond) = condition {
+            collect_expr_input_columns(cond, local_aliases, out);
+        }
+    }
+}
+
+fn collect_referenced_input_columns(query: &ast::SelectStatement, local_aliases: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    collect_from_input_columns(&query.from_clause, local_aliases, &mut out);
+    if let Some(where_expr) = &query.where_expr_opt {
+        collect_expr_input_columns(&where_expr.expr, local_aliases, &mut out);
+    }
+    match &query.select_clause {
+        ast::SelectClause::SelectExpressions(items) => {
+            for item in items {
+                if let ast::SelectExpression::Expression(expr, _) = item {
+                    collect_expr_input_columns(expr, local_aliases, &mut out);
+                }
+            }
+        }
+        ast::SelectClause::ValueConstructor(vc) => match vc {
+            ast::ValueConstructor::Expression(expr) => collect_expr_input_columns(expr, local_aliases, &mut out),
+            ast::ValueConstructor::TupleConstructor(tc) => {
+                for (_, expr) in &tc.key_values {
+                    collect_expr_input_columns(expr, local_aliases, &mut out);
+                }
+            }
+            ast::ValueConstructor::ArrayConstructor(ac) => {
+                for expr in &ac.values {
+                    collect_expr_input_columns(expr, local_aliases, &mut out);
+                }
+            }
+        },
+    }
+    out
 }
 
 #[cfg(test)]

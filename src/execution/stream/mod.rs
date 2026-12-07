@@ -27,6 +27,10 @@ use std::collections::VecDeque;
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Record {
     variables: LinkedHashMap<String, Value>,
+    /// Table alias scopes (`FROM it AS x`, `FROM a JOIN b`) stored separately from
+    /// row attributes so `SELECT *`, `DISTINCT`, set operations, and output writers
+    /// never emit alias wrapper objects or overwrite real fields sharing an alias name.
+    scopes: Option<Box<Variables>>,
 }
 
 impl Record {
@@ -36,19 +40,44 @@ impl Record {
             variables.insert(field_names[i].clone(), v);
         }
 
-        Record { variables }
+        Record {
+            variables,
+            scopes: None,
+        }
     }
 
     pub(crate) fn new_with_variables(variables: Variables) -> Self {
-        Record { variables }
+        Record {
+            variables,
+            scopes: None,
+        }
+    }
+
+    pub(crate) fn new_with_variables_and_scopes(variables: Variables, scopes: Option<Box<Variables>>) -> Self {
+        Record { variables, scopes }
     }
 
     pub(crate) fn into_variables(self) -> Variables {
         self.variables
     }
 
+    pub(crate) fn into_parts(self) -> (Variables, Option<Box<Variables>>) {
+        (self.variables, self.scopes)
+    }
+
+    #[inline]
+    pub(crate) fn scopes(&self) -> Option<&Variables> {
+        self.scopes.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn without_scopes(mut self) -> Self {
+        self.scopes = None;
+        self
+    }
+
     pub(crate) fn get(&self, field_name: &ast::PathExpr) -> Value {
-        common::types::get_value_by_path_expr(field_name, 0, &self.variables)
+        common::types::get_value_by_path_expr_env(field_name, 0, &self.variables, self.scopes(), None)
     }
 
     /// Get a reference to a value for a single-segment path. Returns None for
@@ -57,7 +86,7 @@ impl Record {
     pub(crate) fn get_ref(&self, field_name: &ast::PathExpr) -> Option<&Value> {
         if field_name.path_segments.len() == 1 {
             if let ast::PathSegment::AttrName(ref name) = field_name.path_segments[0] {
-                return self.variables.get(name);
+                return common::types::scoped_get_env(&self.variables, self.scopes(), None, name);
             }
         }
         None
@@ -71,13 +100,29 @@ impl Record {
     }
 
     pub(crate) fn alias(&mut self, bindings: &[common::types::Binding]) {
+        let mut table_scopes: Option<Variables> = None;
         for binding in bindings.iter() {
-            let val = if binding.path_expr.path_segments.is_empty() {
-                Value::Object(Box::new(self.variables.clone()))
+            if binding.path_expr.path_segments.is_empty() && binding.preserve_source {
+                table_scopes
+                    .get_or_insert_with(Variables::default)
+                    .insert(binding.name.clone(), Value::Object(Box::new(self.variables.clone())));
             } else {
-                common::types::get_value_by_path_expr(&binding.path_expr, 0, &self.variables)
-            };
-            self.variables.insert(binding.name.clone(), val);
+                let val = if binding.path_expr.path_segments.is_empty() {
+                    Value::Object(Box::new(self.variables.clone()))
+                } else {
+                    common::types::get_value_by_path_expr_env(
+                        &binding.path_expr,
+                        0,
+                        &self.variables,
+                        self.scopes(),
+                        None,
+                    )
+                };
+                self.variables.insert(binding.name.clone(), val);
+            }
+        }
+        if let Some(scopes) = table_scopes {
+            self.scopes = Some(Box::new(scopes));
         }
     }
 
@@ -94,7 +139,7 @@ impl Record {
     pub(crate) fn get_many(&self, field_names: &[ast::PathExpr]) -> Vec<Value> {
         let mut ret = Vec::with_capacity(field_names.len());
         for name in field_names {
-            let v = common::types::get_value_by_path_expr(name, 0, &self.variables);
+            let v = self.get(name);
             ret.push(v);
         }
         ret
@@ -136,7 +181,19 @@ impl Record {
         for (k, v) in other.variables.iter() {
             variables.insert(k.clone(), v.clone());
         }
-        Record { variables }
+        let scopes = match (&self.scopes, &other.scopes) {
+            (None, None) => None,
+            (Some(s), None) => Some(s.clone()),
+            (None, Some(o)) => Some(o.clone()),
+            (Some(s), Some(o)) => {
+                let mut merged = (**s).clone();
+                for (k, v) in o.iter() {
+                    merged.insert(k.clone(), v.clone());
+                }
+                Some(Box::new(merged))
+            }
+        };
+        Record { variables, scopes }
     }
 
     fn value_to_csv_field(val: &Value) -> String {

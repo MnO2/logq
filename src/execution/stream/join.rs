@@ -3,7 +3,7 @@
 use super::{Record, RecordStream};
 use crate::common;
 use crate::common::types::{Value, Variables};
-use crate::execution::types::{Formula, LogicalJoinType, Node, StreamError, StreamResult};
+use crate::execution::types::{EvalEnv, Formula, LogicalJoinType, Node, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{self, PathSegment};
 use hashbrown::HashMap;
@@ -156,9 +156,7 @@ impl RecordStream for CrossJoinStream {
                 if self.right_index < right_rows.len() {
                     let right_record = &right_rows[self.right_index];
                     self.right_index += 1;
-                    let mut variables = left.merge(right_record).into_variables();
-                    restore_left_scopes(&mut variables, left, &[], &self.left_aliases);
-                    return Ok(Some(Record::new_with_variables(variables)));
+                    return Ok(Some(left.merge(right_record)));
                 }
             }
 
@@ -189,6 +187,7 @@ pub(crate) struct LeftJoinStream {
     matched: bool,
     right_field_names: Option<Vec<String>>,
     left_aliases: Vec<String>,
+    right_aliases: Vec<String>,
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
@@ -215,6 +214,7 @@ impl LeftJoinStream {
             matched: false,
             right_field_names: None,
             left_aliases: Vec::new(),
+            right_aliases: Vec::new(),
             registry,
             threads,
             memory,
@@ -223,6 +223,11 @@ impl LeftJoinStream {
 
     pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
         self.left_aliases = left_aliases;
+        self
+    }
+
+    pub(crate) fn with_right_aliases(mut self, right_aliases: Vec<String>) -> Self {
+        self.right_aliases = right_aliases;
         self
     }
 
@@ -256,7 +261,14 @@ impl LeftJoinStream {
                 variables.insert(name.clone(), Value::Null);
             }
         }
-        Record::new_with_variables(variables)
+        let scopes = (!self.right_aliases.is_empty()).then(|| {
+            let mut s = Variables::default();
+            for alias in &self.right_aliases {
+                s.insert(alias.clone(), Value::Null);
+            }
+            Box::new(s)
+        });
+        Record::new_with_variables_and_scopes(variables, scopes)
     }
 }
 
@@ -272,6 +284,7 @@ impl RecordStream for LeftJoinStream {
         }
 
         let right_rows = self.right_rows.as_ref().unwrap();
+        let outer_scope = (!self.right_variables.is_empty()).then_some(&self.right_variables);
 
         loop {
             // If we have a current left record, try to get next right record by index
@@ -279,13 +292,11 @@ impl RecordStream for LeftJoinStream {
                 if self.right_index < right_rows.len() {
                     let right_record = &right_rows[self.right_index];
                     self.right_index += 1;
-                    let mut variables = left.merge(right_record).into_variables();
-                    restore_left_scopes(&mut variables, left, &[], &self.left_aliases);
-                    let merged = Record::new_with_variables(variables);
+                    let merged = left.merge(right_record);
 
                     // Evaluate ON condition
-                    let merged_vars = common::types::merge(&self.right_variables, merged.to_variables());
-                    let predicate = self.condition.evaluate(&merged_vars, &self.registry)?;
+                    let env = EvalEnv::new(merged.to_variables(), merged.scopes(), outer_scope);
+                    let predicate = self.condition.evaluate_in_env(env, &self.registry)?;
 
                     if predicate == Some(true) {
                         self.matched = true;
@@ -301,9 +312,7 @@ impl RecordStream for LeftJoinStream {
             if self.current_left.is_some() && !self.matched {
                 let left = self.current_left.take().unwrap();
                 let null_right = self.null_padded_right_record();
-                let mut variables = left.merge(&null_right).into_variables();
-                restore_left_scopes(&mut variables, &left, &[], &self.left_aliases);
-                let merged = Record::new_with_variables(variables);
+                let merged = left.merge(&null_right);
                 // Now fall through to get next left row on next call
                 // But first return this result
                 return Ok(Some(merged));
@@ -478,34 +487,45 @@ impl HashJoinStream {
         for name in &self.right_field_names {
             variables.insert(name.clone(), Value::Null);
         }
-        Record::new_with_variables(variables)
+        let scopes = (!self.right_aliases.is_empty()).then(|| {
+            let mut s = Variables::default();
+            for alias in &self.right_aliases {
+                s.insert(alias.clone(), Value::Null);
+            }
+            Box::new(s)
+        });
+        Record::new_with_variables_and_scopes(variables, scopes)
     }
 
     fn merge_records(&self, left: &Record, right: &Record) -> Record {
         if self.join_type == LogicalJoinType::Right {
-            let mut variables = right.merge(left).into_variables();
-            restore_left_scopes(&mut variables, right, &self.right_key_fields, &self.right_aliases);
-            Record::new_with_variables(variables)
+            right.merge(left)
         } else {
-            let mut variables = left.merge(right).into_variables();
-            restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
-            Record::new_with_variables(variables)
+            left.merge(right)
         }
     }
 
-    fn residual_variables(&self, left: &Record, right: &Record) -> Variables {
-        let mut variables = if self.join_type == LogicalJoinType::Right {
-            let mut v = right.merge(left).into_variables();
-            restore_left_scopes(&mut v, right, &self.right_key_fields, &self.right_aliases);
-            v
-        } else {
-            let mut v = left.merge(right).into_variables();
-            restore_left_scopes(&mut v, left, &self.left_key_fields, &self.left_aliases);
-            v
+    /// Ensure synthetic unit-test records without `ProjectionStream` bindings still expose
+    /// key-path table aliases in `scopes` when evaluating residual predicates.
+    fn residual_scopes(&self, merged: &Record, left: &Record, right: &Record) -> Option<Variables> {
+        let needs_extra = |key_fields: &[ast::PathExpr], known_aliases: &[String]| {
+            key_fields.iter().any(|path| {
+                if let [PathSegment::AttrName(scope), _, ..] = path.path_segments.as_slice() {
+                    !known_aliases.iter().any(|a| a == scope) && !merged.scopes().is_some_and(|s| s.contains_key(scope))
+                } else {
+                    false
+                }
+            })
         };
-        add_join_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
-        add_join_scopes(&mut variables, right, &self.right_key_fields, &self.right_aliases);
-        variables
+        if !needs_extra(&self.left_key_fields, &self.left_aliases)
+            && !needs_extra(&self.right_key_fields, &self.right_aliases)
+        {
+            return None;
+        }
+        let mut scopes = merged.scopes().cloned().unwrap_or_default();
+        add_join_scopes(&mut scopes, left, &self.left_key_fields, &self.left_aliases);
+        add_join_scopes(&mut scopes, right, &self.right_key_fields, &self.right_aliases);
+        Some(scopes)
     }
 }
 
@@ -516,7 +536,10 @@ fn join_value(record: &Record, path: &ast::PathExpr, known_aliases: &[String]) -
             // A qualified table alias (`b.k`) must stay `Missing` when `b` is unmatched (`Null`),
             // came from an empty outer-join side, or simply lacks `k` — never strip `b.` to read
             // another table's bare `k` (`Join.scopedJoin_preserves_left_alias`).
-            if known_aliases.iter().any(|a| a == scope) || record.to_variables().contains_key(scope) {
+            if known_aliases.iter().any(|a| a == scope)
+                || record.scopes().is_some_and(|s| s.contains_key(scope))
+                || record.to_variables().contains_key(scope)
+            {
                 return Value::Missing;
             }
         }
@@ -526,39 +549,13 @@ fn join_value(record: &Record, path: &ast::PathExpr, known_aliases: &[String]) -
     }
 }
 
-/// Preserve every left-side table alias scope object (or unmatched outer-join `Null` marker) when
-/// a right-side bare field (or NULL-padded unmatched record) happens to share the same name as a
-/// left table's alias (including earlier tables in multi-way joins).
-fn restore_left_scopes(
-    variables: &mut Variables,
-    left: &Record,
-    key_fields: &[ast::PathExpr],
-    left_aliases: &[String],
-) {
-    for scope in left_aliases {
-        if let Some(val @ (Value::Object(_) | Value::Null)) = left.to_variables().get(scope) {
-            variables.insert(scope.clone(), val.clone());
-        }
-    }
+fn add_join_scopes(scopes: &mut Variables, record: &Record, key_fields: &[ast::PathExpr], known_aliases: &[String]) {
     for path in key_fields {
         let [PathSegment::AttrName(scope), ..] = path.path_segments.as_slice() else {
             continue;
         };
-        if path.path_segments.len() > 1 {
-            if let Some(val @ (Value::Object(_) | Value::Null)) = left.to_variables().get(scope) {
-                variables.insert(scope.clone(), val.clone());
-            }
-        }
-    }
-}
-
-fn add_join_scopes(variables: &mut Variables, record: &Record, key_fields: &[ast::PathExpr], known_aliases: &[String]) {
-    for path in key_fields {
-        let [PathSegment::AttrName(scope), ..] = path.path_segments.as_slice() else {
-            continue;
-        };
-        if path.path_segments.len() > 1 && !variables.contains_key(scope) && !known_aliases.iter().any(|a| a == scope) {
-            variables.insert(scope.clone(), Value::Object(Box::new(record.to_variables().clone())));
+        if path.path_segments.len() > 1 && !scopes.contains_key(scope) && !known_aliases.iter().any(|a| a == scope) {
+            scopes.insert(scope.clone(), Value::Object(Box::new(record.to_variables().clone())));
         }
     }
 }
@@ -584,8 +581,10 @@ impl RecordStream for HashJoinStream {
 
                     // Apply residual filter if present
                     if let Some(ref residual) = self.residual {
-                        let vars = self.residual_variables(left, right);
-                        let predicate = residual.evaluate(&vars, &self.registry)?;
+                        let extra_scopes = self.residual_scopes(&merged, left, right);
+                        let scopes_ref = extra_scopes.as_ref().or_else(|| merged.scopes());
+                        let env = EvalEnv::new(merged.to_variables(), scopes_ref, None);
+                        let predicate = residual.evaluate_in_env(env, &self.registry)?;
                         if predicate != Some(true) {
                             continue;
                         }

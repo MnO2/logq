@@ -195,76 +195,78 @@ fn single_quote_string_literal(i: &str) -> IResult<&str, String, nom::error::Err
     )(i)
 }
 
-/// Check if a string is a SQL keyword using first-char dispatch.
-/// Partitions ~40 keywords by their first letter so average comparison
-/// count drops from 40 to ~2-3 per lookup.
-fn is_keyword(s: &str) -> bool {
-    let first = s.as_bytes()[0] | 0x20; // ASCII lowercase
-    match first {
-        b'a' => ["all", "and", "as", "at", "asc"]
-            .iter()
-            .any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'b' => ["between", "by"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'c' => ["case", "cross", "cast"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'd' => ["desc", "distinct"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'e' => ["else", "end", "except", "exists"]
-            .iter()
-            .any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'f' => ["false", "from"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'g' => ["group"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'h' => ["having"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'i' => ["ilike", "in", "inner", "intersect", "is"]
-            .iter()
-            .any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'j' => ["join"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'l' => ["left", "like", "limit"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'm' => ["missing"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'n' => ["not", "null"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'o' => ["on", "or", "order", "outer"]
-            .iter()
-            .any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'r' => ["right"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b's' => ["select"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b't' => ["then", "true"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'u' => ["union"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'v' => ["value"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'w' => ["when", "where", "within"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        _ => false,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeywordClass {
+    /// Reserved everywhere: cannot be an unquoted identifier or table alias.
+    Reserved,
+    /// Reserved in implicit table-alias position (`FROM t <kw>`), so SQL clause/join
+    /// keywords are never silently swallowed as a table alias, while remaining usable
+    /// as unquoted column names or explicit `AS` aliases (`SELECT offset`, `AS values`).
+    ClauseOnly,
 }
 
-fn identifier<'a, E: nom::error::ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, &'a str, E>
-where
-{
-    fn is_alphanumeric_or_underscore(chr: char) -> bool {
-        chr.is_alphanumeric() || chr == '_'
+/// Single authoritative SQL keyword table shared by `identifier` and `non_keyword_table_alias`.
+/// Partitioned by lowercase first byte so lookups scan at most a few entries.
+fn classify_keyword(s: &str) -> Option<KeywordClass> {
+    let first = s.as_bytes().first()? | 0x20;
+    let in_list = |list: &[&str]| list.iter().any(|kw| kw.eq_ignore_ascii_case(s));
+    let reserved = match first {
+        b'a' => in_list(&["all", "and", "as", "at", "asc"]),
+        b'b' => in_list(&["between", "by"]),
+        b'c' => in_list(&["case", "cross", "cast"]),
+        b'd' => in_list(&["desc", "distinct"]),
+        b'e' => in_list(&["else", "end", "except", "exists"]),
+        b'f' => in_list(&["false", "fetch", "from", "full"]),
+        b'g' => in_list(&["group"]),
+        b'h' => in_list(&["having"]),
+        b'i' => in_list(&["ilike", "in", "inner", "intersect", "is"]),
+        b'j' => in_list(&["join"]),
+        b'l' => in_list(&["lateral", "left", "like", "limit"]),
+        b'm' => in_list(&["missing"]),
+        b'n' => in_list(&["natural", "not", "null"]),
+        b'o' => in_list(&["on", "or", "order", "outer"]),
+        b'q' => in_list(&["qualify"]),
+        b'r' => in_list(&["returning", "right"]),
+        b's' => in_list(&["select"]),
+        b't' => in_list(&["then", "true"]),
+        b'u' => in_list(&["union", "using"]),
+        b'v' => in_list(&["value"]),
+        b'w' => in_list(&["when", "where", "window", "with", "within"]),
+        _ => false,
+    };
+    if reserved {
+        return Some(KeywordClass::Reserved);
     }
+    let clause_only = match first {
+        b'f' => in_list(&["for"]),
+        b'i' => in_list(&["into"]),
+        b'o' => in_list(&["offset"]),
+        b'v' => in_list(&["values"]),
+        _ => false,
+    };
+    clause_only.then_some(KeywordClass::ClauseOnly)
+}
 
-    fn start_with_number(s: &str) -> bool {
-        s.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
-    }
-
-    fn all_underscore(s: &str) -> bool {
-        s.bytes().all(|b| b == b'_')
-    }
-
-    let result = input.split_at_position1_complete(
-        |item| !is_alphanumeric_or_underscore(item.as_char()),
+fn scan_raw_ident<'a, E: nom::error::ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, &'a str, E> {
+    input.split_at_position1_complete(
+        |item| !(item.as_char().is_alphanumeric() || item.as_char() == '_'),
         nom::error::ErrorKind::Alpha,
-    );
+    )
+}
 
-    match result {
-        Ok((i, o)) => {
-            if start_with_number(o) || all_underscore(o) || is_keyword(o) {
-                Err(nom::Err::Failure(nom::error::ParseError::from_error_kind(
-                    i,
-                    nom::error::ErrorKind::Alpha,
-                )))
-            } else {
-                Ok((i, o))
-            }
-        }
-        Err(e) => Err(e),
+fn is_invalid_ident_shape(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) || s.bytes().all(|b| b == b'_')
+}
+
+fn identifier<'a, E: nom::error::ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, &'a str, E> {
+    let (rest, ident) = scan_raw_ident(input)?;
+    if is_invalid_ident_shape(ident) || matches!(classify_keyword(ident), Some(KeywordClass::Reserved)) {
+        Err(nom::Err::Failure(nom::error::ParseError::from_error_kind(
+            rest,
+            nom::error::ErrorKind::Alpha,
+        )))
+    } else {
+        Ok((rest, ident))
     }
 }
 
@@ -620,18 +622,10 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
 }
 
 /// Parse an implicit table alias (omitting `AS`, e.g. `FROM it a`) without consuming
-/// SQL clause keywords or raising a hard `Failure` when followed by a clause keyword.
+/// SQL clause/join keywords or raising a hard `Failure` when followed by a clause keyword.
 fn non_keyword_table_alias(input: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
-    fn is_alphanumeric_or_underscore(chr: char) -> bool {
-        chr.is_alphanumeric() || chr == '_'
-    }
-    let (rest, ident) = input.split_at_position1_complete(
-        |item| !is_alphanumeric_or_underscore(item.as_char()),
-        nom::error::ErrorKind::Alpha,
-    )?;
-    let starts_digit = ident.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
-    let all_underscore = ident.bytes().all(|b| b == b'_');
-    if starts_digit || all_underscore || is_keyword(ident) || ident.eq_ignore_ascii_case("offset") {
+    let (rest, ident) = scan_raw_ident(input)?;
+    if is_invalid_ident_shape(ident) || classify_keyword(ident).is_some() {
         Err(nom::Err::Error(nom::error::Error::new(
             input,
             nom::error::ErrorKind::Alpha,
@@ -739,6 +733,25 @@ fn right_join_clause(
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Right, right_ref, Some(on_condition))))
+}
+
+/// Parse FULL [OUTER] JOIN ... ON ... returning (JoinType::Full, TableReference, Option<Expression>)
+fn full_join_clause(
+    i: &str,
+) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
+    let (i, _) = tag_no_case("full")(i)?;
+    let (i, _) = ws1(i)?;
+    let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
+    let (i, _) = tag_no_case("join")(i)?;
+    let (i, _) = ws1(i)?;
+    let (i, right_ref) = table_reference(i)?;
+    let (i, _) = ws1(i)?;
+    let (i, _) = tag_no_case("on")(i)?;
+    let (i, _) = ws1(i)?;
+    let (i, on_condition) = expression(i)?;
+
+    Ok((i, (JoinType::Full, right_ref, Some(on_condition))))
 }
 
 /// Parse CROSS JOIN or `,` chained after an earlier JOIN clause.
@@ -852,6 +865,7 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
         match alt((
             left_join_clause,
             right_join_clause,
+            full_join_clause,
             inner_join_clause,
             cross_join_clause,
         ))(i)

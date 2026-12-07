@@ -529,6 +529,7 @@ pub(crate) fn apply_path_to_value(path_expr: &ast::PathExpr, from: usize, value:
     }
 }
 
+#[cfg(test)]
 pub(crate) fn get_value_by_path_expr(path_expr: &ast::PathExpr, i: usize, variables: &Variables) -> Value {
     get_value_by_path_expr_scoped(path_expr, i, variables, None)
 }
@@ -541,13 +542,31 @@ pub(crate) fn get_value_by_path_expr_scoped(
     variables: &Variables,
     scope: Option<&Variables>,
 ) -> Value {
+    get_value_by_path_expr_env(path_expr, i, variables, None, scope)
+}
+
+/// Resolve `path_expr` against row attributes (`variables`), table-alias scopes
+/// (`record_scopes`, checked first for qualified `alias.col` paths and as fallback for
+/// bare whole-alias references), and an optional outer scope (`outer_scope`).
+pub(crate) fn get_value_by_path_expr_env(
+    path_expr: &ast::PathExpr,
+    i: usize,
+    variables: &Variables,
+    record_scopes: Option<&Variables>,
+    outer_scope: Option<&Variables>,
+) -> Value {
     if i >= path_expr.path_segments.len() {
         return Value::Missing;
     }
 
     match &path_expr.path_segments[i] {
         ast::PathSegment::AttrName(attr_name) => {
-            if let Some(val) = scoped_get(variables, scope, attr_name) {
+            if i == 0 && path_expr.path_segments.len() > 1 {
+                if let Some(val) = record_scopes.and_then(|s| s.get(attr_name)) {
+                    return apply_path_to_value(path_expr, 1, val);
+                }
+            }
+            if let Some(val) = scoped_get_env(variables, record_scopes, outer_scope, attr_name) {
                 if i + 1 == path_expr.path_segments.len() {
                     val.clone()
                 } else {
@@ -559,7 +578,7 @@ pub(crate) fn get_value_by_path_expr_scoped(
             }
         }
         ast::PathSegment::ArrayIndex(attr_name, idx) => {
-            if let Some(val) = scoped_get(variables, scope, attr_name) {
+            if let Some(val) = scoped_get_env(variables, record_scopes, outer_scope, attr_name) {
                 match val {
                     Value::Array(a) => {
                         if *idx < a.len() {
@@ -584,10 +603,10 @@ pub(crate) fn get_value_by_path_expr_scoped(
             Value::Missing
         }
         ast::PathSegment::WildcardAttr => {
-            // .* at the top level — iterate all values in variables
+            // .* at the top level — iterate all values in variables (excluding table-alias wrappers)
             let results: Vec<Value> = variables
                 .values()
-                .chain(scope.into_iter().flat_map(|s| s.values()))
+                .chain(outer_scope.into_iter().flat_map(|s| s.values()))
                 .map(|v| apply_path_to_value(path_expr, i + 1, v))
                 .collect();
             Value::Array(results)
@@ -595,10 +614,18 @@ pub(crate) fn get_value_by_path_expr_scoped(
     }
 }
 
-/// Look up a key in the primary variables, falling back to the scope if present.
+/// Look up a key in row variables, falling back to table-alias scopes, then outer scope.
 #[inline(always)]
-pub(crate) fn scoped_get<'a>(variables: &'a Variables, scope: Option<&'a Variables>, key: &str) -> Option<&'a Value> {
-    variables.get(key).or_else(|| scope.and_then(|s| s.get(key)))
+pub(crate) fn scoped_get_env<'a>(
+    variables: &'a Variables,
+    record_scopes: Option<&'a Variables>,
+    outer_scope: Option<&'a Variables>,
+    key: &str,
+) -> Option<&'a Value> {
+    variables
+        .get(key)
+        .or_else(|| record_scopes.and_then(|s| s.get(key)))
+        .or_else(|| outer_scope.and_then(|s| s.get(key)))
 }
 
 pub(crate) fn empty_variables() -> Variables {

@@ -2,7 +2,10 @@
 
 use super::PlanCtx;
 use super::error::{ParseError, ParseResult};
-use super::expr::{check_not_correlated, parse_ordering, parse_value_expression_ctx, validate_fixed_schema_column};
+use super::expr::{
+    check_not_correlated, fixed_schema_for_ctx, parse_ordering, parse_value_expression_ctx,
+    validate_fixed_schema_column,
+};
 use super::group_by::SelectPlanState;
 use crate::common::types as common;
 use crate::logical::{order_by, types};
@@ -30,6 +33,9 @@ pub(super) struct PostSelectClauses<'a> {
     /// Local `FROM` table aliases of this query block (disambiguates `table_alias.col` vs
     /// `computed_alias.sub` in `ORDER BY`).
     pub(super) table_aliases: &'a HashSet<String>,
+    /// Input column names statically referenced in `WHERE`, `SELECT`, or `JOIN ON`, used to
+    /// distinguish known input columns from newly introduced `SELECT` aliases on dynamic schemas.
+    pub(super) referenced_input_columns: &'a HashSet<String>,
 }
 
 /// The number of columns a plan returns when its SELECT list fixes it (no `*`), as
@@ -230,6 +236,197 @@ fn push_hidden_expr(
     PathExpr::new(vec![PathSegment::AttrName(name)])
 }
 
+fn is_direct_passthrough(columns: &[order_by::OutputColumn], name: &str) -> bool {
+    columns.iter().rev().find(|c| c.name == name).is_some_and(|col| {
+        col.path
+            .as_ref()
+            .is_some_and(|p| matches!(p.path_segments.as_slice(), [PathSegment::AttrName(src)] if src == name))
+    })
+}
+
+fn has_output_alias(columns: &[order_by::OutputColumn], name: &str) -> bool {
+    columns.iter().any(|c| c.name == name)
+}
+
+fn scan_order_expr_needs_post(
+    expr: &ast::Expression,
+    plan_ctx: &PlanCtx<'_>,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+    columns: &[order_by::OutputColumn],
+    table_aliases: &HashSet<String>,
+    referenced_input_columns: &HashSet<String>,
+    needs_post: &mut bool,
+) -> ParseResult<()> {
+    match expr {
+        ast::Expression::Column(path) => {
+            check_not_correlated(plan_ctx, path)?;
+            if let Some(schema) = fixed_schema {
+                if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
+                    if schema.field_index(name).is_none() {
+                        if has_output_alias(columns, name) {
+                            *needs_post = true;
+                        } else {
+                            return Err(ParseError::UnknownColumn(
+                                name.clone(),
+                                schema.field_names().collect::<Vec<_>>().join(", "),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                match path.path_segments.as_slice() {
+                    [PathSegment::AttrName(name)] => {
+                        if has_output_alias(columns, name)
+                            && !is_direct_passthrough(columns, name)
+                            && !referenced_input_columns.contains(name)
+                        {
+                            *needs_post = true;
+                        }
+                    }
+                    [PathSegment::AttrName(first), ..]
+                        if !table_aliases.contains(first)
+                            && has_output_alias(columns, first)
+                            && !is_direct_passthrough(columns, first)
+                            && !referenced_input_columns.contains(first) =>
+                    {
+                        *needs_post = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        other => {
+            let _ = other.clone().try_map_children(|child| {
+                scan_order_expr_needs_post(
+                    &child,
+                    plan_ctx,
+                    fixed_schema,
+                    columns,
+                    table_aliases,
+                    referenced_input_columns,
+                    needs_post,
+                )?;
+                Ok::<_, ParseError>(child)
+            })?;
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_scan_order_expr_for_post(
+    expr: &ast::Expression,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+    columns: &[order_by::OutputColumn],
+    table_aliases: &HashSet<String>,
+    referenced_input_columns: &HashSet<String>,
+    order_agg_hidden: &[String],
+    select_hidden: &mut Vec<(types::Expression, String)>,
+    post_aliases: &mut std::collections::HashSet<String>,
+) -> ParseResult<ast::Expression> {
+    let mut project_input = |path: &PathExpr| -> PathExpr {
+        let hidden = push_hidden_expr(
+            select_hidden,
+            types::Expression::Variable(path.clone()),
+            columns,
+            order_agg_hidden,
+            "__order_in_",
+        );
+        post_aliases.insert(hidden.unwrap_last());
+        hidden
+    };
+    rewrite_scan_order_expr_for_post_inner(
+        expr,
+        fixed_schema,
+        columns,
+        table_aliases,
+        referenced_input_columns,
+        &mut project_input,
+    )
+}
+
+fn rewrite_scan_order_expr_for_post_inner(
+    expr: &ast::Expression,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+    columns: &[order_by::OutputColumn],
+    table_aliases: &HashSet<String>,
+    referenced_input_columns: &HashSet<String>,
+    project_input: &mut impl FnMut(&PathExpr) -> PathExpr,
+) -> ParseResult<ast::Expression> {
+    match expr {
+        ast::Expression::Column(path) => {
+            if let Some(schema) = fixed_schema {
+                if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
+                    if schema.field_index(name).is_some() {
+                        if is_direct_passthrough(columns, name) {
+                            return Ok(ast::Expression::Column(path.clone()));
+                        }
+                        let hidden = project_input(path);
+                        return Ok(ast::Expression::Column(hidden));
+                    }
+                    // Validated as a SELECT alias in `scan_order_expr_needs_post`.
+                    return Ok(ast::Expression::Column(path.clone()));
+                }
+                let hidden = project_input(path);
+                return Ok(ast::Expression::Column(hidden));
+            }
+            match path.path_segments.as_slice() {
+                [PathSegment::AttrName(name)] => {
+                    if is_direct_passthrough(columns, name) {
+                        Ok(ast::Expression::Column(path.clone()))
+                    } else if has_output_alias(columns, name) && !referenced_input_columns.contains(name) {
+                        // Input-first, SELECT-alias-second on dynamic schemas: read raw input
+                        // when present on the row, otherwise fall back to the computed alias.
+                        let hidden = project_input(path);
+                        Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                            branches: vec![(
+                                ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
+                                ast::Expression::Column(hidden),
+                            )],
+                            else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
+                        }))
+                    } else {
+                        let hidden = project_input(path);
+                        Ok(ast::Expression::Column(hidden))
+                    }
+                }
+                [PathSegment::AttrName(first), ..]
+                    if !table_aliases.contains(first)
+                        && has_output_alias(columns, first)
+                        && !is_direct_passthrough(columns, first)
+                        && !referenced_input_columns.contains(first) =>
+                {
+                    let root_path = PathExpr::new(vec![PathSegment::AttrName(first.clone())]);
+                    let hidden_root = project_input(&root_path);
+                    let hidden_full = project_input(path);
+                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                        branches: vec![(
+                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden_root))),
+                            ast::Expression::Column(hidden_full),
+                        )],
+                        else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
+                    }))
+                }
+                _ => {
+                    let hidden = project_input(path);
+                    Ok(ast::Expression::Column(hidden))
+                }
+            }
+        }
+        other => other.clone().try_map_children(|child| {
+            rewrite_scan_order_expr_for_post_inner(
+                &child,
+                fixed_schema,
+                columns,
+                table_aliases,
+                referenced_input_columns,
+                project_input,
+            )
+        }),
+    }
+}
+
 pub(super) fn apply_order_offset_limit(
     plan_ctx: &PlanCtx<'_>,
     mut root: types::Node,
@@ -265,6 +462,9 @@ pub(super) fn apply_order_offset_limit(
         }
 
         let post_scope_only = clauses.aggregate || clauses.distinct || clauses.post_only_scope;
+        let is_pure_star = !post_scope_only
+            && matches!(&root, types::Node::Map(items, _) if items.len() == 1 && matches!(items[0], types::Named::Star));
+        let fixed_schema = fixed_schema_for_ctx(plan_ctx);
 
         for ordering_term in order_by_expr.ordering_terms {
             let ordering = parse_ordering(ordering_term.ordering)?;
@@ -300,6 +500,11 @@ pub(super) fn apply_order_offset_limit(
                             "ORDER BY position cannot be used with SELECT * or heterogeneous set operations".into(),
                         ));
                     }
+                }
+                ast::Expression::Value(ast::Value::Float(f)) => {
+                    return Err(ParseError::InvalidArguments(format!(
+                        "ORDER BY position must be an integer, got {f}"
+                    )));
                 }
                 ast::Expression::Column(key) => {
                     let is_hidden_agg = matches!(
@@ -427,43 +632,105 @@ pub(super) fn apply_order_offset_limit(
                     }
                 }
                 expr => {
-                    // SQL/PostgreSQL/DuckDB scoping: in non-aggregate, non-DISTINCT queries,
-                    // an ORDER BY expression (anything other than a bare column name or 1-based
-                    // ordinal) binds column names against the FROM input row rather than SELECT
-                    // aliases (e.g. `SELECT id, 0 - v AS v FROM it ORDER BY v + 0` sorts by input `v`).
-                    let input_parsing = common::ParsingContext {
-                        data_sources: plan_ctx.parsing.data_sources.clone(),
-                        registry: plan_ctx.parsing.registry.clone(),
-                        query_aliases: std::collections::HashSet::new(),
-                    };
-                    let input_ctx = PlanCtx {
-                        parsing: &input_parsing,
-                        ctes: plan_ctx.ctes,
-                        uses_cte_source: plan_ctx.uses_cte_source,
-                        forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
-                        enclosing_aliases: plan_ctx.enclosing_aliases,
-                        defer_correlated_checks: plan_ctx.defer_correlated_checks,
-                    };
-                    let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
+                    // DuckDB/SQL scoping for non-aggregate, non-DISTINCT ORDER BY expressions:
+                    // resolve identifiers against FROM input columns first, then fall back to
+                    // SELECT aliases, rejecting unknown bare columns on fixed schemas.
                     match output_columns {
                         Some(columns) => {
-                            if let Some(existing) = order_by::resolve_expression(columns, &logical_expr) {
-                                existing
-                            } else {
-                                push_hidden_expr(
+                            let mut needs_post = false;
+                            scan_order_expr_needs_post(
+                                &expr,
+                                plan_ctx,
+                                fixed_schema.as_ref(),
+                                columns,
+                                table_aliases,
+                                clauses.referenced_input_columns,
+                                &mut needs_post,
+                            )?;
+                            if needs_post {
+                                let rewritten = rewrite_scan_order_expr_for_post(
+                                    &expr,
+                                    fixed_schema.as_ref(),
+                                    columns,
+                                    table_aliases,
+                                    clauses.referenced_input_columns,
+                                    &order_agg_hidden,
                                     &mut select_hidden,
+                                    &mut post_aliases,
+                                )?;
+                                let post_parsing = common::ParsingContext {
+                                    data_sources: plan_ctx.parsing.data_sources.clone(),
+                                    registry: plan_ctx.parsing.registry.clone(),
+                                    query_aliases: post_aliases.clone(),
+                                };
+                                let post_ctx = PlanCtx {
+                                    parsing: &post_parsing,
+                                    ctes: plan_ctx.ctes,
+                                    uses_cte_source: plan_ctx.uses_cte_source,
+                                    forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
+                                    enclosing_aliases: plan_ctx.enclosing_aliases,
+                                    defer_correlated_checks: plan_ctx.defer_correlated_checks,
+                                };
+                                let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
+                                push_hidden_expr(
+                                    &mut post_hidden,
                                     logical_expr,
                                     columns,
                                     &order_agg_hidden,
-                                    "__order_",
+                                    "__order_post_",
                                 )
+                            } else {
+                                let input_parsing = common::ParsingContext {
+                                    data_sources: plan_ctx.parsing.data_sources.clone(),
+                                    registry: plan_ctx.parsing.registry.clone(),
+                                    query_aliases: std::collections::HashSet::new(),
+                                };
+                                let input_ctx = PlanCtx {
+                                    parsing: &input_parsing,
+                                    ctes: plan_ctx.ctes,
+                                    uses_cte_source: plan_ctx.uses_cte_source,
+                                    forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
+                                    enclosing_aliases: plan_ctx.enclosing_aliases,
+                                    defer_correlated_checks: plan_ctx.defer_correlated_checks,
+                                };
+                                let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
+                                if let Some(existing) = order_by::resolve_expression(columns, &logical_expr) {
+                                    existing
+                                } else {
+                                    push_hidden_expr(
+                                        &mut select_hidden,
+                                        logical_expr,
+                                        columns,
+                                        &order_agg_hidden,
+                                        "__order_",
+                                    )
+                                }
                             }
                         }
                         None => {
+                            let input_parsing = common::ParsingContext {
+                                data_sources: plan_ctx.parsing.data_sources.clone(),
+                                registry: plan_ctx.parsing.registry.clone(),
+                                query_aliases: std::collections::HashSet::new(),
+                            };
+                            let input_ctx = PlanCtx {
+                                parsing: &input_parsing,
+                                ctes: plan_ctx.ctes,
+                                uses_cte_source: plan_ctx.uses_cte_source,
+                                forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
+                                enclosing_aliases: plan_ctx.enclosing_aliases,
+                                defer_correlated_checks: plan_ctx.defer_correlated_checks,
+                            };
+                            let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
                             // `SELECT * ... ORDER BY <expr>`: NUL-prefixed hidden column name
                             // cannot collide with any user JSON field (e.g. `__order_post_0`).
+                            let target = if is_pure_star {
+                                &mut select_hidden
+                            } else {
+                                &mut post_hidden
+                            };
                             let path = push_hidden_expr(
-                                &mut post_hidden,
+                                target,
                                 logical_expr,
                                 &[],
                                 &order_agg_hidden,
@@ -486,8 +753,13 @@ pub(super) fn apply_order_offset_limit(
                 } else {
                     "__order_path_"
                 };
+                let target = if is_pure_star {
+                    &mut select_hidden
+                } else {
+                    &mut post_hidden
+                };
                 let path = push_hidden_expr(
-                    &mut post_hidden,
+                    target,
                     types::Expression::Variable(sort_path),
                     cols_slice,
                     &order_agg_hidden,
@@ -502,6 +774,7 @@ pub(super) fn apply_order_offset_limit(
             orderings.push(ordering);
         }
 
+        let select_hidden_names: Vec<String> = select_hidden.iter().map(|(_, n)| n.clone()).collect();
         if !select_hidden.is_empty() {
             let types::Node::Map(named_list, _) = &mut root else {
                 unreachable!("a SELECT list without aggregates or DISTINCT is the plan's top Map");
@@ -517,7 +790,7 @@ pub(super) fn apply_order_offset_limit(
             let mut map_items = match output_columns {
                 Some(columns) => {
                     let mut items = order_by::visible(columns);
-                    for name in &order_agg_hidden {
+                    for name in order_agg_hidden.iter().chain(select_hidden_names.iter()) {
                         let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
                         if column_names.contains(&path) {
                             items.push(types::Named::Expression(

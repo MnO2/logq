@@ -47,6 +47,7 @@ pub(crate) enum JoinType {
     Left,
     Inner,
     Right,
+    Full,
     Cross,
 }
 

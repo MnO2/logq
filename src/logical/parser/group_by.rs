@@ -25,6 +25,13 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
     let Some(group_by) = query.group_by_exprs_opt.as_mut() else {
         return Ok(());
     };
+    for r in &group_by.exprs {
+        if let ast::Expression::Value(ast::Value::Float(f)) = r.column_expr {
+            return Err(ParseError::InvalidArguments(format!(
+                "GROUP BY position must be an integer, got {f}"
+            )));
+        }
+    }
     let has_ordinal = group_by
         .exprs
         .iter()

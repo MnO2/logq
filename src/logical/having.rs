@@ -615,9 +615,47 @@ pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> Parse
             _ => None,
         })
         .collect();
+
+    // Substitute compound / post-SELECT aliases referenced in `HAVING` with their
+    // inner-`GroupBy`-scoped expressions so `Filter(HAVING)` remains strictly below
+    // the post-`GroupBy` `Map` (preserving SQL evaluation order: `HAVING` filters out
+    // groups before `SELECT` expressions run, while `HAVING r > 24` resolves `r`).
+    if let Some(having) = query.having_expr_opt.as_mut() {
+        let inner_name_set: HashSet<&str> = inner_names.iter().map(String::as_str).collect();
+        let mut post_alias_exprs: HashMap<String, Expression> = HashMap::new();
+        for item in &items {
+            if !inner_name_set.contains(item.name.as_str()) && alias_counts.get(&item.name) == Some(&1) {
+                post_alias_exprs.insert(item.name.clone(), item.expr.clone());
+            }
+        }
+        if !post_alias_exprs.is_empty() {
+            having.expr = substitute_having_post_aliases(&having.expr, &post_alias_exprs);
+        }
+    }
+
     query.select_clause = ast::SelectClause::SelectExpressions(binder.inner_select);
 
     Ok(Some(CompoundSelectRewrite { items, inner_names }))
+}
+
+fn substitute_having_post_aliases(expr: &Expression, aliases: &HashMap<String, Expression>) -> Expression {
+    // Aggregate call arguments evaluate on pre-group input rows, never post-group SELECT aliases.
+    if aggregate_call_parts(expr).is_some() {
+        return expr.clone();
+    }
+    match expr {
+        Expression::Column(path) => {
+            if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
+                if let Some(replacement) = aliases.get(name) {
+                    return replacement.clone();
+                }
+            }
+            expr.clone()
+        }
+        other => other
+            .clone()
+            .map_children(|child| substitute_having_post_aliases(&child, aliases)),
+    }
 }
 
 pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRewrite> {

@@ -3,7 +3,7 @@
 use super::{Record, RecordStream};
 use crate::common;
 use crate::common::types::{Value, VariableName, Variables};
-use crate::execution::types::{Expression, Formula, Named, StreamResult};
+use crate::execution::types::{EvalEnv, Expression, Formula, Named, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathSegment;
 use std::sync::Arc;
@@ -89,24 +89,32 @@ impl RecordStream for MapStream {
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if let Some(record) = self.source.next()? {
-            // Fast path: SELECT * with no extra variables — pass through unchanged
+            // Fast path: SELECT * with no extra variables — drop table-alias scopes and pass through
             if self.is_star_only {
-                return Ok(Some(record));
+                return Ok(Some(record.without_scopes()));
             }
 
             // Fast path: all expressions are simple variable projections, no merge needed.
             if self.simple_projection {
-                // Move values out of the source in SELECT-list order.
-                let mut source_vars = record.into_variables();
+                // Move values out of the source in SELECT-list order, falling back to table-alias
+                // scopes for whole-alias projections (e.g. `SELECT a FROM a JOIN b`).
+                let (mut source_vars, mut source_scopes) = record.into_parts();
                 let mut out = Variables::with_capacity(self.projection_map.len());
                 for (index, (src_field, out_name)) in self.projection_map.iter().enumerate() {
-                    let v = if self.projection_map[index + 1..]
+                    let repeated = self.projection_map[index + 1..]
                         .iter()
-                        .any(|(source, _)| source == src_field)
-                    {
-                        source_vars.get(src_field).cloned().unwrap_or(Value::Missing)
+                        .any(|(source, _)| source == src_field);
+                    let v = if repeated {
+                        source_vars
+                            .get(src_field)
+                            .or_else(|| source_scopes.as_deref().and_then(|s| s.get(src_field)))
+                            .cloned()
+                            .unwrap_or(Value::Missing)
                     } else {
-                        source_vars.remove(src_field).unwrap_or(Value::Missing)
+                        source_vars
+                            .remove(src_field)
+                            .or_else(|| source_scopes.as_deref_mut().and_then(|s| s.remove(src_field)))
+                            .unwrap_or(Value::Missing)
                     };
                     out.insert(out_name.clone(), v);
                 }
@@ -119,13 +127,14 @@ impl RecordStream for MapStream {
             } else {
                 Some(&self.variables)
             };
+            let env = EvalEnv::new(record_vars, record.scopes(), scope);
 
             let mut out = Variables::with_capacity(self.named_list.len());
             for (idx, named) in self.named_list.iter().enumerate() {
                 match named {
                     Named::Expression(expr, _) => {
                         let name = self.column_names[idx].as_ref().unwrap().clone();
-                        let v = expr.expression_value_impl(record_vars, scope, &self.registry)?;
+                        let v = expr.expression_value_in_env(env, &self.registry)?;
                         out.insert(name, v);
                     }
                     Named::Star => {
@@ -282,12 +291,13 @@ impl RecordStream for FilterStream {
         while let Some(record) = self.source.next()? {
             let vars = record.to_variables();
             let scope = if self.has_scope { Some(&self.variables) } else { None };
+            let env = EvalEnv::new(vars, record.scopes(), scope);
             let passed = match &self.formula {
-                Some(formula) => formula.evaluate_impl(vars, scope, &self.registry)? == Some(true),
+                Some(formula) => formula.evaluate_in_env(env, &self.registry)? == Some(true),
                 None => {
                     let mut passed = true;
                     for conjunct in &self.conjuncts {
-                        match conjunct.evaluate_impl(vars, scope, &self.registry)? {
+                        match conjunct.evaluate_in_env(env, &self.registry)? {
                             Some(true) => {}
                             Some(false) => {
                                 passed = false;

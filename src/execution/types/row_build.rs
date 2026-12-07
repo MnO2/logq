@@ -662,6 +662,8 @@ impl Node {
             Node::LeftJoin(left, right, condition) => {
                 let mut left_aliases = Vec::new();
                 collect_table_aliases(left, &mut left_aliases);
+                let mut right_aliases = Vec::new();
+                collect_table_aliases(right, &mut right_aliases);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -683,7 +685,8 @@ impl Node {
                         threads,
                         memory,
                     )
-                    .with_left_aliases(left_aliases),
+                    .with_left_aliases(left_aliases)
+                    .with_right_aliases(right_aliases),
                 ))
             }
             Node::HashJoin {

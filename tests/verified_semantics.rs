@@ -3752,7 +3752,19 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
     // 6. SQL/PostgreSQL/DuckDB ORDER BY name binding:
     //    - bare column (`ORDER BY a`) resolves to the SELECT output alias (`0 - a`)
     //    - compound expression (`ORDER BY a + 0`) evaluates against the FROM input row (`a`)
+    // 6. ORDER BY expression scoping:
+    //    - Input column shadows same-named SELECT alias (`0 - a AS a ... ORDER BY a + 0` sorts by input `a`).
+    //    - Bare column `ORDER BY a` still binds to output alias `a` (`-a`).
+    //    - SELECT alias not present in input resolves in ORDER BY expression (`a + 1 AS s ... ORDER BY s * 2 + b`).
     //    - GROUP BY output alias (`ORDER BY total * 2`) still resolves in aggregate scope.
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id, a + 1 as s from it order by s * 2 + b desc, id asc limit 2",
+        serde_json::json!([
+            {"id": 4, "s": 11},
+            {"id": 6, "s": 5},
+        ]),
+    );
     assert_jsonl_pipelines_match_expected(
         &rows,
         "select id, 0 - a as a from it order by a + 0 asc, id asc limit 2",
@@ -4119,8 +4131,10 @@ fn batch_a_correctness_and_safety_regressions() {
         "select k, 123 as g from it group by k group as g",
         "select a from it order by 0",
         "select a from it order by 2",
+        "select a from it order by 2.0",
         "select * from it order by 1",
         "select a, count(*) from it group by 2",
+        "select a, count(*) from it group by 2.0",
         "select * from it group by 1",
         "select a from it as o where a in ((select a from it) order by o.a)",
         "(select a from it union all select a from it) order by count(*)",
@@ -4888,4 +4902,295 @@ fn table_alias_bare_columns_optional_as_and_nested_object_array_indexing() {
             "threads={threads}"
         );
     }
+}
+
+/// Regression tests for Round 3 Batch 1 high-priority silent wrong answers:
+/// 1. ORDER BY expression referencing a SELECT alias (input-first, alias-second, error on fixed schema).
+/// 2. HAVING referencing a compound aggregate SELECT alias while still filtering before post-Map.
+/// 3. Unified keyword table rejecting FULL/NATURAL/USING/WINDOW/QUALIFY/VALUES/FETCH as implicit aliases.
+/// 4. `SELECT * FROM it AS x` and `SELECT * FROM a JOIN b` not duplicating fields or leaking alias wrappers.
+#[test]
+fn round3_batch1_high_priority_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- 1. ORDER BY expression referencing SELECT alias ---
+    let order_rows: &[&str] = &[
+        "{\"id\":1,\"v\":10,\"b\":2}",
+        "{\"id\":2,\"v\":30,\"b\":1}",
+        "{\"id\":3,\"v\":20,\"b\":2}",
+    ];
+    assert_jsonl_pipelines_match_expected(
+        order_rows,
+        "select id, v + 1 as s from it order by s * 2 desc",
+        serde_json::json!([
+            {"id": 2, "s": 31},
+            {"id": 3, "s": 21},
+            {"id": 1, "s": 11},
+        ]),
+    );
+    // Mix of direct input-hidden key (`b`) AND post-hidden expression referencing alias (`s * 2`).
+    assert_jsonl_pipelines_match_expected(
+        order_rows,
+        "select id, v + 1 as s from it order by b asc, s * 2 desc",
+        serde_json::json!([
+            {"id": 2, "s": 31},
+            {"id": 3, "s": 21},
+            {"id": 1, "s": 11},
+        ]),
+    );
+    // Input column shadows same-named alias even when the alias expression does not mention the column.
+    let shadow_rows: &[&str] = &["{\"id\":1,\"a\":30}", "{\"id\":2,\"a\":10}", "{\"id\":3,\"a\":20}"];
+    assert_jsonl_pipelines_match_expected(
+        shadow_rows,
+        "select id, 99 - id as a from it order by a + 0 asc",
+        serde_json::json!([
+            {"id": 2, "a": 97},
+            {"id": 3, "a": 96},
+            {"id": 1, "a": 98},
+        ]),
+    );
+    // Fixed-schema ELB: input first, alias second, unknown column rejected.
+    let elb_path = dir.path().join("elb.log");
+    std::fs::write(
+        &elb_path,
+        concat!(
+            "2015-05-13T23:39:43.945958Z my-loadbalancer 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 200 200 0 100 \"GET http://www.example.com:80/ HTTP/1.1\" \"curl/7.38.0\" - -\n",
+            "2015-05-13T23:39:44.945958Z my-loadbalancer 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 500 500 0 300 \"GET http://www.example.com:80/ HTTP/1.1\" \"curl/7.38.0\" - -\n",
+            "2015-05-13T23:39:45.945958Z my-loadbalancer 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 404 404 0 200 \"GET http://www.example.com:80/ HTTP/1.1\" \"curl/7.38.0\" - -\n",
+        ),
+    )
+    .unwrap();
+    let elb_ok = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("elb:elb={}", elb_path.display()),
+            "select elb_status_code, sent_bytes + 1 as s from elb order by s * 2 desc",
+        ])
+        .output()
+        .unwrap();
+    assert!(elb_ok.status.success(), "{}", String::from_utf8_lossy(&elb_ok.stderr));
+    let elb_json: serde_json::Value = serde_json::from_slice(&elb_ok.stdout).unwrap();
+    assert_eq!(
+        elb_json,
+        serde_json::json!([
+            {"elb_status_code": "500", "s": 301},
+            {"elb_status_code": "404", "s": 201},
+            {"elb_status_code": "200", "s": 101},
+        ])
+    );
+    let elb_shadow = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("elb:elb={}", elb_path.display()),
+            "select elb_status_code, 0 - sent_bytes as sent_bytes from elb order by sent_bytes + 0 asc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        elb_shadow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&elb_shadow.stderr)
+    );
+    let elb_shadow_json: serde_json::Value = serde_json::from_slice(&elb_shadow.stdout).unwrap();
+    assert_eq!(
+        elb_shadow_json,
+        serde_json::json!([
+            {"elb_status_code": "200", "sent_bytes": -100},
+            {"elb_status_code": "404", "sent_bytes": -200},
+            {"elb_status_code": "500", "sent_bytes": -300},
+        ])
+    );
+    let elb_bad = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("elb:elb={}", elb_path.display()),
+            "select elb_status_code, sent_bytes + 1 as s from elb order by bogus * 2 desc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !elb_bad.status.success(),
+        "unknown ELB column in ORDER BY expr must fail"
+    );
+
+    // --- 2. HAVING referencing compound aggregate alias ---
+    let having_rows: &[&str] = &[
+        "{\"g\":\"a\",\"v\":10,\"s\":\"bad\",\"x\":100}",
+        "{\"g\":\"b\",\"v\":25,\"s\":\"12\",\"x\":2}",
+        "{\"g\":\"b\",\"v\":26,\"s\":\"15\",\"x\":4}",
+        "{\"g\":\"c\",\"v\":30,\"s\":\"9\",\"x\":3}",
+    ];
+    assert_jsonl_pipelines_match_expected(
+        having_rows,
+        "select g, round(avg(v), 2) as r from it group by g having r > 24 order by g asc",
+        serde_json::json!([
+            {"g": "b", "r": 25.5},
+            {"g": "c", "r": 30.0},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        having_rows,
+        "select g, round(avg(v), 2) as r from it group by g having r > 24 and count(*) > 1 order by g asc",
+        serde_json::json!([
+            {"g": "b", "r": 25.5},
+        ]),
+    );
+    // HAVING must still run BEFORE post-Map so `cast(min(s) as int)` does not error on group `a`.
+    assert_jsonl_pipelines_match_expected(
+        having_rows,
+        "select g, cast(min(s) as int) as n from it group by g having min(s) != 'bad' order by g asc",
+        serde_json::json!([
+            {"g": "b", "n": 12},
+            {"g": "c", "n": 9},
+        ]),
+    );
+    // Reused aggregate duplicate alias + compound alias in HAVING.
+    assert_jsonl_pipelines_match_expected(
+        having_rows,
+        "select g, avg(v) as a1, avg(v) as a2, round(avg(v), 2) as r from it group by g having a2 > 24 and r > 24 order by g asc",
+        serde_json::json!([
+            {"g": "b", "a1": 25.5, "a2": 25.5, "r": 25.5},
+            {"g": "c", "a1": 30.0, "a2": 30.0, "r": 30.0},
+        ]),
+    );
+    // Aggregate argument inside HAVING (`sum(v)`) must stay input column `v`, not compound alias `v`.
+    assert_jsonl_pipelines_match_expected(
+        having_rows,
+        "select g, round(avg(x), 2) as v from it group by g having sum(v) > 25 order by g asc",
+        serde_json::json!([
+            {"g": "b", "v": 3.0},
+            {"g": "c", "v": 3.0},
+        ]),
+    );
+    // Fixed-schema ELB HAVING on compound aggregate alias.
+    let elb_having = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("elb:elb={}", elb_path.display()),
+            "select elb_status_code, round(avg(sent_bytes), 1) as r from elb group by elb_status_code having r > 150 order by elb_status_code asc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        elb_having.status.success(),
+        "{}",
+        String::from_utf8_lossy(&elb_having.stderr)
+    );
+    let elb_having_json: serde_json::Value = serde_json::from_slice(&elb_having.stdout).unwrap();
+    assert_eq!(
+        elb_having_json,
+        serde_json::json!([
+            {"elb_status_code": "404", "r": 200.0},
+            {"elb_status_code": "500", "r": 300.0},
+        ])
+    );
+
+    // --- 3. FULL JOIN and reserved SQL keywords not swallowed as implicit table aliases ---
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, "{\"id\":1,\"v\":\"a1\"}\n{\"id\":2,\"v\":\"a2\"}\n").unwrap();
+    std::fs::write(&b_path, "{\"id\":2,\"w\":\"b2\"}\n{\"id\":3,\"w\":\"b3\"}\n").unwrap();
+    for bad_sql in [
+        "select * from a full join b on a.id = b.id",
+        "select * from a full outer join b on a.id = b.id",
+        "select * from a natural join b",
+        "select * from a join b using (id)",
+        "select * from a window w as ()",
+        "select * from a qualify id > 0",
+        "select * from a fetch first 1 rows only",
+        "select * from a values (1)",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--table",
+                &format!("a:jsonl={}", a_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                bad_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected error for `{bad_sql}`, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_ne!(out.status.code(), Some(101), "panicked on `{bad_sql}`");
+    }
+
+    // --- 4. `SELECT * FROM it AS x` and `SELECT * FROM a JOIN b` emit clean flat fields ---
+    let alias_rows: &[&str] = &["{\"id\":1,\"v\":10}", "{\"id\":2,\"v\":20}"];
+    assert_jsonl_pipelines_match_expected(
+        alias_rows,
+        "select * from it as x order by x.id asc",
+        serde_json::json!([
+            {"id": 1, "v": 10},
+            {"id": 2, "v": 20},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        alias_rows,
+        "select * from it x where x.v > 10",
+        serde_json::json!([
+            {"id": 2, "v": 20},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        alias_rows,
+        "with c as (select * from it as x) select * from c as y order by y.id desc",
+        serde_json::json!([
+            {"id": 2, "v": 20},
+            {"id": 1, "v": 10},
+        ]),
+    );
+    // Field literally named `x` must not be clobbered by table alias `AS x`.
+    let literal_x_rows: &[&str] = &["{\"id\":1,\"x\":42}", "{\"id\":2,\"x\":99}"];
+    assert_jsonl_pipelines_match_expected(
+        literal_x_rows,
+        "select * from it as x order by x.id asc",
+        serde_json::json!([
+            {"id": 1, "x": 42},
+            {"id": 2, "x": 99},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        literal_x_rows,
+        "select x, x.x as xx, x.id as xid from it as x order by x.id asc",
+        serde_json::json!([
+            {"x": 42, "xx": 42, "xid": 1},
+            {"x": 99, "xx": 99, "xid": 2},
+        ]),
+    );
+    // `SELECT * FROM a JOIN b` must not emit `"a": {...}` or `"b": {...}` wrapper objects.
+    let join_star = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("a:jsonl={}", a_path.display()),
+            "--table",
+            &format!("b:jsonl={}", b_path.display()),
+            "select * from a join b on a.id = b.id",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        join_star.status.success(),
+        "{}",
+        String::from_utf8_lossy(&join_star.stderr)
+    );
+    let join_star_json: serde_json::Value = serde_json::from_slice(&join_star.stdout).unwrap();
+    assert_eq!(join_star_json, serde_json::json!([{"id": 2, "v": "a2", "w": "b2"}]));
 }

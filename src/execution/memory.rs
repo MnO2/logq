@@ -290,13 +290,20 @@ pub(crate) fn estimate_batch(batch: &crate::execution::batch::ColumnBatch) -> us
 }
 
 pub(crate) fn estimate_record(record: &Record) -> usize {
-    64usize.saturating_add(
-        record
-            .to_variables()
-            .iter()
-            .map(|(key, value)| 48usize.saturating_add(key.len()).saturating_add(estimate_value(value)))
-            .sum(),
-    )
+    let vars_bytes: usize = record
+        .to_variables()
+        .iter()
+        .map(|(key, value)| 48usize.saturating_add(key.len()).saturating_add(estimate_value(value)))
+        .sum();
+    let scopes_bytes: usize = record.scopes().map_or(0, |scopes| {
+        64usize.saturating_add(
+            scopes
+                .iter()
+                .map(|(key, value)| 48usize.saturating_add(key.len()).saturating_add(estimate_value(value)))
+                .sum(),
+        )
+    });
+    64usize.saturating_add(vars_bytes).saturating_add(scopes_bytes)
 }
 
 pub(crate) fn estimate_values(values: &[Value]) -> usize {

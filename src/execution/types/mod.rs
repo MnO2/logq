@@ -25,6 +25,7 @@ mod row_build;
 pub(crate) use accumulator::*;
 pub use aggregate::*;
 pub use error::*;
+pub(crate) use expression::EvalEnv;
 pub use expression::*;
 pub use node::*;
 pub(crate) use row_build::*;

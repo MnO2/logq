@@ -474,10 +474,26 @@ pub(super) fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> P
     Ok(())
 }
 
-pub(super) fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
+pub(super) fn fixed_schema_for_ctx(ctx: &PlanCtx<'_>) -> Option<execution::log_schema::LogSchema> {
     if ctx.uses_cte_source {
-        return Ok(());
+        return None;
     }
+    let data_source = (ctx.parsing.data_sources.len() == 1)
+        .then(|| ctx.parsing.data_sources.values().next())
+        .flatten()?;
+    let format = match data_source {
+        common::DataSource::File(_, format, _)
+        | common::DataSource::Files(_, format, _)
+        | common::DataSource::Stdin(format, _) => format,
+    };
+    if execution::datasource::is_dynamic_format(format) {
+        // JSONL, CSV/TSV, and user regex formats do not expose a static planner schema.
+        return None;
+    }
+    Some(execution::log_schema::LogSchema::from_format(format))
+}
+
+pub(super) fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
     let [PathSegment::AttrName(column)] = path_expr.path_segments.as_slice() else {
         // Qualified and nested paths can involve FROM aliases, so validate only
         // unambiguous bare columns here.
@@ -486,23 +502,9 @@ pub(super) fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathEx
     if ctx.parsing.query_aliases.contains(column) {
         return Ok(());
     }
-    let Some(data_source) = (ctx.parsing.data_sources.len() == 1)
-        .then(|| ctx.parsing.data_sources.values().next())
-        .flatten()
-    else {
+    let Some(schema) = fixed_schema_for_ctx(ctx) else {
         return Ok(());
     };
-    let format = match data_source {
-        common::DataSource::File(_, format, _)
-        | common::DataSource::Files(_, format, _)
-        | common::DataSource::Stdin(format, _) => format,
-    };
-    if execution::datasource::is_dynamic_format(format) {
-        // JSONL and user regex formats do not expose a static planner schema.
-        return Ok(());
-    }
-
-    let schema = execution::log_schema::LogSchema::from_format(format);
     if schema.field_index(column).is_none() {
         return Err(ParseError::UnknownColumn(
             column.clone(),

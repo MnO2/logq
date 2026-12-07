@@ -3,7 +3,7 @@
 use super::{Record, RecordStream};
 use crate::common;
 use crate::common::types::{Tuple, Value, VariableName, Variables};
-use crate::execution::types::{AggregateDef, ExtractionStrategy, GroupState, NamedAggregate, StreamResult};
+use crate::execution::types::{AggregateDef, EvalEnv, ExtractionStrategy, GroupState, NamedAggregate, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast;
 use hashbrown::HashMap;
@@ -75,6 +75,7 @@ impl RecordStream for GroupByStream {
             while let Some(record) = self.source.next()? {
                 let variables = record.to_variables();
                 let scope: Option<&Variables> = if has_scope { Some(&self.variables) } else { None };
+                let env = EvalEnv::new(variables, record.scopes(), scope);
 
                 let key = if self.keys.is_empty() {
                     None
@@ -108,11 +109,12 @@ impl RecordStream for GroupByStream {
                     };
                     match &def.extraction {
                         ExtractionStrategy::Expression(expr) => {
-                            let val = expr.expression_value_impl(variables, scope, &self.registry)?;
+                            let val = expr.expression_value_in_env(env, &self.registry)?;
                             state.accumulators[i].accumulate(&val)?;
                         }
                         ExtractionStrategy::ColumnLookup(col_name) => {
-                            let val = common::types::scoped_get(variables, scope, col_name).unwrap_or(&missing);
+                            let val = common::types::scoped_get_env(variables, record.scopes(), scope, col_name)
+                                .unwrap_or(&missing);
                             state.accumulators[i].accumulate(val)?;
                         }
                         ExtractionStrategy::RecordCapture => {
