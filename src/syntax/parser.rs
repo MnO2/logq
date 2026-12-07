@@ -14,10 +14,10 @@ use nom::{
     AsChar, IResult, InputTakeAtPosition,
     branch::alt,
     bytes::complete::{is_not, tag, tag_no_case},
-    character::complete::{char, digit1, multispace0, multispace1, satisfy, space0, space1},
-    combinator::{cut, map, map_res, not, opt, recognize},
+    character::complete::{char, digit1, satisfy},
+    combinator::{cut, map, map_res, not, opt, peek, recognize},
     error::{Error, ErrorKind, context},
-    multi::{fold_many0, many0, many1, separated_list0},
+    multi::{fold_many0, many0, many1, separated_list0, separated_list1},
     sequence::{delimited, pair, preceded, terminated, tuple},
 };
 
@@ -25,12 +25,74 @@ use crate::syntax::ast::{
     ArrayConstructor, FromClause, JoinType, PathExpr, PathSegment, SelectClause, SelectExpression, TupleConstructor,
 };
 use hashbrown::hash_map::HashMap;
+use std::cell::Cell;
+
+/// Maximum recursive nesting depth for expressions, subqueries, and parenthesized query terms.
+const MAX_PARSE_DEPTH: usize = 96;
+
+thread_local! {
+    static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter(input: &str) -> Result<Self, nom::Err<nom::error::Error<&str>>> {
+        PARSE_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_PARSE_DEPTH {
+                Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)))
+            } else {
+                depth.set(current + 1);
+                Ok(Self)
+            }
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Skip zero or more whitespace characters and SQL comments (`-- ...` to end of line,
+/// `/* ... */` block comments). An unterminated block comment fails immediately without
+/// backtracking.
+fn ws0(mut i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
+    loop {
+        i = i.trim_start();
+        if let Some(after) = i.strip_prefix("--") {
+            i = match after.find('\n') {
+                Some(pos) => &after[pos + 1..],
+                None => "",
+            };
+        } else if let Some(after) = i.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(pos) => i = &after[pos + 2..],
+                None => return Err(nom::Err::Failure(Error::new(i, ErrorKind::Tag))),
+            }
+        } else {
+            return Ok((i, ()));
+        }
+    }
+}
+
+/// Skip at least one whitespace character or SQL comment.
+fn ws1(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
+    let (rest, ()) = ws0(i)?;
+    if rest.len() == i.len() {
+        Err(nom::Err::Error(Error::new(i, ErrorKind::MultiSpace)))
+    } else {
+        Ok((rest, ()))
+    }
+}
 
 fn case_when_branch(i: &str) -> IResult<&str, (ast::Expression, ast::Expression), nom::error::Error<&str>> {
     let (remaining_input, (_, condition, _, then_expr)) = tuple((
-        tuple((multispace0, tag_no_case("when"), space1)),
+        tuple((ws0, tag_no_case("when"), ws1)),
         expression,
-        tuple((multispace0, tag_no_case("then"), space1)),
+        tuple((ws0, tag_no_case("then"), ws1)),
         expression,
     ))(i)?;
 
@@ -41,12 +103,8 @@ fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::
     let (remaining_input, (_, branches, else_expr, _)) = tuple((
         tag_no_case("case"),
         many1(case_when_branch),
-        opt(delimited(
-            tuple((multispace0, tag_no_case("else"), space1)),
-            expression,
-            multispace0,
-        )),
-        preceded(multispace0, tag_no_case("end")),
+        opt(delimited(tuple((ws0, tag_no_case("else"), ws1)), expression, ws0)),
+        preceded(ws0, tag_no_case("end")),
     ))(i)?;
 
     Ok((
@@ -257,14 +315,19 @@ fn value(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
 }
 
 fn parens(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    delimited(space0, delimited(tag("("), expression, tag(")")), space0)(i)
+    delimited(
+        ws0,
+        delimited(tuple((tag("("), ws0)), expression, tuple((ws0, tag(")")))),
+        ws0,
+    )(i)
 }
 
 fn order_by_clause_for_within_group(i: &str) -> IResult<&str, ast::OrderByExpression, nom::error::Error<&str>> {
     map(
-        preceded(
-            tuple((tag_no_case("order"), space1, tag_no_case("by"), space1)),
+        delimited(
+            tuple((ws0, tag_no_case("order"), ws1, tag_no_case("by"), ws1)),
             ordering_term,
+            ws0,
         ),
         |item| ast::OrderByExpression::new(vec![item]),
     )(i)
@@ -273,7 +336,7 @@ fn order_by_clause_for_within_group(i: &str) -> IResult<&str, ast::OrderByExpres
 fn within_group_clause(i: &str) -> IResult<&str, ast::WithinGroupClause, nom::error::Error<&str>> {
     map(
         preceded(
-            tuple((space1, tag_no_case("within"), space1, tag_no_case("group"), space1)),
+            tuple((ws1, tag_no_case("within"), ws1, tag_no_case("group"), ws0)),
             delimited(tag("("), order_by_clause_for_within_group, tag(")")),
         ),
         ast::WithinGroupClause::new,
@@ -288,16 +351,17 @@ fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>>
                 tag("("),
                 tuple((
                     opt(preceded(
-                        space0,
-                        terminated(tag_no_case("distinct"), alt((space1, nom::combinator::peek(tag("("))))),
+                        ws0,
+                        terminated(tag_no_case("distinct"), alt((ws1, map(peek(tag("(")), |_| ())))),
                     )),
                     opt(select_expression_list),
+                    ws0,
                 )),
                 tag(")"),
             ),
             opt(within_group_clause),
         )),
-        |(func_name, (distinct_opt, select_expr_list_opt), within_group_opt)| {
+        |(func_name, (distinct_opt, select_expr_list_opt, _), within_group_opt)| {
             let args = select_expr_list_opt.unwrap_or_default();
             if distinct_opt.is_some() {
                 ast::Expression::DistinctFuncCall(func_name.to_string(), args)
@@ -314,18 +378,14 @@ fn select_column_reference(i: &str) -> IResult<&str, ast::PathExpr, nom::error::
 
 fn subquery(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     map(
-        delimited(
-            tuple((space0, tag("("), space0)),
-            select_query,
-            tuple((space0, tag(")"), space0)),
-        ),
+        delimited(tuple((ws0, tag("("), ws0)), select_query, tuple((ws0, tag(")"), ws0))),
         |stmt| ast::Expression::Subquery(Box::new(stmt)),
     )(i)
 }
 
 fn factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     delimited(
-        space0,
+        ws0,
         alt((
             subquery, // Try subquery first (parenthesized SELECT)
             parens,
@@ -333,7 +393,7 @@ fn factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
             func_call,
             map(select_column_reference, ast::Expression::Column),
         )),
-        space0,
+        ws0,
     )(i)
 }
 
@@ -361,19 +421,19 @@ fn expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>
     // Atoms historically consumed trailing whitespace, but CAST/CASE and
     // postfix forms such as IN do not. Normalize at the expression boundary
     // so the next SQL clause sees its keyword consistently for every shape.
-    let (i1, _) = multispace0(i1)?;
+    let (i1, _) = ws0(i1)?;
     Ok((i1, expr))
 }
 
 fn select_expression(i: &str) -> IResult<&str, ast::SelectExpression, nom::error::Error<&str>> {
     preceded(
-        space0,
+        ws0,
         alt((
             map(char('*'), |_| ast::SelectExpression::Star),
             map(
                 pair(
                     expression,
-                    opt(preceded(tuple((space0, tag_no_case("as"), space1)), identifier)),
+                    opt(preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier)),
                 ),
                 |(e, name_opt)| ast::SelectExpression::Expression(Box::new(e), name_opt.map(|s| s.to_string())),
             ),
@@ -384,12 +444,15 @@ fn select_expression(i: &str) -> IResult<&str, ast::SelectExpression, nom::error
 fn select_expression_list(i: &str) -> IResult<&str, Vec<SelectExpression>, nom::error::Error<&str>> {
     context(
         "select_expression_list",
-        terminated(separated_list0(preceded(space0, char(',')), select_expression), space0),
+        terminated(separated_list0(preceded(ws0, char(',')), select_expression), ws0),
     )(i)
 }
 
 fn where_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error::Error<&str>> {
-    map(preceded(tag_no_case("where"), expression), ast::WhereExpression::new)(i)
+    map(
+        preceded(tuple((ws0, tag_no_case("where"), keyword_boundary, ws0)), expression),
+        ast::WhereExpression::new,
+    )(i)
 }
 
 fn column_name_in_group_by(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
@@ -400,7 +463,7 @@ fn column_reference(i: &str) -> IResult<&str, ast::GroupByReference, nom::error:
     map(
         tuple((
             expression,
-            opt(preceded(tuple((space0, tag_no_case("as"), space1)), identifier)),
+            opt(preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier)),
         )),
         |(column_expr, as_clause)| ast::GroupByReference::new(column_expr, as_clause.map(|s| s.to_string())),
     )(i)
@@ -409,12 +472,9 @@ fn column_reference(i: &str) -> IResult<&str, ast::GroupByReference, nom::error:
 fn column_expression_list(i: &str) -> IResult<&str, Vec<ast::GroupByReference>, nom::error::Error<&str>> {
     context(
         "column_expression_list",
-        map(
-            terminated(
-                separated_list0(preceded(space0, char(',')), preceded(space0, column_reference)),
-                space0,
-            ),
-            |v| v.into_iter().collect(),
+        terminated(
+            separated_list1(preceded(ws0, char(',')), preceded(ws0, column_reference)),
+            ws0,
         ),
     )(i)
 }
@@ -533,8 +593,8 @@ fn table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Er
     map(
         tuple((
             path_expr,
-            opt(preceded(tuple((space0, tag_no_case("as"), space1)), identifier)),
-            opt(preceded(tuple((space0, tag_no_case("at"), space1)), identifier)),
+            opt(preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier)),
+            opt(preceded(tuple((ws0, tag_no_case("at"), ws1)), identifier)),
         )),
         |(path_expr, as_clasue, at_clause)| {
             ast::TableReference::new(
@@ -548,11 +608,8 @@ fn table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Er
 
 fn table_reference_separator(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
     alt((
-        map(preceded(space0, char(',')), |_| ()),
-        map(
-            tuple((multispace1, tag_no_case("cross"), multispace1, tag_no_case("join"))),
-            |_| (),
-        ),
+        map(preceded(ws0, char(',')), |_| ()),
+        map(tuple((ws1, tag_no_case("cross"), ws1, tag_no_case("join"))), |_| ()),
     ))(i)
 }
 
@@ -562,8 +619,8 @@ fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<
         "table_reference_list",
         map(
             terminated(
-                separated_list0(table_reference_separator, preceded(space0, table_reference)),
-                space0,
+                separated_list0(table_reference_separator, preceded(ws0, table_reference)),
+                ws0,
             ),
             FromClause::Tables,
         ),
@@ -574,17 +631,17 @@ fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<
 fn left_join_clause(
     i: &str,
 ) -> IResult<&str, (JoinType, ast::TableReference, ast::Expression), nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("left")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     // Optional "OUTER" keyword
-    let (i, _) = opt(terminated(tag_no_case("outer"), multispace1))(i)?;
+    let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Left, right_ref, on_condition)))
@@ -595,15 +652,15 @@ fn left_join_clause(
 fn inner_join_clause(
     i: &str,
 ) -> IResult<&str, (JoinType, ast::TableReference, ast::Expression), nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     // Optional "INNER" keyword
-    let (i, _) = opt(terminated(tag_no_case("inner"), multispace1))(i)?;
+    let (i, _) = opt(terminated(tag_no_case("inner"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Inner, right_ref, on_condition)))
@@ -613,34 +670,37 @@ fn inner_join_clause(
 fn right_join_clause(
     i: &str,
 ) -> IResult<&str, (JoinType, ast::TableReference, ast::Expression), nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("right")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     // Optional "OUTER" keyword
-    let (i, _) = opt(terminated(tag_no_case("outer"), multispace1))(i)?;
+    let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Right, right_ref, on_condition)))
 }
 
 fn having_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error::Error<&str>> {
-    map(preceded(tag_no_case("having"), expression), ast::WhereExpression::new)(i)
+    map(
+        preceded(tuple((ws0, tag_no_case("having"), keyword_boundary, ws0)), expression),
+        ast::WhereExpression::new,
+    )(i)
 }
 
 fn group_by_expression(i: &str) -> IResult<&str, ast::GroupByExpression, nom::error::Error<&str>> {
     map(
         preceded(
-            tuple((tag_no_case("group"), space1, tag_no_case("by"), space1)),
+            tuple((ws0, tag_no_case("group"), ws1, tag_no_case("by"), ws1)),
             pair(
                 column_expression_list,
                 opt(preceded(
-                    tuple((space0, tag_no_case("group"), space1, tag_no_case("as"), space1)),
+                    tuple((ws0, tag_no_case("group"), ws1, tag_no_case("as"), ws1)),
                     identifier,
                 )),
             ),
@@ -653,22 +713,14 @@ fn group_by_expression(i: &str) -> IResult<&str, ast::GroupByExpression, nom::er
 
 fn limit_expression(i: &str) -> IResult<&str, ast::LimitExpression, nom::error::Error<&str>> {
     map_res(
-        delimited(
-            multispace0,
-            preceded(tuple((tag_no_case("limit"), multispace1)), digit1),
-            multispace0,
-        ),
+        delimited(ws0, preceded(tuple((tag_no_case("limit"), ws1)), digit1), ws0),
         |limit: &str| limit.parse::<u32>().map(ast::LimitExpression::new),
     )(i)
 }
 
 fn offset_expression(i: &str) -> IResult<&str, ast::OffsetExpression, nom::error::Error<&str>> {
     map_res(
-        delimited(
-            multispace0,
-            preceded(tuple((tag_no_case("offset"), multispace1)), digit1),
-            multispace0,
-        ),
+        delimited(ws0, preceded(tuple((tag_no_case("offset"), ws1)), digit1), ws0),
         |offset: &str| offset.parse::<u32>().map(ast::OffsetExpression::new),
     )(i)
 }
@@ -678,7 +730,7 @@ fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<
         pair(
             column_name_in_group_by,
             opt(preceded(
-                multispace1,
+                ws1,
                 terminated(alt((tag_no_case("asc"), tag_no_case("desc"))), literal_boundary),
             )),
         ),
@@ -689,25 +741,17 @@ fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<
 fn order_by_clause(i: &str) -> IResult<&str, ast::OrderByExpression, nom::error::Error<&str>> {
     map(
         preceded(
-            tuple((
-                multispace0,
-                tag_no_case("order"),
-                multispace1,
-                tag_no_case("by"),
-                multispace1,
-            )),
-            terminated(
-                separated_list0(delimited(multispace0, char(','), multispace0), ordering_term),
-                multispace0,
-            ),
+            tuple((ws0, tag_no_case("order"), ws1, tag_no_case("by"), ws1)),
+            terminated(separated_list1(delimited(ws0, char(','), ws0), ordering_term), ws0),
         ),
         ast::OrderByExpression::new,
     )(i)
 }
 
 fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("from")(i)?;
-    let (i, _) = space1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, base) = table_reference_list(i)?;
 
     // Try to parse zero or more JOIN clauses (LEFT, RIGHT, INNER, or bare JOIN) chained after the base
@@ -722,20 +766,20 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
             condition: Some(on_expr),
         });
 
-    let (i, _) = space0(i)?;
+    let (i, _) = ws0(i)?;
     Ok((i, result))
 }
 
 fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    let (i, _) = space0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("cast")(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag("(")(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, expr) = expression(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("as")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, cast_type) = alt((
         map(tag_no_case("integer"), |_| ast::CastType::Int),
         map(tag_no_case("int"), |_| ast::CastType::Int),
@@ -748,29 +792,26 @@ fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<
         // `typeof` names a timestamp `datetime`.
         map(tag_no_case("datetime"), |_| ast::CastType::Timestamp),
     ))(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag(")")(i)?;
     Ok((i, ast::Expression::Cast(Box::new(expr), cast_type)))
 }
 
 fn exists_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("exists")(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag("(")(i)?;
-    let (i, _) = multispace0(i)?;
-    let (i, q) = query(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, q) = query_inner(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag(")")(i)?;
     Ok((i, ast::Expression::Exists(Box::new(q))))
 }
 
 fn parse_expression_atom(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     alt((
-        preceded(
-            multispace0,
-            map(case_when_expression, ast::Expression::CaseWhenExpression),
-        ),
+        preceded(ws0, map(case_when_expression, ast::Expression::CaseWhenExpression)),
         cast_expression,
         exists_expression,
         factor,
@@ -798,10 +839,7 @@ const NOT_PRECEDENCE: u32 = EQUALITY_PRECEDENCE;
 /// The keyword `NOT` as a prefix operator (not the `NOT` of `NOT LIKE`, `NOT IN`, `NOT BETWEEN`
 /// or `IS NOT`, which follow an operand and are parsed as postfix forms).
 fn prefix_not(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
-    map(
-        preceded(multispace0, terminated(tag_no_case("not"), literal_boundary)),
-        |_| (),
-    )(i)
+    map(preceded(ws0, terminated(tag_no_case("not"), literal_boundary)), |_| ())(i)
 }
 
 fn parse_expression_op(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
@@ -835,23 +873,23 @@ fn parse_expression_op(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> 
 }
 
 fn parse_postfix_is(input: &str, expr: ast::Expression) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    let i = multispace0::<&str, nom::error::Error<&str>>(input)?.0;
+    let i = ws0(input)?.0;
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("is")(i) {
-        if let Ok((i, _)) = multispace1::<&str, nom::error::Error<&str>>(i) {
+        if let Ok((i, _)) = ws1(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
-                if let Ok((i, _)) = multispace1::<&str, nom::error::Error<&str>>(i) {
-                    if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("null")(i) {
+                if let Ok((i, _)) = ws1(i) {
+                    if let Ok((i, _)) = terminated(tag_no_case("null"), keyword_boundary)(i) {
                         return Ok((i, ast::Expression::IsNotNull(Box::new(expr))));
                     }
-                    if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("missing")(i) {
+                    if let Ok((i, _)) = terminated(tag_no_case("missing"), keyword_boundary)(i) {
                         return Ok((i, ast::Expression::IsNotMissing(Box::new(expr))));
                     }
                 }
             }
-            if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("null")(i) {
+            if let Ok((i, _)) = terminated(tag_no_case("null"), keyword_boundary)(i) {
                 return Ok((i, ast::Expression::IsNull(Box::new(expr))));
             }
-            if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("missing")(i) {
+            if let Ok((i, _)) = terminated(tag_no_case("missing"), keyword_boundary)(i) {
                 return Ok((i, ast::Expression::IsMissing(Box::new(expr))));
             }
         }
@@ -873,19 +911,19 @@ fn parse_postfix_like<'a>(
     expr: ast::Expression,
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
-    let i = multispace0::<&str, nom::error::Error<&str>>(input)?.0;
+    let i = ws0(input)?.0;
     // Check for NOT LIKE first (before LIKE)
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
-        if let Ok((i, _)) = multispace1::<&str, nom::error::Error<&str>>(i) {
+        if let Ok((i, _)) = ws1(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
-                let (i, _) = multispace1(i)?;
+                let (i, _) = ws1(i)?;
                 let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((i, ast::Expression::NotLike(Box::new(expr), Box::new(pattern))));
             }
         }
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
-        let (i, _) = multispace1::<&str, nom::error::Error<&str>>(i)?;
+        let (i, _) = ws1(i)?;
         let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
         return Ok((i, ast::Expression::Like(Box::new(expr), Box::new(pattern))));
     }
@@ -896,10 +934,10 @@ fn parse_postfix_in<'a>(
     input: &'a str,
     expr: ast::Expression,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
-    let i = multispace0::<&str, nom::error::Error<&str>>(input)?.0;
+    let i = ws0(input)?.0;
     // Check NOT IN first
     let (i, negated) = if let Ok((i2, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
-        if let Ok((i3, _)) = multispace1::<&str, nom::error::Error<&str>>(i2) {
+        if let Ok((i3, _)) = ws1(i2) {
             if let Ok((i4, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("in")(i3) {
                 // Ensure "in" is not a prefix of another keyword (e.g., "intersect")
                 if i4.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
@@ -922,12 +960,12 @@ fn parse_postfix_in<'a>(
         return Ok((input, expr));
     };
 
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag("(")(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     // Try subquery (`IN (SELECT ...)` / `IN (WITH ...)`) before expression list.
-    if let Ok((i_sub, q)) = query(i) {
-        if let Ok((i_end, _)) = preceded(multispace0, tag::<&str, &str, nom::error::Error<&str>>(")"))(i_sub) {
+    if let Ok((i_sub, q)) = query_inner(i) {
+        if let Ok((i_end, _)) = preceded(ws0, tag::<&str, &str, nom::error::Error<&str>>(")"))(i_sub) {
             return if negated {
                 Ok((i_end, ast::Expression::NotInSubquery(Box::new(expr), Box::new(q))))
             } else {
@@ -938,12 +976,12 @@ fn parse_postfix_in<'a>(
     // Parse comma-separated list of expressions
     let (i, first) = expression(i)?;
     let (i, rest) = many0(|i: &'a str| {
-        let (i, _) = multispace0(i)?;
+        let (i, _) = ws0(i)?;
         let (i, _) = tag(",")(i)?;
-        let (i, _) = multispace0(i)?;
+        let (i, _) = ws0(i)?;
         expression(i)
     })(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag(")")(i)?;
 
     let mut list = vec![first];
@@ -961,16 +999,16 @@ fn parse_postfix_between<'a>(
     expr: ast::Expression,
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
-    let i = multispace0::<&str, nom::error::Error<&str>>(input)?.0;
+    let i = ws0(input)?.0;
     // Check for NOT BETWEEN first
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
-        if let Ok((i, _)) = multispace1::<&str, nom::error::Error<&str>>(i) {
+        if let Ok((i, _)) = ws1(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("between")(i) {
-                let (i, _) = multispace1(i)?;
+                let (i, _) = ws1(i)?;
                 let (i, lo) = parse_predicate_operand(i, precedence_table)?;
-                let (i, _) = multispace0(i)?;
-                let (i, _) = tag_no_case("and")(i)?;
-                let (i, _) = multispace0(i)?;
+                let (i, _) = ws0(i)?;
+                let (i, _) = terminated(tag_no_case("and"), keyword_boundary)(i)?;
+                let (i, _) = ws0(i)?;
                 let (i, hi) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((
                     i,
@@ -980,11 +1018,11 @@ fn parse_postfix_between<'a>(
         }
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("between")(i) {
-        let (i, _) = multispace1::<&str, nom::error::Error<&str>>(i)?;
+        let (i, _) = ws1(i)?;
         let (i, lo) = parse_predicate_operand(i, precedence_table)?;
-        let (i, _) = multispace0(i)?;
-        let (i, _) = tag_no_case("and")(i)?;
-        let (i, _) = multispace0(i)?;
+        let (i, _) = ws0(i)?;
+        let (i, _) = terminated(tag_no_case("and"), keyword_boundary)(i)?;
+        let (i, _) = ws0(i)?;
         let (i, hi) = parse_predicate_operand(i, precedence_table)?;
         return Ok((i, ast::Expression::Between(Box::new(expr), Box::new(lo), Box::new(hi))));
     }
@@ -1009,6 +1047,7 @@ fn parse_expression_at_precedence<'a>(
     current_precedence: u32,
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
+    let _depth = DepthGuard::enter(i0)?;
     let (mut i1, mut expr) = if let Ok((rest, ())) = prefix_not(i0) {
         let (rest, operand) =
             parse_expression_at_precedence(rest, NOT_PRECEDENCE.max(current_precedence), precedence_table)?;
@@ -1020,7 +1059,7 @@ fn parse_expression_at_precedence<'a>(
         parse_expression_atom(i0)?
     };
     loop {
-        if let Ok((i2, op)) = preceded(multispace0, parse_expression_op)(i1) {
+        if let Ok((i2, op)) = preceded(ws0, parse_expression_op)(i1) {
             let (op_precedence, op_left_associative) = match precedence_table.get(op) {
                 Some(&v) => v,
                 None => {
@@ -1067,11 +1106,11 @@ fn tuple_constructor_expression_term(i: &str) -> IResult<&str, (String, ast::Exp
         "tuple_constructor_expression_term",
         map(
             delimited(
-                space0,
-                tuple((single_quote_string_literal, tag(":"), expression)),
-                space0,
+                ws0,
+                tuple((single_quote_string_literal, ws0, tag(":"), ws0, expression)),
+                ws0,
             ),
-            |(first, _, second)| (first, second),
+            |(first, _, _, _, second)| (first, second),
         ),
     )(i)
 }
@@ -1082,8 +1121,8 @@ fn tuple_constructor_expression_list(
     context(
         "tuple_constructor_expression_list",
         terminated(
-            separated_list0(preceded(space0, char(',')), tuple_constructor_expression_term),
-            space0,
+            separated_list0(preceded(ws0, char(',')), tuple_constructor_expression_term),
+            ws0,
         ),
     )(i)
 }
@@ -1091,9 +1130,9 @@ fn tuple_constructor_expression_list(
 fn tuple_constructor(i: &str) -> IResult<&str, ast::TupleConstructor, nom::error::Error<&str>> {
     map(
         delimited(
-            space0,
+            ws0,
             delimited(tag("{"), tuple_constructor_expression_list, tag("}")),
-            space0,
+            ws0,
         ),
         |v| TupleConstructor { key_values: v },
     )(i)
@@ -1102,16 +1141,16 @@ fn tuple_constructor(i: &str) -> IResult<&str, ast::TupleConstructor, nom::error
 fn array_constructor_expression_list(i: &str) -> IResult<&str, Vec<ast::Expression>, nom::error::Error<&str>> {
     context(
         "array_constructor_expression_list",
-        terminated(separated_list0(preceded(space0, char(',')), expression), space0),
+        terminated(separated_list0(preceded(ws0, char(',')), expression), ws0),
     )(i)
 }
 
 fn array_constructor(i: &str) -> IResult<&str, ast::ArrayConstructor, nom::error::Error<&str>> {
     map(
         delimited(
-            space0,
+            ws0,
             delimited(tag("["), array_constructor_expression_list, tag("]")),
-            space0,
+            ws0,
         ),
         |v| ArrayConstructor { values: v },
     )(i)
@@ -1119,9 +1158,9 @@ fn array_constructor(i: &str) -> IResult<&str, ast::ArrayConstructor, nom::error
 
 fn value_constructor(i: &str) -> IResult<&str, ast::SelectClause, nom::error::Error<&str>> {
     delimited(
-        space0,
+        ws0,
         preceded(
-            pair(tag_no_case("value"), space1),
+            pair(tag_no_case("value"), ws1),
             alt((
                 map(tuple_constructor, |v| {
                     ast::SelectClause::ValueConstructor(ast::ValueConstructor::TupleConstructor(v))
@@ -1134,7 +1173,7 @@ fn value_constructor(i: &str) -> IResult<&str, ast::SelectClause, nom::error::Er
                 }),
             )),
         ),
-        space0,
+        ws0,
     )(i)
 }
 
@@ -1143,11 +1182,12 @@ fn select_clause_expression_list(i: &str) -> IResult<&str, ast::SelectClause, no
 }
 
 fn select_core(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("select")(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, distinct) = opt(|i| {
         let (i, _) = tag_no_case("distinct")(i)?;
-        let (i, _) = multispace1(i)?;
+        let (i, _) = alt((ws1, map(peek(tag("(")), |_| ())))(i)?;
         Ok((i, true))
     })(i)?;
     let distinct = distinct.unwrap_or(false);
@@ -1202,6 +1242,7 @@ fn order_limit_offset(i: &str) -> IResult<&str, TrailingClauses, nom::error::Err
 }
 
 pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
+    let _depth = DepthGuard::enter(i)?;
     let (i, mut stmt) = select_core(i)?;
     let (i, (order_by_expr, limit_expr, offset_expr)) = order_limit_offset(i)?;
     stmt.order_by_expr_opt = order_by_expr;
@@ -1217,12 +1258,7 @@ fn keyword_boundary(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
 fn intersect_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::error::Error<&str>> {
     alt((
         map(
-            tuple((
-                tag_no_case("intersect"),
-                multispace1,
-                tag_no_case("all"),
-                keyword_boundary,
-            )),
+            tuple((tag_no_case("intersect"), ws1, tag_no_case("all"), keyword_boundary)),
             |_| (ast::SetOperator::Intersect, true),
         ),
         map(tuple((tag_no_case("intersect"), keyword_boundary)), |_| {
@@ -1234,14 +1270,14 @@ fn intersect_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::e
 fn union_except_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::error::Error<&str>> {
     alt((
         map(
-            tuple((tag_no_case("union"), multispace1, tag_no_case("all"), keyword_boundary)),
+            tuple((tag_no_case("union"), ws1, tag_no_case("all"), keyword_boundary)),
             |_| (ast::SetOperator::Union, true),
         ),
         map(tuple((tag_no_case("union"), keyword_boundary)), |_| {
             (ast::SetOperator::Union, false)
         }),
         map(
-            tuple((tag_no_case("except"), multispace1, tag_no_case("all"), keyword_boundary)),
+            tuple((tag_no_case("except"), ws1, tag_no_case("all"), keyword_boundary)),
             |_| (ast::SetOperator::Except, true),
         ),
         map(tuple((tag_no_case("except"), keyword_boundary)), |_| {
@@ -1251,11 +1287,11 @@ fn union_except_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom
 }
 
 fn set_op_term(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     if let Ok((i_inner, _)) = char::<&str, nom::error::Error<&str>>('(')(i) {
-        let (i_inner, _) = multispace0(i_inner)?;
-        let (i_inner, q) = query(i_inner)?;
-        let (i_inner, _) = multispace0(i_inner)?;
+        let (i_inner, _) = ws0(i_inner)?;
+        let (i_inner, q) = query_inner(i_inner)?;
+        let (i_inner, _) = ws0(i_inner)?;
         let (i_after, _) = char(')')(i_inner)?;
         Ok((i_after, (q, true)))
     } else {
@@ -1267,7 +1303,7 @@ fn set_op_term(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&
 fn set_op_intersect(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
     let (mut remaining, (mut result, mut wrapped)) = set_op_term(i)?;
     loop {
-        let (i2, _) = multispace0(remaining)?;
+        let (i2, _) = ws0(remaining)?;
         if let Ok((i3, (op, all))) = intersect_operator(i2) {
             let (i4, (right, _)) = set_op_term(i3)?;
             result = ast::Query::SetOp {
@@ -1286,15 +1322,15 @@ fn set_op_intersect(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Er
 }
 
 fn cte_definition(i: &str) -> IResult<&str, ast::Cte, nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, name) = identifier(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
     let (i, _) = tag_no_case("as")(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag("(")(i)?;
-    let (i, _) = multispace0(i)?;
-    let (i, q) = query(i)?;
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, q) = query_inner(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag(")")(i)?;
     Ok((
         i,
@@ -1306,21 +1342,22 @@ fn cte_definition(i: &str) -> IResult<&str, ast::Cte, nom::error::Error<&str>> {
 }
 
 fn with_clause(i: &str) -> IResult<&str, Vec<ast::Cte>, nom::error::Error<&str>> {
-    let (i, _) = multispace0(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("with")(i)?;
-    let (i, _) = multispace1(i)?;
-    let (i, ctes) = nom::multi::separated_list1(delimited(multispace0, char(','), multispace0), cte_definition)(i)?;
-    let (i, _) = multispace1(i)?;
+    let (i, _) = ws1(i)?;
+    let (i, ctes) = separated_list1(delimited(ws0, char(','), ws0), cte_definition)(i)?;
+    let (i, _) = ws0(i)?;
     Ok((i, ctes))
 }
 
-pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+fn query_inner(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+    let _depth = DepthGuard::enter(i)?;
     let (i, ctes_opt) = opt(with_clause)(i)?;
     let (mut remaining, (mut result, mut wrapped)) = set_op_intersect(i)?;
 
     // SQL precedence: INTERSECT binds tighter than UNION and EXCEPT (each level left-associative).
     loop {
-        let (i2, _) = multispace0(remaining)?;
+        let (i2, _) = ws0(remaining)?;
         if let Ok((i3, (op, all))) = union_except_operator(i2) {
             let (i4, (right, _)) = set_op_intersect(i3)?;
             result = ast::Query::SetOp {
@@ -1363,6 +1400,15 @@ pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str
     }
 
     Ok((remaining, result))
+}
+
+pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
+    let (i, q) = query_inner(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, _) = opt(char(';'))(i)?;
+    let (i, _) = ws0(i)?;
+    Ok((i, q))
 }
 
 #[cfg(test)]

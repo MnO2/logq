@@ -14,7 +14,7 @@ use crate::execution::pipeline::chunked::{ChunkReceiver, ChunkedStreamSource, ch
 use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillSegment, choose_hash_partitions, spill_row_threshold};
-use crate::execution::types::{AggregateDef, NamedAggregate, StreamError, StreamResult};
+use crate::execution::types::{Aggregate, AggregateDef, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 use std::collections::VecDeque;
@@ -521,15 +521,22 @@ impl MorselAggregateStream {
         type SpilledCollector = (Vec<Vec<(SpillSegment, u64)>>, u64);
         let mut merged: Option<PartialAggregateState> = None;
         let mut states: Vec<PartialAggregateState> = Vec::new();
+        let has_distinct = self.aggregates.iter().any(|agg| {
+            matches!(
+                agg.aggregate,
+                Aggregate::CountDistinct(..) | Aggregate::SumDistinct(..) | Aggregate::AvgDistinct(..)
+            )
+        });
         // Chunk states after `merged`, kept unmerged for the partitioned parallel merge once
         // the keys turn out to be mostly new in every chunk ([`HighCardinalityTail`]).
-        let mut tail = HighCardinalityTail::new(budget.is_none() && workers > 1);
+        let mut tail = HighCardinalityTail::new(budget.is_none() && workers > 1, has_distinct);
         let mut spilled_collector: Option<SpilledCollector> = None;
         let mut consumer_error: Option<StreamError> = None;
         let mut float_sum = false;
 
         let flush_in_memory_into_collector = |states: &mut Vec<PartialAggregateState>,
                                               merged: &mut Option<PartialAggregateState>,
+                                              tail: &mut HighCardinalityTail,
                                               extra: Option<PartialAggregateState>,
                                               collector: &mut Option<SpilledCollector>|
          -> StreamResult<()> {
@@ -546,6 +553,14 @@ impl MorselAggregateStream {
                     sp.flush_state(&mut acc)?;
                 }
             }
+            for mut st in tail.states.drain(..) {
+                if st.len() > 0 {
+                    sp.flush_state(&mut st)?;
+                }
+            }
+            tail.active = false;
+            tail.distinct_mode = false;
+            tail.enabled = false;
             if let Some(mut st) = extra {
                 if st.len() > 0 {
                     sp.flush_state(&mut st)?;
@@ -591,9 +606,13 @@ impl MorselAggregateStream {
             match item {
                 Some(Ok(GroupConsumeResult::Spilled(spilled_parts))) => {
                     float_sum |= spilled_parts.has_float_sum;
-                    if let Err(err) =
-                        flush_in_memory_into_collector(&mut states, &mut merged, None, &mut spilled_collector)
-                    {
+                    if let Err(err) = flush_in_memory_into_collector(
+                        &mut states,
+                        &mut merged,
+                        &mut tail,
+                        None,
+                        &mut spilled_collector,
+                    ) {
                         consumer_error = Some(err);
                         break;
                     }
@@ -612,6 +631,7 @@ impl MorselAggregateStream {
                         if let Err(err) = flush_in_memory_into_collector(
                             &mut states,
                             &mut merged,
+                            &mut tail,
                             Some(*state),
                             &mut spilled_collector,
                         ) {
@@ -626,6 +646,7 @@ impl MorselAggregateStream {
                             if let Err(err) = flush_in_memory_into_collector(
                                 &mut states,
                                 &mut merged,
+                                &mut tail,
                                 Some(*state),
                                 &mut spilled_collector,
                             ) {
@@ -644,6 +665,7 @@ impl MorselAggregateStream {
                             if let Err(err) = flush_in_memory_into_collector(
                                 &mut states,
                                 &mut merged,
+                                &mut tail,
                                 Some(*state),
                                 &mut spilled_collector,
                             ) {
@@ -754,7 +776,7 @@ impl MorselAggregateStream {
 
         let total_retained: usize = states.iter().map(PartialAggregateState::reservation_bytes).sum();
         if can_spill && budget.is_some_and(|b| total_retained * 2 + 16 * 1024 > b) {
-            flush_in_memory_into_collector(&mut states, &mut merged, None, &mut spilled_collector)?;
+            flush_in_memory_into_collector(&mut states, &mut merged, &mut tail, None, &mut spilled_collector)?;
             let (part_lists, _) = spilled_collector.unwrap();
             // The grouping's own columns, which the outer grouping of `distinct_counts` reads.
             let names = output_names(&self.keys, &self.aggregates);
@@ -802,6 +824,9 @@ impl MorselAggregateStream {
 struct HighCardinalityTail {
     /// Whether the tail may start (no memory budget, several workers).
     enabled: bool,
+    /// Whether this query includes any `COUNT/SUM/AVG(DISTINCT)` aggregate (avoids scanning
+    /// every group's accumulators on every chunk merge when no distinct aggregate exists).
+    has_distinct: bool,
     /// Whether chunk states now go to the tail.
     active: bool,
     /// True when the tail was triggered by high-cardinality `CountDistinct`/`SumDistinct` sets
@@ -815,9 +840,10 @@ struct HighCardinalityTail {
 const TAIL_MIN_STATE_GROUPS: usize = 4096;
 
 impl HighCardinalityTail {
-    fn new(enabled: bool) -> Self {
+    fn new(enabled: bool, has_distinct: bool) -> Self {
         Self {
             enabled,
+            has_distinct,
             active: false,
             distinct_mode: false,
             states: Vec::new(),
@@ -850,17 +876,23 @@ impl HighCardinalityTail {
             }
             return Ok(());
         }
+        if !self.enabled {
+            return merged.merge(state);
+        }
         let incoming = state.len();
         let before = merged.len();
-        let incoming_distinct = state.distinct_elem_count();
-        let before_distinct = merged.distinct_elem_count();
+        let (incoming_distinct, before_distinct) = if self.has_distinct {
+            (state.distinct_elem_count(), merged.distinct_elem_count())
+        } else {
+            (0, 0)
+        };
         merged.merge(state)?;
         // A chunk whose groups or distinct sets were mostly new: keys hardly recur.
-        if self.enabled && incoming >= TAIL_MIN_STATE_GROUPS && (merged.len() - before).saturating_mul(2) > incoming {
+        if incoming >= TAIL_MIN_STATE_GROUPS && (merged.len() - before).saturating_mul(2) > incoming {
             self.active = true;
             self.distinct_mode = false;
             self.probe.repeated_share(merged.group_hashes());
-        } else if self.enabled
+        } else if self.has_distinct
             && incoming_distinct >= TAIL_MIN_STATE_GROUPS
             && merged
                 .distinct_elem_count()
@@ -1041,7 +1073,7 @@ mod probe_tests {
         };
 
         let mut merged = make_chunk(0..5_000);
-        let mut tail = HighCardinalityTail::new(true);
+        let mut tail = HighCardinalityTail::new(true, false);
         assert!(!tail.active);
 
         // Mostly brand-new keys -> activates tail mode.
@@ -1117,7 +1149,7 @@ mod probe_tests {
         };
 
         let mut merged = make_chunk(0..5_000);
-        let mut tail = HighCardinalityTail::new(true);
+        let mut tail = HighCardinalityTail::new(true, true);
 
         // Low outer group count (2), high distinct-element growth -> activates `distinct_mode`.
         tail.take(&mut merged, make_chunk(5_000..10_000)).unwrap();

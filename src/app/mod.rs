@@ -115,12 +115,23 @@ fn parse_query_input(query_str: &str) -> AppResult<syntax::ast::Query> {
             )))
         }
         Err(error) => {
-            let remaining = match &error {
-                nom::Err::Failure(error) | nom::Err::Error(error) => error.input,
-                nom::Err::Incomplete(_) => "",
+            let (remaining, is_depth_limit) = match &error {
+                nom::Err::Failure(error) | nom::Err::Error(error) => {
+                    (error.input, error.code == nom::error::ErrorKind::TooLarge)
+                }
+                nom::Err::Incomplete(_) => ("", false),
             };
             let leading_whitespace = remaining.len() - remaining.trim_start().len();
             let offset = query_str.len() - remaining.len() + leading_whitespace;
+            if is_depth_limit {
+                return Err(AppError::Syntax(crate::diagnostic::render(
+                    query_str,
+                    offset,
+                    "query nesting depth exceeded",
+                    "expression or query is nested too deeply",
+                    Some("simplify or flatten deeply nested expressions or subqueries"),
+                )));
+            }
             let hint = syntax_hint(query_str, offset);
             Err(AppError::Syntax(crate::diagnostic::render(
                 query_str,
@@ -144,6 +155,9 @@ fn refine_syntax_offset(query: &str, offset: usize) -> usize {
 
 fn syntax_hint(query: &str, offset: usize) -> Option<String> {
     let remaining = &query[offset.min(query.len())..];
+    if remaining.starts_with("/*") {
+        return Some("close the block comment with `*/`".to_string());
+    }
     let token: String = remaining
         .chars()
         .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || "=<>!".contains(*ch))

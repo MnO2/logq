@@ -268,16 +268,29 @@ pub enum Formula {
 /// matches exactly the SQL LIKE semantics (`regex_dotAll_iff`, `readRegex_likePatternToRegex`).
 pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
     let mut regex = String::from("(?s)^");
+    let mut prev_percent = false;
     for ch in pattern.chars() {
         match ch {
-            '%' => regex.push_str(".*"),
-            '_' => regex.push('.'),
+            '%' => {
+                if !prev_percent {
+                    regex.push_str(".*");
+                    prev_percent = true;
+                }
+            }
+            '_' => {
+                regex.push('.');
+                prev_percent = false;
+            }
             // Escape regex special characters
             '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => {
                 regex.push('\\');
                 regex.push(ch);
+                prev_percent = false;
             }
-            _ => regex.push(ch),
+            _ => {
+                regex.push(ch);
+                prev_percent = false;
+            }
         }
     }
     regex.push('$');
@@ -413,7 +426,13 @@ impl Formula {
                 match (&val, &pattern) {
                     (Value::Null, _) | (_, Value::Null) => Ok(None),
                     (Value::Missing, _) | (_, Value::Missing) => Ok(None),
-                    (Value::String(s), Value::String(p)) => Ok(Some(with_like_regex(p, |re| re.is_match(s))?)),
+                    (Value::String(s), Value::String(p)) => {
+                        if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(p) {
+                            Ok(Some(shape.matches(s.as_bytes())))
+                        } else {
+                            Ok(Some(with_like_regex(p, |re| re.is_match(s))?))
+                        }
+                    }
                     _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
                 }
             }
@@ -423,7 +442,13 @@ impl Formula {
                 match (&val, &pattern) {
                     (Value::Null, _) | (_, Value::Null) => Ok(None),
                     (Value::Missing, _) | (_, Value::Missing) => Ok(None),
-                    (Value::String(s), Value::String(p)) => Ok(Some(!with_like_regex(p, |re| re.is_match(s))?)),
+                    (Value::String(s), Value::String(p)) => {
+                        if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(p) {
+                            Ok(Some(!shape.matches(s.as_bytes())))
+                        } else {
+                            Ok(Some(!with_like_regex(p, |re| re.is_match(s))?))
+                        }
+                    }
                     _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
                 }
             }

@@ -1830,3 +1830,85 @@ fn test_parse_in_subquery_and_exists() {
         panic!("expected Select");
     }
 }
+
+#[test]
+fn test_multiline_queries_comments_semicolon_and_empty_clauses() {
+    // Multiline WITH query (README shape), including newlines inside SELECT, FROM, WHERE,
+    // GROUP BY, HAVING, CASE WHEN, ORDER BY, LIMIT, plus `--` and `/* */` comments and trailing `;`.
+    let multiline = "
+        -- leading line comment
+        WITH
+            active /* inline block comment */ AS (
+                SELECT
+                    a,
+                    CASE
+                        WHEN b > 0
+                        THEN b
+                        ELSE 0
+                    END AS v
+                FROM
+                    it
+                WHERE
+                    a IS NOT NULL -- filter nulls
+            )
+        SELECT
+            a,
+            count(*) AS n
+        FROM
+            active
+        GROUP BY
+            a
+        HAVING
+            n > 0
+        ORDER BY
+            a DESC
+        LIMIT
+            10; -- trailing comment without newline";
+    let (rest, parsed) = query(multiline).expect("multiline query with comments and semicolon should parse");
+    assert_eq!(rest, "");
+    assert!(matches!(parsed, ast::Query::With { .. }));
+
+    // Trailing semicolon without trailing whitespace also works; double semicolon leaves `;`.
+    let (rest_semi, _) = query("SELECT a FROM it;").unwrap();
+    assert_eq!(rest_semi, "");
+    let (rest_double, _) = query("SELECT a FROM it;;").unwrap();
+    assert_eq!(rest_double, ";");
+
+    // Semicolon inside a CTE or subquery is rejected.
+    assert!(query("WITH c AS (SELECT a FROM it;) SELECT a FROM c").is_err());
+    assert!(query("SELECT a FROM it WHERE a IN (SELECT a FROM it;)").is_err());
+
+    // Unterminated block comment fails cleanly instead of silently matching partial input.
+    let unterminated = query("SELECT a FROM it /* unterminated comment");
+    assert!(unterminated.is_err());
+
+    // Empty ORDER BY (even with trailing space or followed by LIMIT) is NOT silently accepted.
+    let (rem_empty_order, _) = query("SELECT a FROM it ORDER BY ").unwrap();
+    assert!(rem_empty_order.trim_start().to_ascii_lowercase().starts_with("order"));
+    assert!(query("SELECT a FROM it ORDER BY LIMIT 1").is_err());
+
+    // Empty GROUP BY is also rejected.
+    let (rem_empty_group, _) = query("SELECT a FROM it GROUP BY ").unwrap();
+    assert!(rem_empty_group.trim_start().to_ascii_lowercase().starts_with("group"));
+}
+
+#[test]
+fn test_deeply_nested_expressions_hit_depth_limit_instead_of_stack_overflow() {
+    let deep_parens = format!("SELECT {}1{} FROM it", "(".repeat(5_000), ")".repeat(5_000));
+    match query(&deep_parens) {
+        Err(nom::Err::Failure(e)) => assert_eq!(e.code, nom::error::ErrorKind::TooLarge),
+        other => panic!("expected TooLarge depth limit error, got {other:?}"),
+    }
+
+    let deep_not = format!("SELECT {}true FROM it", "NOT ".repeat(5_000));
+    match query(&deep_not) {
+        Err(nom::Err::Failure(e)) => assert_eq!(e.code, nom::error::ErrorKind::TooLarge),
+        other => panic!("expected TooLarge depth limit error for deep NOT, got {other:?}"),
+    }
+
+    let deep_setop = format!("{}SELECT 1 FROM it{}", "(".repeat(2_000), ")".repeat(2_000));
+    match query(&deep_setop) {
+        Err(nom::Err::Failure(e)) => assert_eq!(e.code, nom::error::ErrorKind::TooLarge),
+        other => panic!("expected TooLarge depth limit error for deep setop parens, got {other:?}"),
+    }
+}

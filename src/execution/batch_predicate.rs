@@ -54,7 +54,7 @@ fn utf8_membership<'a>(needles: &'a [&'a [u8]]) -> Box<BytePredicate<'a>> {
 /// The theorems are over characters; on valid UTF-8 — every `Utf8` cell, and the pattern — a
 /// byte-level prefix, suffix or substring match of a valid UTF-8 needle is a match on character
 /// boundaries, so the byte tests decide the same.
-enum LikeShape<'p> {
+pub(crate) enum LikeShape<'p> {
     Exact(&'p [u8]),
     Prefix(&'p [u8]),
     Suffix(&'p [u8]),
@@ -63,7 +63,7 @@ enum LikeShape<'p> {
 }
 
 impl<'p> LikeShape<'p> {
-    fn of(pattern: &'p str) -> Option<Self> {
+    pub(crate) fn of(pattern: &'p str) -> Option<Self> {
         if pattern.contains('_') {
             return None;
         }
@@ -86,7 +86,7 @@ impl<'p> LikeShape<'p> {
         })
     }
 
-    fn matches(&self, text: &[u8]) -> bool {
+    pub(crate) fn matches(&self, text: &[u8]) -> bool {
         match self {
             LikeShape::Exact(literal) => text == *literal,
             LikeShape::Prefix(literal) => text.starts_with(literal),

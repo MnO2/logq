@@ -3032,8 +3032,8 @@ a_opt = "int"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("cast") || stderr.contains("Cast") || stderr.contains("Invalid"),
-            "expected cast failure, got stderr: {stderr}"
+            stderr.contains("Type Mismatch"),
+            "expected Type Mismatch failure from cast, got stderr: {stderr}"
         );
     }
 
@@ -3388,4 +3388,159 @@ fn row_zero_error_in_json_output_writes_no_dangling_bracket() {
     }
     // Empty result still emits `[]\n`.
     assert_all(input, "select v from it where v > 999", "[]");
+}
+
+/// `SELECT VALUE ... ORDER BY <input column>` must sort by the referenced input column
+/// (just like `SELECT expr ... ORDER BY <input column>`) across row, batch, and parallel pipelines.
+#[test]
+fn select_value_order_by_input_column_sorts_across_all_pipelines() {
+    let input = "{\"v\": \"b\", \"k\": 2}\n{\"v\": \"c\", \"k\": 3}\n{\"v\": \"a\", \"k\": 1}\n";
+    for (threads, row, name) in PIPELINES {
+        let out = query(input, "select value v from it order by k asc", threads, row);
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"[{"v":"a"},{"v":"b"},{"v":"c"}]"#,
+            "{name}: SELECT VALUE ORDER BY asc"
+        );
+
+        let out_desc = query(input, "select value v from it order by k desc", threads, row);
+        assert!(
+            out_desc.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out_desc.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_desc.stdout).trim(),
+            r#"[{"v":"c"},{"v":"b"},{"v":"a"}]"#,
+            "{name}: SELECT VALUE ORDER BY desc"
+        );
+
+        let out_tuple = query(input, "select value {'item': v} from it order by k asc", threads, row);
+        assert!(
+            out_tuple.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out_tuple.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_tuple.stdout).trim(),
+            r#"[{"item":"a"},{"item":"b"},{"item":"c"}]"#,
+            "{name}: SELECT VALUE tuple ORDER BY asc"
+        );
+    }
+}
+
+/// When a grouped `SUM` overflows `i64` during finalization (or accumulation) on a later group,
+/// BOTH row (`GroupByStream`) and batch (`BatchGroupByOperator`) pipelines must emit zero rows
+/// and fail with the same overflow error.
+#[test]
+fn group_by_overflow_emits_no_partial_rows_on_row_or_batch() {
+    let input = format!(
+        "{{\"k\":\"ok\",\"v\":1}}\n{{\"k\":\"boom\",\"v\":{}}}\n{{\"k\":\"boom\",\"v\":1}}\n",
+        i64::MAX
+    );
+    for (threads, row, name) in PIPELINES {
+        let out = query(&input, "select k, sum(v) as s from it group by k", threads, row);
+        assert!(!out.status.success(), "{name}: expected overflow error");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "",
+            "{name}: overflow during GROUP BY must not emit earlier groups"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("64-bit integer range") || stderr.contains("overflow"),
+            "{name}: expected overflow message, got: {stderr}"
+        );
+    }
+}
+
+/// `LIKE` patterns with >10,000 `%` wildcards share `LikeShape` and `%`-collapsing across row
+/// and batch pipelines and succeed without hitting regex size limits.
+#[test]
+fn like_pattern_with_many_wildcards_matches_identically_on_row_and_batch() {
+    let input = "{\"s\":\"alpha_omega\"}\n{\"s\":\"alpha_beta\"}\n{\"s\":\"gamma_omega\"}\n";
+    let all_wildcards = "%".repeat(12_000);
+    assert_all(
+        input,
+        &format!("select s from it where s like '{all_wildcards}'"),
+        r#"[{"s":"alpha_omega"},{"s":"alpha_beta"},{"s":"gamma_omega"}]"#,
+    );
+    let prefix_wildcards = format!("alpha{}", "%".repeat(12_000));
+    assert_all(
+        input,
+        &format!("select s from it where s like '{prefix_wildcards}'"),
+        r#"[{"s":"alpha_omega"},{"s":"alpha_beta"}]"#,
+    );
+    let mid_wildcards = format!("alpha{}omega", "%".repeat(12_000));
+    assert_all(
+        input,
+        &format!("select s from it where s like '{mid_wildcards}'"),
+        r#"[{"s":"alpha_omega"}]"#,
+    );
+}
+
+/// High-cardinality chunked gzip `GROUP BY` forced to spill mid-stream via `LOGQ_SPILL_GROUP_ROWS`
+/// (without `--max-memory`, so `HighCardinalityTail` activates first) must flush `tail.states`
+/// into the spill collector and preserve every single group.
+#[test]
+fn high_cardinality_tail_preserves_all_groups_when_chunked_spill_triggers() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gz_path = dir.path().join("high_card.jsonl.gz");
+    let total_keys = 30_000usize;
+    {
+        let file = std::fs::File::create(&gz_path).unwrap();
+        let mut enc = GzEncoder::new(file, Compression::fast());
+        for i in 0..total_keys {
+            writeln!(enc, "{{\"k\":\"key_{i:06}\",\"v\":1}}").unwrap();
+        }
+        enc.finish().unwrap();
+    }
+
+    let sql = "select k, sum(v) as s from it group by k";
+    let unspilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "4",
+            "--table",
+            &format!("it:jsonl={}", gz_path.display()),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unspilled.status.success(),
+        "unspilled failed: {}",
+        String::from_utf8_lossy(&unspilled.stderr)
+    );
+
+    let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("LOGQ_SPILL_GROUP_ROWS", "6000")
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "4",
+            "--table",
+            &format!("it:jsonl={}", gz_path.display()),
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spilled.status.success(),
+        "spilled failed: {}",
+        String::from_utf8_lossy(&spilled.stderr)
+    );
+    let spilled_lines = String::from_utf8_lossy(&spilled.stdout).lines().count();
+    assert_eq!(spilled_lines, total_keys);
+    assert_eq!(unspilled.stdout, spilled.stdout);
 }

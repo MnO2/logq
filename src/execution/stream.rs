@@ -554,8 +554,10 @@ pub struct GroupByStream {
     variables: Variables,
     aggregate_defs: Vec<AggregateDef>,
     source: Box<dyn RecordStream>,
-    /// The groups in order of first occurrence, as the batch and parallel pipelines emit them.
-    group_iterator: Option<std::vec::IntoIter<(Option<Tuple>, GroupState)>>,
+    /// The finalized output records in order of first occurrence, as the batch and parallel
+    /// pipelines emit them (finalizing all groups up front so an overflow in a later group
+    /// raises its error before yielding earlier rows, matching `BatchGroupByOperator` and Lean).
+    group_iterator: Option<std::vec::IntoIter<Record>>,
     registry: Arc<FunctionRegistry>,
     memory: crate::execution::memory::MemoryTracker,
 }
@@ -679,50 +681,43 @@ impl RecordStream for GroupByStream {
             // Hash order varies from run to run; emit groups in order of first occurrence.
             let mut ordered: Vec<_> = groups.into_iter().collect();
             ordered.sort_unstable_by_key(|(_, (position, _))| *position);
-            let ordered: Vec<_> = ordered.into_iter().map(|(key, (_, state))| (key, state)).collect();
-            self.group_iterator = Some(ordered.into_iter());
-        }
 
-        let iter = self.group_iterator.as_mut().unwrap();
-        if let Some((key, mut state)) = iter.next() {
-            let mut values: Vec<Value> = Vec::new();
-            let mut fields: Vec<VariableName> = Vec::new();
-
-            if let Some(values_in_key) = &key {
+            let mut fields: Vec<VariableName> = Vec::with_capacity(self.keys.len() + self.aggregate_defs.len());
+            if !self.keys.is_empty() {
                 for (position_idx, k) in self.keys.iter().enumerate() {
                     match k.path_segments.last().unwrap() {
-                        ast::PathSegment::AttrName(s) => {
-                            fields.push(s.clone());
-                        }
+                        ast::PathSegment::AttrName(s) => fields.push(s.clone()),
                         ast::PathSegment::ArrayIndex(_, _)
                         | ast::PathSegment::Wildcard
-                        | ast::PathSegment::WildcardAttr => {
-                            fields.push(format!("_{}", position_idx + 1));
-                        }
+                        | ast::PathSegment::WildcardAttr => fields.push(format!("_{}", position_idx + 1)),
                     }
                 }
-
-                for v in values_in_key {
-                    values.push(v.clone());
-                }
             }
-
-            for (i, def) in self.aggregate_defs.iter().enumerate() {
+            for def in &self.aggregate_defs {
                 if let Some(ref field_name) = def.name {
                     fields.push(field_name.clone());
                 } else {
                     let idx = fields.len() + 1;
                     fields.push(format!("_{}", idx));
                 }
-                let v = state.accumulators[i].finalize()?;
-                values.push(v);
             }
 
-            let record = Record::new(&fields, values);
-            Ok(Some(record))
-        } else {
-            Ok(None)
+            let mut records: Vec<Record> = Vec::with_capacity(ordered.len());
+            for (key, (_, mut state)) in ordered {
+                let mut values: Vec<Value> = Vec::with_capacity(fields.len());
+                if let Some(values_in_key) = key {
+                    values.extend(values_in_key);
+                }
+                for i in 0..self.aggregate_defs.len() {
+                    values.push(state.accumulators[i].finalize()?);
+                }
+                records.push(Record::new(&fields, values));
+            }
+            self.group_iterator = Some(records.into_iter());
         }
+
+        let iter = self.group_iterator.as_mut().unwrap();
+        Ok(iter.next())
     }
 
     fn close(&self) {

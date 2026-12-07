@@ -1939,9 +1939,17 @@ fn parse_query_with_ctes(
 
     root = apply_where_clause(&plan_ctx, root, &query.from_clause, query.where_expr_opt)?;
 
-    // ORDER BY keys resolve against the columns of a SELECT list without `*` (`order_by.rs`).
-    let select_columns = matches!(&query.select_clause, ast::SelectClause::SelectExpressions(expressions)
-        if !expressions.is_empty() && !expressions.iter().any(|expression| matches!(expression, ast::SelectExpression::Star)));
+    // ORDER BY keys resolve against the columns of a SELECT list without `*` (`order_by.rs`),
+    // including `SELECT VALUE ...` constructors.
+    let select_columns = match &query.select_clause {
+        ast::SelectClause::SelectExpressions(expressions) => {
+            !expressions.is_empty()
+                && !expressions
+                    .iter()
+                    .any(|expression| matches!(expression, ast::SelectExpression::Star))
+        }
+        ast::SelectClause::ValueConstructor(_) => true,
+    };
 
     root = bind_select_clause(
         &plan_ctx,

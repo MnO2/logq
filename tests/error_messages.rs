@@ -242,3 +242,25 @@ fn aggregate_type_failures_point_to_the_aggregate() {
         );
     }
 }
+
+#[test]
+fn parser_rejects_empty_order_by_unclosed_comment_and_deep_nesting_cleanly() {
+    for (query, expected) in [
+        ("select * from it order by ", "error: unexpected input"),
+        ("select * from it order by limit 1", "error: could not parse query"),
+        ("select * from it /* unclosed", "close the block comment"),
+    ] {
+        let output = run_query(query);
+        assert!(
+            output.contains(expected),
+            "query `{query}`: expected {expected:#?} in {output:#?}"
+        );
+    }
+
+    let deep = format!("select {}1{} from it", "(".repeat(5_000), ")".repeat(5_000));
+    let output = run_query(&deep);
+    assert!(
+        output.contains("query nesting depth exceeded"),
+        "expected depth limit diagnostic, got {output:#?}"
+    );
+}
