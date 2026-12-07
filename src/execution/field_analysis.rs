@@ -625,20 +625,23 @@ pub(crate) fn extract_required_fields(node: &Node, schema: &LogSchema) -> Vec<us
     resolve_field_names(&names, schema)
 }
 
+/// Whether `node` has a projection or aggregation above its leaf data source(s), so
+/// field analysis knows the exact set of required columns rather than needing all columns.
+pub(crate) fn has_output_projection(node: &Node) -> bool {
+    match node {
+        Node::Map(..) | Node::GroupBy(..) => true,
+        Node::Filter(source, _)
+        | Node::Limit(_, source)
+        | Node::Offset(_, source)
+        | Node::OrderBy(_, _, source)
+        | Node::Distinct(source) => has_output_projection(source),
+        _ => false,
+    }
+}
+
 /// Required JSON root fields. None preserves complete objects for wildcard,
 /// bound-table, join and subquery shapes; Some(empty) is a validation-only scan.
 pub(crate) fn extract_required_json_fields(node: &Node) -> Option<JsonProjection> {
-    fn has_output_projection(node: &Node) -> bool {
-        match node {
-            Node::Map(..) | Node::GroupBy(..) => true,
-            Node::Filter(source, _)
-            | Node::Limit(_, source)
-            | Node::Offset(_, source)
-            | Node::OrderBy(_, _, source)
-            | Node::Distinct(source) => has_output_projection(source),
-            _ => false,
-        }
-    }
     if !has_output_projection(node) {
         return None;
     }

@@ -113,7 +113,10 @@ fn build_fixed_scan_plan(
         .unwrap_or_default();
     let mut projected_fields = match single_alias {
         Some((alias, _)) => ctx.options.scoped_projections?.fixed_fields_for(alias, &schema),
-        None => ctx.required_fields.to_vec(),
+        None => match ctx.required_fields {
+            Some(fields) => fields.to_vec(),
+            None => (0..schema.field_count()).collect(),
+        },
     };
     for &fi in &filter_fields {
         if !projected_fields.contains(&fi) {
@@ -122,9 +125,6 @@ fn build_fixed_scan_plan(
     }
     projected_fields.sort();
     projected_fields.dedup();
-    if projected_fields.is_empty() && single_alias.is_none() {
-        projected_fields = (0..schema.field_count()).collect();
-    }
     let pushed_predicate =
         pushed_fixed_filter.map(|formula| (formula.clone(), ctx.variables.clone(), ctx.registry.clone()));
     Some(FixedScanPlan {
@@ -657,12 +657,12 @@ fn extract_pipeline(
                     return None;
                 }
                 let right_fields = right.compute_required_fields_for_batch();
-                let right_stream = match right.try_get_batch_limited(variables, registry, &right_fields, None, options)
-                {
-                    Some(Ok(stream)) => stream,
-                    Some(Err(err)) => return Some(Err(err)),
-                    None => return None,
-                };
+                let right_stream =
+                    match right.try_get_batch_limited(variables, registry, right_fields.as_deref(), None, options) {
+                        Some(Ok(stream)) => stream,
+                        Some(Err(err)) => return Some(Err(err)),
+                        None => return None,
+                    };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
                 let table = match HashJoinTable::build_with_threads(right_stream, &right_keys, memory.clone(), threads)

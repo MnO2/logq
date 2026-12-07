@@ -28,7 +28,7 @@ impl Node {
         &self,
         variables: &Variables,
         registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
+        required_fields: Option<&[usize]>,
         row_limit: Option<usize>,
         options: BatchOptions<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
@@ -189,13 +189,10 @@ impl Node {
                 let schema = LogSchema::from_format(file_format);
                 let fields = match &single_alias {
                     Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
-                    None => {
-                        if ctx.required_fields.is_empty() {
-                            (0..schema.field_count()).collect()
-                        } else {
-                            ctx.required_fields.to_vec()
-                        }
-                    }
+                    None => match ctx.required_fields {
+                        Some(fields) => fields.to_vec(),
+                        None => (0..schema.field_count()).collect(),
+                    },
                 };
                 match open(data_source) {
                     Ok(file) => {
@@ -282,13 +279,10 @@ impl Node {
                     let schema = LogSchema::from_format(file_format);
                     let fields: Vec<_> = match &single_alias {
                         Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
-                        None => {
-                            if ctx.required_fields.is_empty() {
-                                (0..schema.field_count()).collect()
-                            } else {
-                                ctx.required_fields.to_vec()
-                            }
-                        }
+                        None => match ctx.required_fields {
+                            Some(fields) => fields.to_vec(),
+                            None => (0..schema.field_count()).collect(),
+                        },
                     };
                     BatchSchema {
                         names: fields.iter().map(|&i| schema.field_name(i).to_string()).collect(),
@@ -306,12 +300,12 @@ impl Node {
                 let required_fields = if let Some((alias, _)) = &single_alias {
                     if file_format != "jsonl" && !crate::execution::datasource::is_dynamic_format(&file_format) {
                         let schema = LogSchema::from_format(&file_format);
-                        scoped_projections?.fixed_fields_for(alias, &schema)
+                        Some(scoped_projections?.fixed_fields_for(alias, &schema))
                     } else {
-                        Vec::new()
+                        None
                     }
                 } else {
-                    ctx.required_fields.to_vec()
+                    ctx.required_fields.map(|fields| fields.to_vec())
                 };
                 let shard_json = effective_json.cloned();
                 let memory = memory.clone();
@@ -324,7 +318,7 @@ impl Node {
                     node.try_get_batch_limited(
                         &variables,
                         &registry,
-                        &required_fields,
+                        required_fields.as_deref(),
                         row_limit,
                         BatchOptions {
                             threads,
@@ -401,7 +395,10 @@ impl Node {
                         let schema = LogSchema::from_format(file_format);
                         let filter_fields =
                             crate::execution::field_analysis::extract_fields_from_formula(formula, &schema);
-                        let mut all_fields = ctx.required_fields.to_vec();
+                        let mut all_fields = match ctx.required_fields {
+                            Some(fields) => fields.to_vec(),
+                            None => (0..schema.field_count()).collect(),
+                        };
                         for &fi in &filter_fields {
                             if !all_fields.contains(&fi) {
                                 all_fields.push(fi);
@@ -409,9 +406,6 @@ impl Node {
                         }
                         all_fields.sort();
                         all_fields.dedup();
-                        if all_fields.is_empty() {
-                            all_fields = (0..schema.field_count()).collect();
-                        }
 
                         match crate::execution::datasource::open_path(path) {
                             Ok(file) => {
@@ -639,10 +633,13 @@ impl Node {
         // Compute constant time buckets in batches, then aggregate without assuming input order.
         if let Some(params) = Self::detect_time_bucket_groupby(keys, source, ctx.variables) {
             let required = self.compute_required_fields_for_batch();
-            match params
-                .map_source
-                .try_get_batch_limited(ctx.variables, ctx.registry, &required, None, ctx.options)
-            {
+            match params.map_source.try_get_batch_limited(
+                ctx.variables,
+                ctx.registry,
+                required.as_deref(),
+                None,
+                ctx.options,
+            ) {
                 Some(Ok(batch_stream)) => {
                     let op = crate::execution::batch_streaming_groupby::BatchStreamingGroupByOperator::new(
                         batch_stream,
@@ -825,12 +822,17 @@ impl Node {
             ctx.options
         };
         let right_fields = right.compute_required_fields_for_batch();
-        let right_stream =
-            match right.try_get_batch_limited(ctx.variables, ctx.registry, &right_fields, None, join_side_options) {
-                Some(Ok(stream)) => stream,
-                Some(Err(e)) => return Some(Err(e)),
-                None => return None,
-            };
+        let right_stream = match right.try_get_batch_limited(
+            ctx.variables,
+            ctx.registry,
+            right_fields.as_deref(),
+            None,
+            join_side_options,
+        ) {
+            Some(Ok(stream)) => stream,
+            Some(Err(e)) => return Some(Err(e)),
+            None => return None,
+        };
         let right_plan = crate::execution::plan_trace::CapturedPlan::capture(
             crate::execution::plan_trace::PlanChild::Batch(right_stream.as_ref()),
         );
@@ -846,12 +848,17 @@ impl Node {
             Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
         };
         let left_fields = left.compute_required_fields_for_batch();
-        let left_stream =
-            match left.try_get_batch_limited(ctx.variables, ctx.registry, &left_fields, None, join_side_options) {
-                Some(Ok(stream)) => stream,
-                Some(Err(e)) => return Some(Err(e)),
-                None => return None,
-            };
+        let left_stream = match left.try_get_batch_limited(
+            ctx.variables,
+            ctx.registry,
+            left_fields.as_deref(),
+            None,
+            join_side_options,
+        ) {
+            Some(Ok(stream)) => stream,
+            Some(Err(e)) => return Some(Err(e)),
+            None => return None,
+        };
         let probe_spec = crate::execution::batch_hash_join::JoinProbeSpec {
             left_key_fields: left_keys,
             residual: residual.cloned(),
@@ -907,7 +914,7 @@ impl Node {
         let left_stream = match left.try_get_batch_limited(
             ctx.variables,
             ctx.registry,
-            &left_fields,
+            left_fields.as_deref(),
             row_limit,
             BatchOptions {
                 threads,
@@ -931,7 +938,7 @@ impl Node {
                 .try_get_batch_limited(
                     &right_vars,
                     &right_registry,
-                    &right_fields,
+                    right_fields.as_deref(),
                     row_limit,
                     BatchOptions {
                         threads,
@@ -983,7 +990,7 @@ impl Node {
         let right_stream = match right.try_get_batch_limited(
             ctx.variables,
             ctx.registry,
-            &right_fields,
+            right_fields.as_deref(),
             None,
             BatchOptions {
                 threads,
@@ -1008,7 +1015,7 @@ impl Node {
         let left_stream = match left.try_get_batch_limited(
             ctx.variables,
             ctx.registry,
-            &left_fields,
+            left_fields.as_deref(),
             None,
             BatchOptions {
                 threads,
@@ -1063,7 +1070,7 @@ impl Node {
         let child_stream = match child.try_get_batch_limited(
             ctx.variables,
             ctx.registry,
-            &child_fields,
+            child_fields.as_deref(),
             row_limit,
             BatchOptions {
                 threads,

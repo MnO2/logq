@@ -23,16 +23,19 @@ pub(super) struct TimeBucketGroupByParams<'a> {
 }
 
 impl Node {
-    /// Compute the set of field indices needed by this plan tree.
-    /// Returns an empty vec for JSONL or when the format is unknown.
-    pub(crate) fn compute_required_fields_for_batch(&self) -> Vec<usize> {
-        if let Some(format) = self.find_datasource_format() {
-            if !crate::execution::datasource::is_dynamic_format(&format) {
-                let schema = LogSchema::from_format(&format);
-                return crate::execution::field_analysis::extract_required_fields(self, &schema);
-            }
+    /// Compute the set of field indices needed by this plan tree for fixed formats.
+    /// Returns `Some(vec![])` when a fixed-format query references zero fields (e.g., `COUNT(*)`),
+    /// and `None` for dynamic formats, unknown formats, or plans without a closed output projection.
+    pub(crate) fn compute_required_fields_for_batch(&self) -> Option<Vec<usize>> {
+        let format = self.find_datasource_format()?;
+        if crate::execution::datasource::is_dynamic_format(&format) {
+            return None;
         }
-        vec![]
+        if !crate::execution::field_analysis::has_output_projection(self) {
+            return None;
+        }
+        let schema = LogSchema::from_format(&format);
+        Some(crate::execution::field_analysis::extract_required_fields(self, &schema))
     }
 
     /// Detect if a single aggregate can be pushed into the scan operator.
@@ -190,12 +193,8 @@ impl Node {
             Ok(file) => {
                 let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
                 // Use filter_fields as both projected and filter fields
-                // (we only need them for predicate evaluation)
-                let projected = if filter_fields.is_empty() {
-                    vec![0] // need at least one field for schema
-                } else {
-                    filter_fields.clone()
-                };
+                // (we only need them for predicate evaluation; COUNT(*) with no WHERE needs 0 fields).
+                let projected = filter_fields.clone();
                 let scan = BatchScanOperator::new(reader, schema, projected, filter_fields, pushed_pred)
                     .with_origin(Some(crate::execution::datasource::InputOrigin::known(
                         path.display().to_string(),

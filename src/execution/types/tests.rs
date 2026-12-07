@@ -65,7 +65,7 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
     let plan_ctx = |options| BatchPlanCtx {
         variables: &empty_vars,
         registry: &registry,
-        required_fields: &[],
+        required_fields: None,
         options,
     };
     assert!(
@@ -157,7 +157,7 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
             BatchPlanCtx {
                 variables: &empty_vars,
                 registry: &registry,
-                required_fields: &[],
+                required_fields: None,
                 options: BatchOptions {
                     threads: 4,
                     json_fields: Some(&empty_json),
@@ -443,7 +443,7 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
             .try_get_batch_limited(
                 &Variables::new(),
                 &registry,
-                &[],
+                None,
                 limit,
                 BatchOptions {
                     threads: 4,
@@ -517,7 +517,7 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
     let plan_ctx = |threads| BatchPlanCtx {
         variables: &empty_vars,
         registry: &registry,
-        required_fields: &[],
+        required_fields: None,
         options: options(threads),
     };
     let eligible = Node::Map(named.clone(), source.clone());
@@ -569,7 +569,7 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
             BatchPlanCtx {
                 variables: &empty_vars,
                 registry: &registry,
-                required_fields: &[],
+                required_fields: None,
                 options,
             },
         )
@@ -606,7 +606,7 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
             BatchPlanCtx {
                 variables: &empty_vars,
                 registry: &registry,
-                required_fields: &[],
+                required_fields: None,
                 options,
             },
         )

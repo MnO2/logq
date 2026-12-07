@@ -88,7 +88,9 @@ pub(crate) struct BatchOptions<'a> {
 pub(crate) struct BatchPlanCtx<'a> {
     pub(crate) variables: &'a Variables,
     pub(crate) registry: &'a std::sync::Arc<crate::functions::FunctionRegistry>,
-    pub(crate) required_fields: &'a [usize],
+    /// Required fixed-format field indices. `Some(&[])` means zero fields are needed
+    /// (e.g., `COUNT(*)`); `None` means dynamic format or unspecified (read all fields).
+    pub(crate) required_fields: Option<&'a [usize]>,
     pub(crate) options: BatchOptions<'a>,
 }
 

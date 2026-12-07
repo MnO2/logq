@@ -201,7 +201,7 @@ pub(crate) fn bucket_join_source(
     let ctx = crate::execution::types::BatchPlanCtx {
         variables,
         registry,
-        required_fields: &[],
+        required_fields: None,
         options,
     };
     match build_tables(spec.left, spec.right, &left_keys, right_keys, spec.join_type, ctx) {
@@ -239,7 +239,7 @@ fn build_tables(
     // The left input is read to its end and closed before the right one is opened.
     let left_fields = left.compute_required_fields_for_batch();
     let left_stream = left
-        .try_get_batch_limited(ctx.variables, ctx.registry, &left_fields, None, ctx.options)?
+        .try_get_batch_limited(ctx.variables, ctx.registry, left_fields.as_deref(), None, ctx.options)?
         .ok()?;
     let left_table = HashJoinTable::build_in_with_unmatched_with_threads(
         left_stream,
@@ -252,7 +252,7 @@ fn build_tables(
 
     let right_fields = right.compute_required_fields_for_batch();
     let right_ctx = crate::execution::types::BatchPlanCtx {
-        required_fields: &right_fields,
+        required_fields: right_fields.as_deref(),
         ..ctx
     };
     let tagged = match crate::execution::pipeline::planner::try_build_parallel_tagged(
@@ -265,7 +265,7 @@ fn build_tables(
         Some(stream) => stream.ok()?,
         None => {
             let right_stream = right
-                .try_get_batch_limited(ctx.variables, ctx.registry, &right_fields, None, ctx.options)?
+                .try_get_batch_limited(ctx.variables, ctx.registry, right_fields.as_deref(), None, ctx.options)?
                 .ok()?;
             Box::new(JoinKeyTagOperator::new_with_first_row(
                 right_stream,

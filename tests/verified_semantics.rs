@@ -5351,3 +5351,238 @@ fn round3_batch2a_setop_positional_alignment() {
         .unwrap();
     assert!(!mismatch.status.success(), "mismatched setop arity must fail");
 }
+
+/// Regression tests for Round 3 Batch 2B (Medium #6):
+/// Fixed-format queries must agree across file, stdin, stdin+LIMIT, shards, thread counts,
+/// and memory budgets — including `COUNT(*)` (0 fields parsed) and malformed typed fields on
+/// WHERE-rejected rows.
+#[test]
+fn round3_batch2b_fixed_format_path_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok_500 = ELB_GOOD.replace(" 200 200 ", " 500 500 ");
+    let bad_ts_200 = ELB_BAD_TIMESTAMP; // elb_status_code = 200, bad timestamp
+    let bad_bytes_200 = ELB_BAD_BYTES; // elb_status_code = 200, bad sent_bytes
+
+    // 1. `COUNT(*)` parses zero fields across file, stdin, shards, and threads (returns 4).
+    let count_content = format!("{ok_500}\n{bad_ts_200}\n{bad_bytes_200}\n{ELB_GOOD}\n");
+    let count_file = dir.path().join("count.log");
+    let count_s1 = dir.path().join("count_s1.log");
+    let count_s2 = dir.path().join("count_s2.log");
+    std::fs::write(&count_file, &count_content).unwrap();
+    std::fs::write(&count_s1, format!("{ok_500}\n{bad_ts_200}\n")).unwrap();
+    std::fs::write(&count_s2, format!("{bad_bytes_200}\n{ELB_GOOD}\n")).unwrap();
+
+    for (args, stdin_data, label) in [
+        (
+            vec![
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                &format!("it:elb={}", count_file.display()),
+                "select count(*) as n from it",
+            ],
+            None,
+            "file 1T",
+        ),
+        (
+            vec![
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "4",
+                "--table",
+                &format!("it:elb={}", count_file.display()),
+                "select count(*) as n from it",
+            ],
+            None,
+            "file 4T",
+        ),
+        (
+            vec![
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                "it:elb=stdin",
+                "select count(*) as n from it",
+            ],
+            Some(count_content.as_bytes()),
+            "stdin 1T",
+        ),
+        (
+            vec![
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "4",
+                "--table",
+                "it:elb=stdin",
+                "select count(*) as n from it",
+            ],
+            Some(count_content.as_bytes()),
+            "stdin 4T",
+        ),
+        (
+            vec![
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                &format!("it:elb={},{}", count_s1.display(), count_s2.display()),
+                "select count(*) as n from it",
+            ],
+            None,
+            "shards 1T",
+        ),
+        (
+            vec![
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "4",
+                "--table",
+                &format!("it:elb={},{}", count_s1.display(), count_s2.display()),
+                "select count(*) as n from it",
+            ],
+            None,
+            "shards 4T",
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = if let Some(bytes) = stdin_data {
+            let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            cmd.output().unwrap()
+        };
+        assert!(
+            out.status.success(),
+            "count(*) failed on {label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json, serde_json::json!([{"n": 4}]), "count(*) mismatch on {label}");
+    }
+
+    // 2. Rejected row with bad referenced typed field (`timestamp`): file, file+LIMIT 5, stdin,
+    //    and stdin+LIMIT 5 MUST all fail identically with Reader Error after emitting the earlier row.
+    let limit_content = format!("{ok_500}\n{bad_ts_200}\n{ok_500}\n");
+    let limit_file = dir.path().join("limit.log");
+    std::fs::write(&limit_file, &limit_content).unwrap();
+    for sql in [
+        "select timestamp, elb_status_code from it where elb_status_code = '500'",
+        "select timestamp, elb_status_code from it where elb_status_code = '500' limit 5",
+    ] {
+        for (table_spec, stdin_data, threads, label) in [
+            (format!("it:elb={}", limit_file.display()), None, "1", "file 1T"),
+            (format!("it:elb={}", limit_file.display()), None, "4", "file 4T"),
+            (
+                "it:elb=stdin".to_string(),
+                Some(limit_content.as_bytes()),
+                "1",
+                "stdin 1T",
+            ),
+            (
+                "it:elb=stdin".to_string(),
+                Some(limit_content.as_bytes()),
+                "4",
+                "stdin 4T",
+            ),
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                threads,
+                "--table",
+                &table_spec,
+                sql,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            let out = if let Some(bytes) = stdin_data {
+                let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.output().unwrap()
+            };
+            assert!(
+                !out.status.success(),
+                "`{sql}` ({label}) should fail on bad referenced typed field, got stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Reader Error"),
+                "`{sql}` ({label}) expected Reader Error, got {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).lines().count(),
+                1,
+                "`{sql}` ({label}) should emit exactly the 1 passing row before the bad line"
+            );
+        }
+    }
+
+    // 3. Shards with a bad referenced typed field (`sent_bytes`) on a WHERE-rejected row must
+    //    agree across 1T, 4T, 12T, --max-memory 256KiB, and the single concatenated file.
+    let shard1 = dir.path().join("shard1.log");
+    let shard2 = dir.path().join("shard2.log");
+    let concat = dir.path().join("concat.log");
+    let s1_body = format!("{ok_500}\n{ELB_GOOD}\n");
+    let s2_body = format!("{bad_bytes_200}\n{ok_500}\n");
+    std::fs::write(&shard1, &s1_body).unwrap();
+    std::fs::write(&shard2, &s2_body).unwrap();
+    std::fs::write(&concat, format!("{s1_body}{s2_body}")).unwrap();
+    let shards_spec = format!("it:elb={},{}", shard1.display(), shard2.display());
+    let concat_spec = format!("it:elb={}", concat.display());
+    let sum_sql = "select sum(sent_bytes) as total from it where elb_status_code = '500'";
+
+    for (spec, extra_args, label) in [
+        (&concat_spec, vec!["--threads", "1"], "concat 1T"),
+        (&concat_spec, vec!["--threads", "4"], "concat 4T"),
+        (&shards_spec, vec!["--threads", "1"], "shards 1T"),
+        (&shards_spec, vec!["--threads", "4"], "shards 4T"),
+        (&shards_spec, vec!["--threads", "12"], "shards 12T"),
+        (
+            &shards_spec,
+            vec!["--threads", "1", "--max-memory", "256KiB"],
+            "shards 1T 256KiB",
+        ),
+        (
+            &shards_spec,
+            vec!["--threads", "4", "--max-memory", "256KiB"],
+            "shards 4T 256KiB",
+        ),
+    ] {
+        let mut args = vec!["query", "--output", "json"];
+        args.extend(extra_args);
+        args.extend(["--table", spec.as_str(), sum_sql]);
+        let out = Command::new(env!("CARGO_BIN_EXE_logq")).args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "`{sum_sql}` ({label}) must fail on bad referenced `sent_bytes`, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Reader Error"),
+            "`{sum_sql}` ({label}) expected Reader Error, got {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

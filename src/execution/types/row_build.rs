@@ -304,7 +304,7 @@ impl Node {
             if let Some(batch_result) = self.try_get_batch(BatchPlanCtx {
                 variables: &variables,
                 registry: &registry,
-                required_fields: &required,
+                required_fields: required.as_deref(),
                 options: BatchOptions {
                     threads,
                     json_fields: required_roots,

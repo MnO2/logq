@@ -135,7 +135,7 @@ impl Node {
         let stream = match scan.try_get_batch(BatchPlanCtx {
             variables,
             registry,
-            required_fields: &[],
+            required_fields: None,
             options: BatchOptions {
                 threads,
                 json_fields: Some(&projection),
