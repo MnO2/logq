@@ -70,9 +70,20 @@ pub(crate) fn is_regex_format(format: &str) -> bool {
     matches!(format, "clf" | "combined") || format.starts_with("regex:")
 }
 
+/// Parse RFC 3339 while rejecting leap seconds (`:60`, which `chrono` represents as
+/// 59 seconds with `nanosecond() >= 1_000_000_000`), matching `functions::datetime`.
+fn parse_rfc3339_no_leap(s: &str) -> result::Result<chrono::DateTime<chrono::FixedOffset>, chrono::ParseError> {
+    use chrono::Timelike;
+    let dt = chrono::DateTime::parse_from_rfc3339(s)?;
+    if dt.nanosecond() >= 1_000_000_000 {
+        return chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:99Z");
+    }
+    Ok(dt)
+}
+
 /// Fast UTC ISO 8601 timestamp parser for the common AWS log format.
 /// Handles timestamps like "2019-06-07T18:45:33.559871Z".
-/// Falls back to chrono::DateTime::parse_from_rfc3339 for other formats.
+/// Falls back to `parse_rfc3339_no_leap` for other formats.
 pub(crate) fn parse_utc_timestamp(
     s: &str,
 ) -> result::Result<chrono::DateTime<chrono::FixedOffset>, chrono::ParseError> {
@@ -103,7 +114,7 @@ pub(crate) fn parse_utc_timestamp(
                 let mut multiplier = 100_000_000u32;
                 for &ch in frac_bytes {
                     if !ch.is_ascii_digit() {
-                        return chrono::DateTime::parse_from_rfc3339(s);
+                        return parse_rfc3339_no_leap(s);
                     }
                     if multiplier > 0 {
                         nanos += (ch - b'0') as u32 * multiplier;
@@ -112,7 +123,7 @@ pub(crate) fn parse_utc_timestamp(
                 }
                 nanos
             } else {
-                return chrono::DateTime::parse_from_rfc3339(s);
+                return parse_rfc3339_no_leap(s);
             };
 
             use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
@@ -125,7 +136,7 @@ pub(crate) fn parse_utc_timestamp(
             }
         }
     }
-    chrono::DateTime::parse_from_rfc3339(s)
+    parse_rfc3339_no_leap(s)
 }
 
 #[inline(always)]

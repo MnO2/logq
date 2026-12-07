@@ -5837,3 +5837,273 @@ fn round3_batch2c_long_flat_chains_and_distinct_error_messages() {
         "expected nesting depth message, got: {stderr}"
     );
 }
+
+/// Regression tests for Round 3 Batch 3A (all 5 remaining Low-priority items):
+/// 1. ELB leap second (`18:45:60`) rejected on both batch and row readers.
+/// 2. `ILIKE` Unicode case-folding matches DuckDB on `ς`/`σ`, `ſ`, `µ`, `İ`.
+/// 3. CSV `--header` with `SELECT *` keeps columns that appear only after row 0.
+/// 4. Row Top-N (`SELECT * ... ORDER BY <expr> LIMIT`) and row HashJoin (`SELECT * FROM a JOIN b`) spill under `--max-memory`.
+/// 5. Tight 1–2 MiB budget Top-N preserves cutoff across spills and matches unlimited output.
+#[test]
+fn round3_batch3a_low_priority_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. ELB leap second rejected on file (batch) and stdin+LIMIT (row).
+    let leap_line = ELB_GOOD.replace("18:45:31Z", "18:45:60Z");
+    assert!(leap_line.contains("18:45:60Z"));
+    let elb_leap_path = dir.path().join("elb_leap.log");
+    std::fs::write(&elb_leap_path, format!("{leap_line}\n")).unwrap();
+    let leap_file_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:elb={}", elb_leap_path.display()),
+            "select timestamp from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !leap_file_out.status.success(),
+        "ELB leap second 18:45:60 must be rejected in batch scan, got: {}",
+        String::from_utf8_lossy(&leap_file_out.stdout)
+    );
+    let mut leap_stdin_cmd = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "it:elb=stdin",
+            "select timestamp from it limit 5",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    leap_stdin_cmd
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{leap_line}\n").as_bytes())
+        .unwrap();
+    let leap_stdin_out = leap_stdin_cmd.wait_with_output().unwrap();
+    assert!(
+        !leap_stdin_out.status.success(),
+        "ELB leap second 18:45:60 must be rejected in row scan, got: {}",
+        String::from_utf8_lossy(&leap_stdin_out.stdout)
+    );
+
+    // 2. ILIKE Unicode case-folding matches DuckDB (`utf8proc_tolower` simple lowercase mapping).
+    let ilike_path = dir.path().join("ilike.jsonl");
+    std::fs::write(
+        &ilike_path,
+        concat!(
+            "{\"id\":1,\"s\":\"ς\"}\n",
+            "{\"id\":2,\"s\":\"σ\"}\n",
+            "{\"id\":3,\"s\":\"Σ\"}\n",
+            "{\"id\":4,\"s\":\"ſ\"}\n",
+            "{\"id\":5,\"s\":\"s\"}\n",
+            "{\"id\":6,\"s\":\"µ\"}\n",
+            "{\"id\":7,\"s\":\"μ\"}\n",
+            "{\"id\":8,\"s\":\"Μ\"}\n",
+            "{\"id\":9,\"s\":\"İ\"}\n",
+            "{\"id\":10,\"s\":\"i\"}\n",
+        ),
+    )
+    .unwrap();
+    let ilike_spec = format!("it:jsonl={}", ilike_path.display());
+    for (sql, expected_ids) in [
+        ("select id from it where s ilike 'σ' order by id asc", vec![2, 3]),
+        ("select id from it where s ilike 's' order by id asc", vec![5]),
+        ("select id from it where s ilike 'μ' order by id asc", vec![7, 8]),
+        ("select id from it where s ilike 'i' order by id asc", vec![9, 10]),
+        (
+            "select id from it where s ilike '_' and id in (9, 10) order by id asc",
+            vec![9, 10],
+        ),
+        // Also test dynamic (row-evaluated) expression ILIKE
+        (
+            "select id from it where concat(s, '') ilike 'σ' order by id asc",
+            vec![2, 3],
+        ),
+        (
+            "select id from it where concat(s, '') ilike 'i' order by id asc",
+            vec![9, 10],
+        ),
+        (
+            "select id from it where concat(s, '') ilike 's' order by id asc",
+            vec![5],
+        ),
+        (
+            "select id from it where concat(s, '') ilike 'μ' order by id asc",
+            vec![7, 8],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--table", &ilike_spec, sql])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<i64> = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(got, expected_ids, "ILIKE mismatch for `{sql}`");
+    }
+
+    // 3. CSV --header with SELECT * keeps columns introduced after row 0 (including under spill).
+    let csv_star_path = dir.path().join("csv_star.jsonl");
+    std::fs::write(
+        &csv_star_path,
+        "{\"a\":1,\"b\":2}\n{\"b\":20,\"a\":10}\n{\"a\":30}\n{\"b\":40,\"c\":99}\n",
+    )
+    .unwrap();
+    let csv_spec = format!("it:jsonl={}", csv_star_path.display());
+    for extra in [vec![], vec!["--max-memory", "128KiB"]] {
+        let mut args = vec!["query", "--output", "csv", "--header"];
+        args.extend(extra);
+        args.extend(["--table", &csv_spec, "select * from it"]);
+        let out = Command::new(env!("CARGO_BIN_EXE_logq")).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "csv star failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "a,b,c\n1,2,<null>\n10,20,<null>\n30,<null>,<null>\n<null>,40,99\n"
+        );
+    }
+
+    // 4a. Row Top-N (`SELECT * ... ORDER BY <expr> LIMIT [OFFSET]`) spills cleanly under 128 KiB.
+    let topn_star_path = dir.path().join("topn_star.jsonl");
+    let pad = "p".repeat(400);
+    let mut topn_buf = String::new();
+    for i in 0..1_200i64 {
+        let v = (i * 7919) % 10_000;
+        topn_buf.push_str(&format!("{{\"id\":{i},\"v\":{v},\"pad\":\"{pad}\"}}\n"));
+    }
+    std::fs::write(&topn_star_path, &topn_buf).unwrap();
+    let topn_spec = format!("it:jsonl={}", topn_star_path.display());
+    for topn_sql in [
+        "select * from it order by v + 1 desc, id asc limit 500",
+        "select * from it order by v + 1 desc, id asc limit 200 offset 100",
+    ] {
+        let topn_unlim = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "ndjson", "--table", &topn_spec, topn_sql])
+            .output()
+            .unwrap();
+        assert!(topn_unlim.status.success());
+        let topn_spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--max-memory",
+                "128KiB",
+                "--table",
+                &topn_spec,
+                topn_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            topn_spilled.status.success(),
+            "row Top-N spill failed for `{topn_sql}`: {}",
+            String::from_utf8_lossy(&topn_spilled.stderr)
+        );
+        assert_eq!(
+            topn_spilled.stdout, topn_unlim.stdout,
+            "row Top-N spilled output mismatch for `{topn_sql}`"
+        );
+    }
+
+    // 4b. Row HashJoin (`SELECT * FROM a JOIN b`) spills cleanly under 128 KiB for INNER, LEFT, RIGHT.
+    let join_a_path = dir.path().join("join_a.jsonl");
+    let join_b_path = dir.path().join("join_b.jsonl");
+    let mut a_buf = String::new();
+    let mut b_buf = String::new();
+    for i in 0..600i64 {
+        a_buf.push_str(&format!("{{\"k\":{},\"la\":{i},\"apad\":\"{pad}\"}}\n", i % 400));
+        b_buf.push_str(&format!("{{\"k\":{i},\"rb\":{},\"bpad\":\"{pad}\"}}\n", i * 10));
+    }
+    std::fs::write(&join_a_path, &a_buf).unwrap();
+    std::fs::write(&join_b_path, &b_buf).unwrap();
+    let a_spec = format!("a:jsonl={}", join_a_path.display());
+    let b_spec = format!("b:jsonl={}", join_b_path.display());
+    for join_sql in [
+        "select * from a inner join b on a.k = b.k",
+        "select * from a left join b on a.k = b.k",
+        "select * from a right join b on a.k = b.k",
+    ] {
+        let unlim = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query", "--output", "ndjson", "--table", &a_spec, "--table", &b_spec, join_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(unlim.status.success(), "`{join_sql}` unlim failed");
+        let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--max-memory",
+                "128KiB",
+                "--table",
+                &a_spec,
+                "--table",
+                &b_spec,
+                join_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            spilled.status.success(),
+            "`{join_sql}` spill failed: {}",
+            String::from_utf8_lossy(&spilled.stderr)
+        );
+        assert_eq!(spilled.stdout, unlim.stdout, "`{join_sql}` spilled output mismatch");
+    }
+
+    // 5. Tight 1–2 MiB budget Top-N preserves cutoff across spills and matches unlimited output.
+    let tight_topn_sql = "select id, v, pad from it order by v asc, id asc limit 50";
+    let tight_unlim = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &topn_spec, tight_topn_sql])
+        .output()
+        .unwrap();
+    assert!(tight_unlim.status.success());
+    for budget in ["1MiB", "2MiB"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "4",
+                "--max-memory",
+                budget,
+                "--table",
+                &topn_spec,
+                tight_topn_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "top-N under {budget} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, tight_unlim.stdout, "top-N under {budget} mismatch");
+    }
+}

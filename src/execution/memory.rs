@@ -8,8 +8,12 @@ use crate::execution::types::{StreamError, StreamResult};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Per-worker memory floor for parallel streaming / top-N pipelines (reorder and lookahead buffers).
+/// Per-worker memory floor for parallel streaming pipelines (reorder and lookahead buffers).
 pub(crate) const STREAMING_WORKER_BUDGET: usize = 1024 * 1024;
+
+/// Per-worker memory floor for parallel bounded top-N (`MorselTopNStream` holds no reorder buffer,
+/// only one active batch and one bounded heap per worker).
+pub(crate) const TOP_N_WORKER_BUDGET: usize = 256 * 1024;
 
 /// Per-worker memory floor for parallel aggregation sinks (partial hash table + spill buffers).
 pub(crate) const AGGREGATE_WORKER_BUDGET: usize = 512 * 1024;
@@ -101,7 +105,7 @@ impl MemoryTracker {
             return Ok(());
         }
         if added < removed {
-            state.used.fetch_sub(removed - added, Ordering::Relaxed);
+            self.release(removed - added);
             return Ok(());
         }
         let delta = added - removed;

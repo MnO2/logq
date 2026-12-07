@@ -430,9 +430,9 @@ impl BatchOrderByOperator {
     /// copied out of their batches (`ColumnTopN`); a row's position is its input index.
     ///
     /// When `--max-memory` (`>= MIN_HASH_SPILL_BUDGET`) fills while collecting `limit` rows,
-    /// spills the sorted heap contents as run #0 into `SpilledRuns` and continues into external
-    /// merge sort, capping `next_merged` to `limit` rows. Every row already evicted by the heap
-    /// was strictly worse than at least `limit` earlier rows, so the merged prefix is exact.
+    /// spills the sorted heap contents into `SpilledRuns` while retaining `ColumnTopN`'s running
+    /// cutoff so subsequent batches keep rejecting worse rows in place instead of sorting the
+    /// entire input to disk.
     fn consume_column_top_n(&mut self, limit: usize) -> StreamResult<()> {
         let mut top_n: Option<ColumnTopN> = if self.schema.names.is_empty() {
             None
@@ -443,6 +443,29 @@ impl BatchOrderByOperator {
         let budget = self.memory.tracker().limit();
         let can_spill = budget.is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);
         let soft_limit = (can_spill && self.threads > 1).then(|| budget.unwrap() / 2);
+        let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
+        let mut runs: Option<SpilledRuns> = None;
+
+        let spill_heap = |heap: &mut ColumnTopN,
+                          runs: &mut Option<SpilledRuns>,
+                          memory: &mut MemoryReservation|
+         -> StreamResult<()> {
+            let held = heap.drain_sorted();
+            if !held.is_empty() {
+                let runs_ref = match runs {
+                    Some(r) => r,
+                    None => runs.insert(SpilledRuns::create(hook)?),
+                };
+                let mut writer = runs_ref.begin_run();
+                for row in held {
+                    row.values.encode(writer.row());
+                    writer.end_row()?;
+                }
+                writer.finish()?;
+            }
+            memory.resize(0)
+        };
+
         let mut first_row = 0u64;
         while let Some(mut batch) = self.child.next_batch()? {
             if self.schema.names.is_empty() && !batch.names.is_empty() {
@@ -453,57 +476,74 @@ impl BatchOrderByOperator {
             }
             let top_n_ref = top_n.get_or_insert_with(|| ColumnTopN::new(limit, self.sort_keys()));
             let mut input_memory = MemoryReservation::new(self.memory.tracker());
-            let mut spill_from = if track_memory {
-                match input_memory.add(estimate_batch(&batch)) {
-                    Ok(()) => {
-                        top_n_ref.push_batch_or_spill_at(0, first_row, &mut batch, &mut self.memory, can_spill)?
+            if track_memory {
+                let batch_bytes = estimate_batch(&batch);
+                if input_memory.add(batch_bytes).is_err() {
+                    if !can_spill {
+                        return Err(StreamError::MemoryBudgetExceeded);
                     }
-                    Err(StreamError::MemoryBudgetExceeded) if can_spill => Some(0),
-                    Err(err) => return Err(err),
+                    if !top_n_ref.is_empty() {
+                        spill_heap(top_n_ref, &mut runs, &mut self.memory)?;
+                    }
+                    // If a single batch alone exceeds the budget, process it row-by-row with
+                    // `ColumnTopN` spilling instead of failing spuriously.
+                    let _ = input_memory.add(batch_bytes);
                 }
-            } else {
-                top_n_ref.push_batch_or_spill_at(0, first_row, &mut batch, &mut self.memory, false)?
-            };
-            if spill_from.is_none() && soft_limit.is_some_and(|s| self.memory.bytes() >= s) {
-                spill_from = Some(batch.len);
             }
-            if let Some(next_row) = spill_from {
-                drop(input_memory);
-                let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
-                let mut runs = SpilledRuns::create(hook)?;
-                if let Some(heap) = top_n.take() {
-                    let held = heap.finish();
-                    if !held.is_empty() {
-                        let mut writer = runs.begin_run();
-                        for row in held {
-                            row.values.encode(writer.row());
-                            writer.end_row()?;
-                        }
-                        writer.finish()?;
+            let mut start_row = 0usize;
+            while start_row < batch.len {
+                match top_n_ref.push_batch_from_or_spill_at(
+                    0,
+                    first_row,
+                    &mut batch,
+                    start_row,
+                    &mut self.memory,
+                    can_spill,
+                    soft_limit,
+                )? {
+                    None => break,
+                    Some(next_row) => {
+                        drop(input_memory);
+                        spill_heap(top_n_ref, &mut runs, &mut self.memory)?;
+                        input_memory = MemoryReservation::new(self.memory.tracker());
+                        start_row = next_row;
                     }
                 }
-                self.memory.resize(0)?;
-                let remaining = if next_row < batch.len {
-                    if next_row > 0 {
-                        let mut active = Bitmap::all_unset(batch.len);
-                        for r in next_row..batch.len {
-                            if batch.selection.is_active(r, batch.len) {
-                                active.set(r);
-                            }
-                        }
-                        batch.selection = SelectionVector::Bitmap(active);
-                    }
-                    batch.selection.any_active(batch.len).then_some(batch)
-                } else {
-                    None
-                };
-                return self.consume_into_runs(remaining, Some(runs), hook);
             }
             first_row += batch.len as u64;
         }
-        let Some(top_n) = top_n else {
+        let Some(mut top_n) = top_n else {
             return Ok(());
         };
+        if let Some(mut runs) = runs {
+            let held = top_n.drain_sorted();
+            if !held.is_empty() {
+                let mut writer = runs.begin_run();
+                for row in held {
+                    row.values.encode(writer.row());
+                    writer.end_row()?;
+                }
+                writer.finish()?;
+            }
+            self.memory.resize(0)?;
+            let keys = self.sort_keys();
+            let compare = move |left: &Vec<Value>, right: &Vec<Value>| {
+                for key in &keys {
+                    let Some(column) = key.column else { continue };
+                    let order = crate::execution::prefix_sort::compare_values_ordered(
+                        &left[column],
+                        &right[column],
+                        key.ordering,
+                    );
+                    if order.is_ne() {
+                        return order;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            };
+            self.merged = Some(runs.into_merge(&self.memory.tracker(), Box::new(compare))?);
+            return Ok(());
+        }
         #[cfg(test)]
         {
             self.peak_retained_rows = top_n.peak_rows();

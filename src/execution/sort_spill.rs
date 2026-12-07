@@ -114,7 +114,7 @@ impl SpillRow for (u64, u32, Vec<Value>) {
     }
 }
 
-/// A row-pipeline record: its fields in order.
+/// A row-pipeline record: its fields in order, plus optional table-alias `scopes`.
 impl SpillRow for Record {
     fn encode(&self, out: &mut Vec<u8>) {
         let fields = self.to_variables();
@@ -122,6 +122,17 @@ impl SpillRow for Record {
         for (name, value) in fields.iter() {
             put_bytes(out, name.as_bytes());
             encode_value(value, out);
+        }
+        match self.scopes() {
+            None => out.push(0),
+            Some(scopes) => {
+                out.push(1);
+                put_len(out, scopes.len());
+                for (name, value) in scopes.iter() {
+                    put_bytes(out, name.as_bytes());
+                    encode_value(value, out);
+                }
+            }
         }
     }
 
@@ -132,7 +143,37 @@ impl SpillRow for Record {
             let name = reader.string()?;
             fields.insert(name, reader.value()?);
         }
-        Ok(Record::new_with_variables(fields))
+        let scopes = match reader.byte()? {
+            0 => None,
+            1 => {
+                let sc_count = reader.len()?;
+                let mut sc = LinkedHashMap::with_capacity(sc_count);
+                for _ in 0..sc_count {
+                    let name = reader.string()?;
+                    sc.insert(name, reader.value()?);
+                }
+                Some(Box::new(sc))
+            }
+            _ => return Err(crate::execution::spill::corrupt("Record scopes tag")),
+        };
+        Ok(Record::new_with_variables_and_scopes(fields, scopes))
+    }
+}
+
+/// Probe-sequence + build-match-ordinal tagged row-pipeline record used by spilled
+/// `HashJoinStream` to restore exact join emission order across Grace partitions.
+impl SpillRow for (u64, u32, Record) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        out.extend_from_slice(&self.1.to_le_bytes());
+        self.2.encode(out);
+    }
+
+    fn decode(reader: &mut RunReader) -> io::Result<Self> {
+        let left_seq = u64::from_le_bytes(reader.fixed()?);
+        let match_idx = u32::from_le_bytes(reader.fixed()?);
+        let record = Record::decode(reader)?;
+        Ok((left_seq, match_idx, record))
     }
 }
 
@@ -507,6 +548,157 @@ pub(crate) fn sort_records(
         Box::new(move |left: &Record, right: &Record| compare_records(left, right, &keys, &orderings)),
     )?;
     Ok(Box::new(MergedRecords { merge }))
+}
+
+/// Bounded top-N (`ORDER BY ... LIMIT limit [OFFSET offset]`) over row-pipeline records,
+/// spilling into external merge-sort runs under `--max-memory` (`>= MIN_HASH_SPILL_BUDGET`)
+/// when the bounded heap outgrows the budget (e.g. `SELECT * ... ORDER BY <expr> LIMIT k`).
+pub(crate) fn top_n_records(
+    mut stream: Box<dyn RecordStream>,
+    keys: &[PathExpr],
+    orderings: &[Ordering],
+    limit: usize,
+    offset: usize,
+    memory: &MemoryTracker,
+    threads: usize,
+) -> StreamResult<Box<dyn RecordStream>> {
+    if limit == 0 {
+        return Ok(Box::new(SortedRecords {
+            records: VecDeque::new(),
+            _memory: MemoryReservation::default(),
+        }));
+    }
+    let Some(bound) = offset.checked_add(limit) else {
+        let sorted = sort_records(stream, keys, orderings, memory, threads)?;
+        let stream: Box<dyn RecordStream> = if offset > 0 {
+            Box::new(crate::execution::stream::OffsetStream::new(offset as u32, sorted))
+        } else {
+            sorted
+        };
+        return Ok(Box::new(crate::execution::stream::LimitStream::new(
+            limit as u32,
+            stream,
+        )));
+    };
+    let can_spill = memory
+        .limit()
+        .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET);
+    let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
+        bound,
+        keys.to_vec(),
+        orderings.to_vec(),
+        memory.clone(),
+    );
+    let mut overflow_record: Option<Record> = None;
+    while let Some(record) = stream.next()? {
+        let spill_clone = can_spill.then(|| record.clone());
+        match top_n.try_push(record) {
+            Ok(()) => {}
+            Err(StreamError::MemoryBudgetExceeded) if can_spill => {
+                overflow_record = spill_clone;
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(first_overflow) = overflow_record else {
+        let tracked = top_n.tracked_bytes();
+        let mut rows = top_n.finish();
+        memory.release(tracked);
+        let drop_count = offset.min(rows.len());
+        rows.drain(..drop_count);
+        let mut retained = MemoryReservation::new(memory.clone());
+        let kept_bytes: usize = rows.iter().map(estimate_record).sum();
+        retained.add(kept_bytes.min(tracked))?;
+        return Ok(Box::new(SortedRecords {
+            records: rows,
+            _memory: retained,
+        }));
+    };
+
+    // Spill the already-sorted `BoundedTopN` contents as run #0, release its exact tracked
+    // memory charge, and stream `first_overflow` + remaining rows through external merge sort.
+    let top_n_bytes = top_n.tracked_bytes();
+    let held = top_n.finish();
+    memory.release(top_n_bytes);
+
+    let hook = SpillHook::from_env();
+    let mut runs = SpilledRuns::create(hook)?;
+    if !held.is_empty() {
+        let mut writer = runs.begin_run();
+        for record in held {
+            record.encode(writer.row());
+            writer.end_row()?;
+        }
+        writer.finish()?;
+    }
+
+    let encoder = PrefixSortEncoder::default();
+    let sort_threads =
+        crate::execution::memory::budgeted_workers(threads, memory, crate::execution::memory::STREAMING_WORKER_BUDGET);
+    let mut records: Vec<Record> = Vec::new();
+    let mut retained = MemoryReservation::new(memory.clone());
+    let flush_run = |records: Vec<Record>, runs: &mut SpilledRuns| -> StreamResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut writer = runs.begin_run();
+        for record in encoder.sort(records, keys, orderings) {
+            record.encode(writer.row());
+            writer.end_row()?;
+        }
+        writer.finish()
+    };
+
+    let mut pending = Some(first_overflow);
+    loop {
+        let record = match pending.take() {
+            Some(rec) => rec,
+            None => match stream.next()? {
+                Some(rec) => rec,
+                None => break,
+            },
+        };
+        let bytes = estimate_record(&record);
+        records.push(record);
+        let over_budget = match retained.add(bytes) {
+            Ok(()) => {
+                if let Some(limit_bytes) = memory.limit() {
+                    let headroom = (limit_bytes / 4).clamp(64 * 1024, 256 * 1024);
+                    let min_run = (headroom / 4).max(32 * 1024).min(limit_bytes / 4);
+                    (retained.bytes() >= min_run && memory.available().is_some_and(|avail| avail < headroom))
+                        || (sort_threads > 1 && retained.bytes() >= limit_bytes.saturating_sub(headroom).max(min_run))
+                } else {
+                    false
+                }
+            }
+            Err(StreamError::MemoryBudgetExceeded) => true,
+            Err(err) => return Err(err),
+        };
+        if over_budget || hook.run_rows.is_some_and(|rows| records.len() >= rows) {
+            flush_run(std::mem::take(&mut records), &mut runs)?;
+            retained.resize(0)?;
+        }
+    }
+    flush_run(records, &mut runs)?;
+    retained.resize(0)?;
+
+    let keys_owned = keys.to_vec();
+    let orderings_owned = orderings.to_vec();
+    let merge = runs.into_merge(
+        memory,
+        Box::new(move |left: &Record, right: &Record| compare_records(left, right, &keys_owned, &orderings_owned)),
+    )?;
+    let merged: Box<dyn RecordStream> = Box::new(MergedRecords { merge });
+    let merged: Box<dyn RecordStream> = if offset > 0 {
+        Box::new(crate::execution::stream::OffsetStream::new(offset as u32, merged))
+    } else {
+        merged
+    };
+    Ok(Box::new(crate::execution::stream::LimitStream::new(
+        limit as u32,
+        merged,
+    )))
 }
 
 /// Sorted records held in memory, charged to the budget until the stream is dropped.

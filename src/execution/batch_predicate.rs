@@ -1177,6 +1177,15 @@ fn evaluate_column_like_truth(
             return Ok(Some(PredicateTruth { yes, unknown }));
         }
     }
+    let match_regex = |re: &regex::Regex, bytes: &[u8]| -> bool {
+        let text = String::from_utf8_lossy(bytes);
+        if case_insensitive {
+            let lowered = crate::execution::types::simple_lowercase_cow(&text);
+            re.is_match(&lowered) != is_not_like
+        } else {
+            re.is_match(&text) != is_not_like
+        }
+    };
     let eval_with_re = |re: &regex::Regex| {
         let mut yes = Bitmap::all_unset(batch.len);
         match col {
@@ -1194,7 +1203,7 @@ fn evaluate_column_like_truth(
                     let code = codes[row] as usize;
                     let matched = *matches[code].get_or_insert_with(|| {
                         let bytes = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
-                        re.is_match(&String::from_utf8_lossy(bytes)) != is_not_like
+                        match_regex(re, bytes)
                     });
                     if matched {
                         yes.set(row);
@@ -1208,9 +1217,7 @@ fn evaluate_column_like_truth(
                         continue;
                     }
                     let bytes = &data[offsets[row] as usize..offsets[row + 1] as usize];
-                    let matched = *matches
-                        .entry(bytes)
-                        .or_insert_with(|| re.is_match(&String::from_utf8_lossy(bytes)) != is_not_like);
+                    let matched = *matches.entry(bytes).or_insert_with(|| match_regex(re, bytes));
                     if matched {
                         yes.set(row);
                     }
@@ -1220,11 +1227,12 @@ fn evaluate_column_like_truth(
         }
         yes
     };
-    let yes = if case_insensitive {
-        crate::execution::types::with_ilike_regex(&pattern, eval_with_re)?
+    let effective_pattern = if case_insensitive {
+        crate::execution::types::simple_lowercase_cow(&pattern)
     } else {
-        crate::execution::types::with_like_regex(&pattern, eval_with_re)?
+        std::borrow::Cow::Borrowed(pattern.as_str())
     };
+    let yes = crate::execution::types::with_like_regex(&effective_pattern, eval_with_re)?;
     Ok(Some(PredicateTruth { yes, unknown }))
 }
 

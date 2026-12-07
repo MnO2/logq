@@ -420,7 +420,7 @@ impl Node {
                     return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
                 }
                 if let Node::OrderBy(column_names, orderings, order_source) = source.as_ref() {
-                    let mut record_stream = order_source.get_with_context(
+                    let record_stream = order_source.get_with_context(
                         variables,
                         registry,
                         threads,
@@ -428,42 +428,35 @@ impl Node {
                         required_roots,
                         scoped,
                     )?;
-                    let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
+                    return Ok(crate::execution::sort_spill::top_n_records(
+                        record_stream,
+                        column_names,
+                        orderings,
                         *row_count as usize,
-                        column_names.clone(),
-                        orderings.clone(),
-                        memory,
-                    );
-                    while let Some(record) = record_stream.next()? {
-                        top_n.try_push(record)?;
-                    }
-                    return Ok(Box::new(InMemoryStream::new(top_n.finish())));
+                        0,
+                        &memory,
+                        threads,
+                    )?);
                 }
                 if let Node::Offset(offset, offset_source) = source.as_ref() {
                     if let Node::OrderBy(column_names, orderings, order_source) = offset_source.as_ref() {
-                        if let Some(bound) = (*offset as usize).checked_add(*row_count as usize) {
-                            let mut record_stream = order_source.get_with_context(
-                                variables,
-                                registry,
-                                threads,
-                                memory.clone(),
-                                required_roots,
-                                scoped,
-                            )?;
-                            let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
-                                bound,
-                                column_names.clone(),
-                                orderings.clone(),
-                                memory,
-                            );
-                            while let Some(record) = record_stream.next()? {
-                                top_n.try_push(record)?;
-                            }
-                            let mut rows = top_n.finish();
-                            let drop_count = (*offset as usize).min(rows.len());
-                            rows.drain(..drop_count);
-                            return Ok(Box::new(InMemoryStream::new(rows)));
-                        }
+                        let record_stream = order_source.get_with_context(
+                            variables,
+                            registry,
+                            threads,
+                            memory.clone(),
+                            required_roots,
+                            scoped,
+                        )?;
+                        return Ok(crate::execution::sort_spill::top_n_records(
+                            record_stream,
+                            column_names,
+                            orderings,
+                            *row_count as usize,
+                            *offset as usize,
+                            &memory,
+                            threads,
+                        )?);
                     }
                 }
                 let record_stream =

@@ -164,43 +164,23 @@ fn reserve_worker_batch(
     let Some(budget) = plan.memory.limit() else {
         return Ok(());
     };
-    if !heap.is_empty() {
+    if !heap.is_empty() && heap_res.bytes() > 0 {
         spill_worker_heap(heap, worker_runs, heap_res)?;
         if input.add(batch_bytes).is_ok() {
             return Ok(());
         }
     }
-    // A single incoming batch can exceed `--max-memory` on wide rows; once this worker's heap is
-    // spilled to 0 bytes, process the batch row-by-row with per-row spilling instead of failing
-    // spuriously (matching `BatchOrderByOperator::consume_into_runs`).
+    // A single incoming batch (or concurrent sibling batches) can momentarily exceed a tight
+    // `--max-memory` budget; yield briefly without sleeping so sibling workers can release their
+    // transient batch, then process row-by-row with bounded heap spilling instead of stalling.
     let target_bytes = batch_bytes.min(budget);
-    let mut stagnant_polls = 0u32;
-    let mut last_used = plan.memory.used();
-    loop {
-        if plan.cancelled.load(AtomicOrdering::Relaxed) {
+    for _ in 0..4 {
+        if plan.cancelled.load(AtomicOrdering::Relaxed) || input.add(target_bytes).is_ok() {
             return Ok(());
         }
-        if input.add(target_bytes).is_ok() {
-            return Ok(());
-        }
-        let now_used = plan.memory.used();
-        if now_used < last_used {
-            stagnant_polls = 0;
-        } else {
-            stagnant_polls += 1;
-            if stagnant_polls > 256 {
-                // Sibling workers may collectively hold chunks/batches while this worker's heap
-                // is already empty; fall through without stalling forever or spuriously failing.
-                return Ok(());
-            }
-        }
-        last_used = now_used;
-        if stagnant_polls <= 16 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_micros(100));
-        }
+        std::thread::yield_now();
     }
+    Ok(())
 }
 
 /// One worker: claim morsels until there are none (or they come after a failed one), offering
@@ -215,7 +195,7 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<S
         .then(|| {
             plan.memory
                 .limit()
-                .map(|b| (b / (plan.workers.saturating_mul(2).max(2))).max(32 * 1024))
+                .map(|b| (b / (plan.workers.saturating_mul(2).max(2))).max(64 * 1024))
         })
         .flatten();
     while let Some((morsel, leaf)) = feeder.next_morsel(&plan.cancelled) {

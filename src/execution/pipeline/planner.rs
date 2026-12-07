@@ -995,7 +995,7 @@ pub(crate) fn try_build_parallel_top_n(
     let workers = crate::execution::memory::budgeted_workers(
         ctx.options.threads,
         ctx.options.memory,
-        crate::execution::memory::STREAMING_WORKER_BUDGET,
+        crate::execution::memory::TOP_N_WORKER_BUDGET,
     );
     if workers <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
         return None;

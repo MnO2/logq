@@ -35,12 +35,35 @@ pub(crate) struct HeldRow {
     bytes: usize,
 }
 
+impl HeldRow {
+    /// Clone only the sort-key column values (leaving non-key columns as `Value::Missing`)
+    /// so a running spill cutoff retains minimal memory.
+    fn clone_keys_only(&self, keys: &[SortKey]) -> Self {
+        let mut values = vec![Value::Missing; self.values.len()];
+        for key in keys {
+            if let Some(col) = key.column {
+                if col < self.values.len() {
+                    values[col] = self.values[col].clone();
+                }
+            }
+        }
+        Self {
+            values,
+            position: self.position,
+            bytes: 0,
+        }
+    }
+}
+
 /// The bounded heap. Keys are output columns (`SortKey::column`); a key that is not an output
 /// column is MISSING on every row and ties them all.
 pub(crate) struct ColumnTopN {
     limit: usize,
     keys: Vec<SortKey>,
     heap: Vec<HeldRow>,
+    /// Tightest upper-bound cutoff learned from a full (`len == limit`) spill so later batches
+    /// keep rejecting worse rows in place instead of re-filling and spilling repeatedly.
+    cutoff: Option<HeldRow>,
     retained_bytes: usize,
     peak_rows: usize,
 }
@@ -74,6 +97,7 @@ impl ColumnTopN {
             keys,
             // LIMIT is user-controlled: allocate as rows are retained.
             heap: Vec::new(),
+            cutoff: None,
             retained_bytes: 0,
             peak_rows: 0,
         }
@@ -90,11 +114,23 @@ impl ColumnTopN {
     }
 
     /// Drain all currently retained rows in sorted `(keys, position)` order and reset the heap.
+    /// If the heap had reached `limit` rows, retains the `limit`-th row's sort keys as a running
+    /// cutoff so subsequent rows worse than that spilled run are rejected in place.
     pub(crate) fn drain_sorted(&mut self) -> Vec<HeldRow> {
         let mut rows = std::mem::take(&mut self.heap);
         self.retained_bytes = 0;
         let keys = &self.keys;
         rows.sort_unstable_by(|left, right| Self::compare_rows(keys, left, right));
+        if self.limit > 0 && rows.len() >= self.limit {
+            let candidate = &rows[self.limit - 1];
+            let tighter = self
+                .cutoff
+                .as_ref()
+                .is_none_or(|prev| Self::compare_rows(&self.keys, candidate, prev).is_lt());
+            if tighter {
+                self.cutoff = Some(candidate.clone_keys_only(&self.keys));
+            }
+        }
         rows
     }
 
@@ -116,17 +152,21 @@ impl ColumnTopN {
         left.position.cmp(&right.position)
     }
 
-    /// Whether the row at `row` of `batch`, at `position`, sorts before the worst row held.
-    fn beats_root(&self, batch: &ColumnBatch, row: usize, position: RowPosition) -> bool {
-        let root = &self.heap[0];
+    /// Whether the row at `row` of `batch`, at `position`, sorts before `bound`.
+    fn beats_held(&self, bound: &HeldRow, batch: &ColumnBatch, row: usize, position: RowPosition) -> bool {
         for key in &self.keys {
             let Some(column) = key.column else { continue };
-            let order = compare_cell(&batch.columns[column], row, &root.values[column], key.ordering);
+            let order = compare_cell(&batch.columns[column], row, &bound.values[column], key.ordering);
             if order.is_ne() {
                 return order.is_lt();
             }
         }
-        position < root.position
+        position < bound.position
+    }
+
+    /// Whether the row at `row` of `batch`, at `position`, sorts before the worst row held.
+    fn beats_root(&self, batch: &ColumnBatch, row: usize, position: RowPosition) -> bool {
+        self.beats_held(&self.heap[0], batch, row, position)
     }
 
     /// Offer every active row of `batch`; row `i` is at `(chunk, first_row + i)`. Admitted rows
@@ -153,6 +193,7 @@ impl ColumnTopN {
     /// the budget after admitting `row`, returns `Ok(Some(row + 1))` (with rows `0..=row` already
     /// held in the heap and rows `row + 1..batch.len` untouched in `batch`) so the caller can
     /// spill the heap and continue into external merge sort without losing or duplicating rows.
+    #[cfg(test)]
     pub(crate) fn push_batch_or_spill_at(
         &mut self,
         chunk: u64,
@@ -189,6 +230,11 @@ impl ColumnTopN {
                 chunk,
                 row: first_row + row as u64,
             };
+            if let Some(ref cutoff) = self.cutoff {
+                if !self.beats_held(cutoff, batch, row, position) {
+                    continue;
+                }
+            }
             let full = self.heap.len() >= self.limit;
             if full && !self.beats_root(batch, row, position) {
                 continue;

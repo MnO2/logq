@@ -395,7 +395,7 @@ impl Node {
     }
 
     /// Walk down the plan tree to find the datasource format and path.
-    pub(super) fn find_datasource_format(&self) -> Option<String> {
+    pub(crate) fn find_datasource_format(&self) -> Option<String> {
         match self {
             Node::DataSource(DataSource::File(_, format, _), _) | Node::DataSource(DataSource::Stdin(format, _), _) => {
                 Some(format.clone())

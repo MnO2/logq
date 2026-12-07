@@ -362,8 +362,21 @@ pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
     like_pattern_to_regex_with_flags("(?s)^", pattern)
 }
 
-pub(crate) fn ilike_pattern_to_regex(pattern: &str) -> String {
-    like_pattern_to_regex_with_flags("(?is)^", pattern)
+/// Unicode single-codepoint `Simple_Lowercase_Mapping` matching DuckDB's `utf8proc_tolower`
+/// (used by `ILIKE`): preserves `ς` vs `σ`, `ſ` vs `s`, `µ` vs `μ`, and maps `İ` (`U+0130`)
+/// to `'i'` (`U+0069`) so `_` wildcard counts stay 1-to-1.
+pub(crate) fn simple_lowercase_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return std::borrow::Cow::Borrowed(s);
+        }
+        return std::borrow::Cow::Owned(s.to_ascii_lowercase());
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        out.push(ch.to_lowercase().next().unwrap_or(ch));
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn like_pattern_to_regex_with_flags(prefix: &str, pattern: &str) -> String {
@@ -399,7 +412,6 @@ fn like_pattern_to_regex_with_flags(prefix: &str, pattern: &str) -> String {
 
 thread_local! {
     static LIKE_REGEX_CACHE: crate::functions::regexp::RegexLruCache = crate::functions::regexp::RegexLruCache::new(64);
-    static ILIKE_REGEX_CACHE: crate::functions::regexp::RegexLruCache = crate::functions::regexp::RegexLruCache::new(64);
 }
 
 pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Regex) -> T) -> Result<T, EvaluateError> {
@@ -408,22 +420,6 @@ pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Re
             pattern,
             |pat| {
                 regex::Regex::new(&like_pattern_to_regex(pat))
-                    .map_err(|_| EvaluateError::Expression(ExpressionError::TypeMismatch))
-            },
-            |re| Ok(evaluate(re)),
-        )
-    })
-}
-
-pub(crate) fn with_ilike_regex<T>(
-    pattern: &str,
-    evaluate: impl FnOnce(&regex::Regex) -> T,
-) -> Result<T, EvaluateError> {
-    ILIKE_REGEX_CACHE.with(|cache| {
-        cache.with_compiled(
-            pattern,
-            |pat| {
-                regex::Regex::new(&ilike_pattern_to_regex(pat))
                     .map_err(|_| EvaluateError::Expression(ExpressionError::TypeMismatch))
             },
             |re| Ok(evaluate(re)),
@@ -444,7 +440,12 @@ pub(crate) fn eval_like_match(s: &str, p: &str, case_insensitive: bool) -> Resul
             return Ok(matched);
         }
     }
-    with_ilike_regex(p, |re| re.is_match(s))
+    let lower_p = simple_lowercase_cow(p);
+    let lower_s = simple_lowercase_cow(s);
+    if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(&lower_p) {
+        return Ok(shape.matches(lower_s.as_bytes()));
+    }
+    with_like_regex(&lower_p, |re| re.is_match(&lower_s))
 }
 
 impl Formula {

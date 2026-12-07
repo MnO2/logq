@@ -414,6 +414,11 @@ impl BoundedTopN {
         Ok(accepted)
     }
 
+    /// Exact bytes currently charged to `self.memory`.
+    pub(crate) fn tracked_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
             .saturating_add(self.heap.capacity() * std::mem::size_of::<RankedRecord>())

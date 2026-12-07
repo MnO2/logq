@@ -860,12 +860,37 @@ fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
 fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
     use execution::types::{Named, Node};
     match node {
-        Node::Map(named_list, _) => {
-            if named_list
+        Node::Map(named_list, source) => {
+            let has_star = named_list
                 .iter()
-                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)))
-            {
-                return None;
+                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)));
+            if has_star {
+                let format = source.find_datasource_format()?;
+                if execution::datasource::is_dynamic_format(&format) {
+                    return None;
+                }
+                let schema = execution::log_schema::LogSchema::from_format(&format);
+                let mut cols = Vec::new();
+                for (i, n) in named_list.iter().enumerate() {
+                    match n {
+                        Named::Star => {
+                            for idx in 0..schema.field_count() {
+                                cols.push(schema.field_name(idx).to_string());
+                            }
+                        }
+                        Named::StarExcept(excluded) => {
+                            for idx in 0..schema.field_count() {
+                                let name = schema.field_name(idx);
+                                if !excluded.iter().any(|ex| ex == name) {
+                                    cols.push(name.to_string());
+                                }
+                            }
+                        }
+                        Named::Expression(_, Some(name)) => cols.push(name.clone()),
+                        Named::Expression(_, None) => cols.push(format!("_{i}")),
+                    }
+                }
+                return Some(dedup_last_occurrence(cols));
             }
             Some(dedup_last_occurrence(
                 named_list
@@ -909,6 +934,7 @@ fn write_csv_stream<W: Write>(
     threads: usize,
     include_header: bool,
     static_columns: Option<&[String]>,
+    max_memory: Option<usize>,
 ) -> AppResult<()> {
     match stream {
         execution::types::ExecutionStream::Batches(batches) => {
@@ -921,23 +947,86 @@ fn write_csv_stream<W: Write>(
             batch_output::write_batches(&mut writer, batches, format, threads, query)?;
             writer.flush()?;
         }
-        // Records, also those of a `SELECT *`: one writer checks that every record has as many
-        // fields as the first.
+        // Records, also those of a `SELECT *`: with `--header` and dynamic schema (`static_columns`
+        // is `None`), collect the full union of columns in first-seen order (spilling buffered rows
+        // to disk when needed) so fields introduced after row 0 are never silently dropped.
         rows => {
             let mut rows = rows.into_rows();
             let mut writer = Writer::from_writer(writer);
-            let mut header_columns: Option<Vec<String>> = None;
+            if include_header && static_columns.is_none() {
+                use execution::memory::estimate_record;
+                use execution::sort_spill::SpillRow;
+                use execution::spill::{SpillBlockReader, SpillBlockWriter, spill_io_error};
+                use execution::stream::Record;
+
+                let mem_cap = max_memory.map(|b| (b / 2).max(64 * 1024)).unwrap_or(16 * 1024 * 1024);
+                let mut columns: Vec<String> = Vec::new();
+                let mut seen: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+                let mut buffered: Vec<Record> = Vec::new();
+                let mut buffered_bytes = 0usize;
+                let mut spilled: Option<SpillBlockWriter> = None;
+
+                while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                    for key in record.to_variables().keys() {
+                        if seen.insert(key.clone()) {
+                            columns.push(key.clone());
+                        }
+                    }
+                    let rec_bytes = estimate_record(&record);
+                    if let Some(sp) = spilled.as_mut() {
+                        record.encode(sp.buf());
+                        sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
+                    } else if buffered_bytes.saturating_add(rec_bytes) > mem_cap && !buffered.is_empty() {
+                        let mut sp =
+                            SpillBlockWriter::create(64 * 1024).map_err(|error| render_runtime_error(query, error))?;
+                        for prev in buffered.drain(..) {
+                            prev.encode(sp.buf());
+                            sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
+                        }
+                        buffered_bytes = 0;
+                        record.encode(sp.buf());
+                        sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
+                        spilled = Some(sp);
+                    } else {
+                        buffered_bytes = buffered_bytes.saturating_add(rec_bytes);
+                        buffered.push(record);
+                    }
+                }
+                if !columns.is_empty() {
+                    writer.write_record(&columns)?;
+                    if let Some(sp) = spilled {
+                        if let Some(seg) = sp.finish().map_err(|error| render_runtime_error(query, error))? {
+                            let mut reader = SpillBlockReader::open(seg);
+                            while !reader.is_exhausted() {
+                                let record = Record::decode(&mut reader)
+                                    .map_err(spill_io_error)
+                                    .map_err(|error| render_runtime_error(query, error))?;
+                                writer.write_record(record.to_csv_record_for_columns(&columns))?;
+                            }
+                        }
+                    } else {
+                        for record in buffered {
+                            writer.write_record(record.to_csv_record_for_columns(&columns))?;
+                        }
+                    }
+                }
+                writer.flush()?;
+                return Ok(());
+            }
+
+            let mut header_columns: Option<&[String]> = None;
             let mut wrote_header = false;
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
                 if include_header && !wrote_header {
-                    let keys: Vec<String> = record.to_variables().keys().cloned().collect();
-                    if !keys.is_empty() {
-                        writer.write_record(&keys)?;
-                        header_columns = Some(keys);
+                    if let Some(cols) = static_columns {
+                        if !cols.is_empty() {
+                            writer.write_record(cols)?;
+                            header_columns = Some(cols);
+                        }
                     }
                     wrote_header = true;
                 }
-                if let Some(cols) = header_columns.as_deref() {
+                if let Some(cols) = header_columns {
                     writer.write_record(record.to_csv_record_for_columns(cols))?;
                 } else {
                     writer.write_record(record.to_csv_record())?;
@@ -1131,6 +1220,7 @@ pub fn run_with_options(
             execution::types::resolve_threads(threads),
             csv_header,
             static_cols.as_deref(),
+            max_memory,
         );
     }
     let mut stream = physical_plan

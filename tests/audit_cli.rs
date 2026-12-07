@@ -487,6 +487,6 @@ fn csv_header_aligns_heterogeneous_select_star_columns() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "a,b\n1,2\n10,20\n30,<null>\n<null>,40\n"
+        "a,b,c\n1,2,<null>\n10,20,<null>\n30,<null>,<null>\n<null>,40,99\n"
     );
 }

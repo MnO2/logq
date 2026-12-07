@@ -198,7 +198,7 @@ fn write_output(
     let mut bytes = Vec::new();
     let result = match array {
         Some(array) => super::write_json_stream_threaded(&mut bytes, stream, array, "select 1", threads),
-        None => super::write_csv_stream(&mut bytes, stream, "select 1", threads, false, None),
+        None => super::write_csv_stream(&mut bytes, stream, "select 1", threads, false, None, None),
     };
     (bytes, result)
 }
@@ -750,7 +750,7 @@ fn run_to_bytes(
     match output_mode {
         OutputMode::Json => write_json_stream_threaded(&mut bytes, stream, true, query_str, threads)?,
         OutputMode::Ndjson => write_json_stream_threaded(&mut bytes, stream, false, query_str, threads)?,
-        OutputMode::Csv => write_csv_stream(&mut bytes, stream, query_str, threads, false, None)?,
+        OutputMode::Csv => write_csv_stream(&mut bytes, stream, query_str, threads, false, None, None)?,
         OutputMode::Table => unreachable!("Table output is not captured in bytes tests"),
     }
     Ok(bytes)
