@@ -132,7 +132,19 @@ impl Node {
     ) -> Option<CreateStreamResult<ExecutionStream>> {
         let plan = self.star_plan()?;
         let (scan, projection) = Self::star_scan(&plan, variables)?;
-        let stream = match scan.try_get_batch(variables, registry, &[], threads, Some(&projection), None, memory)? {
+        let stream = match scan.try_get_batch(BatchPlanCtx {
+            variables,
+            registry,
+            required_fields: &[],
+            options: BatchOptions {
+                threads,
+                json_fields: Some(&projection),
+                scoped_projections: None,
+                memory,
+                fixed_scan: crate::execution::batch_scan::FixedScanMode::RowCompatible,
+                join_build: crate::execution::join_build::JoinBuild::Choose,
+            },
+        })? {
             Ok(stream) => stream,
             Err(error) => return Some(Err(error)),
         };

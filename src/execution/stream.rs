@@ -1012,7 +1012,6 @@ pub(crate) struct LeftJoinStream {
 }
 
 impl LeftJoinStream {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_memory_tracker(
         left: Box<dyn RecordStream>,
         right_node: Node,
@@ -1169,40 +1168,36 @@ pub(crate) struct HashJoinStream {
     build_input: Option<Box<dyn RecordStream>>,
 }
 
+/// Join keys, optional residual predicate, and join type for [`HashJoinStream`].
+pub(crate) struct RowHashJoinSpec {
+    pub(crate) left_key_fields: Vec<ast::PathExpr>,
+    pub(crate) right_key_fields: Vec<ast::PathExpr>,
+    pub(crate) residual: Option<Formula>,
+    pub(crate) join_type: LogicalJoinType,
+}
+
 impl HashJoinStream {
-    // Join construction keeps both streams, key sets, semantics, limits, and registry explicit.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         left: Box<dyn RecordStream>,
         right: Box<dyn RecordStream>,
-        left_key_fields: Vec<ast::PathExpr>,
-        right_key_fields: Vec<ast::PathExpr>,
-        residual: Option<Formula>,
-        join_type: LogicalJoinType,
+        spec: RowHashJoinSpec,
         memory_limit: usize,
         registry: Arc<FunctionRegistry>,
     ) -> Self {
         Self::new_with_memory_tracker(
             left,
             right,
-            left_key_fields,
-            right_key_fields,
-            residual,
-            join_type,
+            spec,
             crate::execution::memory::MemoryTracker::new(Some(memory_limit)),
             registry,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_memory_tracker(
         left: Box<dyn RecordStream>,
         right: Box<dyn RecordStream>,
-        left_key_fields: Vec<ast::PathExpr>,
-        right_key_fields: Vec<ast::PathExpr>,
-        residual: Option<Formula>,
-        join_type: LogicalJoinType,
+        spec: RowHashJoinSpec,
         memory: crate::execution::memory::MemoryTracker,
         registry: Arc<FunctionRegistry>,
     ) -> Self {
@@ -1210,12 +1205,12 @@ impl HashJoinStream {
             left,
             build_records: Vec::new(),
             hash_table: HashMap::new(),
-            join_type,
-            left_key_fields,
-            right_key_fields,
+            join_type: spec.join_type,
+            left_key_fields: spec.left_key_fields,
+            right_key_fields: spec.right_key_fields,
             left_aliases: Vec::new(),
             right_aliases: Vec::new(),
-            residual,
+            residual: spec.residual,
             registry,
             current_left: None,
             current_match_indices: SmallVec::new(),

@@ -245,15 +245,20 @@ impl Node {
                 .is_ok()
         {
             let required = self.compute_required_fields_for_batch();
-            if let Some(batch_result) = self.try_get_batch(
-                &variables,
-                &registry,
-                &required,
-                threads,
-                required_roots,
-                scoped.as_ref(),
-                &memory,
-            ) {
+            if let Some(batch_result) = self.try_get_batch(BatchPlanCtx {
+                variables: &variables,
+                registry: &registry,
+                required_fields: &required,
+                options: BatchOptions {
+                    threads,
+                    json_fields: required_roots,
+                    scoped_projections: scoped.as_ref(),
+                    memory: &memory,
+                    // Above the root nothing ran in batches.
+                    fixed_scan: crate::execution::batch_scan::FixedScanMode::RowCompatible,
+                    join_build: crate::execution::join_build::JoinBuild::Choose,
+                },
+            }) {
                 let batch_stream = batch_result?;
                 return Ok(ExecutionStream::Batches(batch_stream));
             }
@@ -498,10 +503,12 @@ impl Node {
                 let mut stream = HashJoinStream::new_with_memory_tracker(
                     left_stream,
                     right_stream,
-                    left_key_fields,
-                    right_key_fields,
-                    residual.as_ref().map(|r| *r.clone()),
-                    *join_type,
+                    crate::execution::stream::RowHashJoinSpec {
+                        left_key_fields,
+                        right_key_fields,
+                        residual: residual.as_ref().map(|r| *r.clone()),
+                        join_type: *join_type,
+                    },
                     hash_memory,
                     registry,
                 )

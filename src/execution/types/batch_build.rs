@@ -8,7 +8,6 @@ use crate::execution::batch_filter::BatchFilterOperator;
 use crate::execution::batch_limit::{BatchLimitOperator, BatchOffsetOperator};
 use crate::execution::batch_project::{BatchExpressionOperator, BatchProjectOperator};
 use crate::execution::batch_scan::BatchScanOperator;
-use crate::execution::field_analysis::JsonProjection;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel;
 use crate::functions::FunctionRegistry;
@@ -18,32 +17,8 @@ use std::sync::Arc;
 impl Node {
     /// Try to build a batch pipeline for this node subtree.
     /// Returns None if this node pattern isn't supported for batch execution.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_get_batch(
-        &self,
-        variables: &Variables,
-        registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
-        threads: usize,
-        json_fields: Option<&JsonProjection>,
-        scoped_projections: Option<&crate::execution::field_analysis::ScopedProjections>,
-        memory: &crate::execution::memory::MemoryTracker,
-    ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        self.try_get_batch_limited(
-            variables,
-            registry,
-            required_fields,
-            None,
-            BatchOptions {
-                threads,
-                json_fields,
-                scoped_projections,
-                memory,
-                // Above the root nothing ran in batches.
-                fixed_scan: crate::execution::batch_scan::FixedScanMode::RowCompatible,
-                join_build: crate::execution::join_build::JoinBuild::Choose,
-            },
-        )
+    pub(super) fn try_get_batch(&self, ctx: BatchPlanCtx<'_>) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+        self.try_get_batch_limited(ctx.variables, ctx.registry, ctx.required_fields, None, ctx.options)
     }
 
     /// Like `try_get_batch` but with an optional row limit hint.
@@ -70,6 +45,18 @@ impl Node {
         // Builders that take this node itself get the parent's options; its children get its own.
         let parent_options = options;
         let options = options.below(self, variables);
+        let parent_ctx = BatchPlanCtx {
+            variables,
+            registry,
+            required_fields,
+            options: parent_options,
+        };
+        let child_ctx = BatchPlanCtx {
+            variables,
+            registry,
+            required_fields,
+            options,
+        };
         let fixed_scan = options.fixed_scan;
         match self {
             Node::DataSource(data_source, bindings) => {
@@ -80,14 +67,9 @@ impl Node {
                     }
                     _ => return None, // complex bindings need row-based ProjectionStream
                 };
-                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
-                    self,
-                    variables,
-                    registry,
-                    required_fields,
-                    row_limit,
-                    parent_options,
-                ) {
+                if let Some(stream) =
+                    crate::execution::pipeline::planner::try_build_parallel_streaming(self, row_limit, parent_ctx)
+                {
                     return Some(stream);
                 }
                 let effective_json = match &single_alias {
@@ -340,14 +322,9 @@ impl Node {
                 }
             }
             Node::Filter(source, formula) => {
-                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
-                    self,
-                    variables,
-                    registry,
-                    required_fields,
-                    row_limit,
-                    parent_options,
-                ) {
+                if let Some(stream) =
+                    crate::execution::pipeline::planner::try_build_parallel_streaming(self, row_limit, parent_ctx)
+                {
                     return Some(stream);
                 }
                 // Try sequential predicate pushdown into regex-format or fixed-format DataSource
@@ -493,14 +470,9 @@ impl Node {
                 if named_list.iter().any(|n| matches!(n, Named::Star)) && matches!(**source, Node::DataSource(..)) {
                     return None;
                 }
-                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
-                    self,
-                    variables,
-                    registry,
-                    required_fields,
-                    row_limit,
-                    parent_options,
-                ) {
+                if let Some(stream) =
+                    crate::execution::pipeline::planner::try_build_parallel_streaming(self, row_limit, parent_ctx)
+                {
                     return Some(stream);
                 }
                 match source.try_get_batch_limited(variables, registry, required_fields, row_limit, options) {
@@ -583,26 +555,10 @@ impl Node {
                     }
                 }
 
-                if let Some(result) = Self::try_build_parallel_distinct_counts(
-                    keys,
-                    aggregates,
-                    source,
-                    variables,
-                    registry,
-                    required_fields,
-                    options,
-                ) {
+                if let Some(result) = Self::try_build_parallel_distinct_counts(keys, aggregates, source, child_ctx) {
                     return Some(result);
                 }
-                if let Some(result) = Self::try_build_parallel_aggregation(
-                    keys,
-                    aggregates,
-                    source,
-                    variables,
-                    registry,
-                    required_fields,
-                    options,
-                ) {
+                if let Some(result) = Self::try_build_parallel_aggregation(keys, aggregates, source, child_ctx) {
                     return Some(result);
                 }
 
@@ -649,16 +605,9 @@ impl Node {
                 }
             }
             Node::OrderBy(sort_columns, orderings, source) => {
-                if let Some(result) = Self::try_build_parallel_top_n(
-                    sort_columns,
-                    orderings,
-                    row_limit,
-                    source,
-                    variables,
-                    registry,
-                    required_fields,
-                    options,
-                ) {
+                if let Some(result) =
+                    Self::try_build_parallel_top_n(sort_columns, orderings, row_limit, source, child_ctx)
+                {
                     return Some(result);
                 }
                 match source.try_get_batch_limited(variables, registry, required_fields, None, options) {
@@ -692,9 +641,7 @@ impl Node {
                 // A budgeted query keeps it too: each worker would retain its own copy of a key
                 // that occurs in several chunks, so acceptance would depend on the thread count.
                 if row_limit.is_none() && memory.limit().is_none() {
-                    if let Some(result) =
-                        Self::try_build_parallel_distinct(source, variables, registry, required_fields, options)
-                    {
+                    if let Some(result) = Self::try_build_parallel_distinct(source, child_ctx) {
                         return Some(result);
                     }
                 }
@@ -738,11 +685,13 @@ impl Node {
                         == crate::execution::join_build::BuildSide::Left
                 {
                     return match crate::execution::join_build::bucket_join_source(
-                        left,
-                        right,
-                        equi_keys,
-                        residual.as_deref(),
-                        *join_type,
+                        crate::execution::join_build::BucketJoinSpec {
+                            left,
+                            right,
+                            equi_keys,
+                            residual: residual.as_deref(),
+                            join_type: *join_type,
+                        },
                         variables,
                         registry,
                         options,
@@ -761,14 +710,9 @@ impl Node {
                         ),
                     };
                 }
-                if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(
-                    self,
-                    variables,
-                    registry,
-                    required_fields,
-                    row_limit,
-                    parent_options,
-                ) {
+                if let Some(stream) =
+                    crate::execution::pipeline::planner::try_build_parallel_streaming(self, row_limit, parent_ctx)
+                {
                     return Some(stream);
                 }
                 // Build right hash table first (closing right before opening left to avoid
@@ -810,17 +754,20 @@ impl Node {
                         Some(Err(e)) => return Some(Err(e)),
                         None => return None,
                     };
+                let probe_spec = crate::execution::batch_hash_join::JoinProbeSpec {
+                    left_key_fields: left_keys,
+                    residual: residual.as_deref().cloned(),
+                    join_type: *join_type,
+                    projections: scoped_projections,
+                    variables: variables.clone(),
+                    registry: registry.clone(),
+                };
                 match built {
                     crate::execution::batch_hash_join::JoinBuildResult::InMemory(table) => {
                         let op = crate::execution::batch_hash_join::BatchHashJoinOperator::new(
                             left_stream,
                             table,
-                            left_keys,
-                            residual.as_deref().cloned(),
-                            *join_type,
-                            scoped_projections,
-                            variables.clone(),
-                            registry.clone(),
+                            probe_spec,
                         );
                         Some(Ok(Box::new(op) as Box<dyn BatchStream>))
                     }
@@ -828,12 +775,7 @@ impl Node {
                         let op = crate::execution::batch_hash_join::GraceHashJoinOperator::new(
                             left_stream,
                             spilled_right,
-                            left_keys,
-                            residual.as_deref().cloned(),
-                            *join_type,
-                            scoped_projections,
-                            variables.clone(),
-                            registry.clone(),
+                            probe_spec,
                         );
                         Some(Ok(Box::new(op) as Box<dyn BatchStream>))
                     }

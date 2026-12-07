@@ -165,12 +165,14 @@ impl WorkerOp {
             } => Box::new(BatchHashJoinOperator::new(
                 child,
                 table.clone(),
-                left_key_fields.clone(),
-                residual.clone(),
-                *join_type,
-                projections.as_deref(),
-                scope.clone(),
-                registry.clone(),
+                crate::execution::batch_hash_join::JoinProbeSpec {
+                    left_key_fields: left_key_fields.clone(),
+                    residual: residual.clone(),
+                    join_type: *join_type,
+                    projections: projections.as_deref(),
+                    variables: scope.clone(),
+                    registry: registry.clone(),
+                },
             )),
             WorkerOp::JoinKeyTag {
                 table,

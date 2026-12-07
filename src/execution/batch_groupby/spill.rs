@@ -4,10 +4,11 @@
 //! and `partMerge_repartition` in `lean/Logq/GroupMerge.lean`).
 
 use super::column_builder::TypedColumnBuilder;
-use super::state::{
-    GroupKeyStore, GroupSlot, PartialAggregateState, check_group_count, key_hasher, merge_accumulator, push_key,
-    slot_hash, stored_key, table_hash,
+use super::key_store::{
+    GroupKeyStore, GroupSlot, check_group_count, key_hasher, push_key, slot_hash, stored_key, table_hash,
 };
+use super::merge::merge_accumulator;
+use super::state::PartialAggregateState;
 use super::{SPILL_OUTPUT_BATCH_ROWS, estimate_accumulator, estimate_group, update_charge};
 use crate::common::types::Value;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType};

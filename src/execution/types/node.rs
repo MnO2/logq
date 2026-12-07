@@ -96,6 +96,21 @@ impl BatchOptions<'_> {
     }
 }
 
+/// Shared planning context passed through parallel pipeline planning and batch stream builders.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchPlanCtx<'a> {
+    pub(crate) variables: &'a Variables,
+    pub(crate) registry: &'a std::sync::Arc<crate::functions::FunctionRegistry>,
+    pub(crate) required_fields: &'a [usize],
+    pub(crate) options: BatchOptions<'a>,
+}
+
+impl<'a> BatchPlanCtx<'a> {
+    pub(crate) fn with_options(self, options: BatchOptions<'a>) -> Self {
+        Self { options, ..self }
+    }
+}
+
 /// `ORDER BY … LIMIT k` runs per-task bounded heaps only up to this `k`. Each in-flight task
 /// retains up to `k` rows (plus the queued candidate batches), so a huge LIMIT would multiply
 /// retained rows by the worker count where the single consumer heap retains `k` in all; above

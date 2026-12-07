@@ -475,10 +475,12 @@ fn test_hash_join_inner_basic() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left_records),
         in_memory_stream(right_records),
-        vec![path("id")],
-        vec![path("id")],
-        None,
-        types::LogicalJoinType::Inner,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("id")],
+            right_key_fields: vec![path("id")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
         512 * 1024 * 1024,
         registry,
     );
@@ -505,10 +507,12 @@ fn test_hash_join_left_with_null_padding() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left_records),
         in_memory_stream(right_records),
-        vec![path("id")],
-        vec![path("id")],
-        None,
-        types::LogicalJoinType::Left,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("id")],
+            right_key_fields: vec![path("id")],
+            residual: None,
+            join_type: types::LogicalJoinType::Left,
+        },
         512 * 1024 * 1024,
         registry,
     );
@@ -531,10 +535,12 @@ fn test_hash_join_null_keys_no_match() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left),
         in_memory_stream(right),
-        vec![path("id")],
-        vec![path("id")],
-        None,
-        types::LogicalJoinType::Inner,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("id")],
+            right_key_fields: vec![path("id")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
         512 * 1024 * 1024,
         registry,
     );
@@ -556,10 +562,12 @@ fn test_hash_join_many_to_many() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left),
         in_memory_stream(right),
-        vec![path("id")],
-        vec![path("id")],
-        None,
-        types::LogicalJoinType::Inner,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("id")],
+            right_key_fields: vec![path("id")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
         512 * 1024 * 1024,
         registry,
     );
@@ -583,10 +591,12 @@ fn test_hash_join_empty_right() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left.clone()),
         in_memory_stream(right.clone()),
-        vec![path("id")],
-        vec![path("id")],
-        None,
-        types::LogicalJoinType::Inner,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("id")],
+            right_key_fields: vec![path("id")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
         512 * 1024 * 1024,
         registry.clone(),
     );
@@ -596,10 +606,12 @@ fn test_hash_join_empty_right() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left),
         in_memory_stream(right),
-        vec![path("id")],
-        vec![path("id")],
-        None,
-        types::LogicalJoinType::Left,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("id")],
+            right_key_fields: vec![path("id")],
+            residual: None,
+            join_type: types::LogicalJoinType::Left,
+        },
         512 * 1024 * 1024,
         registry,
     );
@@ -623,10 +635,12 @@ fn test_hash_join_string_keys() {
     let mut join = HashJoinStream::new(
         in_memory_stream(left),
         in_memory_stream(right),
-        vec![path("name")],
-        vec![path("name")],
-        None,
-        types::LogicalJoinType::Inner,
+        RowHashJoinSpec {
+            left_key_fields: vec![path("name")],
+            right_key_fields: vec![path("name")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
         512 * 1024 * 1024,
         registry,
     );

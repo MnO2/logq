@@ -9,10 +9,40 @@ use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 
+/// Thread-local compiled regex LRU cache retaining each `Regex`'s internal search workspace.
+pub(crate) struct RegexLruCache {
+    cache: RefCell<LruCache<String, Regex>>,
+}
+
+impl RegexLruCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            cache: RefCell::new(LruCache::new(
+                NonZeroUsize::new(capacity).expect("regex cache capacity must be non-zero"),
+            )),
+        }
+    }
+
+    pub(crate) fn with_compiled<T, E>(
+        &self,
+        key: &str,
+        compile: impl FnOnce(&str) -> Result<Regex, E>,
+        evaluate: impl FnOnce(&Regex) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(re) = cache.get(key) {
+            return evaluate(re);
+        }
+        let re = compile(key)?;
+        cache.put(key.to_string(), re);
+        // Matching on the cached instance also retains its internal search
+        // workspace. Regex::clone() starts with fresh workspace each call.
+        evaluate(cache.get(key).expect("just inserted compiled regex"))
+    }
+}
+
 thread_local! {
-    static REGEX_CACHE: RefCell<LruCache<String, Regex>> = RefCell::new(
-        LruCache::new(NonZeroUsize::new(64).unwrap())
-    );
+    static REGEX_CACHE: RegexLruCache = RegexLruCache::new(64);
 }
 
 fn with_regex<T>(
@@ -20,15 +50,11 @@ fn with_regex<T>(
     evaluate: impl FnOnce(&Regex) -> Result<T, ExpressionError>,
 ) -> Result<T, ExpressionError> {
     REGEX_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(re) = cache.get(pattern) {
-            return evaluate(re);
-        }
-        let re = Regex::new(pattern).map_err(|_| ExpressionError::InvalidArguments)?;
-        cache.put(pattern.to_string(), re);
-        // Matching on the cached instance also retains its internal search
-        // workspace. Regex::clone() starts with fresh workspace each call.
-        evaluate(cache.get(pattern).expect("just inserted compiled regex"))
+        cache.with_compiled(
+            pattern,
+            |pat| Regex::new(pat).map_err(|_| ExpressionError::InvalidArguments),
+            evaluate,
+        )
     })
 }
 

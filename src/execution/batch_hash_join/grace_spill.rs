@@ -86,15 +86,19 @@ pub(super) fn encode_batch_join_key(
     true
 }
 
-/// Flush accumulated `BuildColumn` rows `0..num_rows` into `writers` partitioned by `seed`.
-#[allow(clippy::too_many_arguments)]
+/// Key paths, resolved column indices, and partition hash seed for build-side scatter.
+pub(super) struct JoinScatterKeys<'a> {
+    pub(super) key_fields: &'a [PathExpr],
+    pub(super) resolved_keys: &'a [Option<(usize, usize)>],
+    pub(super) seed: u64,
+}
+
+/// Flush accumulated `BuildColumn` rows `0..num_rows` into `writers` partitioned by `keys.seed`.
 pub(super) fn flush_build_columns_to_partitions(
     columns: &[BuildColumn],
     names: &[String],
     num_rows: usize,
-    key_fields: &[PathExpr],
-    resolved_keys: &[Option<(usize, usize)>],
-    seed: u64,
+    keys: &JoinScatterKeys<'_>,
     writers: &mut PartitionedSpillWriter,
 ) -> StreamResult<()> {
     let num_parts = writers.num_parts();
@@ -118,8 +122,8 @@ pub(super) fn flush_build_columns_to_partitions(
             p.clear();
         }
         for r in 0..chunk.len {
-            if encode_batch_join_key(&chunk, r, key_fields, resolved_keys, &mut key_buf) {
-                let p = (partition_hash(&key_buf, seed) as usize) % num_parts;
+            if encode_batch_join_key(&chunk, r, keys.key_fields, keys.resolved_keys, &mut key_buf) {
+                let p = (partition_hash(&key_buf, keys.seed) as usize) % num_parts;
                 part_rows[p].push(r);
             }
         }
@@ -135,13 +139,10 @@ pub(super) fn flush_build_columns_to_partitions(
 }
 
 /// Scatter active non-absent-key rows from `batch` (starting at `start_row`) into `writers`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn scatter_right_batch(
     batch: &ColumnBatch,
     start_row: usize,
-    key_fields: &[PathExpr],
-    resolved_keys: &[Option<(usize, usize)>],
-    seed: u64,
+    keys: &JoinScatterKeys<'_>,
     writers: &mut PartitionedSpillWriter,
     part_rows: &mut [Vec<usize>],
     key_buf: &mut Vec<u8>,
@@ -154,8 +155,8 @@ pub(super) fn scatter_right_batch(
         if !batch.selection.is_active(row, batch.len) {
             continue;
         }
-        if encode_batch_join_key(batch, row, key_fields, resolved_keys, key_buf) {
-            let p = (partition_hash(key_buf, seed) as usize) % num_parts;
+        if encode_batch_join_key(batch, row, keys.key_fields, keys.resolved_keys, key_buf) {
+            let p = (partition_hash(key_buf, keys.seed) as usize) % num_parts;
             part_rows[p].push(row);
         }
     }
@@ -257,17 +258,19 @@ pub(crate) struct GraceHashJoinOperator {
 }
 
 impl GraceHashJoinOperator {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         left: Box<dyn BatchStream>,
         spilled_right: SpilledRightJoinTable,
-        left_key_fields: Vec<PathExpr>,
-        residual: Option<Formula>,
-        join_type: LogicalJoinType,
-        projections: Option<&ScopedProjections>,
-        variables: Variables,
-        registry: Arc<FunctionRegistry>,
+        spec: JoinProbeSpec<'_>,
     ) -> Self {
+        let JoinProbeSpec {
+            left_key_fields,
+            residual,
+            join_type,
+            projections,
+            variables,
+            registry,
+        } = spec;
         let left_schema = left.schema().clone();
         let left_scopes = left.scopes().to_vec();
         let meta_table = HashJoinTable::empty_with_metadata(
@@ -526,12 +529,15 @@ fn process_grace_partition(
                 let mut part_seen = vec![false; sub_parts];
                 while !r_reader.is_exhausted() {
                     let batch = decode_batch(&mut r_reader, cfg.right_names.clone()).map_err(spill_io_error)?;
+                    let scatter_keys = JoinScatterKeys {
+                        key_fields: &cfg.right_key_fields,
+                        resolved_keys: &cfg.resolved_right_keys,
+                        seed: next_seed,
+                    };
                     scatter_right_batch(
                         &batch,
                         0,
-                        &cfg.right_key_fields,
-                        &cfg.resolved_right_keys,
-                        next_seed,
+                        &scatter_keys,
                         &mut sub_r_writer,
                         &mut part_rows,
                         &mut key_buf,
@@ -609,12 +615,14 @@ fn probe_partition_into_run(
     let mut probe_op = BatchHashJoinOperator::new(
         left_stream,
         table,
-        cfg.left_key_fields.clone(),
-        cfg.residual.clone(),
-        cfg.join_type,
-        cfg.projections.as_ref(),
-        cfg.variables.clone(),
-        cfg.registry.clone(),
+        JoinProbeSpec {
+            left_key_fields: cfg.left_key_fields.clone(),
+            residual: cfg.residual.clone(),
+            join_type: cfg.join_type,
+            projections: cfg.projections.as_ref(),
+            variables: cfg.variables.clone(),
+            registry: cfg.registry.clone(),
+        },
     )
     .with_grace_seq_col(cfg.left_num_cols);
 

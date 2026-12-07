@@ -282,17 +282,15 @@ pub(crate) struct BucketJoinSource {
 impl BucketJoinSource {
     /// `left` is the left input's table and `right` the table [`HashJoinTable::build_bucketed`]
     /// made of the right input for it.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        left: Arc<HashJoinTable>,
-        right: Arc<HashJoinTable>,
-        left_keys: Vec<PathExpr>,
-        residual: Option<Formula>,
-        join_type: LogicalJoinType,
-        projections: Option<&ScopedProjections>,
-        variables: Variables,
-        registry: Arc<FunctionRegistry>,
-    ) -> Self {
+    pub(crate) fn new(left: Arc<HashJoinTable>, right: Arc<HashJoinTable>, spec: JoinProbeSpec<'_>) -> Self {
+        let JoinProbeSpec {
+            left_key_fields: left_keys,
+            residual,
+            join_type,
+            projections,
+            variables,
+            registry,
+        } = spec;
         let mut pairs_before = Vec::with_capacity(left.rows + 1);
         let mut pairs = 0u64;
         pairs_before.push(pairs);
@@ -391,12 +389,14 @@ impl BucketJoinSource {
             BatchHashJoinOperator::new(
                 Box::new(TableReplayStream::range(self.left.clone(), rows).with_pair_counts(self.pairs_before.clone())),
                 self.right.clone(),
-                self.left_keys.clone(),
-                self.residual.clone(),
-                self.join_type,
-                self.projections.as_deref(),
-                self.variables.clone(),
-                self.registry.clone(),
+                JoinProbeSpec {
+                    left_key_fields: self.left_keys.clone(),
+                    residual: self.residual.clone(),
+                    join_type: self.join_type,
+                    projections: self.projections.as_deref(),
+                    variables: self.variables.clone(),
+                    registry: self.registry.clone(),
+                },
             )
             .with_probe_base(base),
         )

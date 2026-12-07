@@ -1,0 +1,553 @@
+use super::*;
+use crate::common::types::{Binding, DataSource, Value};
+use crate::logical::types::{Expression, Formula, LogicInfixOp, Relation};
+use crate::syntax::ast::{CastType, PathExpr, PathSegment};
+use std::path::PathBuf;
+
+fn var(name: &str) -> Box<Expression> {
+    Box::new(Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(
+        name.to_string(),
+    )])))
+}
+
+fn scoped_var(alias: &str, col: &str) -> Box<Expression> {
+    Box::new(Expression::Variable(PathExpr::new(vec![
+        PathSegment::AttrName(alias.to_string()),
+        PathSegment::AttrName(col.to_string()),
+    ])))
+}
+
+fn int_const(v: i64) -> Box<Expression> {
+    Box::new(Expression::Constant(Value::Int(v)))
+}
+
+fn str_const(v: &str) -> Box<Expression> {
+    Box::new(Expression::Constant(Value::String(v.to_string().into())))
+}
+
+fn aliased_source(alias: &str) -> Box<Node> {
+    Box::new(Node::DataSource(
+        DataSource::File(PathBuf::from(format!("{alias}.jsonl")), "jsonl".into(), alias.into()),
+        vec![Binding {
+            path_expr: PathExpr::new(vec![]),
+            name: alias.into(),
+            idx_name: None,
+            preserve_source: true,
+        }],
+    ))
+}
+
+#[test]
+fn test_extract_conjuncts_single() {
+    let f = Formula::Predicate(Relation::Equal, var("a"), int_const(1));
+    let conjuncts = extract_conjuncts(f);
+    assert_eq!(conjuncts.len(), 1);
+}
+
+#[test]
+fn test_extract_conjuncts_nested_and() {
+    let a = Formula::Predicate(Relation::Equal, var("a"), int_const(1));
+    let b = Formula::Predicate(Relation::MoreThan, var("b"), int_const(2));
+    let c = Formula::IsNull(var("c"));
+    let and_bc = Formula::InfixOperator(LogicInfixOp::And, Box::new(b), Box::new(c));
+    let and_abc = Formula::InfixOperator(LogicInfixOp::And, Box::new(a), Box::new(and_bc));
+    let conjuncts = extract_conjuncts(and_abc);
+    assert_eq!(conjuncts.len(), 3);
+}
+
+#[test]
+fn test_rebuild_conjunction() {
+    let a = Formula::IsNull(var("a"));
+    let b = Formula::IsNull(var("b"));
+    let rebuilt = rebuild_conjunction(vec![a, b]);
+    match rebuilt {
+        Formula::InfixOperator(LogicInfixOp::And, _, _) => {}
+        _ => panic!("expected And"),
+    }
+}
+
+#[test]
+fn test_rebuild_conjunction_single() {
+    let a = Formula::IsNull(var("a"));
+    let rebuilt = rebuild_conjunction(vec![a]);
+    match rebuilt {
+        Formula::IsNull(_) => {}
+        _ => panic!("expected single IsNull"),
+    }
+}
+
+#[test]
+fn test_reorder_puts_isnull_before_predicate() {
+    let expensive = Formula::Like(var("user_agent"), str_const("%bot%"));
+    let cheap = Formula::IsNull(var("a"));
+    let and_expr = Formula::InfixOperator(LogicInfixOp::And, Box::new(expensive), Box::new(cheap));
+    let reordered = reorder_and_conjuncts(and_expr);
+    let conjuncts = extract_conjuncts(reordered);
+    // IsNull (cost 1) should come before Like (cost 50)
+    assert!(matches!(&conjuncts[0], Formula::IsNull(_)));
+}
+
+#[test]
+fn error_free_classifier_accepts_pure_and_rejects_fallible_predicates() {
+    assert!(is_error_free_formula(&Formula::Predicate(
+        Relation::Equal,
+        scoped_var("a", "status"),
+        int_const(500),
+    )));
+    assert!(is_error_free_formula(&Formula::Predicate(
+        Relation::NotEqual,
+        scoped_var("b", "tier"),
+        str_const("ok"),
+    )));
+    assert!(is_error_free_formula(&Formula::IsMissing(scoped_var("b", "tier"))));
+    assert!(is_error_free_formula(&Formula::In(
+        scoped_var("a", "status"),
+        vec![*int_const(500), *int_const(503)],
+    )));
+    // Ordering comparisons, LIKE, and CAST can fail with TypeMismatch.
+    assert!(!is_error_free_formula(&Formula::Predicate(
+        Relation::MoreThan,
+        scoped_var("a", "latency"),
+        int_const(100),
+    )));
+    assert!(!is_error_free_formula(&Formula::Like(
+        scoped_var("a", "msg"),
+        str_const("%err%"),
+    )));
+    assert!(!is_error_free_formula(&Formula::Predicate(
+        Relation::Equal,
+        Box::new(Expression::Cast(scoped_var("a", "s"), CastType::Int)),
+        int_const(1),
+    )));
+}
+
+#[test]
+fn push_filters_below_inner_and_left_join_respects_join_type_and_purity() {
+    let equi = vec![(
+        PathExpr::new(vec![
+            PathSegment::AttrName("a".into()),
+            PathSegment::AttrName("id".into()),
+        ]),
+        PathExpr::new(vec![
+            PathSegment::AttrName("b".into()),
+            PathSegment::AttrName("id".into()),
+        ]),
+    )];
+    let left_pred = Formula::Predicate(Relation::Equal, scoped_var("a", "status"), int_const(500));
+    let right_pred = Formula::Predicate(Relation::Equal, scoped_var("b", "tier"), str_const("err"));
+    let both = Formula::InfixOperator(
+        LogicInfixOp::And,
+        Box::new(left_pred.clone()),
+        Box::new(right_pred.clone()),
+    );
+
+    // INNER JOIN: pushes left_pred to left AND right_pred to right.
+    let inner = Node::Filter(
+        Box::new(both.clone()),
+        Box::new(Node::HashJoin {
+            left: aliased_source("a"),
+            right: aliased_source("b"),
+            equi_keys: equi.clone(),
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+        }),
+    );
+    let opt_inner = push_filters_below_joins(inner);
+    match opt_inner {
+        Node::HashJoin { left, right, .. } => {
+            assert!(matches!(*left, Node::Filter(..)), "left predicate should push down");
+            assert!(
+                matches!(*right, Node::Filter(..)),
+                "right predicate should push down on INNER"
+            );
+        }
+        other => panic!("expected pushed HashJoin, got {other:?}"),
+    }
+
+    // LEFT JOIN: pushes left_pred to left, keeps right_pred ABOVE the join.
+    let left_join = Node::Filter(
+        Box::new(both),
+        Box::new(Node::HashJoin {
+            left: aliased_source("a"),
+            right: aliased_source("b"),
+            equi_keys: equi.clone(),
+            residual: None,
+            join_type: LogicalJoinType::Left,
+        }),
+    );
+    let opt_left = push_filters_below_joins(left_join);
+    match opt_left {
+        Node::Filter(top_formula, child) => {
+            assert_eq!(*top_formula, right_pred, "right predicate must stay above LEFT JOIN");
+            match *child {
+                Node::HashJoin { left, right, .. } => {
+                    assert!(
+                        matches!(*left, Node::Filter(..)),
+                        "left predicate should push below LEFT JOIN"
+                    );
+                    assert!(
+                        matches!(*right, Node::DataSource(..)),
+                        "right side of LEFT JOIN must stay unfiltered"
+                    );
+                }
+                other => panic!("expected HashJoin under Filter, got {other:?}"),
+            }
+        }
+        other => panic!("expected Filter above LEFT JOIN, got {other:?}"),
+    }
+
+    // Fallible sibling conjunct blocks pushdown so error order is never altered.
+    let fallible = Formula::InfixOperator(
+        LogicInfixOp::And,
+        Box::new(Formula::Predicate(
+            Relation::MoreThan,
+            scoped_var("a", "x"),
+            int_const(5),
+        )),
+        Box::new(right_pred),
+    );
+    let unsafe_inner = Node::Filter(
+        Box::new(fallible),
+        Box::new(Node::HashJoin {
+            left: aliased_source("a"),
+            right: aliased_source("b"),
+            equi_keys: equi,
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+        }),
+    );
+    assert!(matches!(push_filters_below_joins(unsafe_inner), Node::Filter(..)));
+}
+
+#[test]
+fn push_having_below_groupby_pushes_pure_key_predicates_for_total_aggregates() {
+    let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+    let map_node = Node::Map(
+        vec![
+            Named::Expression(*var("k"), Some("k".into())),
+            Named::Expression(*var("x"), None),
+        ],
+        aliased_source("it"),
+    );
+    let gb = Node::GroupBy(
+        vec![key_path.clone()],
+        vec![
+            NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into())),
+            NamedAggregate::new(Aggregate::Min(Named::Expression(*var("x"), None)), Some("mn".into())),
+        ],
+        Box::new(map_node),
+    );
+    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+    let agg_pred = Formula::Predicate(Relation::Equal, var("c"), int_const(2));
+    let having = Formula::InfixOperator(
+        LogicInfixOp::And,
+        Box::new(key_pred.clone()),
+        Box::new(agg_pred.clone()),
+    );
+
+    let opt = push_having_below_groupby(Node::Filter(Box::new(having), Box::new(gb)));
+    match opt {
+        Node::Filter(stay, child) => {
+            assert_eq!(*stay, agg_pred, "aggregate predicate must stay in HAVING");
+            match *child {
+                Node::GroupBy(_, _, gb_child) => match *gb_child {
+                    Node::Map(_, map_src) => match *map_src {
+                        Node::Filter(pushed, _) => {
+                            assert_eq!(*pushed, key_pred, "key predicate must push below Map");
+                        }
+                        other => panic!("expected pushed Filter below Map, got {other:?}"),
+                    },
+                    other => panic!("expected Map under GroupBy, got {other:?}"),
+                },
+                other => panic!("expected GroupBy under remaining HAVING, got {other:?}"),
+            }
+        }
+        other => panic!("expected remaining HAVING Filter over GroupBy, got {other:?}"),
+    }
+}
+
+#[test]
+fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
+    let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+    let existing_where = Formula::Predicate(Relation::MoreThan, var("x"), int_const(0));
+    let map_node = Node::Map(
+        vec![Named::Expression(*var("k"), Some("k".into()))],
+        Box::new(Node::Filter(Box::new(existing_where.clone()), aliased_source("it"))),
+    );
+    let gb = Node::GroupBy(
+        vec![key_path],
+        vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+        Box::new(map_node),
+    );
+    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+
+    let opt = push_having_below_groupby(Node::Filter(Box::new(key_pred.clone()), Box::new(gb)));
+    match opt {
+        Node::GroupBy(_, _, gb_child) => match *gb_child {
+            Node::Map(_, map_src) => match *map_src {
+                Node::Filter(merged, _) => {
+                    assert_eq!(
+                        *merged,
+                        Formula::InfixOperator(LogicInfixOp::And, Box::new(existing_where), Box::new(key_pred),),
+                        "existing WHERE must stay on the LHS of AND to preserve error precedence"
+                    );
+                }
+                other => panic!("expected merged Filter, got {other:?}"),
+            },
+            other => panic!("expected Map, got {other:?}"),
+        },
+        other => panic!("expected outer HAVING Filter to be eliminated, got {other:?}"),
+    }
+}
+
+#[test]
+fn push_having_below_groupby_composes_with_join_pushdown() {
+    let equi = vec![(
+        PathExpr::new(vec![
+            PathSegment::AttrName("a".into()),
+            PathSegment::AttrName("id".into()),
+        ]),
+        PathExpr::new(vec![
+            PathSegment::AttrName("b".into()),
+            PathSegment::AttrName("id".into()),
+        ]),
+    )];
+    let join = Node::HashJoin {
+        left: aliased_source("a"),
+        right: aliased_source("b"),
+        equi_keys: equi,
+        residual: None,
+        join_type: LogicalJoinType::Inner,
+    };
+    let map_node = Node::Map(
+        vec![Named::Expression(*scoped_var("a", "k"), Some("k".into()))],
+        Box::new(join),
+    );
+    let gb = Node::GroupBy(
+        vec![PathExpr::new(vec![PathSegment::AttrName("k".into())])],
+        vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+        Box::new(map_node),
+    );
+    let having = Formula::Predicate(Relation::Equal, var("k"), str_const("ok"));
+
+    let opt = optimize_plan(Node::Filter(Box::new(having), Box::new(gb)));
+    match opt {
+        Node::GroupBy(_, _, gb_child) => match *gb_child {
+            Node::Map(_, map_src) => match *map_src {
+                Node::HashJoin { left, right, .. } => {
+                    assert!(
+                        matches!(*left, Node::Filter(..)),
+                        "rewritten a.k = 'ok' should push all the way into left join branch"
+                    );
+                    assert!(matches!(*right, Node::DataSource(..)));
+                }
+                other => panic!("expected HashJoin under Map, got {other:?}"),
+            },
+            other => panic!("expected Map under GroupBy, got {other:?}"),
+        },
+        other => panic!("expected GroupBy at top, got {other:?}"),
+    }
+}
+
+#[test]
+fn push_having_below_groupby_refuses_unsound_cases() {
+    let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+
+    // 1. Ungrouped aggregate (`keys = []`) must NOT push HAVING (`having_pushdown_ungrouped_unsound`).
+    let ungrouped = Node::Filter(
+        Box::new(Formula::Constant(false)),
+        Box::new(Node::GroupBy(
+            vec![],
+            vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+            Box::new(Node::Map(vec![], aliased_source("it"))),
+        )),
+    );
+    assert!(matches!(push_having_below_groupby(ungrouped), Node::Filter(..)));
+
+    // 2. Fallible aggregate `SUM(x)` must NOT push HAVING (`having_pushdown_sum_error_unsound`).
+    let sum_gb = Node::Filter(
+        Box::new(key_pred.clone()),
+        Box::new(Node::GroupBy(
+            vec![key_path.clone()],
+            vec![NamedAggregate::new(
+                Aggregate::Sum(Named::Expression(*var("x"), None)),
+                Some("s".into()),
+            )],
+            Box::new(Node::Map(
+                vec![
+                    Named::Expression(*var("k"), Some("k".into())),
+                    Named::Expression(*var("x"), None),
+                ],
+                aliased_source("it"),
+            )),
+        )),
+    );
+    assert!(matches!(push_having_below_groupby(sum_gb), Node::Filter(..)));
+
+    // 3. Fallible HAVING predicate (`k > 1`) or fallible sibling (`k = 'a' AND c > 1`) must NOT push.
+    let fallible_having = Node::Filter(
+        Box::new(Formula::InfixOperator(
+            LogicInfixOp::And,
+            Box::new(key_pred.clone()),
+            Box::new(Formula::Predicate(Relation::MoreThan, var("c"), int_const(1))),
+        )),
+        Box::new(Node::GroupBy(
+            vec![key_path.clone()],
+            vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
+            Box::new(Node::Map(
+                vec![Named::Expression(*var("k"), Some("k".into()))],
+                aliased_source("it"),
+            )),
+        )),
+    );
+    match push_having_below_groupby(fallible_having) {
+        Node::Filter(_, child) => match *child {
+            Node::GroupBy(_, _, gb_child) => match *gb_child {
+                Node::Map(_, map_src) => assert!(matches!(*map_src, Node::DataSource(..))),
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 4. Fallible Map expression (`CAST(x AS INT)`) must NOT push below Map.
+    let fallible_map = Node::Filter(
+        Box::new(key_pred.clone()),
+        Box::new(Node::GroupBy(
+            vec![key_path.clone()],
+            vec![NamedAggregate::new(
+                Aggregate::Count(Named::Expression(*var("x_int"), None)),
+                Some("c".into()),
+            )],
+            Box::new(Node::Map(
+                vec![
+                    Named::Expression(*var("k"), Some("k".into())),
+                    Named::Expression(Expression::Cast(var("x"), CastType::Int), Some("x_int".into())),
+                ],
+                aliased_source("it"),
+            )),
+        )),
+    );
+    assert!(matches!(push_having_below_groupby(fallible_map), Node::Filter(..)));
+
+    // 5. Aggregate output shadowing group key name (`COUNT(*) AS k`) must NOT push.
+    let shadowed = Node::Filter(
+        Box::new(key_pred),
+        Box::new(Node::GroupBy(
+            vec![key_path],
+            vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("k".into()))],
+            Box::new(Node::Map(
+                vec![Named::Expression(*var("k"), Some("k".into()))],
+                aliased_source("it"),
+            )),
+        )),
+    );
+    assert!(matches!(push_having_below_groupby(shadowed), Node::Filter(..)));
+}
+
+#[test]
+fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_filter() {
+    // 1. Direct `Limit(5, Union(a, b))` pushes `Limit(5)` into both branches.
+    let direct = Node::Limit(5, Box::new(Node::Union(aliased_source("a"), aliased_source("b"))));
+    match push_limit_into_union_all(direct) {
+        Node::Limit(5, child) => match *child {
+            Node::Union(l, r) => {
+                assert!(matches!(*l, Node::Limit(5, _)));
+                assert!(matches!(*r, Node::Limit(5, _)));
+            }
+            other => panic!("expected Union, got {other:?}"),
+        },
+        other => panic!("expected Limit(5), got {other:?}"),
+    }
+
+    // 2. `Limit(5, Offset(3, Map(_, Union(Limit(2, a), Limit(10, b)))))`
+    // pushes `bound = 8` through Map, keeping `min(2, 8) = 2` on left and tightening `10 -> 8` on right.
+    let with_offset = Node::Limit(
+        5,
+        Box::new(Node::Offset(
+            3,
+            Box::new(Node::Map(
+                vec![Named::Expression(*var("x"), Some("x".into()))],
+                Box::new(Node::Union(
+                    Box::new(Node::Limit(2, aliased_source("a"))),
+                    Box::new(Node::Limit(10, aliased_source("b"))),
+                )),
+            )),
+        )),
+    );
+    match push_limit_into_union_all(with_offset) {
+        Node::Limit(5, off) => match *off {
+            Node::Offset(3, map) => match *map {
+                Node::Map(_, u) => match *u {
+                    Node::Union(l, r) => {
+                        assert!(matches!(*l, Node::Limit(2, _)));
+                        assert!(matches!(*r, Node::Limit(8, _)));
+                    }
+                    other => panic!("expected Union, got {other:?}"),
+                },
+                other => panic!("expected Map, got {other:?}"),
+            },
+            other => panic!("expected Offset(3), got {other:?}"),
+        },
+        other => panic!("expected Limit(5), got {other:?}"),
+    }
+
+    // 3. `UNION` (distinct) = `Distinct(Union(a, b))` MUST NOT push LIMIT (`union_distinct_take_pushdown_unsound`).
+    let union_distinct = Node::Limit(
+        2,
+        Box::new(Node::Distinct(Box::new(Node::Union(
+            aliased_source("a"),
+            aliased_source("b"),
+        )))),
+    );
+    match push_limit_into_union_all(union_distinct) {
+        Node::Limit(2, d) => match *d {
+            Node::Distinct(u) => match *u {
+                Node::Union(l, r) => {
+                    assert!(matches!(*l, Node::DataSource(..)));
+                    assert!(matches!(*r, Node::DataSource(..)));
+                }
+                other => panic!("expected Union, got {other:?}"),
+            },
+            other => panic!("expected Distinct, got {other:?}"),
+        },
+        other => panic!("expected Limit(2), got {other:?}"),
+    }
+
+    // 4. `Filter` above `Union` MUST NOT push LIMIT past Filter.
+    let filtered = Node::Limit(
+        3,
+        Box::new(Node::Filter(
+            Box::new(Formula::Predicate(Relation::Equal, var("x"), int_const(1))),
+            Box::new(Node::Union(aliased_source("a"), aliased_source("b"))),
+        )),
+    );
+    match push_limit_into_union_all(filtered) {
+        Node::Limit(3, f) => match *f {
+            Node::Filter(_, u) => match *u {
+                Node::Union(l, r) => {
+                    assert!(matches!(*l, Node::DataSource(..)));
+                    assert!(matches!(*r, Node::DataSource(..)));
+                }
+                other => panic!("expected Union, got {other:?}"),
+            },
+            other => panic!("expected Filter, got {other:?}"),
+        },
+        other => panic!("expected Limit(3), got {other:?}"),
+    }
+
+    // 5. `LIMIT 0` stays untouched without wrapping branches.
+    let zero = Node::Limit(0, Box::new(Node::Union(aliased_source("a"), aliased_source("b"))));
+    match push_limit_into_union_all(zero) {
+        Node::Limit(0, u) => match *u {
+            Node::Union(l, r) => {
+                assert!(matches!(*l, Node::DataSource(..)));
+                assert!(matches!(*r, Node::DataSource(..)));
+            }
+            other => panic!("expected Union, got {other:?}"),
+        },
+        other => panic!("expected Limit(0), got {other:?}"),
+    }
+}

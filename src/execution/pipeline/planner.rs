@@ -16,7 +16,7 @@ use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::parallel;
-use crate::execution::pipeline::aggregate_sink::DistinctCountSpec;
+use crate::execution::pipeline::aggregate_sink::{AggregateSpec, DistinctCountSpec};
 use crate::execution::pipeline::chunked::{
     ChunkFormat, ChunkInput, ChunkedStreamSource, MIN_CHUNKED_STREAM_BUDGET, csv_parallel_threshold,
 };
@@ -25,8 +25,8 @@ use crate::execution::pipeline::sinks::{MorselAggregateStream, MorselStreamingSt
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{
-    Aggregate, BatchOptions, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType, Named,
-    NamedAggregate, Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
+    Aggregate, BatchOptions, BatchPlanCtx, CreateStreamError, CreateStreamResult, Expression, Formula, LogicalJoinType,
+    Named, NamedAggregate, Node, Ordering, PARALLEL_TOP_N_MAX_LIMIT,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -96,15 +96,11 @@ struct FixedScanPlan {
 }
 
 /// Build fixed-format scan fields and optional pushed filter for `FileFixed` or `ChunkFormat::Fixed`.
-#[allow(clippy::too_many_arguments)]
 fn build_fixed_scan_plan(
     format: &str,
     single_alias: Option<&(String, bool)>,
     stages_top_down: &[RawStage<'_>],
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    scoped_projections: Option<&ScopedProjections>,
+    ctx: BatchPlanCtx<'_>,
 ) -> Option<FixedScanPlan> {
     let schema = LogSchema::from_format(format);
     let mut pushed_fixed_filter: Option<&Formula> = None;
@@ -119,8 +115,8 @@ fn build_fixed_scan_plan(
         .map(|formula| crate::execution::field_analysis::extract_fields_from_formula(formula, &schema))
         .unwrap_or_default();
     let mut projected_fields = match single_alias {
-        Some((alias, _)) => scoped_projections?.fixed_fields_for(alias, &schema),
-        None => required_fields.to_vec(),
+        Some((alias, _)) => ctx.options.scoped_projections?.fixed_fields_for(alias, &schema),
+        None => ctx.required_fields.to_vec(),
     };
     for &fi in &filter_fields {
         if !projected_fields.contains(&fi) {
@@ -132,7 +128,8 @@ fn build_fixed_scan_plan(
     if projected_fields.is_empty() && single_alias.is_none() {
         projected_fields = (0..schema.field_count()).collect();
     }
-    let pushed_predicate = pushed_fixed_filter.map(|formula| (formula.clone(), variables.clone(), registry.clone()));
+    let pushed_predicate =
+        pushed_fixed_filter.map(|formula| (formula.clone(), ctx.variables.clone(), ctx.registry.clone()));
     Some(FixedScanPlan {
         schema,
         projected_fields,
@@ -146,18 +143,15 @@ fn build_fixed_scan_plan(
 /// worker op) and the number of leading stages the scan takes over: a fixed-format scan
 /// without an alias evaluates the filter directly above it. `None` when the table is not a
 /// parallel input; `Some(Err(_))` when its scan cannot be set up (a regex format's).
-#[allow(clippy::too_many_arguments)]
 fn table_source(
     datasource: &DataSource,
     bindings: &[crate::common::types::Binding],
     stages_top_down: &[RawStage<'_>],
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
     fixed_scan: FixedScanMode,
     allow_multi_files: bool,
 ) -> Option<CreateStreamResult<TableLeaf>> {
+    let BatchPlanCtx { variables, options, .. } = ctx;
     let BatchOptions {
         json_fields,
         scoped_projections,
@@ -219,15 +213,7 @@ fn table_source(
                 if crate::execution::datasource::is_dynamic_format(format) {
                     return None;
                 }
-                let plan = build_fixed_scan_plan(
-                    format,
-                    single_alias.as_ref(),
-                    stages_top_down,
-                    variables,
-                    registry,
-                    required_fields,
-                    scoped_projections,
-                )?;
+                let plan = build_fixed_scan_plan(format, single_alias.as_ref(), stages_top_down, ctx)?;
                 (
                     ChunkFormat::Fixed {
                         schema: plan.schema,
@@ -287,15 +273,7 @@ fn table_source(
                     if crate::execution::datasource::is_dynamic_format(format) {
                         return None;
                     }
-                    let plan = build_fixed_scan_plan(
-                        format,
-                        single_alias.as_ref(),
-                        stages_top_down,
-                        variables,
-                        registry,
-                        required_fields,
-                        scoped_projections,
-                    )?;
+                    let plan = build_fixed_scan_plan(format, single_alias.as_ref(), stages_top_down, ctx)?;
                     ops_start_idx = plan.ops_start_idx;
                     PipelineSource::FileFixed {
                         input,
@@ -464,17 +442,19 @@ fn table_source(
 /// Validates leaf parallelizability BEFORE building any join right-hand hash tables so
 /// small/sequential plans never execute build sides twice.
 ///
-/// `options` are those of `node`'s parent (see `BatchOptions::below`).
-#[allow(clippy::too_many_arguments)]
+/// `ctx.options` are those of `node`'s parent (see `BatchOptions::below`).
 fn extract_pipeline(
     node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
     allow_multi_files: bool,
     allow_star: bool,
 ) -> Option<CreateStreamResult<(PipelineSource, Vec<WorkerOp>)>> {
+    let BatchPlanCtx {
+        variables,
+        registry,
+        options,
+        ..
+    } = ctx;
     let BatchOptions {
         threads,
         json_fields,
@@ -571,11 +551,13 @@ fn extract_pipeline(
         } => {
             let join_options = BatchOptions { fixed_scan, ..options };
             match crate::execution::join_build::bucket_join_source(
-                left,
-                right,
-                equi_keys,
-                residual.as_deref(),
-                *join_type,
+                crate::execution::join_build::BucketJoinSpec {
+                    left,
+                    right,
+                    equi_keys,
+                    residual: residual.as_deref(),
+                    join_type: *join_type,
+                },
                 variables,
                 registry,
                 join_options,
@@ -587,13 +569,10 @@ fn extract_pipeline(
                 Err(None) => {
                     return extract_pipeline(
                         node,
-                        variables,
-                        registry,
-                        required_fields,
-                        BatchOptions {
+                        ctx.with_options(BatchOptions {
                             join_build: JoinBuild::RightOnly,
                             ..options
-                        },
+                        }),
                         allow_multi_files,
                         allow_star,
                     );
@@ -604,10 +583,7 @@ fn extract_pipeline(
             datasource,
             bindings,
             &stages_top_down,
-            variables,
-            registry,
-            required_fields,
-            options,
+            ctx,
             fixed_scan,
             allow_multi_files,
         )? {
@@ -766,19 +742,16 @@ fn has_computed_projection(node: &Node, scoped: Option<&ScopedProjections>) -> b
 /// `Filter`, or `Map` subtrees, pushing probing, filtering, and projection into workers.
 pub(crate) fn try_build_parallel_streaming(
     node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
     row_limit: Option<usize>,
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
     // Preserve sequential prefix-LIMIT evaluation semantics above computed expressions. The
     // plan says so before anything is built: a join that is the pipeline's source has read
     // both of its inputs by the time the operators exist.
-    if row_limit.is_some() && has_computed_projection(node, options.scoped_projections) {
+    if row_limit.is_some() && has_computed_projection(node, ctx.options.scoped_projections) {
         return None;
     }
-    let (source, ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, true)? {
+    let (source, ops) = match extract_pipeline(node, ctx, false, true)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -788,10 +761,10 @@ pub(crate) fn try_build_parallel_streaming(
     let stream = MorselStreamingStream::new(
         source,
         ops,
-        options.threads,
+        ctx.options.threads,
         MorselSplit::DynamicStreaming,
         row_limit,
-        options.memory.clone(),
+        ctx.options.memory.clone(),
     );
     Some(Ok(Box::new(stream) as Box<dyn BatchStream>))
 }
@@ -800,19 +773,15 @@ pub(crate) fn try_build_parallel_streaming(
 /// pipeline with [`WorkerOp::JoinKeyTag`] on top, its batches in input order. `None` when
 /// `node` is not such a pipeline (the caller then tags a sequential stream).
 ///
-/// `options` are those of `node`'s parent, the join.
-#[allow(clippy::too_many_arguments)]
+/// `ctx.options` are those of `node`'s parent, the join.
 pub(crate) fn try_build_parallel_tagged(
     node: &Node,
     table: Arc<HashJoinTable>,
     key_fields: Vec<PathExpr>,
     report_first_active: bool,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-    let (source, mut ops) = match extract_pipeline(node, variables, registry, required_fields, options, false, false)? {
+    let (source, mut ops) = match extract_pipeline(node, ctx, false, false)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -824,52 +793,35 @@ pub(crate) fn try_build_parallel_tagged(
     let stream = MorselStreamingStream::new(
         source,
         ops,
-        options.threads,
+        ctx.options.threads,
         MorselSplit::DynamicStreaming,
         None,
-        options.memory.clone(),
+        ctx.options.memory.clone(),
     );
     Some(Ok(Box::new(stream) as Box<dyn BatchStream>))
 }
 
 /// Build worker-local partial aggregation (and optional parallel top-N pruning) directly
 /// above a parallel pipeline source and its join/filter/projection operators.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_build_parallel_aggregation(
     keys: &[PathExpr],
     aggregates: &[NamedAggregate],
     source_node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
     top_n_prune: Option<TopNPruneSpec>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-    let stream = parallel_aggregation_stream(
-        keys,
-        aggregates,
-        source_node,
-        variables,
-        registry,
-        required_fields,
-        options,
-        top_n_prune,
-    )?;
+    let stream = parallel_aggregation_stream(keys, aggregates, source_node, ctx, top_n_prune)?;
     Some(stream.map(|stream| Box::new(stream) as Box<dyn BatchStream>))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parallel_aggregation_stream(
     keys: &[PathExpr],
     aggregates: &[NamedAggregate],
     source_node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
     top_n_prune: Option<TopNPruneSpec>,
 ) -> Option<CreateStreamResult<MorselAggregateStream>> {
-    if options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
+    if ctx.options.threads <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
         return None;
     }
     // Over a join built on its left input the aggregate is that of the join's rows in order,
@@ -877,29 +829,30 @@ fn parallel_aggregation_stream(
     // on the consumer from the rows the workers emit in order; the other aggregates merge
     // exactly unless a SUM meets a float, which the sink checks (`MorselAggregateStream`).
     if !PartialAggregateState::merges_exactly_without_float_sums(aggregates)
-        && leaf_is_left_built_join(source_node, options)
+        && leaf_is_left_built_join(source_node, ctx.options)
     {
         return None;
     }
     // Grouping by a time bucket of a fixed-format timestamp has its own operator, which reads
     // the lenient scan and never evaluates the bucket's `Map`; it keeps that plan.
-    if Node::is_time_bucket_groupby(keys, source_node, variables) {
+    if Node::is_time_bucket_groupby(keys, source_node, ctx.variables) {
         return None;
     }
-    let (source, ops) = match extract_pipeline(source_node, variables, registry, required_fields, options, true, false)?
-    {
+    let (source, ops) = match extract_pipeline(source_node, ctx, true, false)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
     Some(Ok(MorselAggregateStream::new(
         source,
         ops,
-        keys.to_vec(),
-        aggregates.to_vec(),
-        variables.clone(),
-        registry.clone(),
-        options.memory.clone(),
-        options.threads,
+        AggregateSpec {
+            keys: keys.to_vec(),
+            aggregates: aggregates.to_vec(),
+            variables: ctx.variables.clone(),
+            registry: ctx.registry.clone(),
+        },
+        ctx.options.memory.clone(),
+        ctx.options.threads,
         top_n_prune,
     )))
 }
@@ -909,15 +862,11 @@ fn parallel_aggregation_stream(
 /// its distinct `(keys, x)` pairs where it merges its states (`finish_distinct_counts`), so
 /// the pairs are never emitted and grouped again on one thread. `None` for any other plan, or
 /// when the inner grouping does not run in parallel.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_build_parallel_distinct_counts(
     keys: &[PathExpr],
     aggregates: &[NamedAggregate],
     source_node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
     let Node::GroupBy(pair_keys, inner_aggregates, inner_source) = source_node else {
         return None;
@@ -929,16 +878,7 @@ pub(crate) fn try_build_parallel_distinct_counts(
     if !inner_aggregates.is_empty() || outer != keys || aggregates.is_empty() || !aggregates.iter().all(counts_x) {
         return None;
     }
-    let stream = match parallel_aggregation_stream(
-        pair_keys,
-        inner_aggregates,
-        inner_source,
-        variables,
-        registry,
-        required_fields,
-        options,
-        None,
-    )? {
+    let stream = match parallel_aggregation_stream(pair_keys, inner_aggregates, inner_source, ctx, None)? {
         Ok(stream) => stream,
         Err(error) => return Some(Err(error)),
     };
@@ -953,16 +893,12 @@ pub(crate) fn try_build_parallel_distinct_counts(
 /// empty aggregates (`dedup_chunks` in `lean/Logq/Distinct.lean`).
 pub(crate) fn try_build_parallel_distinct(
     source_node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-    if options.threads <= 1 {
+    if ctx.options.threads <= 1 {
         return None;
     }
-    let (source, ops) = match extract_pipeline(source_node, variables, registry, required_fields, options, true, false)?
-    {
+    let (source, ops) = match extract_pipeline(source_node, ctx, true, false)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -979,12 +915,14 @@ pub(crate) fn try_build_parallel_distinct(
     let stream: Box<dyn BatchStream> = Box::new(MorselAggregateStream::new(
         source,
         ops,
-        keys,
-        Vec::new(),
-        variables.clone(),
-        registry.clone(),
-        options.memory.clone(),
-        options.threads,
+        AggregateSpec {
+            keys,
+            aggregates: Vec::new(),
+            variables: ctx.variables.clone(),
+            registry: ctx.registry.clone(),
+        },
+        ctx.options.memory.clone(),
+        ctx.options.threads,
         None,
     ));
     Some(Ok(stream))
@@ -992,32 +930,25 @@ pub(crate) fn try_build_parallel_distinct(
 
 /// Build parallel `ORDER BY ... LIMIT k`: either parallel top-N pruning over grouped output
 /// or worker-local bounded heaps over contiguous ranges merged by a final consumer heap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_build_parallel_top_n(
     sort_columns: &[PathExpr],
     orderings: &[Ordering],
     row_limit: Option<usize>,
     source_node: &Node,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    required_fields: &[usize],
-    options: BatchOptions<'_>,
+    ctx: BatchPlanCtx<'_>,
 ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
     let limit = row_limit?;
-    if options.threads <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
+    if ctx.options.threads <= 1 || limit == 0 || limit > PARALLEL_TOP_N_MAX_LIMIT {
         return None;
     }
     let candidates = match source_node {
         Node::GroupBy(keys, aggregates, group_source) if !keys.is_empty() => {
-            let materialized = Node::materialized_aggregate_inputs(aggregates, group_source, variables);
+            let materialized = Node::materialized_aggregate_inputs(aggregates, group_source, ctx.variables);
             try_build_parallel_aggregation(
                 keys,
                 &materialized,
                 group_source,
-                variables,
-                registry,
-                required_fields,
-                options.below(source_node, variables),
+                ctx.with_options(ctx.options.below(source_node, ctx.variables)),
                 Some(TopNPruneSpec {
                     sort_columns: sort_columns.to_vec(),
                     orderings: orderings.to_vec(),
@@ -1026,11 +957,10 @@ pub(crate) fn try_build_parallel_top_n(
             )
         }
         source => {
-            let (pipeline_source, mut ops) =
-                match extract_pipeline(source, variables, registry, required_fields, options, true, false)? {
-                    Ok(pair) => pair,
-                    Err(err) => return Some(Err(err)),
-                };
+            let (pipeline_source, mut ops) = match extract_pipeline(source, ctx, true, false)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
+            };
             // Single-name keys: one heap per worker across all of its morsels, merged by
             // `(keys, position)` into the final rows (`MorselTopNStream`).
             if MorselTopNStream::supports_keys(sort_columns) {
@@ -1040,8 +970,8 @@ pub(crate) fn try_build_parallel_top_n(
                     sort_columns,
                     orderings,
                     limit,
-                    options.threads,
-                    options.memory.clone(),
+                    ctx.options.threads,
+                    ctx.options.memory.clone(),
                 );
                 return Some(Ok(Box::new(stream) as Box<dyn BatchStream>));
             }
@@ -1049,15 +979,15 @@ pub(crate) fn try_build_parallel_top_n(
                 sort_columns: sort_columns.to_vec(),
                 orderings: orderings.to_vec(),
                 limit,
-                memory: options.memory.clone(),
+                memory: ctx.options.memory.clone(),
             });
             let stream = MorselStreamingStream::new(
                 pipeline_source,
                 ops,
-                options.threads,
+                ctx.options.threads,
                 MorselSplit::WorkerRanges,
                 None,
-                options.memory.clone(),
+                ctx.options.memory.clone(),
             );
             Some(Ok(Box::new(stream) as Box<dyn BatchStream>))
         }
@@ -1067,6 +997,6 @@ pub(crate) fn try_build_parallel_top_n(
         Err(error) => return Some(Err(error)),
     };
     let consumer = BatchOrderByOperator::new_top_n(candidates, sort_columns.to_vec(), orderings.to_vec(), limit)
-        .with_memory_tracker(options.memory.clone());
+        .with_memory_tracker(ctx.options.memory.clone());
     Some(Ok(Box::new(consumer) as Box<dyn BatchStream>))
 }

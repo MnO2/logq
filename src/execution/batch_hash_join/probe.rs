@@ -60,18 +60,27 @@ pub(crate) struct BatchHashJoinOperator {
     last_failed_left_seq: Option<u64>,
 }
 
+/// Shared probe specification for [`BatchHashJoinOperator`], [`BucketJoinSource`], and
+/// [`GraceHashJoinOperator`].
+pub(crate) struct JoinProbeSpec<'a> {
+    pub(crate) left_key_fields: Vec<PathExpr>,
+    pub(crate) residual: Option<Formula>,
+    pub(crate) join_type: LogicalJoinType,
+    pub(crate) projections: Option<&'a ScopedProjections>,
+    pub(crate) variables: Variables,
+    pub(crate) registry: Arc<FunctionRegistry>,
+}
+
 impl BatchHashJoinOperator {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        left: Box<dyn BatchStream>,
-        table: Arc<HashJoinTable>,
-        left_key_fields: Vec<PathExpr>,
-        residual: Option<Formula>,
-        join_type: LogicalJoinType,
-        projections: Option<&ScopedProjections>,
-        variables: Variables,
-        registry: Arc<FunctionRegistry>,
-    ) -> Self {
+    pub(crate) fn new(left: Box<dyn BatchStream>, table: Arc<HashJoinTable>, spec: JoinProbeSpec<'_>) -> Self {
+        let JoinProbeSpec {
+            left_key_fields,
+            residual,
+            join_type,
+            projections,
+            variables,
+            registry,
+        } = spec;
         let left_schema = left.schema().clone();
         let left_scopes = left.scopes().to_vec();
         let resolved_left_keys = left_key_fields

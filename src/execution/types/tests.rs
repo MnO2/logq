@@ -61,22 +61,26 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
     let registry = test_registry();
     let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
     let memory = crate::execution::memory::MemoryTracker::default();
+    let empty_vars = Variables::new();
+    let plan_ctx = |options| BatchPlanCtx {
+        variables: &empty_vars,
+        registry: &registry,
+        required_fields: &[],
+        options,
+    };
     assert!(
         Node::try_build_parallel_aggregation(
             &keys,
             &aggregates,
             &input,
-            &Variables::new(),
-            &registry,
-            &[],
-            BatchOptions {
+            plan_ctx(BatchOptions {
                 threads: 4,
                 json_fields: Some(&fields),
                 scoped_projections: None,
                 memory: &memory,
                 fixed_scan: Default::default(),
                 join_build: Default::default(),
-            }
+            }),
         )
         .is_some(),
         "single gzip full aggregation should use the complete worker pipeline"
@@ -88,17 +92,14 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                 &keys,
                 &aggregates,
                 &input,
-                &Variables::new(),
-                &registry,
-                &[],
-                BatchOptions {
+                plan_ctx(BatchOptions {
                     threads,
                     json_fields: Some(&fields),
                     scoped_projections: None,
                     memory,
                     fixed_scan: Default::default(),
                     join_build: Default::default(),
-                }
+                }),
             )
             .is_none(),
             "one-thread and budgeted gzip queries keep their existing path"
@@ -147,21 +148,26 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
         Some("n".into()),
     )];
     let registry = test_registry();
+    let empty_vars = Variables::new();
+    let empty_json = JsonProjection::default();
+    let default_mem = crate::execution::memory::MemoryTracker::default();
     assert!(
         Node::try_build_parallel_aggregation(
             &[],
             &aggregates,
             &input,
-            &Variables::new(),
-            &registry,
-            &[],
-            BatchOptions {
-                threads: 4,
-                json_fields: Some(&JsonProjection::default()),
-                scoped_projections: None,
-                memory: &crate::execution::memory::MemoryTracker::default(),
-                fixed_scan: Default::default(),
-                join_build: Default::default(),
+            BatchPlanCtx {
+                variables: &empty_vars,
+                registry: &registry,
+                required_fields: &[],
+                options: BatchOptions {
+                    threads: 4,
+                    json_fields: Some(&empty_json),
+                    scoped_projections: None,
+                    memory: &default_mem,
+                    fixed_scan: Default::default(),
+                    join_build: Default::default(),
+                },
             },
         )
         .is_none(),
@@ -512,9 +518,16 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
         fixed_scan: Default::default(),
         join_build: Default::default(),
     };
+    let empty_vars = Variables::new();
+    let plan_ctx = |threads| BatchPlanCtx {
+        variables: &empty_vars,
+        registry: &registry,
+        required_fields: &[],
+        options: options(threads),
+    };
     let eligible = Node::Map(named.clone(), source.clone());
-    assert!(Node::try_build_parallel_distinct(&eligible, &Variables::new(), &registry, &[], options(4)).is_some());
-    assert!(Node::try_build_parallel_distinct(&eligible, &Variables::new(), &registry, &[], options(1)).is_none());
+    assert!(Node::try_build_parallel_distinct(&eligible, plan_ctx(4)).is_some());
+    assert!(Node::try_build_parallel_distinct(&eligible, plan_ctx(1)).is_none());
     // `*` and subqueries are not worker-local projections; an empty projection has no key.
     for named in [
         vec![Named::Star],
@@ -531,7 +544,7 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
         vec![],
     ] {
         let input = Node::Map(named, source.clone());
-        assert!(Node::try_build_parallel_distinct(&input, &Variables::new(), &registry, &[], options(4)).is_none());
+        assert!(Node::try_build_parallel_distinct(&input, plan_ctx(4)).is_none());
     }
 }
 
@@ -552,16 +565,19 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
     let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
     let keys = vec![path("g"), path("x")];
     let orderings = vec![Ordering::Asc, Ordering::Desc];
+    let empty_vars = Variables::new();
     let top_n = |row_limit, options| {
         Node::try_build_parallel_top_n(
             &keys,
             &orderings,
             row_limit,
             &input,
-            &Variables::new(),
-            &registry,
-            &[],
-            options,
+            BatchPlanCtx {
+                variables: &empty_vars,
+                registry: &registry,
+                required_fields: &[],
+                options,
+            },
         )
     };
     assert!(top_n(Some(6), options(4)).is_some());
@@ -593,10 +609,12 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
             &group_orderings,
             row_limit,
             &group,
-            &Variables::new(),
-            &registry,
-            &[],
-            options,
+            BatchPlanCtx {
+                variables: &empty_vars,
+                registry: &registry,
+                required_fields: &[],
+                options,
+            },
         )
     };
     assert!(group_top_n(Some(3), options(4)).is_some());

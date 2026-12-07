@@ -1364,48 +1364,42 @@ pub(crate) fn parse_query(
     parse_query_with_ctes(query, data_sources, registry, &empty_ctes, &empty_aliases)
 }
 
-fn parse_query_with_ctes(
-    mut query: ast::SelectStatement,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+struct SelectPlanState {
+    named_aggregates: Vec<types::NamedAggregate>,
+    named_list: Vec<types::Named>,
+    non_aggregates: Vec<types::Named>,
+    resolved_group_by: Vec<(String, types::Expression)>,
+}
+
+fn primary_file_format(
+    from_clause: &FromClause,
+    data_sources: &common::DataSourceRegistry,
     ctes: &HashMap<String, types::Node>,
-    outer_aliases: &HashSet<String>,
-) -> ParseResult<types::Node> {
-    let having_rewrite = super::having::rewrite(&mut query)?;
-    let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
-    let from_clause = &query.from_clause;
-
-    check_env(&data_sources, ctes, from_clause)?;
-
-    let uses_cte_source = from_clause.collect_table_references().iter().any(|table_ref| {
-        matches!(
-            table_ref.path_expr.path_segments.first(),
-            Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
-        )
-    });
-
-    // Extract file_format from the primary (leftmost) table
-    let primary_table_name = {
-        fn leftmost_name(fc: &FromClause) -> ParseResult<String> {
-            match fc {
-                FromClause::Tables(refs) => extract_base_name(&refs[0]),
-                FromClause::Join { left, .. } => leftmost_name(left),
-            }
+) -> ParseResult<String> {
+    fn leftmost_name(fc: &FromClause) -> ParseResult<String> {
+        match fc {
+            FromClause::Tables(refs) => extract_base_name(&refs[0]),
+            FromClause::Join { left, .. } => leftmost_name(left),
         }
-        leftmost_name(from_clause)?
-    };
-    let file_format = if ctes.contains_key(&primary_table_name) {
-        "jsonl".to_string()
+    }
+    let primary_table_name = leftmost_name(from_clause)?;
+    if ctes.contains_key(&primary_table_name) {
+        Ok("jsonl".to_string())
     } else {
         let primary_ds = data_sources.get(&primary_table_name).unwrap();
-        match primary_ds {
-            common::DataSource::File(_, fmt, _) => fmt.clone(),
-            common::DataSource::Files(_, fmt, _) => fmt.clone(),
-            common::DataSource::Stdin(fmt, _) => fmt.clone(),
-        }
-    };
+        Ok(match primary_ds {
+            common::DataSource::File(_, fmt, _)
+            | common::DataSource::Files(_, fmt, _)
+            | common::DataSource::Stdin(fmt, _) => fmt.clone(),
+        })
+    }
+}
 
-    let mut query_aliases: std::collections::HashSet<_> = having_rewrite.referenced.into_iter().collect();
+fn collect_query_aliases(
+    query: &ast::SelectStatement,
+    having_referenced: impl IntoIterator<Item = String>,
+) -> std::collections::HashSet<String> {
+    let mut query_aliases: std::collections::HashSet<_> = having_referenced.into_iter().collect();
     if let ast::SelectClause::SelectExpressions(expressions) = &query.select_clause {
         for expression in expressions {
             if let ast::SelectExpression::Expression(_, Some(alias)) = expression {
@@ -1423,373 +1417,311 @@ fn parse_query_with_ctes(
             query_aliases.insert(alias.clone());
         }
     }
+    query_aliases
+}
 
-    let local_aliases: HashSet<String> = from_clause
-        .collect_table_references()
-        .into_iter()
-        .map(get_alias_for_ref)
-        .collect();
-    let forbidden_outer_aliases: HashSet<String> = outer_aliases
-        .iter()
-        .filter(|alias| !local_aliases.contains(*alias))
-        .cloned()
-        .collect();
-    let enclosing_aliases: HashSet<String> = outer_aliases.union(&local_aliases).cloned().collect();
+fn resolve_group_by_keys(
+    plan_ctx: &PlanCtx<'_>,
+    select_clause: &ast::SelectClause,
+    group_by: &ast::GroupByExpression,
+    state: &mut SelectPlanState,
+) -> ParseResult<()> {
+    // Collect aliased non-aggregate SELECT expressions so `GROUP BY <select_alias>`
+    // evaluates the aliased expression rather than looking up a nonexistent raw column,
+    // and `SELECT <expr> AS a ... GROUP BY <expr>` keeps the SELECT alias as output name.
+    let mut select_alias_to_expr: HashMap<String, types::Expression> = HashMap::new();
+    let mut select_expr_to_alias: Vec<(types::Expression, String)> = Vec::new();
+    if let ast::SelectClause::SelectExpressions(select_exprs) = select_clause {
+        for select_expr in select_exprs {
+            let is_agg = match parse_aggregate_ctx(plan_ctx, select_expr) {
+                Ok(_) => true,
+                Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => false,
+                Err(error) => return Err(error),
+            };
+            if !is_agg {
+                if let types::Named::Expression(expr, Some(alias)) = *parse_expression_ctx(plan_ctx, select_expr)? {
+                    select_alias_to_expr
+                        .entry(alias.clone())
+                        .or_insert_with(|| expr.clone());
+                    select_expr_to_alias.push((expr, alias));
+                }
+            }
+        }
+    }
 
-    let parsing_context = common::ParsingContext {
-        data_sources: data_sources.clone(),
-        registry: registry.clone(),
-        query_aliases,
+    for (position, r) in group_by.exprs.iter().enumerate() {
+        let mut expr = *parse_value_expression_ctx(plan_ctx, &r.column_expr)?;
+        let mut substituted_alias: Option<String> = None;
+        if r.as_clause.is_none() {
+            if let types::Expression::Variable(path_expr) = &expr {
+                if let [PathSegment::AttrName(name)] = path_expr.path_segments.as_slice() {
+                    if let Some(aliased_expr) = select_alias_to_expr.get(name) {
+                        substituted_alias = Some(name.clone());
+                        expr = aliased_expr.clone();
+                    }
+                }
+            }
+        }
+
+        let key_name = if let Some(alias) = substituted_alias {
+            alias
+        } else if let Some(alias) = &r.as_clause {
+            alias.clone()
+        } else if let Some((_, select_alias)) = select_expr_to_alias.iter().find(|(se, _)| se == &expr) {
+            select_alias.clone()
+        } else {
+            match &expr {
+                types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
+                    PathSegment::AttrName(s) => s.clone(),
+                    PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
+                        format!("_{}", position + 1)
+                    }
+                },
+                _ => format!("_{}", position + 1),
+            }
+        };
+
+        let named = types::Named::Expression(expr.clone(), Some(key_name.clone()));
+        state.resolved_group_by.push((key_name, expr));
+        state.non_aggregates.push(named.clone());
+        state.named_list.push(named);
+    }
+    Ok(())
+}
+
+/// Apply `WHERE` before `SELECT` projection (SQL order: `FROM -> WHERE -> SELECT`), rewriting
+/// a 2-table `CrossJoin` with equi-predicates in `WHERE` directly into a `HashJoin`.
+fn apply_where_clause(
+    plan_ctx: &PlanCtx<'_>,
+    mut root: types::Node,
+    from_clause: &FromClause,
+    where_expr_opt: Option<ast::WhereExpression>,
+) -> ParseResult<types::Node> {
+    let Some(where_expr) = where_expr_opt else {
+        return Ok(root);
     };
-    let plan_ctx = PlanCtx {
-        parsing: &parsing_context,
-        ctes,
-        uses_cte_source,
-        forbidden_outer_aliases: &forbidden_outer_aliases,
-        enclosing_aliases: &enclosing_aliases,
-    };
+    if let types::Node::CrossJoin(_, _) = &root {
+        let table_refs = from_clause.collect_table_references();
+        if table_refs.len() == 2 {
+            let mut left_alias: HashSet<String> = HashSet::new();
+            left_alias.insert(get_alias_for_ref(table_refs[0]));
+            let right_alias = get_alias_for_ref(table_refs[1]);
 
-    let mut root = build_from_node(&plan_ctx, from_clause, false)?;
-    let mut named_aggregates = Vec::new();
-    let mut named_list: Vec<types::Named> = Vec::new();
-    let mut non_aggregates: Vec<types::Named> = Vec::new();
-    let mut resolved_group_by: Vec<(String, types::Expression)> = Vec::new();
+            let (equi_keys, residual) = extract_equi_predicates_from_ast(&where_expr.expr, &left_alias, &right_alias);
+            if !equi_keys.is_empty() {
+                let residual_formula = residual.map(|r| parse_logic_ctx(plan_ctx, &r)).transpose()?;
+                if let types::Node::CrossJoin(cross_left, cross_right) = root {
+                    return Ok(types::Node::HashJoin {
+                        left: cross_left,
+                        right: cross_right,
+                        equi_keys,
+                        residual: residual_formula,
+                        join_type: types::LogicalJoinType::Inner,
+                    });
+                }
+            }
+        }
+    }
+    let filter_formula = parse_logic_ctx(plan_ctx, &where_expr.expr)?;
+    root = types::Node::Filter(filter_formula, Box::new(root));
+    Ok(root)
+}
 
-    if let Some(group_by) = &query.group_by_exprs_opt {
-        // Collect aliased non-aggregate SELECT expressions so `GROUP BY <select_alias>`
-        // evaluates the aliased expression rather than looking up a nonexistent raw column,
-        // and `SELECT <expr> AS a ... GROUP BY <expr>` keeps the SELECT alias as output name.
-        let mut select_alias_to_expr: HashMap<String, types::Expression> = HashMap::new();
-        let mut select_expr_to_alias: Vec<(types::Expression, String)> = Vec::new();
-        if let ast::SelectClause::SelectExpressions(select_exprs) = &query.select_clause {
-            for select_expr in select_exprs {
-                let is_agg = match parse_aggregate_ctx(&plan_ctx, select_expr) {
-                    Ok(_) => true,
-                    Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => false,
+fn bind_aggregate_projection(
+    mut named_aggregate: types::NamedAggregate,
+    offset: usize,
+    aggregate_inputs: &mut super::aggregate_input::InputSlots,
+    state: &mut SelectPlanState,
+) -> ParseResult<()> {
+    if let Some(projection) = aggregate_inputs.bind_projection(&mut named_aggregate.aggregate, &state.named_list) {
+        state.named_list.push(projection);
+        state.named_aggregates.push(named_aggregate);
+        return Ok(());
+    }
+    match &named_aggregate.aggregate {
+        types::Aggregate::GroupAs(_) => unreachable!(),
+        types::Aggregate::Count(named) => {
+            state.named_aggregates.push(named_aggregate.clone());
+            // COUNT(*) depends on row cardinality, not on every input column as SELECT * does.
+            if !matches!(named, types::Named::Star) {
+                state.named_list.push(named.clone());
+            }
+        }
+        types::Aggregate::Avg(named)
+        | types::Aggregate::First(named)
+        | types::Aggregate::Last(named)
+        | types::Aggregate::Max(named)
+        | types::Aggregate::Min(named)
+        | types::Aggregate::ApproxCountDistinct(named)
+        | types::Aggregate::CountDistinct(named)
+        | types::Aggregate::SumDistinct(named)
+        | types::Aggregate::AvgDistinct(named) => {
+            if let types::Named::Star = named {
+                let label = match &named_aggregate.aggregate {
+                    types::Aggregate::Avg(_) => "avg",
+                    types::Aggregate::First(_) => "first",
+                    types::Aggregate::Last(_) => "last",
+                    types::Aggregate::Max(_) => "max",
+                    types::Aggregate::Min(_) => "min",
+                    types::Aggregate::ApproxCountDistinct(_) => "approx_count_distinct",
+                    _ => "distinct aggregate",
+                };
+                return Err(ParseError::InvalidArguments(label.to_string()));
+            }
+            state.named_aggregates.push(named_aggregate.clone());
+            state.named_list.push(named.clone());
+        }
+        types::Aggregate::Sum(named) => {
+            let nnn = named.clone();
+            match &named {
+                types::Named::Star => {
+                    return Err(ParseError::InvalidArguments("sum".to_string()));
+                }
+                types::Named::Expression(expr, opt_name) => match expr {
+                    types::Expression::Variable(path_expr) => {
+                        let l = path_expr.path_segments.last().unwrap();
+                        let p = match l {
+                            PathSegment::AttrName(_) => PathExpr::new(vec![l.clone()]),
+                            PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
+                                PathExpr::new(vec![PathSegment::AttrName(format!("_{offset}"))])
+                            }
+                        };
+                        let n = types::Named::Expression(types::Expression::Variable(p), opt_name.clone());
+                        named_aggregate.aggregate = types::Aggregate::Sum(n);
+                        state.named_aggregates.push(named_aggregate);
+                        state.named_list.push(nnn);
+                    }
+                    _ => {
+                        state.named_aggregates.push(named_aggregate.clone());
+                        state.named_list.push(named.clone());
+                    }
+                },
+            }
+        }
+        types::Aggregate::PercentileDisc(_, column_name, _) | types::Aggregate::ApproxPercentile(_, column_name, _) => {
+            state.named_aggregates.push(named_aggregate.clone());
+            state.named_list.push(types::Named::Expression(
+                types::Expression::Variable(column_name.clone()),
+                Some(column_name.unwrap_last()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn bind_select_clause(
+    plan_ctx: &PlanCtx<'_>,
+    root: types::Node,
+    select_clause: ast::SelectClause,
+    group_by_opt: Option<&ast::GroupByExpression>,
+    aggregate_inputs: &mut super::aggregate_input::InputSlots,
+    state: &mut SelectPlanState,
+) -> ParseResult<types::Node> {
+    match select_clause {
+        ast::SelectClause::SelectExpressions(select_exprs) => {
+            if select_exprs.is_empty() {
+                return Ok(root);
+            }
+            for (offset, select_expr) in select_exprs.iter().enumerate() {
+                let aggregate = match parse_aggregate_ctx(plan_ctx, select_expr) {
+                    Ok(aggregate) => Some(aggregate),
+                    Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => None,
                     Err(error) => return Err(error),
                 };
-                if !is_agg {
-                    if let types::Named::Expression(expr, Some(alias)) = *parse_expression_ctx(&plan_ctx, select_expr)?
-                    {
-                        select_alias_to_expr
-                            .entry(alias.clone())
-                            .or_insert_with(|| expr.clone());
-                        select_expr_to_alias.push((expr, alias));
-                    }
-                }
-            }
-        }
-
-        for (position, r) in group_by.exprs.iter().enumerate() {
-            let mut expr = *parse_value_expression_ctx(&plan_ctx, &r.column_expr)?;
-            let mut substituted_alias: Option<String> = None;
-            if r.as_clause.is_none() {
-                if let types::Expression::Variable(path_expr) = &expr {
-                    if let [PathSegment::AttrName(name)] = path_expr.path_segments.as_slice() {
-                        if let Some(aliased_expr) = select_alias_to_expr.get(name) {
-                            substituted_alias = Some(name.clone());
-                            expr = aliased_expr.clone();
+                if let Some(named_aggregate) = aggregate {
+                    bind_aggregate_projection(named_aggregate, offset, aggregate_inputs, state)?;
+                } else {
+                    let named = *parse_expression_ctx(plan_ctx, select_expr)?;
+                    if let Some(group_by) = group_by_opt {
+                        if let Some(group_as_clause) = &group_by.group_as_clause {
+                            if check_contains_group_as_var(std::slice::from_ref(&named), group_as_clause) {
+                                state.named_list.push(named.clone());
+                                state.named_aggregates.push(types::NamedAggregate::new(
+                                    types::Aggregate::GroupAs(named),
+                                    Some(group_as_clause.clone()),
+                                ));
+                                continue;
+                            }
                         }
-                    }
-                }
-            }
-
-            let key_name = if let Some(alias) = substituted_alias {
-                alias
-            } else if let Some(alias) = &r.as_clause {
-                alias.clone()
-            } else if let Some((_, select_alias)) = select_expr_to_alias.iter().find(|(se, _)| se == &expr) {
-                select_alias.clone()
-            } else {
-                match &expr {
-                    types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
-                        PathSegment::AttrName(s) => s.clone(),
-                        PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
-                            format!("_{}", position + 1)
-                        }
-                    },
-                    _ => format!("_{}", position + 1),
-                }
-            };
-
-            let named = types::Named::Expression(expr.clone(), Some(key_name.clone()));
-            resolved_group_by.push((key_name, expr));
-            non_aggregates.push(named.clone());
-            named_list.push(named);
-        }
-    }
-
-    // Apply WHERE filter before SELECT projection (SQL evaluation order:
-    // FROM → WHERE → SELECT). The filter needs access to all raw columns,
-    // not just the projected ones.
-    //
-    // Optimization: if the root is a CrossJoin and the WHERE contains
-    // equi-predicates, rewrite to a HashJoin instead of a Filter over CrossJoin.
-    let mut where_consumed = false;
-    if let Some(ref where_expr) = query.where_expr_opt {
-        if let types::Node::CrossJoin(_, _) = &root {
-            let table_refs = from_clause.collect_table_references();
-            if table_refs.len() == 2 {
-                let mut left_alias: HashSet<String> = HashSet::new();
-                left_alias.insert(get_alias_for_ref(table_refs[0]));
-                let right_alias = get_alias_for_ref(table_refs[1]);
-
-                let (equi_keys, residual) =
-                    extract_equi_predicates_from_ast(&where_expr.expr, &left_alias, &right_alias);
-
-                if !equi_keys.is_empty() {
-                    let residual_formula = residual.map(|r| parse_logic_ctx(&plan_ctx, &r)).transpose()?;
-
-                    // Destructure CrossJoin to get owned left/right
-                    if let types::Node::CrossJoin(cross_left, cross_right) = root {
-                        root = types::Node::HashJoin {
-                            left: cross_left,
-                            right: cross_right,
-                            equi_keys,
-                            residual: residual_formula,
-                            join_type: types::LogicalJoinType::Inner,
-                        };
-                        where_consumed = true;
-                    }
-                }
-            }
-        }
-    }
-
-    if !where_consumed {
-        if let Some(where_expr) = query.where_expr_opt {
-            let filter_formula = parse_logic_ctx(&plan_ctx, &where_expr.expr)?;
-            root = types::Node::Filter(filter_formula, Box::new(root));
-        }
-    }
-
-    // ORDER BY keys resolve against the columns of a SELECT list without `*` (`order_by.rs`).
-    let select_columns = matches!(&query.select_clause, ast::SelectClause::SelectExpressions(expressions)
-        if !expressions.is_empty() && !expressions.iter().any(|expression| matches!(expression, ast::SelectExpression::Star)));
-    match query.select_clause {
-        ast::SelectClause::SelectExpressions(select_exprs) => {
-            if !select_exprs.is_empty() {
-                for (offset, select_expr) in select_exprs.iter().enumerate() {
-                    let aggregate = match parse_aggregate_ctx(&plan_ctx, select_expr) {
-                        Ok(aggregate) => Some(aggregate),
-                        Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => None,
-                        Err(error) => return Err(error),
-                    };
-                    if let Some(mut named_aggregate) = aggregate {
-                        if let Some(projection) =
-                            aggregate_inputs.bind_projection(&mut named_aggregate.aggregate, &named_list)
-                        {
-                            named_list.push(projection);
-                            named_aggregates.push(named_aggregate);
-                            continue;
-                        }
-                        match &named_aggregate.aggregate {
-                            types::Aggregate::GroupAs(_) => {
-                                unreachable!();
-                            }
-                            types::Aggregate::Avg(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("avg".to_string()));
-                                }
-
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::Count(named) => {
-                                named_aggregates.push(named_aggregate.clone());
-                                // COUNT(*) depends on row cardinality, not on
-                                // every input column as SELECT * does.
-                                if !matches!(named, types::Named::Star) {
-                                    named_list.push(named.clone());
-                                }
-                            }
-                            types::Aggregate::First(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("first".to_string()));
-                                }
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::Last(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("last".to_string()));
-                                }
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::Sum(named) => {
-                                let nnn = named.clone();
-                                match &named {
-                                    types::Named::Star => {
-                                        return Err(ParseError::InvalidArguments("sum".to_string()));
-                                    }
-                                    types::Named::Expression(expr, opt_name) => match expr {
-                                        types::Expression::Variable(path_expr) => {
-                                            let l = path_expr.path_segments.last().unwrap();
-                                            match l {
-                                                PathSegment::AttrName(_s) => {
-                                                    let p = PathExpr::new(vec![l.clone()]);
-                                                    let n = types::Named::Expression(
-                                                        types::Expression::Variable(p),
-                                                        opt_name.clone(),
-                                                    );
-                                                    named_aggregate.aggregate = types::Aggregate::Sum(n);
-                                                    named_aggregates.push(named_aggregate);
-                                                    named_list.push(nnn);
-                                                }
-                                                PathSegment::ArrayIndex(_, _)
-                                                | PathSegment::Wildcard
-                                                | PathSegment::WildcardAttr => {
-                                                    let s = format! {"_{}", offset};
-                                                    let p = PathExpr::new(vec![PathSegment::AttrName(s)]);
-                                                    let n = types::Named::Expression(
-                                                        types::Expression::Variable(p),
-                                                        opt_name.clone(),
-                                                    );
-                                                    named_aggregate.aggregate = types::Aggregate::Sum(n);
-                                                    named_aggregates.push(named_aggregate);
-                                                    named_list.push(nnn);
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            named_aggregates.push(named_aggregate.clone());
-                                            named_list.push(named.clone());
-                                        }
-                                    },
-                                }
-                            }
-                            types::Aggregate::Max(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("max".to_string()));
-                                }
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::Min(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("min".to_string()));
-                                }
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::ApproxCountDistinct(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("approx_count_distinct".to_string()));
-                                }
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::CountDistinct(named)
-                            | types::Aggregate::SumDistinct(named)
-                            | types::Aggregate::AvgDistinct(named) => {
-                                if let types::Named::Star = named {
-                                    return Err(ParseError::InvalidArguments("distinct aggregate".to_string()));
-                                }
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(named.clone());
-                            }
-                            types::Aggregate::PercentileDisc(_, column_name, _) => {
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(types::Named::Expression(
-                                    types::Expression::Variable(column_name.clone()),
-                                    Some(column_name.unwrap_last()),
-                                ))
-                            }
-                            types::Aggregate::ApproxPercentile(_, column_name, _) => {
-                                named_aggregates.push(named_aggregate.clone());
-                                named_list.push(types::Named::Expression(
-                                    types::Expression::Variable(column_name.clone()),
-                                    Some(column_name.unwrap_last()),
-                                ))
-                            }
+                        if !check_group_by_vars(&named, &state.resolved_group_by) {
+                            return Err(ParseError::GroupByFieldsMismatch);
                         }
                     } else {
-                        let named = *parse_expression_ctx(&plan_ctx, select_expr)?;
-
-                        if let Some(group_by) = &query.group_by_exprs_opt {
-                            if let Some(group_as_clause) = &group_by.group_as_clause {
-                                if check_contains_group_as_var(std::slice::from_ref(&named), group_as_clause) {
-                                    named_list.push(named.clone());
-                                    named_aggregates.push(types::NamedAggregate::new(
-                                        types::Aggregate::GroupAs(named),
-                                        Some(group_as_clause.clone()),
-                                    ));
-                                    continue;
-                                }
-                            }
-                            if !check_group_by_vars(&named, &resolved_group_by) {
-                                return Err(ParseError::GroupByFieldsMismatch);
-                            }
-                        } else {
-                            non_aggregates.push(named.clone());
-                            named_list.push(named.clone());
-                        }
+                        state.non_aggregates.push(named.clone());
+                        state.named_list.push(named);
                     }
                 }
-
-                root = types::Node::Map(named_list.clone(), Box::new(root));
             }
+            Ok(types::Node::Map(state.named_list.clone(), Box::new(root)))
         }
-        ast::SelectClause::ValueConstructor(vc) => match vc {
-            ast::ValueConstructor::Expression(expr) => {
-                let e = parse_value_expression_ctx(&plan_ctx, &expr)?;
-                let name = match &*e {
-                    types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
-                        ast::PathSegment::AttrName(s) => Some(s.clone()),
-                        _ => Some("_value".to_string()),
-                    },
-                    _ => Some("_value".to_string()),
-                };
-                named_list.push(types::Named::Expression(*e, name));
-                root = types::Node::Map(named_list.clone(), Box::new(root));
-            }
-            ast::ValueConstructor::TupleConstructor(tc) => {
-                for (key, val_expr) in tc.key_values.iter() {
-                    let e = parse_value_expression_ctx(&plan_ctx, val_expr)?;
-                    named_list.push(types::Named::Expression(*e, Some(key.clone())));
-                }
-                root = types::Node::Map(named_list.clone(), Box::new(root));
-            }
-            ast::ValueConstructor::ArrayConstructor(ac) => {
-                for (idx, val_expr) in ac.values.iter().enumerate() {
-                    let e = parse_value_expression_ctx(&plan_ctx, val_expr)?;
+        ast::SelectClause::ValueConstructor(vc) => {
+            match vc {
+                ast::ValueConstructor::Expression(expr) => {
+                    let e = parse_value_expression_ctx(plan_ctx, &expr)?;
                     let name = match &*e {
                         types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
                             ast::PathSegment::AttrName(s) => Some(s.clone()),
-                            _ => Some(format!("_{}", idx)),
+                            _ => Some("_value".to_string()),
                         },
-                        _ => Some(format!("_{}", idx)),
+                        _ => Some("_value".to_string()),
                     };
-                    named_list.push(types::Named::Expression(*e, name));
+                    state.named_list.push(types::Named::Expression(*e, name));
                 }
-                root = types::Node::Map(named_list.clone(), Box::new(root));
+                ast::ValueConstructor::TupleConstructor(tc) => {
+                    for (key, val_expr) in tc.key_values.iter() {
+                        let e = parse_value_expression_ctx(plan_ctx, val_expr)?;
+                        state.named_list.push(types::Named::Expression(*e, Some(key.clone())));
+                    }
+                }
+                ast::ValueConstructor::ArrayConstructor(ac) => {
+                    for (idx, val_expr) in ac.values.iter().enumerate() {
+                        let e = parse_value_expression_ctx(plan_ctx, val_expr)?;
+                        let name = match &*e {
+                            types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
+                                ast::PathSegment::AttrName(s) => Some(s.clone()),
+                                _ => Some(format!("_{idx}")),
+                            },
+                            _ => Some(format!("_{idx}")),
+                        };
+                        state.named_list.push(types::Named::Expression(*e, name));
+                    }
+                }
             }
-        },
+            Ok(types::Node::Map(state.named_list.clone(), Box::new(root)))
+        }
     }
+}
 
-    let aggregate = !named_aggregates.is_empty() || query.group_by_exprs_opt.is_some();
-    let output_columns: Option<Vec<super::order_by::OutputColumn>> = select_columns.then(|| {
+fn build_output_columns(
+    select_columns: bool,
+    aggregate: bool,
+    state: &SelectPlanState,
+    having_hidden: &[String],
+) -> Option<Vec<super::order_by::OutputColumn>> {
+    select_columns.then(|| {
         if aggregate {
-            let keys = resolved_group_by
+            let keys = state
+                .resolved_group_by
                 .iter()
                 .map(|(name, expression)| super::order_by::OutputColumn::new(name.clone(), expression));
             let aggregates =
-                named_aggregates
+                state
+                    .named_aggregates
                     .iter()
                     .enumerate()
                     .map(|(index, aggregate)| super::order_by::OutputColumn {
                         name: aggregate
                             .name_opt
                             .clone()
-                            .unwrap_or_else(|| format!("_{}", resolved_group_by.len() + index + 1)),
+                            .unwrap_or_else(|| format!("_{}", state.resolved_group_by.len() + index + 1)),
                         path: None,
                     });
             keys.chain(aggregates)
-                .filter(|column| !having_rewrite.hidden.contains(&column.name))
+                .filter(|column| !having_hidden.contains(&column.name))
                 .collect()
         } else {
-            named_list
+            state
+                .named_list
                 .iter()
                 .enumerate()
                 .map(|(position, named)| match named {
@@ -1801,76 +1733,105 @@ fn parse_query_with_ctes(
                 })
                 .collect()
         }
-    });
+    })
+}
 
-    if aggregate {
-        if let Some(group_by) = query.group_by_exprs_opt {
-            if named_aggregates.is_empty() {
-                if let Some(group_as_clause) = &group_by.group_as_clause {
-                    if !check_contains_group_as_var(&named_list, group_as_clause) {
-                        return Err(ParseError::GroupByWithoutAggregateFunction);
-                    }
-                }
-            }
-            let fields: Vec<PathExpr> = resolved_group_by
-                .iter()
-                .map(|(name, _)| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
-                .collect();
-
-            // SELECT * with GROUP BY is not supported for jsonl or multi-table queries
-            if non_aggregates.iter().any(|n| matches!(n, types::Named::Star))
-                && (data_sources.len() > 1 || execution::datasource::is_dynamic_format(&file_format))
-            {
-                return Err(ParseError::StarGroupByUnsupported);
-            }
-
-            if !is_match_group_by_fields(&fields, &non_aggregates, &file_format) {
-                return Err(ParseError::GroupByFieldsMismatch);
-            }
-
-            root = types::Node::GroupBy(fields, named_aggregates, Box::new(root));
-        } else {
-            let fields = Vec::new();
-            root = types::Node::GroupBy(fields, named_aggregates, Box::new(root));
+fn apply_group_by_and_having(
+    plan_ctx: &PlanCtx<'_>,
+    mut root: types::Node,
+    group_by_opt: Option<ast::GroupByExpression>,
+    having_expr_opt: Option<ast::WhereExpression>,
+    having_hidden: &[String],
+    state: SelectPlanState,
+    file_format: &str,
+) -> ParseResult<types::Node> {
+    let aggregate = !state.named_aggregates.is_empty() || group_by_opt.is_some();
+    if !aggregate {
+        if having_expr_opt.is_some() {
+            return Err(ParseError::HavingClauseWithoutGroupBy);
         }
-
-        let visible_output =
-            (!having_rewrite.hidden.is_empty()).then(|| super::having::visible_output(&root, &having_rewrite.hidden));
-        if let Some(having_expr) = query.having_expr_opt {
-            let filter_formula = parse_logic_ctx(&plan_ctx, &having_expr.expr)?;
-            root = types::Node::Filter(filter_formula, Box::new(root));
-        }
-        if let Some(visible_output) = visible_output {
-            root = types::Node::Map(visible_output, Box::new(root));
-        }
-    } else if query.having_expr_opt.is_some() {
-        return Err(ParseError::HavingClauseWithoutGroupBy);
+        return Ok(root);
     }
 
-    if query.distinct {
+    if let Some(group_by) = group_by_opt {
+        if state.named_aggregates.is_empty() {
+            if let Some(group_as_clause) = &group_by.group_as_clause {
+                if !check_contains_group_as_var(&state.named_list, group_as_clause) {
+                    return Err(ParseError::GroupByWithoutAggregateFunction);
+                }
+            }
+        }
+        let fields: Vec<PathExpr> = state
+            .resolved_group_by
+            .iter()
+            .map(|(name, _)| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
+            .collect();
+
+        // SELECT * with GROUP BY is not supported for jsonl or multi-table queries
+        if state.non_aggregates.iter().any(|n| matches!(n, types::Named::Star))
+            && (plan_ctx.parsing.data_sources.len() > 1 || execution::datasource::is_dynamic_format(file_format))
+        {
+            return Err(ParseError::StarGroupByUnsupported);
+        }
+
+        if !is_match_group_by_fields(&fields, &state.non_aggregates, file_format) {
+            return Err(ParseError::GroupByFieldsMismatch);
+        }
+
+        root = types::Node::GroupBy(fields, state.named_aggregates, Box::new(root));
+    } else {
+        root = types::Node::GroupBy(Vec::new(), state.named_aggregates, Box::new(root));
+    }
+
+    let visible_output = (!having_hidden.is_empty()).then(|| super::having::visible_output(&root, having_hidden));
+    if let Some(having_expr) = having_expr_opt {
+        let filter_formula = parse_logic_ctx(plan_ctx, &having_expr.expr)?;
+        root = types::Node::Filter(filter_formula, Box::new(root));
+    }
+    if let Some(visible_output) = visible_output {
+        root = types::Node::Map(visible_output, Box::new(root));
+    }
+    Ok(root)
+}
+
+struct PostSelectClauses {
+    order_by: Option<ast::OrderByExpression>,
+    offset: Option<ast::OffsetExpression>,
+    limit: Option<ast::LimitExpression>,
+    distinct: bool,
+    aggregate: bool,
+}
+
+fn apply_order_offset_limit(
+    plan_ctx: &PlanCtx<'_>,
+    mut root: types::Node,
+    output_columns: Option<&[super::order_by::OutputColumn]>,
+    clauses: PostSelectClauses,
+) -> ParseResult<types::Node> {
+    if clauses.distinct {
         root = types::Node::Distinct(Box::new(root));
     }
 
     let mut visible_columns = None;
-    if let Some(order_by_expr) = query.order_by_expr_opt {
+    if let Some(order_by_expr) = clauses.order_by {
         let mut column_names = Vec::new();
         let mut orderings = Vec::new();
         // Input keys, projected as hidden columns next to the SELECT list.
         let mut hidden: Vec<(PathExpr, String)> = Vec::new();
         for ordering_term in order_by_expr.ordering_terms {
             let key = ordering_term.column_name;
-            let key = match output_columns.as_deref() {
+            let key = match output_columns {
                 None => key,
                 Some(columns) => match super::order_by::resolve(columns, &key) {
                     super::order_by::OrderKey::Output(path) => path,
-                    super::order_by::OrderKey::Input if aggregate => {
+                    super::order_by::OrderKey::Input if clauses.aggregate => {
                         return Err(ParseError::OrderByNotGrouped(super::order_by::display(&key)));
                     }
-                    super::order_by::OrderKey::Input if query.distinct => {
+                    super::order_by::OrderKey::Input if clauses.distinct => {
                         return Err(ParseError::OrderByNotInDistinct(super::order_by::display(&key)));
                     }
                     super::order_by::OrderKey::Input => {
-                        check_not_correlated(&plan_ctx, &key)?;
+                        check_not_correlated(plan_ctx, &key)?;
                         let name = match hidden.iter().find(|(path, _)| path == &key) {
                             Some((_, name)) => name.clone(),
                             None => {
@@ -1895,19 +1856,18 @@ fn parse_query_with_ctes(
                     .into_iter()
                     .map(|(path, name)| types::Named::Expression(types::Expression::Variable(path), Some(name))),
             );
-            visible_columns = output_columns.as_deref().map(super::order_by::visible);
+            visible_columns = output_columns.map(super::order_by::visible);
         }
-
         root = types::Node::OrderBy(column_names, orderings, Box::new(root));
     }
 
-    if let Some(offset_expr) = query.offset_expr_opt {
+    if let Some(offset_expr) = clauses.offset {
         if offset_expr.row_count > 0 {
             root = types::Node::Offset(offset_expr.row_count, Box::new(root));
         }
     }
 
-    if let Some(limit_expr) = query.limit_expr_opt {
+    if let Some(limit_expr) = clauses.limit {
         root = types::Node::Limit(limit_expr.row_count, Box::new(root));
     }
 
@@ -1915,6 +1875,108 @@ fn parse_query_with_ctes(
     if let Some(visible_columns) = visible_columns {
         root = types::Node::Map(visible_columns, Box::new(root));
     }
+    Ok(root)
+}
+
+fn parse_query_with_ctes(
+    mut query: ast::SelectStatement,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    ctes: &HashMap<String, types::Node>,
+    outer_aliases: &HashSet<String>,
+) -> ParseResult<types::Node> {
+    let having_rewrite = super::having::rewrite(&mut query)?;
+    let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
+
+    check_env(&data_sources, ctes, &query.from_clause)?;
+
+    let uses_cte_source = query.from_clause.collect_table_references().iter().any(|table_ref| {
+        matches!(
+            table_ref.path_expr.path_segments.first(),
+            Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
+        )
+    });
+    let file_format = primary_file_format(&query.from_clause, &data_sources, ctes)?;
+    let query_aliases = collect_query_aliases(&query, having_rewrite.referenced);
+
+    let local_aliases: HashSet<String> = query
+        .from_clause
+        .collect_table_references()
+        .into_iter()
+        .map(get_alias_for_ref)
+        .collect();
+    let forbidden_outer_aliases: HashSet<String> = outer_aliases
+        .iter()
+        .filter(|alias| !local_aliases.contains(*alias))
+        .cloned()
+        .collect();
+    let enclosing_aliases: HashSet<String> = outer_aliases.union(&local_aliases).cloned().collect();
+
+    let parsing_context = common::ParsingContext {
+        data_sources,
+        registry,
+        query_aliases,
+    };
+    let plan_ctx = PlanCtx {
+        parsing: &parsing_context,
+        ctes,
+        uses_cte_source,
+        forbidden_outer_aliases: &forbidden_outer_aliases,
+        enclosing_aliases: &enclosing_aliases,
+    };
+
+    let mut root = build_from_node(&plan_ctx, &query.from_clause, false)?;
+    let mut state = SelectPlanState {
+        named_aggregates: Vec::new(),
+        named_list: Vec::new(),
+        non_aggregates: Vec::new(),
+        resolved_group_by: Vec::new(),
+    };
+
+    if let Some(group_by) = &query.group_by_exprs_opt {
+        resolve_group_by_keys(&plan_ctx, &query.select_clause, group_by, &mut state)?;
+    }
+
+    root = apply_where_clause(&plan_ctx, root, &query.from_clause, query.where_expr_opt)?;
+
+    // ORDER BY keys resolve against the columns of a SELECT list without `*` (`order_by.rs`).
+    let select_columns = matches!(&query.select_clause, ast::SelectClause::SelectExpressions(expressions)
+        if !expressions.is_empty() && !expressions.iter().any(|expression| matches!(expression, ast::SelectExpression::Star)));
+
+    root = bind_select_clause(
+        &plan_ctx,
+        root,
+        query.select_clause,
+        query.group_by_exprs_opt.as_ref(),
+        &mut aggregate_inputs,
+        &mut state,
+    )?;
+
+    let aggregate = !state.named_aggregates.is_empty() || query.group_by_exprs_opt.is_some();
+    let output_columns = build_output_columns(select_columns, aggregate, &state, &having_rewrite.hidden);
+
+    root = apply_group_by_and_having(
+        &plan_ctx,
+        root,
+        query.group_by_exprs_opt,
+        query.having_expr_opt,
+        &having_rewrite.hidden,
+        state,
+        &file_format,
+    )?;
+
+    root = apply_order_offset_limit(
+        &plan_ctx,
+        root,
+        output_columns.as_deref(),
+        PostSelectClauses {
+            order_by: query.order_by_expr_opt,
+            offset: query.offset_expr_opt,
+            limit: query.limit_expr_opt,
+            distinct: query.distinct,
+            aggregate,
+        },
+    )?;
 
     Ok(super::optimizer::optimize_plan(root))
 }

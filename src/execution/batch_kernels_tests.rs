@@ -2,8 +2,9 @@ use super::*;
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnType};
 use crate::execution::types::{Expression, Named, Relation};
+use crate::simd::padded_vec::PaddedVec;
 use crate::simd::selection::SelectionVector;
-use crate::syntax::ast::{PathExpr, PathSegment};
+use crate::syntax::ast::{CastType, PathExpr, PathSegment};
 
 /// A test cell: MISSING, NULL, or a value.
 #[derive(Clone, Debug)]

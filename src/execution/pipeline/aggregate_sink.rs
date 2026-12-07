@@ -183,19 +183,29 @@ pub(crate) struct MorselAggregateStream {
     plan: String,
 }
 
+/// Grouping keys, aggregate definitions, and scalar evaluation context for [`MorselAggregateStream`].
+pub(crate) struct AggregateSpec {
+    pub(crate) keys: Vec<PathExpr>,
+    pub(crate) aggregates: Vec<NamedAggregate>,
+    pub(crate) variables: Variables,
+    pub(crate) registry: Arc<FunctionRegistry>,
+}
+
 impl MorselAggregateStream {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         source: PipelineSource,
         ops: Vec<WorkerOp>,
-        keys: Vec<PathExpr>,
-        aggregates: Vec<NamedAggregate>,
-        variables: Variables,
-        registry: Arc<FunctionRegistry>,
+        spec: AggregateSpec,
         memory: MemoryTracker,
         threads: usize,
         top_n_prune: Option<TopNPruneSpec>,
     ) -> Self {
+        let AggregateSpec {
+            keys,
+            aggregates,
+            variables,
+            registry,
+        } = spec;
         let (input_schema, _) = chain_schema_and_scopes(&source, &ops);
         let (workers, _, _) = source.plan_morsels(threads, MorselSplit::WorkerRanges);
         let kinds: Vec<String> = aggregates

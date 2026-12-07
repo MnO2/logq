@@ -1,4 +1,4 @@
-use super::state::key_hashes;
+use super::key_store::key_hashes;
 use super::*;
 use crate::common::types::Value;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType, TypedColumn};

@@ -11,8 +11,6 @@ use crate::common::types::{Value, VariableName, Variables};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{CastType, PathExpr, PathSegment};
 use ordered_float::OrderedFloat;
-use std::cell::RefCell;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -287,23 +285,19 @@ pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
 }
 
 thread_local! {
-    static LIKE_REGEX_CACHE: RefCell<lru::LruCache<String, regex::Regex>> = RefCell::new(
-        lru::LruCache::new(NonZeroUsize::new(64).unwrap())
-    );
+    static LIKE_REGEX_CACHE: crate::functions::regexp::RegexLruCache = crate::functions::regexp::RegexLruCache::new(64);
 }
 
 pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Regex) -> T) -> Result<T, EvaluateError> {
     LIKE_REGEX_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if !cache.contains(pattern) {
-            let regex_pattern = like_pattern_to_regex(pattern);
-            let re = regex::Regex::new(&regex_pattern)
-                .map_err(|_| EvaluateError::Expression(ExpressionError::TypeMismatch))?;
-            cache.put(pattern.to_string(), re);
-        }
-        // Regex::clone starts a fresh search cache. Borrow the worker-local
-        // cached regex for the search so scratch allocations survive each row.
-        Ok(evaluate(cache.get(pattern).expect("cached regex")))
+        cache.with_compiled(
+            pattern,
+            |pat| {
+                regex::Regex::new(&like_pattern_to_regex(pat))
+                    .map_err(|_| EvaluateError::Expression(ExpressionError::TypeMismatch))
+            },
+            |re| Ok(evaluate(re)),
+        )
     })
 }
 

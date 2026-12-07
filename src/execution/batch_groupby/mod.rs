@@ -35,8 +35,12 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 mod column_builder;
+mod distinct_counts;
+mod key_store;
+mod merge;
 mod spill;
 mod state;
+mod top_n;
 
 #[cfg(any(feature = "bench-internals", test))]
 pub mod probe;
@@ -44,11 +48,13 @@ pub mod probe;
 mod tests;
 
 use column_builder::TypedColumnBuilder;
-pub(crate) use spill::{GroupConsumeResult, GroupSpillPartitions, SpilledGroupOutputStream};
-use state::GroupSlot;
+use key_store::GroupSlot;
 #[cfg(test)]
-use state::mixed_column;
-pub(crate) use state::{PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState, TopNPruneSpec, run_parallel};
+use key_store::mixed_column;
+pub(crate) use merge::{PARALLEL_MERGE_MIN_GROUPS, run_parallel};
+pub(crate) use spill::{GroupConsumeResult, GroupSpillPartitions, SpilledGroupOutputStream};
+pub(crate) use state::PartialAggregateState;
+pub(crate) use top_n::TopNPruneSpec;
 
 const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
 

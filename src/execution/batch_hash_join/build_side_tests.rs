@@ -167,12 +167,14 @@ fn right_build(left: &Input, right: &Input, keys: &[&'static str]) -> Rows {
     drain(BatchHashJoinOperator::new(
         left.stream(),
         table,
-        left_keys,
-        None,
-        LogicalJoinType::Inner,
-        None,
-        Variables::new(),
-        registry(),
+        JoinProbeSpec {
+            left_key_fields: left_keys,
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+            projections: None,
+            variables: Variables::new(),
+            registry: registry(),
+        },
     ))
 }
 
@@ -188,12 +190,14 @@ fn left_build(left: &Input, right: &Input, keys: &[&'static str]) -> (Rows, usiz
     let rows = drain(BatchHashJoinOperator::new(
         Box::new(TableReplayStream::new(left_table)),
         right_table,
-        left_keys,
-        None,
-        LogicalJoinType::Inner,
-        None,
-        Variables::new(),
-        registry(),
+        JoinProbeSpec {
+            left_key_fields: left_keys,
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+            projections: None,
+            variables: Variables::new(),
+            registry: registry(),
+        },
     ));
     (rows, retained)
 }
@@ -593,12 +597,14 @@ fn the_left_side_join_is_the_same_in_every_number_of_morsels() {
     let source = BucketJoinSource::new(
         left_table,
         right_table,
-        left_keys,
-        None,
-        LogicalJoinType::Inner,
-        None,
-        Variables::new(),
-        registry(),
+        JoinProbeSpec {
+            left_key_fields: left_keys,
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+            projections: None,
+            variables: Variables::new(),
+            registry: registry(),
+        },
     );
     let whole = drain_stream(source.open());
     assert_eq!(whole.len() as u64, source.pairs());
@@ -651,12 +657,14 @@ fn a_left_side_join_without_matches_has_no_morsel() {
     let source = BucketJoinSource::new(
         left_table,
         right_table,
-        left_keys,
-        None,
-        LogicalJoinType::Inner,
-        None,
-        Variables::new(),
-        registry(),
+        JoinProbeSpec {
+            left_key_fields: left_keys,
+            residual: None,
+            join_type: LogicalJoinType::Inner,
+            projections: None,
+            variables: Variables::new(),
+            registry: registry(),
+        },
     );
     assert_eq!(source.plan_morsels(8, true), (0, 0));
     assert_eq!(source.plan_morsels(8, false), (0, 0));

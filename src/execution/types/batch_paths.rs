@@ -210,21 +210,9 @@ impl Node {
         keys: &[PathExpr],
         aggregates: &[NamedAggregate],
         source: &Node,
-        variables: &Variables,
-        registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
-        options: BatchOptions<'_>,
+        ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        crate::execution::pipeline::planner::try_build_parallel_aggregation(
-            keys,
-            aggregates,
-            source,
-            variables,
-            registry,
-            required_fields,
-            options,
-            None,
-        )
+        crate::execution::pipeline::planner::try_build_parallel_aggregation(keys, aggregates, source, ctx, None)
     }
 
     /// `COUNT(x)` per `keys` over a grouping on `keys ++ [x]` (the plan of `COUNT(DISTINCT x)`):
@@ -233,62 +221,29 @@ impl Node {
         keys: &[PathExpr],
         aggregates: &[NamedAggregate],
         source: &Node,
-        variables: &Variables,
-        registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
-        options: BatchOptions<'_>,
+        ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        crate::execution::pipeline::planner::try_build_parallel_distinct_counts(
-            keys,
-            aggregates,
-            source,
-            variables,
-            registry,
-            required_fields,
-            options,
-        )
+        crate::execution::pipeline::planner::try_build_parallel_distinct_counts(keys, aggregates, source, ctx)
     }
 
     /// `ORDER BY … LIMIT k`: keep a bounded heap of `k` candidates per parallel task instead
     /// of sending every row to the consumer.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_build_parallel_top_n(
         sort_columns: &[PathExpr],
         orderings: &[Ordering],
         row_limit: Option<usize>,
         source: &Node,
-        variables: &Variables,
-        registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
-        options: BatchOptions<'_>,
+        ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        crate::execution::pipeline::planner::try_build_parallel_top_n(
-            sort_columns,
-            orderings,
-            row_limit,
-            source,
-            variables,
-            registry,
-            required_fields,
-            options,
-        )
+        crate::execution::pipeline::planner::try_build_parallel_top_n(sort_columns, orderings, row_limit, source, ctx)
     }
 
     /// `SELECT DISTINCT` as grouping by every projected column, with no aggregates.
     pub(super) fn try_build_parallel_distinct(
         source: &Node,
-        variables: &Variables,
-        registry: &Arc<FunctionRegistry>,
-        required_fields: &[usize],
-        options: BatchOptions<'_>,
+        ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
-        crate::execution::pipeline::planner::try_build_parallel_distinct(
-            source,
-            variables,
-            registry,
-            required_fields,
-            options,
-        )
+        crate::execution::pipeline::planner::try_build_parallel_distinct(source, ctx)
     }
 
     /// Detect a constant time-bucket projection that can use typed batches.

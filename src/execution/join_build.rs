@@ -175,39 +175,49 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
     lines
 }
 
-/// The join of `left` and `right` with its tables built on `left`, ready to be emitted, or
-/// `Err` when that build did not complete: an input could not be read as batches or failed,
+/// Logical join inputs and predicate parameters for [`bucket_join_source`].
+pub(crate) struct BucketJoinSpec<'a> {
+    pub(crate) left: &'a Node,
+    pub(crate) right: &'a Node,
+    pub(crate) equi_keys: &'a [(PathExpr, PathExpr)],
+    pub(crate) residual: Option<&'a Formula>,
+    pub(crate) join_type: LogicalJoinType,
+}
+
+/// The join of `spec.left` and `spec.right` with its tables built on `left`, ready to be emitted,
+/// or `Err` when that build did not complete: an input could not be read as batches or failed,
 /// or the tables exceeded the memory they may retain. Nothing of a failed attempt is kept
 /// (its reservations are released with it), and the caller then builds the join on the right
 /// input, which reads the inputs again and reproduces the join's rows and error; `Err(None)`
 /// says so. `Err(Some(_))` is the error to report instead, under `LOGQ_JOIN_BUILD=require-left`.
 ///
 /// `options` are the join's own (those its children are built with).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bucket_join_source(
-    left: &Node,
-    right: &Node,
-    equi_keys: &[(PathExpr, PathExpr)],
-    residual: Option<&Formula>,
-    join_type: LogicalJoinType,
+    spec: BucketJoinSpec<'_>,
     variables: &Variables,
     registry: &Arc<FunctionRegistry>,
     options: BatchOptions<'_>,
 ) -> Result<BucketJoinSource, Option<CreateStreamError>> {
-    let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
-    let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-    match build_tables(
-        left, right, &left_keys, right_keys, join_type, variables, registry, options,
-    ) {
+    let left_keys: Vec<PathExpr> = spec.equi_keys.iter().map(|(l, _)| l.clone()).collect();
+    let right_keys: Vec<PathExpr> = spec.equi_keys.iter().map(|(_, r)| r.clone()).collect();
+    let ctx = crate::execution::types::BatchPlanCtx {
+        variables,
+        registry,
+        required_fields: &[],
+        options,
+    };
+    match build_tables(spec.left, spec.right, &left_keys, right_keys, spec.join_type, ctx) {
         Some((left_table, right_table)) => Ok(BucketJoinSource::new(
             left_table,
             right_table,
-            left_keys,
-            residual.cloned(),
-            join_type,
-            options.scoped_projections,
-            variables.clone(),
-            registry.clone(),
+            crate::execution::batch_hash_join::JoinProbeSpec {
+                left_key_fields: left_keys,
+                residual: spec.residual.cloned(),
+                join_type: spec.join_type,
+                projections: options.scoped_projections,
+                variables: variables.clone(),
+                registry: registry.clone(),
+            },
         )),
         None if hook() == Some(Hook::RequireLeft) => Err(Some(CreateStreamError::Stream(Box::new(
             StreamError::General("LOGQ_JOIN_BUILD=require-left: the left-side build did not complete".into()),
@@ -217,49 +227,47 @@ pub(crate) fn bucket_join_source(
 }
 
 /// The left input's table and the table of the right rows that match it.
-#[allow(clippy::too_many_arguments)]
 fn build_tables(
     left: &Node,
     right: &Node,
     left_keys: &[PathExpr],
     right_keys: Vec<PathExpr>,
     join_type: LogicalJoinType,
-    variables: &Variables,
-    registry: &Arc<FunctionRegistry>,
-    options: BatchOptions<'_>,
+    ctx: crate::execution::types::BatchPlanCtx<'_>,
 ) -> Option<(Arc<HashJoinTable>, Arc<HashJoinTable>)> {
-    let tracker = HashJoinTable::build_tracker(options.memory.clone());
+    let tracker = HashJoinTable::build_tracker(ctx.options.memory.clone());
     let is_left_outer = join_type == LogicalJoinType::Left;
 
     // The left input is read to its end and closed before the right one is opened.
     let left_fields = left.compute_required_fields_for_batch();
     let left_stream = left
-        .try_get_batch_limited(variables, registry, &left_fields, None, options)?
+        .try_get_batch_limited(ctx.variables, ctx.registry, &left_fields, None, ctx.options)?
         .ok()?;
     let left_table = HashJoinTable::build_in_with_unmatched_with_threads(
         left_stream,
         left_keys,
         tracker.clone(),
         is_left_outer,
-        options.threads,
+        ctx.options.threads,
     )
     .ok()?;
 
     let right_fields = right.compute_required_fields_for_batch();
+    let right_ctx = crate::execution::types::BatchPlanCtx {
+        required_fields: &right_fields,
+        ..ctx
+    };
     let tagged = match crate::execution::pipeline::planner::try_build_parallel_tagged(
         right,
         left_table.clone(),
         right_keys.clone(),
         is_left_outer,
-        variables,
-        registry,
-        &right_fields,
-        options,
+        right_ctx,
     ) {
         Some(stream) => stream.ok()?,
         None => {
             let right_stream = right
-                .try_get_batch_limited(variables, registry, &right_fields, None, options)?
+                .try_get_batch_limited(ctx.variables, ctx.registry, &right_fields, None, ctx.options)?
                 .ok()?;
             Box::new(JoinKeyTagOperator::new_with_first_row(
                 right_stream,
