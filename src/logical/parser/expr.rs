@@ -1,14 +1,14 @@
 //! Expression, predicate, and aggregate lowering from AST to logical IR.
 
+use super::binder::validate_input_column;
 use super::error::{ParseError, ParseResult};
 use super::post_select::output_arity;
 use super::{PlanCtx, parse_query_top_with_ctes, parse_query_with_ctes};
 use crate::common::types as common;
 #[cfg(test)]
 use crate::common::types::ParsingContext;
-use crate::execution;
-use crate::logical::{order_by, types};
-use crate::syntax::ast::{self, PathExpr, PathSegment};
+use crate::logical::types;
+use crate::syntax::ast::{self, PathSegment};
 #[cfg(test)]
 use hashbrown::{HashMap, HashSet};
 
@@ -345,8 +345,7 @@ pub(super) fn parse_value_expression_ctx(
     match value_expr {
         ast::Expression::Value(v) => parse_value(v),
         ast::Expression::Column(path_expr) => {
-            check_not_correlated(ctx, path_expr)?;
-            validate_fixed_schema_column(ctx, path_expr)?;
+            validate_input_column(ctx, path_expr)?;
             Ok(Box::new(types::Expression::Variable(path_expr.clone())))
         }
         ast::Expression::BinaryOperator(op, left_expr, right_expr) => {
@@ -438,61 +437,6 @@ pub(super) fn parse_value_expression_ctx(
         | ast::Expression::Between(_, _, _)
         | ast::Expression::NotBetween(_, _, _) => unreachable!("handled by try_parse_predicate_formula"),
     }
-}
-
-/// Statically reject qualified column paths (`outer_alias.field`) inside a subquery whose
-/// first segment matches an enclosing query's `FROM` alias not rebound inside the subquery.
-/// To access an inner nested JSON object sharing the outer alias's name, qualify it with an
-/// explicit inner table alias (e.g. `FROM r AS r ... r.n.x`) or rename the outer alias.
-pub(super) fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
-    if path_expr.path_segments.len() >= 2 {
-        if let Some(PathSegment::AttrName(alias)) = path_expr.path_segments.first() {
-            if ctx.forbidden_outer_aliases.contains(alias) {
-                return Err(ParseError::CorrelatedSubquery(order_by::display(path_expr)));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn fixed_schema_for_ctx(ctx: &PlanCtx<'_>) -> Option<execution::log_schema::LogSchema> {
-    if ctx.uses_cte_source {
-        return None;
-    }
-    let data_source = (ctx.parsing.data_sources.len() == 1)
-        .then(|| ctx.parsing.data_sources.values().next())
-        .flatten()?;
-    let format = match data_source {
-        common::DataSource::File(_, format, _)
-        | common::DataSource::Files(_, format, _)
-        | common::DataSource::Stdin(format, _) => format,
-    };
-    if execution::datasource::is_dynamic_format(format) {
-        // JSONL, CSV/TSV, and user regex formats do not expose a static planner schema.
-        return None;
-    }
-    Some(execution::log_schema::LogSchema::from_format(format))
-}
-
-pub(super) fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
-    let [PathSegment::AttrName(column)] = path_expr.path_segments.as_slice() else {
-        // Qualified and nested paths can involve FROM aliases, so validate only
-        // unambiguous bare columns here.
-        return Ok(());
-    };
-    if ctx.parsing.query_aliases.contains(column) {
-        return Ok(());
-    }
-    let Some(schema) = fixed_schema_for_ctx(ctx) else {
-        return Ok(());
-    };
-    if schema.field_index(column).is_none() {
-        return Err(ParseError::UnknownColumn(
-            column.clone(),
-            schema.field_names().collect::<Vec<_>>().join(", "),
-        ));
-    }
-    Ok(())
 }
 
 fn parse_relation(op: &ast::BinaryOperator) -> ParseResult<types::Relation> {
@@ -627,8 +571,7 @@ pub(super) fn parse_aggregate_ctx(
                             "{func_name} WITHIN GROUP (ORDER BY ...) requires a column path"
                         )));
                     };
-                    check_not_correlated(ctx, &column)?;
-                    validate_fixed_schema_column(ctx, &column)?;
+                    validate_input_column(ctx, &column)?;
                     match func_name.to_ascii_lowercase().as_str() {
                         "percentile_disc" => types::Aggregate::PercentileDisc(percentile, column, ordering),
                         "approx_percentile" => types::Aggregate::ApproxPercentile(percentile, column, ordering),

@@ -2,6 +2,7 @@
 //! projection, binds HAVING, and places Filter, Map, GroupBy, Distinct, OrderBy, Limit, joins
 //! and set operations according to query semantics.
 
+mod binder;
 mod error;
 mod expr;
 mod from;
@@ -11,12 +12,12 @@ mod post_select;
 pub use error::{ParseError, ParseResult};
 pub(super) use expr::is_aggregate_name;
 
+use self::binder::{QueryScope, align_setop_right_columns, derive_plan_ctx, parsing_with_aliases};
 #[cfg(test)]
 use self::expr::{parse_aggregate, parse_condition, parse_logic, parse_logic_expression, parse_value_expression};
 use self::expr::{parse_logic_ctx, parse_value_expression_ctx};
 use self::from::{
-    build_from_node, check_env, collect_query_aliases, extract_equi_predicates_from_ast, get_alias_for_ref,
-    primary_file_format, stdin_reads,
+    build_from_node, check_env, extract_equi_predicates_from_ast, get_alias_for_ref, primary_file_format, stdin_reads,
 };
 use self::group_by::{
     SelectPlanState, apply_group_by_and_having, bind_select_clause, expand_group_by_ordinals, resolve_group_by_keys,
@@ -94,59 +95,6 @@ pub(crate) fn parse_query_top(
     match stdin_reads(&node) {
         reads if reads > 1 => Err(ParseError::StdinReadMoreThanOnce(reads)),
         _ => Ok(node),
-    }
-}
-
-/// Align `right_node`'s output column names positionally to `left_cols` (SQL/DuckDB semantics
-/// for `UNION`, `INTERSECT`, and `EXCEPT`).
-fn align_setop_right_columns(
-    right_node: types::Node,
-    left_cols: &[super::order_by::OutputColumn],
-    right_cols: &[super::order_by::OutputColumn],
-) -> types::Node {
-    fn try_rename_in_place(node: types::Node, target_names: &[&str]) -> Result<types::Node, types::Node> {
-        match node {
-            types::Node::Map(mut named_list, child)
-                if named_list.len() == target_names.len()
-                    && !named_list
-                        .iter()
-                        .any(|n| matches!(n, types::Named::Star | types::Named::StarExcept(_))) =>
-            {
-                for (named, &target) in named_list.iter_mut().zip(target_names.iter()) {
-                    if let types::Named::Expression(_, name_opt) = named {
-                        *name_opt = Some(target.to_string());
-                    }
-                }
-                Ok(types::Node::Map(named_list, child))
-            }
-            types::Node::Limit(n, inner) => match try_rename_in_place(*inner, target_names) {
-                Ok(renamed) => Ok(types::Node::Limit(n, Box::new(renamed))),
-                Err(orig) => Err(types::Node::Limit(n, Box::new(orig))),
-            },
-            types::Node::Offset(n, inner) => match try_rename_in_place(*inner, target_names) {
-                Ok(renamed) => Ok(types::Node::Offset(n, Box::new(renamed))),
-                Err(orig) => Err(types::Node::Offset(n, Box::new(orig))),
-            },
-            other => Err(other),
-        }
-    }
-
-    let target_names: Vec<&str> = left_cols.iter().map(|c| c.name.as_str()).collect();
-    match try_rename_in_place(right_node, &target_names) {
-        Ok(renamed) => renamed,
-        Err(orig) => {
-            let rename_items: Vec<types::Named> = right_cols
-                .iter()
-                .zip(left_cols.iter())
-                .map(|(r, l)| {
-                    types::Named::Expression(
-                        types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(r.name.clone())])),
-                        Some(l.name.clone()),
-                    )
-                })
-                .collect();
-            types::Node::Map(rename_items, Box::new(orig))
-        }
     }
 }
 
@@ -232,29 +180,18 @@ fn parse_query_top_with_ctes(
                 NodeOutputColumns::Uniform(cols) => Some(cols),
                 NodeOutputColumns::Dynamic => None,
             };
-            let mut query_aliases = std::collections::HashSet::new();
-            if let Some(cols) = &output_columns {
-                for col in cols {
-                    query_aliases.insert(col.name.clone());
-                }
-            }
-            let forbidden_outer_aliases: HashSet<String> = outer_aliases
-                .iter()
-                .filter(|alias| !query_aliases.contains(alias.as_str()))
-                .cloned()
-                .collect();
+            let scope = QueryScope::for_ordered(output_columns.as_deref(), outer_aliases);
             let parsing_context = common::ParsingContext {
                 data_sources,
                 registry,
-                query_aliases,
+                query_aliases: scope.query_aliases,
             };
-            let empty_local = HashSet::new();
             let plan_ctx = PlanCtx {
                 parsing: &parsing_context,
                 ctes: outer_ctes,
-                uses_cte_source: true,
-                forbidden_outer_aliases: &forbidden_outer_aliases,
-                enclosing_aliases: outer_aliases,
+                uses_cte_source: scope.uses_cte_source,
+                forbidden_outer_aliases: &scope.forbidden_outer_aliases,
+                enclosing_aliases: &scope.enclosing_aliases,
             };
             root = apply_order_offset_limit(
                 &plan_ctx,
@@ -269,8 +206,8 @@ fn parse_query_top_with_ctes(
                     post_only_scope: true,
                     order_agg_hidden: Vec::new(),
                     positional_names: None,
-                    table_aliases: &empty_local,
-                    referenced_input_columns: &empty_local,
+                    table_aliases: &scope.local_aliases,
+                    referenced_input_columns: &scope.referenced_input_columns,
                 },
             )?;
             Ok(super::optimizer::optimize_plan(root))
@@ -303,40 +240,20 @@ fn parse_query_with_ctes(
 
     check_env(&data_sources, ctes, &query.from_clause)?;
 
-    let uses_cte_source = query.from_clause.collect_table_references().iter().any(|table_ref| {
-        matches!(
-            table_ref.path_expr.path_segments.first(),
-            Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
-        )
-    });
     let file_format = primary_file_format(&query.from_clause, &data_sources, ctes)?;
-    let query_aliases = collect_query_aliases(&query, having_rewrite.referenced);
-
-    let local_aliases: HashSet<String> = query
-        .from_clause
-        .collect_table_references()
-        .into_iter()
-        .map(get_alias_for_ref)
-        .collect();
-    let referenced_input_columns = collect_referenced_input_columns(&query, &local_aliases);
-    let forbidden_outer_aliases: HashSet<String> = outer_aliases
-        .iter()
-        .filter(|alias| !local_aliases.contains(*alias))
-        .cloned()
-        .collect();
-    let enclosing_aliases: HashSet<String> = outer_aliases.union(&local_aliases).cloned().collect();
+    let scope = QueryScope::for_select(&query, ctes, outer_aliases, having_rewrite.referenced);
 
     let parsing_context = common::ParsingContext {
         data_sources,
         registry,
-        query_aliases,
+        query_aliases: scope.query_aliases,
     };
     let plan_ctx = PlanCtx {
         parsing: &parsing_context,
         ctes,
-        uses_cte_source,
-        forbidden_outer_aliases: &forbidden_outer_aliases,
-        enclosing_aliases: &enclosing_aliases,
+        uses_cte_source: scope.uses_cte_source,
+        forbidden_outer_aliases: &scope.forbidden_outer_aliases,
+        enclosing_aliases: &scope.enclosing_aliases,
     };
 
     let mut root = build_from_node(&plan_ctx, &query.from_clause, false)?;
@@ -444,18 +361,8 @@ fn parse_query_with_ctes(
         for name in &order_agg_hidden {
             post_aliases.insert(name.clone());
         }
-        let post_parsing = common::ParsingContext {
-            data_sources: plan_ctx.parsing.data_sources.clone(),
-            registry: plan_ctx.parsing.registry.clone(),
-            query_aliases: post_aliases,
-        };
-        let post_ctx = PlanCtx {
-            parsing: &post_parsing,
-            ctes: plan_ctx.ctes,
-            uses_cte_source: plan_ctx.uses_cte_source,
-            forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
-            enclosing_aliases: plan_ctx.enclosing_aliases,
-        };
+        let post_parsing = parsing_with_aliases(&plan_ctx, post_aliases);
+        let post_ctx = derive_plan_ctx(&plan_ctx, &post_parsing);
         let mut post_map_items = Vec::with_capacity(compound.items.len() + order_agg_hidden.len());
         for item in &compound.items {
             let expr = *parse_value_expression_ctx(&post_ctx, &item.expr)?;
@@ -483,82 +390,12 @@ fn parse_query_with_ctes(
             post_only_scope: false,
             order_agg_hidden,
             positional_names,
-            table_aliases: &local_aliases,
-            referenced_input_columns: &referenced_input_columns,
+            table_aliases: &scope.local_aliases,
+            referenced_input_columns: &scope.referenced_input_columns,
         },
     )?;
 
     Ok(super::optimizer::optimize_plan(root))
-}
-
-fn collect_expr_input_columns(expr: &ast::Expression, local_aliases: &HashSet<String>, out: &mut HashSet<String>) {
-    match expr {
-        ast::Expression::Column(path) => match path.path_segments.as_slice() {
-            [PathSegment::AttrName(name)] => {
-                out.insert(name.clone());
-            }
-            [PathSegment::AttrName(first), PathSegment::AttrName(second), ..] if local_aliases.contains(first) => {
-                out.insert(second.clone());
-            }
-            [PathSegment::AttrName(first), PathSegment::ArrayIndex(second, _), ..] if local_aliases.contains(first) => {
-                out.insert(second.clone());
-            }
-            [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..] => {
-                out.insert(first.clone());
-            }
-            _ => {}
-        },
-        other => {
-            let _ = other.clone().map_children(|child| {
-                collect_expr_input_columns(&child, local_aliases, out);
-                child
-            });
-        }
-    }
-}
-
-fn collect_from_input_columns(
-    from_clause: &ast::FromClause,
-    local_aliases: &HashSet<String>,
-    out: &mut HashSet<String>,
-) {
-    if let ast::FromClause::Join { left, condition, .. } = from_clause {
-        collect_from_input_columns(left, local_aliases, out);
-        if let Some(cond) = condition {
-            collect_expr_input_columns(cond, local_aliases, out);
-        }
-    }
-}
-
-fn collect_referenced_input_columns(query: &ast::SelectStatement, local_aliases: &HashSet<String>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    collect_from_input_columns(&query.from_clause, local_aliases, &mut out);
-    if let Some(where_expr) = &query.where_expr_opt {
-        collect_expr_input_columns(&where_expr.expr, local_aliases, &mut out);
-    }
-    match &query.select_clause {
-        ast::SelectClause::SelectExpressions(items) => {
-            for item in items {
-                if let ast::SelectExpression::Expression(expr, _) = item {
-                    collect_expr_input_columns(expr, local_aliases, &mut out);
-                }
-            }
-        }
-        ast::SelectClause::ValueConstructor(vc) => match vc {
-            ast::ValueConstructor::Expression(expr) => collect_expr_input_columns(expr, local_aliases, &mut out),
-            ast::ValueConstructor::TupleConstructor(tc) => {
-                for (_, expr) in &tc.key_values {
-                    collect_expr_input_columns(expr, local_aliases, &mut out);
-                }
-            }
-            ast::ValueConstructor::ArrayConstructor(ac) => {
-                for expr in &ac.values {
-                    collect_expr_input_columns(expr, local_aliases, &mut out);
-                }
-            }
-        },
-    }
-    out
 }
 
 #[cfg(test)]

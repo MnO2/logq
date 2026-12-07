@@ -477,28 +477,3 @@ pub(super) fn primary_file_format(
         })
     }
 }
-
-pub(super) fn collect_query_aliases(
-    query: &ast::SelectStatement,
-    having_referenced: impl IntoIterator<Item = String>,
-) -> std::collections::HashSet<String> {
-    let mut query_aliases: std::collections::HashSet<_> = having_referenced.into_iter().collect();
-    if let ast::SelectClause::SelectExpressions(expressions) = &query.select_clause {
-        for expression in expressions {
-            if let ast::SelectExpression::Expression(_, Some(alias)) = expression {
-                query_aliases.insert(alias.clone());
-            }
-        }
-    }
-    if let Some(group_by) = &query.group_by_exprs_opt {
-        for reference in &group_by.exprs {
-            if let Some(alias) = &reference.as_clause {
-                query_aliases.insert(alias.clone());
-            }
-        }
-        if let Some(alias) = &group_by.group_as_clause {
-            query_aliases.insert(alias.clone());
-        }
-    }
-    query_aliases
-}
