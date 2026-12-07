@@ -98,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 346 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 351 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -496,15 +496,15 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 346 headline theorems depends on anything other than Lean's three standard
+build if any of the 351 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
 ```text
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- three-valued logic
 info: Logq/Audit.lean: 14 theorems checked: standard axioms only    -- predicate evaluation, safe reordering & regex prefilter pushdown
-info: Logq/Audit.lean: 27 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, % modulo & O(1) helpers
-info: Logq/Audit.lean: 26 theorems checked: standard axioms only    -- aggregation, exact i128 SUM, DISTINCT aggregates & family-partitioned MIN/MAX
+info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, unary neg, % modulo, NULLS FIRST/LAST & O(1) helpers
+info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- aggregation, exact i128 & Kulisch ExactSum, DISTINCT aggregates & family-partitioned MIN/MAX
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel grouping & verified HAVING group-key pushdown
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
@@ -848,24 +848,25 @@ deliberate or need a product decision:
   query reports (`filterConjOld_order_matters`). By contrast, `push_filters_below_joins` pushes
   only statically error-free conjuncts (`is_error_free_formula`, justified by
   `eval_and_swap_of_errorFree` and `join_push_left_filter_pure`).
-* **The fixed-format row reader and batch scan share one tokenizer, quote-stripping rule, and
-  blank-line policy.** Both `Reader::read_record` and `BatchScanOperator` skip blank lines,
-  tokenize with `batch_tokenizer::tokenize_line_into`, strip one matching pair of surrounding
-  quotes or brackets from `DataType::String` fields (`"agent"` reads as `agent`), and prune
-  unread schema columns when executing a query. Standard input for fixed formats (`elb`, `alb`,
-  `s3`, `squid`) runs on the batch/parallel pipeline just like files, and transparently
-  auto-decompresses gzip and zstd streams. The only remaining scan-level optimization specific
-  to `BatchScanOperator` is two-phase filter pushdown: on a row rejected by a pushed-down
-  `WHERE`, projected fields not referenced in `WHERE` are not parsed.
+* **The fixed-format row reader and batch scan share one tokenizer, quote-stripping rule,
+  blank-line policy, and field-validation order.** Both `Reader::read_record` and
+  `BatchScanOperator` skip blank lines, tokenize with `batch_tokenizer::tokenize_line_into`,
+  strip one matching pair of surrounding quotes or brackets from `DataType::String` fields
+  (`"agent"` reads as `agent`), and prune unread schema columns (including `COUNT(*)` which
+  validates line structure with zero projected columns across files, `stdin`, and shards).
+  Standard input for fixed formats (`elb`, `alb`, `s3`, `squid`) auto-decompresses gzip and
+  zstd streams, uses the batch/parallel pipeline for unbounded queries and the demand-driven
+  row reader under prefix `LIMIT`, and validates fallible typed projected fields consistently
+  across pushed `WHERE`, `stdin`, single files, and shards at every thread count and memory
+  budget.
 * **A join's results follow the order of its left input, so `a JOIN b` and `b JOIN a` are
   different queries** wherever order is read: the order of the rows, `FIRST`/`LAST`, the
-  last bits of a float `SUM`/`AVG`, the first-occurrence order of groups and distinct rows,
-  and the ties of a stable `ORDER BY`. It also decides which spelling of a number is
-  returned where several are numerically equal, because the first one seen is kept: `MAX`
-  over `1` and `1.0` is `1` or `1.0`, `MIN` over `0.0` and `-0.0` is either, and a group or
-  distinct row for `1`/`1.0` shows the first. `tests/join_build_side.rs` pins each of these
-  on the three pipelines. The side a join's hash table is built on is a physical choice that
-  changes none of them (`Join.bucketJoin_eq_joinSpec`).
+  first-occurrence order of groups and distinct rows, and the ties of a stable `ORDER BY`. It
+  also decides which spelling of a number is returned where several are numerically equal,
+  because the first one seen is kept: `MAX` over `1` and `1.0` is `1` or `1.0`, `MIN` over
+  `0.0` and `-0.0` is either, and a group or distinct row for `1`/`1.0` shows the first.
+  `tests/join_build_side.rs` pins each of these on the three pipelines. The side a join's hash
+  table is built on is a physical choice that changes none of them (`Join.bucketJoin_eq_joinSpec`).
 * **Numeric equality unifies `Int64` and `Float64`** (`1 = 1.0` and `0 = 0.0 = -0.0` are true)
   consistently across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, joins, and `ORDER BY`
   without rounding `i64` through `f64` (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`).
@@ -886,20 +887,19 @@ deliberate or need a product decision:
   `'a' || 1 + 2` is `('a' || 1) + 2`.
 * **LIKE** has no `ESCAPE` clause. Both the row and batch evaluators share `LikeShape` fast
   paths and collapse consecutive `%` wildcards in `like_pattern_to_regex` (`like_collapse_any_iff`).
-* **Parallel float sums** add f64 partial sums in a different association than a sequential
-  scan. Integer-only `SUM` inputs are summed in exact checked `i128` across every partition
-  layout (`Acc.foldAcc_sum_intOnly_append`), so integer `SUM` is strictly order-independent on
-  all `Int64` values; in general the last bits of a mixed/float `SUM` or `AVG` can depend on
-  the thread/shard layout (verified 0-ULP bit-for-bit against `runQueryChunked` /
-  `runMultiQueryChunked`). `foldAcc_append` is stated for associative addition for this reason.
-  A join built on its left input is the exception: its workers emit it in ranges of left rows
-  that follow neither threads nor shards, so its float sums are kept those of the rows in
-  order — `AVG` is aggregated on the consumer, and a `SUM` that added a float in some range
-  is taken again in order — and equal the one-thread answer at every thread count
-  (`float_sums_over_a_left_built_join_are_those_of_the_rows_in_order` in
-  `tests/join_build_side.rs`; removing the second pass makes it return `5.5` for `4.5`). The
-  differential test compares such joins with the model's sequential answer, but its tables'
-  float sums come out the same in every association, so it does not see this property.
+* **Exact order-independent float summation (`ExactFloatSum` / `ExactSum`).** Integer-only
+  `SUM` (and `SUM(DISTINCT)`) accumulates in exact checked `i128` across every partition layout
+  (`Acc.foldAcc_sum_intOnly_append`). Mixed/float `SUM`, `AVG`, and `AVG(DISTINCT)` accumulate
+  exact signed fixed-point totals in units of $2^{-1074}$ (2304-bit Kulisch superaccumulator,
+  `ExactFloatSum` in `src/execution/types/accumulator/exact_sum.rs`, with fast inline paths for
+  0, 1, and 2 floats and IEEE-754 round-to-nearest-even finalization). Because exact addition is
+  associative and commutative (`exactSumOps_lawful`, `exactSumOps_comm`), `SUM`, `AVG`, and
+  `AVG(DISTINCT)` return identical binary64 bits across sequential, parallel, multi-shard,
+  left-built join, and `--max-memory` spilled executions at every thread count and budget.
+* **Static non-correlated subquery scoping.** Correlated subqueries are rejected statically at
+  planning time (`ParseError::CorrelatedSubquery`) whenever a qualified path references an
+  enclosing `FROM` alias not rebound in the subquery's own `FROM` clause, ensuring query
+  validity never depends on runtime row contents or `LIMIT`/`EXISTS` short-circuit order.
 * **Preconditions checked only by `debug_assert`**: bitmap operands of equal length, bytes 0/1
   for `pack_from_bytes`, a key per sort column for `try_push_lazy`. The model states what
   happens outside them (`not_oversized`, `packFromBytes_lowbit_spec`); all call sites satisfy

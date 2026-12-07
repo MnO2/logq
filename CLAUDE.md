@@ -11,7 +11,7 @@ logq is a Rust CLI tool implementing a PartiQL subset for JSONL, CSV, TSV, ELB, 
 - **Common Types** (`src/common/`): `Value` enum, path evaluation, data sources
 - **Functions** (`src/functions/`): Scalar registry and bound function handles
 - **Typed Kernels** (`src/simd/`): Bitmaps, selection vectors, padded columns, numeric kernels
-- **Lean Model** (`lean/`): 336 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
+- **Lean Model** (`lean/`): 351 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
 
 See `docs/architecture.md` for pipeline selection, source ownership, numeric representation, and memory/spill behavior.
 
@@ -40,11 +40,11 @@ When changing semantics covered by `lean/` (see `docs/verification.md`), update 
 ## Execution Invariants
 
 - Preserve `NULL`/`MISSING`, field presence, numeric types, and output ordering across row, batch, parallel, and spilled pipelines at every thread setting.
-- Runtime numbers are signed `Int64` and IEEE 754 binary64 `Float64`. Cross-type equality, hashing, grouping, joins, and ordering are unified without rounding `i64` through `f64` (`Int64(n) == Float64(n as f64)`, `Int64(0) == Float64(0.0) == Float64(-0.0)`). Integer-only `SUM` uses checked `i128` accumulation with checked `Int64` finalization; mixed/float `SUM` and `AVG` return `Float64`. Parsers reject integers outside `i64::MIN..=i64::MAX` and non-finite floats (including in pruned/ignored fields) with exact binary64 round-trip parsing.
+- Runtime numbers are signed `Int64` and IEEE 754 binary64 `Float64`. Cross-type equality, hashing, grouping, joins, and ordering are unified without rounding `i64` through `f64` (`Int64(n) == Float64(n as f64)`, `Int64(0) == Float64(0.0) == Float64(-0.0)`). Integer-only `SUM` uses checked `i128` accumulation with checked `Int64` finalization; mixed/float `SUM`, `AVG`, and `AVG(DISTINCT)` use exact order-independent Kulisch binary64 summation (`ExactFloatSum`) returning `Float64`. Parsers reject integers outside `i64::MIN..=i64::MAX` and non-finite floats (including in pruned/ignored fields) with exact binary64 round-trip parsing.
 - Required-field pruning reduces retained values while still validating ignored JSON/CSV/regex fields in consumed lines.
 - `LIMIT` and `OFFSET` must remain demand-driven where later input or expression errors would otherwise become observable.
 - Input files must not change during a query. Plain files are read through per-worker windows (`FileRangeReader`), never memory-mapped. Parallel queues and cancellation must remain bounded and must not hide earlier errors.
-- `--max-memory` estimates retained execution state (not process RSS or output buffers) through one shared query tracker. At budgets `>= 128 KiB`, `ORDER BY`, `GROUP BY`, `DISTINCT`, `HashJoin`, and `INTERSECT`/`EXCEPT` spill to LZ4-compressed anonymous temporary files and must match in-memory results and error ordering identically.
+- `--max-memory` estimates retained execution state (not process RSS or output buffers) through one shared query tracker. At budgets `>= 128 KiB`, `ORDER BY` / Top-N (batch and row), `GROUP BY`, `DISTINCT`, `HashJoin` (batch and row), and `INTERSECT`/`EXCEPT` spill to LZ4-compressed anonymous temporary files and must match in-memory results and error ordering identically.
 - Batch output (`src/app/batch_output.rs`) must write the exact bytes of the row writers, in batch order, including every batch returned before a stream error.
 - `SELECT *` over JSONL files runs on the batch pipeline with late materialization (`star_scan.rs`); a `LIMIT` without `ORDER BY` stays on the row reader so later lines remain unread.
 - Keep `size_of::<AccumulatorState>() <= 40`.

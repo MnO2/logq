@@ -3068,6 +3068,174 @@ a_opt = "int"
         let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(actual, serde_json::json!([{"tag": "42"}]), "threads {threads}");
     }
+
+    // Multi-shard `RegexFiles` engages parallel `MorselAggregateStream` workers with
+    // `RegexPrefilter` enabled (verified via `explain --analyze --threads 4`), and a `.gz`
+    // regex file engages parallel `MorselStreamingStream` workers via `ChunkedStream`.
+    let shard_paths: Vec<std::path::PathBuf> = (0..4).map(|i| dir.path().join(format!("shard-{i}.log"))).collect();
+    let shards_spec = format!(
+        "it:regex={}",
+        shard_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    // Shards with `FALSE AND error` short-circuiting across all 4 shards:
+    std::fs::write(&shard_paths[0], "2 bad0\n3 bad1\n").unwrap();
+    std::fs::write(&shard_paths[1], "2 bad2\n1 10\n").unwrap();
+    std::fs::write(&shard_paths[2], "4 bad3\n1 20\n").unwrap();
+    std::fs::write(&shard_paths[3], "2 bad4\n1 30\n").unwrap();
+    let agg_sql = "select count(*) as n from it where a_opt = 1 and cast(tag as int) > 0";
+    let analyze_agg = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--analyze",
+            "--threads",
+            "4",
+            "--format-file",
+            fmt_path.to_str().unwrap(),
+            "--table",
+            &shards_spec,
+            agg_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        analyze_agg.status.success(),
+        "parallel prefilter agg explain --analyze failed: {}",
+        String::from_utf8_lossy(&analyze_agg.stderr)
+    );
+    let analyze_agg_stdout = String::from_utf8_lossy(&analyze_agg.stdout);
+    assert!(
+        analyze_agg_stdout.contains("MorselAggregateStream")
+            && analyze_agg_stdout.contains("source RegexFiles")
+            && analyze_agg_stdout.contains("4 workers")
+            && analyze_agg_stdout.contains("Rows: 1"),
+        "expected parallel MorselAggregateStream over RegexFiles, got:\n{analyze_agg_stdout}"
+    );
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--format-file",
+                fmt_path.to_str().unwrap(),
+                "--table",
+                &shards_spec,
+                agg_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "multi-shard FALSE AND error failed at --threads {threads}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(actual, serde_json::json!([{"n": 3}]), "threads {threads}");
+    }
+
+    // Shards with `UNKNOWN AND error` in shard 2: parallel prefilter must keep the UNKNOWN row so
+    // the later `cast(tag as int)` error surfaces deterministically in `MorselAggregateStream`.
+    std::fs::write(&shard_paths[2], "- bad_unknown\n1 20\n").unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--format-file",
+                fmt_path.to_str().unwrap(),
+                "--table",
+                &shards_spec,
+                agg_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "multi-shard UNKNOWN AND error must fail at --threads {threads}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Type Mismatch"),
+            "expected Type Mismatch at --threads {threads}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Parallel streaming (`MorselStreamingStream` over `.gz` `ChunkedStream`) with `RegexPrefilter`:
+    let gz_ok_path = dir.path().join("ok.log.gz");
+    let gz_err_path = dir.path().join("err.log.gz");
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut enc_ok = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_ok.write_all(b"2 bad0\n1 10\n3 bad1\n1 20\n").unwrap();
+        std::fs::write(&gz_ok_path, enc_ok.finish().unwrap()).unwrap();
+        let mut enc_err = GzEncoder::new(Vec::new(), Compression::fast());
+        enc_err.write_all(b"2 bad0\n1 10\n- bad_unknown\n1 20\n").unwrap();
+        std::fs::write(&gz_err_path, enc_err.finish().unwrap()).unwrap();
+    }
+    let stream_sql = "select tag from it where a_opt = 1 and cast(tag as int) > 0";
+    let analyze_stream = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--analyze",
+            "--threads",
+            "4",
+            "--format-file",
+            fmt_path.to_str().unwrap(),
+            "--table",
+            &format!("it:regex={}", gz_ok_path.display()),
+            stream_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        analyze_stream.status.success(),
+        "parallel streaming prefilter explain --analyze failed: {}",
+        String::from_utf8_lossy(&analyze_stream.stderr)
+    );
+    let analyze_stream_stdout = String::from_utf8_lossy(&analyze_stream.stdout);
+    assert!(
+        analyze_stream_stdout.contains("MorselStreamingStream") && analyze_stream_stdout.contains("Rows: 2"),
+        "expected parallel MorselStreamingStream over gzip regex file, got:\n{analyze_stream_stdout}"
+    );
+    let err_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "4",
+            "--format-file",
+            fmt_path.to_str().unwrap(),
+            "--table",
+            &format!("it:regex={}", gz_err_path.display()),
+            stream_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !err_out.status.success(),
+        "parallel streaming UNKNOWN AND error must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&err_out.stderr).contains("Type Mismatch"),
+        "expected Type Mismatch from parallel streaming prefilter, got: {}",
+        String::from_utf8_lossy(&err_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(err_out.stdout).unwrap(),
+        "{\"tag\":\"10\"}\n",
+        "rows before failing UNKNOWN row must still be emitted in parallel streaming mode"
+    );
 }
 
 /// JSONL and CSV ISO-8601 / RFC 3339 string timestamps work in `time_bucket`, `date_part`,

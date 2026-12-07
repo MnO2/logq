@@ -519,11 +519,13 @@ operators spill to LZ4-compressed anonymous temporary files (`src/execution/spil
 per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
 
 - **External `ORDER BY` & Top-N (`sort_spill.rs`, `columnar_top_n.rs`)**: when retained rows (or
-  a bounded `ColumnTopN` heap) no longer fit — or would leave too little budget for upstream
-  parallel scan queues — they are sorted and written as an LZ4-compressed run, then merged in
-  one or more passes (`kWayMerge_eq_stableSort`, `kWayMerge_passes`, `topNSpillToRuns_eq_take`,
+  a bounded `ColumnTopN` / `BoundedTopN` heap) no longer fit — or would leave too little budget
+  for upstream parallel scan queues — they are sorted and written as an LZ4-compressed run
+  (keeping `ColumnTopN`'s running cutoff across spills), then merged in one or more passes
+  (`kWayMerge_eq_stableSort`, `kWayMerge_passes`, `topNSpillToRuns_eq_take`,
   `topNSpillToRuns_passes`), reclaiming each pass's temporary file immediately when the next pass
-  consumes it. The row pipeline's `ORDER BY` spills the same way.
+  consumes it. Both the batch pipeline and the row pipeline (`sort_records`, `top_n_records`,
+  covering `SELECT * ... ORDER BY <expr> LIMIT`) spill the same way.
 - **External `GROUP BY` & Ungrouped Aggregates (`batch_groupby/{spill,ungrouped_spill}.rs`, `MorselAggregateStream`)**: when retained groups
   exceed the budget (or a per-worker soft flush threshold), partial states (including lossless
   encoded states for all 13 exact SQL/PartiQL accumulators) are hash-partitioned into `P`
@@ -540,15 +542,16 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   threshold, seen keys and remaining rows are hash-partitioned into `P` LZ4-compressed buckets,
   deduplicated independently per bucket (with recursive skew repartitioning), and k-way merged
   by input sequence number (`spillDistinct_eq_dedup`).
-- **External Grace Hash Join (`batch_hash_join/grace_spill.rs`)**: when a right-side
-  `HashJoinTable` outgrows `--max-memory`, both build and probe inputs are hash-partitioned
-  into `P` LZ4-compressed columnar batches (preserving exact `TypedColumn` layout, with a
-  dedicated absent-key lane for `NULL`/`MISSING` left keys on `LEFT JOIN`), probed per
-  partition using `HashJoinTable` + `BatchHashJoinOperator` (recursively repartitioning buckets
-  skewed across distinct keys; a single join key whose matching build-side rows alone exceed
-  `--max-memory` cannot be split further by hashing and returns `MemoryBudgetExceeded`), and
-  k-way merged by `(left_seq, match_idx)` so output order and globally earliest residual error
-  match in-memory execution (`graceHashJoin_eq_joinSpec`).
+- **External Grace Hash Join (`batch_hash_join/grace_spill.rs`, `stream/join.rs`)**: when a
+  right-side `HashJoinTable` (or row-pipeline `HashJoinStream`, e.g. `SELECT * FROM a JOIN b`)
+  outgrows `--max-memory`, both build and probe inputs are hash-partitioned into `P`
+  LZ4-compressed segments (preserving exact `TypedColumn` layout or `Record` scopes, with a
+  dedicated absent-key lane for `NULL`/`MISSING` left keys on outer joins), probed per
+  partition (recursively repartitioning buckets skewed across distinct keys; a single join key
+  whose matching build-side rows alone exceed `--max-memory` cannot be split further by hashing
+  and returns `MemoryBudgetExceeded`), and k-way merged by `(left_seq, match_idx)` so output
+  order and globally earliest residual error match in-memory execution
+  (`graceHashJoin_eq_joinSpec`).
 - **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
   `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
   per partition with exact multiset/distinct semantics (`EXCEPT` without `ALL` deduplicates

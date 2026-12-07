@@ -106,6 +106,7 @@ struct Layouts {
     plain: PathBuf,
     compressed: PathBuf,
     shards: String,
+    shard_info: Vec<(PathBuf, usize)>,
 }
 
 fn layouts(lines: &[Vec<u8>], shard_count: usize) -> Layouts {
@@ -116,6 +117,7 @@ fn layouts(lines: &[Vec<u8>], shard_count: usize) -> Layouts {
     std::fs::write(&plain, &text).unwrap();
     std::fs::write(&compressed, gzip(&text)).unwrap();
     let mut shards = Vec::new();
+    let mut shard_info = Vec::new();
     let per_shard = lines.len().div_ceil(shard_count);
     for (index, chunk) in lines.chunks(per_shard.max(1)).enumerate() {
         let data = chunk.concat();
@@ -129,12 +131,14 @@ fn layouts(lines: &[Vec<u8>], shard_count: usize) -> Layouts {
             path
         };
         shards.push(path.display().to_string());
+        shard_info.push((path, chunk.len()));
     }
     Layouts {
         _directory: directory,
         plain,
         compressed,
         shards: shards.join(","),
+        shard_info,
     }
 }
 
@@ -155,33 +159,120 @@ fn big(lines: &[Vec<u8>]) -> Big {
     }
 }
 
-/// Normalize the source filename in a `Reader Error` first line so single-file (`plain`, `gzip`)
-/// errors are compared with exact line numbers against `stdin`, while multi-file `shards`
-/// (whose line numbers are shard-local) compare the error detail.
-fn normalize_error_line(stderr: &[u8], strip_line: bool) -> Option<String> {
-    let text = String::from_utf8_lossy(stderr);
-    let line = text.lines().next()?.to_string();
-    const PREFIX: &str = "error: Reader Error: ";
-    let Some(rest) = line.strip_prefix(PREFIX) else {
-        return Some(line);
-    };
-    // Format is `<source>:<line>: <detail>` or `<source>: <detail>`.
-    let Some((prefix_part, detail)) = rest.rsplit_once(": ") else {
-        return Some(line);
-    };
-    if strip_line {
-        return Some(format!("{PREFIX}{detail}"));
-    }
-    if let Some((_, line_num)) = prefix_part.rsplit_once(':') {
-        if !line_num.is_empty() && line_num.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(format!("{PREFIX}stdin:{line_num}: {detail}"));
-        }
-    }
-    Some(format!("{PREFIX}stdin: {detail}"))
+/// Expected source-label and 1-based line-number mapping when comparing a `Reader Error`
+/// from a file or sharded table against the `stdin` reference.
+#[derive(Clone, Copy)]
+enum ErrorOrigin<'a> {
+    /// Any single-file layout whose global 1-based line number must match `stdin`.
+    SingleFile,
+    /// Exact single-file path whose `<path>:<line>` must match `stdin:<line>`.
+    ExactFile(&'a Path),
+    /// Consecutive shards `(path, line_count)` whose exact `<shard_path>:<local_line>` must
+    /// match `stdin:<global_line>`.
+    Shards(&'a [(PathBuf, usize)]),
 }
 
-/// Stdout, exit status and the error line must all equal the reference.
-fn assert_same_output(actual: &Output, reference: &Output, context: &str) {
+/// Parse `error: Reader Error: <source>[:<line>]: <detail>` from the first line of stderr.
+fn parse_reader_error(line: &str) -> Option<(&str, Option<usize>, &str)> {
+    const PREFIX: &str = "error: Reader Error: ";
+    let rest = line.strip_prefix(PREFIX)?;
+    let (prefix_part, detail) = rest.rsplit_once(": ")?;
+    if let Some((source, line_str)) = prefix_part.rsplit_once(':') {
+        if !line_str.is_empty() && line_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((source, line_str.parse::<usize>().ok(), detail));
+        }
+    }
+    Some((prefix_part, None, detail))
+}
+
+fn map_global_line_to_shard(shard_info: &[(PathBuf, usize)], global_line: usize) -> Option<(PathBuf, usize)> {
+    let mut remaining = global_line;
+    for (path, count) in shard_info {
+        if remaining <= *count {
+            return Some((path.clone(), remaining));
+        }
+        remaining -= *count;
+    }
+    None
+}
+
+/// Assert that `actual`'s first stderr line matches `reference`'s error detail, exact source
+/// filename, and exact 1-based (global or shard-local) line number.
+fn assert_same_error_line(actual: &[u8], reference: &[u8], origin: ErrorOrigin<'_>, context: &str) {
+    let actual_text = String::from_utf8_lossy(actual);
+    let reference_text = String::from_utf8_lossy(reference);
+    let actual_line = actual_text.lines().next();
+    let reference_line = reference_text.lines().next();
+    let (Some(a_line), Some(r_line)) = (actual_line, reference_line) else {
+        assert_eq!(
+            actual_line, reference_line,
+            "{context}: error differs\nactual: {actual_text}\nreference: {reference_text}"
+        );
+        return;
+    };
+    let Some((r_src, r_lineno, r_detail)) = parse_reader_error(r_line) else {
+        assert_eq!(
+            a_line, r_line,
+            "{context}: error differs\nactual: {actual_text}\nreference: {reference_text}"
+        );
+        return;
+    };
+    let Some((a_src, a_lineno, a_detail)) = parse_reader_error(a_line) else {
+        panic!("{context}: expected Reader Error, got:\nactual: {actual_text}\nreference: {reference_text}");
+    };
+    assert_eq!(
+        a_detail, r_detail,
+        "{context}: error detail differs\nactual: {actual_text}\nreference: {reference_text}"
+    );
+    match origin {
+        ErrorOrigin::SingleFile => {
+            assert_eq!(
+                a_lineno, r_lineno,
+                "{context}: error line number differs\nactual: {actual_text}\nreference: {reference_text}"
+            );
+        }
+        ErrorOrigin::ExactFile(expected_path) => {
+            assert_eq!(
+                a_src,
+                expected_path.display().to_string(),
+                "{context}: error source path differs\nactual: {actual_text}\nreference: {reference_text}"
+            );
+            assert_eq!(
+                a_lineno, r_lineno,
+                "{context}: error line number differs\nactual: {actual_text}\nreference: {reference_text}"
+            );
+        }
+        ErrorOrigin::Shards(shard_info) => {
+            if r_src == "stdin" {
+                let global_line = r_lineno.unwrap_or_else(|| {
+                    panic!("{context}: expected line number in stdin reference error: {reference_text}")
+                });
+                let (expected_shard, expected_local_line) = map_global_line_to_shard(shard_info, global_line)
+                    .unwrap_or_else(|| {
+                        panic!("{context}: global line {global_line} out of range of shards {shard_info:?}")
+                    });
+                assert_eq!(
+                    a_src,
+                    expected_shard.display().to_string(),
+                    "{context}: shard source filename differs\nactual: {actual_text}\nreference: {reference_text}"
+                );
+                assert_eq!(
+                    a_lineno,
+                    Some(expected_local_line),
+                    "{context}: shard-local line number differs\nactual: {actual_text}\nreference: {reference_text}"
+                );
+            } else {
+                assert_eq!(
+                    a_lineno, r_lineno,
+                    "{context}: error line number differs\nactual: {actual_text}\nreference: {reference_text}"
+                );
+            }
+        }
+    }
+}
+
+/// Stdout, exit status and the error line (including source and line number) must equal the reference.
+fn assert_same_output_with_origin(actual: &Output, reference: &Output, origin: ErrorOrigin<'_>, context: &str) {
     assert_eq!(
         actual.status.success(),
         reference.status.success(),
@@ -205,14 +296,12 @@ fn assert_same_output(actual: &Output, reference: &Output, context: &str) {
             String::from_utf8_lossy(&reference.stdout[from..(position + 160).min(reference.stdout.len())]),
         );
     }
-    let is_shards = context.contains("(shards,");
-    assert_eq!(
-        normalize_error_line(&actual.stderr, is_shards),
-        normalize_error_line(&reference.stderr, is_shards),
-        "{context}: error differs\nactual: {}\nreference: {}",
-        String::from_utf8_lossy(&actual.stderr),
-        String::from_utf8_lossy(&reference.stderr)
-    );
+    assert_same_error_line(&actual.stderr, &reference.stderr, origin, context);
+}
+
+/// Stdout, exit status and the error line must all equal the reference (for single-file layouts).
+fn assert_same_output(actual: &Output, reference: &Output, context: &str) {
+    assert_same_output_with_origin(actual, reference, ErrorOrigin::SingleFile, context);
 }
 
 /// The large plain file at one thread (sequential batch scan), four, and the default (one
@@ -222,7 +311,12 @@ fn assert_big_same(format: Format<'_>, big: &Big, sql: &str) -> Output {
     let table = big.plain.display().to_string();
     for threads in ["1", "4", "0"] {
         let actual = logq(format, Some(&table), None, sql, &["--threads", threads]);
-        assert_same_output(&actual, &reference, &format!("{sql} (big plain, --threads {threads})"));
+        assert_same_output_with_origin(
+            &actual,
+            &reference,
+            ErrorOrigin::ExactFile(&big.plain),
+            &format!("{sql} (big plain, --threads {threads})"),
+        );
     }
     reference
 }
@@ -233,14 +327,34 @@ fn assert_layouts_same(format: Format<'_>, layouts: &Layouts, sql: &str) -> Outp
     let reference = logq(format, None, Some(&layouts.plain), sql, &[]);
     let plain = layouts.plain.display().to_string();
     let compressed = layouts.compressed.display().to_string();
-    for (name, table, settings) in [
-        ("plain", plain.as_str(), &["1", "4"][..]),
-        ("gzip", compressed.as_str(), &["1", "4"][..]),
-        ("shards", layouts.shards.as_str(), &["1", "4", "0"][..]),
+    for (name, table, origin, settings) in [
+        (
+            "plain",
+            plain.as_str(),
+            ErrorOrigin::ExactFile(&layouts.plain),
+            &["1", "4"][..],
+        ),
+        (
+            "gzip",
+            compressed.as_str(),
+            ErrorOrigin::ExactFile(&layouts.compressed),
+            &["1", "4"][..],
+        ),
+        (
+            "shards",
+            layouts.shards.as_str(),
+            ErrorOrigin::Shards(&layouts.shard_info),
+            &["1", "4", "0"][..],
+        ),
     ] {
         for &threads in settings {
             let actual = logq(format, Some(table), None, sql, &["--threads", threads]);
-            assert_same_output(&actual, &reference, &format!("{sql} ({name}, --threads {threads})"));
+            assert_same_output_with_origin(
+                &actual,
+                &reference,
+                origin,
+                &format!("{sql} ({name}, --threads {threads})"),
+            );
         }
     }
     reference
@@ -596,35 +710,34 @@ const ERROR_QUERIES: [&str; 5] = [
 const DISTINCT: &str = "select distinct method from it";
 
 /// The failure of the reference, with as much of its output as a pipeline printed first.
-fn assert_same_failure(actual: &Output, reference: &Output, context: &str) {
+fn assert_same_failure(actual: &Output, reference: &Output, origin: ErrorOrigin<'_>, context: &str) {
     assert!(!reference.status.success(), "{context}: the reference fails");
     assert!(!actual.status.success(), "{context}: must fail");
     assert!(
         reference.stdout.starts_with(&actual.stdout),
         "{context}: printed rows the reference does not print"
     );
-    let is_shards = context.contains("(shards,");
-    assert_eq!(
-        normalize_error_line(&actual.stderr, is_shards),
-        normalize_error_line(&reference.stderr, is_shards),
-        "{context}: error differs\nactual: {}\nreference: {}",
-        String::from_utf8_lossy(&actual.stderr),
-        String::from_utf8_lossy(&reference.stderr)
-    );
+    assert_same_error_line(&actual.stderr, &reference.stderr, origin, context);
 }
 
-/// DISTINCT over tables that fail: `tables` are `(name, source)` pairs of the same bytes as
-/// `stdin`.
-fn assert_distinct_fails_alike(format: Format<'_>, stdin: &Path, tables: &[(&str, &str)]) {
+/// DISTINCT over tables that fail: `tables` are `(name, source, origin)` triples of the same
+/// bytes as `stdin`.
+fn assert_distinct_fails_alike(format: Format<'_>, stdin: &Path, tables: &[(&str, &str, ErrorOrigin<'_>)]) {
     let reference = logq(format, None, Some(stdin), DISTINCT, &[]);
-    for (name, table) in tables {
+    for &(name, table, origin) in tables {
         let sequential = logq(format, Some(table), None, DISTINCT, &["--threads", "1"]);
-        assert_same_output(&sequential, &reference, &format!("{DISTINCT} ({name}, --threads 1)"));
+        assert_same_output_with_origin(
+            &sequential,
+            &reference,
+            origin,
+            &format!("{DISTINCT} ({name}, --threads 1)"),
+        );
         for threads in ["4", "0"] {
             let actual = logq(format, Some(table), None, DISTINCT, &["--threads", threads]);
             assert_same_failure(
                 &actual,
                 &reference,
+                origin,
                 &format!("{DISTINCT} ({name}, --threads {threads})"),
             );
         }
@@ -665,9 +778,17 @@ fn a_bad_line_fails_small_tables_at_its_row_like_the_row_reader() {
             COMBINED,
             &layouts.plain,
             &[
-                ("plain", &layouts.plain.display().to_string()),
-                ("gzip", &layouts.compressed.display().to_string()),
-                ("shards", &layouts.shards),
+                (
+                    "plain",
+                    &layouts.plain.display().to_string(),
+                    ErrorOrigin::ExactFile(&layouts.plain),
+                ),
+                (
+                    "gzip",
+                    &layouts.compressed.display().to_string(),
+                    ErrorOrigin::ExactFile(&layouts.compressed),
+                ),
+                ("shards", &layouts.shards, ErrorOrigin::Shards(&layouts.shard_info)),
             ],
         );
     }
@@ -752,7 +873,15 @@ fn a_bad_line_in_the_middle_of_a_large_file_fails_at_its_row_at_every_thread_cou
                 assert!(printed > 1000, "{name}: {printed} rows before the error");
             }
         }
-        assert_distinct_fails_alike(COMBINED, &big.plain, &[("big plain", &big.plain.display().to_string())]);
+        assert_distinct_fails_alike(
+            COMBINED,
+            &big.plain,
+            &[(
+                "big plain",
+                &big.plain.display().to_string(),
+                ErrorOrigin::ExactFile(&big.plain),
+            )],
+        );
     }
 }
 
