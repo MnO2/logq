@@ -141,7 +141,6 @@ impl Node {
                 json_fields: Some(&projection),
                 scoped_projections: None,
                 memory,
-                fixed_scan: crate::execution::batch_scan::FixedScanMode::RowCompatible,
                 join_build: crate::execution::join_build::JoinBuild::Choose,
             },
         })? {
@@ -245,9 +244,6 @@ impl Node {
                 };
                 let format = match data_source {
                     DataSource::File(_, format, _) | DataSource::Files(_, format, _) => format,
-                    // JSONL, CSV/TSV and regex formats read stdin in batches; a fixed format's
-                    // batch scan reads some lines differently from its row reader
-                    // (`docs/verification.md`, section 7), so stdin keeps the row reader there.
                     DataSource::Stdin(format, _) if crate::execution::datasource::stdin_reads_in_batches(format) => {
                         format
                     }
@@ -412,12 +408,12 @@ impl Node {
     }
 
     /// Walk down the plan tree to find the datasource format and path.
-    pub(super) fn find_datasource_format(&self) -> Option<(String, std::path::PathBuf)> {
+    pub(super) fn find_datasource_format(&self) -> Option<String> {
         match self {
-            Node::DataSource(DataSource::File(path, format, _), _) => Some((format.clone(), path.clone())),
-            Node::DataSource(DataSource::Files(paths, format, _), _) => {
-                paths.first().map(|path| (format.clone(), path.clone()))
+            Node::DataSource(DataSource::File(_, format, _), _) | Node::DataSource(DataSource::Stdin(format, _), _) => {
+                Some(format.clone())
             }
+            Node::DataSource(DataSource::Files(paths, format, _), _) => (!paths.is_empty()).then(|| format.clone()),
             Node::Filter(source, _)
             | Node::Map(_, source)
             | Node::Limit(_, source)
@@ -446,38 +442,9 @@ impl Node {
             | Node::OrderBy(_, _, source)
             | Node::GroupBy(_, _, source)
             | Node::Alias(_, _, source) => source.reads_only_jsonl(),
-            _ => self.find_datasource_format().is_some_and(|(format, _)| {
-                format == "jsonl" || crate::execution::datasource::is_delimited_format(&format)
-            }),
-        }
-    }
-
-    /// The reader of the fixed-format sources (ELB, ALB, S3, Squid) at and below this node,
-    /// given the one of its parent (`RowCompatible` above the root).
-    ///
-    /// The lenient batch scan and the row reader disagree: the scan strips the quotes of a
-    /// string, skips blank lines, ends tokens differently and fails on a token that does not
-    /// parse only in the fields the query reads; the row reader keeps the quotes, fails on
-    /// such a token in any field, and returns a record of NULLs for a blank line. Which of
-    /// the two a source had was decided by where batch execution began: a plan with a computed
-    /// projection over a fixed-format source ran on rows from the root down to the first
-    /// subtree that could run in batches without one (lenient from there on), and a source
-    /// reached on rows was read by the row reader. Now that such projections run in batches,
-    /// every source keeps the reader it had: this is that descent.
-    pub(crate) fn fixed_scan_below(
-        &self,
-        parent: crate::execution::batch_scan::FixedScanMode,
-        projected_json: bool,
-        variables: &Variables,
-    ) -> crate::execution::batch_scan::FixedScanMode {
-        use crate::execution::batch_scan::FixedScanMode;
-        if parent == FixedScanMode::Lenient || matches!(self, Node::DataSource(..)) {
-            return parent;
-        }
-        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
-        match self.batch_support_with(projected_json, scoped.as_ref(), variables, false) {
-            Ok(()) => FixedScanMode::Lenient,
-            Err(_) => FixedScanMode::RowCompatible,
+            _ => self
+                .find_datasource_format()
+                .is_some_and(|format| format == "jsonl" || crate::execution::datasource::is_delimited_format(&format)),
         }
     }
 

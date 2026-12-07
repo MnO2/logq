@@ -223,11 +223,6 @@ pub(crate) fn parse_host(s: &str) -> ParseHostResult<Host> {
     })
 }
 
-/// Whether [`parse_host`] accepts `s`, without building the host.
-pub(crate) fn is_host(s: &str) -> bool {
-    host_parts(s).is_ok()
-}
-
 pub(crate) type ParseHttpRequestResult<T> = result::Result<T, ParseHttpRequestError>;
 
 #[derive(thiserror::Error, Debug)]
@@ -311,11 +306,6 @@ pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest>
         url_raw: url_raw.to_string(),
         http_version,
     })
-}
-
-/// Whether [`parse_http_request`] accepts `s`, without building the request.
-pub(crate) fn is_http_request(s: &str) -> bool {
-    http_request_parts(s).is_ok()
 }
 
 pub(crate) type ParseTimeIntervalResult<T> = result::Result<T, ParseTimeIntervalError>;

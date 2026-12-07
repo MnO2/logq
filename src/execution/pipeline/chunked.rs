@@ -10,7 +10,7 @@
 
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
-use crate::execution::batch_scan::{BatchScanOperator, FixedScanMode};
+use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::csv_batch_scan::{CsvBatchScanOperator, read_csv_header};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
@@ -67,7 +67,6 @@ pub(crate) enum ChunkFormat {
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
         pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
-        mode: FixedScanMode,
     },
 }
 
@@ -138,17 +137,13 @@ impl ChunkFormat {
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
-                mode,
-            } => Box::new(
-                BatchScanOperator::new(
-                    Box::new(reader),
-                    schema.clone(),
-                    projected_fields.clone(),
-                    filter_fields.clone(),
-                    pushed_predicate.clone(),
-                )
-                .with_mode(*mode),
-            ),
+            } => Box::new(BatchScanOperator::new(
+                Box::new(reader),
+                schema.clone(),
+                projected_fields.clone(),
+                filter_fields.clone(),
+                pushed_predicate.clone(),
+            )),
         }
     }
 }
@@ -165,8 +160,9 @@ pub(crate) struct ChunkedStreamSource {
 pub(crate) enum ChunkInput {
     /// A file, decompressed by its magic bytes or extension (`open_path`).
     Path(PathBuf),
-    /// Standard input, read as the row reader reads it (no decompression). The planner lets
-    /// a query read stdin only once (`StdinReadMoreThanOnce`), so nothing else consumes it.
+    /// Standard input, with transparent gzip and zstd magic-byte auto-decompression. The
+    /// planner lets a query read stdin only once (`StdinReadMoreThanOnce`), so nothing else
+    /// consumes it.
     Stdin,
 }
 
@@ -484,7 +480,7 @@ pub(crate) fn spawn_chunked_feeder(
             let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let opened = match &source.input {
                     ChunkInput::Path(path) => crate::execution::datasource::open_path(path),
-                    ChunkInput::Stdin => Ok(Box::new(std::io::stdin()) as Box<dyn Read>),
+                    ChunkInput::Stdin => crate::execution::datasource::open_stdin(),
                 };
                 let raw = match opened {
                     Ok(reader) => reader,

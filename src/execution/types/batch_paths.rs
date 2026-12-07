@@ -26,7 +26,7 @@ impl Node {
     /// Compute the set of field indices needed by this plan tree.
     /// Returns an empty vec for JSONL or when the format is unknown.
     pub(crate) fn compute_required_fields_for_batch(&self) -> Vec<usize> {
-        if let Some((format, _)) = self.find_datasource_format() {
+        if let Some(format) = self.find_datasource_format() {
             if !crate::execution::datasource::is_dynamic_format(&format) {
                 let schema = LogSchema::from_format(&format);
                 return crate::execution::field_analysis::extract_required_fields(self, &schema);

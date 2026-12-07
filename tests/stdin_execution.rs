@@ -185,14 +185,197 @@ fn stdin_fails_like_a_file_and_reads_in_parallel() {
     assert!(plan.contains("source ChunkedStream"), "{plan}");
 }
 
-/// Fixed formats keep the row reader on stdin (their batch scan reads some lines differently).
+/// Fixed formats (`elb`, `alb`, `s3`, `squid`) now share one unified tokenizer and quote-stripping
+/// rule across row and batch scans, run in batches on stdin, and return identical unquoted strings
+/// regardless of input source (file vs stdin) or query expression (`user_agent` vs `upper(user_agent)`).
 #[test]
-fn fixed_formats_keep_the_row_reader_on_stdin() {
+fn fixed_formats_run_in_batches_on_stdin_with_consistent_unquoted_strings() {
     let plan = run(
         &["explain", "--table", "it:elb=stdin", "select elb_status_code from it"],
         None,
     );
     let plan = String::from_utf8_lossy(&plan.stdout);
-    assert!(plan.contains("Execution pipeline: row"), "{plan}");
-    assert!(plan.contains("stdin uses the row reader"), "{plan}");
+    assert!(plan.starts_with("Execution pipeline: batch\n"), "{plan}");
+
+    let elb_bytes = std::fs::read("data/AWSELB.log").unwrap();
+    for sql in [
+        "select count(*) as n from it where user_agent like '\"%'",
+        "select user_agent from it limit 5",
+        "select upper(user_agent) as ua from it limit 5",
+        "select upper(user_agent) as ua from it where elb_status_code = '200' limit 5",
+    ] {
+        for threads in ["1", "4"] {
+            let from_file = run(
+                &[
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--table",
+                    "it:elb=data/AWSELB.log",
+                    sql,
+                ],
+                None,
+            );
+            let from_stdin = run(
+                &[
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--table",
+                    "it:elb=stdin",
+                    sql,
+                ],
+                Some(&elb_bytes),
+            );
+            assert!(
+                from_file.status.success(),
+                "{}",
+                String::from_utf8_lossy(&from_file.stderr)
+            );
+            assert!(
+                from_stdin.status.success(),
+                "{}",
+                String::from_utf8_lossy(&from_stdin.stderr)
+            );
+            assert_eq!(from_stdin.stdout, from_file.stdout, "threads={threads}: {sql}");
+        }
+    }
+    // Verify `user_agent like '"%'` is strictly 0 rows on both file and stdin.
+    let quoted_count = run(
+        &[
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "it:elb=stdin",
+            "select count(*) as n from it where user_agent like '\"%'",
+        ],
+        Some(&elb_bytes),
+    );
+    assert_eq!(String::from_utf8_lossy(&quoted_count.stdout).trim(), r#"[{"n":0}]"#);
+}
+
+/// Standard input transparently auto-decompresses gzip (including concatenated multi-member gzip)
+/// and zstd streams across JSONL, CSV, and ALB formats on both 1-thread and parallel batch paths,
+/// as well as when forced onto the row reader via `LOGQ_STDIN_ROW_READER`.
+#[test]
+fn stdin_auto_decompresses_gzip_and_zstd_streams() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let alb_bytes = std::fs::read("data/AWSALB.log").unwrap();
+    let jsonl = jsonl_rows(5_000);
+    let mut csv = b"k,s,f\n".to_vec();
+    for i in 0..5_000 {
+        writeln!(csv, "{},\"s,{}\",{}.25", i % 7, i % 13, i % 5).unwrap();
+    }
+
+    let gzip_two_members = |plain: &[u8]| -> Vec<u8> {
+        let mid = plain.len() / 2;
+        let mut out = Vec::new();
+        for part in [&plain[..mid], &plain[mid..]] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(part).unwrap();
+            out.extend_from_slice(&enc.finish().unwrap());
+        }
+        out
+    };
+    let zstd_compress = |plain: &[u8]| -> Vec<u8> { zstd::stream::encode_all(plain, 1).unwrap() };
+
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl_path = dir.path().join("t.jsonl");
+    let csv_path = dir.path().join("t.csv");
+    std::fs::write(&jsonl_path, &jsonl).unwrap();
+    std::fs::write(&csv_path, &csv).unwrap();
+
+    for (format, file_arg, plain, sql) in [
+        (
+            "jsonl",
+            format!("it:jsonl={}", jsonl_path.display()),
+            jsonl.as_slice(),
+            "select k, count(*) as n, sum(f) as s from it group by k order by k asc",
+        ),
+        (
+            "csv",
+            format!("it:csv={}", csv_path.display()),
+            csv.as_slice(),
+            "select k, count(*) as n from it group by k order by k asc",
+        ),
+        (
+            "alb",
+            "it:alb=data/AWSALB.log".to_string(),
+            alb_bytes.as_slice(),
+            "select type, user_agent, sent_bytes from it order by sent_bytes desc",
+        ),
+    ] {
+        let expected = run(
+            &["query", "--output", "json", "--threads", "4", "--table", &file_arg, sql],
+            None,
+        );
+        assert!(
+            expected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+
+        for (codec, compressed) in [("gzip", gzip_two_members(plain)), ("zstd", zstd_compress(plain))] {
+            for threads in ["1", "4"] {
+                let actual = run(
+                    &[
+                        "query",
+                        "--output",
+                        "json",
+                        "--threads",
+                        threads,
+                        "--table",
+                        &format!("it:{format}=stdin"),
+                        sql,
+                    ],
+                    Some(&compressed),
+                );
+                assert!(
+                    actual.status.success(),
+                    "{format} {codec} threads={threads}: {}",
+                    String::from_utf8_lossy(&actual.stderr)
+                );
+                assert_eq!(actual.stdout, expected.stdout, "{format} {codec} threads={threads}");
+            }
+
+            // Also verify compressed stdin works on the row reader (`LOGQ_STDIN_ROW_READER=1`).
+            let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    "1",
+                    "--table",
+                    &format!("it:{format}=stdin"),
+                    sql,
+                ])
+                .env("LOGQ_STDIN_ROW_READER", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let data = compressed.clone();
+            let mut pipe = child.stdin.take().unwrap();
+            let writer = std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            });
+            let row_out = child.wait_with_output().unwrap();
+            writer.join().unwrap();
+            assert!(
+                row_out.status.success(),
+                "{format} {codec} row: {}",
+                String::from_utf8_lossy(&row_out.stderr)
+            );
+            assert_eq!(row_out.stdout, expected.stdout, "{format} {codec} row");
+        }
+    }
 }

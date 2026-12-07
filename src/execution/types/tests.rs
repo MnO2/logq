@@ -78,7 +78,6 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                 json_fields: Some(&fields),
                 scoped_projections: None,
                 memory: &memory,
-                fixed_scan: Default::default(),
                 join_build: Default::default(),
             }),
         )
@@ -97,7 +96,6 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                     json_fields: Some(&fields),
                     scoped_projections: None,
                     memory,
-                    fixed_scan: Default::default(),
                     join_build: Default::default(),
                 }),
             )
@@ -165,7 +163,6 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
                     json_fields: Some(&empty_json),
                     scoped_projections: None,
                     memory: &default_mem,
-                    fixed_scan: Default::default(),
                     join_build: Default::default(),
                 },
             },
@@ -453,7 +450,6 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
                     json_fields: Some(&fields),
                     scoped_projections: None,
                     memory,
-                    fixed_scan: Default::default(),
                     join_build: Default::default(),
                 },
             )
@@ -515,7 +511,6 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
         json_fields: Some(&fields),
         scoped_projections: None,
         memory: &memory,
-        fixed_scan: Default::default(),
         join_build: Default::default(),
     };
     let empty_vars = Variables::new();
@@ -559,7 +554,6 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
         json_fields: Some(&fields),
         scoped_projections: None,
         memory: &memory,
-        fixed_scan: Default::default(),
         join_build: Default::default(),
     };
     let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);

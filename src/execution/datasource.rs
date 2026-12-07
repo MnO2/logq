@@ -38,14 +38,14 @@ pub(crate) fn is_time_ordered(format: &str) -> Option<&'static str> {
 }
 
 /// Whether standard input of `format` is read in batches (and in parallel, by a stream
-/// source): JSONL, CSV/TSV and the regex formats. A fixed format's batch scan reads some lines
-/// differently from its row reader (`docs/verification.md`, section 7), so stdin keeps the row
-/// reader there. `LOGQ_STDIN_ROW_READER` keeps every stdin on the row reader: the integration
-/// tests set it (`.cargo/config.toml`) because the stdin row pipeline is their reference.
-pub(crate) fn stdin_reads_in_batches(format: &str) -> bool {
+/// source). Every format shares one unified tokenizer and field semantics across row and
+/// batch scans, so all formats read stdin in batches unless `LOGQ_STDIN_ROW_READER` is set
+/// (which integration tests set in `.cargo/config.toml` to keep the stdin row pipeline as
+/// a reference oracle).
+pub(crate) fn stdin_reads_in_batches(_format: &str) -> bool {
     static ROW_READER: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("LOGQ_STDIN_ROW_READER").is_some());
-    !*ROW_READER && (format == "jsonl" || is_delimited_format(format) || is_regex_format(format))
+    !*ROW_READER
 }
 
 pub(crate) fn is_delimited_format(format: &str) -> bool {
@@ -140,95 +140,6 @@ fn parse_4digit(b: &[u8], pos: usize) -> Option<i32> {
     } else {
         None
     }
-}
-
-/// Hand-written tokenizer for log line parsing.
-/// Splits log lines into tokens, handling unquoted tokens, double-quoted strings,
-/// single-quoted strings, and bracket-enclosed strings.
-struct LogTokenizer<'a> {
-    input: &'a str,
-    pos: usize,
-}
-
-impl<'a> LogTokenizer<'a> {
-    fn new(input: &'a str) -> Self {
-        LogTokenizer { input, pos: 0 }
-    }
-}
-
-impl<'a> Iterator for LogTokenizer<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<&'a str> {
-        let bytes = self.input.as_bytes();
-        let len = bytes.len();
-
-        // Skip whitespace
-        while self.pos < len && bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-
-        if self.pos >= len {
-            return None;
-        }
-
-        match bytes[self.pos] {
-            b'"' => {
-                // Double-quoted string: return full match including quotes
-                // (matches regex behavior where find_iter returns the full match)
-                let start = self.pos;
-                self.pos += 1;
-                while self.pos < len && bytes[self.pos] != b'"' {
-                    self.pos += 1;
-                }
-                if self.pos < len {
-                    self.pos += 1;
-                } // skip closing quote
-                Some(&self.input[start..self.pos])
-            }
-            b'\'' => {
-                // Single-quoted string: return full match including quotes
-                let start = self.pos;
-                self.pos += 1;
-                while self.pos < len && bytes[self.pos] != b'\'' {
-                    self.pos += 1;
-                }
-                if self.pos < len {
-                    self.pos += 1;
-                }
-                Some(&self.input[start..self.pos])
-            }
-            b'[' => {
-                // Bracket-enclosed: return full match including brackets
-                let start = self.pos;
-                self.pos += 1;
-                while self.pos < len && bytes[self.pos] != b']' {
-                    self.pos += 1;
-                }
-                if self.pos < len {
-                    self.pos += 1;
-                }
-                Some(&self.input[start..self.pos])
-            }
-            _ => {
-                // Unquoted token: scan until whitespace, quote, or bracket
-                let start = self.pos;
-                while self.pos < len {
-                    match bytes[self.pos] {
-                        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'[' | b']' => break,
-                        _ => self.pos += 1,
-                    }
-                }
-                Some(&self.input[start..self.pos])
-            }
-        }
-    }
-}
-
-/// The row reader's tokens of one line, for tests of the batch tokenizer that mirrors it.
-#[cfg(test)]
-pub(crate) fn row_tokens(line: &str) -> impl Iterator<Item = &str> {
-    LogTokenizer::new(line)
 }
 
 #[derive(PartialEq, Eq, Debug, Clone)]
@@ -824,6 +735,34 @@ pub(crate) fn open_path(path: &Path) -> ReaderResult<Box<dyn Read>> {
     }
 }
 
+/// Open an arbitrary non-seekable reader and auto-detect gzip or zstd streams by magic bytes.
+pub(crate) fn open_reader_auto_decompress<R: Read + 'static>(mut rdr: R) -> ReaderResult<Box<dyn Read>> {
+    let mut magic = [0_u8; 4];
+    let mut filled = 0;
+    while filled < magic.len() {
+        match rdr.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ReaderError::Io(e)),
+        }
+    }
+    let prefix = &magic[..filled];
+    let chained = io::Cursor::new(prefix.to_vec()).chain(rdr);
+    if prefix.len() >= ZSTD_MAGIC.len() && prefix[..ZSTD_MAGIC.len()] == ZSTD_MAGIC {
+        Ok(Box::new(zstd::stream::read::Decoder::new(chained)?))
+    } else if prefix.len() >= GZIP_MAGIC.len() && prefix[..GZIP_MAGIC.len()] == GZIP_MAGIC {
+        Ok(Box::new(MultiGzDecoder::new(chained)))
+    } else {
+        Ok(Box::new(chained))
+    }
+}
+
+/// Open standard input with transparent gzip and zstd magic-byte auto-decompression.
+pub(crate) fn open_stdin() -> ReaderResult<Box<dyn Read>> {
+    open_reader_auto_decompress(io::stdin())
+}
+
 pub(crate) struct MultiFileReader {
     paths: VecDeque<PathBuf>,
     current: Option<Reader<Box<dyn Read>>>,
@@ -968,6 +907,10 @@ pub struct Reader<R> {
     field_names: Vec<String>,
     datatypes: Vec<DataType>,
     field_count: usize,
+    /// When set for a fixed format, only fields with `mask[i] == true` are parsed and
+    /// materialized, matching `BatchScanOperator`'s column pruning.
+    required_field_mask: Option<Vec<bool>>,
+    offsets_scratch: Vec<(usize, usize)>,
     regex_format: Option<RegexFormat>,
     json: super::json_reader::RecordDecoder,
     csv: Option<super::csv_batch_scan::CsvRowReader>,
@@ -976,14 +919,20 @@ pub struct Reader<R> {
 impl<R: io::Read> Reader<R> {
     pub fn new(builder: &ReaderBuilder, rdr: R, file_format: String) -> ReaderResult<Reader<R>> {
         let format = LogFormat::from_str(&file_format);
-        let (field_names, datatypes, field_count) = if !matches!(
+        let (field_names, datatypes, field_count, required_field_mask) = if !matches!(
             format,
             LogFormat::Jsonl | LogFormat::Csv | LogFormat::Tsv | LogFormat::Regex
         ) {
             let (field_names, datatypes, field_count) = format.field_info();
-            (field_names.clone(), datatypes.clone(), field_count)
+            let mask = builder.required_fields.as_ref().map(|proj| {
+                field_names
+                    .iter()
+                    .map(|name| proj.fields().contains_key(name))
+                    .collect::<Vec<bool>>()
+            });
+            (field_names.clone(), datatypes.clone(), field_count, mask)
         } else {
-            (Vec::new(), Vec::new(), 0)
+            (Vec::new(), Vec::new(), 0, None)
         };
         let regex_format = if let Some(path) = file_format.strip_prefix("regex:") {
             Some(RegexFormat::from_file(Path::new(path))?)
@@ -1001,6 +950,8 @@ impl<R: io::Read> Reader<R> {
             field_names,
             datatypes,
             field_count,
+            required_field_mask,
+            offsets_scratch: Vec::with_capacity(field_count),
             regex_format,
             json: super::json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
             csv,
@@ -1013,33 +964,73 @@ impl<R: io::Read> RecordRead for Reader<R> {
         if let Some(csv) = self.csv.as_mut() {
             return csv.read_record(&mut self.rdr);
         }
-        self.buf.clear();
-        let more_data = self.rdr.read_line(&mut self.buf)?;
+        if matches!(self.format, LogFormat::Regex) {
+            self.buf.clear();
+            let more_data = self.rdr.read_line(&mut self.buf)?;
+            return if more_data > 0 {
+                let variables = self.regex_format.as_ref().unwrap().parse_line(&self.buf)?;
+                Ok(Some(Record::new_with_variables(variables)))
+            } else {
+                Ok(None)
+            };
+        }
+        if matches!(self.format, LogFormat::Jsonl) {
+            self.buf.clear();
+            let more_data = self.rdr.read_line(&mut self.buf)?;
+            return if more_data > 0 {
+                let variables = self.json.decode(&self.buf)?;
+                Ok(Some(Record::new_with_variables(variables)))
+            } else {
+                Ok(None)
+            };
+        }
 
-        if more_data > 0 && matches!(self.format, LogFormat::Regex) {
-            let variables = self.regex_format.as_ref().unwrap().parse_line(&self.buf)?;
-            Ok(Some(Record::new_with_variables(variables)))
-        } else if more_data > 0 && !matches!(self.format, LogFormat::Jsonl) {
+        // Fixed formats (`elb`, `alb`, `s3`, `squid`): skip blank lines and share the exact
+        // batch tokenizer and string quote-stripping rules.
+        loop {
+            self.buf.clear();
+            let more_data = self.rdr.read_line(&mut self.buf)?;
+            if more_data == 0 {
+                return Ok(None);
+            }
+            let trimmed = self.buf.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if self
+                .required_field_mask
+                .as_ref()
+                .is_some_and(|mask| mask.iter().all(|&need| !need))
+            {
+                return Ok(Some(Record::new_with_variables(common::types::Variables::new())));
+            }
+
+            super::batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), &mut self.offsets_scratch);
             let field_names = &self.field_names;
             let datatypes = &self.datatypes;
             let field_count = self.field_count;
-
             let mut record_vars = common::types::Variables::with_capacity(field_count);
-            let mut value_cnt: usize = 0;
 
-            for (i, s) in LogTokenizer::new(&self.buf).enumerate() {
-                if i >= field_count {
-                    break;
+            for i in 0..field_count {
+                if self.required_field_mask.as_ref().is_some_and(|mask| !mask[i]) {
+                    continue;
                 }
-                let datatype = &datatypes[i];
-
-                match datatype {
+                let Some(&(start, end)) = self.offsets_scratch.get(i) else {
+                    record_vars.insert(field_names[i].clone(), Value::Null);
+                    continue;
+                };
+                let s = &trimmed[start..end];
+                match &datatypes[i] {
                     DataType::DateTime => {
                         let dt = parse_utc_timestamp(s)?;
                         record_vars.insert(field_names[i].clone(), Value::DateTime(dt));
                     }
                     DataType::String => {
-                        record_vars.insert(field_names[i].clone(), Value::String(s.into()));
+                        let stripped = super::field_parser::strip_quotes(s.as_bytes());
+                        // `s` is valid UTF-8 and `strip_quotes` removes only 1-byte ASCII quotes/brackets.
+                        let unquoted = std::str::from_utf8(stripped).expect("ASCII delimiter strip preserves UTF-8");
+                        record_vars.insert(field_names[i].clone(), Value::String(unquoted.into()));
                     }
                     DataType::Integral => {
                         let i_val = s.parse::<i64>()?;
@@ -1066,23 +1057,9 @@ impl<R: io::Read> RecordRead for Reader<R> {
                         record_vars.insert(field_names[i].clone(), Value::HttpRequest(Box::new(request)));
                     }
                 }
-
-                value_cnt += 1;
             }
 
-            //Adjust the width to be the same
-            while value_cnt < field_names.len() {
-                record_vars.insert(field_names[value_cnt].clone(), Value::Null);
-                value_cnt += 1;
-            }
-
-            let record = Record::new_with_variables(record_vars);
-            Ok(Some(record))
-        } else if more_data > 0 && matches!(self.format, LogFormat::Jsonl) {
-            let variables = self.json.decode(&self.buf)?;
-            Ok(Some(Record::new_with_variables(variables)))
-        } else {
-            Ok(None)
+            return Ok(Some(Record::new_with_variables(record_vars)));
         }
     }
 }
@@ -1261,12 +1238,17 @@ mod tests {
             Value::String("200".to_string().into()),
             Value::Int(0),
             Value::Int(42355),
-            Value::HttpRequest(Box::new(common::types::parse_http_request("GET https://example.com:443/ HTTP/1.1").unwrap())),
-            Value::String("\"Mozilla/5.0 (Windows NT 5.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/46.0.2490.80 Safari/537.36\"".into()),
+            Value::HttpRequest(Box::new(
+                common::types::parse_http_request("GET https://example.com:443/ HTTP/1.1").unwrap(),
+            )),
+            Value::String(
+                "Mozilla/5.0 (Windows NT 5.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/46.0.2490.80 Safari/537.36"
+                    .into(),
+            ),
             Value::String("ECDHE-RSA-AES128-GCM-SHA256".to_string().into()),
             Value::String("TLSv1.2".to_string().into()),
             Value::Null,
-            Value::Null
+            Value::Null,
         ];
         let expected: Option<Record> = Some(Record::new(fields, data));
 
@@ -1291,11 +1273,11 @@ mod tests {
             Value::Int(0),
             Value::Int(41690),
             Value::HttpRequest(Box::new(common::types::parse_http_request("GET http://example.com:80/?mode=json&after=&iteration=1 HTTP/1.1").unwrap())),
-            Value::String("\"Mozilla/5.0 (Linux; Android 5.1.1; Nexus 5 Build/LMY48I; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/46.0.2490.76 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/52.0.0.12.18;]\"".into()),
+            Value::String("Mozilla/5.0 (Linux; Android 5.1.1; Nexus 5 Build/LMY48I; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/46.0.2490.76 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/52.0.0.12.18;]".into()),
             Value::String("-".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String("arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/my-targets/73e2d6bc24d8a067".to_string().into()),
-            Value::String("\"Root=1-58337262-36d228ad5d99923122bbe354\"".to_string().into()),
+            Value::String("Root=1-58337262-36d228ad5d99923122bbe354".to_string().into()),
         ];
         let expected: Option<Record> = Some(Record::new(fields, data));
 
@@ -1326,20 +1308,20 @@ mod tests {
             Value::HttpRequest(Box::new(
                 common::types::parse_http_request("GET http://www.example.com:80/ HTTP/1.1").unwrap(),
             )),
-            Value::String("\"curl/7.46.0\"".to_string().into()),
+            Value::String("curl/7.46.0".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String(
                 "arn:aws:elasticloadbalancing:us-east-2:123456789012:targetgroup/my-targets/73e2d6bc24d8a067".into(),
             ),
-            Value::String("\"Root=1-58337262-36d228ad5d99923122bbe354\"".to_string().into()),
-            Value::String("\"-\"".to_string().into()),
-            Value::String("\"-\"".to_string().into()),
+            Value::String("Root=1-58337262-36d228ad5d99923122bbe354".to_string().into()),
+            Value::String("-".to_string().into()),
+            Value::String("-".to_string().into()),
             Value::String("0".to_string().into()),
             Value::String("2018-07-02T22:22:48.364000Z".to_string().into()),
-            Value::String("\"forward\"".to_string().into()),
-            Value::String("\"-\"".to_string().into()),
-            Value::String("\"-\"".to_string().into()),
+            Value::String("forward".to_string().into()),
+            Value::String("-".to_string().into()),
+            Value::String("-".to_string().into()),
         ];
         let expected: Option<Record> = Some(Record::new(fields, data));
 
@@ -1361,7 +1343,7 @@ mod tests {
                     .into(),
             ),
             Value::String("awsexamplebucket".to_string().into()),
-            Value::String("[06/Feb/2019:00:00:38 +0000]".to_string().into()),
+            Value::String("06/Feb/2019:00:00:38 +0000".to_string().into()),
             Value::String("192.0.2.3".to_string().into()),
             Value::String(
                 "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be"
@@ -1371,15 +1353,15 @@ mod tests {
             Value::String("3E57427F3EXAMPLE".to_string().into()),
             Value::String("REST.GET.VERSIONING".to_string().into()),
             Value::String("-".to_string().into()),
-            Value::String("\"GET /awsexamplebucket?versioning HTTP/1.1\"".to_string().into()),
+            Value::String("GET /awsexamplebucket?versioning HTTP/1.1".to_string().into()),
             Value::String("200".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String("113".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String("7".to_string().into()),
             Value::String("-".to_string().into()),
-            Value::String("\"-\"".to_string().into()),
-            Value::String("\"S3Console/0.4\"".to_string().into()),
+            Value::String("-".to_string().into()),
+            Value::String("S3Console/0.4".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String(
                 "s9lzHYrFp76ZVxRcpX9+5cjAnEH2ROuNkd2BHfIa6UkFVdtjf5mKR3/eTPFvsiP/XV/VLi31234="
@@ -1408,7 +1390,7 @@ mod tests {
         let data = vec![
             Value::String("1515734740.494".to_string().into()),
             Value::String("1".to_string().into()),
-            Value::String("[MASKEDIPADDRESS]".to_string().into()),
+            Value::String("MASKEDIPADDRESS".to_string().into()),
             Value::String("TCP_DENIED/407".to_string().into()),
             Value::String("3922".to_string().into()),
             Value::String("CONNECT".to_string().into()),

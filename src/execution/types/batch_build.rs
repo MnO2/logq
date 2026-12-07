@@ -24,8 +24,6 @@ impl Node {
     /// Like `try_get_batch` but with an optional row limit hint.
     /// When a LIMIT is known, it's propagated to parallel scan operators
     /// so they can stop scanning early once enough rows have been found.
-    ///
-    /// `options` are those of this node's parent (see [`BatchOptions::below`]).
     pub(crate) fn try_get_batch_limited(
         &self,
         variables: &Variables,
@@ -40,24 +38,14 @@ impl Node {
             scoped_projections,
             memory,
             join_build,
-            ..
         } = options;
-        // Builders that take this node itself get the parent's options; its children get its own.
-        let parent_options = options;
-        let options = options.below(self, variables);
         let parent_ctx = BatchPlanCtx {
-            variables,
-            registry,
-            required_fields,
-            options: parent_options,
-        };
-        let child_ctx = BatchPlanCtx {
             variables,
             registry,
             required_fields,
             options,
         };
-        let fixed_scan = options.fixed_scan;
+        let child_ctx = parent_ctx;
         match self {
             Node::DataSource(data_source, bindings) => {
                 let single_alias: Option<(String, bool)> = match bindings.as_slice() {
@@ -93,12 +81,12 @@ impl Node {
                         None => stream,
                     }
                 };
-                // Standard input is read once (`StdinReadMoreThanOnce`), as the row reader
-                // reads it: no decompression. Fixed formats keep the row reader on stdin.
+                // Standard input is read once (`StdinReadMoreThanOnce`), with transparent gzip
+                // and zstd magic-byte auto-decompression.
                 let open =
                     |data_source: &DataSource| -> crate::execution::datasource::ReaderResult<Box<dyn std::io::Read>> {
                         match data_source {
-                            DataSource::Stdin(..) => Ok(Box::new(std::io::stdin())),
+                            DataSource::Stdin(..) => crate::execution::datasource::open_stdin(),
                             DataSource::File(path, ..) => crate::execution::datasource::open_path(path),
                             DataSource::Files(..) => unreachable!("a single source"),
                         }
@@ -173,8 +161,7 @@ impl Node {
                         match open(data_source) {
                             Ok(file) => {
                                 let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
-                                let scan =
-                                    BatchScanOperator::new(reader, schema, fields, vec![], None).with_mode(fixed_scan);
+                                let scan = BatchScanOperator::new(reader, schema, fields, vec![], None);
                                 Some(Ok(wrap_scope(Box::new(scan))))
                             }
                             Err(_) => Some(Err(CreateStreamError::Io)),
@@ -305,7 +292,6 @@ impl Node {
                                     json_fields: shard_json.as_ref(),
                                     scoped_projections: None,
                                     memory: &memory,
-                                    fixed_scan,
                                     join_build,
                                 },
                             )
@@ -388,8 +374,7 @@ impl Node {
                                             all_fields,
                                             filter_fields,
                                             Some((*formula.clone(), variables.clone(), registry.clone())),
-                                        )
-                                        .with_mode(fixed_scan);
+                                        );
                                         return Some(Ok(Box::new(scan) as Box<dyn BatchStream>));
                                     }
                                     Err(_) => return Some(Err(CreateStreamError::Io)),
@@ -705,7 +690,7 @@ impl Node {
                             row_limit,
                             BatchOptions {
                                 join_build: crate::execution::join_build::JoinBuild::RightOnly,
-                                ..parent_options
+                                ..options
                             },
                         ),
                     };
@@ -806,7 +791,6 @@ impl Node {
                         json_fields: left_json.as_ref(),
                         scoped_projections: left_scoped.as_ref(),
                         memory,
-                        fixed_scan,
                         join_build,
                     },
                 ) {
@@ -831,7 +815,6 @@ impl Node {
                                 json_fields: right_json.as_ref(),
                                 scoped_projections: right_scoped.as_ref(),
                                 memory: &right_memory,
-                                fixed_scan,
                                 join_build,
                             },
                         )
@@ -870,7 +853,6 @@ impl Node {
                         json_fields: right_json.as_ref(),
                         scoped_projections: right_scoped.as_ref(),
                         memory,
-                        fixed_scan,
                         join_build,
                     },
                 ) {
@@ -894,7 +876,6 @@ impl Node {
                         json_fields: left_json.as_ref(),
                         scoped_projections: left_scoped.as_ref(),
                         memory,
-                        fixed_scan,
                         join_build,
                     },
                 ) {
@@ -930,7 +911,6 @@ impl Node {
                         json_fields: right_json.as_ref(),
                         scoped_projections: right_scoped.as_ref(),
                         memory,
-                        fixed_scan,
                         join_build,
                     },
                 ) {
@@ -954,7 +934,6 @@ impl Node {
                         json_fields: left_json.as_ref(),
                         scoped_projections: left_scoped.as_ref(),
                         memory,
-                        fixed_scan,
                         join_build,
                     },
                 ) {
@@ -985,7 +964,6 @@ impl Node {
                         json_fields: child_json.as_ref(),
                         scoped_projections: child_scoped.as_ref(),
                         memory,
-                        fixed_scan,
                         join_build,
                     },
                 ) {

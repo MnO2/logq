@@ -11,7 +11,6 @@ use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateStat
 use crate::execution::batch_hash_join::HashJoinTable;
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
-use crate::execution::batch_scan::FixedScanMode;
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::join_build::{BuildSide, JoinBuild, planned_build_side};
 use crate::execution::log_schema::LogSchema;
@@ -40,8 +39,6 @@ enum RawStage<'a> {
         equi_keys: &'a [(PathExpr, PathExpr)],
         residual: Option<&'a Formula>,
         join_type: LogicalJoinType,
-        /// The reader of the fixed-format sources below the join.
-        fixed_scan: FixedScanMode,
     },
 }
 
@@ -148,7 +145,6 @@ fn table_source(
     bindings: &[crate::common::types::Binding],
     stages_top_down: &[RawStage<'_>],
     ctx: BatchPlanCtx<'_>,
-    fixed_scan: FixedScanMode,
     allow_multi_files: bool,
 ) -> Option<CreateStreamResult<TableLeaf>> {
     let BatchPlanCtx { variables, options, .. } = ctx;
@@ -220,7 +216,6 @@ fn table_source(
                         projected_fields: plan.projected_fields,
                         filter_fields: plan.filter_fields,
                         pushed_predicate: plan.pushed_predicate,
-                        mode: fixed_scan,
                     },
                     plan.ops_start_idx,
                 )
@@ -281,7 +276,6 @@ fn table_source(
                         projected_fields: plan.projected_fields,
                         filter_fields: plan.filter_fields,
                         pushed_predicate: plan.pushed_predicate,
-                        mode: fixed_scan,
                     }
                 }
             }
@@ -457,10 +451,8 @@ fn extract_pipeline(
     } = ctx;
     let BatchOptions {
         threads,
-        json_fields,
         scoped_projections,
         memory,
-        fixed_scan,
         join_build,
         ..
     } = options;
@@ -471,9 +463,7 @@ fn extract_pipeline(
     // Walk downward collecting stages top-down.
     let mut stages_top_down: Vec<RawStage<'_>> = Vec::new();
     let mut current = node;
-    let mut fixed_scan = fixed_scan;
     loop {
-        fixed_scan = current.fixed_scan_below(fixed_scan, json_fields.is_some(), variables);
         match current {
             Node::Filter(child, formula) => {
                 stages_top_down.push(RawStage::Filter(formula));
@@ -516,7 +506,6 @@ fn extract_pipeline(
                     equi_keys,
                     residual: residual.as_deref(),
                     join_type: *join_type,
-                    fixed_scan,
                 });
                 current = left.as_ref();
             }
@@ -549,7 +538,6 @@ fn extract_pipeline(
             residual,
             join_type,
         } => {
-            let join_options = BatchOptions { fixed_scan, ..options };
             match crate::execution::join_build::bucket_join_source(
                 crate::execution::join_build::BucketJoinSpec {
                     left,
@@ -560,7 +548,7 @@ fn extract_pipeline(
                 },
                 variables,
                 registry,
-                join_options,
+                options,
             ) {
                 Ok(join) => (PipelineSource::BucketJoin(Arc::new(join)), None, 0),
                 Err(Some(error)) => return Some(Err(error)),
@@ -579,17 +567,12 @@ fn extract_pipeline(
                 }
             }
         }
-        Node::DataSource(datasource, bindings) => match table_source(
-            datasource,
-            bindings,
-            &stages_top_down,
-            ctx,
-            fixed_scan,
-            allow_multi_files,
-        )? {
-            Ok(leaf) => leaf,
-            Err(error) => return Some(Err(error)),
-        },
+        Node::DataSource(datasource, bindings) => {
+            match table_source(datasource, bindings, &stages_top_down, ctx, allow_multi_files)? {
+                Ok(leaf) => leaf,
+                Err(error) => return Some(Err(error)),
+            }
+        }
         _ => return None,
     };
 
@@ -616,22 +599,17 @@ fn extract_pipeline(
                 equi_keys,
                 residual,
                 join_type,
-                fixed_scan,
             } => {
                 if crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some() {
                     return None;
                 }
                 let right_fields = right.compute_required_fields_for_batch();
-                let join_options = BatchOptions {
-                    fixed_scan: *fixed_scan,
-                    ..options
+                let right_stream = match right.try_get_batch_limited(variables, registry, &right_fields, None, options)
+                {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(err)) => return Some(Err(err)),
+                    None => return None,
                 };
-                let right_stream =
-                    match right.try_get_batch_limited(variables, registry, &right_fields, None, join_options) {
-                        Some(Ok(stream)) => stream,
-                        Some(Err(err)) => return Some(Err(err)),
-                        None => return None,
-                    };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
                 let table = match HashJoinTable::build_with_threads(right_stream, &right_keys, memory.clone(), threads)
@@ -948,7 +926,7 @@ pub(crate) fn try_build_parallel_top_n(
                 keys,
                 &materialized,
                 group_source,
-                ctx.with_options(ctx.options.below(source_node, ctx.variables)),
+                ctx,
                 Some(TopNPruneSpec {
                     sort_columns: sort_columns.to_vec(),
                     orderings: orderings.to_vec(),

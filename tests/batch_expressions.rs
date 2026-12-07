@@ -676,7 +676,8 @@ fn fixed_format_computed_projections_run_in_batches_with_row_reader_values() {
     let sql = "select date_part(\"minute\", timestamp) as minute, time_bucket(\"5m\", timestamp) as bucket, upper(user_agent) as agent from it";
     let elb = std::fs::read("data/AWSELB.log").unwrap();
     assert_fixed_row_parity("elb", &elb, sql);
-    // Quoted strings keep their quotes, as the row reader keeps them.
+    // Quoted strings strip one pair of surrounding quotes consistently across file, stdin,
+    // plain projections, and computed projections.
     let first = values(run_bytes(
         ELB_OK.as_bytes(),
         "select upper(user_agent) as agent from it",
@@ -684,7 +685,7 @@ fn fixed_format_computed_projections_run_in_batches_with_row_reader_values() {
         false,
         "elb",
     ));
-    assert_eq!(first, vec![json!({"agent":"\"MOZILLA/5.0 (X11) AGENT\""})]);
+    assert_eq!(first, vec![json!({"agent":"MOZILLA/5.0 (X11) AGENT"})]);
     for sql in [
         "select sent_bytes * 8 / 1024 as kbit, received_bytes + sent_bytes as total from it",
         "select elb_status_code, backend_processing_time * 1000.0 + 0.5 as ms, lower(ssl_protocol) as tls from it",
@@ -843,13 +844,14 @@ fn fixed_format_parallel_batches_keep_row_order_errors_and_prefix_limits() {
     ] {
         assert_fixed_row_parity("elb", &good, sql);
     }
-    // A bad token late in the file, and an expression error (overflow) before or after it:
-    // the error of the first failing row in input order is the one raised, after the rows
-    // before it, and a prefix LIMIT that is satisfied earlier never sees either.
+    // A bad token in a READ field late in the file, and an expression error (overflow) before
+    // or after it: the error of the first failing row in input order is the one raised, after
+    // the rows before it, and a prefix LIMIT that is satisfied earlier never sees either.
     let bad_token = line_count * 3 / 4;
     for overflow_at in [bad_token - 5000, bad_token + 5000] {
         let mut lines: Vec<String> = input.lines().map(str::to_string).collect();
-        lines[bad_token] = lines[bad_token].replace(" 0.5 ", " half ");
+        let bad_target = format!(" {} {} ", bad_token % 13, bad_token);
+        lines[bad_token] = lines[bad_token].replace(&bad_target, " 1 bad ");
         lines[overflow_at] = ELB_OK.trim_end().replace(" 7 12 ", &format!(" 1 {} ", i64::MAX));
         let mut bad = lines.join("\n").into_bytes();
         bad.push(b'\n');
@@ -863,11 +865,16 @@ fn fixed_format_parallel_batches_keep_row_order_errors_and_prefix_limits() {
         ] {
             assert_fixed_row_parity("elb", &bad, sql);
         }
-        // Over a filter the source keeps the lenient scan (see the next test): the bad token
-        // is NULL, and only the overflow fails, after the rows before it.
+        // A bad token in an UNREAD field (`request_processing_time`) is skipped by column
+        // pruning, so only the overflow fails, after the rows before it.
+        let mut unread_lines: Vec<String> = input.lines().map(str::to_string).collect();
+        unread_lines[bad_token] = unread_lines[bad_token].replace(" 0.5 ", " half ");
+        unread_lines[overflow_at] = ELB_OK.trim_end().replace(" 7 12 ", &format!(" 1 {} ", i64::MAX));
+        let mut bad_unread = unread_lines.join("\n").into_bytes();
+        bad_unread.push(b'\n');
         let sql = "select sent_bytes + 1 as n from it where received_bytes = 1";
         let plain = values(run_bytes(
-            &bad,
+            &bad_unread,
             "select sent_bytes from it where received_bytes = 1 and sent_bytes < 9000000000000000000",
             1,
             false,
@@ -880,7 +887,7 @@ fn fixed_format_parallel_batches_keep_row_order_errors_and_prefix_limits() {
             .map(|sent| format!("{{\"n\":{}}}\n", sent + 1))
             .collect();
         for threads in [1, 4] {
-            let actual = run_bytes(&bad, sql, threads, false, "elb");
+            let actual = run_bytes(&bad_unread, sql, threads, false, "elb");
             assert!(!actual.status.success());
             let error = String::from_utf8_lossy(&actual.stderr);
             assert!(error.contains("exceeds the 64-bit integer range"), "{error}");
@@ -941,15 +948,14 @@ fn fixed_format_projections_over_a_filter_keep_the_field_scan_and_see_every_colu
                 .collect();
             assert_eq!(printed, before_the_bad_row, "threads={threads}: {sql}");
         }
-        // A join under a computed projection ran on rows, each side read by the row reader:
-        // the line with the bad token fails it, and without that line the strings are quoted.
+        // A join under a computed projection also strips quotes uniformly and fails on bad read fields.
         let sql = "select a.sent_bytes + b.sent_bytes as n, upper(a.user_agent) as agent from it as a join it as b on a.elb_status_code = b.elb_status_code where a.elb_status_code = '404'";
         assert!(explain_format(sql, "elb").contains("Execution pipeline: batch"));
         let failed = run_bytes(read.as_bytes(), sql, threads, false, "elb");
         assert!(String::from_utf8_lossy(&failed.stderr).contains("Reader Error"));
         let clean = format!("{ELB_OK}{other}");
         let rows = values(run_bytes(clean.as_bytes(), sql, threads, false, "elb"));
-        assert_eq!(rows, vec![json!({"n":24,"agent":"\"MOZILLA/5.0 (X11) AGENT\""})]);
+        assert_eq!(rows, vec![json!({"n":24,"agent":"MOZILLA/5.0 (X11) AGENT"})]);
     }
 }
 

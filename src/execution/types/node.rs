@@ -79,21 +79,8 @@ pub(crate) struct BatchOptions<'a> {
     pub(crate) json_fields: Option<&'a JsonProjection>,
     pub(crate) scoped_projections: Option<&'a crate::execution::field_analysis::ScopedProjections>,
     pub(crate) memory: &'a crate::execution::memory::MemoryTracker,
-    /// The reader of the fixed-format sources at and below the node whose children are being
-    /// built ([`Node::fixed_scan_below`]).
-    pub(crate) fixed_scan: crate::execution::batch_scan::FixedScanMode,
     /// Whether the hash joins at and below the node may build on their left input.
     pub(crate) join_build: crate::execution::join_build::JoinBuild,
-}
-
-impl BatchOptions<'_> {
-    /// The options for building the children of `node`, given those of its parent.
-    pub(crate) fn below(self, node: &Node, variables: &Variables) -> Self {
-        Self {
-            fixed_scan: node.fixed_scan_below(self.fixed_scan, self.json_fields.is_some(), variables),
-            ..self
-        }
-    }
 }
 
 /// Shared planning context passed through parallel pipeline planning and batch stream builders.

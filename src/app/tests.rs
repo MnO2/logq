@@ -799,7 +799,7 @@ fn test_run_explain_mode() {
         vec![vec![
             ("timestamp".to_string(), Value::String("1515734740.494".into())),
             ("elapsed".to_string(), Value::String("1".into())),
-            ("remote_host".to_string(), Value::String("[MASKEDIPADDRESS]".into())),
+            ("remote_host".to_string(), Value::String("MASKEDIPADDRESS".into())),
             ("code_and_status".to_string(), Value::String("TCP_DENIED/407".into())),
             ("bytes".to_string(), Value::String("3922".into())),
             ("method".to_string(), Value::String("CONNECT".into())),

@@ -5,11 +5,9 @@
 use crate::common::types::Variables;
 use crate::execution::batch::*;
 use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order;
-use crate::execution::batch_tokenizer::{tokenize_line_into, tokenize_line_row_compatible_into};
+use crate::execution::batch_tokenizer::tokenize_line_into;
 use crate::execution::datasource::DataType;
-use crate::execution::field_parser::{
-    parse_field_column, parse_field_column_row_compatible, parse_field_column_selected, validate_field_row_compatible,
-};
+use crate::execution::field_parser::{parse_field_column, parse_field_column_selected};
 use crate::execution::log_schema::LogSchema;
 use crate::execution::types::{Formula, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -26,24 +24,6 @@ use std::sync::Arc;
 pub(crate) enum ScanAggregation {
     /// COUNT(*) — count all rows passing the filter.
     CountStar,
-}
-
-/// What a fixed-format scan makes of a line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FixedScanMode {
-    /// The scan of plans that never ran on the row pipeline: blank lines are skipped, quotes
-    /// and brackets around a string are stripped, and only the fields the query reads are
-    /// looked at — the pushed-down WHERE's fields of every row, the projected fields of the
-    /// rows that pass it. A token of those that the row reader rejects ends the scan with
-    /// the reader's error after the rows before it; one in any other field is not seen.
-    #[default]
-    Lenient,
-    /// Exactly the row reader (`Reader::read_record`), for plans that used to fall back to
-    /// it: every line is a record, strings keep their quotes, tokens end where the row
-    /// tokenizer ends them, and a line with a token the row reader rejects — in any of its
-    /// fields, read or not, whether or not the WHERE keeps the row — ends the scan with that
-    /// reader's error after the rows before it.
-    RowCompatible,
 }
 
 /// Arena-style storage for batch lines. Stores all line bytes in a single
@@ -112,7 +92,6 @@ pub(crate) struct BatchScanOperator {
     /// The line after the arena's lines failed to read (an I/O error or invalid UTF-8). The
     /// row reader returns the rows before it first, so its Reader Error follows theirs.
     read_failed: bool,
-    mode: FixedScanMode,
 }
 
 impl BatchScanOperator {
@@ -154,13 +133,7 @@ impl BatchScanOperator {
             scan_aggregation: None,
             failed: DeferredError::default(),
             read_failed: false,
-            mode: FixedScanMode::Lenient,
         }
-    }
-
-    pub(crate) fn with_mode(mut self, mode: FixedScanMode) -> Self {
-        self.mode = mode;
-        self
     }
 
     pub fn with_scan_aggregation(mut self, agg: ScanAggregation, output_schema: BatchSchema) -> Self {
@@ -191,148 +164,6 @@ impl BatchScanOperator {
                     self.read_failed = true;
                     break;
                 }
-            }
-        }
-    }
-
-    /// Row-reader framing: every line is a record, blank ones too, and keeps its terminator
-    /// (a quoted token that is never closed runs to the end of the line, terminator included).
-    /// A line that fails to read ends the input after the complete lines before it and sets
-    /// `read_failed`, as in [`Self::read_lines`].
-    fn read_lines_row_compatible(&mut self) {
-        self.arena.clear();
-        while self.arena.len() < BATCH_SIZE {
-            self.buf.clear();
-            match self.reader.read_line(&mut self.buf) {
-                Ok(0) => {
-                    self.done = true;
-                    break;
-                }
-                Ok(_) => self.arena.push_line(self.buf.as_bytes()),
-                Err(_) => {
-                    self.done = true;
-                    self.read_failed = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    /// One batch of a [`FixedScanMode::RowCompatible`] scan.
-    ///
-    /// The row reader decodes every field of a line before it returns the record, so the
-    /// first line with a rejected token in any field is the first failing row: the rows
-    /// before it are passed on (through the pushed-down predicate, evaluated on those rows
-    /// only) and the reader's error is raised on the next pull. A predicate that fails on an
-    /// earlier row raises its own error instead, as the row filter would.
-    fn next_batch_row_compatible(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        debug_assert!(
-            self.scan_aggregation.is_none(),
-            "row-compatible scans do not count in the scan"
-        );
-        loop {
-            if self.done {
-                return Ok(None);
-            }
-            self.read_lines_row_compatible();
-            let read_failed = self.read_failed;
-            let len = self.arena.len();
-            if len == 0 {
-                return if read_failed {
-                    Err(StreamError::Reader)
-                } else {
-                    Ok(None)
-                };
-            }
-            let field_count = self.schema.field_count();
-            self.field_offsets.clear();
-            self.field_spans.clear();
-            for &(start, end) in &self.arena.spans {
-                tokenize_line_row_compatible_into(&self.arena.data[start..end], field_count, &mut self.offsets_scratch);
-                let first = self.field_offsets.len();
-                self.field_offsets.extend_from_slice(&self.offsets_scratch);
-                self.field_spans.push((first, self.field_offsets.len()));
-            }
-            let lines = self.arena.to_slices();
-            let line_fields: Vec<&[(usize, usize)]> = self
-                .field_spans
-                .iter()
-                .map(|&(start, end)| &self.field_offsets[start..end])
-                .collect();
-
-            // The first row the row reader rejects; `len` when it accepts every line.
-            let mut limit = len;
-            let mut parsed: Vec<Option<TypedColumn>> = (0..field_count).map(|_| None).collect();
-            for (field_idx, column) in parsed.iter_mut().enumerate() {
-                let datatype = self.schema.field_type(field_idx);
-                if self.projected_fields.contains(&field_idx) || self.filter_field_indices.contains(&field_idx) {
-                    *column = Some(parse_field_column_row_compatible(
-                        &lines,
-                        &line_fields,
-                        field_idx,
-                        &datatype,
-                        &mut limit,
-                    ));
-                } else {
-                    validate_field_row_compatible(&lines, &line_fields, field_idx, &datatype, &mut limit);
-                }
-            }
-            let mut failure = (limit < len || read_failed).then_some(StreamError::Reader);
-            let mut selection = if limit == len {
-                SelectionVector::All
-            } else {
-                SelectionVector::All.before(limit, len)
-            };
-
-            if let Some((formula, variables, registry)) = &self.pushed_predicate {
-                let filter_batch = ColumnBatch {
-                    columns: self
-                        .filter_field_indices
-                        .iter()
-                        .map(|&field_idx| parsed[field_idx].clone().expect("filter fields are parsed"))
-                        .collect(),
-                    names: self
-                        .filter_field_indices
-                        .iter()
-                        .map(|&field_idx| self.schema.field_name(field_idx).to_string())
-                        .collect(),
-                    selection,
-                    len,
-                };
-                selection = match evaluate_batch_predicate_in_row_order(formula, &filter_batch, variables, registry) {
-                    Ok(passed) => SelectionVector::Bitmap(passed),
-                    Err(predicate) => {
-                        failure = Some(predicate.error);
-                        SelectionVector::Bitmap(predicate.passed)
-                    }
-                };
-            }
-            if failure.is_some() {
-                self.done = true;
-            }
-            let last_use =
-                |position: usize, field_idx: usize| !self.projected_fields[position + 1..].contains(&field_idx);
-            let batch = ColumnBatch {
-                columns: self
-                    .projected_fields
-                    .iter()
-                    .enumerate()
-                    .map(|(position, &field_idx)| {
-                        if last_use(position, field_idx) {
-                            parsed[field_idx].take().expect("projected fields are parsed")
-                        } else {
-                            parsed[field_idx].clone().expect("projected fields are parsed")
-                        }
-                    })
-                    .collect(),
-                names: self.batch_schema.names.clone(),
-                selection,
-                len,
-            };
-            match failure {
-                Some(error) => return self.failed.defer(batch, error),
-                None if batch.selection.any_active(len) => return Ok(Some(batch)),
-                None => {}
             }
         }
     }
@@ -515,9 +346,6 @@ impl BatchScanOperator {
 impl BatchStream for BatchScanOperator {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         self.failed.raise()?;
-        if self.mode == FixedScanMode::RowCompatible {
-            return self.next_batch_row_compatible();
-        }
         // Scan-time aggregation: consume all input, return single-row result
         if self.scan_aggregation.is_some() {
             return self.next_batch_aggregated();
