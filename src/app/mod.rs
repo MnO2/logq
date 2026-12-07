@@ -261,6 +261,16 @@ fn render_planning_error(
             "scalar subquery with several columns",
             Some("select a single expression in the subquery".to_string()),
         ),
+        ParseError::OrderByNotInDistinct(_) => (
+            find_identifier(query, "order"),
+            "ORDER BY outside the SELECT DISTINCT list",
+            Some("select the ORDER BY path too, or drop DISTINCT".to_string()),
+        ),
+        ParseError::OrderByNotGrouped(_) => (
+            find_identifier(query, "order"),
+            "ORDER BY outside the grouped output",
+            Some("order by a GROUP BY key or an aggregate's output name".to_string()),
+        ),
         ParseError::StdinReadMoreThanOnce(_) => (
             0,
             "stdin read more than once",

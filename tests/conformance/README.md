@@ -27,6 +27,8 @@ against `input.jsonl` and checks its complete expected answer. Regenerate with
 | having_global_aggregate | `select count(*) as n from it having count(*) = 4` |
 | duplicate_aggregate_alias_topn | `select category, count(*) as n, sum(uid) as n from it group by category order by n desc limit 1` |
 | projection_alias | `select uid as id from it order by id desc limit 2` |
+| order_by_unselected_column | `select person from it order by score desc` |
+| order_by_renamed_column | `select uid as id, person from it order by uid desc limit 2` |
 | in_followed_by_order | `select uid from it where uid in (1,3) order by uid desc` |
 | not_in_followed_by_limit | `select uid from it where uid not in (1,3) limit 1` |
 | projection_one | `select uid from it order by uid asc` |

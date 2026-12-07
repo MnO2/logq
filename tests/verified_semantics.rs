@@ -3063,3 +3063,114 @@ a_opt = "int"
         assert_eq!(actual, serde_json::json!([{"tag": "42"}]), "threads {threads}");
     }
 }
+
+const ORDER_INPUT: &str = concat!(
+    "{\"id\":\"a\",\"v\":1,\"n\":{\"x\":5},\"m\":{\"x\":3},\"k\":1}\n",
+    "{\"id\":\"b\",\"v\":3,\"n\":{\"x\":9},\"m\":{\"x\":1},\"k\":2}\n",
+    "{\"id\":\"c\",\"v\":2,\"n\":{\"x\":7},\"m\":{\"x\":2},\"k\":1}\n",
+);
+
+/// `Logq.runQuery_orderInput`: an ORDER BY path that is not an output column sorts by the input
+/// row, as in SQL. A single name is an output column when the SELECT list has one by that name;
+/// any other path is an input expression unless it is a selected path or starts with a column
+/// selected under its own name. These queries used to sort by a path evaluated on the
+/// projected row, where it was MISSING on every row, and returned the input order.
+#[test]
+fn order_by_sorts_by_input_columns_outside_the_select_list() {
+    for (sql, expected) in [
+        (
+            "select id, v as w from it order by v desc",
+            r#"[{"id":"b","w":3},{"id":"c","w":2},{"id":"a","w":1}]"#,
+        ),
+        (
+            "select id, n.x from it order by n.x desc",
+            r#"[{"id":"b","x":9},{"id":"c","x":7},{"id":"a","x":5}]"#,
+        ),
+        (
+            "select id from it order by n.x desc",
+            r#"[{"id":"b"},{"id":"c"},{"id":"a"}]"#,
+        ),
+        (
+            "select id from it order by v desc limit 2",
+            r#"[{"id":"b"},{"id":"c"}]"#,
+        ),
+        ("select id from it order by v desc limit 1 offset 1", r#"[{"id":"c"}]"#),
+        (
+            "select id from it order by v desc offset 1",
+            r#"[{"id":"c"},{"id":"a"}]"#,
+        ),
+        (
+            "select id, v + 1 from it order by k desc, v",
+            r#"[{"id":"b","_1":4},{"id":"a","_1":2},{"id":"c","_1":3}]"#,
+        ),
+        // An output name shadows the input column of the same name only as a whole name: the
+        // path `n.x` is the input's `n.x`, not the selected `m.x` (DuckDB and PostgreSQL agree).
+        (
+            "select id, m as n from it order by n.x",
+            r#"[{"id":"a","n":{"x":3}},{"id":"c","n":{"x":2}},{"id":"b","n":{"x":1}}]"#,
+        ),
+        (
+            "select v as id, id as v from it order by v",
+            r#"[{"id":1,"v":"a"},{"id":3,"v":"b"},{"id":2,"v":"c"}]"#,
+        ),
+        // A repeated output name keeps its last value at its last position.
+        (
+            "select id as x, k, v as x from it order by n.x desc",
+            r#"[{"k":2,"x":3},{"k":1,"x":2},{"k":1,"x":1}]"#,
+        ),
+        // DISTINCT sorts by a selected path, or a path into a column selected under its name.
+        (
+            "select distinct n from it order by n.x desc",
+            r#"[{"n":{"x":9}},{"n":{"x":7}},{"n":{"x":5}}]"#,
+        ),
+        (
+            "select distinct n.x from it order by n.x",
+            r#"[{"x":5},{"x":7},{"x":9}]"#,
+        ),
+        // A grouped query sorts by a GROUP BY key named by its expression.
+        (
+            "select k as kk, count(*) as c from it group by k order by k desc",
+            r#"[{"kk":2,"c":1},{"kk":1,"c":2}]"#,
+        ),
+        (
+            "select n.x, count(*) as c from it group by n.x order by n.x desc",
+            r#"[{"x":9,"c":1},{"x":7,"c":1},{"x":5,"c":1}]"#,
+        ),
+    ] {
+        assert_all(ORDER_INPUT, sql, expected);
+    }
+
+    // Projecting the sort column away keeps MISSING and NULL apart.
+    assert_all(
+        concat!(
+            "{\"id\":\"a\",\"v\":1,\"n\":{\"x\":5}}\n",
+            "{\"id\":\"d\",\"n\":{\"x\":6}}\n",
+            "{\"id\":\"e\",\"v\":null,\"n\":{\"x\":8}}\n",
+            "{\"id\":\"c\",\"v\":2,\"n\":{\"x\":7}}\n",
+        ),
+        "with s as (select id, v as w from it order by n.x) select id, w is missing as m, w is null as u from s",
+        concat!(
+            r#"[{"id":"a","m":false,"u":false},{"id":"d","m":true,"u":false},"#,
+            r#"{"id":"c","m":false,"u":false},{"id":"e","m":false,"u":true}]"#,
+        ),
+    );
+}
+
+/// An ORDER BY path that would sort `SELECT DISTINCT` rows, or the groups of an aggregate query,
+/// by a value outside them is an error, as in SQL; it used to be MISSING on every row.
+#[test]
+fn order_by_outside_distinct_or_grouped_output_is_an_error() {
+    for sql in [
+        "select distinct id from it order by v",
+        "select distinct id, m as n from it order by n.x",
+    ] {
+        assert_all_fail(ORDER_INPUT, sql, "must name a column of the SELECT DISTINCT list");
+    }
+    for sql in [
+        "select k, count(*) as c from it group by k order by v",
+        "select count(*) as c from it order by v",
+        "select k, sum(v) as s from it group by k order by n.x",
+    ] {
+        assert_all_fail(ORDER_INPUT, sql, "must name an output column or a GROUP BY key");
+    }
+}

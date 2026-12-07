@@ -3,5 +3,6 @@
 mod aggregate_input;
 mod having;
 mod optimizer;
+mod order_by;
 pub mod parser;
 pub mod types;

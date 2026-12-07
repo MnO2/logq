@@ -24,7 +24,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/app/` | Parse/plan orchestration (`mod.rs`), diagnostics, library entry points, batch-native output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction, `HAVING` binding (`having.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction, `HAVING` binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator.rs`) |
 | `src/execution/stream.rs` | Row records and pull operators |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `state.rs`, `column_builder.rs`, `spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
@@ -121,6 +121,16 @@ hidden aggregates, then removes hidden outputs after HAVING and before
 DISTINCT/ORDER/LIMIT. Nested aggregate calls are rejected. HAVING-only aggregates
 require explicit GROUP BY when SELECT contains no aggregate, matching the current
 grouped-projection subset rather than silently discarding SELECT expressions.
+
+`logical/order_by.rs` resolves ORDER BY keys against the query block's output as SQL scopes
+them (DuckDB and PostgreSQL agree): a single name is an output column when the SELECT list
+has one by that name, and any other key is an input expression. A key equal to a selected
+path or GROUP BY key, or a path into a column selected under its own name, reads that output
+column. Any other input key of a SELECT list without aggregates or DISTINCT is projected as a
+hidden column after the SELECT list (a name no output column has); `OrderBy` sorts by it and a
+final `Map` above `Limit` keeps the visible columns, so `LIMIT` over `ORDER BY` stays one top-N
+operator and the parallel scan projects the key (`runQuery_orderInput`). Under DISTINCT or an
+aggregate such a key is a planning error (`OrderByNotInDistinct`, `OrderByNotGrouped`).
 
 `logical/optimizer.rs` runs five semantics-preserving logical passes (`optimize_plan`)
 after logical planning:

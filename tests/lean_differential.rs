@@ -4,7 +4,8 @@
 //! code. This test ties the two together. It generates random JSONL tables with NULL, MISSING,
 //! mixed numeric types, strings with line breaks and wildcards, and random queries over them
 //! (projections, WHERE with three-valued logic, CASE, COALESCE, NULLIF, CAST, arithmetic,
-//! LIKE, IN, BETWEEN, DISTINCT, GROUP BY with COUNT/SUM/AVG/MIN/MAX, ORDER BY, LIMIT). Every
+//! LIKE, IN, BETWEEN, DISTINCT, GROUP BY with COUNT/SUM/AVG/MIN/MAX, ORDER BY on output and
+//! input columns, LIMIT). Every
 //! query runs through `logq-model` — the Lean interpreter compiled to a native executable,
 //! evaluating the very definitions the theorems are about — and through the logq CLI on three
 //! pipelines:
@@ -738,7 +739,7 @@ impl Gen<'_> {
         // whole input for DISTINCT, whereas logq stops reading once LIMIT is satisfied.
         let (order, limit, offset) = if distinct {
             if self.rng.chance(60) {
-                let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
+                let order = self.distinct_order(&columns);
                 (order, self.limit(), self.offset())
             } else {
                 (Vec::new(), None, self.offset())
@@ -752,9 +753,41 @@ impl Gen<'_> {
                     }
                 }
             }
+            if self.rng.chance(30) {
+                self.push_input_keys(&mut order);
+            }
             (order, self.limit(), self.offset())
         };
         self.scan_sql(distinct, &columns, &filter, &order, limit, offset)
+    }
+
+    /// ORDER BY keys on input columns, which the outputs (`c0`, `c1`, …) never name: a key the
+    /// SELECT list selects as a bare column reads that output, any other a hidden column
+    /// (`runQuery_orderInput`).
+    fn push_input_keys(&mut self, order: &mut Vec<(String, bool)>) {
+        for _ in 0..1 + self.rng.below(2) {
+            let key = (
+                self.rng.pick(&["k", "x", "y", "s", "b"]).to_string(),
+                self.rng.chance(50),
+            );
+            let at = self.rng.below(order.len() + 1);
+            order.insert(at, key);
+        }
+    }
+
+    /// ORDER BY every output column of a DISTINCT scan, a bare column sometimes by its input name
+    /// (`SELECT DISTINCT x AS c0 … ORDER BY x`), which reads the same output column.
+    fn distinct_order(&mut self, columns: &[(String, E)]) -> Vec<(String, bool)> {
+        columns
+            .iter()
+            .map(|(c, e)| {
+                let key = match e {
+                    E::Col(name) if self.rng.chance(50) => (*name).to_string(),
+                    _ => c.clone(),
+                };
+                (key, self.rng.chance(50))
+            })
+            .collect()
     }
 
     /// `SELECT DISTINCT` over mostly plain columns, the shape whose parallel pipeline groups
@@ -772,7 +805,7 @@ impl Gen<'_> {
             .collect();
         let filter = self.rng.chance(50).then(|| self.cond(1));
         let (order, limit, offset) = if self.rng.chance(30) {
-            let order: Vec<_> = columns.iter().map(|(c, _)| (c.clone(), self.rng.chance(50))).collect();
+            let order = self.distinct_order(&columns);
             (order, self.limit(), self.offset())
         } else {
             (Vec::new(), None, self.offset())
@@ -837,11 +870,14 @@ impl Gen<'_> {
             .collect();
         let filter = self.rng.chance(40).then(|| self.cond(1));
         let keys = 1 + self.rng.below(columns.len());
-        let order: Vec<_> = columns
+        let mut order: Vec<_> = columns
             .iter()
             .take(keys)
             .map(|(c, _)| (c.clone(), self.rng.chance(50)))
             .collect();
+        if self.rng.chance(35) {
+            self.push_input_keys(&mut order);
+        }
         let limit = Some(self.rng.pick(&[0usize, 1, 2, 3, 4, 5, 7, 50]));
         let offset = self.rng.chance(45).then(|| self.rng.pick(&[0usize, 1, 2, 3, 5, 50]));
         self.scan_sql(false, &columns, &filter, &order, limit, offset)
@@ -1955,7 +1991,7 @@ impl Gen<'_> {
             for i in 2..ncols {
                 proj.push((format!("c{i}"), self.scoped_expr(&BOTH_COLS, 1)));
             }
-            let order: Vec<(String, bool)> = if self.rng.chance(60) {
+            let mut order: Vec<(String, bool)> = if self.rng.chance(60) {
                 let n = 1 + self.rng.below(proj.len());
                 proj.iter()
                     .take(n)
@@ -1964,6 +2000,26 @@ impl Gen<'_> {
             } else {
                 Vec::new()
             };
+            if distinct {
+                // A selected column by its input path reads the same output column.
+                for (key, _) in order.iter_mut() {
+                    let input = match key.as_str() {
+                        "c0" => "a.k",
+                        "c1" => "b.k",
+                        _ => continue,
+                    };
+                    if self.rng.chance(50) {
+                        *key = input.to_string();
+                    }
+                }
+            } else if self.rng.chance(30) {
+                // Input columns of either side, selected or not (`runQuery_orderInput`).
+                for _ in 0..1 + self.rng.below(2) {
+                    let key = (self.rng.pick(&BOTH_COLS).to_string(), self.rng.chance(50));
+                    let at = self.rng.below(order.len() + 1);
+                    order.insert(at, key);
+                }
+            }
             let limit: Option<usize> = if self.rng.chance(45) {
                 Some(self.rng.pick(&[0usize, 1, 2, 4, 8, 50]))
             } else {

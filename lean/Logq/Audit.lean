@@ -136,9 +136,11 @@ assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f
   f64InI64Range_iff_specCmp f64NumKey_intToF64 intToF64_exact
   prefixKey64_monotone prefixKey64_exact_interior
 
--- The reference interpreter, HAVING hidden-aggregate rewrite, pushdown counterexamples, and nested JSON pruning.
+-- The reference interpreter, ORDER BY input keys, HAVING hidden-aggregate rewrite, pushdown counterexamples,
+-- and nested JSON pruning.
 assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
   scanRows_offset_prefix runQuery_limit_zero
+  runQuery_orderInput
   having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound having_pushdown_sum_error_unsound
   pruneJson_all_id pruneJson_lookup_eq decodePruned_isSome_iff decodePruned_lookup_eq
 
