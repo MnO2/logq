@@ -242,3 +242,71 @@ fn analyze_shows_top_n_keeping_one_heap_per_worker_over_chunks() {
     };
     assert_eq!(answers(4), answers(1), "{sql}");
 }
+
+/// `ORDER BY` an input column outside the SELECT list projects it as a hidden column of the
+/// parallel scan, so `LIMIT` keeps the per-worker top-N heaps and a full sort keeps the parallel
+/// scan; one projection above drops the column. The answers equal those of the query that
+/// selects the sort column, without it.
+#[test]
+fn analyze_shows_hidden_sort_columns_keeping_the_parallel_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.jsonl");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    let padding = "p".repeat(120);
+    for i in 0..120_000u64 {
+        writeln!(
+            file,
+            r#"{{"k":{},"v":{},"n":{{"x":{}}},"pad":"{padding}"}}"#,
+            i % 7,
+            (i * 7_919) % 10_007,
+            (i * 104_729) % 100_003
+        )
+        .unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    let spec = format!("jsonl={}", path.display());
+    let answers = |sql: &str, threads: usize| -> Vec<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--threads", &threads.to_string()])
+            .args(["--table", &format!("it:{spec}"), sql])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let without = |rows: Vec<serde_json::Value>, column: &str| -> Vec<serde_json::Value> {
+        rows.into_iter()
+            .map(|mut row| {
+                row.as_object_mut().unwrap().remove(column).unwrap();
+                row
+            })
+            .collect()
+    };
+    for (sql, stage, explicit, column) in [
+        (
+            "select k from it order by v desc, k limit 5",
+            "MorselTopNStream [source FileJson, 4 workers, stages [SimpleProject], top-N 5]",
+            "select k, v from it order by v desc, k limit 5",
+            "v",
+        ),
+        (
+            "select k from it order by n.x desc limit 3 offset 2",
+            "MorselTopNStream [source FileJson, 4 workers, stages [ExpressionProject], top-N 5]",
+            "select k, n.x as h from it order by h desc limit 3 offset 2",
+            "h",
+        ),
+        (
+            "select k, v as w from it order by n.x, v",
+            "MorselStreamingStream [source FileJson, 4 workers",
+            "select k, v as w, n.x as h from it order by h, w",
+            "h",
+        ),
+    ] {
+        let output = explain_analyze(&[("it", &spec)], sql, 4, None);
+        assert!(output.contains(stage), "{output}");
+        let expected = without(answers(explicit, 1), column);
+        assert_eq!(answers(sql, 4), expected, "{sql}");
+        assert_eq!(answers(sql, 1), expected, "{sql}");
+    }
+}

@@ -16,14 +16,15 @@ An executable semantics for the query fragment that the differential test
   row and batch filters do (`evalCond_eq_eval` connects the interpreter to `Logq.Formula`);
 * grouping with first-occurrence order and the accumulators of `Logq.Aggregate`
   (f64 sums, as in Rust);
-* ORDER BY as the stable sort of `Logq.Sort` under `compare_values` (`Value.sortCmp`);
+* ORDER BY as the stable sort of `Logq.Sort` under `compare_values` (`Value.sortCmp`), by output
+  columns or, through hidden columns, by input columns (`runQuery_orderInput`);
 * LIMIT demand-driven for scans: rows after the last needed one are not evaluated, so their
   errors are not observed (`runScan_limit_prefix`).
 
 The fragment: `SELECT [DISTINCT] e AS c, … FROM it [WHERE p] [ORDER BY c [ASC|DESC], …]
-[LIMIT n]` and `SELECT k, …, agg(e) AS c, … FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …]
-[LIMIT n]`, with column references, literals, `+ - * /`, CASE, COALESCE, NULLIF, CAST,
-comparisons, AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, BETWEEN (desugared),
+[LIMIT n]` (an ORDER BY key names an output or an input column) and `SELECT k, …, agg(e) AS c,
+… FROM it [WHERE p] [GROUP BY k, …] [ORDER BY …] [LIMIT n]`, with column references, literals,
+`+ - * /`, CASE, COALESCE, NULLIF, CAST, comparisons, AND/OR/NOT, IS [NOT] NULL/MISSING, [NOT] LIKE, [NOT] IN, BETWEEN (desugared),
 and COUNT(*)/COUNT/SUM/AVG/MIN/MAX.
 -/
 
@@ -445,6 +446,47 @@ def orderRows (cols : List String) (order : List (String × Dir)) (rows : List (
   let dirs : List Dir := order.map (·.2)
   Sort.directSort sortCmp keys dirs rows
 
+/-- ORDER BY over key positions: the stable sort of `Logq.Sort` by `compare_values` of the values
+at `pos` (a position past the row reads NULL). `orderRows` is the case of output-column names. -/
+def orderRowsAt (pos : List Nat) (dirs : List Dir) (rows : List (List Value)) :
+    List (List Value) :=
+  Sort.directSort sortCmp (pos.map fun i (vs : List Value) => vs.getD i .null) dirs rows
+
+/-- Whether a projection item passes the input column `c` through unchanged (`c AS w`). -/
+def selectsCol (c : String) (item : String × Expr) : Bool :=
+  match item.2 with
+  | .col n => n == c
+  | _ => false
+
+/-- The output position an ORDER BY key of a scan reads (`src/logical/order_by.rs`): the output
+column of that name, or else an output column that selects the input column of that name
+(`SELECT v AS w … ORDER BY v`); `none` for an input column outside the SELECT list. -/
+def orderSlot (proj : List (String × Expr)) (c : String) : Option Nat :=
+  if (proj.map (·.1)).contains c then some ((proj.map (·.1)).findIdx (· == c))
+  else if proj.any (selectsCol c) then some (proj.findIdx (selectsCol c))
+  else none
+
+/-- The hidden columns of a sorted scan: the input column of every ORDER BY key, projected after
+the SELECT list. A key with an output slot does not read its hidden column (Rust projects only
+the other keys, once each). -/
+def orderHidden (order : List (String × Dir)) : List (String × Expr) :=
+  order.map fun (c, _) => (c, Expr.col c)
+
+/-- The position each ORDER BY key reads in a row projected by `proj ++ orderHidden order`. -/
+def orderPositions (proj : List (String × Expr)) (order : List (String × Dir)) : List Nat :=
+  order.zipIdx.map fun ((c, _), j) => (orderSlot proj c).getD (proj.length + j)
+
+/-- ORDER BY of a SELECT DISTINCT scan: keys read output slots only (Rust rejects any other key,
+`ParseError::OrderByNotInDistinct`, so a key without a slot reads NULL here and is never run). -/
+def orderDistinct (proj : List (String × Expr)) (order : List (String × Dir))
+    (rows : List (List Value)) : List (List Value) :=
+  orderRowsAt (order.map fun (c, _) => (orderSlot proj c).getD proj.length) (order.map (·.2)) rows
+
+/-- Sort rows projected by `proj ++ orderHidden order`, then drop the hidden columns. -/
+def orderScan (proj : List (String × Expr)) (order : List (String × Dir))
+    (rows : List (List Value)) : List (List Value) :=
+  (orderRowsAt (orderPositions proj order) (order.map (·.2)) rows).map (·.take proj.length)
+
 /-- `drop` for an optional OFFSET followed by `take` for an optional LIMIT. -/
 def applyOffsetLimit (off lim : Option Nat) (rows : List (List Value)) : List (List Value) :=
   let rows := match off with
@@ -553,13 +595,17 @@ def Query.limit : Query → Option Nat
 def runQueryRows (rows : List Row) : Query → Except EvalError Result
   | .scan distinct proj w order lim off => do
     let cols := proj.map (·.1)
-    -- demand-driven LIMIT+OFFSET only when nothing after the scan needs the whole input
-    let streaming := !distinct && order.isEmpty
-    let budget := if streaming then lim.map (fun k => off.getD 0 + k) else none
-    let out ← scanRows proj w budget rows
-    let out := if distinct then dedup out else out
-    let out := if order.isEmpty then out else orderRows cols order out
-    return ⟨cols, applyOffsetLimit off lim out⟩
+    if !distinct && !order.isEmpty then
+      -- Keys outside the SELECT list read hidden input columns (`runQuery_orderInput`).
+      let out ← scanRows (proj ++ orderHidden order) w none rows
+      return ⟨cols, applyOffsetLimit off lim (orderScan proj order out)⟩
+    else
+      -- demand-driven LIMIT+OFFSET only when nothing after the scan needs the whole input
+      let budget := if !distinct then lim.map (fun k => off.getD 0 + k) else none
+      let out ← scanRows proj w budget rows
+      let out := if distinct then dedup out else out
+      let out := if order.isEmpty then out else orderDistinct proj order out
+      return ⟨cols, applyOffsetLimit off lim out⟩
   | .agg keys aggs w order lim off hav hid => do
     let visibleCols := keys ++ aggs.map (·.1)
     let allAggs := aggs ++ hid
@@ -676,6 +722,256 @@ theorem scanRows_offset_prefix (proj : List (String × Expr)) (w : Option Cond) 
       .ok (applyOffsetLimit (some m) (some k) out) := by
   rw [scanRows_prefix proj w (m + k) xs ys out h hlen]
   rfl
+
+/-! ## ORDER BY keys outside the SELECT list -/
+
+/-- The passing rows of a scan, each with its projection. -/
+def scanPairs (proj : List (String × Expr)) (w : Option Cond) :
+    List Row → Except EvalError (List (List Value × Row))
+  | [] => .ok []
+  | r :: rs =>
+    match passesWhere r w with
+    | .error e => .error e
+    | .ok false => scanPairs proj w rs
+    | .ok true =>
+      match project r proj with
+      | .error e => .error e
+      | .ok vs =>
+        match scanPairs proj w rs with
+        | .error e => .error e
+        | .ok out => .ok ((vs, r) :: out)
+
+/-- An ORDER BY key of a scan as SQL scopes it: the output column of that name when the SELECT
+list has one, or else the input column (`SELECT id FROM t ORDER BY v`). -/
+def orderKeySpec (proj : List (String × Expr)) (c : String) (p : List Value × Row) : Value :=
+  if (proj.map (·.1)).contains c then p.1.getD ((proj.map (·.1)).findIdx (· == c)) .null
+  else p.2.get c
+
+/-- SQL's ORDER BY of a scan without DISTINCT: sort the passing rows stably by their keys, read
+from each row's projection or input, and keep the projections. -/
+def orderSpec (proj : List (String × Expr)) (order : List (String × Dir))
+    (pairs : List (List Value × Row)) : List (List Value) :=
+  (Sort.directSort sortCmp (order.map fun (c, _) => orderKeySpec proj c) (order.map (·.2))
+    pairs).map (·.1)
+
+private theorem project_ok (r : Row) : ∀ (proj : List (String × Expr)) (vs : List Value),
+    project r proj = .ok vs → vs.length = proj.length ∧
+      ∀ (i : Nat) (h : i < proj.length), evalExpr r proj[i].2 = .ok (vs.getD i .null)
+  | [], vs, h => by
+    have : vs = [] := by simpa [project, List.mapM_nil, pure, Except.pure] using h.symm
+    subst this; simp
+  | (n, e) :: xs, vs, h => by
+    simp only [project, List.mapM_cons] at h
+    cases he : evalExpr r e with
+    | error err => rw [he] at h; simp [bind, Except.bind] at h
+    | ok v =>
+      rw [he] at h
+      cases hxs : xs.mapM (fun (x : String × Expr) => match x with | (_, e) => evalExpr r e) with
+      | error err => rw [hxs] at h; simp [bind, Except.bind] at h
+      | ok vs0 =>
+        rw [hxs] at h
+        have hvs : vs = v :: vs0 := by simpa [bind, Except.bind, pure, Except.pure] using h.symm
+        subst hvs
+        obtain ⟨hlen, hget⟩ := project_ok r xs vs0 hxs
+        refine ⟨by simp [hlen], ?_⟩
+        intro i hi
+        cases i with
+        | zero => simpa using he
+        | succ i => simpa using hget i (by simpa using hi)
+
+private theorem project_hidden (r : Row) (order : List (String × Dir)) :
+    project r (orderHidden order) = .ok (order.map fun (c, _) => r.get c) := by
+  induction order with
+  | nil => rfl
+  | cons x xs ih =>
+    obtain ⟨c, d⟩ := x
+    simp only [project, orderHidden, List.map_cons, List.mapM_cons] at ih ⊢
+    rw [ih]
+    rfl
+
+private theorem project_append_hidden (r : Row) (proj : List (String × Expr))
+    (order : List (String × Dir)) :
+    project r (proj ++ orderHidden order) =
+      (project r proj).map (· ++ order.map fun (c, _) => r.get c) := by
+  have h := project_hidden r order
+  simp only [project] at h ⊢
+  rw [List.mapM_append, h]
+  cases project r proj <;> rfl
+
+/-- The row a scan projects by `proj ++ orderHidden order`, from a row's projection and input. -/
+def orderExt (order : List (String × Dir)) (p : List Value × Row) : List Value :=
+  p.1 ++ order.map fun (c, _) => p.2.get c
+
+private theorem scanRows_hidden (proj : List (String × Expr)) (w : Option Cond)
+    (order : List (String × Dir)) : ∀ rows : List Row,
+    scanRows (proj ++ orderHidden order) w none rows =
+      (scanPairs proj w rows).map (List.map (orderExt order))
+  | [] => rfl
+  | r :: rs => by
+    simp only [scanRows, scanPairs, Option.map_none]
+    cases hw : passesWhere r w with
+    | error e => rfl
+    | ok b =>
+      cases b with
+      | false => simp only; exact scanRows_hidden proj w order rs
+      | true =>
+        simp only
+        rw [project_append_hidden]
+        cases hp : project r proj with
+        | error e => rfl
+        | ok vs =>
+          simp only [Except.map]
+          rw [scanRows_hidden proj w order rs]
+          cases scanPairs proj w rs <;> rfl
+
+private theorem scanPairs_project (proj : List (String × Expr)) (w : Option Cond) :
+    ∀ (rows : List Row) (pairs : List (List Value × Row)), scanPairs proj w rows = .ok pairs →
+      ∀ p ∈ pairs, project p.2 proj = .ok p.1
+  | [], pairs, h => by
+    have : pairs = [] := by simpa [scanPairs] using h.symm
+    subst this; simp
+  | r :: rs, pairs, h => by
+    simp only [scanPairs] at h
+    revert h
+    cases hw : passesWhere r w with
+    | error e => intro h; cases h
+    | ok b =>
+      cases b with
+      | false => exact scanPairs_project proj w rs pairs
+      | true =>
+        cases hp : project r proj with
+        | error e => intro h; cases h
+        | ok vs =>
+          cases hrs : scanPairs proj w rs with
+          | error e => intro h; cases h
+          | ok out =>
+            intro h
+            cases h
+            intro p hp'
+            rcases List.mem_cons.mp hp' with rfl | hmem
+            · exact hp
+            · exact scanPairs_project proj w rs out hrs p hmem
+
+private theorem selectsCol_eq {c : String} {item : String × Expr} (h : selectsCol c item = true) :
+    item.2 = .col c := by
+  obtain ⟨n, e⟩ := item
+  cases e <;> simp_all [selectsCol]
+
+/-- Each ORDER BY key reads, in the row projected with hidden columns, the value SQL sorts by. -/
+private theorem orderExt_key (proj : List (String × Expr)) (order : List (String × Dir))
+    (p : List Value × Row) (hp : project p.2 proj = .ok p.1)
+    (c : String) (d : Dir) (j : Nat) (hj : ((c, d), j) ∈ order.zipIdx) :
+    (orderExt order p).getD ((orderSlot proj c).getD (proj.length + j)) .null =
+      orderKeySpec proj c p := by
+  obtain ⟨hlen, hget⟩ := project_ok p.2 proj p.1 hp
+  obtain ⟨hjlt, hcd⟩ := List.mem_zipIdx' hj
+  simp only [orderExt, orderSlot, orderKeySpec, List.getD_eq_getElem?_getD]
+  by_cases hc : (proj.map (·.1)).contains c
+  · have hlt : (proj.map (·.1)).findIdx (· == c) < p.1.length := by
+      have := List.findIdx_lt_length_of_exists (p := (· == c)) (xs := proj.map (·.1))
+        ⟨c, by simpa using hc, by simp⟩
+      simpa [hlen] using this
+    simp only [hc, ite_true, Option.getD_some]
+    rw [List.getElem?_append_left hlt]
+  · have hc' : (proj.map (·.1)).contains c = false := by simpa using hc
+    simp only [hc', Bool.false_eq_true, ite_false]
+    by_cases hs : proj.any (selectsCol c)
+    · have hlt : proj.findIdx (selectsCol c) < proj.length :=
+        List.findIdx_lt_length_of_exists (by simpa using hs)
+      have hcol := selectsCol_eq (List.findIdx_getElem (w := hlt))
+      have hv := hget _ hlt
+      rw [hcol] at hv
+      simp only [evalExpr, Except.ok.injEq] at hv
+      simp only [hs, ite_true, Option.getD_some]
+      rw [List.getElem?_append_left (by omega), hv, List.getD_eq_getElem?_getD]
+    · have hs' : proj.any (selectsCol c) = false := by simpa using hs
+      simp only [hs', Bool.false_eq_true, ite_false, Option.getD_none]
+      rw [List.getElem?_append_right (by omega), hlen, Nat.add_sub_cancel_left, List.getElem?_map,
+        List.getElem?_eq_getElem hjlt, ← hcd]
+      rfl
+
+/-- `compare_records` reads records only through its keys: keys that agree on two records
+compare them alike. -/
+private theorem compareRecords_congr {κ α γ β : Type} (cmpV : β → β → Ordering)
+    (g : κ → α → β) (g' : κ → γ → β) (f : γ → α) (a b : γ) :
+    ∀ (ks : List κ) (dirs : List Dir), (∀ k ∈ ks, g k (f a) = g' k a ∧ g k (f b) = g' k b) →
+      Sort.compareRecords cmpV (ks.map g) dirs (f a) (f b) =
+        Sort.compareRecords cmpV (ks.map g') dirs a b
+  | [], _, _ => rfl
+  | k :: ks, dirs, h => by
+    obtain ⟨ha, hb⟩ := h k List.mem_cons_self
+    have ih := compareRecords_congr cmpV g g' f a b ks dirs.tail
+      (fun k hk => h k (List.mem_cons_of_mem _ hk))
+    simp only [Sort.compareRecords, List.map_cons, Sort.keyCmps, Sort.lexCmp_cons, Sort.keyCmp]
+      at ih ⊢
+    rw [ha, hb, ih]
+
+/-- Sorting the rows projected with hidden columns and dropping them is SQL's ORDER BY. -/
+private theorem orderScan_ext (proj : List (String × Expr)) (order : List (String × Dir))
+    (pairs : List (List Value × Row)) (hp : ∀ p ∈ pairs, project p.2 proj = .ok p.1) :
+    orderScan proj order (pairs.map (orderExt order)) = orderSpec proj order pairs := by
+  let ks := order.zipIdx
+  let g : (String × Dir) × Nat → List Value → Value := fun x vs =>
+    vs.getD ((orderSlot proj x.1.1).getD (proj.length + x.2)) .null
+  let g' : (String × Dir) × Nat → List Value × Row → Value := fun x p => orderKeySpec proj x.1.1 p
+  have himpl : ((orderPositions proj order).map fun i (vs : List Value) => vs.getD i .null) =
+      ks.map g := by
+    simp only [orderPositions, List.map_map]
+    rfl
+  have hspec : (order.map fun (c, _) => orderKeySpec proj c) = ks.map g' := by
+    have h := congrArg (List.map fun (x : String × Dir) => orderKeySpec proj x.1)
+      (List.zipIdx_map_fst 0 order)
+    simp only [List.map_map] at h
+    rw [← h]
+    rfl
+  have hagree : ∀ a ∈ pairs, ∀ b ∈ pairs,
+      (Sort.compareRecords sortCmp (ks.map g') (order.map (·.2)) a b != .gt) =
+        (Sort.compareRecords sortCmp (ks.map g) (order.map (·.2)) (orderExt order a)
+          (orderExt order b) != .gt) := by
+    intro a ha b hb
+    rw [compareRecords_congr sortCmp g g' (orderExt order) a b ks (order.map (·.2))]
+    intro x hx
+    obtain ⟨⟨c, d⟩, j⟩ := x
+    exact ⟨orderExt_key proj order a (hp a ha) c d j hx, orderExt_key proj order b (hp b hb) c d j hx⟩
+  show ((pairs.map (orderExt order)).mergeSort fun a b =>
+        Sort.compareRecords sortCmp ((orderPositions proj order).map fun i (vs : List Value) =>
+          vs.getD i .null) (order.map (·.2)) a b != .gt).map (·.take proj.length) =
+      (pairs.mergeSort fun a b =>
+        Sort.compareRecords sortCmp (order.map fun (c, _) => orderKeySpec proj c)
+          (order.map (·.2)) a b != .gt).map (·.1)
+  rw [himpl, hspec, ← List.map_mergeSort hagree, List.map_map]
+  apply List.map_congr_left
+  intro p hmem
+  have hmem' : p ∈ pairs := (List.mergeSort_perm pairs _).mem_iff.mp hmem
+  obtain ⟨hlen, _⟩ := project_ok p.2 proj p.1 (hp p hmem')
+  simp only [Function.comp_apply, orderExt]
+  rw [List.take_append_of_le_length (by omega), ← hlen, List.take_length]
+
+/-- **ORDER BY keys outside the SELECT list are SQL's (`src/logical/order_by.rs`).** A scan
+without DISTINCT whose ORDER BY names input columns that the SELECT list does not output under
+that name (`SELECT id FROM t ORDER BY v`, `SELECT v AS w … ORDER BY v`) projects those columns
+after the SELECT list, sorts by them and drops them. The result is SQL's ORDER BY: the passing
+rows sorted stably by keys read from the output column of that name or else from the input row,
+and the scan's error when a row fails. -/
+theorem runQuery_orderInput (rows : List Row) (proj : List (String × Expr)) (w : Option Cond)
+    (order : List (String × Dir)) (lim off : Option Nat) (hlim : lim ≠ some 0)
+    (horder : order ≠ []) :
+    runQuery rows (.scan false proj w order lim off) =
+      (scanPairs proj w rows).map fun pairs =>
+        ⟨proj.map (·.1), applyOffsetLimit off lim (orderSpec proj order pairs)⟩ := by
+  have hlim' : (lim == some 0) = false := by
+    cases lim with
+    | none => rfl
+    | some n => simpa using hlim
+  have horder' : order.isEmpty = false := List.isEmpty_eq_false_iff.mpr horder
+  simp only [runQuery, Query.limit, hlim', Bool.false_eq_true, ite_false, runQueryRows,
+    Bool.not_false, horder', Bool.not_false, Bool.and_self, ite_true]
+  rw [scanRows_hidden]
+  cases hs : scanPairs proj w rows with
+  | error e => rfl
+  | ok pairs =>
+    show Except.ok _ = Except.ok _
+    rw [orderScan_ext proj order pairs (scanPairs_project proj w rows pairs hs)]
 
 /-! ## `HAVING` hidden-aggregate rewrite and pushdown counterexamples -/
 

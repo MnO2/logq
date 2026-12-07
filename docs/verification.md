@@ -93,7 +93,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 330 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 331 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -220,6 +220,14 @@ f64):
   the WHERE and ORDER BY read, plus the line) as the row pipeline's decide on the record
   decoded from it, then filtering, sorting or taking the top `k` scanned rows and decoding the
   result gives exactly the rows — and the order, ties included — of decoding every line first.
+* `runQuery_orderInput`: ORDER BY keys outside the SELECT list. A scan without DISTINCT whose
+  ORDER BY names input columns that the SELECT list does not output under that name projects
+  them as hidden columns after the SELECT list, sorts by them and drops them
+  (`src/logical/order_by.rs`; the model reads a key selected as a bare column from its output
+  slot, as Rust does). This is SQL's ORDER BY — the passing rows sorted stably by keys read from
+  the output column of that name or else from the input row — with the scan's error when a row
+  fails. The proof rests on core's `List.map_mergeSort`: a stable merge sort commutes with a map
+  that the sort keys factor through.
 
 ### LIKE
 
@@ -463,7 +471,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 320 headline theorems depends on anything other than Lean's three standard
+build if any of the 331 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -525,15 +533,16 @@ dyadic and boundary binary64 floats (`±2^53`, `±2^63`, `-0.0`), strings with l
 the wrong type.
 
 **Queries** cover single-table, multi-table, and `SELECT *` SQL:
-* Single-table queries: scans (projection, WHERE, DISTINCT, ORDER BY with optional `ASC`, LIMIT,
-  OFFSET) and aggregations (global or grouped by one or two keys including no-aggregate `GROUP BY`,
+* Single-table queries: scans (projection, WHERE, DISTINCT, ORDER BY with optional `ASC` on
+  output columns and on input columns, selected under another name or not at all, LIMIT, OFFSET) and aggregations (global or grouped by one or two keys including no-aggregate `GROUP BY`,
   all 11 aggregates, WHERE, `HAVING` with visible & hidden aggregates and pure group-key pushdown,
   ORDER BY, LIMIT, OFFSET).
 * Multi-table queries (`logq_agrees_with_the_lean_model_on_joins_and_set_operations`, evaluated
   by `Logq.MultiQuery`): 2-table and 3-table chained `INNER`, `LEFT`, and `RIGHT` equi-joins
   (colliding field names across `a`, `b`, `c`, 1–2 keys, optional `ON` residual predicates,
   post-join `WHERE` mixing pure single-side pushable conjuncts and impure cross-side predicates,
-  scan/DISTINCT/GROUP BY with all 11 aggregates, ORDER BY, LIMIT, OFFSET), all six set operations
+  scan/DISTINCT/GROUP BY with all 11 aggregates, ORDER BY on output and input columns, LIMIT,
+  OFFSET), all six set operations
   (`UNION ALL`, `UNION`, `INTERSECT`, `INTERSECT ALL`, `EXCEPT`, `EXCEPT ALL`), `WITH` CTEs
   (filtered scans, aggregated CTEs, and CTE-to-CTE joins), `WHERE col [NOT] IN (SELECT …)`, and
   `WHERE [NOT] EXISTS (SELECT …)` over triples of randomly sharded heterogeneous tables.
@@ -767,6 +776,22 @@ that runs on all three pipelines and names the theorem it checks.
     its right side was rejected. The planner now counts the stdin scans of the whole plan,
     subqueries included, and rejects a second one (`stdin_read_more_than_once_is_rejected`).
 
+23. **ORDER BY a column outside the SELECT output did not sort.** `OrderBy` sorted the projected
+    rows, where a key naming no output column — an input column renamed (`SELECT v AS w …
+    ORDER BY v`), selected as a path (`SELECT n.x … ORDER BY n.x`, whose output is `x`), or not
+    selected at all — was MISSING on every row, so every pipeline returned the rows in input
+    order; under DISTINCT or GROUP BY such a key was ignored the same way. Found on 2026-12-06 by
+    answer-checking sorted queries against DuckDB over nested JSON. The differential test
+    generated ORDER BY keys by output name only, and the model read an unknown name as NULL, the
+    same mistake. `src/logical/order_by.rs` now scopes keys as SQL does and sorts by input
+    columns through hidden columns (`runQuery_orderInput`); under DISTINCT or an aggregate a key
+    outside the output is a planning error. The generator now also orders scans, top-N queries
+    and joins by input columns, and DISTINCT by the input name of a selected column; with the
+    fix reverted it reports 228 divergences in 48 single-table scenarios and 63 in 48
+    multi-table ones (`order_by_sorts_by_input_columns_outside_the_select_list`,
+    `order_by_outside_distinct_or_grouped_output_is_an_error`,
+    `analyze_shows_hidden_sort_columns_keeping_the_parallel_sort`).
+
 Findings 4–15 came from the differential test: its first version worked around 10 and 12 with
 parentheses and quote-free strings, and 11 appeared once it stopped doing so. Findings 1–3 came
 from writing the model and its proofs. The proof work also confirmed several things the code
@@ -779,6 +804,10 @@ the bitmap evaluator's masks are exactly the short-circuit semantics (`evalB_spe
 These are documented behaviours or findings that were not changed, because they are either
 deliberate or need a product decision:
 
+* **`SELECT DISTINCT … ORDER BY` a column outside the SELECT list is an error**, as in
+  PostgreSQL (`select distinct id from it order by v`). DuckDB accepts it and sorts each distinct
+  row by one of its group's values (`first(v)` in a hash aggregate), which parallel execution
+  does not make deterministic.
 * **Constant folding may drop errors.** `x > 1 and 2 < 1` folds to FALSE before `x > 1` is
   evaluated, so a type error in `x > 1` is not reported (`fold_hides_error`). SQL leaves the
   evaluation order of AND unspecified, and both pipelines fold, so they agree.

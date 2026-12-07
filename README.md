@@ -209,7 +209,7 @@ from it
 select service, latency from it order by service, latency desc limit 20 offset 40
 ```
 
-`ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
+A sort key is an output column when the `SELECT` list has one by that name, and otherwise an input column, selected or not (`select service from it order by latency desc`), as in SQL; under `DISTINCT` or an aggregate it must name an output column or a `GROUP BY` key. `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
 ### JOINs, Subqueries, and Set Operations
 
@@ -309,12 +309,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **320 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting & top-N, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **331 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting & top-N, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
 The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table, `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join, CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (320 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (331 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

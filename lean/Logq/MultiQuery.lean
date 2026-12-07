@@ -213,10 +213,14 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
         let budget := lim.map (fun k => off.getD 0 + k)
         let out ← scanJoinList probeKey merge nullPad resFn jt table distinct proj w budget probeRows
         return ⟨cols, applyOffsetLimit off lim out⟩
+      else if distinct then
+        let out ← scanJoinList probeKey merge nullPad resFn jt table true proj w none probeRows
+        return ⟨cols, applyOffsetLimit off lim (orderDistinct proj order out)⟩
       else
-        let out ← scanJoinList probeKey merge nullPad resFn jt table distinct proj w none probeRows
-        let out := orderRows cols order out
-        return ⟨cols, applyOffsetLimit off lim out⟩
+        -- Keys outside the SELECT list read hidden columns of the joined row (`runQuery_orderInput`).
+        let out ← scanJoinList probeKey merge nullPad resFn jt table false (proj ++ orderHidden order) w
+          none probeRows
+        return ⟨cols, applyOffsetLimit off lim (orderScan proj order out)⟩
     | .star cols w order lim off => do
       let proj := cols.map fun c => (c, Expr.col c)
       if order.isEmpty then
@@ -347,10 +351,12 @@ def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
           let budget := lim.map (fun k => off.getD 0 + k)
           let out ← scanFoldStream foldOne distinct proj w budget probeOuter
           return ⟨cols, applyOffsetLimit off lim out⟩
+        else if distinct then
+          let out ← scanFoldStream foldOne true proj w none probeOuter
+          return ⟨cols, applyOffsetLimit off lim (orderDistinct proj order out)⟩
         else
-          let out ← scanFoldStream foldOne distinct proj w none probeOuter
-          let out := orderRows cols order out
-          return ⟨cols, applyOffsetLimit off lim out⟩
+          let out ← scanFoldStream foldOne false (proj ++ orderHidden order) w none probeOuter
+          return ⟨cols, applyOffsetLimit off lim (orderScan proj order out)⟩
       | .star cols w order lim off => do
         let proj := cols.map fun c => (c, Expr.col c)
         if order.isEmpty then

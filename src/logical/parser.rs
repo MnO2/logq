@@ -51,6 +51,10 @@ pub enum ParseError {
         "Stdin can only be read once, but this query reads it {0} times (a subquery, a set operation or a repeated CTE reads it again)"
     )]
     StdinReadMoreThanOnce(usize),
+    #[error("ORDER BY `{0}` must name a column of the SELECT DISTINCT list")]
+    OrderByNotInDistinct(String),
+    #[error("ORDER BY `{0}` must name an output column or a GROUP BY key of the aggregate query")]
+    OrderByNotGrouped(String),
 }
 
 impl From<RegistryError> for ParseError {
@@ -1467,6 +1471,9 @@ fn parse_query_with_ctes(
         }
     }
 
+    // ORDER BY keys resolve against the columns of a SELECT list without `*` (`order_by.rs`).
+    let select_columns = matches!(&query.select_clause, ast::SelectClause::SelectExpressions(expressions)
+        if !expressions.is_empty() && !expressions.iter().any(|expression| matches!(expression, ast::SelectExpression::Star)));
     match query.select_clause {
         ast::SelectClause::SelectExpressions(select_exprs) => {
             if !select_exprs.is_empty() {
@@ -1669,7 +1676,42 @@ fn parse_query_with_ctes(
         },
     }
 
-    if !named_aggregates.is_empty() || query.group_by_exprs_opt.is_some() {
+    let aggregate = !named_aggregates.is_empty() || query.group_by_exprs_opt.is_some();
+    let output_columns: Option<Vec<super::order_by::OutputColumn>> = select_columns.then(|| {
+        if aggregate {
+            let keys = resolved_group_by
+                .iter()
+                .map(|(name, expression)| super::order_by::OutputColumn::new(name.clone(), expression));
+            let aggregates =
+                named_aggregates
+                    .iter()
+                    .enumerate()
+                    .map(|(index, aggregate)| super::order_by::OutputColumn {
+                        name: aggregate
+                            .name_opt
+                            .clone()
+                            .unwrap_or_else(|| format!("_{}", resolved_group_by.len() + index + 1)),
+                        path: None,
+                    });
+            keys.chain(aggregates)
+                .filter(|column| !having_rewrite.hidden.contains(&column.name))
+                .collect()
+        } else {
+            named_list
+                .iter()
+                .enumerate()
+                .map(|(position, named)| match named {
+                    types::Named::Expression(expression, name) => super::order_by::OutputColumn::new(
+                        name.clone().unwrap_or_else(|| format!("_{position}")),
+                        expression,
+                    ),
+                    types::Named::Star => unreachable!("a SELECT list without `*`"),
+                })
+                .collect()
+        }
+    });
+
+    if aggregate {
         if let Some(group_by) = query.group_by_exprs_opt {
             if named_aggregates.is_empty() {
                 if let Some(group_as_clause) = &group_by.group_as_clause {
@@ -1717,13 +1759,50 @@ fn parse_query_with_ctes(
         root = types::Node::Distinct(Box::new(root));
     }
 
+    let mut visible_columns = None;
     if let Some(order_by_expr) = query.order_by_expr_opt {
         let mut column_names = Vec::new();
         let mut orderings = Vec::new();
+        // Input keys, projected as hidden columns next to the SELECT list.
+        let mut hidden: Vec<(PathExpr, String)> = Vec::new();
         for ordering_term in order_by_expr.ordering_terms {
-            column_names.push(ordering_term.column_name.clone());
-            let ordering = parse_ordering(ordering_term.ordering)?;
-            orderings.push(ordering);
+            let key = ordering_term.column_name;
+            let key = match output_columns.as_deref() {
+                None => key,
+                Some(columns) => match super::order_by::resolve(columns, &key) {
+                    super::order_by::OrderKey::Output(path) => path,
+                    super::order_by::OrderKey::Input if aggregate => {
+                        return Err(ParseError::OrderByNotGrouped(super::order_by::display(&key)));
+                    }
+                    super::order_by::OrderKey::Input if query.distinct => {
+                        return Err(ParseError::OrderByNotInDistinct(super::order_by::display(&key)));
+                    }
+                    super::order_by::OrderKey::Input => {
+                        let name = match hidden.iter().find(|(path, _)| path == &key) {
+                            Some((_, name)) => name.clone(),
+                            None => {
+                                let name = super::order_by::hidden_name(columns, hidden.len());
+                                hidden.push((key, name.clone()));
+                                name
+                            }
+                        };
+                        PathExpr::new(vec![PathSegment::AttrName(name)])
+                    }
+                },
+            };
+            column_names.push(key);
+            orderings.push(parse_ordering(ordering_term.ordering)?);
+        }
+        if !hidden.is_empty() {
+            let types::Node::Map(named_list, _) = &mut root else {
+                unreachable!("a SELECT list without aggregates or DISTINCT is the plan's top Map");
+            };
+            named_list.extend(
+                hidden
+                    .into_iter()
+                    .map(|(path, name)| types::Named::Expression(types::Expression::Variable(path), Some(name))),
+            );
+            visible_columns = output_columns.as_deref().map(super::order_by::visible);
         }
 
         root = types::Node::OrderBy(column_names, orderings, Box::new(root));
@@ -1737,6 +1816,11 @@ fn parse_query_with_ctes(
 
     if let Some(limit_expr) = query.limit_expr_opt {
         root = types::Node::Limit(limit_expr.row_count, Box::new(root));
+    }
+
+    // Above LIMIT, so `LIMIT` over `ORDER BY` stays one top-N operator.
+    if let Some(visible_columns) = visible_columns {
+        root = types::Node::Map(visible_columns, Box::new(root));
     }
 
     Ok(super::optimizer::optimize_plan(root))

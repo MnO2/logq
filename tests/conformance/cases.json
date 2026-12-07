@@ -6,6 +6,8 @@
     {"name":"having_global_aggregate","source":"eval/query/group-by/group-by.ion","query":"select count(*) as n from it having count(*) = 4","expected":[{"n":4}]},
     {"name":"duplicate_aggregate_alias_topn","source":"eval/query/order-by.ion","query":"select category, count(*) as n, sum(uid) as n from it group by category order by n desc limit 1","expected":[{"category":"beta","n":6}]},
     {"name":"projection_alias","source":"eval/query/select/projection.ion","query":"select uid as id from it order by id desc limit 2","expected":[{"id":4},{"id":3}]},
+    {"name":"order_by_unselected_column","source":"eval/query/order-by.ion","query":"select person from it order by score desc","expected":[{"person":"Bob"},{"person":"Carol"},{"person":"Alice"},{"person":"dave"}]},
+    {"name":"order_by_renamed_column","source":"eval/query/order-by.ion","query":"select uid as id, person from it order by uid desc limit 2","expected":[{"id":4,"person":"dave"},{"id":3,"person":"Carol"}]},
     {"name":"in_followed_by_order","source":"eval/primitives/operators/in-operator.ion","query":"select uid from it where uid in (1,3) order by uid desc","expected":[{"uid":3},{"uid":1}]},
     {"name":"not_in_followed_by_limit","source":"eval/primitives/operators/in-operator.ion","query":"select uid from it where uid not in (1,3) limit 1","expected":[{"uid":2}]},
     {"name":"projection_one","source":"eval/query/select/projection.ion","query":"select uid from it order by uid asc","expected":[{"uid":1},{"uid":2},{"uid":3},{"uid":4}]},
