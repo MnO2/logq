@@ -253,6 +253,8 @@ pub(crate) enum Expression {
     Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
     Cast(Box<Expression>, ast::CastType),
     Subquery(Box<Node>), // Non-correlated subquery, materialized to a single value
+    Coalesce(Vec<Expression>),
+    NullIf(Box<Expression>, Box<Expression>),
 }
 
 impl Expression {
@@ -337,6 +339,25 @@ impl Expression {
                 let (physical_node, node_variables) = node.physical(physical_plan_creator)?;
                 Ok((Box::new(execution::Expression::Subquery(physical_node)), node_variables))
             }
+            Expression::Coalesce(exprs) => {
+                let mut physical_exprs = Vec::with_capacity(exprs.len());
+                let mut variables = common::empty_variables();
+                for expr in exprs {
+                    let (physical_expr, expr_vars) = expr.physical(physical_plan_creator)?;
+                    physical_exprs.push(*physical_expr);
+                    variables = common::merge(&variables, &expr_vars);
+                }
+                Ok((Box::new(execution::Expression::Coalesce(physical_exprs)), variables))
+            }
+            Expression::NullIf(left, right) => {
+                let (physical_left, left_vars) = left.physical(physical_plan_creator)?;
+                let (physical_right, right_vars) = right.physical(physical_plan_creator)?;
+                let variables = common::merge(&left_vars, &right_vars);
+                Ok((
+                    Box::new(execution::Expression::NullIf(physical_left, physical_right)),
+                    variables,
+                ))
+            }
         }
     }
 }
@@ -354,11 +375,19 @@ pub(crate) enum Formula {
     ExpressionPredicate(Box<Expression>),
     Like(Box<Expression>, Box<Expression>),
     NotLike(Box<Expression>, Box<Expression>),
+    ILike(Box<Expression>, Box<Expression>),
+    NotILike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
     InSubquery(Box<Expression>, Box<Node>),
     NotInSubquery(Box<Expression>, Box<Node>),
     Exists(Box<Node>),
+    Between {
+        expr: Box<Expression>,
+        lower: Box<Expression>,
+        upper: Box<Expression>,
+        negated: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,6 +481,24 @@ impl Formula {
                     return_variables,
                 ))
             }
+            Formula::ILike(expr, pattern) => {
+                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                let (physical_pattern, pattern_variables) = pattern.physical(physical_plan_creator)?;
+                let return_variables = common::merge(&expr_variables, &pattern_variables);
+                Ok((
+                    Box::new(execution::Formula::ILike(physical_expr, physical_pattern)),
+                    return_variables,
+                ))
+            }
+            Formula::NotILike(expr, pattern) => {
+                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
+                let (physical_pattern, pattern_variables) = pattern.physical(physical_plan_creator)?;
+                let return_variables = common::merge(&expr_variables, &pattern_variables);
+                Ok((
+                    Box::new(execution::Formula::NotILike(physical_expr, physical_pattern)),
+                    return_variables,
+                ))
+            }
             Formula::In(expr, list) => {
                 let (physical_expr, mut variables) = expr.physical(physical_plan_creator)?;
                 let mut physical_list = Vec::new();
@@ -499,6 +546,26 @@ impl Formula {
             Formula::Exists(subquery) => {
                 let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
                 Ok((Box::new(execution::Formula::Exists(physical_sub)), sub_variables))
+            }
+            Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated,
+            } => {
+                let (physical_expr, expr_vars) = expr.physical(physical_plan_creator)?;
+                let (physical_lower, lower_vars) = lower.physical(physical_plan_creator)?;
+                let (physical_upper, upper_vars) = upper.physical(physical_plan_creator)?;
+                let variables = common::merge(&common::merge(&expr_vars, &lower_vars), &upper_vars);
+                Ok((
+                    Box::new(execution::Formula::Between {
+                        expr: physical_expr,
+                        lower: physical_lower,
+                        upper: physical_upper,
+                        negated: *negated,
+                    }),
+                    variables,
+                ))
             }
         }
     }
@@ -682,10 +749,12 @@ impl Relation {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Ordering {
     Asc,
     Desc,
+    AscNullsFirst,
+    DescNullsLast,
 }
 
 impl Ordering {
@@ -693,6 +762,8 @@ impl Ordering {
         match self {
             Ordering::Asc => Ok(execution::Ordering::Asc),
             Ordering::Desc => Ok(execution::Ordering::Desc),
+            Ordering::AscNullsFirst => Ok(execution::Ordering::AscNullsFirst),
+            Ordering::DescNullsLast => Ok(execution::Ordering::DescNullsLast),
         }
     }
 }

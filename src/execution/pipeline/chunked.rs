@@ -271,6 +271,53 @@ pub(crate) fn chunk_params(base_bytes: usize, workers: usize, memory: &MemoryTra
 
 type FramedChunk = (Vec<u8>, MemoryReservation, Option<String>);
 
+/// Reserve `next_len` bytes for a chunk being framed, yielding briefly when other pipeline
+/// stages (workers or consumers) temporarily hold the shared memory budget. Fails immediately
+/// if this single chunk alone exceeds the entire budget or if no headroom frees up.
+fn reserve_chunk_bytes(
+    reservation: &mut MemoryReservation,
+    next_len: usize,
+    memory: &MemoryTracker,
+    cancelled: &AtomicBool,
+) -> StreamResult<bool> {
+    if !reservation.is_enabled() {
+        return Ok(true);
+    }
+    let Some(budget) = memory.limit() else {
+        return Ok(true);
+    };
+    if next_len > budget {
+        return Err(StreamError::MemoryBudgetExceeded);
+    }
+    if reservation.resize(next_len).is_ok() {
+        return Ok(true);
+    }
+    let mut stagnant_polls = 0u32;
+    let mut last_used = memory.used();
+    loop {
+        if cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(false);
+        }
+        if reservation.resize(next_len).is_ok() {
+            return Ok(true);
+        }
+        let used = memory.used();
+        if used <= reservation.bytes() {
+            return Err(StreamError::MemoryBudgetExceeded);
+        }
+        if used < last_used {
+            stagnant_polls = 0;
+            last_used = used;
+        } else {
+            stagnant_polls += 1;
+            if stagnant_polls >= 100 {
+                return Err(StreamError::MemoryBudgetExceeded);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Read complete `\n`-terminated lines into a chunk of at least `target_bytes`.
 fn read_line_chunk(
     reader: &mut dyn BufRead,
@@ -313,8 +360,8 @@ fn read_line_chunk(
             data.reserve(target_bytes.min(64 * 1024));
         }
         let next_len = data.len().saturating_add(take);
-        if reservation.is_enabled() {
-            reservation.resize(next_len)?;
+        if !reserve_chunk_bytes(&mut reservation, next_len, memory, cancelled)? {
+            return Ok(None);
         }
         data.extend_from_slice(&buf[..take]);
         reader.consume(take);
@@ -428,8 +475,8 @@ fn read_csv_chunk(
             data.reserve(target_bytes.min(64 * 1024));
         }
         let next_len = data.len().saturating_add(cursor);
-        if reservation.is_enabled() {
-            reservation.resize(next_len)?;
+        if !reserve_chunk_bytes(&mut reservation, next_len, memory, cancelled)? {
+            return Ok(None);
         }
         data.extend_from_slice(&buf[..cursor]);
         reader.consume(cursor);

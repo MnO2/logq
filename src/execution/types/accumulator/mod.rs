@@ -324,10 +324,7 @@ impl AccumulatorState {
             AccumulatorState::PercentileDisc(state) => {
                 out.push(12);
                 out.extend_from_slice(&state.percentile.into_inner().to_bits().to_le_bytes());
-                out.push(match state.ordering {
-                    Ordering::Asc => 0,
-                    Ordering::Desc => 1,
-                });
+                out.push(if state.ordering.is_descending() { 1 } else { 0 });
                 put_len(out, state.values.len());
                 for v in &state.values {
                     encode_value(v, out);
@@ -624,7 +621,7 @@ impl AccumulatorState {
                     buffer.clear();
                 }
                 let mut f64_pct = percentile.into_inner();
-                if *ordering == Ordering::Desc {
+                if ordering.is_descending() {
                     f64_pct = 1.0 - f64_pct;
                 }
                 let result = digest.estimate_quantile(f64_pct);
@@ -672,20 +669,20 @@ impl AccumulatorState {
     /// Compare this accumulator's finalized value against `other` with zero heap allocations.
     /// Caller must verify `self.supports_borrowed_compare()`.
     #[inline]
-    pub(crate) fn compare_finalized(&self, other: &Value) -> AggregateResult<std::cmp::Ordering> {
-        use crate::execution::prefix_sort::compare_values;
+    pub(crate) fn compare_finalized(&self, other: &Value, ordering: Ordering) -> AggregateResult<std::cmp::Ordering> {
+        use crate::execution::prefix_sort::compare_values_ordered;
         match self {
             AccumulatorState::Count(c) | AccumulatorState::CountStar(c) => {
                 let val = cardinality_value(*c)?;
-                Ok(compare_values(&val, other))
+                Ok(compare_values_ordered(&val, other, ordering))
             }
             AccumulatorState::CountDistinct(set) => {
                 let val = cardinality_value(set.len_u64())?;
-                Ok(compare_values(&val, other))
+                Ok(compare_values_ordered(&val, other, ordering))
             }
             AccumulatorState::Sum(state) => {
                 let val = state.finalize()?;
-                Ok(compare_values(&val, other))
+                Ok(compare_values_ordered(&val, other, ordering))
             }
             AccumulatorState::Avg { sum, count } => {
                 let val = if *count == 0 {
@@ -696,14 +693,18 @@ impl AccumulatorState {
                     };
                     Value::Float(OrderedFloat(sum.into_inner() / checked_count as f64))
                 };
-                Ok(compare_values(&val, other))
+                Ok(compare_values_ordered(&val, other, ordering))
             }
-            AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => {
-                Ok(compare_values(ext.finalize_ref().unwrap_or(&Value::Null), other))
-            }
-            AccumulatorState::First(v) | AccumulatorState::Last(v) => {
-                Ok(compare_values(v.as_ref().unwrap_or(&Value::Null), other))
-            }
+            AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => Ok(compare_values_ordered(
+                ext.finalize_ref().unwrap_or(&Value::Null),
+                other,
+                ordering,
+            )),
+            AccumulatorState::First(v) | AccumulatorState::Last(v) => Ok(compare_values_ordered(
+                v.as_ref().unwrap_or(&Value::Null),
+                other,
+                ordering,
+            )),
             _ => unreachable!("compare_finalized requires supports_borrowed_compare()"),
         }
     }
@@ -978,9 +979,5 @@ pub(crate) fn select_discrete_percentile(values: &[Value], percentile: f64, orde
 /// Compare two Values with a given ordering direction.
 /// Used by PercentileDisc finalize for sorting.
 pub(crate) fn value_cmp(a: &Value, b: &Value, ordering: &Ordering) -> std::cmp::Ordering {
-    let base = crate::execution::prefix_sort::compare_values(a, b);
-    match ordering {
-        Ordering::Asc => base,
-        Ordering::Desc => base.reverse(),
-    }
+    crate::execution::prefix_sort::compare_values_ordered(a, b, *ordering)
 }

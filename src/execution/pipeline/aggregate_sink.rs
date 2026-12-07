@@ -625,6 +625,9 @@ impl MorselAggregateStream {
                         }
                     }
                 }
+                Some(Ok(GroupConsumeResult::UngroupedBatch(_))) => {
+                    unreachable!("parallel aggregation does not run ungrouped spill")
+                }
                 Some(Ok(GroupConsumeResult::InMemory(state))) => {
                     float_sum |= state.has_float_sum();
                     if spilled_collector.is_some() {
@@ -729,6 +732,9 @@ impl MorselAggregateStream {
                 .consume_partial_or_spill(spill_cfg, None)?
                 {
                     GroupConsumeResult::InMemory(state) => states.push(*state),
+                    GroupConsumeResult::UngroupedBatch(_) => {
+                        unreachable!("parallel aggregation does not run ungrouped spill")
+                    }
                     GroupConsumeResult::Spilled(spilled) => {
                         let part_lists = spilled
                             .segments
@@ -1028,7 +1034,9 @@ mod probe_tests {
             .unwrap()
         {
             GroupConsumeResult::InMemory(state) => *state,
-            GroupConsumeResult::Spilled(_) => unreachable!("unlimited memory never spills"),
+            GroupConsumeResult::Spilled(_) | GroupConsumeResult::UngroupedBatch(_) => {
+                unreachable!("unlimited memory never spills")
+            }
         }
     }
 

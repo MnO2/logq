@@ -766,6 +766,60 @@ impl DistinctKeySet {
         size_of::<Self>() + table_bytes + self.extra_bytes
     }
 
+    /// Visit each unique key encoded in the canonical `group_key::encode_value` byte format.
+    pub(crate) fn for_each_canonical_bytes(&self, mut f: impl FnMut(&[u8])) {
+        let mut buf = Vec::new();
+        match &self.inner {
+            DistinctKeySetInner::Empty | DistinctKeySetInner::Counted(_) => {}
+            DistinctKeySetInner::Int(s) => {
+                for i in s.iter() {
+                    buf.clear();
+                    crate::execution::group_key::encode_value(&Value::Int(i), &mut buf);
+                    f(&buf);
+                }
+            }
+            DistinctKeySetInner::Str(s) => {
+                for bytes in s.iter_bytes() {
+                    buf.clear();
+                    let text = String::from_utf8_lossy(bytes);
+                    crate::execution::group_key::encode_value(&Value::String(text.into_owned().into()), &mut buf);
+                    f(&buf);
+                }
+            }
+            DistinctKeySetInner::Generic(s) => {
+                for key in s {
+                    buf.clear();
+                    match key {
+                        DistinctKey::Int(i) => {
+                            crate::execution::group_key::encode_value(&Value::Int(*i), &mut buf);
+                        }
+                        DistinctKey::Float(bits) => {
+                            crate::execution::group_key::encode_value(
+                                &Value::Float(ordered_float::OrderedFloat(f64::from_bits(*bits))),
+                                &mut buf,
+                            );
+                        }
+                        DistinctKey::Bool(b) => {
+                            crate::execution::group_key::encode_value(&Value::Boolean(*b), &mut buf);
+                        }
+                        DistinctKey::Str(st) => {
+                            crate::execution::group_key::encode_value(&Value::String(st.as_ref().into()), &mut buf);
+                        }
+                        DistinctKey::Bytes(raw) => {
+                            buf.extend_from_slice(raw);
+                        }
+                    }
+                    f(&buf);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.inner = DistinctKeySetInner::Empty;
+        self.extra_bytes = 0;
+    }
+
     pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
         use crate::execution::spill::{put_bytes, put_len};
         match &self.inner {

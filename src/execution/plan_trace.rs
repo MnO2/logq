@@ -14,10 +14,35 @@ use crate::execution::types::{
 };
 use crate::syntax::ast::{PathExpr, PathSegment};
 
-/// A stream an operator reads: a batch stream or a row stream.
+/// A pre-captured operator subtree for a stream that is consumed and dropped during execution
+/// (for example a spilled probe stream or a pre-built hash-join / set-operation right input).
+#[derive(Debug, Clone)]
+pub struct CapturedPlan {
+    kind: &'static str,
+    text: String,
+    children: Vec<CapturedPlan>,
+}
+
+impl CapturedPlan {
+    pub fn capture(node: PlanChild<'_>) -> Self {
+        let (kind, text, children) = match node {
+            PlanChild::Batch(stream) => ("batch", stream.describe(), stream.plan_children()),
+            PlanChild::Row(stream) => ("row", stream.describe(), stream.plan_children()),
+            PlanChild::Captured(captured) => return captured.clone(),
+        };
+        Self {
+            kind,
+            text,
+            children: children.into_iter().map(Self::capture).collect(),
+        }
+    }
+}
+
+/// A stream an operator reads: a batch stream, a row stream, or a captured subtree.
 pub enum PlanChild<'a> {
     Batch(&'a dyn BatchStream),
     Row(&'a dyn RecordStream),
+    Captured(&'a CapturedPlan),
 }
 
 /// The type name without module paths or generic arguments
@@ -36,9 +61,14 @@ pub(crate) fn render(root: PlanChild<'_>) -> Vec<String> {
 }
 
 fn walk(node: PlanChild<'_>, first: &str, rest: &str, lines: &mut Vec<String>) {
-    let (kind, text, children) = match node {
+    let (kind, text, children): (&str, String, Vec<PlanChild<'_>>) = match node {
         PlanChild::Batch(stream) => ("batch", stream.describe(), stream.plan_children()),
         PlanChild::Row(stream) => ("row", stream.describe(), stream.plan_children()),
+        PlanChild::Captured(captured) => (
+            captured.kind,
+            captured.text.clone(),
+            captured.children.iter().map(PlanChild::Captured).collect(),
+        ),
     };
     lines.push(format!("{first}{kind} {text}"));
     let count = children.len();
@@ -154,6 +184,15 @@ fn format_expr(expr: &Expression, vars: &Variables) -> String {
         }
         Expression::Cast(inner, ty) => format!("CAST({} AS {ty:?})", format_expr(inner, vars)),
         Expression::Subquery(_) => "(SUBQUERY)".to_string(),
+        Expression::Coalesce(exprs) => format!(
+            "COALESCE({})",
+            exprs
+                .iter()
+                .map(|e| format_expr(e, vars))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expression::NullIf(l, r) => format!("NULLIF({}, {})", format_expr(l, vars), format_expr(r, vars)),
     }
 }
 
@@ -176,6 +215,8 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
         Formula::ExpressionPredicate(e) => format_expr(e, vars),
         Formula::Like(e, p) => format!("{} LIKE {}", format_expr(e, vars), format_expr(p, vars)),
         Formula::NotLike(e, p) => format!("{} NOT LIKE {}", format_expr(e, vars), format_expr(p, vars)),
+        Formula::ILike(e, p) => format!("{} ILIKE {}", format_expr(e, vars), format_expr(p, vars)),
+        Formula::NotILike(e, p) => format!("{} NOT ILIKE {}", format_expr(e, vars), format_expr(p, vars)),
         Formula::In(e, list) => format!(
             "{} IN ({})",
             format_expr(e, vars),
@@ -193,6 +234,18 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
             "{} {} (<materialized set>)",
             format_expr(expr, vars),
             if *negated { "NOT IN" } else { "IN" }
+        ),
+        Formula::Between {
+            expr,
+            lower,
+            upper,
+            negated,
+        } => format!(
+            "{} {}BETWEEN {} AND {}",
+            format_expr(expr, vars),
+            if *negated { "NOT " } else { "" },
+            format_expr(lower, vars),
+            format_expr(upper, vars),
         ),
     }
 }
@@ -287,6 +340,8 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
                     let dir = match ord {
                         Ordering::Asc => "ASC",
                         Ordering::Desc => "DESC",
+                        Ordering::AscNullsFirst => "ASC NULLS FIRST",
+                        Ordering::DescNullsLast => "DESC NULLS LAST",
                     };
                     format!("{} {dir}", format_path(col))
                 })

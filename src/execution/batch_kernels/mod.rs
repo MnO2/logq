@@ -229,6 +229,7 @@ impl BoundExpression {
                 branches.iter().all(|branch| branch.value.has_kernel_shape())
                     && otherwise.as_ref().is_none_or(|value| value.has_kernel_shape())
             }
+            Self::Coalesce(_) | Self::NullIf(_, _) => false,
         }
     }
 
@@ -334,6 +335,12 @@ impl BoundExpression {
                             return None;
                         };
                         arithmetic(kernel, left, right, len, active, frontier)?
+                    }
+                    BuiltinKernel::Negate | BuiltinKernel::UnaryPlus => {
+                        let [operand] = operands.as_slice() else {
+                            return None;
+                        };
+                        arithmetic::unary_arithmetic(kernel, operand, len, active, frontier)?
                     }
                     BuiltinKernel::Trim | BuiltinKernel::LTrim | BuiltinKernel::RTrim => {
                         let [Operand::Column(column)] = operands.as_slice() else {

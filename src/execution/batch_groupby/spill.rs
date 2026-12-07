@@ -37,6 +37,9 @@ pub(crate) struct SpilledGroupPartitions {
 pub(crate) enum GroupConsumeResult {
     InMemory(Box<PartialAggregateState>),
     Spilled(SpilledGroupPartitions),
+    /// Single-row result finalized from an ungrouped query whose distinct/percentile
+    /// accumulators spilled to disk.
+    UngroupedBatch(ColumnBatch),
 }
 
 pub(crate) struct GroupSpillPartitions {

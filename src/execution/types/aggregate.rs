@@ -25,14 +25,14 @@ pub enum AggregateError {
     InvalidPercentile,
 }
 
-pub(super) fn validate_percentile(percentile: f64) -> AggregateResult<()> {
+pub(crate) fn validate_percentile(percentile: f64) -> AggregateResult<()> {
     if !(0.0..=1.0).contains(&percentile) {
         return Err(AggregateError::InvalidPercentile);
     }
     Ok(())
 }
 
-pub(super) fn discrete_percentile_index(len: usize, percentile: f64) -> usize {
+pub(crate) fn discrete_percentile_index(len: usize, percentile: f64) -> usize {
     // Nearest rank is one-based; p=0 selects the first input as well.
     let rank = ((len as f64) * percentile).ceil() as usize;
     rank.saturating_sub(1).min(len - 1)
@@ -147,43 +147,58 @@ impl PercentileDiscAggregate {
     pub(crate) fn get_aggregated(&self, key: &Option<Tuple>) -> AggregateResult<Value> {
         let mut v = self.partitions.get(key).unwrap().clone();
         v.sort_by(|a, b| match (a, b) {
-            (Value::Int(i1), Value::Int(i2)) => match self.ordering {
-                Ordering::Asc => i1.cmp(i2),
-                Ordering::Desc => i2.cmp(i1),
-            },
-            (Value::Boolean(b1), Value::Boolean(b2)) => match self.ordering {
-                Ordering::Asc => b1.cmp(b2),
-                Ordering::Desc => b2.cmp(b1),
-            },
-            (Value::Float(f1), Value::Float(f2)) => match self.ordering {
-                Ordering::Asc => f1.cmp(f2),
-                Ordering::Desc => f2.cmp(f1),
-            },
-            (Value::DateTime(dt1), Value::DateTime(dt2)) => match self.ordering {
-                Ordering::Asc => dt1.cmp(dt2),
-                Ordering::Desc => dt2.cmp(dt1),
-            },
-            (Value::String(s1), Value::String(s2)) => match self.ordering {
-                Ordering::Asc => s1.cmp(s2),
-                Ordering::Desc => s2.cmp(s1),
-            },
+            (Value::Int(i1), Value::Int(i2)) => {
+                if self.ordering.is_descending() {
+                    i2.cmp(i1)
+                } else {
+                    i1.cmp(i2)
+                }
+            }
+            (Value::Boolean(b1), Value::Boolean(b2)) => {
+                if self.ordering.is_descending() {
+                    b2.cmp(b1)
+                } else {
+                    b1.cmp(b2)
+                }
+            }
+            (Value::Float(f1), Value::Float(f2)) => {
+                if self.ordering.is_descending() {
+                    f2.cmp(f1)
+                } else {
+                    f1.cmp(f2)
+                }
+            }
+            (Value::DateTime(dt1), Value::DateTime(dt2)) => {
+                if self.ordering.is_descending() {
+                    dt2.cmp(dt1)
+                } else {
+                    dt1.cmp(dt2)
+                }
+            }
+            (Value::String(s1), Value::String(s2)) => {
+                if self.ordering.is_descending() {
+                    s2.cmp(s1)
+                } else {
+                    s1.cmp(s2)
+                }
+            }
             (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
             (Value::Host(h1), Value::Host(h2)) => {
                 let s1 = h1.to_string();
                 let s2 = h2.to_string();
-
-                match self.ordering {
-                    Ordering::Asc => s1.cmp(&s2),
-                    Ordering::Desc => s2.cmp(&s1),
+                if self.ordering.is_descending() {
+                    s2.cmp(&s1)
+                } else {
+                    s1.cmp(&s2)
                 }
             }
             (Value::HttpRequest(h1), Value::HttpRequest(h2)) => {
                 let s1 = h1.to_string();
                 let s2 = h2.to_string();
-
-                match self.ordering {
-                    Ordering::Asc => s1.cmp(&s2),
-                    Ordering::Desc => s2.cmp(&s1),
+                if self.ordering.is_descending() {
+                    s2.cmp(&s1)
+                } else {
+                    s1.cmp(&s2)
                 }
             }
             _ => {

@@ -15,8 +15,26 @@ use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Ordering {
+    /// Ascending, NULL/MISSING last (SQL default for `ASC`).
     Asc,
+    /// Descending, NULL/MISSING first (SQL default for `DESC`).
     Desc,
+    /// Ascending, NULL/MISSING first (`ASC NULLS FIRST`).
+    AscNullsFirst,
+    /// Descending, NULL/MISSING last (`DESC NULLS LAST`).
+    DescNullsLast,
+}
+
+impl Ordering {
+    #[inline]
+    pub const fn is_descending(self) -> bool {
+        matches!(self, Self::Desc | Self::DescNullsLast)
+    }
+
+    #[inline]
+    pub const fn nulls_first(self) -> bool {
+        matches!(self, Self::Desc | Self::AscNullsFirst)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +48,8 @@ pub enum Expression {
     Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
     Cast(Box<Expression>, CastType),
     Subquery(Box<Node>),
+    Coalesce(Vec<Expression>),
+    NullIf(Box<Expression>, Box<Expression>),
 }
 
 impl Expression {
@@ -107,6 +127,29 @@ impl Expression {
             // a stream is built, so none reaches row evaluation. Evaluating it here with this
             // row's variables would let the row's fields shadow the subquery's own columns.
             Expression::Subquery(_) => Err(ExpressionError::InvalidArguments),
+            Expression::Coalesce(exprs) => {
+                if exprs.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let mut last = Value::Null;
+                for expr in exprs {
+                    let val = expr.expression_value_impl(variables, scope, registry)?;
+                    if !matches!(val, Value::Null | Value::Missing) {
+                        return Ok(val);
+                    }
+                    last = val;
+                }
+                Ok(last)
+            }
+            Expression::NullIf(left, right) => {
+                let lv = left.expression_value_impl(variables, scope, registry)?;
+                let rv = right.expression_value_impl(variables, scope, registry)?;
+                if Relation::Equal.compare_ref(&lv, &rv)? == Some(true) {
+                    Ok(Value::Null)
+                } else {
+                    Ok(lv)
+                }
+            }
         }
     }
 }
@@ -251,6 +294,8 @@ pub enum Formula {
     ExpressionPredicate(Box<Expression>),
     Like(Box<Expression>, Box<Expression>),
     NotLike(Box<Expression>, Box<Expression>),
+    ILike(Box<Expression>, Box<Expression>),
+    NotILike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
     InSubquery(Box<Expression>, Box<Node>),
@@ -261,6 +306,12 @@ pub enum Formula {
         set: Arc<crate::execution::semi_join::SemiJoinSet>,
         negated: bool,
     },
+    Between {
+        expr: Box<Expression>,
+        lower: Box<Expression>,
+        upper: Box<Expression>,
+        negated: bool,
+    },
 }
 
 /// Translate a LIKE pattern into an anchored regex: `%` matches any sequence of characters and
@@ -268,7 +319,15 @@ pub enum Formula {
 /// `lean/Logq/Like.lean` models this text character by character and proves that the regex
 /// matches exactly the SQL LIKE semantics (`regex_dotAll_iff`, `readRegex_likePatternToRegex`).
 pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
-    let mut regex = String::from("(?s)^");
+    like_pattern_to_regex_with_flags("(?s)^", pattern)
+}
+
+pub(crate) fn ilike_pattern_to_regex(pattern: &str) -> String {
+    like_pattern_to_regex_with_flags("(?is)^", pattern)
+}
+
+fn like_pattern_to_regex_with_flags(prefix: &str, pattern: &str) -> String {
+    let mut regex = String::from(prefix);
     let mut prev_percent = false;
     for ch in pattern.chars() {
         match ch {
@@ -300,6 +359,7 @@ pub(crate) fn like_pattern_to_regex(pattern: &str) -> String {
 
 thread_local! {
     static LIKE_REGEX_CACHE: crate::functions::regexp::RegexLruCache = crate::functions::regexp::RegexLruCache::new(64);
+    static ILIKE_REGEX_CACHE: crate::functions::regexp::RegexLruCache = crate::functions::regexp::RegexLruCache::new(64);
 }
 
 pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Regex) -> T) -> Result<T, EvaluateError> {
@@ -313,6 +373,38 @@ pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Re
             |re| Ok(evaluate(re)),
         )
     })
+}
+
+pub(crate) fn with_ilike_regex<T>(
+    pattern: &str,
+    evaluate: impl FnOnce(&regex::Regex) -> T,
+) -> Result<T, EvaluateError> {
+    ILIKE_REGEX_CACHE.with(|cache| {
+        cache.with_compiled(
+            pattern,
+            |pat| {
+                regex::Regex::new(&ilike_pattern_to_regex(pat))
+                    .map_err(|_| EvaluateError::Expression(ExpressionError::TypeMismatch))
+            },
+            |re| Ok(evaluate(re)),
+        )
+    })
+}
+
+/// Evaluate `s LIKE p` (`case_insensitive = false`) or `s ILIKE p` (`case_insensitive = true`).
+pub(crate) fn eval_like_match(s: &str, p: &str, case_insensitive: bool) -> Result<bool, EvaluateError> {
+    if !case_insensitive {
+        if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(p) {
+            return Ok(shape.matches(s.as_bytes()));
+        }
+        return with_like_regex(p, |re| re.is_match(s));
+    }
+    if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(p) {
+        if let Some(matched) = shape.matches_ascii_ci(s.as_bytes()) {
+            return Ok(matched);
+        }
+    }
+    with_ilike_regex(p, |re| re.is_match(s))
 }
 
 impl Formula {
@@ -421,34 +513,19 @@ impl Formula {
                     _ => Ok(Some(true)), // non-null, non-missing values are truthy
                 }
             }
-            Formula::Like(expr, pattern_expr) => {
+            Formula::Like(expr, pattern_expr)
+            | Formula::NotLike(expr, pattern_expr)
+            | Formula::ILike(expr, pattern_expr)
+            | Formula::NotILike(expr, pattern_expr) => {
+                let negated = matches!(self, Formula::NotLike(..) | Formula::NotILike(..));
+                let case_insensitive = matches!(self, Formula::ILike(..) | Formula::NotILike(..));
                 let val = expr.expression_value_impl(variables, scope, registry)?;
                 let pattern = pattern_expr.expression_value_impl(variables, scope, registry)?;
                 match (&val, &pattern) {
                     (Value::Null, _) | (_, Value::Null) => Ok(None),
                     (Value::Missing, _) | (_, Value::Missing) => Ok(None),
                     (Value::String(s), Value::String(p)) => {
-                        if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(p) {
-                            Ok(Some(shape.matches(s.as_bytes())))
-                        } else {
-                            Ok(Some(with_like_regex(p, |re| re.is_match(s))?))
-                        }
-                    }
-                    _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
-                }
-            }
-            Formula::NotLike(expr, pattern_expr) => {
-                let val = expr.expression_value_impl(variables, scope, registry)?;
-                let pattern = pattern_expr.expression_value_impl(variables, scope, registry)?;
-                match (&val, &pattern) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(None),
-                    (Value::Missing, _) | (_, Value::Missing) => Ok(None),
-                    (Value::String(s), Value::String(p)) => {
-                        if let Some(shape) = crate::execution::batch_predicate::LikeShape::of(p) {
-                            Ok(Some(!shape.matches(s.as_bytes())))
-                        } else {
-                            Ok(Some(!with_like_regex(p, |re| re.is_match(s))?))
-                        }
+                        Ok(Some(eval_like_match(s, p, case_insensitive)? != negated))
                     }
                     _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
                 }
@@ -496,6 +573,40 @@ impl Formula {
             Formula::InSet { expr, set, negated } => {
                 let val = expr.expression_value_impl(variables, scope, registry)?;
                 Ok(set.probe_value(&val, *negated))
+            }
+            Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated,
+            } => {
+                let val = expr.expression_value_impl(variables, scope, registry)?;
+                let lo = lower.expression_value_impl(variables, scope, registry)?;
+                if !*negated {
+                    let ge = Relation::GreaterEqual.compare_ref(&val, &lo)?;
+                    if ge == Some(false) {
+                        return Ok(Some(false));
+                    }
+                    let hi = upper.expression_value_impl(variables, scope, registry)?;
+                    let le = Relation::LessEqual.compare_ref(&val, &hi)?;
+                    Ok(match (ge, le) {
+                        (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    })
+                } else {
+                    let lt = Relation::LessThan.compare_ref(&val, &lo)?;
+                    if lt == Some(true) {
+                        return Ok(Some(true));
+                    }
+                    let hi = upper.expression_value_impl(variables, scope, registry)?;
+                    let gt = Relation::MoreThan.compare_ref(&val, &hi)?;
+                    Ok(match (lt, gt) {
+                        (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    })
+                }
             }
             Formula::InSubquery(expr, subquery) | Formula::NotInSubquery(expr, subquery) => {
                 let negated = matches!(self, Formula::NotInSubquery(..));
@@ -619,9 +730,11 @@ impl Formula {
             Formula::Constant(_) => false,
             Formula::And(l, r) | Formula::Or(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
             Formula::Not(inner) => inner.has_subquery_formula(),
-            Formula::Predicate(_, l, r) | Formula::Like(l, r) | Formula::NotLike(l, r) => {
-                l.has_subquery_formula() || r.has_subquery_formula()
-            }
+            Formula::Predicate(_, l, r)
+            | Formula::Like(l, r)
+            | Formula::NotLike(l, r)
+            | Formula::ILike(l, r)
+            | Formula::NotILike(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
             Formula::IsNull(e)
             | Formula::IsNotNull(e)
             | Formula::IsMissing(e)
@@ -631,6 +744,9 @@ impl Formula {
                 e.has_subquery_formula() || list.iter().any(Expression::has_subquery_formula)
             }
             Formula::InSet { expr, .. } => expr.has_subquery_formula(),
+            Formula::Between { expr, lower, upper, .. } => {
+                expr.has_subquery_formula() || lower.has_subquery_formula() || upper.has_subquery_formula()
+            }
             Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => true,
         }
     }
@@ -683,6 +799,14 @@ impl Formula {
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
             )),
+            Formula::ILike(l, r) => Ok(Formula::ILike(
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+            )),
+            Formula::NotILike(l, r) => Ok(Formula::NotILike(
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+            )),
             Formula::In(e, list) => Ok(Formula::In(
                 Box::new(e.materialize_subqueries(variables, registry, threads, memory)?),
                 list.iter()
@@ -698,6 +822,17 @@ impl Formula {
             Formula::InSet { expr, set, negated } => Ok(Formula::InSet {
                 expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory)?),
                 set: Arc::clone(set),
+                negated: *negated,
+            }),
+            Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated,
+            } => Ok(Formula::Between {
+                expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory)?),
+                lower: Box::new(lower.materialize_subqueries(variables, registry, threads, memory)?),
+                upper: Box::new(upper.materialize_subqueries(variables, registry, threads, memory)?),
                 negated: *negated,
             }),
             Formula::InSubquery(expr, subquery) => {
@@ -744,6 +879,8 @@ impl Expression {
                     || else_expr.as_ref().is_some_and(|e| e.has_subquery_formula())
             }
             Expression::Cast(inner, _) => inner.has_subquery_formula(),
+            Expression::Coalesce(exprs) => exprs.iter().any(Expression::has_subquery_formula),
+            Expression::NullIf(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
         }
     }
 
@@ -791,6 +928,16 @@ impl Expression {
             Expression::Cast(inner, ty) => Ok(Expression::Cast(
                 Box::new(inner.materialize_subqueries(variables, registry, threads, memory)?),
                 ty.clone(),
+            )),
+            Expression::Coalesce(exprs) => Ok(Expression::Coalesce(
+                exprs
+                    .iter()
+                    .map(|e| e.materialize_subqueries(variables, registry, threads, memory))
+                    .collect::<CreateStreamResult<Vec<_>>>()?,
+            )),
+            Expression::NullIf(l, r) => Ok(Expression::NullIf(
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
             )),
         }
     }

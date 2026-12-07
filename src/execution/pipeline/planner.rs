@@ -409,6 +409,60 @@ fn table_source(
                 return None;
             }
         }
+        DataSource::Files(paths, format, _) if !crate::execution::datasource::is_dynamic_format(format) => {
+            if paths.is_empty()
+                || !paths
+                    .iter()
+                    .all(|path| path.metadata().is_ok_and(|metadata| metadata.is_file()))
+            {
+                return None;
+            }
+            if let [single] = paths.as_slice() {
+                if chunked_budget_ok && crate::execution::datasource::path_is_compressed(single).unwrap_or(false) {
+                    match build_chunked_source(ChunkInput::Path(single.clone()), format)? {
+                        Ok((src, start)) => {
+                            ops_start_idx = start;
+                            src
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else if let Some(input) = parallel::open_parallel_input(single) {
+                    let plan = build_fixed_scan_plan(format, single_alias.as_ref(), stages_top_down, ctx)?;
+                    ops_start_idx = plan.ops_start_idx;
+                    PipelineSource::FileFixed {
+                        input,
+                        schema: plan.schema,
+                        projected_fields: plan.projected_fields,
+                        filter_fields: plan.filter_fields,
+                        pushed_predicate: plan.pushed_predicate,
+                    }
+                } else if allow_multi_files {
+                    let plan = build_fixed_scan_plan(format, single_alias.as_ref(), stages_top_down, ctx)?;
+                    ops_start_idx = plan.ops_start_idx;
+                    PipelineSource::FixedFiles {
+                        paths: Arc::new(paths.clone()),
+                        schema: plan.schema,
+                        projected_fields: plan.projected_fields,
+                        filter_fields: plan.filter_fields,
+                        pushed_predicate: plan.pushed_predicate,
+                    }
+                } else {
+                    return None;
+                }
+            } else if allow_multi_files {
+                let plan = build_fixed_scan_plan(format, single_alias.as_ref(), stages_top_down, ctx)?;
+                ops_start_idx = plan.ops_start_idx;
+                PipelineSource::FixedFiles {
+                    paths: Arc::new(paths.clone()),
+                    schema: plan.schema,
+                    projected_fields: plan.projected_fields,
+                    filter_fields: plan.filter_fields,
+                    pushed_predicate: plan.pushed_predicate,
+                }
+            } else {
+                return None;
+            }
+        }
         // Standard input is read once, in order, by the stream source's framer thread. Fixed
         // formats keep the row reader on stdin: their batch scan reads some lines differently
         // (`docs/verification.md`, section 7).
@@ -831,6 +885,22 @@ fn parallel_aggregation_stream(
     if workers <= 1 || !BatchGroupByOperator::supports_parallel(keys, aggregates) {
         return None;
     }
+    // Budgeted ungrouped queries containing unbounded distinct/percentile accumulators route to
+    // single-operator `BatchGroupByOperator`, which spills those accumulators cleanly to disk.
+    if keys.is_empty()
+        && ctx.options.memory.limit().is_some()
+        && aggregates.iter().any(|a| {
+            matches!(
+                a.aggregate,
+                Aggregate::CountDistinct(..)
+                    | Aggregate::SumDistinct(..)
+                    | Aggregate::AvgDistinct(..)
+                    | Aggregate::PercentileDisc(..)
+            )
+        })
+    {
+        return None;
+    }
     let ctx = ctx.with_options(BatchOptions {
         threads: workers,
         ..ctx.options
@@ -954,12 +1024,18 @@ pub(crate) fn try_build_parallel_top_n(
         ctx.options.memory,
         crate::execution::memory::STREAMING_WORKER_BUDGET,
     );
-    // Tight/medium budgets (< 16 MiB) route to `BatchOrderByOperator::new_top_n`, which spills
-    // sorted runs cleanly instead of failing when `workers` parallel heaps outgrow `--max-memory`.
+    // Tight/medium budgets (< 16 MiB, or insufficient for `workers * limit` heap entries)
+    // route to `BatchOrderByOperator::new_top_n`, which spills sorted runs cleanly instead of
+    // failing when `workers` parallel heaps outgrow `--max-memory`.
+    let min_parallel_top_n_budget = workers.saturating_mul(limit).saturating_mul(256).max(16 * 1024 * 1024);
     if workers <= 1
         || limit == 0
         || limit > PARALLEL_TOP_N_MAX_LIMIT
-        || ctx.options.memory.limit().is_some_and(|b| b < 16 * 1024 * 1024)
+        || ctx
+            .options
+            .memory
+            .limit()
+            .is_some_and(|b| b < min_parallel_top_n_budget)
     {
         return None;
     }

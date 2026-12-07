@@ -55,6 +55,13 @@ impl MemoryTracker {
         self.state.as_ref().map(|state| state.limit)
     }
 
+    #[inline]
+    pub(crate) fn used(&self) -> usize {
+        self.state
+            .as_ref()
+            .map_or(0, |state| state.used.load(Ordering::Relaxed))
+    }
+
     /// Bytes the budget still has room for; `None` without a budget.
     #[inline]
     pub(crate) fn available(&self) -> Option<usize> {
@@ -127,13 +134,6 @@ impl MemoryTracker {
                 state.used.store(0, Ordering::Relaxed);
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> usize {
-        self.state
-            .as_ref()
-            .map_or(0, |state| state.used.load(Ordering::Relaxed))
     }
 }
 

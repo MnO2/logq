@@ -13,7 +13,7 @@ use crate::execution::memory::{
     MemoryReservation, MemoryTracker, STREAMING_WORKER_BUDGET, budgeted_workers, estimate_batch,
 };
 use crate::execution::ordered_parallel::OrderedParallel;
-use crate::execution::prefix_sort::{BoundedTopN, compare_values};
+use crate::execution::prefix_sort::BoundedTopN;
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::stream::Record;
@@ -139,7 +139,7 @@ impl BatchOrderByOperator {
                     Some(PathSegment::AttrName(name)) => self.schema.names.iter().rposition(|column| column == name),
                     _ => None,
                 },
-                descending: self.orderings.get(index) == Some(&Ordering::Desc),
+                ordering: self.orderings.get(index).copied().unwrap_or(Ordering::Asc),
             })
             .collect()
     }
@@ -249,8 +249,8 @@ impl BatchOrderByOperator {
         let compare = move |left: &Vec<Value>, right: &Vec<Value>| {
             for key in &keys {
                 let Some(column) = key.column else { continue };
-                let order = compare_values(&left[column], &right[column]);
-                let order = if key.descending { order.reverse() } else { order };
+                let order =
+                    crate::execution::prefix_sort::compare_values_ordered(&left[column], &right[column], key.ordering);
                 if order.is_ne() {
                     return order;
                 }
@@ -330,10 +330,12 @@ impl BatchOrderByOperator {
             }
             None => BATCH_SIZE,
         };
+        let max_batch_bytes = crate::execution::spill::spill_output_batch_bytes(self.memory.tracker().limit());
         let merge = self.merged.as_mut().expect("a spilled sort is being emitted");
-        let mut columns: Vec<Vec<Value>> = self.schema.names.iter().map(|_| Vec::with_capacity(max_rows)).collect();
+        let mut columns: Vec<Vec<Value>> = self.schema.names.iter().map(|_| Vec::new()).collect();
         let mut len = 0;
-        while len < max_rows {
+        let mut batch_bytes = 0usize;
+        while len < max_rows && (len == 0 || batch_bytes < max_batch_bytes) {
             let Some(row) = merge.next()? else { break };
             if row.len() != columns.len() {
                 return Err(StreamError::General(
@@ -341,6 +343,8 @@ impl BatchOrderByOperator {
                 ));
             }
             for (column, value) in columns.iter_mut().zip(row) {
+                batch_bytes = batch_bytes
+                    .saturating_add(std::mem::size_of::<Value>() + crate::execution::memory::estimate_value(&value));
                 column.push(value);
             }
             len += 1;
@@ -436,11 +440,9 @@ impl BatchOrderByOperator {
             Some(ColumnTopN::new(limit, self.sort_keys()))
         };
         let track_memory = self.memory.is_enabled();
-        let can_spill = self
-            .memory
-            .tracker()
-            .limit()
-            .is_some_and(|budget| budget >= MIN_HASH_SPILL_BUDGET);
+        let budget = self.memory.tracker().limit();
+        let can_spill = budget.is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);
+        let soft_limit = (can_spill && self.threads > 1).then(|| budget.unwrap() / 2);
         let mut first_row = 0u64;
         while let Some(mut batch) = self.child.next_batch()? {
             if self.schema.names.is_empty() && !batch.names.is_empty() {
@@ -451,7 +453,7 @@ impl BatchOrderByOperator {
             }
             let top_n_ref = top_n.get_or_insert_with(|| ColumnTopN::new(limit, self.sort_keys()));
             let mut input_memory = MemoryReservation::new(self.memory.tracker());
-            let spill_from = if track_memory {
+            let mut spill_from = if track_memory {
                 match input_memory.add(estimate_batch(&batch)) {
                     Ok(()) => {
                         top_n_ref.push_batch_or_spill_at(0, first_row, &mut batch, &mut self.memory, can_spill)?
@@ -462,6 +464,9 @@ impl BatchOrderByOperator {
             } else {
                 top_n_ref.push_batch_or_spill_at(0, first_row, &mut batch, &mut self.memory, false)?
             };
+            if spill_from.is_none() && soft_limit.is_some_and(|s| self.memory.bytes() >= s) {
+                spill_from = Some(batch.len);
+            }
             if let Some(next_row) = spill_from {
                 drop(input_memory);
                 let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);

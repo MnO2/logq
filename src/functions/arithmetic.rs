@@ -143,6 +143,34 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         },
     )?;
 
+    registry.register_builtin(
+        BuiltinKernel::Negate,
+        FunctionDef {
+            name: "Negate".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::Int(v) => v.checked_neg().map(Value::Int).ok_or(ExpressionError::NumericOverflow),
+                Value::Float(v) => Ok(Value::Float(OrderedFloat(-v.into_inner()))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
+
+    registry.register_builtin(
+        BuiltinKernel::UnaryPlus,
+        FunctionDef {
+            name: "UnaryPlus".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::Int(v) => Ok(Value::Int(*v)),
+                Value::Float(v) => Ok(Value::Float(*v)),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
+
     // ── Basic math (Arity::Exact(1)) ──
 
     // abs

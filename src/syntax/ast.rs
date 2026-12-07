@@ -232,6 +232,8 @@ pub(crate) enum Expression {
     IsNotMissing(Box<Expression>),
     Like(Box<Expression>, Box<Expression>),
     NotLike(Box<Expression>, Box<Expression>),
+    ILike(Box<Expression>, Box<Expression>),
+    NotILike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
     InSubquery(Box<Expression>, Box<Query>),
@@ -307,6 +309,8 @@ impl fmt::Display for BinaryOperator {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum UnaryOperator {
     Not,
+    Negate,
+    Plus,
 }
 
 impl fmt::Display for UnaryOperator {
@@ -382,10 +386,16 @@ impl OffsetExpression {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Ordering {
+    /// Ascending, NULL/MISSING last (`ASC`, `ASC NULLS LAST`, `NULLS LAST`).
     Asc,
+    /// Descending, NULL/MISSING first (`DESC`, `DESC NULLS FIRST`).
     Desc,
+    /// Ascending, NULL/MISSING first (`ASC NULLS FIRST`, `NULLS FIRST`).
+    AscNullsFirst,
+    /// Descending, NULL/MISSING last (`DESC NULLS LAST`).
+    DescNullsLast,
 }
 
 impl FromStr for Ordering {
@@ -412,13 +422,6 @@ impl OrderingTerm {
     pub(crate) fn new(column_name: PathExpr, ordering: &str) -> Self {
         OrderingTerm {
             expr: Expression::Column(column_name),
-            ordering: Ordering::from_str(ordering).unwrap(),
-        }
-    }
-
-    pub(crate) fn from_expr(expr: Expression, ordering: &str) -> Self {
-        OrderingTerm {
-            expr,
             ordering: Ordering::from_str(ordering).unwrap(),
         }
     }

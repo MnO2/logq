@@ -336,6 +336,32 @@ impl DistinctNumState {
         }
     }
 
+    /// Visit every distinct numeric value in exact first-occurrence insertion order.
+    pub(crate) fn for_each_value(&self, mut f: impl FnMut(Value)) {
+        match &self.inner {
+            DistinctNumInner::IntOnly { values, .. } => {
+                for &i in values {
+                    f(Value::Int(i));
+                }
+            }
+            DistinctNumInner::Mixed { values, .. } => {
+                for &val in values {
+                    match val {
+                        DistinctNumVal::Int(i) => f(Value::Int(i)),
+                        DistinctNumVal::Float(x) => f(Value::Float(OrderedFloat(x))),
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.inner = DistinctNumInner::IntOnly {
+            table: hashbrown::HashTable::new(),
+            values: Vec::new(),
+        };
+    }
+
     pub(crate) fn encode_spill(&self, out: &mut Vec<u8>) {
         use crate::execution::spill::put_len;
         match &self.inner {

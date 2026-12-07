@@ -37,6 +37,9 @@ struct SpilledDistinctStream {
     merge: Option<RunMerge<(u64, u32, Vec<Value>)>>,
     peeked: Option<(u64, u32, Vec<Value>)>,
     max_batch_bytes: usize,
+    /// Deferred non-budget error from `child`, raised only after all valid prefix rows drain
+    /// so an outer `LIMIT` satisfied by earlier rows matches pipelined execution.
+    pending_error: Option<StreamError>,
     done: bool,
 }
 
@@ -160,12 +163,23 @@ impl BatchDistinctOperator {
 
         let mut seq: u64 = 0;
         let mut key_buf = Vec::new();
+        let mut pending_error: Option<StreamError> = None;
         if let Some((batch, sid, start_row)) = current_batch {
             Self::spill_batch_from(batch, sid, start_row, &mut seq, &mut row_writer, &mut key_buf)?;
         }
-        while let Some(batch) = self.child.next_batch()? {
-            let sid = self.schema_id(&batch.names);
-            Self::spill_batch_from(&batch, sid, 0, &mut seq, &mut row_writer, &mut key_buf)?;
+        loop {
+            match self.child.next_batch() {
+                Ok(Some(batch)) => {
+                    let sid = self.schema_id(&batch.names);
+                    Self::spill_batch_from(&batch, sid, 0, &mut seq, &mut row_writer, &mut key_buf)?;
+                }
+                Ok(None) => break,
+                Err(StreamError::MemoryBudgetExceeded) => return Err(StreamError::MemoryBudgetExceeded),
+                Err(err) => {
+                    pending_error = Some(err);
+                    break;
+                }
+            }
         }
 
         let key_segs = key_writer.finish()?;
@@ -185,10 +199,11 @@ impl BatchDistinctOperator {
             Some(runs.into_merge(&tracker, Box::new(|a: &(u64, u32, Vec<Value>), b| a.0.cmp(&b.0)))?)
         };
         self.spilled = Some(SpilledDistinctStream {
-            done: merge.is_none(),
+            done: merge.is_none() && pending_error.is_none(),
             merge,
             peeked: None,
             max_batch_bytes,
+            pending_error,
         });
         Ok(())
     }
@@ -202,6 +217,9 @@ impl BatchDistinctOperator {
         }
         let Some(merge) = state.merge.as_mut() else {
             state.done = true;
+            if let Some(err) = state.pending_error.take() {
+                return Err(err);
+            }
             return Ok(None);
         };
         let first = match state.peeked.take() {
@@ -211,6 +229,9 @@ impl BatchDistinctOperator {
                 None => {
                     state.done = true;
                     state.merge = None;
+                    if let Some(err) = state.pending_error.take() {
+                        return Err(err);
+                    }
                     return Ok(None);
                 }
             },
@@ -243,8 +264,10 @@ impl BatchDistinctOperator {
                     break;
                 }
                 None => {
-                    state.done = true;
                     state.merge = None;
+                    if state.pending_error.is_none() {
+                        state.done = true;
+                    }
                     break;
                 }
             }

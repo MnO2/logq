@@ -803,6 +803,9 @@ impl Node {
                 Some(Err(e)) => return Some(Err(e)),
                 None => return None,
             };
+        let right_plan = crate::execution::plan_trace::CapturedPlan::capture(
+            crate::execution::plan_trace::PlanChild::Batch(right_stream.as_ref()),
+        );
         let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
         let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
         let built = match crate::execution::batch_hash_join::HashJoinTable::build_or_spill_with_threads(
@@ -839,7 +842,8 @@ impl Node {
                     left_stream,
                     spilled_right,
                     probe_spec,
-                );
+                )
+                .with_right_plan(right_plan);
                 Some(Ok(Box::new(op) as Box<dyn BatchStream>))
             }
         }
@@ -965,6 +969,9 @@ impl Node {
             Some(Err(e)) => return Some(Err(e)),
             None => return None,
         };
+        let right_plan = crate::execution::plan_trace::CapturedPlan::capture(
+            crate::execution::plan_trace::PlanChild::Batch(right_stream.as_ref()),
+        );
         let bag = match crate::execution::batch_setop::RightRowBag::build_or_spill(right_stream, memory.clone()) {
             Ok(bag) => bag,
             Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
@@ -991,7 +998,8 @@ impl Node {
             crate::execution::batch_setop::BatchSetFilterOperator::new_intersect(left_stream, bag, all)
         } else {
             crate::execution::batch_setop::BatchSetFilterOperator::new_except(left_stream, bag, all)
-        };
+        }
+        .with_right_plan(right_plan);
         Some(Ok(Box::new(op) as Box<dyn BatchStream>))
     }
 

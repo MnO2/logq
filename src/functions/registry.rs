@@ -78,6 +78,8 @@ pub(crate) enum BuiltinKernel {
     Times,
     Divide,
     Modulo,
+    Negate,
+    UnaryPlus,
     Lower,
     Upper,
     SplitPart,

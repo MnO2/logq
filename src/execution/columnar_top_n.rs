@@ -15,8 +15,8 @@ use crate::common::types::Value;
 use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ColumnValueRef, TypedColumn};
 use crate::execution::columnar_sort::SortKey;
 use crate::execution::memory::{MemoryReservation, estimate_values};
-use crate::execution::prefix_sort::{compare_value_with_str, compare_values};
-use crate::execution::types::{StreamError, StreamResult};
+use crate::execution::prefix_sort::{compare_value_with_str_ordered, compare_values_ordered};
+use crate::execution::types::{Ordering, StreamError, StreamResult};
 use std::cmp::Ordering as CmpOrdering;
 
 /// A row's place in the input: the chunk (morsel) it was read in and its index there. Pairs
@@ -45,20 +45,24 @@ pub(crate) struct ColumnTopN {
     peak_rows: usize,
 }
 
-/// `compare_values(cell, value)` for the cell at `row` of `column`, without building strings.
-fn compare_cell(column: &TypedColumn, row: usize, value: &Value) -> CmpOrdering {
+/// `compare_values_ordered(cell, value, ordering)` for the cell at `row` of `column`,
+/// without building strings.
+fn compare_cell(column: &TypedColumn, row: usize, value: &Value, ordering: Ordering) -> CmpOrdering {
     match column {
         TypedColumn::Int64 { data, null, missing } if missing.is_set(row) && null.is_set(row) => match value {
-            Value::Int(other) => data[row].cmp(other),
-            _ => compare_values(&Value::Int(data[row]), value),
+            Value::Int(other) => {
+                let ord = data[row].cmp(other);
+                if ordering.is_descending() { ord.reverse() } else { ord }
+            }
+            _ => compare_values_ordered(&Value::Int(data[row]), value, ordering),
         },
         TypedColumn::Float64 { data, null, missing } if missing.is_set(row) && null.is_set(row) => {
-            compare_values(&Value::Float(ordered_float::OrderedFloat(data[row])), value)
+            compare_values_ordered(&Value::Float(ordered_float::OrderedFloat(data[row])), value, ordering)
         }
         _ => match column.value_ref(row) {
-            ColumnValueRef::Utf8(text) => compare_value_with_str(value, &text).reverse(),
-            ColumnValueRef::Owned(cell) => compare_values(&cell, value),
-            ColumnValueRef::Borrowed(cell) => compare_values(cell, value),
+            ColumnValueRef::Utf8(text) => compare_value_with_str_ordered(value, &text, ordering).reverse(),
+            ColumnValueRef::Owned(cell) => compare_values_ordered(&cell, value, ordering),
+            ColumnValueRef::Borrowed(cell) => compare_values_ordered(cell, value, ordering),
         },
     }
 }
@@ -107,8 +111,7 @@ impl ColumnTopN {
     fn compare_rows(keys: &[SortKey], left: &HeldRow, right: &HeldRow) -> CmpOrdering {
         for key in keys {
             let Some(column) = key.column else { continue };
-            let order = compare_values(&left.values[column], &right.values[column]);
-            let order = if key.descending { order.reverse() } else { order };
+            let order = compare_values_ordered(&left.values[column], &right.values[column], key.ordering);
             if order.is_ne() {
                 return order;
             }
@@ -121,8 +124,7 @@ impl ColumnTopN {
         let root = &self.heap[0];
         for key in &self.keys {
             let Some(column) = key.column else { continue };
-            let order = compare_cell(&batch.columns[column], row, &root.values[column]);
-            let order = if key.descending { order.reverse() } else { order };
+            let order = compare_cell(&batch.columns[column], row, &root.values[column], key.ordering);
             if order.is_ne() {
                 return order.is_lt();
             }
@@ -353,8 +355,7 @@ mod tests {
         sorted.sort_by(|left, right| {
             for key in keys {
                 let Some(column) = key.column else { continue };
-                let order = compare_values(&left.0[column], &right.0[column]);
-                let order = if key.descending { order.reverse() } else { order };
+                let order = compare_values_ordered(&left.0[column], &right.0[column], key.ordering);
                 if order.is_ne() {
                     return order;
                 }
@@ -370,6 +371,12 @@ mod tests {
     #[test]
     fn heaps_and_their_merge_return_the_stable_sort_prefix() {
         let mut rng = Rng(7);
+        let all_orderings = [
+            Ordering::Asc,
+            Ordering::Desc,
+            Ordering::AscNullsFirst,
+            Ordering::DescNullsLast,
+        ];
         for case in 0..300 {
             let families = [rng.below(5), rng.below(5), rng.below(5)];
             let keys: Vec<SortKey> = (0..1 + rng.below(3) as usize)
@@ -379,7 +386,7 @@ mod tests {
                     } else {
                         Some(rng.below(3) as usize)
                     },
-                    descending: rng.below(2) == 0,
+                    ordering: all_orderings[rng.below(4) as usize],
                 })
                 .collect();
             let limit = [0, 1, 2, 5, 17, 64, 1000][rng.below(7) as usize];
@@ -464,7 +471,7 @@ mod tests {
             2,
             vec![SortKey {
                 column: Some(0),
-                descending: false,
+                ordering: Ordering::Asc,
             }],
         );
         let mut batch = ColumnBatch {

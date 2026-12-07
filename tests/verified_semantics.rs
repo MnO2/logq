@@ -3988,3 +3988,667 @@ fn batch_a_correctness_and_safety_regressions() {
         assert_ne!(out.status.code(), Some(101), "panicked on `{bad_sql}`");
     }
 }
+
+#[test]
+fn batch_b_part1_memory_spill_explain_and_parallel_shards() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Nested sort key (`ORDER BY obj.b LIMIT ...`) runs on batch and spills cleanly under 256KiB.
+    let nested_path = dir.path().join("nested.jsonl");
+    let mut nested_rows = String::new();
+    for i in 0..3_000usize {
+        let key = (i * 7919) % 3_000;
+        let pad = "p".repeat(120);
+        nested_rows.push_str(&format!("{{\"id\":{i},\"obj\":{{\"b\":{key}}},\"pad\":\"{pad}\"}}\n"));
+    }
+    std::fs::write(&nested_path, &nested_rows).unwrap();
+    let nested_sql = "select id, obj from it order by obj.b asc limit 25";
+
+    let explain_nested = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &format!("it:jsonl={}", nested_path.display()),
+            nested_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(explain_nested.status.success());
+    let explain_nested_text = String::from_utf8_lossy(&explain_nested.stdout);
+    assert!(
+        explain_nested_text.contains("pipeline: batch"),
+        "nested ORDER BY should run on batch:\n{explain_nested_text}"
+    );
+
+    let unbudgeted = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &format!("it:jsonl={}", nested_path.display()),
+            nested_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(unbudgeted.status.success());
+    for threads in ["1", "4"] {
+        let budgeted = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--max-memory",
+                "256KiB",
+                "--table",
+                &format!("it:jsonl={}", nested_path.display()),
+                nested_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            budgeted.status.success(),
+            "nested top-N spill failed (threads={threads}): {}",
+            String::from_utf8_lossy(&budgeted.stderr)
+        );
+        assert_eq!(budgeted.stdout, unbudgeted.stdout, "threads={threads}");
+    }
+
+    // 2. Ungrouped COUNT(DISTINCT), SUM(DISTINCT), AVG(DISTINCT), PERCENTILE_DISC spill under 256KiB.
+    let ungrouped_path = dir.path().join("ungrouped.jsonl");
+    let mut ungrouped_rows = String::new();
+    for i in 0..4_000i64 {
+        let v = (i * 37) % 1_500;
+        ungrouped_rows.push_str(&format!(
+            "{{\"s\":\"key_{:06}_{}\",\"v\":{}}}\n",
+            i % 2_000,
+            "x".repeat(40),
+            v
+        ));
+    }
+    std::fs::write(&ungrouped_path, &ungrouped_rows).unwrap();
+    let ungrouped_sql = "select count(*) as n, count(distinct s) as cd, sum(distinct v) as sd, \
+                         avg(distinct v) as ad, percentile_disc(0.9) within group (order by v) as p90 from it";
+    let expected_ungrouped = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &format!("it:jsonl={}", ungrouped_path.display()),
+            ungrouped_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(expected_ungrouped.status.success());
+    for threads in ["1", "4"] {
+        let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--max-memory",
+                "256KiB",
+                "--table",
+                &format!("it:jsonl={}", ungrouped_path.display()),
+                ungrouped_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            spilled.status.success(),
+            "ungrouped spill failed (threads={threads}): {}",
+            String::from_utf8_lossy(&spilled.stderr)
+        );
+        assert_eq!(
+            spilled.stdout, expected_ungrouped.stdout,
+            "ungrouped spill mismatch (threads={threads})"
+        );
+    }
+
+    // 3. `explain --max-memory` aligns with execution for LIMIT over HashJoin, and
+    //    `explain --analyze` reports children of BatchSetFilterOperator and GraceHashJoinOperator.
+    let left_path = dir.path().join("jl.jsonl");
+    let right_path = dir.path().join("jr.jsonl");
+    let mut jl = String::new();
+    let mut jr = String::new();
+    for i in 0..60 {
+        jl.push_str(&format!("{{\"k\":{i},\"lv\":\"{}\"}}\n", "l".repeat(32)));
+        jr.push_str(&format!("{{\"k\":{i},\"rv\":\"{}\"}}\n", "r".repeat(32)));
+    }
+    std::fs::write(&left_path, &jl).unwrap();
+    std::fs::write(&right_path, &jr).unwrap();
+
+    let explain_join = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &format!("a:jsonl={}", left_path.display()),
+            "--table",
+            &format!("b:jsonl={}", right_path.display()),
+            "select a.k, b.rv from a join b on a.k = b.k limit 5",
+        ])
+        .output()
+        .unwrap();
+    assert!(explain_join.status.success());
+    let explain_join_text = String::from_utf8_lossy(&explain_join.stdout);
+    assert!(
+        explain_join_text.contains("pipeline: batch"),
+        "LIMIT over budgeted HashJoin should predict batch:\n{explain_join_text}"
+    );
+
+    let analyze_grace = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("LOGQ_SPILL_JOIN_ROWS", "5")
+        .args([
+            "explain",
+            "--analyze",
+            "--max-memory",
+            "1MiB",
+            "--table",
+            &format!("a:jsonl={}", left_path.display()),
+            "--table",
+            &format!("b:jsonl={}", right_path.display()),
+            "select a.k, b.rv from a join b on a.k = b.k",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        analyze_grace.status.success(),
+        "{}",
+        String::from_utf8_lossy(&analyze_grace.stderr)
+    );
+    let analyze_grace_text = String::from_utf8_lossy(&analyze_grace.stdout);
+    assert!(
+        analyze_grace_text.contains("GraceHashJoinOperator") && analyze_grace_text.matches("BatchScan").count() >= 2,
+        "GraceHashJoinOperator should expose both children in explain --analyze:\n{analyze_grace_text}"
+    );
+
+    let analyze_setop = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--analyze",
+            "--table",
+            &format!("a:jsonl={}", left_path.display()),
+            "--table",
+            &format!("b:jsonl={}", right_path.display()),
+            "select k from a intersect select k from b",
+        ])
+        .output()
+        .unwrap();
+    assert!(analyze_setop.status.success());
+    let analyze_setop_text = String::from_utf8_lossy(&analyze_setop.stdout);
+    assert!(
+        analyze_setop_text.contains("BatchSetFilterOperator") && analyze_setop_text.matches("BatchScan").count() >= 2,
+        "BatchSetFilterOperator should expose both children in explain --analyze:\n{analyze_setop_text}"
+    );
+
+    // 4. Spilled BatchDistinctOperator & BatchSetFilterOperator preserve LIMIT prefix before a late failing row.
+    let err_path = dir.path().join("late_err.jsonl");
+    let mut err_rows = String::new();
+    for i in 0..40 {
+        err_rows.push_str(&format!("{{\"k\":{i},\"s\":\"{i}\"}}\n"));
+    }
+    err_rows.push_str("{\"k\":999,\"s\":\"not_an_int\"}\n");
+    std::fs::write(&err_path, &err_rows).unwrap();
+
+    let spilled_distinct_lim = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("LOGQ_SPILL_DISTINCT_ROWS", "5")
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "1MiB",
+            "--table",
+            &format!("it:jsonl={}", err_path.display()),
+            "select distinct cast(s as int) as n from it limit 10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spilled_distinct_lim.status.success(),
+        "spilled DISTINCT + LIMIT should not surface error after satisfied limit: {}",
+        String::from_utf8_lossy(&spilled_distinct_lim.stderr)
+    );
+    let distinct_json: serde_json::Value = serde_json::from_slice(&spilled_distinct_lim.stdout).unwrap();
+    assert_eq!(distinct_json.as_array().unwrap().len(), 10);
+
+    let spilled_setop_lim = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("LOGQ_SPILL_SETOP_ROWS", "5")
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "1MiB",
+            "--table",
+            &format!("a:jsonl={}", err_path.display()),
+            "--table",
+            &format!("b:jsonl={}", right_path.display()),
+            "(select cast(s as int) as k from a intersect select k from b) limit 10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spilled_setop_lim.status.success(),
+        "spilled INTERSECT + LIMIT should not surface error after satisfied limit: {}",
+        String::from_utf8_lossy(&spilled_setop_lim.stderr)
+    );
+    let setop_json: serde_json::Value = serde_json::from_slice(&spilled_setop_lim.stdout).unwrap();
+    assert_eq!(setop_json.as_array().unwrap().len(), 10);
+
+    // 5. Multi-file fixed-format ELB shards scan in parallel via `FixedFiles` and match single-file × 2.
+    let elb = std::path::Path::new("data/AWSELB.log");
+    let shard1 = dir.path().join("elb_shard1.log");
+    let shard2 = dir.path().join("elb_shard2.log");
+    std::fs::copy(elb, &shard1).unwrap();
+    std::fs::copy(elb, &shard2).unwrap();
+    let single_elb = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &format!("elb:elb={}", shard1.display()),
+            "select count(*) as n from elb",
+        ])
+        .output()
+        .unwrap();
+    assert!(single_elb.status.success());
+    let single_n = serde_json::from_slice::<serde_json::Value>(&single_elb.stdout).unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+
+    for threads in ["1", "4"] {
+        let multi_elb = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("elb:elb={},{}", shard1.display(), shard2.display()),
+                "select count(*) as n from elb",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            multi_elb.status.success(),
+            "multi-file ELB failed (threads={threads}): {}",
+            String::from_utf8_lossy(&multi_elb.stderr)
+        );
+        let multi_n = serde_json::from_slice::<serde_json::Value>(&multi_elb.stdout).unwrap()[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(multi_n, single_n * 2, "threads={threads}");
+    }
+    let multi_elb_analyze = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--analyze",
+            "--threads",
+            "4",
+            "--table",
+            &format!("elb:elb={},{}", shard1.display(), shard2.display()),
+            "select elb_status_code, count(*) as n from elb group by elb_status_code",
+        ])
+        .output()
+        .unwrap();
+    assert!(multi_elb_analyze.status.success());
+    let multi_elb_text = String::from_utf8_lossy(&multi_elb_analyze.stdout);
+    assert!(
+        multi_elb_text.contains("source FixedFiles"),
+        "multi-file ELB should run on parallel FixedFiles source:\n{multi_elb_text}"
+    );
+}
+
+#[test]
+fn batch_b_part2_sql_ergonomics_across_pipelines() {
+    // 1. Unary `-` and `+` operators (precedence, double negation, i64::MIN, float -0.0, errors).
+    let num_rows = &[
+        r#"{"a":3,"b":4,"f":1.5,"s":"hi"}"#,
+        r#"{"a":-2,"b":5,"f":-2.5,"s":"bye"}"#,
+        r#"{"a":null,"b":1,"f":null,"s":"ok"}"#,
+    ];
+    assert_jsonl_pipelines_match_expected(
+        num_rows,
+        "select -a as na, +a as pa, -(a + b) as nab, - -a as dda, -a * 2 as m1, a * -b as m2, \
+         -f as nf, +f as pf, +5 as p5, -9223372036854775808 as imin from it",
+        serde_json::json!([
+            {"na": -3, "pa": 3, "nab": -7, "dda": 3, "m1": -6, "m2": -12, "nf": -1.5, "pf": 1.5, "p5": 5, "imin": i64::MIN},
+            {"na": 2, "pa": -2, "nab": -3, "dda": -2, "m1": 4, "m2": 10, "nf": 2.5, "pf": -2.5, "p5": 5, "imin": i64::MIN},
+            {"na": null, "pa": null, "nab": null, "dda": null, "m1": null, "m2": null, "nf": null, "pf": null, "p5": 5, "imin": i64::MIN},
+        ]),
+    );
+    // Overflow on `-i64::MIN` and type error on `+'str'` and plan error on `WHERE -a`.
+    let dir = tempfile::tempdir().unwrap();
+    let min_path = dir.path().join("min.jsonl");
+    std::fs::write(&min_path, format!("{{\"a\":{},\"s\":\"abc\"}}\n", i64::MIN)).unwrap();
+    for bad_sql in [
+        "select -a from it",
+        "select +s from it",
+        "select -s from it",
+        "select a from it where -a",
+    ] {
+        for threads in ["1", "4"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "--threads",
+                    threads,
+                    "--table",
+                    &format!("it:jsonl={}", min_path.display()),
+                    bad_sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "expected error for `{bad_sql}` (threads={threads})"
+            );
+            assert_ne!(out.status.code(), Some(101), "panicked on `{bad_sql}`");
+        }
+    }
+
+    // 2. ILIKE / NOT ILIKE (ASCII exact/prefix/suffix/contains/underscore, Unicode, NULL/MISSING, WHERE & SELECT).
+    let like_rows = &[
+        r#"{"id":1,"s":"Hello World"}"#,
+        r#"{"id":2,"s":"HELLO"}"#,
+        r#"{"id":3,"s":"Café Noir"}"#,
+        r#"{"id":4,"s":null}"#,
+        r#"{"id":5}"#,
+    ];
+    assert_jsonl_pipelines_match_expected(
+        like_rows,
+        "select id from it where s ilike 'hello%' order by id",
+        serde_json::json!([{"id": 1}, {"id": 2}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        like_rows,
+        "select id from it where s ilike '%WORLD' order by id",
+        serde_json::json!([{"id": 1}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        like_rows,
+        "select id from it where s ilike '%llo w%' order by id",
+        serde_json::json!([{"id": 1}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        like_rows,
+        "select id from it where s ilike 'café%' order by id",
+        serde_json::json!([{"id": 3}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        like_rows,
+        "select id from it where s not ilike 'hello%' order by id",
+        serde_json::json!([{"id": 3}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        like_rows,
+        "select id, s ilike 'h_llo' as m1, s not ilike '%noir' as m2 from it order by id",
+        serde_json::json!([
+            {"id": 1, "m1": false, "m2": true},
+            {"id": 2, "m1": true, "m2": true},
+            {"id": 3, "m1": false, "m2": false},
+            {"id": 4, "m1": null, "m2": null},
+            {"id": 5, "m1": null, "m2": null},
+        ]),
+    );
+
+    // 3. Compound SELECT aggregate expressions (grouped, ungrouped, HAVING, ORDER BY alias/ordinal/agg, DISTINCT).
+    let agg_rows = &[
+        r#"{"k":"a","v":10,"err":1}"#,
+        r#"{"k":"a","v":20,"err":0}"#,
+        r#"{"k":"b","v":5,"err":1}"#,
+        r#"{"k":"b","v":7,"err":1}"#,
+        r#"{"k":"c","v":100,"err":0}"#,
+    ];
+    assert_jsonl_pipelines_match_expected(
+        agg_rows,
+        "select round(avg(v), 2) as r, sum(err) * 100.0 / count(*) as pct, -sum(v) as neg_sum from it",
+        serde_json::json!([{"r": 28.4, "pct": 60.0, "neg_sum": -142}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        agg_rows,
+        "select k, upper(k) as uk, round(avg(v), 2) as r, sum(err) * 100.0 / count(*) as pct \
+         from it group by k having count(*) > 1 order by pct desc",
+        serde_json::json!([
+            {"k": "b", "uk": "B", "r": 6.0, "pct": 100.0},
+            {"k": "a", "uk": "A", "r": 15.0, "pct": 50.0},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        agg_rows,
+        "select k, sum(v) * 2 as doubled from it group by 1 order by 2 desc",
+        serde_json::json!([
+            {"k": "c", "doubled": 200},
+            {"k": "a", "doubled": 60},
+            {"k": "b", "doubled": 24},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        agg_rows,
+        "select k, round(avg(v), 1) as r from it group by k order by avg(v) asc, count(*) desc",
+        serde_json::json!([
+            {"k": "b", "r": 6.0},
+            {"k": "a", "r": 15.0},
+            {"k": "c", "r": 100.0},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        agg_rows,
+        "select distinct sum(err) * 10 as score from it group by k order by score asc",
+        serde_json::json!([{"score": 0}, {"score": 10}, {"score": 20}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        agg_rows,
+        "select coalesce(sum(v), 0) as total from it where v > 9999",
+        serde_json::json!([{"total": 0}]),
+    );
+    // Reject nested aggregates and ungrouped columns in compound aggregate expressions.
+    let agg_path = dir.path().join("agg.jsonl");
+    std::fs::write(&agg_path, agg_rows.join("\n") + "\n").unwrap();
+    for bad_agg in [
+        "select sum(avg(v)) from it",
+        "select v + count(*) from it",
+        "select k, v + count(*) from it group by k",
+        "select k, upper(v), count(*) from it group by k",
+        "select *, sum(v) + 1 from it group by k",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &format!("it:jsonl={}", agg_path.display()), bad_agg])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected error for `{bad_agg}`");
+        assert_ne!(out.status.code(), Some(101), "panicked on `{bad_agg}`");
+    }
+
+    // 4. ORDER BY ... NULLS FIRST | NULLS LAST (full sort, top-N, multi-key, GROUP BY top-N, external spill).
+    let null_rows = &[
+        r#"{"id":1,"v":20,"k":"b"}"#,
+        r#"{"id":2,"v":null,"k":"a"}"#,
+        r#"{"id":3,"v":10,"k":"a"}"#,
+        r#"{"id":4,"k":"b"}"#,
+        r#"{"id":5,"v":30,"k":"a"}"#,
+        r#"{"id":6,"v":null,"k":"c"}"#,
+    ];
+    assert_jsonl_pipelines_match_expected(
+        null_rows,
+        "select id, v from it order by v asc nulls first, id asc",
+        serde_json::json!([
+            {"id": 2, "v": null},
+            {"id": 4, "v": null},
+            {"id": 6, "v": null},
+            {"id": 3, "v": 10},
+            {"id": 1, "v": 20},
+            {"id": 5, "v": 30},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        null_rows,
+        "select id, v from it order by v desc nulls last, id asc",
+        serde_json::json!([
+            {"id": 5, "v": 30},
+            {"id": 1, "v": 20},
+            {"id": 3, "v": 10},
+            {"id": 2, "v": null},
+            {"id": 4, "v": null},
+            {"id": 6, "v": null},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        null_rows,
+        "select id, v from it order by v nulls first, id asc limit 3",
+        serde_json::json!([
+            {"id": 2, "v": null},
+            {"id": 4, "v": null},
+            {"id": 6, "v": null},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        null_rows,
+        "select id, v from it order by v desc nulls last, id asc limit 3",
+        serde_json::json!([
+            {"id": 5, "v": 30},
+            {"id": 1, "v": 20},
+            {"id": 3, "v": 10},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        null_rows,
+        "select k, avg(v) as av from it group by k order by av desc nulls last limit 2",
+        serde_json::json!([
+            {"k": "b", "av": 20.0},
+            {"k": "a", "av": 20.0},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        null_rows,
+        "select k, avg(v) as av from it group by k order by av asc nulls first limit 2",
+        serde_json::json!([
+            {"k": "c", "av": null},
+            {"k": "b", "av": 20.0},
+        ]),
+    );
+    // Verify spilled ORDER BY ... DESC NULLS LAST matches unbudgeted.
+    let spill_null_path = dir.path().join("spill_nulls.jsonl");
+    let mut sn = String::new();
+    for i in 0..2_500i64 {
+        let pad = "q".repeat(100);
+        if i % 7 == 0 {
+            sn.push_str(&format!("{{\"id\":{i},\"v\":null,\"pad\":\"{pad}\"}}\n"));
+        } else {
+            sn.push_str(&format!("{{\"id\":{i},\"v\":{},\"pad\":\"{pad}\"}}\n", (i * 13) % 500));
+        }
+    }
+    std::fs::write(&spill_null_path, &sn).unwrap();
+    let sn_sql = "select id, v from it order by v desc nulls last, id asc limit 15";
+    let sn_ref = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &format!("it:jsonl={}", spill_null_path.display()),
+            sn_sql,
+        ])
+        .output()
+        .unwrap();
+    let sn_spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "4",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &format!("it:jsonl={}", spill_null_path.display()),
+            sn_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sn_spilled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sn_spilled.stderr)
+    );
+    assert_eq!(sn_spilled.stdout, sn_ref.stdout);
+
+    // 5. Single-evaluation COALESCE / NULLIF / BETWEEN / NOT BETWEEN with subqueries over stdin!
+    let stdin_data = "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n";
+    let file_data = "{\"x\":10}\n";
+    let sub_cases = [
+        (
+            "select coalesce((select max(v) from s), 0) as c from f",
+            serde_json::json!([{"c": 3}]),
+        ),
+        (
+            "select coalesce((select max(v) from s where v > 99), 42) as c from f",
+            serde_json::json!([{"c": 42}]),
+        ),
+        (
+            "select coalesce((select max(v) from s), cast('bad' as int)) as c from f",
+            serde_json::json!([{"c": 3}]),
+        ),
+        (
+            "select nullif((select max(v) from s), 3) as n1 from f",
+            serde_json::json!([{"n1": null}]),
+        ),
+        (
+            "select nullif((select max(v) from s), 2) as n2 from f",
+            serde_json::json!([{"n2": 3}]),
+        ),
+        (
+            "select x from f where (select max(v) from s) between 1 and 5",
+            serde_json::json!([{"x": 10}]),
+        ),
+        (
+            "select x from f where (select max(v) from s) not between 1 and 2",
+            serde_json::json!([{"x": 10}]),
+        ),
+        (
+            "select (select max(v) from s) between 1 and 2 as b from f",
+            serde_json::json!([{"b": false}]),
+        ),
+    ];
+    for (sql, expected) in sub_cases {
+        for threads in [1, 4] {
+            let out = query_tables(
+                &[("s", stdin_data, true), ("f", file_data, false)],
+                sql,
+                threads,
+                "query",
+            );
+            assert!(
+                out.status.success(),
+                "stdin single-eval subquery failed (threads={threads}) on `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(actual, expected, "threads={threads}, sql=`{sql}`");
+        }
+    }
+}

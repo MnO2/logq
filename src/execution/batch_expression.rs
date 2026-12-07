@@ -9,7 +9,7 @@ use crate::execution::batch::{
 };
 use crate::execution::types::{
     EvaluateResult, Expression, ExpressionError, ExpressionResult, Formula, Named, Relation, cast_value,
-    with_like_regex,
+    eval_like_match,
 };
 use crate::functions::FunctionRegistry;
 use crate::functions::registry::ResolvedFunction;
@@ -33,6 +33,8 @@ pub(crate) enum BoundExpression {
     /// A formula as a value, with the formula it was bound from for the column evaluator.
     Logic(Box<BoundFormula>, Box<Formula>),
     Branch(Vec<BoundBranch>, Option<Box<Self>>),
+    Coalesce(Vec<Self>),
+    NullIf(Box<Self>, Box<Self>),
 }
 
 /// One `WHEN condition THEN value` of a `CASE`, with the formula the condition was bound
@@ -65,6 +67,8 @@ impl BoundExpression {
             // `Node::materialize_subqueries` replaces every scalar subquery with its value
             // before streams are built, so the projection that runs holds a constant.
             Expression::Subquery(_) => true,
+            Expression::Coalesce(exprs) => exprs.iter().all(Self::supports),
+            Expression::NullIf(left, right) => Self::supports(left) && Self::supports(right),
         }
     }
 
@@ -134,6 +138,16 @@ impl BoundExpression {
             Expression::Subquery(_) => {
                 unreachable!("Node::materialize_subqueries replaces scalar subqueries before binding")
             }
+            Expression::Coalesce(exprs) => Self::Coalesce(
+                exprs
+                    .iter()
+                    .map(|e| Self::bind_scoped(e, schema, scopes, scope, registry))
+                    .collect(),
+            ),
+            Expression::NullIf(left, right) => Self::NullIf(
+                Box::new(Self::bind_scoped(left, schema, scopes, scope, registry)),
+                Box::new(Self::bind_scoped(right, schema, scopes, scope, registry)),
+            ),
         }
     }
 
@@ -207,6 +221,29 @@ impl BoundExpression {
                 otherwise
                     .as_mut()
                     .map_or(Ok(Value::Null), |value| value.evaluate(batch, row))
+            }
+            Self::Coalesce(exprs) => {
+                if exprs.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let mut last = Value::Null;
+                for expr in exprs {
+                    let value = expr.evaluate(batch, row)?;
+                    if !matches!(value, Value::Null | Value::Missing) {
+                        return Ok(value);
+                    }
+                    last = value;
+                }
+                Ok(last)
+            }
+            Self::NullIf(left, right) => {
+                let lv = left.evaluate(batch, row)?;
+                let rv = right.evaluate(batch, row)?;
+                if Relation::Equal.compare_ref(&lv, &rv)? == Some(true) {
+                    Ok(Value::Null)
+                } else {
+                    Ok(lv)
+                }
             }
         }
     }
@@ -329,11 +366,22 @@ pub(crate) enum BoundFormula {
     IsNull(BoundExpression, bool),
     IsMissing(BoundExpression, bool),
     Expression(BoundExpression),
-    Like(BoundExpression, BoundExpression, bool),
+    Like {
+        value: BoundExpression,
+        pattern: BoundExpression,
+        negated: bool,
+        case_insensitive: bool,
+    },
     In(BoundExpression, Vec<BoundExpression>, bool),
     InSet {
         expr: BoundExpression,
         set: Arc<crate::execution::semi_join::SemiJoinSet>,
+        negated: bool,
+    },
+    Between {
+        expr: BoundExpression,
+        lower: BoundExpression,
+        upper: BoundExpression,
         negated: bool,
     },
 }
@@ -344,9 +392,11 @@ impl BoundFormula {
             Formula::Constant(_) | Formula::Exists(_) => true,
             Formula::And(left, right) | Formula::Or(left, right) => Self::supports(left) && Self::supports(right),
             Formula::Not(inner) => Self::supports(inner),
-            Formula::Predicate(_, left, right) | Formula::Like(left, right) | Formula::NotLike(left, right) => {
-                BoundExpression::supports(left) && BoundExpression::supports(right)
-            }
+            Formula::Predicate(_, left, right)
+            | Formula::Like(left, right)
+            | Formula::NotLike(left, right)
+            | Formula::ILike(left, right)
+            | Formula::NotILike(left, right) => BoundExpression::supports(left) && BoundExpression::supports(right),
             Formula::IsNull(inner)
             | Formula::IsNotNull(inner)
             | Formula::IsMissing(inner)
@@ -357,6 +407,9 @@ impl BoundFormula {
             }
             Formula::InSet { expr, .. } | Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) => {
                 BoundExpression::supports(expr)
+            }
+            Formula::Between { expr, lower, upper, .. } => {
+                BoundExpression::supports(expr) && BoundExpression::supports(lower) && BoundExpression::supports(upper)
             }
         }
     }
@@ -386,13 +439,46 @@ impl BoundFormula {
             Formula::IsMissing(value) => Self::IsMissing(bind(value), false),
             Formula::IsNotMissing(value) => Self::IsMissing(bind(value), true),
             Formula::ExpressionPredicate(value) => Self::Expression(bind(value)),
-            Formula::Like(value, pattern) => Self::Like(bind(value), bind(pattern), false),
-            Formula::NotLike(value, pattern) => Self::Like(bind(value), bind(pattern), true),
+            Formula::Like(value, pattern) => Self::Like {
+                value: bind(value),
+                pattern: bind(pattern),
+                negated: false,
+                case_insensitive: false,
+            },
+            Formula::NotLike(value, pattern) => Self::Like {
+                value: bind(value),
+                pattern: bind(pattern),
+                negated: true,
+                case_insensitive: false,
+            },
+            Formula::ILike(value, pattern) => Self::Like {
+                value: bind(value),
+                pattern: bind(pattern),
+                negated: false,
+                case_insensitive: true,
+            },
+            Formula::NotILike(value, pattern) => Self::Like {
+                value: bind(value),
+                pattern: bind(pattern),
+                negated: true,
+                case_insensitive: true,
+            },
             Formula::In(value, items) => Self::In(bind(value), items.iter().map(bind).collect(), false),
             Formula::NotIn(value, items) => Self::In(bind(value), items.iter().map(bind).collect(), true),
             Formula::InSet { expr, set, negated } => Self::InSet {
                 expr: bind(expr),
                 set: Arc::clone(set),
+                negated: *negated,
+            },
+            Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated,
+            } => Self::Between {
+                expr: bind(expr),
+                lower: bind(lower),
+                upper: bind(upper),
                 negated: *negated,
             },
             Formula::InSubquery(..) | Formula::NotInSubquery(..) | Formula::Exists(..) => {
@@ -439,14 +525,19 @@ impl BoundFormula {
                 Value::Null | Value::Missing => None,
                 _ => Some(true),
             }),
-            Self::Like(value, pattern, negated) => {
+            Self::Like {
+                value,
+                pattern,
+                negated,
+                case_insensitive,
+            } => {
                 let value = value.evaluate(batch, row)?;
                 let pattern = pattern.evaluate(batch, row)?;
                 match (&value, &pattern) {
                     (Value::Null | Value::Missing, _) | (_, Value::Null | Value::Missing) => Ok(None),
-                    (Value::String(value), Value::String(pattern)) => Ok(Some(
-                        with_like_regex(pattern, |regex| regex.is_match(value))? != *negated,
-                    )),
+                    (Value::String(value), Value::String(pattern)) => {
+                        Ok(Some(eval_like_match(value, pattern, *case_insensitive)? != *negated))
+                    }
                     _ => Err(ExpressionError::TypeMismatch.into()),
                 }
             }
@@ -469,6 +560,40 @@ impl BoundFormula {
             Self::InSet { expr, set, negated } => {
                 let value = expr.evaluate(batch, row)?;
                 Ok(set.probe_value(&value, *negated))
+            }
+            Self::Between {
+                expr,
+                lower,
+                upper,
+                negated,
+            } => {
+                let value = expr.evaluate(batch, row)?;
+                let lo = lower.evaluate(batch, row)?;
+                if !*negated {
+                    let ge = Relation::GreaterEqual.compare_ref(&value, &lo)?;
+                    if ge == Some(false) {
+                        return Ok(Some(false));
+                    }
+                    let hi = upper.evaluate(batch, row)?;
+                    let le = Relation::LessEqual.compare_ref(&value, &hi)?;
+                    Ok(match (ge, le) {
+                        (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    })
+                } else {
+                    let lt = Relation::LessThan.compare_ref(&value, &lo)?;
+                    if lt == Some(true) {
+                        return Ok(Some(true));
+                    }
+                    let hi = upper.evaluate(batch, row)?;
+                    let gt = Relation::MoreThan.compare_ref(&value, &hi)?;
+                    Ok(match (lt, gt) {
+                        (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    })
+                }
             }
         }
     }
@@ -508,6 +633,15 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                 }
             }
             Expression::Constant(_) | Expression::Subquery(_) => {}
+            Expression::Coalesce(exprs) => {
+                for expr in exprs {
+                    rewrite_expression(expr, scope);
+                }
+            }
+            Expression::NullIf(left, right) => {
+                rewrite_expression(left, scope);
+                rewrite_expression(right, scope);
+            }
         }
     }
     fn rewrite_formula(formula: &mut Formula, scope: &Variables) {
@@ -517,7 +651,11 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                 rewrite_formula(right, scope);
             }
             Formula::Not(inner) => rewrite_formula(inner, scope),
-            Formula::Predicate(_, left, right) | Formula::Like(left, right) | Formula::NotLike(left, right) => {
+            Formula::Predicate(_, left, right)
+            | Formula::Like(left, right)
+            | Formula::NotLike(left, right)
+            | Formula::ILike(left, right)
+            | Formula::NotILike(left, right) => {
                 rewrite_expression(left, scope);
                 rewrite_expression(right, scope);
             }
@@ -534,6 +672,11 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
             }
             Formula::InSet { expr, .. } | Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) => {
                 rewrite_expression(expr, scope);
+            }
+            Formula::Between { expr, lower, upper, .. } => {
+                rewrite_expression(expr, scope);
+                rewrite_expression(lower, scope);
+                rewrite_expression(upper, scope);
             }
             Formula::Constant(_) | Formula::Exists(_) => {}
         }

@@ -67,6 +67,21 @@ impl SpillRow for Vec<Value> {
     }
 }
 
+/// Sequence-tagged scalar value used by ungrouped external `SUM(DISTINCT)` / `AVG(DISTINCT)`
+/// and `PERCENTILE_DISC` spill merges.
+impl SpillRow for (u64, Value) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        encode_value(&self.1, out);
+    }
+
+    fn decode(reader: &mut RunReader) -> io::Result<Self> {
+        let seq = u64::from_le_bytes(reader.fixed()?);
+        let val = reader.value()?;
+        Ok((seq, val))
+    }
+}
+
 /// Sequence-tagged batch row used to restore first-occurrence arrival order after partitioned
 /// hash spill in `GROUP BY`, `DISTINCT`, and `INTERSECT`/`EXCEPT`.
 impl SpillRow for (u64, Vec<Value>) {

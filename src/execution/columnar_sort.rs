@@ -19,10 +19,11 @@ use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ColumnValueRef, Ty
 use crate::execution::memory::estimate_batch;
 use crate::execution::prefix_sort::{
     PREFIX_NEG_2P53, PREFIX_POS_2P53, TYPE_TAG_ARRAY, TYPE_TAG_BOOL, TYPE_TAG_DATETIME, TYPE_TAG_HOST,
-    TYPE_TAG_HTTP_REQUEST, TYPE_TAG_INT, TYPE_TAG_OBJECT, TYPE_TAG_STRING, compare_value_with_str, compare_values,
-    number_prefix_key,
+    TYPE_TAG_HTTP_REQUEST, TYPE_TAG_INT, TYPE_TAG_OBJECT, TYPE_TAG_STRING, compare_value_with_str_ordered,
+    compare_values_ordered, number_prefix_key,
 };
 use crate::execution::sort_spill::{encode_value, put_len, put_string};
+use crate::execution::types::Ordering;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::simd::selection::SelectionVector;
@@ -45,7 +46,7 @@ const SIGN: u64 = 1 << 63;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SortKey {
     pub(crate) column: Option<usize>,
-    pub(crate) descending: bool,
+    pub(crate) ordering: Ordering,
 }
 
 const SEEN_INT: u8 = 1 << 0;
@@ -129,7 +130,7 @@ enum NumberMode {
 #[derive(Clone, Copy, Debug)]
 struct KeyLayout {
     column: usize,
-    descending: bool,
+    ordering: Ordering,
     /// A leading type-tag word: the column holds NULL/MISSING or more than one type class.
     tagged: bool,
     payload_words: usize,
@@ -181,7 +182,7 @@ fn plan_layout(keys: &[SortKey], stats: &[KeyStats]) -> Layout {
         };
         let mut layout = KeyLayout {
             column,
-            descending: key.descending,
+            ordering: key.ordering,
             tagged,
             payload_words,
             number,
@@ -215,14 +216,24 @@ fn unpack_position(position: u64) -> (usize, usize) {
 
 #[inline]
 fn put<const N: usize>(entry: &mut [u64; N], key: &KeyLayout, tag: u8, payload: &[u64; MAX_STRING_WORDS]) {
-    let flip = if key.descending { u64::MAX } else { 0 };
+    let flip = if key.ordering.is_descending() { u64::MAX } else { 0 };
     let mut at = key.offset;
     if key.tagged {
-        entry[at] = tag as u64 ^ flip;
+        entry[at] = if tag == TAG_NULLISH {
+            if key.ordering.nulls_first() { 0 } else { u64::MAX }
+        } else {
+            (tag as u64 ^ flip) & 0xFF
+        };
         at += 1;
     }
-    for (slot, word) in entry[at..at + key.payload_words].iter_mut().zip(payload) {
-        *slot = word ^ flip;
+    if tag == TAG_NULLISH {
+        for slot in entry[at..at + key.payload_words].iter_mut() {
+            *slot = 0;
+        }
+    } else {
+        for (slot, word) in entry[at..at + key.payload_words].iter_mut().zip(payload) {
+            *slot = word ^ flip;
+        }
     }
 }
 
@@ -433,13 +444,18 @@ fn value_of<'a>(cell: &'a ColumnValueRef<'a>) -> Option<&'a Value> {
     }
 }
 
-/// `compare_values` on two column cells without copying strings out of their columns.
-fn compare_cells(left: &ColumnValueRef<'_>, right: &ColumnValueRef<'_>) -> CmpOrdering {
+/// `compare_values_ordered` on two column cells without copying strings out of their columns.
+fn compare_cells_ordered(left: &ColumnValueRef<'_>, right: &ColumnValueRef<'_>, ordering: Ordering) -> CmpOrdering {
     match (left, right) {
-        (ColumnValueRef::Utf8(left), ColumnValueRef::Utf8(right)) => left.as_ref().cmp(right.as_ref()),
-        (ColumnValueRef::Utf8(left), right) => compare_value_with_str(value_of(right).unwrap(), left).reverse(),
-        (left, ColumnValueRef::Utf8(right)) => compare_value_with_str(value_of(left).unwrap(), right),
-        (left, right) => compare_values(value_of(left).unwrap(), value_of(right).unwrap()),
+        (ColumnValueRef::Utf8(left), ColumnValueRef::Utf8(right)) => {
+            let ord = left.as_ref().cmp(right.as_ref());
+            if ordering.is_descending() { ord.reverse() } else { ord }
+        }
+        (ColumnValueRef::Utf8(left), right) => {
+            compare_value_with_str_ordered(value_of(right).unwrap(), left, ordering).reverse()
+        }
+        (left, ColumnValueRef::Utf8(right)) => compare_value_with_str_ordered(value_of(left).unwrap(), right, ordering),
+        (left, right) => compare_values_ordered(value_of(left).unwrap(), value_of(right).unwrap(), ordering),
     }
 }
 
@@ -671,8 +687,7 @@ impl RowStore {
                     continue;
                 }
             }
-            let order = self.compare_key(key.column, left[N - 1], right[N - 1]);
-            let order = if key.descending { order.reverse() } else { order };
+            let order = self.compare_key(key.column, left[N - 1], right[N - 1], key.ordering);
             if order.is_ne() {
                 return order;
             }
@@ -680,13 +695,14 @@ impl RowStore {
         left[N - 1].cmp(&right[N - 1])
     }
 
-    /// `compare_values` of one column at two positions.
-    pub(crate) fn compare_key(&self, column: usize, left: u64, right: u64) -> CmpOrdering {
+    /// `compare_values_ordered` of one column at two positions.
+    pub(crate) fn compare_key(&self, column: usize, left: u64, right: u64, ordering: Ordering) -> CmpOrdering {
         let (left_batch, left_row) = unpack_position(left);
         let (right_batch, right_row) = unpack_position(right);
-        compare_cells(
+        compare_cells_ordered(
             &self.batches[left_batch].columns[column].value_ref(left_row),
             &self.batches[right_batch].columns[column].value_ref(right_row),
+            ordering,
         )
     }
 
@@ -1087,8 +1103,7 @@ mod tests {
     fn compare_rows(left: &[Value], right: &[Value], keys: &[SortKey]) -> CmpOrdering {
         for key in keys {
             let Some(column) = key.column else { continue };
-            let order = compare_values(&left[column], &right[column]);
-            let order = if key.descending { order.reverse() } else { order };
+            let order = compare_values_ordered(&left[column], &right[column], key.ordering);
             if order.is_ne() {
                 return order;
             }
@@ -1124,10 +1139,16 @@ mod tests {
                 })
                 .collect();
             let key_count = 1 + rng.below(12) as usize;
+            let all_orderings = [
+                Ordering::Asc,
+                Ordering::Desc,
+                Ordering::AscNullsFirst,
+                Ordering::DescNullsLast,
+            ];
             let keys: Vec<SortKey> = (0..key_count)
                 .map(|_| SortKey {
                     column: (rng.below(8) != 0).then(|| rng.below(column_count as u64) as usize),
-                    descending: rng.below(2) == 0,
+                    ordering: all_orderings[rng.below(4) as usize],
                 })
                 .collect();
             let names: Vec<String> = (0..column_count).map(|index| format!("c{index}")).collect();
@@ -1218,11 +1239,11 @@ mod tests {
             let keys = vec![
                 SortKey {
                     column: Some(0),
-                    descending: true,
+                    ordering: Ordering::Desc,
                 },
                 SortKey {
                     column: Some(1),
-                    descending: false,
+                    ordering: Ordering::Asc,
                 },
             ];
             let mut store = RowStore::new(keys.clone(), 2);
@@ -1288,11 +1309,11 @@ mod tests {
             vec![
                 SortKey {
                     column: Some(0),
-                    descending: false,
+                    ordering: Ordering::Asc,
                 },
                 SortKey {
                     column: Some(1),
-                    descending: true,
+                    ordering: Ordering::Desc,
                 },
             ],
             2,
@@ -1324,7 +1345,7 @@ mod tests {
         let keys: Vec<SortKey> = (0..3)
             .map(|column| SortKey {
                 column: Some(column),
-                descending: false,
+                ordering: Ordering::Asc,
             })
             .collect();
         let mut store = RowStore::new(keys, 3);

@@ -8,7 +8,6 @@
 
 use crate::common::types::Value;
 use crate::execution::batch::{BatchToRowAdapter, TypedColumn};
-use crate::execution::prefix_sort::compare_values;
 use ordered_float::OrderedFloat;
 
 fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
@@ -266,38 +265,39 @@ pub(crate) fn skip_any_encoded_value(bytes: &mut &[u8]) -> Option<()> {
 }
 
 /// Compare one exact-encoded value directly against `other` with zero heap allocations.
-/// Produces the exact ordering of `compare_values(&decode_value(..), other)`.
+/// Produces the exact ordering of `compare_values_ordered(&decode_value(..), other, ordering)`.
 #[inline]
-pub(crate) fn compare_encoded_value(bytes: &mut &[u8], other: &Value) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_encoded_value(
+    bytes: &mut &[u8],
+    other: &Value,
+    ordering: crate::execution::types::Ordering,
+) -> Option<std::cmp::Ordering> {
+    use crate::execution::prefix_sort::{compare_value_with_str_ordered, compare_values_ordered};
     let (&tag, rest) = bytes.split_first()?;
     *bytes = rest;
     Some(match tag {
-        0 => compare_values(&Value::Int(i64::from_le_bytes(take(bytes)?)), other),
-        1 => compare_values(
+        0 => compare_values_ordered(&Value::Int(i64::from_le_bytes(take(bytes)?)), other, ordering),
+        1 => compare_values_ordered(
             &Value::Float(OrderedFloat(f64::from_bits(u64::from_le_bytes(take(bytes)?)))),
             other,
+            ordering,
         ),
-        2 => compare_values(&Value::Boolean(take::<1>(bytes)?[0] != 0), other),
+        2 => compare_values_ordered(&Value::Boolean(take::<1>(bytes)?[0] != 0), other, ordering),
         3 => {
             let len = usize::try_from(u64::from_le_bytes(take(bytes)?)).ok()?;
             let (text, rest) = bytes.split_at_checked(len)?;
             *bytes = rest;
             let s = std::str::from_utf8(text).ok()?;
-            match other {
-                Value::String(os) => s.cmp(os.as_str()),
-                Value::Null | Value::Missing => std::cmp::Ordering::Less,
-                // Empty `CompactString` does not allocate; `compare_values` only inspects its type rank.
-                _ => compare_values(&Value::String(compact_str::CompactString::const_new("")), other),
-            }
+            compare_value_with_str_ordered(other, s, ordering).reverse()
         }
-        4 => compare_values(&Value::Null, other),
+        4 => compare_values_ordered(&Value::Null, other, ordering),
         5 => {
             let seconds = i64::from_le_bytes(take(bytes)?);
             let nanos = u32::from_le_bytes(take(bytes)?);
             let dt = chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset();
-            compare_values(&Value::DateTime(dt), other)
+            compare_values_ordered(&Value::DateTime(dt), other, ordering)
         }
-        8 => compare_values(&Value::Missing, other),
+        8 => compare_values_ordered(&Value::Missing, other, ordering),
         _ => return None,
     })
 }

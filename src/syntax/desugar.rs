@@ -119,6 +119,59 @@ fn desugar_select_expr(se: SelectExpression) -> SelectExpression {
     }
 }
 
+/// Whether duplicating `expr` during desugaring would re-run a subquery (breaking single-pass
+/// `stdin` reads and wasting work) or call a non-deterministic function multiple times per row.
+fn should_not_duplicate(expr: &Expression) -> bool {
+    match expr {
+        Expression::Subquery(_)
+        | Expression::InSubquery(_, _)
+        | Expression::NotInSubquery(_, _)
+        | Expression::Exists(_) => true,
+        Expression::FuncCall(name, args, within) => {
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "rand" | "random" | "shuffle" | "now"
+            ) {
+                return true;
+            }
+            args.iter().any(|arg| match arg {
+                SelectExpression::Expression(inner, _) => should_not_duplicate(inner),
+                SelectExpression::Star => false,
+            }) || within
+                .as_ref()
+                .is_some_and(|w| should_not_duplicate(&w.ordering_term.expr))
+        }
+        Expression::DistinctFuncCall(_, args) => args.iter().any(|arg| match arg {
+            SelectExpression::Expression(inner, _) => should_not_duplicate(inner),
+            SelectExpression::Star => false,
+        }),
+        Expression::BinaryOperator(_, l, r)
+        | Expression::Like(l, r)
+        | Expression::NotLike(l, r)
+        | Expression::ILike(l, r)
+        | Expression::NotILike(l, r) => should_not_duplicate(l) || should_not_duplicate(r),
+        Expression::UnaryOperator(_, inner)
+        | Expression::IsNull(inner)
+        | Expression::IsNotNull(inner)
+        | Expression::IsMissing(inner)
+        | Expression::IsNotMissing(inner)
+        | Expression::Cast(inner, _) => should_not_duplicate(inner),
+        Expression::In(inner, list) | Expression::NotIn(inner, list) => {
+            should_not_duplicate(inner) || list.iter().any(should_not_duplicate)
+        }
+        Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+            should_not_duplicate(v) || should_not_duplicate(lo) || should_not_duplicate(hi)
+        }
+        Expression::CaseWhenExpression(cwe) => {
+            cwe.branches
+                .iter()
+                .any(|(c, t)| should_not_duplicate(c) || should_not_duplicate(t))
+                || cwe.else_expr.as_deref().is_some_and(should_not_duplicate)
+        }
+        Expression::Column(_) | Expression::Value(_) => false,
+    }
+}
+
 /// Recursively walk an expression, rewriting sugar nodes.
 /// Rewrites BETWEEN (Step 17), COALESCE/NULLIF (Step 21).
 pub(crate) fn desugar_expr(expr: Expression) -> Expression {
@@ -162,6 +215,8 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
         Expression::IsNotMissing(inner) => Expression::IsNotMissing(Box::new(desugar_expr(*inner))),
         Expression::Like(l, r) => Expression::Like(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
         Expression::NotLike(l, r) => Expression::NotLike(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
+        Expression::ILike(l, r) => Expression::ILike(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
+        Expression::NotILike(l, r) => Expression::NotILike(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
         Expression::In(expr, list) => Expression::In(
             Box::new(desugar_expr(*expr)),
             list.into_iter().map(desugar_expr).collect(),
@@ -178,10 +233,14 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
         }
         Expression::Exists(q) => Expression::Exists(Box::new(desugar_query(*q))),
         Expression::Between(expr, lo, hi) => {
-            // BETWEEN(x, lo, hi) → x >= lo AND x <= hi
+            // BETWEEN(x, lo, hi) → x >= lo AND x <= hi when `x` is safe to evaluate twice;
+            // keep native `Between` when `x` contains a subquery or non-deterministic call.
             let x = desugar_expr(*expr);
             let lo = desugar_expr(*lo);
             let hi = desugar_expr(*hi);
+            if should_not_duplicate(&x) {
+                return Expression::Between(Box::new(x), Box::new(lo), Box::new(hi));
+            }
             Expression::BinaryOperator(
                 BinaryOperator::And,
                 Box::new(Expression::BinaryOperator(
@@ -197,10 +256,14 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
             )
         }
         Expression::NotBetween(expr, lo, hi) => {
-            // NOT BETWEEN(x, lo, hi) → x < lo OR x > hi
+            // NOT BETWEEN(x, lo, hi) → x < lo OR x > hi when `x` is safe to evaluate twice;
+            // keep native `NotBetween` when `x` contains a subquery or non-deterministic call.
             let x = desugar_expr(*expr);
             let lo = desugar_expr(*lo);
             let hi = desugar_expr(*hi);
+            if should_not_duplicate(&x) {
+                return Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi));
+            }
             Expression::BinaryOperator(
                 BinaryOperator::Or,
                 Box::new(Expression::BinaryOperator(
@@ -250,6 +313,17 @@ fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
         return desugar_expr(exprs.into_iter().next().unwrap());
     }
 
+    if exprs[..exprs.len() - 1].iter().any(should_not_duplicate) {
+        return Expression::FuncCall(
+            name.to_string(),
+            exprs
+                .into_iter()
+                .map(|e| SelectExpression::Expression(Box::new(desugar_expr(e)), None))
+                .collect(),
+            None,
+        );
+    }
+
     let first = desugar_expr(exprs[0].clone());
     let rest_args: Vec<SelectExpression> = exprs[1..]
         .iter()
@@ -290,6 +364,17 @@ fn desugar_nullif(name: &str, args: &[SelectExpression]) -> Expression {
 
     let a = desugar_expr(exprs[0].clone());
     let b = desugar_expr(exprs[1].clone());
+
+    if should_not_duplicate(&a) {
+        return Expression::FuncCall(
+            name.to_string(),
+            vec![
+                SelectExpression::Expression(Box::new(a), None),
+                SelectExpression::Expression(Box::new(b), None),
+            ],
+            None,
+        );
+    }
 
     Expression::CaseWhenExpression(CaseWhenExpression {
         branches: vec![(

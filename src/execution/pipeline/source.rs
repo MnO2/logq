@@ -409,6 +409,55 @@ impl BatchStream for RegexFileScan {
     }
 }
 
+/// Lazy file-shard scanner for fixed log formats (`elb`, `alb`, `s3`, `squid`), supporting
+/// mixed plain, gzip, and zstd shards opened on demand by active workers.
+struct FixedFileScan {
+    path: PathBuf,
+    schema: BatchSchema,
+    log_schema: LogSchema,
+    projected_fields: Vec<usize>,
+    filter_fields: Vec<usize>,
+    pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+    cancelled: Arc<AtomicBool>,
+    stream: Option<BatchScanOperator>,
+}
+
+impl BatchStream for FixedFileScan {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            return Ok(None);
+        }
+        if self.stream.is_none() {
+            let reader = crate::execution::datasource::open_path(&self.path)
+                .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
+            self.stream = Some(BatchScanOperator::new(
+                Box::new(BufReader::with_capacity(
+                    64 * 1024,
+                    CancellableReader {
+                        reader,
+                        cancelled: self.cancelled.clone(),
+                    },
+                )),
+                self.log_schema.clone(),
+                self.projected_fields.clone(),
+                self.filter_fields.clone(),
+                self.pushed_predicate.clone(),
+            ));
+        }
+        self.stream.as_mut().unwrap().next_batch()
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn close(&self) {
+        if let Some(stream) = &self.stream {
+            stream.close();
+        }
+    }
+}
+
 /// Parallelizable leaf input of a morsel-driven pipeline.
 #[derive(Clone)]
 pub(crate) enum PipelineSource {
@@ -418,6 +467,14 @@ pub(crate) enum PipelineSource {
     },
     FileFixed {
         input: Arc<FileInput>,
+        schema: LogSchema,
+        projected_fields: Vec<usize>,
+        filter_fields: Vec<usize>,
+        pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+    },
+    /// Multi-file fixed-format shards (`elb`, `alb`, `s3`, `squid`), one shard per task.
+    FixedFiles {
+        paths: Arc<Vec<PathBuf>>,
         schema: LogSchema,
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
@@ -459,6 +516,7 @@ impl PipelineSource {
         match self {
             PipelineSource::FileJson { .. } => "FileJson",
             PipelineSource::FileFixed { .. } => "FileFixed",
+            PipelineSource::FixedFiles { .. } => "FixedFiles",
             PipelineSource::JsonFiles { .. } => "JsonFiles",
             PipelineSource::CsvFiles { .. } => "CsvFiles",
             PipelineSource::FileRegex { .. } => "FileRegex",
@@ -482,6 +540,11 @@ impl PipelineSource {
                 names: projection.column_names(),
             },
             PipelineSource::FileFixed {
+                schema,
+                projected_fields,
+                ..
+            }
+            | PipelineSource::FixedFiles {
                 schema,
                 projected_fields,
                 ..
@@ -545,6 +608,7 @@ impl PipelineSource {
             }
             PipelineSource::JsonFiles { paths, .. }
             | PipelineSource::CsvFiles { paths, .. }
+            | PipelineSource::FixedFiles { paths, .. }
             | PipelineSource::RegexFiles { paths, .. } => {
                 if paths.is_empty() {
                     return (0, 0, 0);
@@ -602,6 +666,22 @@ impl PipelineSource {
                     pushed_predicate.clone(),
                 ))
             }
+            PipelineSource::FixedFiles {
+                paths,
+                schema,
+                projected_fields,
+                filter_fields,
+                pushed_predicate,
+            } => Box::new(FixedFileScan {
+                path: paths[morsel_id].clone(),
+                schema: self.schema(),
+                log_schema: schema.clone(),
+                projected_fields: projected_fields.clone(),
+                filter_fields: filter_fields.clone(),
+                pushed_predicate: pushed_predicate.clone(),
+                cancelled,
+                stream: None,
+            }),
             PipelineSource::JsonFiles { paths, projection } => Box::new(JsonFileScan {
                 path: paths[morsel_id].clone(),
                 schema: self.schema(),

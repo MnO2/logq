@@ -250,11 +250,12 @@ struct GraceDraining {
     max_batch_bytes: usize,
 }
 
-/// External Grace Hash Join operator (`INNER` and `LEFT`, arbitrary residual predicates).
+/// External Grace Hash Join operator (`INNER`, `LEFT`, and `RIGHT`, arbitrary residual predicates).
 pub(crate) struct GraceHashJoinOperator {
     state: GraceState,
     schema: BatchSchema,
     scopes: Vec<ColumnScope>,
+    child_plans: Vec<crate::execution::plan_trace::CapturedPlan>,
 }
 
 impl GraceHashJoinOperator {
@@ -263,6 +264,9 @@ impl GraceHashJoinOperator {
         spilled_right: SpilledRightJoinTable,
         spec: JoinProbeSpec<'_>,
     ) -> Self {
+        let left_plan = crate::execution::plan_trace::CapturedPlan::capture(
+            crate::execution::plan_trace::PlanChild::Batch(left.as_ref()),
+        );
         let JoinProbeSpec {
             left_key_fields,
             residual,
@@ -298,7 +302,13 @@ impl GraceHashJoinOperator {
             })),
             schema,
             scopes,
+            child_plans: vec![left_plan],
         }
+    }
+
+    pub(crate) fn with_right_plan(mut self, right_plan: crate::execution::plan_trace::CapturedPlan) -> Self {
+        self.child_plans.push(right_plan);
+        self
     }
 
     fn execute_grace(pending: GracePending) -> StreamResult<GraceDraining> {
@@ -777,6 +787,13 @@ impl BatchStream for GraceHashJoinOperator {
         }
         self.state = GraceState::Done;
         Ok(None)
+    }
+
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        self.child_plans
+            .iter()
+            .map(crate::execution::plan_trace::PlanChild::Captured)
+            .collect()
     }
 
     fn schema(&self) -> &BatchSchema {

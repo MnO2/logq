@@ -299,7 +299,28 @@ impl MorselStreamingStream {
         let Some(pending) = self.pending.borrow_mut().take() else {
             return Ok(());
         };
-        let ops = Arc::new(pending.ops);
+        // `worker_loop` reserves every yielded batch with deadlock-free backpressure; strip
+        // `ExpressionProject`'s internal `output_memory` reservation so workers do not
+        // double-charge each batch without backpressure.
+        let streaming_ops: Vec<WorkerOp> = pending
+            .ops
+            .into_iter()
+            .map(|op| match op {
+                WorkerOp::ExpressionProject {
+                    named_list,
+                    scope,
+                    registry,
+                    ..
+                } => WorkerOp::ExpressionProject {
+                    named_list,
+                    scope,
+                    registry,
+                    memory: MemoryTracker::new(None),
+                },
+                other => other,
+            })
+            .collect();
+        let ops = Arc::new(streaming_ops);
         let feeder = match pending.source {
             PipelineSource::ChunkedStream(chunked_source) => {
                 let (chunk_bytes, chan_cap) = chunk_params(pending.morsel_bytes, pending.workers, &pending.memory);

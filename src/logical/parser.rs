@@ -195,14 +195,10 @@ fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box
                 parse_condition_ctx(ctx, expr)
             }
         }
-        ast::Expression::UnaryOperator(op, c) => {
-            if op == &ast::UnaryOperator::Not {
-                let formula = parse_prefix_operator(ctx, types::LogicPrefixOp::Not, c)?;
-                Ok(formula)
-            } else {
-                unreachable!()
-            }
-        }
+        ast::Expression::UnaryOperator(op, c) => match op {
+            ast::UnaryOperator::Not => parse_prefix_operator(ctx, types::LogicPrefixOp::Not, c),
+            ast::UnaryOperator::Negate | ast::UnaryOperator::Plus => Err(ParseError::TypeMismatch),
+        },
         ast::Expression::Value(value_expr) => match value_expr {
             ast::Value::Boolean(b) => Ok(Box::new(types::Formula::Constant(*b))),
             _ => Err(ParseError::TypeMismatch),
@@ -232,6 +228,16 @@ fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box
             let left = parse_value_expression_ctx(ctx, inner_expr)?;
             let right = parse_value_expression_ctx(ctx, pattern)?;
             Ok(Box::new(types::Formula::NotLike(left, right)))
+        }
+        ast::Expression::ILike(inner_expr, pattern) => {
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
+            Ok(Box::new(types::Formula::ILike(left, right)))
+        }
+        ast::Expression::NotILike(inner_expr, pattern) => {
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
+            Ok(Box::new(types::Formula::NotILike(left, right)))
         }
         ast::Expression::In(inner_expr, list) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
@@ -281,8 +287,27 @@ fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box
             )?;
             Ok(Box::new(types::Formula::Exists(Box::new(sub_node))))
         }
-        ast::Expression::Between(_, _, _) | ast::Expression::NotBetween(_, _, _) => {
-            unreachable!("BETWEEN/NOT BETWEEN should be desugared before reaching the logical planner")
+        ast::Expression::Between(inner, lo, hi) => {
+            let expr = parse_value_expression_ctx(ctx, inner)?;
+            let lower = parse_value_expression_ctx(ctx, lo)?;
+            let upper = parse_value_expression_ctx(ctx, hi)?;
+            Ok(Box::new(types::Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated: false,
+            }))
+        }
+        ast::Expression::NotBetween(inner, lo, hi) => {
+            let expr = parse_value_expression_ctx(ctx, inner)?;
+            let lower = parse_value_expression_ctx(ctx, lo)?;
+            let upper = parse_value_expression_ctx(ctx, hi)?;
+            Ok(Box::new(types::Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated: true,
+            }))
         }
         ast::Expression::Cast(inner, cast_type) => {
             let expr = parse_value_expression_ctx(ctx, &ast::Expression::Cast(inner.clone(), cast_type.clone()))?;
@@ -378,9 +403,23 @@ fn parse_binary_operator(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -> Par
 
 fn parse_unary_operator(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
     match value_expr {
-        ast::Expression::UnaryOperator(op, expr) if op == &ast::UnaryOperator::Not => {
+        ast::Expression::UnaryOperator(ast::UnaryOperator::Not, expr) => {
             let formula = parse_prefix_operator(ctx, types::LogicPrefixOp::Not, expr)?;
             Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::UnaryOperator(ast::UnaryOperator::Negate, expr) => {
+            let inner = *parse_value_expression_ctx(ctx, expr)?;
+            Ok(Box::new(types::Expression::Function(
+                "Negate".to_string(),
+                vec![types::Named::Expression(inner, None)],
+            )))
+        }
+        ast::Expression::UnaryOperator(ast::UnaryOperator::Plus, expr) => {
+            let inner = *parse_value_expression_ctx(ctx, expr)?;
+            Ok(Box::new(types::Expression::Function(
+                "UnaryPlus".to_string(),
+                vec![types::Named::Expression(inner, None)],
+            )))
         }
         _ => {
             unreachable!();
@@ -411,6 +450,31 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
                 return Err(ParseError::InvalidArguments(format!(
                     "aggregate function {func_name} is not allowed in this context"
                 )));
+            }
+            if func_name.eq_ignore_ascii_case("coalesce")
+                && !select_exprs.iter().any(|se| matches!(se, ast::SelectExpression::Star))
+            {
+                let mut args = Vec::with_capacity(select_exprs.len());
+                for select_expr in select_exprs {
+                    if let ast::SelectExpression::Expression(inner, _) = select_expr {
+                        args.push(*parse_value_expression_ctx(ctx, inner)?);
+                    }
+                }
+                return Ok(Box::new(types::Expression::Coalesce(args)));
+            }
+            if func_name.eq_ignore_ascii_case("nullif")
+                && select_exprs.len() == 2
+                && !select_exprs.iter().any(|se| matches!(se, ast::SelectExpression::Star))
+            {
+                let ast::SelectExpression::Expression(a, _) = &select_exprs[0] else {
+                    unreachable!()
+                };
+                let ast::SelectExpression::Expression(b, _) = &select_exprs[1] else {
+                    unreachable!()
+                };
+                let left = parse_value_expression_ctx(ctx, a)?;
+                let right = parse_value_expression_ctx(ctx, b)?;
+                return Ok(Box::new(types::Expression::NullIf(left, right)));
             }
             ctx.parsing
                 .registry
@@ -458,6 +522,18 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
             let left = parse_value_expression_ctx(ctx, inner_expr)?;
             let right = parse_value_expression_ctx(ctx, pattern)?;
             let formula = Box::new(types::Formula::NotLike(left, right));
+            Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::ILike(inner_expr, pattern) => {
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
+            let formula = Box::new(types::Formula::ILike(left, right));
+            Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::NotILike(inner_expr, pattern) => {
+            let left = parse_value_expression_ctx(ctx, inner_expr)?;
+            let right = parse_value_expression_ctx(ctx, pattern)?;
+            let formula = Box::new(types::Formula::NotILike(left, right));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::In(inner_expr, list) => {
@@ -513,8 +589,29 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
             let formula = Box::new(types::Formula::Exists(Box::new(sub_node)));
             Ok(Box::new(types::Expression::Logic(formula)))
         }
-        ast::Expression::Between(_, _, _) | ast::Expression::NotBetween(_, _, _) => {
-            unreachable!("BETWEEN/NOT BETWEEN should be desugared before reaching the logical planner")
+        ast::Expression::Between(inner, lo, hi) => {
+            let expr = parse_value_expression_ctx(ctx, inner)?;
+            let lower = parse_value_expression_ctx(ctx, lo)?;
+            let upper = parse_value_expression_ctx(ctx, hi)?;
+            let formula = Box::new(types::Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated: false,
+            });
+            Ok(Box::new(types::Expression::Logic(formula)))
+        }
+        ast::Expression::NotBetween(inner, lo, hi) => {
+            let expr = parse_value_expression_ctx(ctx, inner)?;
+            let lower = parse_value_expression_ctx(ctx, lo)?;
+            let upper = parse_value_expression_ctx(ctx, hi)?;
+            let formula = Box::new(types::Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated: true,
+            });
+            Ok(Box::new(types::Expression::Logic(formula)))
         }
         ast::Expression::Cast(inner, cast_type) => {
             let expr = parse_value_expression_ctx(ctx, inner)?;
@@ -670,6 +767,8 @@ fn parse_ordering(ordering: ast::Ordering) -> ParseResult<types::Ordering> {
     match ordering {
         ast::Ordering::Desc => Ok(types::Ordering::Desc),
         ast::Ordering::Asc => Ok(types::Ordering::Asc),
+        ast::Ordering::AscNullsFirst => Ok(types::Ordering::AscNullsFirst),
+        ast::Ordering::DescNullsLast => Ok(types::Ordering::DescNullsLast),
     }
 }
 
@@ -705,7 +804,7 @@ fn parse_aggregate_ctx(ctx: &PlanCtx<'_>, select_expr: &ast::SelectExpression) -
                             "{func_name} requires a constant percentile between 0 and 1"
                         )));
                     }
-                    let ordering = parse_ordering(within_group_clause.ordering_term.ordering.clone())?;
+                    let ordering = parse_ordering(within_group_clause.ordering_term.ordering)?;
                     let ast::Expression::Column(column) = within_group_clause.ordering_term.expr.clone() else {
                         return Err(ParseError::InvalidArguments(format!(
                             "{func_name} WITHIN GROUP (ORDER BY ...) requires a column path"
@@ -1054,6 +1153,8 @@ fn stdin_reads(node: &types::Node) -> usize {
             }
             types::Expression::Cast(inner, _) => expression(inner),
             types::Expression::Subquery(node) => stdin_reads(node),
+            types::Expression::Coalesce(exprs) => exprs.iter().map(expression).sum(),
+            types::Expression::NullIf(l, r) => expression(l) + expression(r),
         }
     }
     fn formula(f: &types::Formula) -> usize {
@@ -1061,9 +1162,11 @@ fn stdin_reads(node: &types::Node) -> usize {
             types::Formula::InfixOperator(_, l, r) => formula(l) + formula(r),
             types::Formula::PrefixOperator(_, inner) => formula(inner),
             types::Formula::Constant(_) => 0,
-            types::Formula::Predicate(_, l, r) | types::Formula::Like(l, r) | types::Formula::NotLike(l, r) => {
-                expression(l) + expression(r)
-            }
+            types::Formula::Predicate(_, l, r)
+            | types::Formula::Like(l, r)
+            | types::Formula::NotLike(l, r)
+            | types::Formula::ILike(l, r)
+            | types::Formula::NotILike(l, r) => expression(l) + expression(r),
             types::Formula::IsNull(e)
             | types::Formula::IsNotNull(e)
             | types::Formula::IsMissing(e)
@@ -1076,6 +1179,9 @@ fn stdin_reads(node: &types::Node) -> usize {
                 expression(e) + stdin_reads(node)
             }
             types::Formula::Exists(node) => stdin_reads(node),
+            types::Formula::Between { expr, lower, upper, .. } => {
+                expression(expr) + expression(lower) + expression(upper)
+            }
         }
     }
     fn aggregate(a: &types::NamedAggregate) -> usize {
@@ -2055,6 +2161,14 @@ fn map_order_expr_columns(
             Box::new(map_order_expr_columns(l, f)?),
             Box::new(map_order_expr_columns(r, f)?),
         ),
+        E::ILike(l, r) => E::ILike(
+            Box::new(map_order_expr_columns(l, f)?),
+            Box::new(map_order_expr_columns(r, f)?),
+        ),
+        E::NotILike(l, r) => E::NotILike(
+            Box::new(map_order_expr_columns(l, f)?),
+            Box::new(map_order_expr_columns(r, f)?),
+        ),
         E::In(inner, values) => E::In(
             Box::new(map_order_expr_columns(inner, f)?),
             values
@@ -2381,6 +2495,24 @@ fn apply_order_offset_limit(
                     }
                 },
             };
+            // Flatten multi-segment / indexed sort keys (`obj.b`, `arr[0]`) into a hidden
+            // single-segment column so `BatchOrderByOperator`, `MorselTopNStream`, and external
+            // sort spill handle them natively.
+            let sort_path = if matches!(sort_path.path_segments.as_slice(), [PathSegment::AttrName(_)]) {
+                sort_path
+            } else {
+                let path = push_hidden_expr(
+                    &mut post_hidden,
+                    types::Expression::Variable(sort_path),
+                    cols_slice,
+                    &order_agg_hidden,
+                    "__order_path_",
+                );
+                if output_columns.is_none() {
+                    star_excluded.push(path.unwrap_last());
+                }
+                path
+            };
             column_names.push(sort_path);
             orderings.push(ordering);
         }
@@ -2453,6 +2585,7 @@ fn parse_query_with_ctes(
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
     expand_group_by_ordinals(&mut query)?;
+    let compound_select = super::having::rewrite_compound_select(&mut query)?;
     let having_rewrite = super::having::rewrite(&mut query)?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
@@ -2530,31 +2663,99 @@ fn parse_query_with_ctes(
     )?;
 
     let aggregate = !state.named_aggregates.is_empty() || query.group_by_exprs_opt.is_some();
-    let output_columns = build_output_columns(
-        select_columns,
-        aggregate,
-        &state,
-        &having_rewrite.hidden,
-        &having_rewrite.order_hidden,
-    );
-    let positional_names = (select_columns && aggregate).then(|| {
-        state
-            .select_output_names
+    let (output_columns, positional_names, order_agg_hidden) = if let Some(ref compound) = compound_select {
+        let visible_names: HashSet<&str> = compound.items.iter().map(|item| item.name.as_str()).collect();
+        let mut order_agg_hidden = having_rewrite.order_hidden;
+        for name in &having_rewrite.order_referenced {
+            if !visible_names.contains(name.as_str()) && !order_agg_hidden.contains(name) {
+                order_agg_hidden.push(name.clone());
+            }
+        }
+        let cols: Vec<super::order_by::OutputColumn> = compound
+            .items
             .iter()
-            .filter(|name| !having_rewrite.hidden.contains(name) && !having_rewrite.order_hidden.contains(name))
-            .cloned()
-            .collect()
-    });
+            .map(|item| {
+                if let Some(ref key_name) = item.passthrough_key {
+                    if let Some((_, key_expr)) = state.resolved_group_by.iter().find(|(k, _)| k == key_name) {
+                        return super::order_by::OutputColumn::new(item.name.clone(), key_expr);
+                    }
+                }
+                super::order_by::OutputColumn {
+                    name: item.name.clone(),
+                    path: None,
+                    expr: None,
+                }
+            })
+            .collect();
+        let pos_names: Vec<String> = compound.items.iter().map(|item| item.name.clone()).collect();
+        (Some(cols), Some(pos_names), order_agg_hidden)
+    } else {
+        let output_columns = build_output_columns(
+            select_columns,
+            aggregate,
+            &state,
+            &having_rewrite.hidden,
+            &having_rewrite.order_hidden,
+        );
+        let positional_names = (select_columns && aggregate).then(|| {
+            state
+                .select_output_names
+                .iter()
+                .filter(|name| !having_rewrite.hidden.contains(name) && !having_rewrite.order_hidden.contains(name))
+                .cloned()
+                .collect()
+        });
+        (output_columns, positional_names, having_rewrite.order_hidden)
+    };
 
+    let strip_having_hidden: &[String] = if compound_select.is_some() {
+        &[]
+    } else {
+        &having_rewrite.hidden
+    };
     root = apply_group_by_and_having(
         &plan_ctx,
         root,
         query.group_by_exprs_opt,
         query.having_expr_opt,
-        &having_rewrite.hidden,
+        strip_having_hidden,
         state,
         &file_format,
     )?;
+
+    if let Some(compound) = compound_select {
+        let mut post_aliases = plan_ctx.parsing.query_aliases.clone();
+        for name in &compound.inner_names {
+            post_aliases.insert(name.clone());
+        }
+        for name in &order_agg_hidden {
+            post_aliases.insert(name.clone());
+        }
+        let post_parsing = common::ParsingContext {
+            data_sources: plan_ctx.parsing.data_sources.clone(),
+            registry: plan_ctx.parsing.registry.clone(),
+            query_aliases: post_aliases,
+        };
+        let post_ctx = PlanCtx {
+            parsing: &post_parsing,
+            ctes: plan_ctx.ctes,
+            uses_cte_source: plan_ctx.uses_cte_source,
+            forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
+            enclosing_aliases: plan_ctx.enclosing_aliases,
+        };
+        let mut post_map_items = Vec::with_capacity(compound.items.len() + order_agg_hidden.len());
+        for item in &compound.items {
+            let expr = *parse_value_expression_ctx(&post_ctx, &item.expr)?;
+            post_map_items.push(types::Named::Expression(expr, Some(item.name.clone())));
+        }
+        for name in &order_agg_hidden {
+            post_map_items.push(types::Named::Expression(
+                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
+                Some(name.clone()),
+            ));
+        }
+        root = types::Node::Map(post_map_items, Box::new(root));
+    }
 
     root = apply_order_offset_limit(
         &plan_ctx,
@@ -2567,7 +2768,7 @@ fn parse_query_with_ctes(
             distinct: query.distinct,
             aggregate,
             post_only_scope: false,
-            order_agg_hidden: having_rewrite.order_hidden,
+            order_agg_hidden,
             positional_names,
             table_aliases: &local_aliases,
         },

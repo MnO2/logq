@@ -95,6 +95,50 @@ impl<'p> LikeShape<'p> {
             LikeShape::Any => true,
         }
     }
+
+    /// Case-insensitive match when BOTH the pattern literal AND `text` are pure ASCII.
+    /// Returns `None` if either contains non-ASCII bytes so callers fall back to Unicode `(?is)`.
+    pub(crate) fn matches_ascii_ci(&self, text: &[u8]) -> Option<bool> {
+        match self {
+            LikeShape::Any => Some(true),
+            LikeShape::Exact(literal) => {
+                (literal.is_ascii() && text.is_ascii()).then(|| text.eq_ignore_ascii_case(literal))
+            }
+            LikeShape::Prefix(literal) => (literal.is_ascii() && text.is_ascii())
+                .then(|| text.len() >= literal.len() && text[..literal.len()].eq_ignore_ascii_case(literal)),
+            LikeShape::Suffix(literal) => (literal.is_ascii() && text.is_ascii()).then(|| {
+                text.len() >= literal.len() && text[text.len() - literal.len()..].eq_ignore_ascii_case(literal)
+            }),
+            LikeShape::Contains(finder) => {
+                let needle = finder.needle();
+                (needle.is_ascii() && text.is_ascii()).then(|| contains_ascii_ci(text, needle))
+            }
+        }
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let last_start = haystack.len() - needle.len();
+    let mut pos = 0;
+    while pos <= last_start {
+        let Some(rel) = memchr::memchr2(first_lo, first_hi, &haystack[pos..=last_start]) else {
+            return false;
+        };
+        let start = pos + rel;
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 /// TRUE and UNKNOWN must remain distinct until the complete WHERE formula is
@@ -312,8 +356,12 @@ fn evaluate_truth(
             }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
-        Formula::Like(expr, pattern) | Formula::NotLike(expr, pattern) => {
-            let is_not_like = matches!(formula, Formula::NotLike(..));
+        Formula::Like(expr, pattern)
+        | Formula::NotLike(expr, pattern)
+        | Formula::ILike(expr, pattern)
+        | Formula::NotILike(expr, pattern) => {
+            let is_not_like = matches!(formula, Formula::NotLike(..) | Formula::NotILike(..));
+            let case_insensitive = matches!(formula, Formula::ILike(..) | Formula::NotILike(..));
             let ctx = PredicateCtx {
                 batch,
                 scopes,
@@ -322,13 +370,16 @@ fn evaluate_truth(
                 active,
             };
             if let Some(col_idx) = expr_to_column_index(expr, &batch.names, scopes) {
-                if let Some(result) = evaluate_column_like_truth(&batch.columns[col_idx], pattern, is_not_like, &ctx)? {
+                if let Some(result) =
+                    evaluate_column_like_truth(&batch.columns[col_idx], pattern, is_not_like, case_insensitive, &ctx)?
+                {
                     return Ok(result);
                 }
             } else if let Some(crate::execution::batch_kernels::Operand::Column(column)) =
                 evaluate_kernel_operand(expr, batch, scopes, variables, registry, active)
             {
-                if let Some(result) = evaluate_column_like_truth(&column, pattern, is_not_like, &ctx)? {
+                if let Some(result) = evaluate_column_like_truth(&column, pattern, is_not_like, case_insensitive, &ctx)?
+                {
                     return Ok(result);
                 }
             }
@@ -1042,6 +1093,7 @@ fn evaluate_column_like_truth(
     col: &TypedColumn,
     pattern_expr: &Expression,
     is_not_like: bool,
+    case_insensitive: bool,
     ctx: &PredicateCtx<'_>,
 ) -> StreamResult<Option<PredicateTruth>> {
     let &PredicateCtx {
@@ -1078,39 +1130,54 @@ fn evaluate_column_like_truth(
             unknown,
         }));
     }
+    let col_is_ascii = match col {
+        TypedColumn::DictUtf8 { dict_data, .. } => dict_data.is_ascii(),
+        TypedColumn::Utf8 { data, .. } => data.is_ascii(),
+        _ => unreachable!(),
+    };
     if let Some(shape) = LikeShape::of(&pattern) {
-        let mut yes = Bitmap::all_unset(batch.len);
-        match col {
-            TypedColumn::DictUtf8 {
-                dict_data,
-                dict_offsets,
-                codes,
-                ..
-            } => {
-                let matches: Vec<bool> = dict_offsets
-                    .windows(2)
-                    .map(|entry| shape.matches(&dict_data[entry[0] as usize..entry[1] as usize]) != is_not_like)
-                    .collect();
-                for row in 0..batch.len {
-                    if valid.is_set(row) && matches[codes[row] as usize] {
-                        yes.set(row);
+        let use_fast = !case_insensitive || (pattern.is_ascii() && col_is_ascii);
+        if use_fast {
+            let match_bytes = |bytes: &[u8]| -> bool {
+                if case_insensitive {
+                    shape.matches_ascii_ci(bytes).unwrap()
+                } else {
+                    shape.matches(bytes)
+                }
+            };
+            let mut yes = Bitmap::all_unset(batch.len);
+            match col {
+                TypedColumn::DictUtf8 {
+                    dict_data,
+                    dict_offsets,
+                    codes,
+                    ..
+                } => {
+                    let matches: Vec<bool> = dict_offsets
+                        .windows(2)
+                        .map(|entry| match_bytes(&dict_data[entry[0] as usize..entry[1] as usize]) != is_not_like)
+                        .collect();
+                    for row in 0..batch.len {
+                        if valid.is_set(row) && matches[codes[row] as usize] {
+                            yes.set(row);
+                        }
                     }
                 }
-            }
-            TypedColumn::Utf8 { data, offsets, .. } => {
-                for row in 0..batch.len {
-                    if valid.is_set(row)
-                        && shape.matches(&data[offsets[row] as usize..offsets[row + 1] as usize]) != is_not_like
-                    {
-                        yes.set(row);
+                TypedColumn::Utf8 { data, offsets, .. } => {
+                    for row in 0..batch.len {
+                        if valid.is_set(row)
+                            && match_bytes(&data[offsets[row] as usize..offsets[row + 1] as usize]) != is_not_like
+                        {
+                            yes.set(row);
+                        }
                     }
                 }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+            return Ok(Some(PredicateTruth { yes, unknown }));
         }
-        return Ok(Some(PredicateTruth { yes, unknown }));
     }
-    let yes = crate::execution::types::with_like_regex(&pattern, |re| {
+    let eval_with_re = |re: &regex::Regex| {
         let mut yes = Bitmap::all_unset(batch.len);
         match col {
             TypedColumn::DictUtf8 {
@@ -1152,7 +1219,12 @@ fn evaluate_column_like_truth(
             _ => unreachable!(),
         }
         yes
-    })?;
+    };
+    let yes = if case_insensitive {
+        crate::execution::types::with_ilike_regex(&pattern, eval_with_re)?
+    } else {
+        crate::execution::types::with_like_regex(&pattern, eval_with_re)?
+    };
     Ok(Some(PredicateTruth { yes, unknown }))
 }
 

@@ -210,3 +210,66 @@ pub(super) fn arithmetic(
         missing,
     })
 }
+
+/// Checked unary `-` (`Negate`) and `+` (`UnaryPlus`) over `Int64` and `Float64` columns.
+pub(super) fn unary_arithmetic(
+    kernel: BuiltinKernel,
+    operand: &Operand<'_>,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    let Operand::Column(column) = operand else {
+        return None;
+    };
+    match column.as_ref() {
+        TypedColumn::Int64 { data, null, missing } => match kernel {
+            BuiltinKernel::UnaryPlus => Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(data[..len].to_vec()),
+                null: null.clone(),
+                missing: missing.clone(),
+            }),
+            BuiltinKernel::Negate => {
+                let mut overflow = false;
+                let mut out = Vec::with_capacity(len + 32);
+                out.extend(data[..len].iter().map(|&x| {
+                    let (value, overflowed) = x.overflowing_neg();
+                    overflow |= overflowed;
+                    value
+                }));
+                if overflow {
+                    let mut rows = null.and(missing);
+                    rows.and_inplace(active);
+                    let rows = rows_before(&rows, frontier.limit());
+                    if let Some(row) = set_rows(&rows).find(|&row| data[row].checked_neg().is_none()) {
+                        frontier.fail(row, ExpressionError::NumericOverflow);
+                    }
+                }
+                Some(TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(out),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                })
+            }
+            _ => None,
+        },
+        TypedColumn::Float64 { data, null, missing } => match kernel {
+            BuiltinKernel::UnaryPlus => Some(TypedColumn::Float64 {
+                data: PaddedVec::from_vec(data[..len].to_vec()),
+                null: null.clone(),
+                missing: missing.clone(),
+            }),
+            BuiltinKernel::Negate => {
+                let mut out = Vec::with_capacity(len + 32);
+                out.extend(data[..len].iter().map(|&x| -x));
+                Some(TypedColumn::Float64 {
+                    data: PaddedVec::from_vec(out),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}

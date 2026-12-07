@@ -292,7 +292,12 @@ impl Node {
         let effective_scoped = parent_scoped.or(own_scoped.as_ref());
         if !matches!(self, Node::DataSource(..))
             && self
-                .batch_support(required_roots.is_some(), own_scoped.as_ref(), &variables)
+                .batch_support_with_memory(
+                    required_roots.is_some(),
+                    own_scoped.as_ref(),
+                    &variables,
+                    memory.limit(),
+                )
                 .is_ok()
         {
             let required = self.compute_required_fields_for_batch();

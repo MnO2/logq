@@ -253,6 +253,9 @@ struct SpilledSetFilterStream {
     left_schemas: Vec<Vec<String>>,
     peeked: Option<(u64, u32, Vec<Value>)>,
     max_batch_bytes: usize,
+    /// Deferred non-budget error from `left`, surfaced only after all valid prefix rows drain
+    /// so an outer `LIMIT` satisfied by earlier rows never loses its prefix semantics.
+    pending_error: Option<StreamError>,
     done: bool,
 }
 
@@ -278,10 +281,14 @@ pub(crate) struct BatchSetFilterOperator {
     state: SetFilterState,
     mode: SetFilterMode,
     schema: BatchSchema,
+    child_plans: Vec<crate::execution::plan_trace::CapturedPlan>,
 }
 
 impl BatchSetFilterOperator {
     pub(crate) fn new_intersect(left: Box<dyn BatchStream>, index: RightRowIndex, all: bool) -> Self {
+        let left_plan = crate::execution::plan_trace::CapturedPlan::capture(
+            crate::execution::plan_trace::PlanChild::Batch(left.as_ref()),
+        );
         let schema = left.schema().clone();
         let state = match index {
             RightRowIndex::InMemory(bag) => SetFilterState::InMemory {
@@ -295,10 +302,14 @@ impl BatchSetFilterOperator {
             state,
             mode: SetFilterMode::Intersect { all },
             schema,
+            child_plans: vec![left_plan],
         }
     }
 
     pub(crate) fn new_except(left: Box<dyn BatchStream>, index: RightRowIndex, all: bool) -> Self {
+        let left_plan = crate::execution::plan_trace::CapturedPlan::capture(
+            crate::execution::plan_trace::PlanChild::Batch(left.as_ref()),
+        );
         let schema = left.schema().clone();
         let state = match index {
             RightRowIndex::InMemory(bag) => SetFilterState::InMemory {
@@ -312,7 +323,13 @@ impl BatchSetFilterOperator {
             state,
             mode: SetFilterMode::Except { all },
             schema,
+            child_plans: vec![left_plan],
         }
+    }
+
+    pub(crate) fn with_right_plan(mut self, right_plan: crate::execution::plan_trace::CapturedPlan) -> Self {
+        self.child_plans.push(right_plan);
+        self
     }
 
     fn run_spilled(
@@ -328,8 +345,21 @@ impl BatchSetFilterOperator {
         let mut left_schemas: Vec<Vec<String>> = Vec::new();
         let mut key_buf = Vec::new();
         let mut seq: u64 = 0;
+        let mut pending_error: Option<StreamError> = None;
 
-        while let Some(batch) = left.next_batch()? {
+        loop {
+            let batch = match left.next_batch() {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(StreamError::MemoryBudgetExceeded) => {
+                    left.close();
+                    return Err(StreamError::MemoryBudgetExceeded);
+                }
+                Err(err) => {
+                    pending_error = Some(err);
+                    break;
+                }
+            };
             let left_sid = match left_schemas.iter().position(|s| *s == batch.names) {
                 Some(idx) => idx as u32,
                 None => {
@@ -399,11 +429,12 @@ impl BatchSetFilterOperator {
             Some(runs.into_merge(&tracker, Box::new(|a: &(u64, u32, Vec<Value>), b| a.0.cmp(&b.0)))?)
         };
         Ok(SpilledSetFilterStream {
-            done: merge.is_none(),
+            done: merge.is_none() && pending_error.is_none(),
             merge,
             left_schemas,
             peeked: None,
             max_batch_bytes,
+            pending_error,
         })
     }
 }
@@ -580,6 +611,9 @@ impl SpilledSetFilterStream {
         }
         let Some(merge) = self.merge.as_mut() else {
             self.done = true;
+            if let Some(err) = self.pending_error.take() {
+                return Err(err);
+            }
             return Ok(None);
         };
         let first = match self.peeked.take() {
@@ -589,6 +623,9 @@ impl SpilledSetFilterStream {
                 None => {
                     self.done = true;
                     self.merge = None;
+                    if let Some(err) = self.pending_error.take() {
+                        return Err(err);
+                    }
                     return Ok(None);
                 }
             },
@@ -621,8 +658,10 @@ impl SpilledSetFilterStream {
                     break;
                 }
                 None => {
-                    self.done = true;
                     self.merge = None;
+                    if self.pending_error.is_none() {
+                        self.done = true;
+                    }
                     break;
                 }
             }
@@ -657,6 +696,13 @@ impl SpilledSetFilterStream {
 }
 
 impl BatchStream for BatchSetFilterOperator {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        self.child_plans
+            .iter()
+            .map(crate::execution::plan_trace::PlanChild::Captured)
+            .collect()
+    }
+
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if matches!(self.state, SetFilterState::SpilledPending { .. }) {
             let dummy = SpilledSetFilterStream {
@@ -664,6 +710,7 @@ impl BatchStream for BatchSetFilterOperator {
                 left_schemas: Vec::new(),
                 peeked: None,
                 max_batch_bytes: 0,
+                pending_error: None,
                 done: true,
             };
             let prev = std::mem::replace(&mut self.state, SetFilterState::SpilledDraining(dummy));

@@ -395,6 +395,15 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
             // A subquery is not correlated (it is evaluated once, before the outer query, over
             // its own FROM), so it reads no field of the outer row.
         }
+        Expression::Coalesce(exprs) => {
+            for e in exprs {
+                collect_expr_fields(e, out);
+            }
+        }
+        Expression::NullIf(left, right) => {
+            collect_expr_fields(left, out);
+            collect_expr_fields(right, out);
+        }
     }
 }
 
@@ -420,7 +429,10 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
         | Formula::ExpressionPredicate(e) => {
             collect_expr_fields(e, out);
         }
-        Formula::Like(left, right) | Formula::NotLike(left, right) => {
+        Formula::Like(left, right)
+        | Formula::NotLike(left, right)
+        | Formula::ILike(left, right)
+        | Formula::NotILike(left, right) => {
             collect_expr_fields(left, out);
             collect_expr_fields(right, out);
         }
@@ -436,6 +448,11 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
             collect_expr_fields(expr, out);
         }
         Formula::Exists(_) => {}
+        Formula::Between { expr, lower, upper, .. } => {
+            collect_expr_fields(expr, out);
+            collect_expr_fields(lower, out);
+            collect_expr_fields(upper, out);
+        }
     }
 }
 

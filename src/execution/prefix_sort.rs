@@ -148,6 +148,53 @@ pub(crate) fn compare_value_with_str(value: &Value, text: &str) -> std::cmp::Ord
     }
 }
 
+/// Compare two values according to `ordering`, applying `nulls_first` independently of
+/// ascending/descending value direction.
+#[inline]
+pub(crate) fn compare_values_ordered(a: &Value, b: &Value, ordering: Ordering) -> std::cmp::Ordering {
+    let a_null = matches!(a, Value::Null | Value::Missing);
+    let b_null = matches!(b, Value::Null | Value::Missing);
+    match (a_null, b_null) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if ordering.nulls_first() {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, true) => {
+            if ordering.nulls_first() {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, false) => {
+            let ord = compare_values(a, b);
+            if ordering.is_descending() { ord.reverse() } else { ord }
+        }
+    }
+}
+
+/// Compare `value` against non-null string `text` according to `ordering`.
+#[inline]
+pub(crate) fn compare_value_with_str_ordered(value: &Value, text: &str, ordering: Ordering) -> std::cmp::Ordering {
+    match value {
+        Value::Null | Value::Missing => {
+            if ordering.nulls_first() {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        _ => {
+            let ord = compare_value_with_str(value, text);
+            if ordering.is_descending() { ord.reverse() } else { ord }
+        }
+    }
+}
+
 pub(crate) fn compare_records(
     a: &Record,
     b: &Record,
@@ -172,10 +219,7 @@ pub(crate) fn compare_records(
             }
         };
         let ordering = orderings.get(idx).copied().unwrap_or(Ordering::Asc);
-        let result = match ordering {
-            Ordering::Asc => compare_values(a_ref, b_ref),
-            Ordering::Desc => compare_values(a_ref, b_ref).reverse(),
-        };
+        let result = compare_values_ordered(a_ref, b_ref, ordering);
         if result != std::cmp::Ordering::Equal {
             return result;
         }
@@ -317,10 +361,8 @@ impl BoundedTopN {
                         owned = worst.get(path);
                         &owned
                     };
-                    ordering = compare_values(key, other);
-                    if self.orderings.get(index) == Some(&Ordering::Desc) {
-                        ordering = ordering.reverse();
-                    }
+                    let key_order = self.orderings.get(index).copied().unwrap_or(Ordering::Asc);
+                    ordering = compare_values_ordered(key, other, key_order);
                     if !ordering.is_eq() {
                         break;
                     }
@@ -339,10 +381,11 @@ impl BoundedTopN {
     /// against the cached sort-key values of `heap[0]` without constructing intermediate
     /// `Value`s or probing the worst record's map on rejected rows.
     ///
-    /// `compare_key(index, worst_value)` must return `compare_values(candidate[index], worst_value)`.
+    /// `compare_key(index, worst_value, ordering)` must return
+    /// `compare_values_ordered(candidate[index], worst_value, ordering)`.
     pub(crate) fn try_push_lazy_with(
         &mut self,
-        mut compare_key: impl FnMut(usize, &Value) -> crate::execution::types::StreamResult<std::cmp::Ordering>,
+        mut compare_key: impl FnMut(usize, &Value, Ordering) -> crate::execution::types::StreamResult<std::cmp::Ordering>,
         materialize: impl FnOnce() -> crate::execution::types::StreamResult<Record>,
     ) -> crate::execution::types::StreamResult<bool> {
         let accepted = self.capacity > 0
@@ -354,10 +397,8 @@ impl BoundedTopN {
                 }
                 let mut ordering = std::cmp::Ordering::Equal;
                 for (index, other) in self.worst_keys.iter().enumerate() {
-                    ordering = compare_key(index, other)?;
-                    if self.orderings.get(index) == Some(&Ordering::Desc) {
-                        ordering = ordering.reverse();
-                    }
+                    let key_order = self.orderings.get(index).copied().unwrap_or(Ordering::Asc);
+                    ordering = compare_key(index, other, key_order)?;
                     if !ordering.is_eq() {
                         break;
                     }
@@ -457,65 +498,106 @@ impl PrefixSortEncoder {
         num_keys * self.slot_width()
     }
 
-    /// Encode a single Value into a key slot. Applies DESC flip if descending.
-    pub fn encode_value(&self, value: &Value, slot: &mut [u8], descending: bool) {
+    /// Encode a single Value into a key slot according to `ordering`.
+    pub fn encode_value(&self, value: &Value, slot: &mut [u8], ordering: Ordering) {
         let max_w = self.max_value_width();
         slot[..2 + max_w].fill(0);
 
+        let is_nullish = matches!(value, Value::Null | Value::Missing);
         match value {
             Value::Null | Value::Missing => {
-                slot[0] = NULL_BYTE_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NON_NULL
+                } else {
+                    NULL_BYTE_NULL
+                };
                 slot[1] = TYPE_TAG_NULL;
             }
             Value::Boolean(b) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_BOOL;
                 encode_bool(*b, &mut slot[2..]);
             }
             Value::Int(i) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_INT;
                 encode_number(*i as f64, &mut slot[2..]);
             }
             Value::Float(f) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_INT;
                 encode_number(f.into_inner(), &mut slot[2..]);
             }
             Value::String(s) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_STRING;
                 encode_string_prefix(s, &mut slot[2..], self.string_prefix_len);
             }
             Value::DateTime(dt) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_DATETIME;
                 encode_datetime(dt, &mut slot[2..]);
             }
             Value::Host(h) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_HOST;
                 let s = h.to_string();
                 encode_string_prefix(&s, &mut slot[2..], self.string_prefix_len);
             }
             Value::HttpRequest(r) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_HTTP_REQUEST;
                 let s = r.to_string();
                 encode_string_prefix(&s, &mut slot[2..], self.string_prefix_len);
             }
             Value::Object(_) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_OBJECT;
             }
             Value::Array(_) => {
-                slot[0] = NULL_BYTE_NON_NULL;
+                slot[0] = if ordering.nulls_first() {
+                    NULL_BYTE_NULL
+                } else {
+                    NULL_BYTE_NON_NULL
+                };
                 slot[1] = TYPE_TAG_ARRAY;
             }
         }
 
-        if descending {
-            for byte in slot[..2 + max_w].iter_mut() {
+        if !is_nullish && ordering.is_descending() {
+            for byte in slot[1..2 + max_w].iter_mut() {
                 *byte = !*byte;
             }
         }
@@ -554,8 +636,8 @@ impl PrefixSortEncoder {
                         &val_owned
                     }
                 };
-                let descending = orderings.get(k) == Some(&Ordering::Desc);
-                self.encode_value(val, &mut buffer[slot_offset..slot_offset + slot_w], descending);
+                let ordering = orderings.get(k).copied().unwrap_or(Ordering::Asc);
+                self.encode_value(val, &mut buffer[slot_offset..slot_offset + slot_w], ordering);
             }
             // Write row index as u32 big-endian
             let idx_offset = entry_offset + key_w;
@@ -576,7 +658,17 @@ impl PrefixSortEncoder {
                 if !encoded_order.is_eq() {
                     return encoded_order;
                 }
-                let descending = orderings.get(k) == Some(&Ordering::Desc);
+                let direction = orderings.get(k).copied().unwrap_or(Ordering::Asc);
+                let null_marker = if direction.nulls_first() {
+                    NULL_BYTE_NON_NULL
+                } else {
+                    NULL_BYTE_NULL
+                };
+                if a_slot[0] == null_marker {
+                    // Both values are NULL/MISSING, so they tie completely.
+                    continue;
+                }
+                let descending = direction.is_descending();
                 let mut tag = a_slot[1];
                 if descending {
                     tag = !tag;
@@ -600,7 +692,6 @@ impl PrefixSortEncoder {
                     // Boolean, nullish, and empty-payload encodings are complete.
                     continue;
                 }
-                let direction = orderings.get(k).copied().unwrap_or(Ordering::Asc);
                 let full_order = compare_records(&records[a], &records[b], std::slice::from_ref(key), &[direction]);
                 if !full_order.is_eq() {
                     return full_order;
@@ -906,8 +997,8 @@ mod tests {
         let mut null_slot = vec![0u8; slot_width];
         let mut int_slot = vec![0u8; slot_width];
 
-        encoder.encode_value(&Value::Null, &mut null_slot, false);
-        encoder.encode_value(&Value::Int(42), &mut int_slot, false);
+        encoder.encode_value(&Value::Null, &mut null_slot, Ordering::Asc);
+        encoder.encode_value(&Value::Int(42), &mut int_slot, Ordering::Asc);
 
         assert!(int_slot < null_slot, "Int should sort before Null in ASC");
     }
@@ -920,8 +1011,8 @@ mod tests {
         let mut asc_slot = vec![0u8; slot_width];
         let mut desc_slot = vec![0u8; slot_width];
 
-        encoder.encode_value(&Value::Int(42), &mut asc_slot, false);
-        encoder.encode_value(&Value::Int(42), &mut desc_slot, true);
+        encoder.encode_value(&Value::Int(42), &mut asc_slot, Ordering::Asc);
+        encoder.encode_value(&Value::Int(42), &mut desc_slot, Ordering::Desc);
 
         for i in 0..slot_width {
             assert_eq!(asc_slot[i], !desc_slot[i]);
@@ -936,8 +1027,8 @@ mod tests {
         let mut null_slot = vec![0u8; slot_width];
         let mut missing_slot = vec![0u8; slot_width];
 
-        encoder.encode_value(&Value::Null, &mut null_slot, false);
-        encoder.encode_value(&Value::Missing, &mut missing_slot, false);
+        encoder.encode_value(&Value::Null, &mut null_slot, Ordering::Asc);
+        encoder.encode_value(&Value::Missing, &mut missing_slot, Ordering::Asc);
 
         assert_eq!(null_slot, missing_slot);
     }
@@ -956,10 +1047,10 @@ mod tests {
         ];
 
         let mut prev = vec![0u8; slot_width];
-        encoder.encode_value(&values[0], &mut prev, false);
+        encoder.encode_value(&values[0], &mut prev, Ordering::Asc);
         for val in &values[1..] {
             let mut curr = vec![0u8; slot_width];
-            encoder.encode_value(val, &mut curr, false);
+            encoder.encode_value(val, &mut curr, Ordering::Asc);
             assert!(prev <= curr, "type ordering failed for {:?}", val);
             prev = curr;
         }
@@ -971,16 +1062,20 @@ mod tests {
         let slot_width = encoder.slot_width();
 
         let mut string_slot = vec![0u8; slot_width];
-        encoder.encode_value(&Value::String("zzz".to_string().into()), &mut string_slot, false);
+        encoder.encode_value(
+            &Value::String("zzz".to_string().into()),
+            &mut string_slot,
+            Ordering::Asc,
+        );
 
         let mut null_slot = vec![0u8; slot_width];
-        encoder.encode_value(&Value::Null, &mut null_slot, false);
+        encoder.encode_value(&Value::Null, &mut null_slot, Ordering::Asc);
 
         let mut obj_slot = vec![0u8; slot_width];
-        encoder.encode_value(&Value::Object(Default::default()), &mut obj_slot, false);
+        encoder.encode_value(&Value::Object(Default::default()), &mut obj_slot, Ordering::Asc);
 
         let mut arr_slot = vec![0u8; slot_width];
-        encoder.encode_value(&Value::Array(vec![]), &mut arr_slot, false);
+        encoder.encode_value(&Value::Array(vec![]), &mut arr_slot, Ordering::Asc);
 
         assert!(string_slot < null_slot, "typed values should sort before Null");
         assert!(obj_slot < null_slot, "Null should sort after Object");
@@ -1320,7 +1415,7 @@ mod tests {
             for row in &rows {
                 eager.try_push(make_record(&fields, row.clone())).unwrap();
                 lazy.try_push_lazy_with(
-                    |idx, other| Ok(compare_values(&row[idx], other)),
+                    |idx, other, ord| Ok(compare_values_ordered(&row[idx], other, ord)),
                     || {
                         materialized += 1;
                         Ok(make_record(&fields, row.clone()))

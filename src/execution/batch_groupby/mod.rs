@@ -20,9 +20,9 @@ use crate::execution::group_key::{
     cell_is_exact, compare_encoded_value, decode_value, encode_column, encode_value, skip_encoded_value, value_is_exact,
 };
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
-use crate::execution::prefix_sort::compare_values;
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, choose_hash_partitions, spill_row_threshold};
 use crate::execution::stream::Record;
+use crate::execution::types::Ordering;
 use crate::execution::types::{
     AccumulatorKind, AccumulatorState, AggregateDef, Expression, ExtractionStrategy, NamedAggregate, StreamError,
     StreamResult,
@@ -41,6 +41,7 @@ mod merge;
 mod spill;
 mod state;
 mod top_n;
+mod ungrouped_spill;
 
 #[cfg(any(feature = "bench-internals", test))]
 pub mod probe;
@@ -150,7 +151,9 @@ impl BatchGroupByOperator {
     pub(crate) fn consume_partial(mut self) -> StreamResult<PartialAggregateState> {
         match self.consume_state_with_spill(None, None)? {
             GroupConsumeResult::InMemory(state) => Ok(*state),
-            GroupConsumeResult::Spilled(_) => unreachable!("spill disabled when spill_cfg is None"),
+            GroupConsumeResult::Spilled(_) | GroupConsumeResult::UngroupedBatch(_) => {
+                unreachable!("spill disabled when spill_cfg is None")
+            }
         }
     }
 
@@ -180,10 +183,16 @@ impl BatchGroupByOperator {
     ) -> StreamResult<GroupConsumeResult> {
         let defs: Vec<_> = self.aggregates.iter().map(AggregateDef::from_named_aggregate).collect();
         let spill_hook_rows = self.group_spill_hook_rows();
+        let spill_budget_ok =
+            spill_hook_rows.is_some() || self.memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
         let can_spill = spill_cfg.is_some()
             && !self.group_keys.is_empty()
             && defs.iter().all(|def| AccumulatorState::supports_spill(&def.kind))
-            && (spill_hook_rows.is_some() || self.memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET));
+            && spill_budget_ok;
+        let can_spill_ungrouped = spill_cfg.is_some()
+            && self.group_keys.is_empty()
+            && ungrouped_spill::UngroupedSpill::applicable(&defs)
+            && spill_budget_ok;
 
         let mut state = PartialAggregateState::new(
             self.schema.names.clone(),
@@ -192,6 +201,8 @@ impl BatchGroupByOperator {
             self.memory.clone(),
         )?;
         let mut spill: Option<GroupSpillPartitions> = None;
+        let mut ungrouped_spill: Option<ungrouped_spill::UngroupedSpill> = None;
+        let mut ungrouped_rows_seen: usize = 0;
         let mut key_bytes = Vec::new();
         let mut dict_groups = Vec::new();
         let mut row_vars = Variables::new();
@@ -206,7 +217,7 @@ impl BatchGroupByOperator {
                 .iter()
                 .map(|path| resolve_key(path, &batch, &child_scopes, &self.variables))
                 .collect();
-            if keys.is_empty() && sources.iter().all(InputSource::is_direct) {
+            if keys.is_empty() && !can_spill_ungrouped && sources.iter().all(InputSource::is_direct) {
                 accumulate_ungrouped(
                     &mut state.accumulators[..state.stride],
                     &sources,
@@ -231,6 +242,9 @@ impl BatchGroupByOperator {
                 }
                 if needs_row {
                     fill_row(&batch, row, &mut row_vars);
+                }
+                if keys.is_empty() {
+                    ungrouped_rows_seen += 1;
                 }
                 key_bytes.clear();
                 for source in &keys {
@@ -279,8 +293,28 @@ impl BatchGroupByOperator {
                 let stride = state.stride;
                 let group_count = state.len();
                 let mut need_post_row_flush = false;
+                let mut need_ungrouped_spill = false;
                 let accumulators = &mut state.accumulators[group_index * stride..(group_index + 1) * stride];
-                for (accumulator, source) in accumulators.iter_mut().zip(&sources) {
+                for (slot, (accumulator, source)) in accumulators.iter_mut().zip(&sources).enumerate() {
+                    if let Some(us) = ungrouped_spill.as_mut() {
+                        if us.is_spilled_slot(slot) {
+                            match source {
+                                InputSource::None => {}
+                                InputSource::Column(index) => us.push_column(slot, &batch.columns[*index], row)?,
+                                InputSource::Value(value) => us.push_value(slot, value)?,
+                                InputSource::Expression(expression) => {
+                                    let v = expression.expression_value_impl(
+                                        &row_vars,
+                                        Some(&self.variables),
+                                        &self.registry,
+                                    )?;
+                                    us.push_value(slot, &v)?;
+                                }
+                                InputSource::RecordCapture => {}
+                            }
+                            continue;
+                        }
+                    }
                     let previous = if state.reservation.is_enabled() {
                         estimate_accumulator(accumulator)
                     } else {
@@ -302,8 +336,25 @@ impl BatchGroupByOperator {
                         Err(StreamError::MemoryBudgetExceeded) if can_spill && group_count > 1 => {
                             need_post_row_flush = true;
                         }
+                        Err(StreamError::MemoryBudgetExceeded) if can_spill_ungrouped && ungrouped_spill.is_none() => {
+                            need_ungrouped_spill = true;
+                        }
                         Err(error) => return Err(error),
                     }
+                }
+                if can_spill_ungrouped
+                    && ungrouped_spill.is_none()
+                    && (need_ungrouped_spill
+                        || spill_hook_rows.is_some_and(|n| ungrouped_rows_seen >= n)
+                        || soft_flush_bytes.is_some_and(|limit| state.reservation.bytes() >= limit))
+                {
+                    let us = ungrouped_spill::UngroupedSpill::from_accumulators(
+                        &mut state.accumulators[..stride],
+                        self.memory.clone(),
+                    )?;
+                    let remaining_bytes: usize = state.accumulators[..stride].iter().map(estimate_accumulator).sum();
+                    state.reservation.resize(remaining_bytes)?;
+                    ungrouped_spill = Some(us);
                 }
                 if need_post_row_flush
                     || (can_spill
@@ -319,7 +370,13 @@ impl BatchGroupByOperator {
                 }
             }
         }
-        if let Some(mut sp) = spill {
+        if let Some(us) = ungrouped_spill {
+            let stride = state.stride;
+            let names = state.names.clone();
+            let batch = us.finish(&mut state.accumulators[..stride], names)?;
+            drop(state);
+            Ok(GroupConsumeResult::UngroupedBatch(batch))
+        } else if let Some(mut sp) = spill {
             if state.len() > 0 {
                 sp.flush_state(&mut state)?;
             }
@@ -399,6 +456,7 @@ impl BatchStream for BatchGroupByOperator {
                 self.output_memory = reservation;
                 Ok(Some(batch))
             }
+            GroupConsumeResult::UngroupedBatch(batch) => Ok(Some(batch)),
             GroupConsumeResult::Spilled(spilled) => {
                 let names = self.schema.names.clone();
                 let stride = self.aggregates.len();
@@ -1224,14 +1282,20 @@ fn compare_encoded_key_at(
     exact: Option<&[Value]>,
     key_idx: usize,
     other: &Value,
+    ordering: Ordering,
 ) -> StreamResult<std::cmp::Ordering> {
     if let Some(values) = exact {
-        return Ok(compare_values(&values[key_idx], other));
+        return Ok(crate::execution::prefix_sort::compare_values_ordered(
+            &values[key_idx],
+            other,
+            ordering,
+        ));
     }
     for _ in 0..key_idx {
         skip_encoded_value(&mut key).ok_or_else(|| StreamError::General("corrupt encoded GROUP BY key".into()))?;
     }
-    compare_encoded_value(&mut key, other).ok_or_else(|| StreamError::General("corrupt encoded GROUP BY key".into()))
+    compare_encoded_value(&mut key, other, ordering)
+        .ok_or_else(|| StreamError::General("corrupt encoded GROUP BY key".into()))
 }
 
 #[inline]
@@ -1242,14 +1306,19 @@ fn compare_group_sort_col(
     exact: Option<&[Value]>,
     accumulators: &[AccumulatorState],
     other: &Value,
+    ordering: Ordering,
 ) -> StreamResult<std::cmp::Ordering> {
     let Some(col) = col_idx else {
-        return Ok(compare_values(&Value::Missing, other));
+        return Ok(crate::execution::prefix_sort::compare_values_ordered(
+            &Value::Missing,
+            other,
+            ordering,
+        ));
     };
     if col < key_columns {
-        compare_encoded_key_at(key, exact, col, other)
+        compare_encoded_key_at(key, exact, col, other, ordering)
     } else {
-        Ok(accumulators[col - key_columns].compare_finalized(other)?)
+        Ok(accumulators[col - key_columns].compare_finalized(other, ordering)?)
     }
 }
 

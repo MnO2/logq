@@ -178,6 +178,14 @@ impl Node {
     }
 
     pub fn execution_pipeline_with_variables(&self, variables: &Variables) -> ExecutionPipeline {
+        self.execution_pipeline_with_variables_and_memory(variables, None)
+    }
+
+    pub fn execution_pipeline_with_variables_and_memory(
+        &self,
+        variables: &Variables,
+        max_memory: Option<usize>,
+    ) -> ExecutionPipeline {
         if self
             .star_plan()
             .is_some_and(|plan| Self::star_scan(&plan, variables).is_some())
@@ -192,10 +200,11 @@ impl Node {
         }
 
         let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
-        match self.batch_support(
+        match self.batch_support_with_memory(
             crate::execution::field_analysis::extract_required_root_names(self).is_some(),
             scoped.as_ref(),
             variables,
+            max_memory,
         ) {
             Ok(()) => ExecutionPipeline::Batch,
             Err(fallback) => ExecutionPipeline::Row(fallback),
@@ -208,7 +217,17 @@ impl Node {
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
         variables: &Variables,
     ) -> Result<(), BatchFallback> {
-        self.batch_support_with(projected_json, scoped, variables, true)
+        self.batch_support_with(projected_json, scoped, variables, true, None)
+    }
+
+    pub(super) fn batch_support_with_memory(
+        &self,
+        projected_json: bool,
+        scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        variables: &Variables,
+        max_memory: Option<usize>,
+    ) -> Result<(), BatchFallback> {
+        self.batch_support_with(projected_json, scoped, variables, true, max_memory)
     }
 
     /// `batch_support`, or with `fixed_projections` off the rule it had while computed
@@ -221,6 +240,7 @@ impl Node {
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
         variables: &Variables,
         fixed_projections: bool,
+        max_memory: Option<usize>,
     ) -> Result<(), BatchFallback> {
         match self {
             Node::DataSource(data_source, bindings) => {
@@ -285,16 +305,19 @@ impl Node {
                 Ok(())
             }
             Node::Filter(source, _) | Node::Distinct(source) | Node::Offset(_, source) => {
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
             }
             Node::Limit(_, source) => {
-                if source.prefix_requires_row_scan() {
+                let join_may_spill = source.has_hash_join()
+                    && (max_memory.is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
+                        || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
+                if source.prefix_requires_row_scan() && !join_may_spill {
                     return Err(BatchFallback {
                         node: "Limit",
                         reason: "prefix LIMIT keeps expression evaluation and JSON parsing demand-driven".into(),
                     });
                 }
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
             }
             Node::OrderBy(keys, _, source) => {
                 if keys.iter().any(|path| {
@@ -305,7 +328,7 @@ impl Node {
                         reason: "nested sort keys require row path evaluation".into(),
                     });
                 }
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
             }
             Node::Map(named_list, source) => {
                 let is_simple = crate::execution::pipeline::planner::is_simple_projection(named_list, scoped);
@@ -331,15 +354,19 @@ impl Node {
                         reason: "bare SELECT * avoids a column-to-row round trip".to_string(),
                     });
                 }
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
             }
             Node::GroupBy(keys, _, source) => {
                 if let Some(params) = Self::detect_time_bucket_groupby(keys, source, variables) {
-                    params
-                        .map_source
-                        .batch_support_with(projected_json, scoped, variables, fixed_projections)
+                    params.map_source.batch_support_with(
+                        projected_json,
+                        scoped,
+                        variables,
+                        fixed_projections,
+                        max_memory,
+                    )
                 } else {
-                    source.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                    source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
                 }
             }
             Node::CrossJoin(..) => Err(BatchFallback {
@@ -372,15 +399,21 @@ impl Node {
                         reason: "unsupported join residual predicate".to_string(),
                     });
                 }
-                left.batch_support_with(projected_json, scoped, variables, fixed_projections)?;
-                right.batch_support_with(projected_json, scoped, variables, fixed_projections)
+                left.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)?;
+                right.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
             }
             Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
                 // Each branch of a set operation is an independent query with its own
                 // required JSON / scoped projections.
                 let left_proj = left.required_json_projection(variables);
                 let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
-                left.batch_support_with(left_proj.is_some(), left_scoped.as_ref(), variables, fixed_projections)?;
+                left.batch_support_with(
+                    left_proj.is_some(),
+                    left_scoped.as_ref(),
+                    variables,
+                    fixed_projections,
+                    max_memory,
+                )?;
                 let right_proj = right.required_json_projection(variables);
                 let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
                 right.batch_support_with(
@@ -388,6 +421,7 @@ impl Node {
                     right_scoped.as_ref(),
                     variables,
                     fixed_projections,
+                    max_memory,
                 )
             }
             Node::Alias(alias, _, child) => {
@@ -404,6 +438,7 @@ impl Node {
                     child_scoped.as_ref(),
                     variables,
                     fixed_projections,
+                    max_memory,
                 )
             }
         }

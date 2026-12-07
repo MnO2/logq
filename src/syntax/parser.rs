@@ -177,7 +177,7 @@ fn is_keyword(s: &str) -> bool {
         b'f' => ["false", "from"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
         b'g' => ["group"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
         b'h' => ["having"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'i' => ["in", "inner", "intersect", "is"]
+        b'i' => ["ilike", "in", "inner", "intersect", "is"]
             .iter()
             .any(|kw| kw.eq_ignore_ascii_case(s)),
         b'j' => ["join"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
@@ -738,16 +738,36 @@ fn offset_expression(i: &str) -> IResult<&str, ast::OffsetExpression, nom::error
     )(i)
 }
 
+fn nulls_ordering(i: &str) -> IResult<&str, bool, nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
+    let (i, _) = tag_no_case("nulls")(i)?;
+    let (i, _) = ws1(i)?;
+    alt((
+        map(terminated(tag_no_case("first"), literal_boundary), |_| true),
+        map(terminated(tag_no_case("last"), literal_boundary), |_| false),
+    ))(i)
+}
+
 fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<&str>> {
     map(
-        pair(
+        tuple((
             expression,
             opt(preceded(
                 ws0,
                 terminated(alt((tag_no_case("asc"), tag_no_case("desc"))), literal_boundary),
             )),
-        ),
-        |(expr, ordering)| ast::OrderingTerm::from_expr(expr, ordering.unwrap_or("asc")),
+            opt(nulls_ordering),
+        )),
+        |(expr, direction, nulls_first)| {
+            let desc = direction.is_some_and(|d| d.eq_ignore_ascii_case("desc"));
+            let ordering = match (desc, nulls_first) {
+                (false, None | Some(false)) => ast::Ordering::Asc,
+                (false, Some(true)) => ast::Ordering::AscNullsFirst,
+                (true, None | Some(true)) => ast::Ordering::Desc,
+                (true, Some(false)) => ast::Ordering::DescNullsLast,
+            };
+            ast::OrderingTerm { expr, ordering }
+        },
     )(i)
 }
 
@@ -854,10 +874,31 @@ const PREDICATE_PRECEDENCE: u32 = 5;
 /// OR, so that `NOT a = b` is `NOT (a = b)` and `NOT a AND b` is `(NOT a) AND b`, as in SQL.
 const NOT_PRECEDENCE: u32 = EQUALITY_PRECEDENCE;
 
+/// The precedence of prefix unary `-` and `+`: tighter than `*`, `/` and `%` (precedence 7),
+/// so `-a * b` is `(-a) * b` and `a * -b` is `a * (-b)`.
+const UNARY_PRECEDENCE: u32 = 8;
+
 /// The keyword `NOT` as a prefix operator (not the `NOT` of `NOT LIKE`, `NOT IN`, `NOT BETWEEN`
 /// or `IS NOT`, which follow an operand and are parsed as postfix forms).
 fn prefix_not(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
     map(preceded(ws0, terminated(tag_no_case("not"), literal_boundary)), |_| ())(i)
+}
+
+/// Prefix unary `-` or `+`, deferring `-<digits>` / `-.<digits>` to `parse_expression_atom` so
+/// signed numeric literals (including `-9223372036854775808` = `i64::MIN`) parse directly as values.
+fn prefix_sign(i: &str) -> IResult<&str, ast::UnaryOperator, nom::error::Error<&str>> {
+    let (rest, ()) = ws0(i)?;
+    let bytes = rest.as_bytes();
+    match bytes.first().copied() {
+        Some(b'-') => {
+            if matches!(bytes.get(1), Some(b'0'..=b'9' | b'.')) {
+                return Err(nom::Err::Error(Error::new(i, ErrorKind::Tag)));
+            }
+            Ok((&rest[1..], ast::UnaryOperator::Negate))
+        }
+        Some(b'+') => Ok((&rest[1..], ast::UnaryOperator::Plus)),
+        _ => Err(nom::Err::Error(Error::new(i, ErrorKind::Tag))),
+    }
 }
 
 fn parse_expression_op(i: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
@@ -931,15 +972,25 @@ fn parse_postfix_like<'a>(
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
     let i = ws0(input)?.0;
-    // Check for NOT LIKE first (before LIKE)
+    // Check for NOT LIKE / NOT ILIKE first (before LIKE / ILIKE)
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = ws1(i) {
+            if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("ilike")(i) {
+                let (i, _) = ws1(i)?;
+                let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
+                return Ok((i, ast::Expression::NotILike(Box::new(expr), Box::new(pattern))));
+            }
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
                 let (i, _) = ws1(i)?;
                 let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((i, ast::Expression::NotLike(Box::new(expr), Box::new(pattern))));
             }
         }
+    }
+    if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("ilike")(i) {
+        let (i, _) = ws1(i)?;
+        let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
+        return Ok((i, ast::Expression::ILike(Box::new(expr), Box::new(pattern))));
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
         let (i, _) = ws1(i)?;
@@ -1074,6 +1125,10 @@ fn parse_expression_at_precedence<'a>(
             rest,
             ast::Expression::UnaryOperator(ast::UnaryOperator::Not, Box::new(operand)),
         )
+    } else if let Ok((rest, op)) = prefix_sign(i0) {
+        let (rest, operand) =
+            parse_expression_at_precedence(rest, UNARY_PRECEDENCE.max(current_precedence), precedence_table)?;
+        (rest, ast::Expression::UnaryOperator(op, Box::new(operand)))
     } else {
         parse_expression_atom(i0)?
     };

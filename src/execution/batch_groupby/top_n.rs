@@ -10,8 +10,9 @@ use super::{compare_group_sort_col, materialize_group_record, records_to_batch};
 use crate::common::types::Value;
 use crate::execution::batch::{ColumnBatch, TypedColumn};
 use crate::execution::memory::{MemoryReservation, estimate_batch};
-use crate::execution::prefix_sort::{BoundedTopN, compare_values};
+use crate::execution::prefix_sort::BoundedTopN;
 use crate::execution::stream::Record;
+use crate::execution::types::Ordering;
 use crate::execution::types::{AccumulatorState, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
@@ -81,7 +82,9 @@ impl PartialAggregateState {
                         accumulator.validate_finalize()?;
                     }
                     let admitted = top_n.try_push_lazy_with(
-                        |sort_idx, other| compare_int64_sort_col(sort_cols[sort_idx], val, accumulators, other),
+                        |sort_idx, other, ord| {
+                            compare_int64_sort_col(sort_cols[sort_idx], val, accumulators, other, ord)
+                        },
                         || materialize_single_key_record(&self.names, Value::Int(val), accumulators),
                     )?;
                     if track_memory && admitted {
@@ -101,7 +104,9 @@ impl PartialAggregateState {
                         accumulator.validate_finalize()?;
                     }
                     let admitted = top_n.try_push_lazy_with(
-                        |sort_idx, other| compare_utf8_sort_col(sort_cols[sort_idx], text, accumulators, other),
+                        |sort_idx, other, ord| {
+                            compare_utf8_sort_col(sort_cols[sort_idx], text, accumulators, other, ord)
+                        },
                         || materialize_single_key_record(&self.names, Value::String(text.into()), accumulators),
                     )?;
                     if track_memory && admitted {
@@ -122,7 +127,7 @@ impl PartialAggregateState {
                     }
                     let exact_ref = exact_values.as_deref();
                     let admitted = top_n.try_push_lazy_with(
-                        |sort_idx, other| {
+                        |sort_idx, other, ord| {
                             compare_group_sort_col(
                                 sort_cols[sort_idx],
                                 key_columns,
@@ -130,6 +135,7 @@ impl PartialAggregateState {
                                 exact_ref,
                                 accumulators,
                                 other,
+                                ord,
                             )
                         },
                         || materialize_group_record(&self.names, key_columns, key, exact_ref, accumulators),
@@ -242,7 +248,9 @@ impl PartialAggregateState {
                         accumulator.validate_finalize()?;
                     }
                     let admitted = top_n.try_push_lazy_with(
-                        |sort_idx, other| compare_int64_sort_col(sort_cols[sort_idx], val, accumulators, other),
+                        |sort_idx, other, ord| {
+                            compare_int64_sort_col(sort_cols[sort_idx], val, accumulators, other, ord)
+                        },
                         || materialize_single_key_record(&self.names, Value::Int(val), accumulators),
                     )?;
                     if track_memory && admitted {
@@ -271,7 +279,9 @@ impl PartialAggregateState {
                         accumulator.validate_finalize()?;
                     }
                     let admitted = top_n.try_push_lazy_with(
-                        |sort_idx, other| compare_utf8_sort_col(sort_cols[sort_idx], text, accumulators, other),
+                        |sort_idx, other, ord| {
+                            compare_utf8_sort_col(sort_cols[sort_idx], text, accumulators, other, ord)
+                        },
                         || materialize_single_key_record(&self.names, Value::String(text.into()), accumulators),
                     )?;
                     if track_memory && admitted {
@@ -301,7 +311,7 @@ impl PartialAggregateState {
                     }
                     let exact_ref = exact_values.as_deref();
                     let admitted = top_n.try_push_lazy_with(
-                        |sort_idx, other| {
+                        |sort_idx, other, ord| {
                             compare_group_sort_col(
                                 sort_cols[sort_idx],
                                 key_columns,
@@ -309,6 +319,7 @@ impl PartialAggregateState {
                                 exact_ref,
                                 accumulators,
                                 other,
+                                ord,
                             )
                         },
                         || materialize_group_record(&self.names, key_columns, key, exact_ref, accumulators),
@@ -476,14 +487,16 @@ fn compare_int64_sort_col(
     key_val: i64,
     accumulators: &[AccumulatorState],
     other: &Value,
+    ordering: Ordering,
 ) -> StreamResult<std::cmp::Ordering> {
+    use crate::execution::prefix_sort::compare_values_ordered;
     let Some(col) = col_idx else {
-        return Ok(compare_values(&Value::Missing, other));
+        return Ok(compare_values_ordered(&Value::Missing, other, ordering));
     };
     if col == 0 {
-        Ok(compare_values(&Value::Int(key_val), other))
+        Ok(compare_values_ordered(&Value::Int(key_val), other, ordering))
     } else {
-        Ok(accumulators[col - 1].compare_finalized(other)?)
+        Ok(accumulators[col - 1].compare_finalized(other, ordering)?)
     }
 }
 
@@ -493,18 +506,16 @@ fn compare_utf8_sort_col(
     key_text: &str,
     accumulators: &[AccumulatorState],
     other: &Value,
+    ordering: Ordering,
 ) -> StreamResult<std::cmp::Ordering> {
+    use crate::execution::prefix_sort::{compare_value_with_str_ordered, compare_values_ordered};
     let Some(col) = col_idx else {
-        return Ok(compare_values(&Value::Missing, other));
+        return Ok(compare_values_ordered(&Value::Missing, other, ordering));
     };
     if col == 0 {
-        Ok(match other {
-            Value::String(os) => key_text.cmp(os.as_str()),
-            Value::Null | Value::Missing => std::cmp::Ordering::Less,
-            _ => compare_values(&Value::String(compact_str::CompactString::const_new("")), other),
-        })
+        Ok(compare_value_with_str_ordered(other, key_text, ordering).reverse())
     } else {
-        Ok(accumulators[col - 1].compare_finalized(other)?)
+        Ok(accumulators[col - 1].compare_finalized(other, ordering)?)
     }
 }
 

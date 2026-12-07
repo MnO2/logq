@@ -64,7 +64,7 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
             }
         }
 
-        Formula::Like(_, _) | Formula::NotLike(_, _) => 50,
+        Formula::Like(_, _) | Formula::NotLike(_, _) | Formula::ILike(_, _) | Formula::NotILike(_, _) => 50,
 
         Formula::In(_, _) | Formula::NotIn(_, _) => 40,
         Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => 80,
@@ -74,6 +74,7 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
         Formula::InfixOperator(_, left, right) => predicate_cost(left).max(predicate_cost(right)),
 
         Formula::ExpressionPredicate(_) => 60,
+        Formula::Between { .. } => 60,
     }
 }
 
@@ -158,7 +159,11 @@ fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) 
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             collect_expr(e, out);
         }
-        Formula::Predicate(_, l, r) | Formula::Like(l, r) | Formula::NotLike(l, r) => {
+        Formula::Predicate(_, l, r)
+        | Formula::Like(l, r)
+        | Formula::NotLike(l, r)
+        | Formula::ILike(l, r)
+        | Formula::NotILike(l, r) => {
             collect_expr(l, out);
             collect_expr(r, out);
         }
@@ -176,6 +181,11 @@ fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) 
         Formula::ExpressionPredicate(e) => collect_expr(e, out),
         Formula::InSubquery(e, _) | Formula::NotInSubquery(e, _) => collect_expr(e, out),
         Formula::Exists(_) => {}
+        Formula::Between { expr, lower, upper, .. } => {
+            collect_expr(expr, out);
+            collect_expr(lower, out);
+            collect_expr(upper, out);
+        }
     }
 }
 

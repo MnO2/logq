@@ -195,7 +195,7 @@ impl MorselTopNStream {
                     [PathSegment::AttrName(name)] => schema.names.iter().rposition(|column| column == name),
                     _ => None,
                 },
-                descending: orderings.get(index) == Some(&Ordering::Desc),
+                ordering: orderings.get(index).copied().unwrap_or(Ordering::Asc),
             })
             .collect();
         let (workers, _, _) = source.plan_morsels(threads, MorselSplit::WorkerRanges);
