@@ -608,13 +608,14 @@ def exactOp : ArithOp → Int → Int → Int
   | .sub, x, y => x - y
   | .mul, x, y => x * y
   | .div, x, y => x.tdiv y
+  | .mod, x, y => x.tmod y
 
 theorem intOp_eq (op : ArithOp) (x y : Int) :
     intOp op x y = if inI64 (exactOp op x y) then some (exactOp op x y) else none := by
   cases op <;> rfl
 
-/-- Whether a row is NULL because an integer is divided by zero. -/
-def byZero (op : ArithOp) (y : Int) : Bool := op == .div && y == 0
+/-- Whether a row is NULL because an integer is divided or modulo'd by zero. -/
+def byZero (op : ArithOp) (y : Int) : Bool := (op == .div || op == .mod) && y == 0
 
 /-- What the first pass stores for a row: the wrapped exact result (`overflowing_add`, …), and
 0 where an integer is divided by zero. `wrap` is two's-complement reduction to 64 bits; all

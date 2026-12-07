@@ -342,27 +342,60 @@ def intToF64 (i : Int) : UInt64 :=
     let (q'', k') := if q' = 2 ^ 53 then (2 ^ 52, k + 1) else (q', k)
     UInt64.ofNat (s * 2 ^ 63 + (k' + 1023) * 2 ^ 52 + (q'' - 2 ^ 52))
 
-/-- `ArithOp`: the four arithmetic functions `Plus`, `Minus`, `Times`, `Divide`. -/
+/-- `ArithOp`: the five arithmetic functions `Plus`, `Minus`, `Times`, `Divide`, `Modulo`. -/
 inductive ArithOp where
-  | add | sub | mul | div
+  | add | sub | mul | div | mod
   deriving Repr, DecidableEq, Inhabited
 
-/-- Checked i64 arithmetic (`checked_add`, …); `None` is `NumericOverflow`. Integer division
-by zero is NULL (handled by the caller); `checked_div` truncates toward zero and overflows
-only for `i64::MIN / -1`. -/
+/-- Checked i64 arithmetic (`checked_add`, …); `None` is `NumericOverflow`. Integer division and
+modulo by zero are NULL (handled by the caller); `checked_div` truncates toward zero and overflows
+only for `i64::MIN / -1`, while `tmod` (`checked_rem.unwrap_or(0)`) never overflows
+(`i64::MIN % -1 = 0`). -/
 def intOp : ArithOp → Int → Int → Option Int
   | .add, a, b => let r := a + b; if inI64 r then some r else none
   | .sub, a, b => let r := a - b; if inI64 r then some r else none
   | .mul, a, b => let r := a * b; if inI64 r then some r else none
   | .div, a, b => let r := a.tdiv b; if inI64 r then some r else none
+  | .mod, a, b => let r := a.tmod b; if inI64 r then some r else none
 
-/-- IEEE binary64 arithmetic, via Lean's native `Float` (the same correctly rounded
-operations as Rust's `f64`). -/
+/-- Canonical quiet NaN bit pattern (`0x7FF8000000000000`). -/
+def f64CanonicalNaN : UInt64 := 0x7FF8000000000000
+
+/-- Re-encode a finite binary64 sign and exact magnitude `r` (in units of `2^-1074`, where `r` is
+exact in binary64, as for IEEE-754 `fmod`) into IEEE-754 binary64 bits. -/
+def f64FromMag (neg : Bool) (r : Nat) : UInt64 :=
+  let s : Nat := if neg then 1 else 0
+  if r = 0 then
+    UInt64.ofNat (s * 2 ^ 63)
+  else if r < 2 ^ 52 then
+    UInt64.ofNat (s * 2 ^ 63 + r)
+  else
+    let k := Nat.log2 r
+    let exp := k - 51
+    let frac := (r / 2 ^ (k - 52)) - 2 ^ 52
+    UInt64.ofNat (s * 2 ^ 63 + exp * 2 ^ 52 + frac)
+
+/-- Pure-Lean IEEE-754 binary64 remainder (`fmod`, Rust's `f64::rem`):
+* `NaN % y = x % NaN = ±∞ % y = x % ±0.0 = NaN`;
+* finite `x % ±∞ = x` (preserving `-0.0`);
+* for finite `x, y` with `y ≠ 0`, `fmod(x, y)` is mathematically exact in binary64 with magnitude
+  `f64Mag x % f64Mag y` (in units of `2^-1074`) and sign `f64Sign x`. -/
+def f64Rem (a b : UInt64) : UInt64 :=
+  if f64IsNaN a || f64IsNaN b || f64IsInf a then f64CanonicalNaN
+  else if f64IsInf b then a
+  else
+    let mb := f64Mag b
+    if mb = 0 then f64CanonicalNaN
+    else f64FromMag (f64Sign a) (f64Mag a % mb)
+
+/-- IEEE binary64 arithmetic: `+ - * /` via Lean's native `Float` (the same correctly rounded
+operations as Rust's `f64`), and `%` via exact pure-Lean IEEE-754 `fmod` (`f64Rem`). -/
 def floatOp : ArithOp → UInt64 → UInt64 → UInt64
   | .add, a, b => (Float.ofBits a + Float.ofBits b).toBits
   | .sub, a, b => (Float.ofBits a - Float.ofBits b).toBits
   | .mul, a, b => (Float.ofBits a * Float.ofBits b).toBits
   | .div, a, b => (Float.ofBits a / Float.ofBits b).toBits
+  | .mod, a, b => f64Rem a b
 
 /-- `FunctionDef::call` with `NullHandling::Propagate` around the arithmetic functions: any
 MISSING argument gives MISSING, otherwise any NULL gives NULL. Mixed Int64/Float64 arithmetic
@@ -372,7 +405,7 @@ def arith (op : ArithOp) (a b : Value) : Except EvalError Value :=
   else if a == .null || b == .null then .ok .null
   else match a, b with
     | .int x, .int y =>
-      if op == .div && y == 0 then .ok .null
+      if (op == .div || op == .mod) && y == 0 then .ok .null
       else match intOp op x y with
         | some r => .ok (.int r)
         | none => .error .numericOverflow
@@ -1141,5 +1174,45 @@ theorem arith_div_zero (x : Int) : arith .div (.int x) (.int 0) = .ok .null := b
 /-- `i64::MIN / -1` is the only overflowing integer division. -/
 theorem arith_div_overflow : arith .div (.int I64Min) (.int (-1)) = .error .numericOverflow := by
   rfl
+
+/-- Integer modulo by zero is NULL, not an error. -/
+theorem arith_mod_zero (x : Int) : arith .mod (.int x) (.int 0) = .ok .null := by
+  simp [arith]
+
+/-- `i64::MIN % -1` is mathematically `0` (whereas hardware signed remainder traps and
+`i64::checked_rem` returns `None`). -/
+theorem arith_mod_min_neg1 : arith .mod (.int I64Min) (.int (-1)) = .ok (.int 0) := by
+  rfl
+
+/-- Truncated integer remainder never leaves the `i64` range when the dividend is in `i64`. -/
+theorem inI64_tmod {x : Int} (hx : inI64 x = true) (y : Int) : inI64 (x.tmod y) = true := by
+  unfold inI64 at hx ⊢
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hx ⊢
+  cases x with
+  | ofNat m =>
+    have hmod : Int.tmod (Int.ofNat m) y = ((m % y.natAbs : Nat) : Int) := by
+      cases y <;> rfl
+    rw [hmod]
+    have hle : ((m % y.natAbs : Nat) : Int) ≤ (m : Int) := Int.ofNat_le.mpr (Nat.mod_le m y.natAbs)
+    have h0 : I64Min ≤ 0 := by decide
+    have hx' : (m : Int) ≤ I64Max := hx.2
+    omega
+  | negSucc m =>
+    have hmod : Int.tmod (Int.negSucc m) y = -(((m + 1) % y.natAbs : Nat) : Int) := by
+      cases y <;> rfl
+    rw [hmod]
+    have hle : (((m + 1) % y.natAbs : Nat) : Int) ≤ ((m + 1 : Nat) : Int) :=
+      Int.ofNat_le.mpr (Nat.mod_le (m + 1) y.natAbs)
+    have h0 : (0 : Int) ≤ I64Max := by decide
+    have hx' : I64Min ≤ -((m + 1 : Nat) : Int) := hx.1
+    omega
+
+/-- **Integer modulo never overflows**: for any `i64` dividend `x` and non-zero divisor `y`,
+`arith .mod (.int x) (.int y)` always succeeds with `.ok (.int (x.tmod y))` (justifying the
+batch `Int64` modulo kernel skipping the overflow pass). -/
+theorem arith_mod_no_overflow {x : Int} (hx : inI64 x = true) (y : Int) (hy : y ≠ 0) :
+    arith .mod (.int x) (.int y) = .ok (.int (x.tmod y)) := by
+  have hy0 : (y == 0) = false := beq_false_of_ne hy
+  simp [arith, intOp, hy0, inI64_tmod hx y]
 
 end Logq

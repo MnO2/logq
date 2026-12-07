@@ -2216,6 +2216,51 @@ theorem externalSort_passes
   obtain ⟨c, _, rfl⟩ := List.mem_map.mp hr
   exact stableSort_sorted hc c
 
+/-- The output of `topN` is sorted under `cmp`. -/
+theorem topN_sorted {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat) (xs : List α) :
+    (topN cmp k xs).Pairwise (fun a b => cmp a b ≠ .gt) := by
+  rw [topN_eq_take hc]
+  exact (stableSort_sorted hc xs).sublist (List.take_sublist k _)
+
+/-- **Mid-stream `ColumnTopN` spill to external runs is exact.** When `BatchOrderByOperator`
+exceeds its memory budget mid-stream under `LIMIT k` (`ColumnTopN::into_sorted_run` ->
+`SpilledRuns`), flushing the bounded top-`k` heap's prefix `topN cmp k xs` as run 0, sorting
+every subsequent chunk `suffixChunks` into a sorted run, k-way merging all runs with the
+lowest-run-index tie-break, and taking the first `k` rows produces the exact same top `k` rows
+(including tie order) as sorting the entire input `xs ++ suffixChunks.flatten` in memory. -/
+theorem topNSpillToRuns_eq_take {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat)
+    (xs : List α) (suffixChunks : List (List α)) :
+    (kWayMerge cmp (topN cmp k xs :: suffixChunks.map (stableSort cmp))).take k =
+      (stableSort cmp (xs ++ suffixChunks.flatten)).take k := by
+  have hsorted_top : (topN cmp k xs).Pairwise (fun a b => cmp a b ≠ .gt) := topN_sorted hc k xs
+  have htop_fixed : stableSort cmp (topN cmp k xs) = topN cmp k xs := by
+    rw [stableSort, List.mergeSort_of_pairwise (hsorted_top.imp bne_gt_iff.mpr)]
+  have hruns : topN cmp k xs :: suffixChunks.map (stableSort cmp) =
+      (topN cmp k xs :: suffixChunks).map (stableSort cmp) := by
+    simp [htop_fixed]
+  rw [hruns, kWayMerge_eq_stableSort hc, List.flatten_cons, ← topN_eq_take hc,
+    ← topN_merge hc k (topN cmp k xs) suffixChunks.flatten, topN_idem hc k xs,
+    topN_merge hc k xs suffixChunks.flatten, topN_eq_take hc]
+
+/-- **Multi-pass k-way merge after mid-stream `ColumnTopN` spill is exact.** Whatever
+intermediate merge passes (`MergePasses`) reduce `topN cmp k xs :: suffixChunks.map (stableSort cmp)`
+into `final`, taking the first `k` rows of `kWayMerge cmp final` yields the exact top `k` of
+`xs ++ suffixChunks.flatten`. -/
+theorem topNSpillToRuns_passes {cmp : α → α → Ordering} (hc : Lawful cmp) (k : Nat)
+    (xs : List α) (suffixChunks : List (List α)) {final : List (List α)}
+    (hp : MergePasses cmp (topN cmp k xs :: suffixChunks.map (stableSort cmp)) final) :
+    (kWayMerge cmp final).take k =
+      (stableSort cmp (xs ++ suffixChunks.flatten)).take k := by
+  have hs : ∀ r ∈ topN cmp k xs :: suffixChunks.map (stableSort cmp),
+      r.Pairwise (fun a b => cmp a b ≠ .gt) := by
+    intro r hr
+    rcases List.mem_cons.mp hr with rfl | hr
+    · exact topN_sorted hc k xs
+    · obtain ⟨c, _, rfl⟩ := List.mem_map.mp hr
+      exact stableSort_sorted hc c
+  rw [kWayMerge_passes hc hp hs, ← kWayMerge_eq_stableSort_of_sorted hc hs]
+  exact topNSpillToRuns_eq_take hc k xs suffixChunks
+
 /-- The entries of the merge heap: the head of every non-empty run, tagged with its run
 index. -/
 def runHeads : List (List α) → List (α × Nat)

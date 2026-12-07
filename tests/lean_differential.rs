@@ -564,7 +564,7 @@ impl Gen<'_> {
             }),
             2 => E::Lit(V::Int(self.rng.pick(&BIG_INTS))),
             _ => E::Arith(
-                self.rng.pick(&["+", "-", "*", "/"]),
+                self.rng.pick(&["+", "-", "*", "/", "%"]),
                 Box::new(self.numeric(depth - 1)),
                 Box::new(self.numeric(depth - 1)),
             ),
@@ -1845,7 +1845,7 @@ impl Gen<'_> {
         }
         match self.rng.below(5) {
             0 => {
-                let op = self.rng.pick(&["+", "-", "*"]);
+                let op = self.rng.pick(&["+", "-", "*", "%"]);
                 E::Arith(
                     op,
                     Box::new(self.scoped_expr(cols, depth - 1)),
@@ -2116,6 +2116,156 @@ impl Gen<'_> {
             );
             let model = format!("(join {model_kind} a b (keys {keys_model}) {res_model} {body_model})");
             Query { sql, model, compare }
+        }
+    }
+
+    /// Generate a `RIGHT JOIN` query referencing bare shared columns (`k`, `x`, `y`, `s`, `b`)
+    /// alongside qualified `a.*`/`b.*` columns, differentially verifying `Join.scopedRightJoin_bare_eq`,
+    /// `Join.scopedRightJoin_qualified_eq`, and `Join.gatherBarePreferLeft_eq_merge` across row,
+    /// batch, parallel, left-build, and Grace hash join pipelines.
+    fn right_join_bare_query(&mut self) -> Query {
+        // Avoid bare `b` here because the right table itself is named `b` (bare `b` resolves to
+        // table `b`'s scope object rather than its boolean column `b.b`).
+        const BARE_AND_QUAL: [&str; 10] = ["k", "x", "y", "s", "a.k", "b.k", "a.x", "b.x", "a.s", "b.s"];
+        let equi_keys: Vec<(&'static str, &'static str)> = if self.rng.chance(70) {
+            vec![("k", "k")]
+        } else {
+            vec![("k", "k"), ("b", "b")]
+        };
+        let residual: Option<C> = self.rng.chance(40).then(|| {
+            let rel = self.rng.pick(&["=", "!=", "<", "<=", ">", ">="]);
+            C::Cmp(
+                rel,
+                E::Col(self.rng.pick(&LEFT_COLS)),
+                E::Col(self.rng.pick(&RIGHT_COLS)),
+            )
+        });
+        let post_where: Option<C> = match self.rng.below(4) {
+            0 => None,
+            1 => Some(C::IsNull(E::Col(self.rng.pick(&["k", "x", "s"])), self.rng.chance(50))),
+            2 => Some(C::IsMissing(
+                E::Col(self.rng.pick(&["k", "x", "s"])),
+                self.rng.chance(50),
+            )),
+            _ => Some(self.scoped_cond(&BARE_AND_QUAL, 1)),
+        };
+        let is_agg = self.rng.chance(35);
+        let rng = &mut *self.rng;
+        let mut on_parts: Vec<String> = equi_keys.iter().map(|(l, r)| format!("a.{l} = b.{r}")).collect();
+        if let Some(res) = &residual {
+            on_parts.push(format!("({})", res.sql(rng)));
+        }
+        let on_sql = on_parts.join(" and ");
+        let keys_model: String = equi_keys
+            .iter()
+            .map(|(l, r)| format!("({l} {r})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let res_model = match &residual {
+            Some(c) => format!("(res {})", c.model()),
+            None => "(res)".into(),
+        };
+
+        if !is_agg {
+            let distinct = self.rng.chance(25);
+            let proj: Vec<(String, E)> = vec![
+                ("ak".into(), E::Col("a.k")),
+                ("bk".into(), E::Col("b.k")),
+                ("bare_k".into(), E::Col("k")),
+                ("bare_x".into(), E::Col("x")),
+                ("bare_s".into(), self.scoped_expr(&BARE_AND_QUAL, 1)),
+            ];
+            let order: Vec<(String, bool)> = if self.rng.chance(60) {
+                vec![
+                    ("bare_k".into(), self.rng.chance(50)),
+                    ("ak".into(), self.rng.chance(50)),
+                    ("bare_x".into(), self.rng.chance(50)),
+                ]
+            } else {
+                Vec::new()
+            };
+            let limit: Option<usize> = self.rng.chance(40).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+            let offset: Option<usize> = self.rng.chance(25).then(|| self.rng.pick(&[0usize, 1, 2]));
+            let rng = &mut *self.rng;
+            let items: Vec<String> = proj.iter().map(|(n, e)| format!("{} as {n}", e.sql(rng))).collect();
+            let mut sql = format!(
+                "select {}{} from a right join b on {on_sql}",
+                if distinct { "distinct " } else { "" },
+                items.join(", ")
+            );
+            if let Some(w) = &post_where {
+                write!(sql, " where {}", w.sql(rng)).unwrap();
+            }
+            push_order_limit(&mut sql, rng, &order, limit, offset);
+            let proj_model: Vec<String> = proj.iter().map(|(n, e)| format!("({n} {})", e.model())).collect();
+            let body_model = format!(
+                "(scan {} (proj {}) {} {} {} {})",
+                u8::from(distinct),
+                proj_model.join(" "),
+                where_model(&post_where),
+                order_model(&order),
+                limit_model(limit),
+                offset_model(offset)
+            );
+            let model = format!("(join right a b (keys {keys_model}) {res_model} {body_model})");
+            Query {
+                sql,
+                model,
+                compare: Compare::Exact,
+            }
+        } else {
+            let group_keys: Vec<&'static str> = if self.rng.chance(50) { vec!["k"] } else { vec!["k", "s"] };
+            let aggs: Vec<(String, Agg)> = vec![
+                (
+                    "a0".into(),
+                    Agg {
+                        func: "countstar",
+                        arg: None,
+                    },
+                ),
+                (
+                    "a1".into(),
+                    Agg {
+                        func: self.rng.pick(&["count", "min", "max", "countdistinct"]),
+                        arg: Some(E::Col(self.rng.pick(&["x", "s", "a.x", "b.x"]))),
+                    },
+                ),
+            ];
+            let order: Vec<(String, bool)> = group_keys
+                .iter()
+                .map(|c| ((*c).to_string(), self.rng.chance(50)))
+                .collect();
+            let rng = &mut *self.rng;
+            let mut items: Vec<String> = group_keys.iter().map(|k| (*k).to_string()).collect();
+            for (name, agg) in &aggs {
+                items.push(format!("{} as {name}", agg_sql(agg, rng)));
+            }
+            let mut sql = format!("select {} from a right join b on {on_sql}", items.join(", "));
+            if let Some(w) = &post_where {
+                write!(sql, " where {}", w.sql(rng)).unwrap();
+            }
+            write!(sql, " group by {}", group_keys.join(", ")).unwrap();
+            push_order_limit(&mut sql, rng, &order, None, None);
+            let aggs_model: Vec<String> = aggs
+                .iter()
+                .map(|(name, agg)| match &agg.arg {
+                    None => format!("({name} countstar)"),
+                    Some(e) => format!("({name} {} {})", agg.func, e.model()),
+                })
+                .collect();
+            let body_model = format!(
+                "(agg (keys {}) (aggs {}) {} {} (limit) (offset))",
+                group_keys.join(" "),
+                aggs_model.join(" "),
+                where_model(&post_where),
+                order_model(&order),
+            );
+            let model = format!("(join right a b (keys {keys_model}) {res_model} {body_model})");
+            Query {
+                sql,
+                model,
+                compare: Compare::Exact,
+            }
         }
     }
 
@@ -2929,10 +3079,12 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
 
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
-        let mut qs = Vec::with_capacity(22);
+        let mut qs = Vec::with_capacity(24);
         for kind in ["inner", "inner", "left", "left", "right", "right"] {
             qs.push(generator.join_query(kind));
         }
+        qs.push(generator.right_join_bare_query());
+        qs.push(generator.right_join_bare_query());
         for (k1, k2) in [
             ("inner", "inner"),
             ("inner", "left"),
@@ -3127,7 +3279,7 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
     eprintln!(
         "lean multi-table differential: {scenarios} table triples, {} join/join3/setop/CTE/subquery queries, \
          {join_spill_runs} forced-jspill runs (Grace Hash Join + SetOp spill), {} divergences",
-        scenarios * 22,
+        scenarios * 24,
         failures.len()
     );
     assert!(

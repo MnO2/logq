@@ -1825,6 +1825,228 @@ theorem scopedJoin_qualifiedOnly_never_shadows_bare (leftCols rightCols : List S
     simp [hqual c hmem]
   rw [find?_append_of_none _ _ _ hnone]
 
+/-- Demote a column's scope so it no longer participates in bare-column lookup while preserving
+its qualified table alias (if any). Models swapping `a RIGHT JOIN b` into a `LEFT`-style join
+probed by `b` and built on `a`, where bare columns of `b` must continue shadowing bare columns
+of `a`. -/
+def ColumnScope.demoteBare : ColumnScope → ColumnScope
+  | .both a _ => .qualifiedOnly a
+  | .qualifiedOnly a => .qualifiedOnly a
+  | .bareOnly => .qualifiedOnly ""
+
+theorem ColumnScope.demoteBare_allowsBare (s : ColumnScope) :
+    s.demoteBare.allowsBare = false := by
+  cases s <;> rfl
+
+theorem ColumnScope.demoteBare_matchesAlias (s : ColumnScope) {alias : String}
+    (hne : alias ≠ "") : s.demoteBare.matchesAlias alias = s.matchesAlias alias := by
+  cases s with
+  | both a _ => rfl
+  | qualifiedOnly a => rfl
+  | bareOnly =>
+    simp only [demoteBare, matchesAlias, beq_eq_false_iff_ne]
+    exact hne.symm
+
+/-- Demote every build-side column whose name is already exposed bare on the probe side. -/
+def demoteBareIfShadowed (probeCols buildCols : List ScopedCol) : List ScopedCol :=
+  buildCols.map fun c =>
+    if probeCols.any (fun p => p.scope.allowsBare && p.name == c.name) then
+      { c with scope := c.scope.demoteBare }
+    else
+      c
+
+/-- Scoped column layout of swapped `a RIGHT JOIN b` (`b` probe ++ demoted `a` build). -/
+def swappedRightJoinCols (aCols bCols : List ScopedCol) : List ScopedCol :=
+  bCols ++ demoteBareIfShadowed bCols aCols
+
+private theorem find?_demote_of_not_shadowed (probeCols : List ScopedCol) (col : String)
+    (hnot : probeCols.any (fun p => p.scope.allowsBare && p.name == col) = false)
+    (xs : List ScopedCol) :
+    (xs.map fun c =>
+      if probeCols.any (fun p => p.scope.allowsBare && p.name == c.name) then
+        { c with scope := c.scope.demoteBare }
+      else
+        c).find? (fun c => c.scope.allowsBare && c.name == col) =
+    xs.find? (fun c => c.scope.allowsBare && c.name == col) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.map_cons, List.find?_cons]
+    by_cases hname : x.name = col
+    · subst hname
+      simp only [hnot, Bool.false_eq_true, ↓reduceIte]
+      cases x.scope.allowsBare with
+      | true => simp
+      | false => simp only [Bool.false_and]; exact ih
+    · have hbeq : (x.name == col) = false := beq_false_of_ne hname
+      cases hsh : probeCols.any (fun p => p.scope.allowsBare && p.name == x.name) with
+      | true =>
+        simp only [↓reduceIte, hbeq, Bool.and_false]
+        exact ih
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, hbeq, Bool.and_false]
+        exact ih
+
+/-- **Swapped `RIGHT JOIN` preserves exact bare-column shadowing.** Executing `a RIGHT JOIN b` by
+probing `b` and appending demoted `a` columns resolves every bare column `col` to the exact same
+value as unswapped `a ++ b` (where right-side `b` shadows left-side `a`). -/
+theorem scopedRightJoin_bare_eq (aCols bCols : List ScopedCol) (col : String) :
+    resolveBare (swappedRightJoinCols aCols bCols) col = resolveBare (aCols ++ bCols) col := by
+  unfold resolveBare swappedRightJoinCols
+  rw [List.reverse_append, List.reverse_append]
+  cases hb : bCols.any (fun p => p.scope.allowsBare && p.name == col) with
+  | true =>
+    have hnone_a : (demoteBareIfShadowed bCols aCols).reverse.find?
+        (fun c => c.scope.allowsBare && c.name == col) = none := by
+      apply find?_eq_none_of_forall
+      intro c hc
+      have hmem := List.mem_reverse.mp hc
+      unfold demoteBareIfShadowed at hmem
+      obtain ⟨orig, _, rfl⟩ := List.mem_map.mp hmem
+      by_cases hname : orig.name = col
+      · subst hname
+        simp [hb, ColumnScope.demoteBare_allowsBare]
+      · have hbeq : (orig.name == col) = false := beq_false_of_ne hname
+        split <;> simp [hbeq]
+    rw [find?_append_of_none _ _ _ hnone_a]
+    cases hf : bCols.reverse.find? (fun c => c.scope.allowsBare && c.name == col) with
+    | some c =>
+      rw [find?_append_of_some _ _ _ hf]
+    | none =>
+      exfalso
+      obtain ⟨p, hp, hpred⟩ := List.any_eq_true.mp hb
+      have hff := List.find?_eq_none.mp hf p (List.mem_reverse.mpr hp)
+      exact hff hpred
+  | false =>
+    have hnone_b : bCols.reverse.find? (fun c => c.scope.allowsBare && c.name == col) = none := by
+      apply find?_eq_none_of_forall
+      intro c hc
+      have hmem := List.mem_reverse.mp hc
+      have hf := List.any_eq_false.mp hb c hmem
+      cases h : (c.scope.allowsBare && c.name == col) <;> simp_all
+    rw [find?_append_of_none _ _ _ hnone_b]
+    unfold demoteBareIfShadowed
+    have hrev : (List.map (fun c =>
+        if (bCols.any fun p => p.scope.allowsBare && p.name == c.name) = true then
+          { c with scope := c.scope.demoteBare }
+        else c) aCols).reverse =
+      aCols.reverse.map (fun c =>
+        if (bCols.any fun p => p.scope.allowsBare && p.name == c.name) = true then
+          { c with scope := c.scope.demoteBare }
+        else c) := List.map_reverse.symm
+    have hfind : ((List.map (fun c =>
+        if (bCols.any fun p => p.scope.allowsBare && p.name == c.name) = true then
+          { c with scope := c.scope.demoteBare }
+        else c) aCols).reverse).find? (fun c => c.scope.allowsBare && c.name == col) =
+      aCols.reverse.find? (fun c => c.scope.allowsBare && c.name == col) := by
+      rw [hrev]
+      exact find?_demote_of_not_shadowed bCols col hb aCols.reverse
+    cases ha : aCols.reverse.find? (fun c => c.scope.allowsBare && c.name == col) with
+    | some c =>
+      rw [ha] at hfind
+      rw [find?_append_of_some _ _ _ hfind]
+    | none =>
+      rw [ha] at hfind
+      rw [find?_append_of_none _ _ _ hfind, hnone_b]
+
+private theorem find?_map_val_congr (f : ScopedCol → ScopedCol) (p : ScopedCol → Bool)
+    (hpred : ∀ c, p (f c) = p c) (hval : ∀ c, (f c).val = c.val) (xs : List ScopedCol) :
+    ((xs.map f).find? p).map ScopedCol.val = (xs.find? p).map ScopedCol.val := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.map_cons, List.find?_cons, hpred x]
+    cases p x with
+    | true => simp [hval x]
+    | false => exact ih
+
+/-- **Swapped `RIGHT JOIN` preserves exact qualified alias resolution.** For any non-empty alias
+owned by at most one side (`a` or `b`), `alias.col` resolves identically on swapped
+`swappedRightJoinCols aCols bCols` and unswapped `aCols ++ bCols`. -/
+theorem scopedRightJoin_qualified_eq (aCols bCols : List ScopedCol) (alias col : String)
+    (hne : alias ≠ "")
+    (hdisj : (∀ c ∈ aCols, c.scope.matchesAlias alias = false) ∨
+             (∀ c ∈ bCols, c.scope.matchesAlias alias = false)) :
+    resolveQualified (swappedRightJoinCols aCols bCols) alias col =
+      resolveQualified (aCols ++ bCols) alias col := by
+  let f : ScopedCol → ScopedCol := fun c =>
+    if bCols.any (fun p => p.scope.allowsBare && p.name == c.name) then
+      { c with scope := c.scope.demoteBare }
+    else
+      c
+  let p : ScopedCol → Bool := fun c => c.scope.matchesAlias alias && c.name == col
+  have hf_pred : ∀ c, p (f c) = p c := by
+    intro c
+    simp only [f, p]
+    split
+    · simp [ColumnScope.demoteBare_matchesAlias c.scope hne]
+    · rfl
+  have hf_val : ∀ c, (f c).val = c.val := by
+    intro c
+    simp only [f]
+    split <;> rfl
+  unfold resolveQualified swappedRightJoinCols demoteBareIfShadowed
+  rw [List.reverse_append, List.reverse_append]
+  have hrev : (aCols.map f).reverse = aCols.reverse.map f := List.map_reverse.symm
+  change (match ((aCols.map f).reverse ++ bCols.reverse).find? p with | some c => c.val | none => .missing) =
+    (match (bCols.reverse ++ aCols.reverse).find? p with | some c => c.val | none => .missing)
+  rw [hrev]
+  rcases hdisj with ha_none | hb_none
+  · have hnone_a : aCols.reverse.find? p = none := by
+      apply find?_eq_none_of_forall
+      intro c hc
+      simp [p, ha_none c (List.mem_reverse.mp hc)]
+    have hnone_fa : (aCols.reverse.map f).find? p = none := by
+      apply find?_eq_none_of_forall
+      intro c hc
+      obtain ⟨orig, horig, rfl⟩ := List.mem_map.mp hc
+      rw [hf_pred orig]
+      simp [p, ha_none orig (List.mem_reverse.mp horig)]
+    rw [find?_append_of_none p _ _ hnone_fa]
+    cases hbf : bCols.reverse.find? p with
+    | some c => rw [find?_append_of_some p _ _ hbf]
+    | none => rw [find?_append_of_none p _ _ hbf, hnone_a]
+  · have hnone_b : bCols.reverse.find? p = none := by
+      apply find?_eq_none_of_forall
+      intro c hc
+      simp [p, hb_none c (List.mem_reverse.mp hc)]
+    rw [find?_append_of_none p _ _ hnone_b]
+    have hmap := find?_map_val_congr f p hf_pred hf_val aCols.reverse
+    cases hfa : (aCols.reverse.map f).find? p with
+    | some c =>
+      rw [find?_append_of_some p _ _ hfa]
+      rw [hfa] at hmap
+      cases ha : aCols.reverse.find? p with
+      | none => rw [ha] at hmap; cases hmap
+      | some c' => rw [ha] at hmap; simpa using hmap
+    | none =>
+      rw [find?_append_of_none p _ _ hfa, hnone_b]
+      rw [hfa] at hmap
+      cases ha : aCols.reverse.find? p with
+      | none => rfl
+      | some c' => rw [ha] at hmap; cases hmap
+
+/-- Row-mode bare-column merge (`a.merge(b)`): right-side `b` shadows left-side `a`, falling
+back to `a` only when `b` is `MISSING`. -/
+def mergeBareValue (aVal bVal : Value) : Value :=
+  if bVal == .missing then aVal else bVal
+
+/-- Model of `HashJoinTable::gather_bare_prefer_left` (`src/execution/batch_hash_join/build_column.rs`):
+on swapped `RIGHT JOIN` (`b` probe, `a` build), `b` shadows `a` on both matched and unmatched
+rows, falling back to `a` (or `NULL` when unmatched and present in `a`'s row 0) only when `b` is
+`MISSING`. -/
+def gatherBarePreferLeft (bVal : Value) (matched : Bool) (aVal : Value) (unmatchedNull : Bool) : Value :=
+  if bVal != .missing then bVal
+  else if !matched then (if unmatchedNull then .null else .missing)
+  else aVal
+
+/-- **`gather_bare_prefer_left` matches row-mode `a.merge(b)` on both matched and unmatched
+`RIGHT JOIN` rows.** -/
+theorem gatherBarePreferLeft_eq_merge (bVal aVal : Value) (matched unmatchedNull : Bool) :
+    gatherBarePreferLeft bVal matched aVal unmatchedNull =
+      mergeBareValue (if matched then aVal else if unmatchedNull then .null else .missing) bVal := by
+  cases matched <;> cases bVal <;> simp [gatherBarePreferLeft, mergeBareValue]
+
 section Chained3
 
 variable {α β γ δ ω ε : Type}

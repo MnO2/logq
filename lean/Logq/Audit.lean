@@ -59,6 +59,7 @@ assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNum
   eqv_iff_sortCmp_eq compareRel_lt_trans compareRel_eq_sortCmp compareOld_not_transitive
   compareRel_absent compareRel_eq_ok f64TruncToCheckedI64_inI64 f64ToExactI64_iff cmpI64F64_eq
   arith_missing arith_int_add arith_div_zero arith_div_overflow
+  arith_mod_zero arith_mod_min_neg1 inI64_tmod arith_mod_no_overflow
   strCmp_swap strCmp_le_trans strCmp_lt_trans strCmp_eq_iff lessThan_min_assoc lessThan_max_assoc
 
 -- Aggregation and merging of partial states (including exact integer-only SUM, family-partitioned MIN/MAX, FIRST/LAST, DISTINCT aggregates).
@@ -101,7 +102,9 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
   Join.antiJoin_naive_null_counterexample Join.exists_eq_limit_one
   Join.lexPairCmp_lawful Join.sortByLexPair_eq_of_perm_strict Join.graceHashJoin_eq_joinSpec
   Join.scopedJoin_preserves_left_alias Join.scopedJoin_bare_right_shadows
-  Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.chainedHashJoin_eq_chainedJoinSpec
+  Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.scopedRightJoin_bare_eq
+  Join.scopedRightJoin_qualified_eq Join.gatherBarePreferLeft_eq_merge
+  Join.chainedHashJoin_eq_chainedJoinSpec
   Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok Join.prepend_chains
 
 -- Scalar subqueries (`(SELECT …)` as a value): evaluated once, NULL without a row, an error for a
@@ -166,11 +169,12 @@ assert_standard_axioms Sort.Lawful.desc Sort.Lawful.then Sort.Lawful.lex Sort.La
   Sort.PrefixKey.Sound.desc Sort.phase2Cmp_eq Sort.prefixSort_eq_stableSort
   Sort.prefixSort_eq_directSort Sort.strategies_agree
 
--- External merge sort: k-way merge of sorted runs is the stable sort.
+-- External merge sort: k-way merge of sorted runs is the stable sort, and mid-stream ColumnTopN spill is exact.
 assert_standard_axioms Sort.stableSort_cons_min Sort.stableSort_flatten_map_stableSort
   Sort.selectMin_spec Sort.kWayMerge_eq_stableSort_of_sorted Sort.kWayMerge_eq_stableSort
   Sort.kWayMerge_pass Sort.kWayMerge_multiPass Sort.kWayMerge_passes Sort.sortedRun_eq_stableSort
-  Sort.externalSort_eq_stableSort Sort.externalSort_passes Sort.kWayMerge_heap_unique
+  Sort.externalSort_eq_stableSort Sort.externalSort_passes Sort.topNSpillToRuns_eq_take
+  Sort.topNSpillToRuns_passes Sort.kWayMerge_heap_unique
 
 -- Late materialization: filtering, sorting and top-N before decoding the records of SELECT *, plus OFFSET.
 assert_standard_axioms Sort.lateFilter Sort.lateSort Sort.lateTopN Sort.lateFilterSort

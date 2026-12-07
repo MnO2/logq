@@ -25,7 +25,7 @@ One table, then any number of queries, one per line:
 Values: `(i N)` Int64, `(f HEX16)` Float64 (f64 bit pattern), `(b 0|1)`, `(s HEX…)` String (UTF-8
 bytes in hex; `(s)` is the empty string), `null`, `missing`.
 
-Expressions: `(col NAME)`, `(lit VALUE)`, `(+ E E)`, `(- E E)`, `(* E E)`, `(/ E E)`,
+Expressions: `(col NAME)`, `(lit VALUE)`, `(+ E E)`, `(- E E)`, `(* E E)`, `(/ E E)`, `(% E E)`,
 `(case (when C E) … (else E))`, `(coalesce E …)`, `(nullif E E)`,
 `(cast E int|float|varchar|boolean)`, `(logic C)`.
 
@@ -167,6 +167,7 @@ def parseExpr : SExp → Except String Expr
   | .list [.atom "-", a, b] => return .arith .sub (← parseExpr a) (← parseExpr b)
   | .list [.atom "*", a, b] => return .arith .mul (← parseExpr a) (← parseExpr b)
   | .list [.atom "/", a, b] => return .arith .div (← parseExpr a) (← parseExpr b)
+  | .list [.atom "%", a, b] => return .arith .mod (← parseExpr a) (← parseExpr b)
   | .list (.atom "case" :: bs) => (.caseWhen ·) <$> parseBranches bs
   | .list (.atom "coalesce" :: es) => (.coalesce ·) <$> parseExprs es
   | .list [.atom "nullif", a, b] => return .nullif (← parseExpr a) (← parseExpr b)

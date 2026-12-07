@@ -71,6 +71,17 @@ inductive MultiQuery where
 def prefixRow (pfx : String) (r : Row) : Row :=
   r.map fun (k, v) => (pfx ++ "." ++ k, v)
 
+/-- Non-missing bare entries of `r`, for bare-column lookup where `MISSING` falls back across a join. -/
+def bareEntries (r : Row) : Row :=
+  r.filter fun (_, v) => v != .missing
+
+/-- NULL-padded bare entries from row 0 of the build table (`right_field_names` in
+`HashJoinStream` and `first_row_present` in `HashJoinTable`). -/
+def firstRowNullBare (buildRows : List Row) : Row :=
+  match buildRows with
+  | [] => []
+  | r0 :: _ => (bareEntries r0).map fun (k, _) => (k, .null)
+
 /-- Output column name of a qualified GROUP BY key (`a.k` → `k`), matching `output_names`. -/
 def lastSegment (s : String) : String :=
   (s.splitOn ".").getLastD s
@@ -185,24 +196,24 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
           leftRows,
           fun r => equiKeys.map fun (_, rk) => r.get rk,
           fun l => equiKeys.map fun (lk, _) => l.get lk,
-          fun r l => prefixRow rightTbl r ++ prefixRow leftTbl l,
-          fun r => prefixRow rightTbl r )
+          fun r l => prefixRow rightTbl r ++ prefixRow leftTbl l ++ bareEntries r ++ bareEntries l,
+          fun r => prefixRow rightTbl r ++ bareEntries r ++ firstRowNullBare leftRows )
       | .inner =>
         ( Join.JoinType.inner,
           leftRows,
           rightRows,
           fun l => equiKeys.map fun (lk, _) => l.get lk,
           fun r => equiKeys.map fun (_, rk) => r.get rk,
-          fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r,
-          fun l => prefixRow leftTbl l )
+          fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
+          fun l => prefixRow leftTbl l ++ bareEntries l )
       | .left =>
         ( Join.JoinType.left,
           leftRows,
           rightRows,
           fun l => equiKeys.map fun (lk, _) => l.get lk,
           fun r => equiKeys.map fun (_, rk) => r.get rk,
-          fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r,
-          fun l => prefixRow leftTbl l )
+          fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
+          fun l => prefixRow leftTbl l ++ firstRowNullBare rightRows ++ bareEntries l )
     let resFn : Row → Row → Except EvalError Truth := fun l r =>
       match residual with
       | none => .ok (some true)
@@ -593,24 +604,24 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
             env.get leftTbl,
             fun r => equiKeys.map fun (_, rk) => r.get rk,
             fun l => equiKeys.map fun (lk, _) => l.get lk,
-            fun r l => prefixRow rightTbl r ++ prefixRow leftTbl l,
-            fun r => prefixRow rightTbl r )
+            fun r l => prefixRow rightTbl r ++ prefixRow leftTbl l ++ bareEntries r ++ bareEntries l,
+            fun r => prefixRow rightTbl r ++ bareEntries r ++ firstRowNullBare (env.get leftTbl) )
         | .inner =>
           ( Join.JoinType.inner,
             chunks.get leftTbl,
             env.get rightTbl,
             fun l => equiKeys.map fun (lk, _) => l.get lk,
             fun r => equiKeys.map fun (_, rk) => r.get rk,
-            fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r,
-            fun l => prefixRow leftTbl l )
+            fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
+            fun l => prefixRow leftTbl l ++ bareEntries l )
         | .left =>
           ( Join.JoinType.left,
             chunks.get leftTbl,
             env.get rightTbl,
             fun l => equiKeys.map fun (lk, _) => l.get lk,
             fun r => equiKeys.map fun (_, rk) => r.get rk,
-            fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r,
-            fun l => prefixRow leftTbl l )
+            fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
+            fun l => prefixRow leftTbl l ++ firstRowNullBare (env.get rightTbl) ++ bareEntries l )
       let resFn : Row → Row → Except EvalError Truth := fun l r =>
         match residual with
         | none => .ok (some true)
