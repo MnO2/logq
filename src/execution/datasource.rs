@@ -78,7 +78,14 @@ pub(crate) fn parse_utc_timestamp(
 ) -> result::Result<chrono::DateTime<chrono::FixedOffset>, chrono::ParseError> {
     let b = s.as_bytes();
     // Fast path: YYYY-MM-DDTHH:MM:SS[.fraction]Z format
-    if b.len() >= 20 && b[b.len() - 1] == b'Z' && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' {
+    if b.len() >= 20
+        && b[b.len() - 1] == b'Z'
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+    {
         let year = parse_4digit(b, 0);
         let month = parse_2digit(b, 5);
         let day = parse_2digit(b, 8);
@@ -87,22 +94,25 @@ pub(crate) fn parse_utc_timestamp(
         let sec = parse_2digit(b, 17);
 
         if let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s_val)) = (year, month, day, hour, min, sec) {
-            let nanos = if b.len() > 20 && b[19] == b'.' {
-                // Parse fractional seconds
-                let frac_str = &s[20..b.len() - 1]; // between '.' and 'Z'
+            let nanos = if b.len() == 20 {
+                0
+            } else if b.len() >= 22 && b[19] == b'.' {
+                // Parse fractional seconds, validating that every character between '.' and 'Z' is a digit.
+                let frac_bytes = &b[20..b.len() - 1];
                 let mut nanos: u32 = 0;
                 let mut multiplier = 100_000_000u32;
-                for &ch in frac_str.as_bytes().iter().take(9) {
-                    if ch.is_ascii_digit() {
+                for &ch in frac_bytes {
+                    if !ch.is_ascii_digit() {
+                        return chrono::DateTime::parse_from_rfc3339(s);
+                    }
+                    if multiplier > 0 {
                         nanos += (ch - b'0') as u32 * multiplier;
                         multiplier /= 10;
-                    } else {
-                        return chrono::DateTime::parse_from_rfc3339(s);
                     }
                 }
                 nanos
             } else {
-                0
+                return chrono::DateTime::parse_from_rfc3339(s);
             };
 
             use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
@@ -1481,6 +1491,24 @@ mod format_tests {
     #[test]
     fn test_s3_is_not_time_ordered() {
         assert_eq!(super::is_time_ordered("s3"), None);
+    }
+
+    #[test]
+    fn test_parse_utc_timestamp_rejects_trailing_and_non_digit_garbage() {
+        assert!(super::parse_utc_timestamp("2019-06-07T18:45:33Z").is_ok());
+        assert!(super::parse_utc_timestamp("2019-06-07T18:45:33.559871Z").is_ok());
+        assert!(super::parse_utc_timestamp("2019-06-07T18:45:33.123456789012Z").is_ok());
+        for bad in [
+            "2019-06-07T18:45:33GARBAGEZ",
+            "2019-06-07T18:45:33.123456789GARBAGEZ",
+            "2019-06-07T18:45:33.Z",
+            "2019-06-07T18X45Y33Z",
+        ] {
+            assert!(
+                super::parse_utc_timestamp(bad).is_err(),
+                "expected parse_utc_timestamp to reject `{bad}`"
+            );
+        }
     }
 
     #[test]

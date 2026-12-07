@@ -3750,3 +3750,241 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
         );
     }
 }
+
+#[test]
+fn batch_a_correctness_and_safety_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("it.jsonl");
+    let rows: &[&str] = &[
+        "{\"a\":1,\"b\":20,\"k\":\"x\",\"_2\":999,\"arr\":[3,1],\"s\":\"b,a\",\"casewhen\":7,\"ts\":\"2026-04-07T10:13:47Z\"}",
+        "{\"a\":3,\"b\":10,\"k\":\"y\",\"_2\":888,\"arr\":[1,2],\"s\":\"a,b\",\"casewhen\":8,\"ts\":\"2026-04-07T10:18:10Z\"}",
+        "{\"a\":2,\"b\":30,\"k\":\"x\",\"_2\":777,\"arr\":[2,9],\"s\":\"c,d\",\"casewhen\":9,\"ts\":\"2026-04-07T11:02:00Z\"}",
+    ];
+    std::fs::write(&data, format!("{}\n", rows.join("\n"))).unwrap();
+
+    // 1. Empty FROM clause must return a clean parse error, never panic (exit 101).
+    for bad in ["select 1 from ", "select 1 from ;", "select arr[-1] from it"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &format!("it:jsonl={}", data.display()), bad])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for `{bad}`");
+        assert_ne!(out.status.code(), Some(101), "parser panicked on `{bad}`");
+    }
+
+    // 2. SELECT VALUE desugars BETWEEN / COALESCE / NULLIF in all constructor forms.
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select value a between 1 and 2 from it",
+        serde_json::json!([{"_value": true}, {"_value": false}, {"_value": true}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select value {'ok': a between 2 and 3, 'n': nullif(a, 2)} from it",
+        serde_json::json!([
+            {"ok": false, "n": 1},
+            {"ok": true, "n": 3},
+            {"ok": true, "n": null},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select value [coalesce(null, a)] from it",
+        serde_json::json!([{"_0": 1}, {"_0": 3}, {"_0": 2}]),
+    );
+
+    // 3. format_number keeps exact i64 precision and rejects huge decimal places without OOM.
+    assert_jsonl_pipelines_match_expected(
+        &["{\"n\":9223372036854775807}"],
+        "select format_number(n, 0) as s0, format_number(n, 2) as s2 from it",
+        serde_json::json!([{"s0": "9223372036854775807", "s2": "9223372036854775807.00"}]),
+    );
+    let huge = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={}", data.display()),
+            "select format_number(1, 9223372036854775807) from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!huge.status.success());
+
+    // 4. Positional ORDER BY 1, 2 and GROUP BY 1, 2 (including aggregate before key).
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select a, b from it order by 1 desc",
+        serde_json::json!([{"a": 3, "b": 10}, {"a": 2, "b": 30}, {"a": 1, "b": 20}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select k, count(*) as c from it group by 1 order by 2 desc, 1 asc",
+        serde_json::json!([{"k": "x", "c": 2}, {"k": "y", "c": 1}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select count(*) as c, k from it group by k order by 1 desc",
+        serde_json::json!([{"k": "x", "c": 2}, {"k": "y", "c": 1}]),
+    );
+
+    // 5. dedup_groupby_map_projections must not shift anonymous projections onto user `_2`.
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select min(a) as mn, max(a) as mx, avg(a) as av, min(_2) as m2, sum(a + 1) as s from it",
+        serde_json::json!([{"mn": 1, "mx": 3, "av": 2.0, "m2": 777, "s": 9}]),
+    );
+
+    // 6. Heterogeneous UNION ALL + ORDER BY expression keeps columns from both branches.
+    let t1 = dir.path().join("t1.jsonl");
+    let t2 = dir.path().join("t2.jsonl");
+    std::fs::write(&t1, "{\"a\":10}\n").unwrap();
+    std::fs::write(&t2, "{\"b\":20}\n").unwrap();
+    let union_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("t1:jsonl={}", t1.display()),
+            "--table",
+            &format!("t2:jsonl={}", t2.display()),
+            "(select a from t1 union all select b from t2) order by coalesce(a, b) desc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        union_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&union_out.stderr)
+    );
+    let union_json: serde_json::Value = serde_json::from_slice(&union_out.stdout).unwrap();
+    assert_eq!(union_json, serde_json::json!([{"b": 20}, {"a": 10}]));
+
+    // 7. GROUP AS with HAVING (unaliased aggregate slot alignment) and GROUP AS alias (`g AS grp`).
+    let gas_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:jsonl={}", data.display()),
+            "select k, g, count(*) from it group by k group as g having count(*) > 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(gas_out.status.success(), "{}", String::from_utf8_lossy(&gas_out.stderr));
+    let gas_json: serde_json::Value = serde_json::from_slice(&gas_out.stdout).unwrap();
+    let gas_rows = gas_json.as_array().unwrap();
+    assert_eq!(gas_rows.len(), 1);
+    assert_eq!(gas_rows[0]["k"], serde_json::json!("x"));
+    assert_eq!(gas_rows[0]["_3"], serde_json::json!(2));
+
+    let gas_alias_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:jsonl={}", data.display()),
+            "select k, g as grp from it group by k group as g order by k asc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gas_alias_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gas_alias_out.stderr)
+    );
+    let gas_alias_json: serde_json::Value = serde_json::from_slice(&gas_alias_out.stdout).unwrap();
+    assert_eq!(gas_alias_json.as_array().unwrap().len(), 2);
+    assert!(gas_alias_json[0].get("grp").is_some());
+
+    // 8. Identifier starting with `case`, array/computed ORDER BY, scalar function fixes, case-insensitive units.
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select casewhen from it order by arr[0] asc",
+        serde_json::json!([{"casewhen": 8}, {"casewhen": 9}, {"casewhen": 7}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select distinct arr from it order by arr[0] asc",
+        serde_json::json!([{"arr": [1, 2]}, {"arr": [2, 9]}, {"arr": [3, 1]}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select split(s, ',') as parts from it order by parts[0] asc",
+        serde_json::json!([
+            {"parts": ["a", "b"]},
+            {"parts": ["b", "a"]},
+            {"parts": ["c", "d"]},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &["{\"j\":\"{\\\"a\\\":[10,20]}\",\"xs\":[\"b\",\"a\",\"c\"],\"ts\":\"2026-04-07T10:13:47Z\"}"],
+        "select try_cast('true', 'bool') as b1, try_cast(1, 'bool') as b2, \
+         array_min(xs) as amin, array_max(xs) as amax, \
+         json_extract(j, '$.a[-1]') as jneg, json_extract(j, '$.a[foo]') as jbad, \
+         json_format(xs) as jf_arr, json_format('hi') as jf_str, \
+         date_part('YEAR', ts) as yr, date_trunc('DAY', ts) as dtr, \
+         time_bucket('5 MINUTES', ts) as tb, date_diff('HOUR', ts, date_add('HOUR', 2, ts)) as dd from it",
+        serde_json::json!([{
+            "b1": true,
+            "b2": null,
+            "amin": "a",
+            "amax": "c",
+            "jneg": null,
+            "jbad": null,
+            "jf_arr": "[\"b\",\"a\",\"c\"]",
+            "jf_str": "\"hi\"",
+            "yr": 2026.0,
+            "dtr": "2026-04-07 00:00:00 +00:00",
+            "tb": "2026-04-07 10:10:00 +00:00",
+            "dd": 2,
+        }]),
+    );
+
+    // 9. Plan-time validation rejections (stray aggregates, unknown column on SELECT * ORDER BY,
+    //    correlated Query::Ordered subquery, bad ordinals, COALESCE/NULLIF with *, bad try_cast type,
+    //    DISTINCT + WITHIN GROUP, bogus GROUP AS alias).
+    let elb_path = std::path::Path::new("data/AWSELB.log");
+    let elb_bad = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("elb:elb={}", elb_path.display()),
+            "select * from elb order by timestmp",
+        ])
+        .output()
+        .unwrap();
+    assert!(!elb_bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&elb_bad.stderr).contains("unknown column `timestmp`"),
+        "{}",
+        String::from_utf8_lossy(&elb_bad.stderr)
+    );
+
+    for bad_sql in [
+        "select a from it where count(*) > 1",
+        "select group_as(a) from it",
+        "select abs(a) within group (order by a) from it",
+        "select percentile_disc(distinct 0.5) within group (order by a) from it",
+        "select coalesce(*, 1) from it",
+        "select nullif(*, 1) from it",
+        "select try_cast(a, 'bogus_type') from it",
+        "select k, 123 as g from it group by k group as g",
+        "select a from it order by 0",
+        "select a from it order by 2",
+        "select * from it order by 1",
+        "select a, count(*) from it group by 2",
+        "select * from it group by 1",
+        "select a from it as o where a in ((select a from it) order by o.a)",
+        "(select a from it union all select a from it) order by count(*)",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &format!("it:jsonl={}", data.display()), bad_sql])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for `{bad_sql}`");
+        assert_ne!(out.status.code(), Some(101), "panicked on `{bad_sql}`");
+    }
+}

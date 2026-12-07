@@ -575,12 +575,16 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(unit), Value::Int(amount)) => {
                 let dt = extract_timestamp(&args[2])?;
-                let duration = match unit.as_str() {
-                    "second" => TimeDelta::try_seconds(*amount),
-                    "minute" => TimeDelta::try_minutes(*amount),
-                    "hour" => TimeDelta::try_hours(*amount),
-                    "day" => TimeDelta::try_days(*amount),
-                    _ => return Err(ExpressionError::InvalidArguments),
+                let duration = if unit.eq_ignore_ascii_case("second") {
+                    TimeDelta::try_seconds(*amount)
+                } else if unit.eq_ignore_ascii_case("minute") {
+                    TimeDelta::try_minutes(*amount)
+                } else if unit.eq_ignore_ascii_case("hour") {
+                    TimeDelta::try_hours(*amount)
+                } else if unit.eq_ignore_ascii_case("day") {
+                    TimeDelta::try_days(*amount)
+                } else {
+                    return Err(ExpressionError::InvalidArguments);
                 };
                 // An amount outside `TimeDelta` (±i64::MAX milliseconds) or a result outside
                 // chrono's years -262143 to 262142 overflows, as checked Int64 arithmetic does.
@@ -603,12 +607,16 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 let start = extract_timestamp(&args[1])?;
                 let end = extract_timestamp(&args[2])?;
                 let diff = end - start;
-                let result = match unit.as_str() {
-                    "second" => diff.num_seconds(),
-                    "minute" => diff.num_minutes(),
-                    "hour" => diff.num_hours(),
-                    "day" => diff.num_days(),
-                    _ => return Err(ExpressionError::InvalidArguments),
+                let result = if unit.eq_ignore_ascii_case("second") {
+                    diff.num_seconds()
+                } else if unit.eq_ignore_ascii_case("minute") {
+                    diff.num_minutes()
+                } else if unit.eq_ignore_ascii_case("hour") {
+                    diff.num_hours()
+                } else if unit.eq_ignore_ascii_case("day") {
+                    diff.num_days()
+                } else {
+                    return Err(ExpressionError::InvalidArguments);
                 };
                 Ok(Value::Int(result))
             }
@@ -624,19 +632,21 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::String(unit) => {
                 let dt = extract_timestamp(&args[1])?;
-                let truncated = match unit.as_str() {
-                    "second" => dt.with_nanosecond(0),
-                    "minute" => dt.with_nanosecond(0).and_then(|d| d.with_second(0)),
-                    "hour" => dt
-                        .with_nanosecond(0)
-                        .and_then(|d| d.with_second(0))
-                        .and_then(|d| d.with_minute(0)),
-                    "day" => dt
-                        .with_nanosecond(0)
+                let truncated = if unit.eq_ignore_ascii_case("second") {
+                    dt.with_nanosecond(0)
+                } else if unit.eq_ignore_ascii_case("minute") {
+                    dt.with_nanosecond(0).and_then(|d| d.with_second(0))
+                } else if unit.eq_ignore_ascii_case("hour") {
+                    dt.with_nanosecond(0)
                         .and_then(|d| d.with_second(0))
                         .and_then(|d| d.with_minute(0))
-                        .and_then(|d| d.with_hour(0)),
-                    _ => return Err(ExpressionError::InvalidArguments),
+                } else if unit.eq_ignore_ascii_case("day") {
+                    dt.with_nanosecond(0)
+                        .and_then(|d| d.with_second(0))
+                        .and_then(|d| d.with_minute(0))
+                        .and_then(|d| d.with_hour(0))
+                } else {
+                    return Err(ExpressionError::InvalidArguments);
                 };
                 // Truncating only moves the instant back, so `None` means the local boundary
                 // precedes chrono's first instant: an overflow, as for `date_add`.

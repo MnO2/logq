@@ -464,7 +464,7 @@ pub(crate) fn value_to_json(value: common::types::Value) -> serde_json::Value {
 
 /// Serialize borrowed execution values without rebuilding a JSON object tree.
 /// Float conversion deliberately retains the existing public decimal spelling.
-struct JsonValue<'a>(&'a common::types::Value);
+pub(crate) struct JsonValue<'a>(pub(crate) &'a common::types::Value);
 
 impl serde::Serialize for JsonValue<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

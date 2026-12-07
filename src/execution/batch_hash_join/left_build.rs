@@ -301,13 +301,13 @@ impl BucketJoinSource {
                     pairs_before.push(pairs);
                 }
             }
-            (JoinHashIndex::ByProbeRow { matches, .. }, LogicalJoinType::Left) => {
+            (JoinHashIndex::ByProbeRow { matches, .. }, LogicalJoinType::Left | LogicalJoinType::Right) => {
                 for &count in matches {
                     pairs += u64::from(count).max(1);
                     pairs_before.push(pairs);
                 }
             }
-            (_, LogicalJoinType::Left) => {
+            (_, LogicalJoinType::Left | LogicalJoinType::Right) => {
                 for i in 1..=left.rows {
                     pairs_before.push(i as u64);
                 }

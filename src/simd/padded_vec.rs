@@ -34,7 +34,11 @@ impl<T: Copy + Default> PaddedVec<T> {
     /// end.
     pub fn with_len(len: usize) -> Self {
         let pad = Self::pad_elements();
-        let total = len + pad;
+        let total = len.checked_add(pad).expect("PaddedVec length overflow");
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size > 0 {
+            total.checked_mul(elem_size).expect("PaddedVec byte capacity overflow");
+        }
         let mut v = vec![T::default(); total];
         // Truncate the logical length but keep the capacity (and the
         // default-initialised padding elements).
@@ -287,5 +291,17 @@ mod tests {
                 assert_eq!(byte, 0, "padding byte at offset {} was {:#x}, expected 0x00", i, byte);
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "PaddedVec length overflow")]
+    fn with_len_rejects_overflow() {
+        let _ = PaddedVec::<u8>::with_len(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "PaddedVec byte capacity overflow")]
+    fn with_len_rejects_byte_overflow() {
+        let _ = PaddedVec::<u64>::with_len(usize::MAX / 2);
     }
 }

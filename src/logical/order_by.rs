@@ -63,7 +63,11 @@ fn output_path(name: &str) -> PathExpr {
     PathExpr::new(vec![PathSegment::AttrName(name.to_string())])
 }
 
-pub(super) fn resolve(columns: &[OutputColumn], key: &PathExpr) -> OrderKey {
+pub(super) fn resolve_with_aliases(
+    columns: &[OutputColumn],
+    key: &PathExpr,
+    table_aliases: &hashbrown::HashSet<String>,
+) -> OrderKey {
     if let Some(name) = single_name(key) {
         if column(columns, name).is_some() {
             return OrderKey::Output(key.clone());
@@ -76,12 +80,21 @@ pub(super) fn resolve(columns: &[OutputColumn], key: &PathExpr) -> OrderKey {
     if let Some((_, selected)) = selected {
         return OrderKey::Output(output_path(&selected.name));
     }
-    if let Some(PathSegment::AttrName(first)) = key.path_segments.first() {
-        if column(columns, first).is_some_and(|column| column.path.as_ref().and_then(single_name) == Some(first)) {
-            return OrderKey::Output(key.clone());
+    if let Some(PathSegment::AttrName(first) | PathSegment::ArrayIndex(first, _)) = key.path_segments.first() {
+        if let Some(col) = column(columns, first) {
+            if col.path.as_ref().and_then(single_name) == Some(first)
+                || (col.path.is_none() && !table_aliases.contains(first))
+            {
+                return OrderKey::Output(key.clone());
+            }
         }
     }
     OrderKey::Input
+}
+
+#[cfg(test)]
+pub(super) fn resolve(columns: &[OutputColumn], key: &PathExpr) -> OrderKey {
+    resolve_with_aliases(columns, key, &hashbrown::HashSet::new())
 }
 
 /// Find a non-overwritten output column whose defining expression equals `expr`.

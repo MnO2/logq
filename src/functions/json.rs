@@ -37,7 +37,7 @@ fn json_navigate(value: &JsonValue, path: &str) -> Option<JsonValue> {
     let rest = rest.strip_prefix('.').unwrap_or(rest);
 
     // Parse path into segments: split by "." but also handle "[N]"
-    let segments = parse_path_segments(rest);
+    let segments = parse_path_segments(rest)?;
 
     let mut current = value.clone();
     for segment in segments {
@@ -60,7 +60,8 @@ enum PathSegment {
 }
 
 /// Parse a path string like "key.subkey[0].name" into segments.
-fn parse_path_segments(path: &str) -> Vec<PathSegment> {
+/// Returns `None` if a bracket segment is unclosed or contains a non-`usize` index.
+fn parse_path_segments(path: &str) -> Option<Vec<PathSegment>> {
     let mut segments = Vec::new();
     let mut chars = path.chars().peekable();
     let mut current_key = String::new();
@@ -81,18 +82,23 @@ fn parse_path_segments(path: &str) -> Vec<PathSegment> {
                 }
                 chars.next(); // consume '['
                 let mut idx_str = String::new();
+                let mut closed = false;
                 while let Some(&ic) = chars.peek() {
                     if ic == ']' {
                         chars.next(); // consume ']'
+                        closed = true;
                         break;
                     }
                     idx_str.push(ic);
                     chars.next();
                 }
-                if let Ok(idx) = idx_str.parse::<usize>() {
-                    segments.push(PathSegment::Index(idx));
+                if !closed {
+                    return None;
                 }
+                let idx = idx_str.parse::<usize>().ok()?;
+                segments.push(PathSegment::Index(idx));
             }
+            ']' => return None,
             _ => {
                 current_key.push(c);
                 chars.next();
@@ -104,7 +110,7 @@ fn parse_path_segments(path: &str) -> Vec<PathSegment> {
         segments.push(PathSegment::Key(current_key));
     }
 
-    segments
+    Some(segments)
 }
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
@@ -253,17 +259,15 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // json_format: json_format(value) -> String
+    // json_format: json_format(value) -> String (valid JSON encoding of any Value)
     registry.register(FunctionDef {
         name: "json_format".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => Ok(Value::String(s.clone())),
-            Value::Int(i) => Ok(Value::String(i.to_string().into())),
-            Value::Boolean(b) => Ok(Value::String(b.to_string().into())),
-            Value::Float(f) => Ok(Value::String(f.to_string().into())),
-            _ => Err(ExpressionError::InvalidArguments),
+        func: Box::new(|args| {
+            let encoded = serde_json::to_string(&crate::app::JsonValue(&args[0]))
+                .map_err(|_| ExpressionError::InvalidArguments)?;
+            Ok(Value::String(encoded.into()))
         }),
     })?;
 

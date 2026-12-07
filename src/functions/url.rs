@@ -106,29 +106,24 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     registry.register(FunctionDef {
         name: "url_path_segments".to_string(),
         arity: Arity::Exact(2),
-        null_handling: NullHandling::Custom,
-        func: Box::new(|args| match &args[0] {
-            Value::Null => Ok(Value::Null),
-            Value::Missing => Ok(Value::Missing),
-            Value::HttpRequest(r) => match &args[1] {
-                Value::Int(idx) => {
-                    let Ok(idx) = usize::try_from(*idx) else {
-                        return Ok(Value::Null);
-                    };
-                    let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
-                    if let Some(url_path_segments) = url.path_segments() {
-                        for (i, segment) in url_path_segments.enumerate() {
-                            if i == idx {
-                                return Ok(Value::String(segment.into()));
-                            }
+        null_handling: NullHandling::Propagate,
+        func: Box::new(|args| match (&args[0], &args[1]) {
+            (Value::HttpRequest(r), Value::Int(idx)) => {
+                let Ok(idx) = usize::try_from(*idx) else {
+                    return Ok(Value::Null);
+                };
+                let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
+                if let Some(url_path_segments) = url.path_segments() {
+                    for (i, segment) in url_path_segments.enumerate() {
+                        if i == idx {
+                            return Ok(Value::String(segment.into()));
                         }
-                        Ok(Value::Null)
-                    } else {
-                        Ok(Value::Null)
                     }
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Null)
                 }
-                _ => Err(ExpressionError::InvalidArguments),
-            },
+            }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -137,32 +132,27 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     registry.register(FunctionDef {
         name: "url_path_bucket".to_string(),
         arity: Arity::Exact(3),
-        null_handling: NullHandling::Custom,
-        func: Box::new(|args| match &args[0] {
-            Value::Null => Ok(Value::Null),
-            Value::Missing => Ok(Value::Missing),
-            Value::HttpRequest(r) => match (&args[1], &args[2]) {
-                (Value::Int(idx), Value::String(target)) => {
-                    let idx_opt = usize::try_from(*idx).ok();
-                    let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
-                    if let Some(url_path_segments) = url.path_segments() {
-                        let mut res = String::new();
-                        for (i, segment) in url_path_segments.enumerate() {
-                            if idx_opt == Some(i) {
-                                res.push('/');
-                                res.push_str(target);
-                            } else {
-                                res.push('/');
-                                res.push_str(segment);
-                            }
+        null_handling: NullHandling::Propagate,
+        func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
+            (Value::HttpRequest(r), Value::Int(idx), Value::String(target)) => {
+                let idx_opt = usize::try_from(*idx).ok();
+                let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
+                if let Some(url_path_segments) = url.path_segments() {
+                    let mut res = String::new();
+                    for (i, segment) in url_path_segments.enumerate() {
+                        if idx_opt == Some(i) {
+                            res.push('/');
+                            res.push_str(target);
+                        } else {
+                            res.push('/');
+                            res.push_str(segment);
                         }
-                        Ok(Value::String(res.into()))
-                    } else {
-                        Ok(Value::Null)
                     }
+                    Ok(Value::String(res.into()))
+                } else {
+                    Ok(Value::Null)
                 }
-                _ => Err(ExpressionError::InvalidArguments),
-            },
+            }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;

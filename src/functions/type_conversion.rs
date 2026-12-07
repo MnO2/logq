@@ -1,10 +1,11 @@
-//! Type functions: `typeof` and `try_cast`.
+//! Type functions: `typeof`, `try_cast`, `to_base`, `from_base`, and `format_number`.
 
-use crate::common::types::{Value, f64_trunc_to_checked_i64};
+use crate::common::types::Value;
 use crate::execution::types::{ExpressionError, cast_value};
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use crate::syntax::ast::CastType;
-use ordered_float::OrderedFloat;
+
+const MAX_FORMAT_NUMBER_PLACES: usize = 1000;
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // typeof(value) → type name as string
@@ -27,56 +28,23 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // try_cast(value, type_name) → value or Null
+    // try_cast(value, type_name) → value or Null on conversion failure; errors on unknown type_name.
     registry.register(FunctionDef {
         name: "try_cast".to_string(),
         arity: Arity::Exact(2),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
-            (value, Value::String(target_type)) => match target_type.to_ascii_lowercase().as_str() {
-                "integer" | "int" => match value {
-                    Value::Int(_) => Ok(value.clone()),
-                    Value::Float(f) => Ok(f64_trunc_to_checked_i64(f.into_inner())
-                        .map(Value::Int)
-                        .unwrap_or(Value::Null)),
-                    Value::String(s) => match s.parse::<i64>() {
-                        Ok(n) => Ok(Value::Int(n)),
-                        Err(_) => Ok(Value::Null),
-                    },
-                    Value::Boolean(b) => Ok(Value::Int(if *b { 1 } else { 0 })),
-                    _ => Ok(Value::Null),
-                },
-                "float" | "double" | "real" => match value {
-                    Value::Float(_) => Ok(value.clone()),
-                    Value::Int(i) => Ok(Value::Float(OrderedFloat(*i as f64))),
-                    Value::String(s) => match s.parse::<f64>() {
-                        Ok(f) if f.is_finite() => Ok(Value::Float(OrderedFloat(f))),
-                        _ => Ok(Value::Null),
-                    },
-                    Value::Boolean(b) => Ok(Value::Float(OrderedFloat(if *b { 1.0 } else { 0.0 }))),
-                    _ => Ok(Value::Null),
-                },
-                "string" | "varchar" => match value {
-                    Value::String(_) => Ok(value.clone()),
-                    Value::Int(i) => Ok(Value::String(i.to_string().into())),
-                    Value::Float(f) => Ok(Value::String(f.to_string().into())),
-                    Value::Boolean(b) => Ok(Value::String(b.to_string().into())),
-                    _ => Ok(Value::Null),
-                },
-                "boolean" => match value {
-                    Value::Boolean(_) => Ok(value.clone()),
-                    Value::String(s) => match s.to_ascii_lowercase().as_str() {
-                        "true" => Ok(Value::Boolean(true)),
-                        "false" => Ok(Value::Boolean(false)),
-                        _ => Ok(Value::Null),
-                    },
-                    Value::Int(i) => Ok(Value::Boolean(*i != 0)),
-                    _ => Ok(Value::Null),
-                },
-                // `CAST(... AS TIMESTAMP)`, with NULL for what it rejects.
-                "timestamp" | "datetime" => Ok(cast_value(value.clone(), &CastType::Timestamp).unwrap_or(Value::Null)),
-                _ => Ok(Value::Null),
-            },
+            (value, Value::String(target_type)) => {
+                let cast_type = match target_type.to_ascii_lowercase().as_str() {
+                    "integer" | "int" => CastType::Int,
+                    "float" | "double" | "real" => CastType::Float,
+                    "string" | "varchar" => CastType::Varchar,
+                    "boolean" | "bool" => CastType::Boolean,
+                    "timestamp" | "datetime" => CastType::Timestamp,
+                    _ => return Err(ExpressionError::InvalidArguments),
+                };
+                Ok(cast_value(value.clone(), &cast_type).unwrap_or(Value::Null))
+            }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -138,11 +106,22 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::Int(n), Value::Int(places)) => {
-                let prec = usize::try_from(*places).map_err(|_| ExpressionError::InvalidArguments)?;
-                Ok(Value::String(format!("{:.prec$}", *n as f64, prec = prec).into()))
+                let prec = usize::try_from(*places)
+                    .ok()
+                    .filter(|&p| p <= MAX_FORMAT_NUMBER_PLACES)
+                    .ok_or(ExpressionError::InvalidArguments)?;
+                let formatted = if prec == 0 {
+                    n.to_string()
+                } else {
+                    format!("{n}.{:0>prec$}", "", prec = prec)
+                };
+                Ok(Value::String(formatted.into()))
             }
             (Value::Float(f), Value::Int(places)) => {
-                let prec = usize::try_from(*places).map_err(|_| ExpressionError::InvalidArguments)?;
+                let prec = usize::try_from(*places)
+                    .ok()
+                    .filter(|&p| p <= MAX_FORMAT_NUMBER_PLACES)
+                    .ok_or(ExpressionError::InvalidArguments)?;
                 Ok(Value::String(format!("{:.prec$}", f.into_inner(), prec = prec).into()))
             }
             _ => Err(ExpressionError::InvalidArguments),

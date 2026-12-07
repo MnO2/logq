@@ -101,10 +101,10 @@ fn case_when_branch(i: &str) -> IResult<&str, (ast::Expression, ast::Expression)
 
 fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::error::Error<&str>> {
     let (remaining_input, (_, branches, else_expr, _)) = tuple((
-        tag_no_case("case"),
+        terminated(tag_no_case("case"), ws1),
         many1(case_when_branch),
         opt(delimited(tuple((ws0, tag_no_case("else"), ws1)), expression, ws0)),
-        preceded(ws0, tag_no_case("end")),
+        preceded(ws0, terminated(tag_no_case("end"), literal_boundary)),
     ))(i)?;
 
     Ok((
@@ -344,32 +344,34 @@ fn within_group_clause(i: &str) -> IResult<&str, ast::WithinGroupClause, nom::er
 }
 
 fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    map(
-        tuple((
-            identifier,
-            delimited(
-                tag("("),
-                tuple((
-                    opt(preceded(
-                        ws0,
-                        terminated(tag_no_case("distinct"), alt((ws1, map(peek(tag("(")), |_| ())))),
-                    )),
-                    opt(select_expression_list),
+    let (rest, (func_name, (distinct_opt, select_expr_list_opt, _), within_group_opt)) = tuple((
+        identifier,
+        delimited(
+            tag("("),
+            tuple((
+                opt(preceded(
                     ws0,
+                    terminated(tag_no_case("distinct"), alt((ws1, map(peek(tag("(")), |_| ())))),
                 )),
-                tag(")"),
-            ),
-            opt(within_group_clause),
-        )),
-        |(func_name, (distinct_opt, select_expr_list_opt, _), within_group_opt)| {
-            let args = select_expr_list_opt.unwrap_or_default();
-            if distinct_opt.is_some() {
-                ast::Expression::DistinctFuncCall(func_name.to_string(), args)
-            } else {
-                ast::Expression::FuncCall(func_name.to_string(), args, within_group_opt)
-            }
-        },
-    )(i)
+                opt(select_expression_list),
+                ws0,
+            )),
+            tag(")"),
+        ),
+        opt(within_group_clause),
+    ))(i)?;
+    let args = select_expr_list_opt.unwrap_or_default();
+    if distinct_opt.is_some() {
+        if within_group_opt.is_some() {
+            return Err(nom::Err::Failure(Error::new(rest, ErrorKind::Tag)));
+        }
+        Ok((rest, ast::Expression::DistinctFuncCall(func_name.to_string(), args)))
+    } else {
+        Ok((
+            rest,
+            ast::Expression::FuncCall(func_name.to_string(), args, within_group_opt),
+        ))
+    }
 }
 
 fn select_column_reference(i: &str) -> IResult<&str, ast::PathExpr, nom::error::Error<&str>> {
@@ -476,18 +478,15 @@ fn column_expression_list(i: &str) -> IResult<&str, Vec<ast::GroupByReference>, 
     )(i)
 }
 
-fn path_bracket(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
-    delimited(tag("["), integral, tag("]"))(i)
+fn path_bracket(i: &str) -> IResult<&str, usize, nom::error::Error<&str>> {
+    delimited(tag("["), map_res(digit1, |s: &str| s.parse::<usize>()), tag("]"))(i)
 }
 
-/// Parse a bracket suffix: either `[*]` (wildcard) or `[<integer>]` (array index)
+/// Parse a bracket suffix: either `[*]` (wildcard) or `[<non-negative integer>]` (array index)
 fn path_bracket_or_wildcard(i: &str) -> IResult<&str, PathSegment, nom::error::Error<&str>> {
     alt((
         map(tag("[*]"), |_| PathSegment::Wildcard),
-        map(path_bracket, |v| match v {
-            ast::Value::Integral(idx) => PathSegment::ArrayIndex(String::new(), idx as usize),
-            _ => unreachable!(),
-        }),
+        map(path_bracket, |idx| PathSegment::ArrayIndex(String::new(), idx)),
     ))(i)
 }
 
@@ -616,7 +615,7 @@ fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<
         "table_reference_list",
         map(
             terminated(
-                separated_list0(table_reference_separator, preceded(ws0, table_reference)),
+                separated_list1(table_reference_separator, preceded(ws0, table_reference)),
                 ws0,
             ),
             FromClause::Tables,
@@ -624,10 +623,10 @@ fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<
     )(i)
 }
 
-/// Parse LEFT [OUTER] JOIN ... ON ... returning (JoinType, TableReference, Expression)
+/// Parse LEFT [OUTER] JOIN ... ON ... returning (JoinType, TableReference, Option<Expression>)
 fn left_join_clause(
     i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, ast::Expression), nom::error::Error<&str>> {
+) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("left")(i)?;
     let (i, _) = ws1(i)?;
@@ -641,14 +640,14 @@ fn left_join_clause(
     let (i, _) = ws1(i)?;
     let (i, on_condition) = expression(i)?;
 
-    Ok((i, (JoinType::Left, right_ref, on_condition)))
+    Ok((i, (JoinType::Left, right_ref, Some(on_condition))))
 }
 
-/// Parse [INNER] JOIN ... ON ... returning (JoinType::Inner, TableReference, Expression)
+/// Parse [INNER] JOIN ... ON ... returning (JoinType::Inner, TableReference, Option<Expression>)
 /// Bare `JOIN` (without INNER keyword) also maps to Inner.
 fn inner_join_clause(
     i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, ast::Expression), nom::error::Error<&str>> {
+) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     // Optional "INNER" keyword
     let (i, _) = opt(terminated(tag_no_case("inner"), ws1))(i)?;
@@ -660,13 +659,13 @@ fn inner_join_clause(
     let (i, _) = ws1(i)?;
     let (i, on_condition) = expression(i)?;
 
-    Ok((i, (JoinType::Inner, right_ref, on_condition)))
+    Ok((i, (JoinType::Inner, right_ref, Some(on_condition))))
 }
 
-/// Parse RIGHT [OUTER] JOIN ... ON ... returning (JoinType::Right, TableReference, Expression)
+/// Parse RIGHT [OUTER] JOIN ... ON ... returning (JoinType::Right, TableReference, Option<Expression>)
 fn right_join_clause(
     i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, ast::Expression), nom::error::Error<&str>> {
+) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("right")(i)?;
     let (i, _) = ws1(i)?;
@@ -680,7 +679,24 @@ fn right_join_clause(
     let (i, _) = ws1(i)?;
     let (i, on_condition) = expression(i)?;
 
-    Ok((i, (JoinType::Right, right_ref, on_condition)))
+    Ok((i, (JoinType::Right, right_ref, Some(on_condition))))
+}
+
+/// Parse CROSS JOIN or `,` chained after an earlier JOIN clause.
+fn cross_join_clause(
+    i: &str,
+) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
+    let (i, _) = alt((
+        map(char(','), |_| ()),
+        map(
+            tuple((tag_no_case("cross"), ws1, tag_no_case("join"), keyword_boundary)),
+            |_| (),
+        ),
+    ))(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, right_ref) = table_reference(i)?;
+    Ok((i, (JoinType::Cross, right_ref, None)))
 }
 
 fn having_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error::Error<&str>> {
@@ -751,8 +767,13 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
     let (i, _) = ws1(i)?;
     let (i, base) = table_reference_list(i)?;
 
-    // Try to parse zero or more JOIN clauses (LEFT, RIGHT, INNER, or bare JOIN) chained after the base
-    let (i, joins) = many0(alt((left_join_clause, right_join_clause, inner_join_clause)))(i)?;
+    // Try to parse zero or more JOIN clauses (LEFT, RIGHT, INNER, CROSS, `,`, or bare JOIN) chained after the base
+    let (i, joins) = many0(alt((
+        left_join_clause,
+        right_join_clause,
+        inner_join_clause,
+        cross_join_clause,
+    )))(i)?;
 
     let result = joins
         .into_iter()
@@ -760,7 +781,7 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
             left: Box::new(acc),
             right: right_ref,
             join_type,
-            condition: Some(on_expr),
+            condition: on_expr,
         });
 
     let (i, _) = ws0(i)?;

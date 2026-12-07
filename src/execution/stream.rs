@@ -1301,14 +1301,27 @@ impl HashJoinStream {
     }
 
     fn merge_records(&self, left: &Record, right: &Record) -> Record {
-        let mut variables = left.merge(right).into_variables();
-        restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
-        Record::new_with_variables(variables)
+        if self.join_type == LogicalJoinType::Right {
+            let mut variables = right.merge(left).into_variables();
+            restore_left_scopes(&mut variables, right, &self.right_key_fields, &self.right_aliases);
+            Record::new_with_variables(variables)
+        } else {
+            let mut variables = left.merge(right).into_variables();
+            restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
+            Record::new_with_variables(variables)
+        }
     }
 
     fn residual_variables(&self, left: &Record, right: &Record) -> Variables {
-        let mut variables = left.merge(right).into_variables();
-        restore_left_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
+        let mut variables = if self.join_type == LogicalJoinType::Right {
+            let mut v = right.merge(left).into_variables();
+            restore_left_scopes(&mut v, right, &self.right_key_fields, &self.right_aliases);
+            v
+        } else {
+            let mut v = left.merge(right).into_variables();
+            restore_left_scopes(&mut v, left, &self.left_key_fields, &self.left_aliases);
+            v
+        };
         add_join_scopes(&mut variables, left, &self.left_key_fields, &self.left_aliases);
         add_join_scopes(&mut variables, right, &self.right_key_fields, &self.right_aliases);
         variables
@@ -1404,8 +1417,8 @@ impl RecordStream for HashJoinStream {
 
             // Finished scanning matches for current left row
             if self.current_left.is_some() && !self.matched {
-                // LEFT JOIN: emit NULL-padded right side for unmatched left row
-                if self.join_type == LogicalJoinType::Left {
+                // LEFT / swapped RIGHT JOIN: emit NULL-padded right side for unmatched probe row
+                if matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
                     let left = self.current_left.take().unwrap();
                     let null_right = self.null_padded_right_record();
                     return Ok(Some(self.merge_records(&left, &null_right)));
@@ -1426,7 +1439,7 @@ impl RecordStream for HashJoinStream {
 
                     if has_null_key {
                         // NULL keys never match
-                        if self.join_type == LogicalJoinType::Left {
+                        if matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
                             let null_right = self.null_padded_right_record();
                             return Ok(Some(self.merge_records(&left_record, &null_right)));
                         }

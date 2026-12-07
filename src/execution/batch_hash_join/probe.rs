@@ -21,6 +21,10 @@ pub(super) struct RightOutputCol {
     pub(super) unmatched: UnmatchedFill,
     pub(super) left_bare_fallback: Option<usize>,
     pub(super) unmatched_null: bool,
+    /// When true (`LogicalJoinType::Right`, where original `a RIGHT JOIN b` was swapped to
+    /// `left = b, right = a`), `left` shadows `right` on bare names even when `right` is present
+    /// or `NULL`-padded.
+    pub(super) prefer_left_bare: bool,
 }
 
 #[derive(Clone)]
@@ -194,12 +198,21 @@ impl BatchHashJoinOperator {
         for spec in &self.plan.right_specs {
             let build_col = &self.table.columns[spec.right_col];
             let col = if let Some(left_fb_idx) = spec.left_bare_fallback {
-                build_col.gather_bare_with_fallback(
-                    right_slice,
-                    &left_batch.columns[left_fb_idx],
-                    left_slice,
-                    spec.unmatched_null,
-                )
+                if spec.prefer_left_bare {
+                    build_col.gather_bare_prefer_left(
+                        right_slice,
+                        &left_batch.columns[left_fb_idx],
+                        left_slice,
+                        spec.unmatched_null,
+                    )
+                } else {
+                    build_col.gather_bare_with_fallback(
+                        right_slice,
+                        &left_batch.columns[left_fb_idx],
+                        left_slice,
+                        spec.unmatched_null,
+                    )
+                }
             } else {
                 build_col.gather(right_slice, spec.unmatched)
             };
@@ -228,7 +241,11 @@ impl BatchHashJoinOperator {
         for spec in &self.plan.residual_right_specs {
             let build_col = &self.table.columns[spec.right_col];
             let col = if let Some(left_fb_idx) = spec.left_bare_fallback {
-                build_col.gather_bare_with_fallback(cand_right, &left_batch.columns[left_fb_idx], cand_left, false)
+                if spec.prefer_left_bare {
+                    build_col.gather_bare_prefer_left(cand_right, &left_batch.columns[left_fb_idx], cand_left, false)
+                } else {
+                    build_col.gather_bare_with_fallback(cand_right, &left_batch.columns[left_fb_idx], cand_left, false)
+                }
             } else {
                 build_col.gather(cand_right, UnmatchedFill::Missing)
             };
@@ -249,7 +266,7 @@ impl BatchHashJoinOperator {
         left_indices.clear();
         right_indices.clear();
 
-        let is_left_join = self.join_type == LogicalJoinType::Left;
+        let is_left_join = matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right);
         let mut is_identity = matches!(left_batch.selection, SelectionVector::All);
 
         // Tight specialized loop for DenseInt64 + All-selected Int64 probe column (e.g. s_join_100mb).
@@ -362,7 +379,7 @@ impl BatchHashJoinOperator {
     /// order and LEFT JOIN unmatched fallback when all candidates fail the residual.
     fn probe_batch_with_residual(&mut self, mut left_batch: ColumnBatch) -> StreamResult<Option<ColumnBatch>> {
         let residual = self.residual.clone().expect("residual present");
-        let is_left_join = self.join_type == LogicalJoinType::Left;
+        let is_left_join = matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right);
 
         // Track candidate pairs and per-probe-row spans `(left_row, start_cand, end_cand)`.
         let mut cand_left: Vec<u32> = Vec::with_capacity(BATCH_SIZE);

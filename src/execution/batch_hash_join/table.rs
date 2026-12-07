@@ -651,6 +651,8 @@ impl HashJoinTable {
         let mut scopes = left_scopes.to_vec();
         let mut right_specs = Vec::new();
 
+        let prefer_left_bare = join_type == LogicalJoinType::Right;
+
         for (c, rname) in self.names.iter().enumerate() {
             let rtype = self.columns[c].column_type();
             let rscope = self.scopes.get(c).cloned();
@@ -686,6 +688,7 @@ impl HashJoinTable {
                                 unmatched: UnmatchedFill::Missing,
                                 left_bare_fallback: None,
                                 unmatched_null: false,
+                                prefer_left_bare: false,
                             });
                         }
                         if want_bare {
@@ -697,6 +700,7 @@ impl HashJoinTable {
                                 unmatched: UnmatchedFill::Missing,
                                 left_bare_fallback: Some(lcol),
                                 unmatched_null: false,
+                                prefer_left_bare: false,
                             });
                         }
                     } else {
@@ -709,6 +713,7 @@ impl HashJoinTable {
                             unmatched: UnmatchedFill::Missing,
                             left_bare_fallback: fallback,
                             unmatched_null: false,
+                            prefer_left_bare: false,
                         });
                     }
                 }
@@ -724,6 +729,7 @@ impl HashJoinTable {
                                 unmatched: UnmatchedFill::Missing,
                                 left_bare_fallback: None,
                                 unmatched_null: false,
+                                prefer_left_bare: false,
                             });
                         }
                         continue;
@@ -750,10 +756,12 @@ impl HashJoinTable {
                                 unmatched: UnmatchedFill::Missing,
                                 left_bare_fallback: None,
                                 unmatched_null: false,
+                                prefer_left_bare: false,
                             });
                         }
                     }
-                    // Emit BareOnly column when accessed bare (unmatched -> NULL if in row 0, else left fallback).
+                    // Emit BareOnly column when accessed bare (unmatched -> NULL if in row 0, else left fallback;
+                    // for swapped RIGHT JOIN, left shadows right on both matched and unmatched rows).
                     if want_bare {
                         let unmatched_null = self.first_row_present[c];
                         let unmatched = if unmatched_null {
@@ -773,6 +781,7 @@ impl HashJoinTable {
                             unmatched,
                             left_bare_fallback: left_bare_col,
                             unmatched_null,
+                            prefer_left_bare,
                         });
                     }
                 }
@@ -810,6 +819,7 @@ impl HashJoinTable {
                     unmatched: UnmatchedFill::Missing,
                     left_bare_fallback: None,
                     unmatched_null: false,
+                    prefer_left_bare: false,
                 });
                 residual_names.push(rname.clone());
                 residual_scopes.push(ColumnScope::BareOnly);
@@ -818,6 +828,7 @@ impl HashJoinTable {
                     unmatched: UnmatchedFill::Missing,
                     left_bare_fallback: Some(lcol),
                     unmatched_null: false,
+                    prefer_left_bare,
                 });
             } else {
                 residual_names.push(rname.clone());
@@ -827,6 +838,7 @@ impl HashJoinTable {
                     unmatched: UnmatchedFill::Missing,
                     left_bare_fallback: left_bare_col,
                     unmatched_null: false,
+                    prefer_left_bare: prefer_left_bare && left_bare_col.is_some(),
                 });
             }
         }

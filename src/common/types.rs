@@ -355,38 +355,54 @@ pub(crate) enum DatePartUnit {
 }
 
 pub(crate) fn parse_date_part_unit(s: &str) -> ParseDatePartResult<DatePartUnit> {
-    match s {
-        "second" => Ok(DatePartUnit::Second),
-        "minute" => Ok(DatePartUnit::Minute),
-        "hour" => Ok(DatePartUnit::Hour),
-        "day" => Ok(DatePartUnit::Day),
-        "month" => Ok(DatePartUnit::Month),
-        "year" => Ok(DatePartUnit::Year),
-        _ => Err(ParseDatePartError::UnknownDatePartUnit),
+    if s.eq_ignore_ascii_case("second") {
+        Ok(DatePartUnit::Second)
+    } else if s.eq_ignore_ascii_case("minute") {
+        Ok(DatePartUnit::Minute)
+    } else if s.eq_ignore_ascii_case("hour") {
+        Ok(DatePartUnit::Hour)
+    } else if s.eq_ignore_ascii_case("day") {
+        Ok(DatePartUnit::Day)
+    } else if s.eq_ignore_ascii_case("month") {
+        Ok(DatePartUnit::Month)
+    } else if s.eq_ignore_ascii_case("year") {
+        Ok(DatePartUnit::Year)
+    } else {
+        Err(ParseDatePartError::UnknownDatePartUnit)
     }
 }
 
 pub(crate) fn parse_time_interval_unit(s: &str, plural: bool) -> ParseTimeIntervalResult<TimeIntervalUnit> {
     if plural {
-        match s {
-            "seconds" => Ok(TimeIntervalUnit::Second),
-            "minutes" => Ok(TimeIntervalUnit::Minute),
-            "hours" => Ok(TimeIntervalUnit::Hour),
-            "days" => Ok(TimeIntervalUnit::Day),
-            "months" => Ok(TimeIntervalUnit::Month),
-            "years" => Ok(TimeIntervalUnit::Year),
-            _ => Err(ParseTimeIntervalError::UnknownTimeUnit),
+        if s.eq_ignore_ascii_case("seconds") {
+            Ok(TimeIntervalUnit::Second)
+        } else if s.eq_ignore_ascii_case("minutes") {
+            Ok(TimeIntervalUnit::Minute)
+        } else if s.eq_ignore_ascii_case("hours") {
+            Ok(TimeIntervalUnit::Hour)
+        } else if s.eq_ignore_ascii_case("days") {
+            Ok(TimeIntervalUnit::Day)
+        } else if s.eq_ignore_ascii_case("months") {
+            Ok(TimeIntervalUnit::Month)
+        } else if s.eq_ignore_ascii_case("years") {
+            Ok(TimeIntervalUnit::Year)
+        } else {
+            Err(ParseTimeIntervalError::UnknownTimeUnit)
         }
+    } else if s.eq_ignore_ascii_case("second") {
+        Ok(TimeIntervalUnit::Second)
+    } else if s.eq_ignore_ascii_case("minute") {
+        Ok(TimeIntervalUnit::Minute)
+    } else if s.eq_ignore_ascii_case("hour") {
+        Ok(TimeIntervalUnit::Hour)
+    } else if s.eq_ignore_ascii_case("day") {
+        Ok(TimeIntervalUnit::Day)
+    } else if s.eq_ignore_ascii_case("month") {
+        Ok(TimeIntervalUnit::Month)
+    } else if s.eq_ignore_ascii_case("year") {
+        Ok(TimeIntervalUnit::Year)
     } else {
-        match s {
-            "second" => Ok(TimeIntervalUnit::Second),
-            "minute" => Ok(TimeIntervalUnit::Minute),
-            "hour" => Ok(TimeIntervalUnit::Hour),
-            "day" => Ok(TimeIntervalUnit::Day),
-            "month" => Ok(TimeIntervalUnit::Month),
-            "year" => Ok(TimeIntervalUnit::Year),
-            _ => Err(ParseTimeIntervalError::UnknownTimeUnit),
-        }
+        Err(ParseTimeIntervalError::UnknownTimeUnit)
     }
 }
 
@@ -395,12 +411,17 @@ pub(crate) fn parse_time_interval(s: &str) -> ParseTimeIntervalResult<TimeInterv
         if let Some(split_at) = s.find(|c: char| !c.is_ascii_digit()) {
             if split_at > 0 {
                 let n = s[..split_at].parse::<u32>()?;
-                let unit = match &s[split_at..] {
-                    "s" => TimeIntervalUnit::Second,
-                    "m" => TimeIntervalUnit::Minute,
-                    "h" => TimeIntervalUnit::Hour,
-                    "d" => TimeIntervalUnit::Day,
-                    _ => return Err(ParseTimeIntervalError::UnknownTimeUnit),
+                let suffix = &s[split_at..];
+                let unit = if suffix.eq_ignore_ascii_case("s") {
+                    TimeIntervalUnit::Second
+                } else if suffix.eq_ignore_ascii_case("m") {
+                    TimeIntervalUnit::Minute
+                } else if suffix.eq_ignore_ascii_case("h") {
+                    TimeIntervalUnit::Hour
+                } else if suffix.eq_ignore_ascii_case("d") {
+                    TimeIntervalUnit::Day
+                } else {
+                    return Err(ParseTimeIntervalError::UnknownTimeUnit);
                 };
                 return Ok(TimeInterval { n, unit });
             }

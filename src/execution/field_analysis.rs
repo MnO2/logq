@@ -885,8 +885,10 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                 left, right, join_type, ..
             } => {
                 use crate::execution::types::LogicalJoinType;
-                let left_null = nullable || matches!(join_type, LogicalJoinType::Right);
-                let right_null = nullable || matches!(join_type, LogicalJoinType::Left);
+                // Both `Left` and swapped `Right` keep the preserved probe side in `left`
+                // and the nullable build side in `right`.
+                let left_null = nullable;
+                let right_null = nullable || matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right);
                 collect_aliases(left, left_null, out, nullable_aliases)
                     && collect_aliases(right, right_null, out, nullable_aliases)
             }

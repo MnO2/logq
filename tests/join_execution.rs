@@ -563,3 +563,72 @@ fn limit_over_hash_join_spills_under_tight_max_memory() {
         }
     }
 }
+
+#[test]
+fn right_join_bare_column_precedence_and_star_order() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let c_path = dir.path().join("c.jsonl");
+    let a_bytes = concat!(
+        "{\"id\":1,\"shared\":\"from_a\",\"x\":\"alpha\"}\n",
+        "{\"id\":3,\"shared\":\"from_a3\",\"x\":\"gamma\"}\n",
+    )
+    .as_bytes();
+    let b_bytes = concat!(
+        "{\"id\":1,\"shared\":\"from_b1\",\"y\":\"one\"}\n",
+        "{\"id\":2,\"shared\":\"from_b2\",\"y\":\"two\"}\n",
+        "{\"id\":4,\"y\":\"four\"}\n",
+    )
+    .as_bytes();
+    let c_bytes = b"{\"tag\":\"c1\"}\n";
+    fs::write(&a_path, a_bytes).unwrap();
+    fs::write(&b_path, b_bytes).unwrap();
+    fs::write(&c_path, c_bytes).unwrap();
+
+    // Bare `id` and `shared` come from `b` (right table) on matched and unmatched rows;
+    // when `b` lacks `shared` (id=4, unmatched), `a`'s NULL-padded `shared` is visible.
+    let bare_sql = "select id, shared, a.id as aid, b.id as bid, x, y from a right join b on a.id = b.id";
+    let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b_path)], bare_sql, "json");
+    assert!(oracle.status.success(), "{}", String::from_utf8_lossy(&oracle.stderr));
+    let expected = serde_json::json!([
+        {"id": 1, "shared": "from_b1", "aid": 1, "bid": 1, "x": "alpha", "y": "one"},
+        {"id": 2, "shared": "from_b2", "aid": null, "bid": 2, "x": null, "y": "two"},
+        {"id": 4, "shared": null, "aid": null, "bid": 4, "x": null, "y": "four"},
+    ]);
+    let oracle_json: serde_json::Value = serde_json::from_slice(&oracle.stdout).unwrap();
+    assert_eq!(oracle_json, expected);
+
+    for threads in [1, 4] {
+        let out = run_join_files(&[("a", &a_path), ("b", &b_path)], bare_sql, threads, "json");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(actual, expected, "batch threads={threads} mismatch");
+    }
+
+    // SELECT * FROM a RIGHT JOIN b also preserves bare `id` from `b` on unmatched rows.
+    let star_sql = "select * from a right join b on a.id = b.id";
+    let star_out = run_join_files(&[("a", &a_path), ("b", &b_path)], star_sql, 1, "json");
+    assert!(
+        star_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&star_out.stderr)
+    );
+    let star_json: serde_json::Value = serde_json::from_slice(&star_out.stdout).unwrap();
+    let arr = star_json.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[1]["id"], serde_json::json!(2));
+    assert_eq!(arr[1]["x"], serde_json::Value::Null);
+    assert_eq!(arr[1]["y"], serde_json::json!("two"));
+
+    // Chaining CROSS JOIN after INNER JOIN parses and executes cleanly.
+    let cross_sql = "select a.id, b.y, c.tag from a inner join b on a.id = b.id cross join c";
+    let cross_out = run_join_files(&[("a", &a_path), ("b", &b_path), ("c", &c_path)], cross_sql, 1, "json");
+    assert!(
+        cross_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cross_out.stderr)
+    );
+    let cross_json: serde_json::Value = serde_json::from_slice(&cross_out.stdout).unwrap();
+    assert_eq!(cross_json, serde_json::json!([{"id": 1, "y": "one", "tag": "c1"}]));
+}

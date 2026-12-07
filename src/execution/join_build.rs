@@ -102,12 +102,10 @@ pub(crate) fn planned_build(left: &Node, right: &Node, join_type: LogicalJoinTyp
 }
 
 /// The build side for a join of `join_type` over inputs of `sizes` bytes (left, right).
-fn choose(hook: Option<Hook>, join_type: LogicalJoinType, sizes: Option<(u64, u64)>) -> BuildSide {
-    // INNER and LEFT equi-joins both support left-side bucketed build (`bucketJoin_eq_joinSpec`
-    // in `lean/Logq/Join.lean`); RIGHT joins keep the right-side build.
-    if !matches!(join_type, LogicalJoinType::Inner | LogicalJoinType::Left) {
-        return BuildSide::Right;
-    }
+fn choose(hook: Option<Hook>, _join_type: LogicalJoinType, sizes: Option<(u64, u64)>) -> BuildSide {
+    // INNER, LEFT, and swapped RIGHT equi-joins all keep the probe side in `left` and the
+    // build side in `right`, so all three support left-side bucketed build
+    // (`bucketJoin_eq_joinSpec` in `lean/Logq/Join.lean`).
     match (hook, sizes) {
         (Some(Hook::Left | Hook::RequireLeft), _) => BuildSide::Left,
         (Some(Hook::Right), _) => BuildSide::Right,
@@ -236,7 +234,7 @@ fn build_tables(
     ctx: crate::execution::types::BatchPlanCtx<'_>,
 ) -> Option<(Arc<HashJoinTable>, Arc<HashJoinTable>)> {
     let tracker = HashJoinTable::build_tracker(ctx.options.memory.clone());
-    let is_left_outer = join_type == LogicalJoinType::Left;
+    let is_left_outer = matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right);
 
     // The left input is read to its end and closed before the right one is opened.
     let left_fields = left.compute_required_fields_for_batch();
@@ -316,7 +314,7 @@ mod tests {
             assert_eq!(choose(None, LogicalJoinType::Left, sizes), side, "LEFT JOIN {sizes:?}");
             assert_eq!(
                 choose(None, LogicalJoinType::Right, sizes),
-                Right,
+                side,
                 "RIGHT JOIN {sizes:?}"
             );
             assert_eq!(choose(Some(Hook::Left), Inner, sizes), Left, "hook left {sizes:?}");
@@ -333,7 +331,7 @@ mod tests {
             );
             assert_eq!(
                 choose(Some(Hook::Left), LogicalJoinType::Right, sizes),
-                Right,
+                Left,
                 "hook, RIGHT JOIN"
             );
         }

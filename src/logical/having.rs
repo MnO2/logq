@@ -296,18 +296,43 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
                 "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
             ));
         }
+        if query.having_expr_opt.as_ref().is_some_and(|h| has_aggregate(&h.expr)) {
+            return Err(ParseError::InvalidArguments(
+                "HAVING aggregates are not supported with SELECT VALUE".into(),
+            ));
+        }
         return Ok(HavingRewrite::default());
     };
     let mut reserved = reserved_names(query);
     let mut output_counts: HashMap<String, usize> = HashMap::new();
     let mut bindings = Vec::new();
     let group_count = query.group_by_exprs_opt.as_ref().map_or(0, |group| group.exprs.len());
+    let group_as_var = query
+        .group_by_exprs_opt
+        .as_ref()
+        .and_then(|group| group.group_as_clause.as_deref());
+    // Mirror `resolve_group_by_keys`: a non-aggregate aliased SELECT expression supplies the
+    // output name for a matching unaliased GROUP BY expression.
+    let mut select_expr_to_alias: Vec<(&Expression, &str)> = Vec::new();
+    for item in selected {
+        if let SelectExpression::Expression(expr, Some(alias)) = item {
+            if aggregate_call_parts(expr).is_none() {
+                select_expr_to_alias.push((expr.as_ref(), alias.as_str()));
+            }
+        }
+    }
     if let Some(group) = &query.group_by_exprs_opt {
         for (position, reference) in group.exprs.iter().enumerate() {
             reserve_expression(&reference.column_expr, &mut reserved);
             let name = reference
                 .as_clause
                 .clone()
+                .or_else(|| {
+                    select_expr_to_alias
+                        .iter()
+                        .find(|(se, _)| *se == &reference.column_expr)
+                        .map(|(_, alias)| (*alias).to_string())
+                })
                 .unwrap_or_else(|| match &reference.column_expr {
                     Expression::Column(path) if matches!(path.path_segments.last(), Some(PathSegment::AttrName(_))) => {
                         path.unwrap_last()
@@ -321,6 +346,7 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
             reserved.insert(name.clone());
         }
     }
+    let mut agg_slot_count = 0usize;
     for selected in selected {
         if let SelectExpression::Expression(expression, alias) = selected {
             reserve_expression(expression, &mut reserved);
@@ -330,9 +356,20 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
             if aggregate_call_parts(expression).is_some() {
                 let name = alias
                     .clone()
-                    .unwrap_or_else(|| format!("_{}", group_count + bindings.len() + 1));
+                    .unwrap_or_else(|| format!("_{}", group_count + agg_slot_count + 1));
+                agg_slot_count += 1;
                 *output_counts.entry(name.clone()).or_default() += 1;
                 bindings.push((canonical_aggregate(expression), name));
+            } else if let Some(group_as) = group_as_var {
+                if matches!(
+                    expression.as_ref(),
+                    Expression::Column(path)
+                        if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(v)] if v == group_as)
+                ) {
+                    let name = alias.clone().unwrap_or_else(|| group_as.to_string());
+                    agg_slot_count += 1;
+                    *output_counts.entry(name).or_default() += 1;
+                }
             }
         }
     }

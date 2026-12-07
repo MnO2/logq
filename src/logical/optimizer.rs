@@ -364,6 +364,7 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
             let child = match child {
                 Node::Map(named_list, map_source) => {
                     let mut deduped = Vec::with_capacity(named_list.len());
+                    let mut dropped_any = false;
                     for (i, item) in named_list.iter().enumerate() {
                         if let Named::Expression(Expression::Variable(path), Some(alias)) = item {
                             // Drop earlier identical pure variable projection if a later entry
@@ -376,6 +377,15 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
                                 )
                             });
                             if duplicated_later {
+                                dropped_any = true;
+                                continue;
+                            }
+                        }
+                        if dropped_any {
+                            // Preserve the pre-dedup positional `_i` slot name so dropping earlier
+                            // duplicates never shifts later anonymous projections onto user columns.
+                            if let Named::Expression(expr, None) = item {
+                                deduped.push(Named::Expression(expr.clone(), Some(format!("_{i}"))));
                                 continue;
                             }
                         }

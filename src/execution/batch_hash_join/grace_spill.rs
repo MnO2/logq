@@ -338,7 +338,7 @@ impl GraceHashJoinOperator {
         });
 
         let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut absent_writer = if join_type == LogicalJoinType::Left {
+        let mut absent_writer = if matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
             Some(SpillBlockWriter::create(flush_bytes)?)
         } else {
             None
@@ -487,7 +487,7 @@ fn process_grace_partition(
     earliest_error: &mut Option<(u64, StreamError)>,
 ) -> StreamResult<()> {
     let Some(rseg) = right_seg else {
-        if cfg.join_type == LogicalJoinType::Left {
+        if matches!(cfg.join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
             let empty_table = HashJoinTable::empty_with_metadata(
                 cfg.right_names.clone(),
                 cfg.right_scopes.clone(),

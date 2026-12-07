@@ -76,25 +76,11 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // array_join: Join array elements with delimiter, optional null replacement
-    // Uses Custom null handling because array elements can be null
     registry.register(FunctionDef {
         name: "array_join".to_string(),
         arity: Arity::Range(2, 3),
-        null_handling: NullHandling::Custom,
+        null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
-            // If the array itself is Missing or Null, propagate
-            match &args[0] {
-                Value::Missing => return Ok(Value::Missing),
-                Value::Null => return Ok(Value::Null),
-                _ => {}
-            }
-            // If the delimiter is Missing or Null, propagate
-            match &args[1] {
-                Value::Missing => return Ok(Value::Missing),
-                Value::Null => return Ok(Value::Null),
-                _ => {}
-            }
-
             let arr = match &args[0] {
                 Value::Array(a) => a,
                 _ => return Err(ExpressionError::InvalidArguments),
@@ -106,8 +92,6 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
 
             let null_replacement = if args.len() == 3 {
                 match &args[2] {
-                    Value::Missing => return Ok(Value::Missing),
-                    Value::Null => return Ok(Value::Null),
                     Value::String(s) => Some(s.to_string()),
                     _ => return Err(ExpressionError::InvalidArguments),
                 }
@@ -131,7 +115,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // array_min: Return minimum element from numeric array (exact Int64/Float64 comparison)
+    // array_min: Return minimum non-null/non-missing element using ORDER BY's total ordering
     registry.register(FunctionDef {
         name: "array_min".to_string(),
         arity: Arity::Exact(1),
@@ -140,7 +124,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             Value::Array(arr) => {
                 let mut min_val: Option<&Value> = None;
                 for v in arr {
-                    if matches!(v, Value::Int(_) | Value::Float(_))
+                    if !matches!(v, Value::Null | Value::Missing)
                         && min_val.is_none_or(|cur| {
                             crate::execution::prefix_sort::compare_values(v, cur) == std::cmp::Ordering::Less
                         })
@@ -157,7 +141,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // array_max: Return maximum element from numeric array (exact Int64/Float64 comparison)
+    // array_max: Return maximum non-null/non-missing element using ORDER BY's total ordering
     registry.register(FunctionDef {
         name: "array_max".to_string(),
         arity: Arity::Exact(1),
@@ -166,7 +150,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             Value::Array(arr) => {
                 let mut max_val: Option<&Value> = None;
                 for v in arr {
-                    if matches!(v, Value::Int(_) | Value::Float(_))
+                    if !matches!(v, Value::Null | Value::Missing)
                         && max_val.is_none_or(|cur| {
                             crate::execution::prefix_sort::compare_values(cur, v) == std::cmp::Ordering::Less
                         })

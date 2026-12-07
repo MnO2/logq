@@ -100,7 +100,15 @@ fn desugar_select_clause(clause: SelectClause) -> SelectClause {
         SelectClause::SelectExpressions(exprs) => {
             SelectClause::SelectExpressions(exprs.into_iter().map(desugar_select_expr).collect())
         }
-        other => other,
+        SelectClause::ValueConstructor(vc) => SelectClause::ValueConstructor(match vc {
+            ValueConstructor::Expression(expr) => ValueConstructor::Expression(desugar_expr(expr)),
+            ValueConstructor::TupleConstructor(tc) => ValueConstructor::TupleConstructor(TupleConstructor {
+                key_values: tc.key_values.into_iter().map(|(k, v)| (k, desugar_expr(v))).collect(),
+            }),
+            ValueConstructor::ArrayConstructor(ac) => ValueConstructor::ArrayConstructor(ArrayConstructor {
+                values: ac.values.into_iter().map(desugar_expr).collect(),
+            }),
+        }),
     }
 }
 
@@ -128,10 +136,20 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
             let else_expr = cwe.else_expr.map(|e| Box::new(desugar_expr(*e)));
             Expression::CaseWhenExpression(CaseWhenExpression { branches, else_expr })
         }
-        Expression::FuncCall(ref name, ref args, _) if name.eq_ignore_ascii_case("coalesce") => desugar_coalesce(args),
-        Expression::FuncCall(ref name, ref args, _) if name.eq_ignore_ascii_case("nullif") => desugar_nullif(args),
+        Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("coalesce") => {
+            desugar_coalesce(name, args)
+        }
+        Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("nullif") => {
+            desugar_nullif(name, args)
+        }
         Expression::FuncCall(name, args, within) => {
             let args = args.into_iter().map(desugar_select_expr).collect();
+            let within = within.map(|w| {
+                WithinGroupClause::new(OrderByExpression::new(vec![OrderingTerm {
+                    expr: desugar_expr(w.ordering_term.expr),
+                    ordering: w.ordering_term.ordering,
+                }]))
+            });
             Expression::FuncCall(name, args, within)
         }
         Expression::DistinctFuncCall(name, args) => {
@@ -208,12 +226,19 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
 ///   CASE WHEN a IS NOT NULL AND a IS NOT MISSING THEN a
 ///        ELSE COALESCE(b, c, ...) END
 /// Base cases: COALESCE() → NULL, COALESCE(a) → a
-fn desugar_coalesce(args: &[SelectExpression]) -> Expression {
+fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
+    if args.iter().any(|se| matches!(se, SelectExpression::Star)) {
+        return Expression::FuncCall(
+            name.to_string(),
+            args.iter().cloned().map(desugar_select_expr).collect(),
+            None,
+        );
+    }
     let exprs: Vec<Expression> = args
         .iter()
-        .filter_map(|se| match se {
-            SelectExpression::Expression(e, _) => Some((**e).clone()),
-            _ => None,
+        .map(|se| match se {
+            SelectExpression::Expression(e, _) => (**e).clone(),
+            SelectExpression::Star => unreachable!(),
         })
         .collect();
 
@@ -230,7 +255,7 @@ fn desugar_coalesce(args: &[SelectExpression]) -> Expression {
         .iter()
         .map(|e| SelectExpression::Expression(Box::new(e.clone()), None))
         .collect();
-    let rest = desugar_coalesce(&rest_args);
+    let rest = desugar_coalesce(name, &rest_args);
 
     Expression::CaseWhenExpression(CaseWhenExpression {
         branches: vec![(
@@ -246,19 +271,22 @@ fn desugar_coalesce(args: &[SelectExpression]) -> Expression {
 }
 
 /// NULLIF(a, b) → CASE WHEN a = b THEN NULL ELSE a END
-fn desugar_nullif(args: &[SelectExpression]) -> Expression {
+fn desugar_nullif(name: &str, args: &[SelectExpression]) -> Expression {
+    if args.len() != 2 || args.iter().any(|se| matches!(se, SelectExpression::Star)) {
+        // Invalid NULLIF — preserve arguments so planner rejects it cleanly
+        return Expression::FuncCall(
+            name.to_string(),
+            args.iter().cloned().map(desugar_select_expr).collect(),
+            None,
+        );
+    }
     let exprs: Vec<Expression> = args
         .iter()
-        .filter_map(|se| match se {
-            SelectExpression::Expression(e, _) => Some((**e).clone()),
-            _ => None,
+        .map(|se| match se {
+            SelectExpression::Expression(e, _) => (**e).clone(),
+            SelectExpression::Star => unreachable!(),
         })
         .collect();
-
-    if exprs.len() != 2 {
-        // Invalid NULLIF — return as-is (will error at execution)
-        return Expression::FuncCall("nullif".to_string(), args.to_vec(), None);
-    }
 
     let a = desugar_expr(exprs[0].clone());
     let b = desugar_expr(exprs[1].clone());
