@@ -83,11 +83,12 @@ fn to_bindings_for_ref(
         .clone()
         .or_else(|| include_base_name.then(|| get_alias_for_ref(table_reference)));
     if let Some(name) = name {
+        let preserve_source = path_expr.path_segments.is_empty();
         vec![common::Binding {
             path_expr,
             name,
             idx_name: table_reference.at_clause.clone(),
-            preserve_source: table_reference.as_clause.is_none(),
+            preserve_source,
         }]
     } else {
         vec![]
@@ -338,8 +339,7 @@ fn build_table_ref_node(
             }
             if include_table_scopes || table_ref.as_clause.is_some() {
                 let alias = get_alias_for_ref(table_ref);
-                let preserve_bare = table_ref.as_clause.is_none();
-                return Ok(types::Node::Alias(alias, preserve_bare, Box::new(cte_node.clone())));
+                return Ok(types::Node::Alias(alias, true, Box::new(cte_node.clone())));
             }
             return Ok(cte_node.clone());
         }

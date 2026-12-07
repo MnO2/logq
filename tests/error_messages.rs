@@ -70,7 +70,7 @@ fn representative_failures_have_stable_diagnostic_categories() {
         },
         ErrorCase {
             name: "trailing_input",
-            query: "select * from it trailing",
+            query: "select * from it limit 1 trailing",
             expected: "error: unexpected input",
         },
         ErrorCase {

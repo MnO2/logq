@@ -583,11 +583,36 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
     Ok((rest, PathExpr::new(segments)))
 }
 
+/// Parse an implicit table alias (omitting `AS`, e.g. `FROM it a`) without consuming
+/// SQL clause keywords or raising a hard `Failure` when followed by a clause keyword.
+fn non_keyword_table_alias(input: &str) -> IResult<&str, &str, nom::error::Error<&str>> {
+    fn is_alphanumeric_or_underscore(chr: char) -> bool {
+        chr.is_alphanumeric() || chr == '_'
+    }
+    let (rest, ident) = input.split_at_position1_complete(
+        |item| !is_alphanumeric_or_underscore(item.as_char()),
+        nom::error::ErrorKind::Alpha,
+    )?;
+    let starts_digit = ident.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+    let all_underscore = ident.bytes().all(|b| b == b'_');
+    if starts_digit || all_underscore || is_keyword(ident) || ident.eq_ignore_ascii_case("offset") {
+        Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Alpha,
+        )))
+    } else {
+        Ok((rest, ident))
+    }
+}
+
 fn table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Error<&str>> {
     map(
         tuple((
             path_expr,
-            opt(preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier)),
+            opt(alt((
+                preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier),
+                preceded(ws1, non_keyword_table_alias),
+            ))),
             opt(preceded(tuple((ws0, tag_no_case("at"), ws1)), identifier)),
         )),
         |(path_expr, as_clause, at_clause)| {

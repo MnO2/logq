@@ -16,9 +16,9 @@
 //!   the first error are those of the right-side build. Swapping the inputs instead would
 //!   change the order (`swap_changes_order`, `swap_changes_first`).
 
-use crate::common::types::{Value, apply_path_to_value};
-use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, TypedColumn};
-use crate::syntax::ast::{PathExpr, PathSegment};
+use crate::common::types::Value;
+use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ResolvedColumn, TypedColumn, eval_resolved_column};
+use crate::syntax::ast::PathExpr;
 use hashbrown::DefaultHashBuilder;
 use std::hash::{BuildHasher, Hasher};
 
@@ -66,22 +66,13 @@ fn hash_bytes(hasher: &DefaultHashBuilder, bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-/// Extract a scalar value from a batch using a resolved `(col_idx, next_segment)` path.
-fn extract_path_value(batch: &ColumnBatch, row: usize, path: &PathExpr, col_idx: usize, next_segment: usize) -> Value {
-    if next_segment >= path.path_segments.len() {
-        return BatchToRowAdapter::extract_value(&batch.columns[col_idx], row);
+/// Extract a scalar value from a batch using a [`ResolvedColumn`] path.
+fn extract_path_value(batch: &ColumnBatch, row: usize, path: &PathExpr, resolved: ResolvedColumn) -> Value {
+    let root = BatchToRowAdapter::extract_value(&batch.columns[resolved.index], row);
+    if resolved.is_direct(path) {
+        return root;
     }
-    let root = BatchToRowAdapter::extract_value(&batch.columns[col_idx], row);
-    if let PathSegment::ArrayIndex(_, arr_idx) = &path.path_segments[next_segment] {
-        return match root {
-            Value::Array(values) => values
-                .get(*arr_idx)
-                .map(|v| apply_path_to_value(path, next_segment + 1, v))
-                .unwrap_or(Value::Missing),
-            _ => Value::Missing,
-        };
-    }
-    apply_path_to_value(path, next_segment, &root)
+    eval_resolved_column(path, resolved, &root)
 }
 
 /// Check whether row `row` in `col` is `NULL` or `MISSING`.

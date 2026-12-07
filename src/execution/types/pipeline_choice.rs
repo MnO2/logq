@@ -430,6 +430,10 @@ impl Node {
 
     pub(super) fn prefix_requires_row_scan(&self) -> bool {
         match self {
+            // Standard input under prefix LIMIT stays on the line-by-line row reader so
+            // streaming pipes (e.g. `tail -f access.log | logq '... limit 10'`) exit as soon
+            // as the requested rows arrive instead of blocking to fill a chunk/batch.
+            Node::DataSource(DataSource::Stdin(..), _) => true,
             Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), _) => {
                 format == "jsonl" || crate::execution::datasource::is_delimited_format(format)
             }

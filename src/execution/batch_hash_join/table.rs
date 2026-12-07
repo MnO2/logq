@@ -3,7 +3,8 @@
 use super::*;
 use crate::common::types::Value;
 use crate::execution::batch::{
-    BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType, TypedColumn, resolve_column_path,
+    BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType, ResolvedColumn, TypedColumn,
+    resolve_column_path_detail,
 };
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::group_key::encode_column;
@@ -19,20 +20,18 @@ use std::sync::Arc;
 
 /// Resolved build-side key paths and optional single-column specialization index.
 struct ResolvedBuildKeys {
-    resolved: Vec<Option<(usize, usize)>>,
+    resolved: Vec<Option<ResolvedColumn>>,
     direct_single_key: Option<usize>,
 }
 
 impl ResolvedBuildKeys {
     fn resolve(names: &[String], scopes: &[ColumnScope], key_fields: &[PathExpr]) -> Self {
-        let resolved: Vec<Option<(usize, usize)>> = key_fields
+        let resolved: Vec<Option<ResolvedColumn>> = key_fields
             .iter()
-            .map(|p| resolve_column_path(names, scopes, p))
+            .map(|p| resolve_column_path_detail(names, scopes, p))
             .collect();
         let direct_single_key = if key_fields.len() == 1 {
-            resolved[0]
-                .filter(|&(_, next)| next >= key_fields[0].path_segments.len())
-                .map(|(col_idx, _)| col_idx)
+            resolved[0].filter(|r| r.is_direct(&key_fields[0])).map(|r| r.index)
         } else {
             None
         };
@@ -44,15 +43,15 @@ impl ResolvedBuildKeys {
 
     fn key_is_absent(&self, batch: &ColumnBatch, row: usize, key_fields: &[PathExpr]) -> bool {
         for (k_idx, key_path) in key_fields.iter().enumerate() {
-            let Some((col_idx, next_seg)) = self.resolved[k_idx] else {
+            let Some(res) = self.resolved[k_idx] else {
                 return true;
             };
-            if next_seg >= key_path.path_segments.len() {
-                if is_column_absent(&batch.columns[col_idx], row) {
+            if res.is_direct(key_path) {
+                if is_column_absent(&batch.columns[res.index], row) {
                     return true;
                 }
             } else {
-                let v = extract_path_value(batch, row, key_path, col_idx, next_seg);
+                let v = extract_path_value(batch, row, key_path, res);
                 if matches!(v, Value::Null | Value::Missing) {
                     return true;
                 }
@@ -64,11 +63,11 @@ impl ResolvedBuildKeys {
     fn encode_generic_key(&self, batch: &ColumnBatch, row: usize, key_fields: &[PathExpr], out: &mut Vec<u8>) {
         out.clear();
         for (k_idx, key_path) in key_fields.iter().enumerate() {
-            let (col_idx, next_seg) = self.resolved[k_idx].expect("checked non-absent");
-            if next_seg >= key_path.path_segments.len() {
-                encode_column(&batch.columns[col_idx], row, out);
+            let res = self.resolved[k_idx].expect("checked non-absent");
+            if res.is_direct(key_path) {
+                encode_column(&batch.columns[res.index], row, out);
             } else {
-                let val = extract_path_value(batch, row, key_path, col_idx, next_seg);
+                let val = extract_path_value(batch, row, key_path, res);
                 let tmp = TypedColumn::Mixed {
                     data: vec![val],
                     null: Bitmap::all_set(1),
@@ -859,7 +858,7 @@ impl HashJoinTable {
     pub(super) fn probe_head(
         &self,
         key_fields: &[PathExpr],
-        resolved: &[Option<(usize, usize)>],
+        resolved: &[Option<ResolvedColumn>],
         key_buf: &mut Vec<u8>,
         batch: &ColumnBatch,
         row: usize,

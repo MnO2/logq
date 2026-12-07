@@ -457,17 +457,48 @@ impl ColumnScope {
     }
 }
 
+/// Detailed resolution of a [`PathExpr`] against batch columns and scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedColumn {
+    pub(crate) index: usize,
+    pub(crate) next_segment: usize,
+    /// When `Some(idx)`, the column itself holds the array named in `PathSegment::ArrayIndex(col, idx)`,
+    /// so `idx` indexes directly into the column value before applying `path_segments[next_segment..]`.
+    pub(crate) direct_array_index: Option<usize>,
+}
+
+impl ResolvedColumn {
+    #[inline]
+    pub(crate) fn is_direct(&self, path: &crate::syntax::ast::PathExpr) -> bool {
+        self.direct_array_index.is_none() && self.next_segment >= path.path_segments.len()
+    }
+}
+
+/// Apply the trailing segments of a [`ResolvedColumn`] to the extracted column value.
+pub(crate) fn eval_resolved_column(
+    path: &crate::syntax::ast::PathExpr,
+    resolved: ResolvedColumn,
+    value: &Value,
+) -> Value {
+    if let Some(arr_idx) = resolved.direct_array_index {
+        match value {
+            Value::Array(values) => values
+                .get(arr_idx)
+                .map(|v| crate::common::types::apply_path_to_value(path, resolved.next_segment, v))
+                .unwrap_or(Value::Missing),
+            _ => Value::Missing,
+        }
+    } else {
+        crate::common::types::apply_path_to_value(path, resolved.next_segment, value)
+    }
+}
+
 /// Resolve a `PathExpr` against column `names` and optional table `scopes`.
-///
-/// Returns `(column_index, next_segment_idx)`:
-/// - `next_segment_idx == path.path_segments.len()` means a direct column read with no nested traversal.
-/// - Otherwise `path.path_segments[next_segment_idx..]` are remaining nested/array segments
-///   (if `path.path_segments[next_segment_idx]` is `ArrayIndex`, the array index applies to the column value).
-pub(crate) fn resolve_column_path(
+pub(crate) fn resolve_column_path_detail(
     names: &[String],
     scopes: &[ColumnScope],
     path: &crate::syntax::ast::PathExpr,
-) -> Option<(usize, usize)> {
+) -> Option<ResolvedColumn> {
     use crate::execution::field_analysis::{LEAF_COLUMN_PREFIX, leaf_column_name};
     use crate::syntax::ast::PathSegment;
 
@@ -501,20 +532,38 @@ pub(crate) fn resolve_column_path(
 
     let first = path.path_segments.first()?;
     if scopes.is_empty() {
-        if let Some(found) = find_leaf(&path.path_segments, &|_| true) {
-            return Some(found);
+        if let Some((index, next_segment)) = find_leaf(&path.path_segments, &|_| true) {
+            return Some(ResolvedColumn {
+                index,
+                next_segment,
+                direct_array_index: None,
+            });
         }
         return match first {
-            PathSegment::AttrName(name) => names.iter().rposition(|n| n == name).map(|i| (i, 1)),
-            PathSegment::ArrayIndex(name, _) => names.iter().rposition(|n| n == name).map(|i| (i, 0)),
+            PathSegment::AttrName(name) => names.iter().rposition(|n| n == name).map(|index| ResolvedColumn {
+                index,
+                next_segment: 1,
+                direct_array_index: None,
+            }),
+            PathSegment::ArrayIndex(name, arr_idx) => {
+                names.iter().rposition(|n| n == name).map(|index| ResolvedColumn {
+                    index,
+                    next_segment: 1,
+                    direct_array_index: Some(*arr_idx),
+                })
+            }
             _ => None,
         };
     }
     debug_assert_eq!(names.len(), scopes.len());
     if let PathSegment::AttrName(alias) = first {
         if scopes.iter().any(|s| s.matches_alias(alias)) {
-            if let Some((i, depth)) = find_leaf(&path.path_segments[1..], &|s| s.matches_alias(alias)) {
-                return Some((i, 1 + depth));
+            if let Some((index, depth)) = find_leaf(&path.path_segments[1..], &|s| s.matches_alias(alias)) {
+                return Some(ResolvedColumn {
+                    index,
+                    next_segment: 1 + depth,
+                    direct_array_index: None,
+                });
             }
             let second = path.path_segments.get(1)?;
             return match second {
@@ -522,32 +571,72 @@ pub(crate) fn resolve_column_path(
                     .iter()
                     .zip(scopes.iter())
                     .rposition(|(n, s)| s.matches_alias(alias) && n == col)
-                    .map(|i| (i, 2)),
-                PathSegment::ArrayIndex(col, _) => names
+                    .map(|index| ResolvedColumn {
+                        index,
+                        next_segment: 2,
+                        direct_array_index: None,
+                    }),
+                PathSegment::ArrayIndex(col, arr_idx) => names
                     .iter()
                     .zip(scopes.iter())
                     .rposition(|(n, s)| s.matches_alias(alias) && n == col)
-                    .map(|i| (i, 1)),
+                    .map(|index| ResolvedColumn {
+                        index,
+                        next_segment: 2,
+                        direct_array_index: Some(*arr_idx),
+                    }),
                 _ => None,
             };
         }
     }
-    if let Some(found) = find_leaf(&path.path_segments, &|s| s.allows_bare()) {
-        return Some(found);
+    if let Some((index, next_segment)) = find_leaf(&path.path_segments, &|s| s.allows_bare()) {
+        return Some(ResolvedColumn {
+            index,
+            next_segment,
+            direct_array_index: None,
+        });
     }
     match first {
         PathSegment::AttrName(col) => names
             .iter()
             .zip(scopes.iter())
             .rposition(|(n, s)| s.allows_bare() && n == col)
-            .map(|i| (i, 1)),
-        PathSegment::ArrayIndex(col, _) => names
+            .map(|index| ResolvedColumn {
+                index,
+                next_segment: 1,
+                direct_array_index: None,
+            }),
+        PathSegment::ArrayIndex(col, arr_idx) => names
             .iter()
             .zip(scopes.iter())
             .rposition(|(n, s)| s.allows_bare() && n == col)
-            .map(|i| (i, 0)),
+            .map(|index| ResolvedColumn {
+                index,
+                next_segment: 1,
+                direct_array_index: Some(*arr_idx),
+            }),
         _ => None,
     }
+}
+
+/// Resolve a `PathExpr` against column `names` and optional table `scopes`.
+///
+/// Returns `(column_index, next_segment_idx)`:
+/// - `next_segment_idx == path.path_segments.len()` means a direct column read with no nested traversal.
+/// - Otherwise trailing nested/array segments remain (`next_segment_idx < path.path_segments.len()`).
+pub(crate) fn resolve_column_path(
+    names: &[String],
+    scopes: &[ColumnScope],
+    path: &crate::syntax::ast::PathExpr,
+) -> Option<(usize, usize)> {
+    resolve_column_path_detail(names, scopes, path).map(|r| {
+        let next = if r.direct_array_index.is_some() {
+            r.next_segment.saturating_sub(1)
+        } else {
+            r.next_segment
+        };
+        (r.index, next)
+    })
 }
 
 /// Batch-oriented stream trait. Replaces RecordStream for SIMD operators.

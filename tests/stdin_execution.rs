@@ -117,11 +117,18 @@ fn stdin_answers_like_a_file() {
                 }
             }
             let plan = run(&["explain", "--table", &format!("it:{format}=stdin"), sql], None);
-            assert!(
-                String::from_utf8_lossy(&plan.stdout).starts_with("Execution pipeline: batch\n"),
-                "{format} {sql}: {}",
-                String::from_utf8_lossy(&plan.stdout)
-            );
+            let plan_text = String::from_utf8_lossy(&plan.stdout);
+            if sql == "select s from it limit 3" {
+                assert!(
+                    plan_text.starts_with("Execution pipeline: row\n"),
+                    "prefix LIMIT on stdin should stay demand-driven on row pipeline ({format} {sql}): {plan_text}"
+                );
+            } else {
+                assert!(
+                    plan_text.starts_with("Execution pipeline: batch\n"),
+                    "{format} {sql}: {plan_text}"
+                );
+            }
         }
     }
 }
@@ -377,5 +384,93 @@ fn stdin_auto_decompresses_gzip_and_zstd_streams() {
             );
             assert_eq!(row_out.stdout, expected.stdout, "{format} {codec} row");
         }
+    }
+}
+
+/// A `pzstd`-style zstd stream starting with a skippable frame (`50 2a 4d 18`) must be
+/// auto-decompressed on stdin just like a standard zstd frame (`28 b5 2f fd`).
+#[test]
+fn stdin_auto_decompresses_zstd_skippable_frame_like_pzstd() {
+    let plain = b"{\"k\":1,\"s\":\"a\"}\n{\"k\":2,\"s\":\"b\"}\n{\"k\":3,\"s\":\"c\"}\n";
+    let mut pzstd_bytes = vec![0x50, 0x2a, 0x4d, 0x18, 0x04, 0x00, 0x00, 0x00, b'p', b'z', b's', b't'];
+    pzstd_bytes.extend_from_slice(&zstd::stream::encode_all(&plain[..], 1).unwrap());
+
+    for threads in ["1", "4"] {
+        let out = run(
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                "it:jsonl=stdin",
+                "select sum(k) as total from it",
+            ],
+            Some(&pzstd_bytes),
+        );
+        assert!(
+            out.status.success(),
+            "pzstd stdin threads={threads} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"[{"total":6}]"#);
+    }
+}
+
+/// Prefix `LIMIT` on stdin (`tail -f access.log | logq '... limit 3'`) must exit as soon as
+/// `k` rows arrive without waiting for EOF or a full batch/chunk.
+#[test]
+fn stdin_prefix_limit_exits_immediately_on_open_pipe() {
+    let elb_lines: Vec<String> = std::fs::read_to_string("data/AWSELB.log")
+        .unwrap()
+        .lines()
+        .take(5)
+        .map(String::from)
+        .collect();
+    let elb_payload = format!("{}\n", elb_lines.join("\n"));
+    let jsonl_payload = "{\"k\":1}\n{\"k\":2}\n{\"k\":3}\n{\"k\":4}\n{\"k\":5}\n".to_string();
+
+    for (format, sql, payload) in [
+        ("elb", "select elb_status_code from it limit 3", elb_payload),
+        ("jsonl", "select k from it limit 3", jsonl_payload),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "4",
+                "--table",
+                &format!("it:{format}=stdin"),
+                sql,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin_pipe = child.stdin.take().unwrap();
+        stdin_pipe.write_all(payload.as_bytes()).unwrap();
+        stdin_pipe.flush().unwrap();
+
+        // Keep `stdin_pipe` open (simulating `tail -f`) and verify the child exits promptly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{format} stdin prefix LIMIT hung waiting for EOF on an open pipe"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(stdin_pipe);
+        assert!(status.success(), "{format} stdin prefix LIMIT failed: {status:?}");
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 3, "{format} expected 3 rows, got:\n{stdout}");
     }
 }

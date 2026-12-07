@@ -4,7 +4,8 @@
 use super::*;
 use crate::common::types::Variables;
 use crate::execution::batch::{
-    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, DeferredError, TypedColumn, resolve_column_path,
+    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, DeferredError, ResolvedColumn, TypedColumn,
+    resolve_column_path_detail,
 };
 use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order_scoped;
 use crate::execution::field_analysis::ScopedProjections;
@@ -43,7 +44,7 @@ pub(crate) struct BatchHashJoinOperator {
     left: Box<dyn BatchStream>,
     table: Arc<HashJoinTable>,
     left_key_fields: Vec<PathExpr>,
-    resolved_left_keys: Vec<Option<(usize, usize)>>,
+    resolved_left_keys: Vec<Option<ResolvedColumn>>,
     residual: Option<Formula>,
     join_type: LogicalJoinType,
     variables: Variables,
@@ -89,7 +90,7 @@ impl BatchHashJoinOperator {
         let left_scopes = left.scopes().to_vec();
         let resolved_left_keys = left_key_fields
             .iter()
-            .map(|p| resolve_column_path(&left_schema.names, &left_scopes, p))
+            .map(|p| resolve_column_path_detail(&left_schema.names, &left_scopes, p))
             .collect();
         let plan = table.output_plan(&left_schema, &left_scopes, join_type, projections);
         let residual = residual.map(|f| f.fold_constants());
@@ -270,64 +271,63 @@ impl BatchHashJoinOperator {
         let mut is_identity = matches!(left_batch.selection, SelectionVector::All);
 
         // Tight specialized loop for DenseInt64 + All-selected Int64 probe column (e.g. s_join_100mb).
-        let fast_dense_int64 = if let (
-            JoinHashIndex::DenseInt64 { min_key, heads, next },
-            Some((col_idx, next_seg)),
-            SelectionVector::All,
-        ) = (&self.table.index, self.resolved_left_keys[0], &left_batch.selection)
-        {
-            if next_seg >= self.left_key_fields[0].path_segments.len() {
-                if let TypedColumn::Int64 { data, null, missing } = &left_batch.columns[col_idx] {
-                    let min_k = *min_key;
-                    let heads_len = heads.len() as u64;
-                    let all_present = left_batch.columns[col_idx].all_present(left_batch.len);
-                    for row in 0..left_batch.len {
-                        let valid = all_present || (missing.is_set(row) && null.is_set(row));
-                        let mut cur = if valid {
-                            let k = data[row];
-                            if k >= min_k {
-                                let delta = k.wrapping_sub(min_k) as u64;
-                                if delta < heads_len {
-                                    heads[delta as usize]
+        let fast_dense_int64 =
+            if let (JoinHashIndex::DenseInt64 { min_key, heads, next }, Some(res), SelectionVector::All) =
+                (&self.table.index, self.resolved_left_keys[0], &left_batch.selection)
+            {
+                if res.is_direct(&self.left_key_fields[0]) {
+                    let col_idx = res.index;
+                    if let TypedColumn::Int64 { data, null, missing } = &left_batch.columns[col_idx] {
+                        let min_k = *min_key;
+                        let heads_len = heads.len() as u64;
+                        let all_present = left_batch.columns[col_idx].all_present(left_batch.len);
+                        for row in 0..left_batch.len {
+                            let valid = all_present || (missing.is_set(row) && null.is_set(row));
+                            let mut cur = if valid {
+                                let k = data[row];
+                                if k >= min_k {
+                                    let delta = k.wrapping_sub(min_k) as u64;
+                                    if delta < heads_len {
+                                        heads[delta as usize]
+                                    } else {
+                                        NO_ROW
+                                    }
                                 } else {
                                     NO_ROW
                                 }
                             } else {
                                 NO_ROW
-                            }
-                        } else {
-                            NO_ROW
-                        };
-                        if cur == NO_ROW {
-                            if is_left_join {
-                                left_indices.push(row as u32);
-                                right_indices.push(NO_ROW);
+                            };
+                            if cur == NO_ROW {
+                                if is_left_join {
+                                    left_indices.push(row as u32);
+                                    right_indices.push(NO_ROW);
+                                } else {
+                                    is_identity = false;
+                                }
                             } else {
-                                is_identity = false;
-                            }
-                        } else {
-                            let mut count = 0usize;
-                            while cur != NO_ROW {
-                                left_indices.push(row as u32);
-                                right_indices.push(cur);
-                                count += 1;
-                                cur = next[cur as usize];
-                            }
-                            if count != 1 {
-                                is_identity = false;
+                                let mut count = 0usize;
+                                while cur != NO_ROW {
+                                    left_indices.push(row as u32);
+                                    right_indices.push(cur);
+                                    count += 1;
+                                    cur = next[cur as usize];
+                                }
+                                if count != 1 {
+                                    is_identity = false;
+                                }
                             }
                         }
+                        true
+                    } else {
+                        false
                     }
-                    true
                 } else {
                     false
                 }
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
 
         if !fast_dense_int64 {
             for row in 0..left_batch.len {

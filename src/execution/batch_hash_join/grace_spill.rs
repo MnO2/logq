@@ -13,8 +13,8 @@
 use super::*;
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{
-    BATCH_SIZE, BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnScope, ColumnType, TypedColumn,
-    resolve_column_path,
+    BATCH_SIZE, BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnScope, ColumnType, ResolvedColumn,
+    TypedColumn, resolve_column_path_detail,
 };
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::group_key::{encode_column, encode_value as encode_key_value};
@@ -62,21 +62,21 @@ pub(super) fn encode_batch_join_key(
     batch: &ColumnBatch,
     row: usize,
     key_fields: &[PathExpr],
-    resolved_keys: &[Option<(usize, usize)>],
+    resolved_keys: &[Option<ResolvedColumn>],
     out: &mut Vec<u8>,
 ) -> bool {
     out.clear();
     for (k_idx, key_path) in key_fields.iter().enumerate() {
-        let Some((col_idx, next_seg)) = resolved_keys[k_idx] else {
+        let Some(res) = resolved_keys[k_idx] else {
             return false;
         };
-        if next_seg >= key_path.path_segments.len() {
-            if is_column_absent(&batch.columns[col_idx], row) {
+        if res.is_direct(key_path) {
+            if is_column_absent(&batch.columns[res.index], row) {
                 return false;
             }
-            encode_column(&batch.columns[col_idx], row, out);
+            encode_column(&batch.columns[res.index], row, out);
         } else {
-            let val = extract_path_value(batch, row, key_path, col_idx, next_seg);
+            let val = extract_path_value(batch, row, key_path, res);
             if matches!(val, Value::Null | Value::Missing) {
                 return false;
             }
@@ -89,7 +89,7 @@ pub(super) fn encode_batch_join_key(
 /// Key paths, resolved column indices, and partition hash seed for build-side scatter.
 pub(super) struct JoinScatterKeys<'a> {
     pub(super) key_fields: &'a [PathExpr],
-    pub(super) resolved_keys: &'a [Option<(usize, usize)>],
+    pub(super) resolved_keys: &'a [Option<ResolvedColumn>],
     pub(super) seed: u64,
 }
 
@@ -212,11 +212,11 @@ struct GraceProbeConfig {
     left_scopes_with_seq: Vec<ColumnScope>,
     left_num_cols: usize,
     left_key_fields: Vec<PathExpr>,
-    resolved_left_keys: Vec<Option<(usize, usize)>>,
+    resolved_left_keys: Vec<Option<ResolvedColumn>>,
     right_names: Vec<String>,
     right_scopes: Vec<ColumnScope>,
     right_key_fields: Vec<PathExpr>,
-    resolved_right_keys: Vec<Option<(usize, usize)>>,
+    resolved_right_keys: Vec<Option<ResolvedColumn>>,
     first_row_present: Vec<bool>,
     saw_any_row: bool,
     residual: Option<Formula>,
@@ -330,14 +330,14 @@ impl GraceHashJoinOperator {
         let left_orig_names = left.schema().names.clone();
         let left_orig_scopes = left.scopes().to_vec();
         let left_num_cols = left_orig_names.len();
-        let resolved_left_keys: Vec<Option<(usize, usize)>> = left_key_fields
+        let resolved_left_keys: Vec<Option<ResolvedColumn>> = left_key_fields
             .iter()
-            .map(|p| resolve_column_path(&left_orig_names, &left_orig_scopes, p))
+            .map(|p| resolve_column_path_detail(&left_orig_names, &left_orig_scopes, p))
             .collect();
-        let resolved_right_keys: Vec<Option<(usize, usize)>> = spilled_right
+        let resolved_right_keys: Vec<Option<ResolvedColumn>> = spilled_right
             .right_key_fields
             .iter()
-            .map(|p| resolve_column_path(&spilled_right.names, &spilled_right.scopes, p))
+            .map(|p| resolve_column_path_detail(&spilled_right.names, &spilled_right.scopes, p))
             .collect();
 
         let mut left_names_with_seq = left_orig_names;

@@ -5,7 +5,8 @@
 use super::*;
 use crate::common::types::Variables;
 use crate::execution::batch::{
-    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType, TypedColumn, resolve_column_path,
+    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType, ResolvedColumn, TypedColumn,
+    resolve_column_path_detail,
 };
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::types::{Formula, LogicalJoinType, StreamResult};
@@ -28,7 +29,7 @@ pub(crate) struct JoinKeyTagOperator {
     child: Box<dyn BatchStream>,
     table: Arc<HashJoinTable>,
     key_fields: Vec<PathExpr>,
-    resolved_keys: Vec<Option<(usize, usize)>>,
+    resolved_keys: Vec<Option<ResolvedColumn>>,
     key_buf: Vec<u8>,
     schema: BatchSchema,
     scopes: Vec<ColumnScope>,
@@ -52,7 +53,7 @@ impl JoinKeyTagOperator {
     ) -> Self {
         let resolved_keys = key_fields
             .iter()
-            .map(|path| resolve_column_path(&child.schema().names, child.scopes(), path))
+            .map(|path| resolve_column_path_detail(&child.schema().names, child.scopes(), path))
             .collect();
         let (schema, scopes) = Self::output_schema_and_scopes(child.schema(), child.scopes());
         Self {

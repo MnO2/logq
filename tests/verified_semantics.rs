@@ -4652,3 +4652,95 @@ fn batch_b_part2_sql_ergonomics_across_pipelines() {
         }
     }
 }
+
+/// Regression tests for table aliases (`FROM it AS a` / `FROM it a`) keeping bare columns visible
+/// and nested array indexing inside JSON objects (`e.h[1]`, `e.f.h[0].k`, joins, non-object safety).
+#[test]
+fn table_alias_bare_columns_optional_as_and_nested_object_array_indexing() {
+    let rows: &[&str] = &[
+        "{\"id\":1,\"v\":5,\"e\":{\"h\":[10,11],\"f\":{\"h\":[{\"k\":\"aa\"}]}}}",
+        "{\"id\":2,\"v\":15,\"e\":{\"h\":[5,6],\"f\":{\"h\":[{\"k\":\"bb\"}]}}}",
+        "{\"id\":3,\"v\":25,\"e\":[99,100]}",
+        "{\"id\":4,\"v\":35,\"e\":{\"h\":[5,7]}}",
+    ];
+
+    // 1. `FROM it AS a` and `FROM it a` keep bare columns visible in SELECT, WHERE, GROUP BY, ORDER BY.
+    for sql in [
+        "select count(*) as n from it as a where v > 10",
+        "select count(*) as n from it a where v > 10",
+    ] {
+        assert_jsonl_pipelines_match_expected(rows, sql, serde_json::json!([{"n": 3}]));
+    }
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select id, v, a.v as av from it as a where v > 10 order by id asc",
+        serde_json::json!([
+            {"id": 2, "v": 15, "av": 15},
+            {"id": 3, "v": 25, "av": 25},
+            {"id": 4, "v": 35, "av": 35},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select v, count(*) as n from it a group by v order by v asc",
+        serde_json::json!([
+            {"v": 5, "n": 1},
+            {"v": 15, "n": 1},
+            {"v": 25, "n": 1},
+            {"v": 35, "n": 1},
+        ]),
+    );
+
+    // 2. Nested array indexing inside JSON objects (`e.h[1]`, `e.h[0]`, `e.f.h[0].k`),
+    //    returning null/missing when `e` is an array rather than an object (`id = 3`).
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select id, e.h[1] as h1, e.f.h[0].k as fk from it order by id asc",
+        serde_json::json!([
+            {"id": 1, "h1": 11, "fk": "aa"},
+            {"id": 2, "h1": 6, "fk": "bb"},
+            {"id": 3, "h1": null, "fk": null},
+            {"id": 4, "h1": 7, "fk": null},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        rows,
+        "select id from it where e.h[0] = 5 order by id asc",
+        serde_json::json!([{"id": 2}, {"id": 4}]),
+    );
+
+    // 3. Implicit table alias without `AS` and nested array index in a JOIN (`FROM a l JOIN b r`).
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, format!("{}\n", rows.join("\n"))).unwrap();
+    std::fs::write(&b_path, "{\"id\":5,\"tag\":\"five\"}\n{\"id\":10,\"tag\":\"ten\"}\n").unwrap();
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("a:jsonl={}", a_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                "select l.id, l.e.h[1] as h1, r.tag from a l join b r on l.e.h[0] = r.id order by l.id asc",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!([
+                {"id": 1, "h1": 11, "tag": "ten"},
+                {"id": 2, "h1": 6, "tag": "five"},
+                {"id": 4, "h1": 7, "tag": "five"},
+            ]),
+            "threads={threads}"
+        );
+    }
+}

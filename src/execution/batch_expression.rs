@@ -3,9 +3,10 @@
 //! Functions and casts retain the scalar evaluator's semantics. Branches are
 //! evaluated lazily per active row, including their three-valued conditions.
 
-use crate::common::types::{Value, Variables, apply_path_to_value, get_value_by_path_expr_scoped};
+use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
 use crate::execution::batch::{
-    BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnScope, TypedColumn, resolve_column_path,
+    BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnScope, ResolvedColumn, TypedColumn, eval_resolved_column,
+    resolve_column_path_detail,
 };
 use crate::execution::types::{
     EvaluateResult, Expression, ExpressionError, ExpressionResult, Formula, Named, Relation, cast_value,
@@ -20,9 +21,8 @@ use std::sync::Arc;
 pub(crate) enum BoundExpression {
     Constant(Value),
     Column {
-        index: usize,
+        resolved: ResolvedColumn,
         path: PathExpr,
-        next_segment: usize,
     },
     Function {
         function: Option<ResolvedFunction>,
@@ -91,11 +91,10 @@ impl BoundExpression {
     ) -> Self {
         match expression {
             Expression::Constant(value) => Self::Constant(value.clone()),
-            Expression::Variable(path) => match resolve_column_path(&schema.names, scopes, path) {
-                Some((index, next_segment)) => Self::Column {
-                    index,
+            Expression::Variable(path) => match resolve_column_path_detail(&schema.names, scopes, path) {
+                Some(resolved) => Self::Column {
+                    resolved,
                     path: path.clone(),
-                    next_segment,
                 },
                 None => Self::Constant(get_value_by_path_expr_scoped(path, 0, scope, None)),
             },
@@ -154,18 +153,14 @@ impl BoundExpression {
     pub(crate) fn evaluate(&mut self, batch: &ColumnBatch, row: usize) -> ExpressionResult<Value> {
         match self {
             Self::Constant(value) => Ok(value.clone()),
-            Self::Column {
-                index,
-                path,
-                next_segment,
-            } => {
-                if *next_segment >= path.path_segments.len() {
-                    return Ok(BatchToRowAdapter::extract_value(&batch.columns[*index], row));
+            Self::Column { resolved, path } => {
+                if resolved.is_direct(path) {
+                    return Ok(BatchToRowAdapter::extract_value(&batch.columns[resolved.index], row));
                 }
                 // A nested lookup only owns its selected result. Borrow Mixed
                 // roots so unrelated object fields/array elements are not cloned.
                 let owned;
-                let value = match &batch.columns[*index] {
+                let value = match &batch.columns[resolved.index] {
                     TypedColumn::Mixed { data, null, missing } => {
                         if !missing.is_set(row) {
                             &Value::Missing
@@ -180,16 +175,7 @@ impl BoundExpression {
                         &owned
                     }
                 };
-                if let PathSegment::ArrayIndex(_, arr_idx) = &path.path_segments[*next_segment] {
-                    return Ok(match value {
-                        Value::Array(values) => values
-                            .get(*arr_idx)
-                            .map(|value| apply_path_to_value(path, *next_segment + 1, value))
-                            .unwrap_or(Value::Missing),
-                        _ => Value::Missing,
-                    });
-                }
-                Ok(apply_path_to_value(path, *next_segment, value))
+                Ok(eval_resolved_column(path, *resolved, value))
             }
             Self::Function {
                 function,
@@ -252,11 +238,7 @@ impl BoundExpression {
     /// after all computed expressions have finished reading the input batch.
     pub(crate) fn direct_column(&self) -> Option<usize> {
         match self {
-            Self::Column {
-                index,
-                path,
-                next_segment,
-            } if *next_segment >= path.path_segments.len() => Some(*index),
+            Self::Column { resolved, path } if resolved.is_direct(path) => Some(resolved.index),
             _ => None,
         }
     }

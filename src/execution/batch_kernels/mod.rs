@@ -217,7 +217,7 @@ impl BoundExpression {
     pub(crate) fn has_kernel_shape(&self) -> bool {
         match self {
             Self::Constant(_) | Self::Logic(..) => true,
-            Self::Column { path, next_segment, .. } => *next_segment >= path.path_segments.len(),
+            Self::Column { resolved, path } => resolved.is_direct(path),
             Self::Function {
                 function, arguments, ..
             } => {
@@ -247,12 +247,8 @@ impl BoundExpression {
         let len = input.batch.len;
         match self {
             Self::Constant(value) => Some(Operand::Scalar(value.clone())),
-            Self::Column {
-                index,
-                path,
-                next_segment,
-            } if *next_segment >= path.path_segments.len() => {
-                Some(Operand::Column(Cow::Borrowed(&input.batch.columns[*index])))
+            Self::Column { resolved, path } if resolved.is_direct(path) => {
+                Some(Operand::Column(Cow::Borrowed(&input.batch.columns[resolved.index])))
             }
             Self::Function {
                 function: Some(function),

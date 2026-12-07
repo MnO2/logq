@@ -174,114 +174,114 @@ impl JoinHashIndex {
         }
 
         // Parallel 64-way radix-partitioned Int64 build for large build sides (`>= 65,536` rows).
+        // If temporary scatter buffers do not fit in the active budget (or the default 512 MiB
+        // build ceiling when `--max-memory` is unset), fall through cleanly to the single-threaded
+        // build path which requires zero scatter buffer memory.
         if data.len() >= PARALLEL_BUILD_MIN_ROWS && threads > 1 {
             let workers = threads.min(data.len() / 16_384).max(1);
             if workers > 1 {
                 let n = data.len();
                 let mut scatter_res = MemoryReservation::new(reservation.tracker());
-                if scatter_res.is_enabled() {
-                    // Charge temporary `(Vec<i64>, Vec<u32>)` scatter buffers (~12 bytes/row)
-                    // so tight `--max-memory` budgets spill cleanly instead of overshooting.
-                    scatter_res.add(n.saturating_mul(12))?;
-                }
-                let chunk_size = n.div_ceil(workers);
-                let per_part_cap = (chunk_size / HASH_BUILD_PARTITIONS).saturating_add(16);
+                if !scatter_res.is_enabled() || scatter_res.add(n.saturating_mul(12)).is_ok() {
+                    let chunk_size = n.div_ceil(workers);
+                    let per_part_cap = (chunk_size / HASH_BUILD_PARTITIONS).saturating_add(16);
 
-                // Phase 1: each worker scatters its contiguous row range into 64 hash partitions
-                // in ascending row order.
-                let mut all_parts: Vec<Vec<(Vec<i64>, Vec<u32>)>> = std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for w in 0..workers {
-                        let start = (w * chunk_size).min(n);
-                        let end = ((w + 1) * chunk_size).min(n);
-                        handles.push(s.spawn(move || {
-                            let mut parts: Vec<(Vec<i64>, Vec<u32>)> = (0..HASH_BUILD_PARTITIONS)
-                                .map(|_| (Vec::with_capacity(per_part_cap), Vec::with_capacity(per_part_cap)))
-                                .collect();
-                            for (idx, &k) in data[start..end].iter().enumerate() {
-                                let row = start + idx;
-                                if present.is_some_and(|p| !p[row]) {
-                                    continue;
-                                }
-                                let p = (hash_i64(k) >> HASH_BUILD_PART_SHIFT) as usize;
-                                parts[p].0.push(k);
-                                parts[p].1.push(row as u32);
-                            }
-                            parts
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("join build worker"))
-                        .collect()
-                });
-
-                // Phase 2: build the 64 disjoint partition hash tables in parallel, iterating
-                // workers and rows in reverse so every duplicate chain preserves exact build order.
-                type BuiltInt64Partition = (HashTable<(i64, u32)>, Vec<(u32, u32)>);
-                let parts_per_worker = HASH_BUILD_PARTITIONS.div_ceil(workers);
-                let built_chunks: Vec<Vec<BuiltInt64Partition>> = {
-                    let all_parts_ref = &all_parts;
-                    std::thread::scope(|s| {
+                    // Phase 1: each worker scatters its contiguous row range into 64 hash partitions
+                    // in ascending row order.
+                    let mut all_parts: Vec<Vec<(Vec<i64>, Vec<u32>)>> = std::thread::scope(|s| {
                         let mut handles = Vec::with_capacity(workers);
                         for w in 0..workers {
-                            let p_start = (w * parts_per_worker).min(HASH_BUILD_PARTITIONS);
-                            let p_end = ((w + 1) * parts_per_worker).min(HASH_BUILD_PARTITIONS);
+                            let start = (w * chunk_size).min(n);
+                            let end = ((w + 1) * chunk_size).min(n);
                             handles.push(s.spawn(move || {
-                                let mut out = Vec::with_capacity(p_end.saturating_sub(p_start));
-                                for p in p_start..p_end {
-                                    let cap: usize = all_parts_ref.iter().map(|wp| wp[p].1.len()).sum();
-                                    let mut table: HashTable<(i64, u32)> = HashTable::with_capacity(cap);
-                                    let mut links: Vec<(u32, u32)> = Vec::new();
-                                    for wp in all_parts_ref.iter().rev() {
-                                        let (keys, rows) = &wp[p];
-                                        for (&k, &row_id) in keys.iter().zip(rows.iter()).rev() {
-                                            let slot_h = hash_i64(k).rotate_left(6);
-                                            if let Some((_, head)) = table.find_mut(slot_h, |&(ek, _)| ek == k) {
-                                                links.push((row_id, *head));
-                                                *head = row_id;
-                                            } else {
-                                                table.insert_unique(slot_h, (k, row_id), |&(ek, _)| {
-                                                    hash_i64(ek).rotate_left(6)
-                                                });
-                                            }
-                                        }
+                                let mut parts: Vec<(Vec<i64>, Vec<u32>)> = (0..HASH_BUILD_PARTITIONS)
+                                    .map(|_| (Vec::with_capacity(per_part_cap), Vec::with_capacity(per_part_cap)))
+                                    .collect();
+                                for (idx, &k) in data[start..end].iter().enumerate() {
+                                    let row = start + idx;
+                                    if present.is_some_and(|p| !p[row]) {
+                                        continue;
                                     }
-                                    out.push((table, links));
+                                    let p = (hash_i64(k) >> HASH_BUILD_PART_SHIFT) as usize;
+                                    parts[p].0.push(k);
+                                    parts[p].1.push(row as u32);
                                 }
-                                out
+                                parts
                             }));
                         }
                         handles
                             .into_iter()
                             .map(|h| h.join().expect("join build worker"))
                             .collect()
-                    })
-                };
+                    });
 
-                // Release scatter buffers in parallel while stitching duplicate chains.
-                let mut tables: Vec<HashTable<(i64, u32)>> = Vec::with_capacity(HASH_BUILD_PARTITIONS);
-                std::thread::scope(|s| {
-                    for wp in all_parts.drain(..) {
-                        s.spawn(move || drop(wp));
-                    }
-                    for chunk in built_chunks {
-                        for (table, links) in chunk {
-                            tables.push(table);
-                            for (row_id, prev_head) in links {
-                                next[row_id as usize] = prev_head;
+                    // Phase 2: build the 64 disjoint partition hash tables in parallel, iterating
+                    // workers and rows in reverse so every duplicate chain preserves exact build order.
+                    type BuiltInt64Partition = (HashTable<(i64, u32)>, Vec<(u32, u32)>);
+                    let parts_per_worker = HASH_BUILD_PARTITIONS.div_ceil(workers);
+                    let built_chunks: Vec<Vec<BuiltInt64Partition>> = {
+                        let all_parts_ref = &all_parts;
+                        std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(workers);
+                            for w in 0..workers {
+                                let p_start = (w * parts_per_worker).min(HASH_BUILD_PARTITIONS);
+                                let p_end = ((w + 1) * parts_per_worker).min(HASH_BUILD_PARTITIONS);
+                                handles.push(s.spawn(move || {
+                                    let mut out = Vec::with_capacity(p_end.saturating_sub(p_start));
+                                    for p in p_start..p_end {
+                                        let cap: usize = all_parts_ref.iter().map(|wp| wp[p].1.len()).sum();
+                                        let mut table: HashTable<(i64, u32)> = HashTable::with_capacity(cap);
+                                        let mut links: Vec<(u32, u32)> = Vec::new();
+                                        for wp in all_parts_ref.iter().rev() {
+                                            let (keys, rows) = &wp[p];
+                                            for (&k, &row_id) in keys.iter().zip(rows.iter()).rev() {
+                                                let slot_h = hash_i64(k).rotate_left(6);
+                                                if let Some((_, head)) = table.find_mut(slot_h, |&(ek, _)| ek == k) {
+                                                    links.push((row_id, *head));
+                                                    *head = row_id;
+                                                } else {
+                                                    table.insert_unique(slot_h, (k, row_id), |&(ek, _)| {
+                                                        hash_i64(ek).rotate_left(6)
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        out.push((table, links));
+                                    }
+                                    out
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("join build worker"))
+                                .collect()
+                        })
+                    };
+
+                    // Release scatter buffers in parallel while stitching duplicate chains.
+                    let mut tables: Vec<HashTable<(i64, u32)>> = Vec::with_capacity(HASH_BUILD_PARTITIONS);
+                    std::thread::scope(|s| {
+                        for wp in all_parts.drain(..) {
+                            s.spawn(move || drop(wp));
+                        }
+                        for chunk in built_chunks {
+                            for (table, links) in chunk {
+                                tables.push(table);
+                                for (row_id, prev_head) in links {
+                                    next[row_id as usize] = prev_head;
+                                }
                             }
                         }
-                    }
-                });
-                let tables: Box<[HashTable<(i64, u32)>; HASH_BUILD_PARTITIONS]> =
-                    tables.into_boxed_slice().try_into().expect("exactly 64 partitions");
-                return Ok(Self::PartitionedInt64 {
-                    min_key,
-                    max_key,
-                    tables,
-                    next,
-                });
+                    });
+                    let tables: Box<[HashTable<(i64, u32)>; HASH_BUILD_PARTITIONS]> =
+                        tables.into_boxed_slice().try_into().expect("exactly 64 partitions");
+                    return Ok(Self::PartitionedInt64 {
+                        min_key,
+                        max_key,
+                        tables,
+                        next,
+                    });
+                }
             }
         }
 
@@ -322,125 +322,125 @@ impl JoinHashIndex {
         let mut next = vec![NO_ROW; n];
 
         // Parallel 64-way radix-partitioned zero-copy Utf8 build for large build sides (`>= 65,536` rows).
+        // If temporary scatter buffers do not fit in the active budget (or the default 512 MiB
+        // build ceiling when `--max-memory` is unset), fall through cleanly to the single-threaded
+        // build path which requires zero scatter buffer memory.
         if n >= PARALLEL_BUILD_MIN_ROWS && threads > 1 {
             let workers = threads.min(n / 16_384).max(1);
             if workers > 1 {
                 let mut scatter_res = MemoryReservation::new(reservation.tracker());
-                if scatter_res.is_enabled() {
-                    // Charge temporary `(Vec<u64>, Vec<u32>)` scatter buffers (~12 bytes/row)
-                    // so tight `--max-memory` budgets spill cleanly instead of overshooting.
-                    scatter_res.add(n.saturating_mul(12))?;
-                }
-                let chunk_size = n.div_ceil(workers);
-                let per_part_cap = (chunk_size / HASH_BUILD_PARTITIONS).saturating_add(16);
+                if !scatter_res.is_enabled() || scatter_res.add(n.saturating_mul(12)).is_ok() {
+                    let chunk_size = n.div_ceil(workers);
+                    let per_part_cap = (chunk_size / HASH_BUILD_PARTITIONS).saturating_add(16);
 
-                // Phase 1: compute hashes and scatter into 64 partitions in ascending row order.
-                let mut all_parts: Vec<Vec<(Vec<u64>, Vec<u32>)>> = std::thread::scope(|s| {
-                    let hasher_ref = &hasher;
-                    let mut handles = Vec::with_capacity(workers);
-                    for w in 0..workers {
-                        let start = (w * chunk_size).min(n);
-                        let end = ((w + 1) * chunk_size).min(n);
-                        handles.push(s.spawn(move || {
-                            let mut parts: Vec<(Vec<u64>, Vec<u32>)> = (0..HASH_BUILD_PARTITIONS)
-                                .map(|_| (Vec::with_capacity(per_part_cap), Vec::with_capacity(per_part_cap)))
-                                .collect();
-                            for row in start..end {
-                                if present.is_some_and(|p| !p[row]) {
-                                    continue;
-                                }
-                                let s_off = offsets[row] as usize;
-                                let e_off = offsets[row + 1] as usize;
-                                let h = hash_bytes(hasher_ref, &data[s_off..e_off]);
-                                let p = (h >> HASH_BUILD_PART_SHIFT) as usize;
-                                parts[p].0.push(h);
-                                parts[p].1.push(row as u32);
-                            }
-                            parts
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("join build worker"))
-                        .collect()
-                });
-
-                // Phase 2: build 64 disjoint zero-copy `HashTable<u32>` partitions in parallel,
-                // referencing `columns[key_col]` directly and walking reverse row order (`prepend_chains`).
-                type BuiltUtf8Partition = (HashTable<u32>, Vec<(u32, u32)>);
-                let parts_per_worker = HASH_BUILD_PARTITIONS.div_ceil(workers);
-                let built_chunks: Vec<Vec<BuiltUtf8Partition>> = {
-                    let all_parts_ref = &all_parts;
-                    let hasher_ref = &hasher;
-                    std::thread::scope(|s| {
+                    // Phase 1: compute hashes and scatter into 64 partitions in ascending row order.
+                    let mut all_parts: Vec<Vec<(Vec<u64>, Vec<u32>)>> = std::thread::scope(|s| {
+                        let hasher_ref = &hasher;
                         let mut handles = Vec::with_capacity(workers);
                         for w in 0..workers {
-                            let p_start = (w * parts_per_worker).min(HASH_BUILD_PARTITIONS);
-                            let p_end = ((w + 1) * parts_per_worker).min(HASH_BUILD_PARTITIONS);
+                            let start = (w * chunk_size).min(n);
+                            let end = ((w + 1) * chunk_size).min(n);
                             handles.push(s.spawn(move || {
-                                let mut out = Vec::with_capacity(p_end.saturating_sub(p_start));
-                                for p in p_start..p_end {
-                                    let cap: usize = all_parts_ref.iter().map(|wp| wp[p].1.len()).sum();
-                                    let mut table: HashTable<u32> = HashTable::with_capacity(cap);
-                                    let mut links: Vec<(u32, u32)> = Vec::new();
-                                    for wp in all_parts_ref.iter().rev() {
-                                        let (hashes, rows) = &wp[p];
-                                        for (&h, &row_id) in hashes.iter().zip(rows.iter()).rev() {
-                                            let slot_h = h.rotate_left(6);
-                                            let r = row_id as usize;
-                                            let slice = &data[offsets[r] as usize..offsets[r + 1] as usize];
-                                            if let Some(head) = table.find_mut(slot_h, |&existing_id| {
-                                                let er = existing_id as usize;
-                                                &data[offsets[er] as usize..offsets[er + 1] as usize] == slice
-                                            }) {
-                                                links.push((row_id, *head));
-                                                *head = row_id;
-                                            } else {
-                                                table.insert_unique(slot_h, row_id, |&existing_id| {
-                                                    let er = existing_id as usize;
-                                                    hash_bytes(
-                                                        hasher_ref,
-                                                        &data[offsets[er] as usize..offsets[er + 1] as usize],
-                                                    )
-                                                    .rotate_left(6)
-                                                });
-                                            }
-                                        }
+                                let mut parts: Vec<(Vec<u64>, Vec<u32>)> = (0..HASH_BUILD_PARTITIONS)
+                                    .map(|_| (Vec::with_capacity(per_part_cap), Vec::with_capacity(per_part_cap)))
+                                    .collect();
+                                for row in start..end {
+                                    if present.is_some_and(|p| !p[row]) {
+                                        continue;
                                     }
-                                    out.push((table, links));
+                                    let s_off = offsets[row] as usize;
+                                    let e_off = offsets[row + 1] as usize;
+                                    let h = hash_bytes(hasher_ref, &data[s_off..e_off]);
+                                    let p = (h >> HASH_BUILD_PART_SHIFT) as usize;
+                                    parts[p].0.push(h);
+                                    parts[p].1.push(row as u32);
                                 }
-                                out
+                                parts
                             }));
                         }
                         handles
                             .into_iter()
                             .map(|h| h.join().expect("join build worker"))
                             .collect()
-                    })
-                };
+                    });
 
-                let mut tables: Vec<HashTable<u32>> = Vec::with_capacity(HASH_BUILD_PARTITIONS);
-                std::thread::scope(|s| {
-                    for wp in all_parts.drain(..) {
-                        s.spawn(move || drop(wp));
-                    }
-                    for chunk in built_chunks {
-                        for (table, links) in chunk {
-                            tables.push(table);
-                            for (row_id, prev_head) in links {
-                                next[row_id as usize] = prev_head;
+                    // Phase 2: build 64 disjoint zero-copy `HashTable<u32>` partitions in parallel,
+                    // referencing `columns[key_col]` directly and walking reverse row order (`prepend_chains`).
+                    type BuiltUtf8Partition = (HashTable<u32>, Vec<(u32, u32)>);
+                    let parts_per_worker = HASH_BUILD_PARTITIONS.div_ceil(workers);
+                    let built_chunks: Vec<Vec<BuiltUtf8Partition>> = {
+                        let all_parts_ref = &all_parts;
+                        let hasher_ref = &hasher;
+                        std::thread::scope(|s| {
+                            let mut handles = Vec::with_capacity(workers);
+                            for w in 0..workers {
+                                let p_start = (w * parts_per_worker).min(HASH_BUILD_PARTITIONS);
+                                let p_end = ((w + 1) * parts_per_worker).min(HASH_BUILD_PARTITIONS);
+                                handles.push(s.spawn(move || {
+                                    let mut out = Vec::with_capacity(p_end.saturating_sub(p_start));
+                                    for p in p_start..p_end {
+                                        let cap: usize = all_parts_ref.iter().map(|wp| wp[p].1.len()).sum();
+                                        let mut table: HashTable<u32> = HashTable::with_capacity(cap);
+                                        let mut links: Vec<(u32, u32)> = Vec::new();
+                                        for wp in all_parts_ref.iter().rev() {
+                                            let (hashes, rows) = &wp[p];
+                                            for (&h, &row_id) in hashes.iter().zip(rows.iter()).rev() {
+                                                let slot_h = h.rotate_left(6);
+                                                let r = row_id as usize;
+                                                let slice = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                                                if let Some(head) = table.find_mut(slot_h, |&existing_id| {
+                                                    let er = existing_id as usize;
+                                                    &data[offsets[er] as usize..offsets[er + 1] as usize] == slice
+                                                }) {
+                                                    links.push((row_id, *head));
+                                                    *head = row_id;
+                                                } else {
+                                                    table.insert_unique(slot_h, row_id, |&existing_id| {
+                                                        let er = existing_id as usize;
+                                                        hash_bytes(
+                                                            hasher_ref,
+                                                            &data[offsets[er] as usize..offsets[er + 1] as usize],
+                                                        )
+                                                        .rotate_left(6)
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        out.push((table, links));
+                                    }
+                                    out
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("join build worker"))
+                                .collect()
+                        })
+                    };
+
+                    let mut tables: Vec<HashTable<u32>> = Vec::with_capacity(HASH_BUILD_PARTITIONS);
+                    std::thread::scope(|s| {
+                        for wp in all_parts.drain(..) {
+                            s.spawn(move || drop(wp));
+                        }
+                        for chunk in built_chunks {
+                            for (table, links) in chunk {
+                                tables.push(table);
+                                for (row_id, prev_head) in links {
+                                    next[row_id as usize] = prev_head;
+                                }
                             }
                         }
-                    }
-                });
-                let tables: Box<[HashTable<u32>; HASH_BUILD_PARTITIONS]> =
-                    tables.into_boxed_slice().try_into().expect("exactly 64 partitions");
-                return Ok(Self::PartitionedUtf8 {
-                    key_col,
-                    tables,
-                    next,
-                    hasher,
-                });
+                    });
+                    let tables: Box<[HashTable<u32>; HASH_BUILD_PARTITIONS]> =
+                        tables.into_boxed_slice().try_into().expect("exactly 64 partitions");
+                    return Ok(Self::PartitionedUtf8 {
+                        key_col,
+                        tables,
+                        next,
+                        hasher,
+                    });
+                }
             }
         }
 
@@ -674,7 +674,7 @@ impl JoinHashIndex {
         &self,
         columns: &[BuildColumn],
         key_fields: &[PathExpr],
-        resolved: &[Option<(usize, usize)>],
+        resolved: &[Option<crate::execution::batch::ResolvedColumn>],
         key_buf: &mut Vec<u8>,
         batch: &ColumnBatch,
         row: usize,
@@ -682,11 +682,11 @@ impl JoinHashIndex {
         match self {
             Self::Empty | Self::ByProbeRow { .. } => NO_ROW,
             Self::DenseInt64 { .. } | Self::SparseInt64 { .. } | Self::PartitionedInt64 { .. } => {
-                let Some((col_idx, next_seg)) = resolved[0] else {
+                let Some(res) = resolved[0] else {
                     return NO_ROW;
                 };
-                let key_opt = if next_seg >= key_fields[0].path_segments.len() {
-                    match &batch.columns[col_idx] {
+                let key_opt = if res.is_direct(&key_fields[0]) {
+                    match &batch.columns[res.index] {
                         TypedColumn::Int64 { data, null, missing } => {
                             if missing.is_set(row) && null.is_set(row) {
                                 Some(data[row])
@@ -715,7 +715,7 @@ impl JoinHashIndex {
                         _ => None,
                     }
                 } else {
-                    match extract_path_value(batch, row, &key_fields[0], col_idx, next_seg) {
+                    match extract_path_value(batch, row, &key_fields[0], res) {
                         Value::Int(v) => Some(v),
                         Value::Float(f) => crate::common::types::f64_to_exact_i64(f.into_inner()),
                         _ => None,
@@ -724,12 +724,12 @@ impl JoinHashIndex {
                 key_opt.map_or(NO_ROW, |key| self.probe_int64_head(key))
             }
             Self::SingleUtf8 { .. } | Self::PartitionedUtf8 { .. } => {
-                let Some((col_idx, next_seg)) = resolved[0] else {
+                let Some(res) = resolved[0] else {
                     return NO_ROW;
                 };
                 let owned_bytes: Option<Vec<u8>>;
-                let slice_opt: Option<&[u8]> = if next_seg >= key_fields[0].path_segments.len() {
-                    match &batch.columns[col_idx] {
+                let slice_opt: Option<&[u8]> = if res.is_direct(&key_fields[0]) {
+                    match &batch.columns[res.index] {
                         TypedColumn::Utf8 {
                             data,
                             offsets,
@@ -769,7 +769,7 @@ impl JoinHashIndex {
                         _ => None,
                     }
                 } else {
-                    owned_bytes = match extract_path_value(batch, row, &key_fields[0], col_idx, next_seg) {
+                    owned_bytes = match extract_path_value(batch, row, &key_fields[0], res) {
                         Value::String(s) => Some(s.as_bytes().to_vec()),
                         _ => None,
                     };
@@ -780,16 +780,16 @@ impl JoinHashIndex {
             Self::Generic { .. } => {
                 key_buf.clear();
                 for (k_idx, key_path) in key_fields.iter().enumerate() {
-                    let Some((col_idx, next_seg)) = resolved[k_idx] else {
+                    let Some(res) = resolved[k_idx] else {
                         return NO_ROW;
                     };
-                    if next_seg >= key_path.path_segments.len() {
-                        if is_column_absent(&batch.columns[col_idx], row) {
+                    if res.is_direct(key_path) {
+                        if is_column_absent(&batch.columns[res.index], row) {
                             return NO_ROW;
                         }
-                        encode_column(&batch.columns[col_idx], row, key_buf);
+                        encode_column(&batch.columns[res.index], row, key_buf);
                     } else {
-                        let v = extract_path_value(batch, row, key_path, col_idx, next_seg);
+                        let v = extract_path_value(batch, row, key_path, res);
                         if matches!(v, Value::Null | Value::Missing) {
                             return NO_ROW;
                         }
@@ -1030,5 +1030,29 @@ mod chain_order_tests {
             assert_eq!(lookup_i64(&parallel_i64, key), expected, "parallel i64 {key}");
         }
         assert!(lookup_i64(&parallel_i64, i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn parallel_index_build_falls_back_to_serial_when_scatter_buffer_exceeds_budget() {
+        let n = 70_000usize;
+        // Budget too small for the `n * 12` (~840 KiB) scatter buffer, so parallel build must
+        // fall back cleanly to the single-threaded index without failing with MemoryBudgetExceeded.
+        let tight_tracker = crate::execution::memory::MemoryTracker::new(Some(64 * 1024));
+        let mut res_i64 = MemoryReservation::new(tight_tracker.clone());
+        let ints: Vec<i64> = (0..n).map(|i| (i as i64) * 100_003 - 500_000_000).collect();
+        let built_i64 = JoinHashIndex::build_int64(&ints, None, 4, &mut res_i64).unwrap();
+        assert!(matches!(built_i64, JoinHashIndex::SparseInt64 { .. }));
+
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        for i in 0..n {
+            let s = format!("k-{i:06}");
+            data.extend_from_slice(s.as_bytes());
+            offsets.push(data.len() as u32);
+        }
+        let mut res_utf8 = MemoryReservation::new(tight_tracker);
+        let built_utf8 = JoinHashIndex::build_utf8(0, &data, &offsets, None, 4, &mut res_utf8).unwrap();
+        assert!(matches!(built_utf8, JoinHashIndex::SingleUtf8 { .. }));
     }
 }

@@ -477,16 +477,29 @@ pub(crate) fn apply_path_to_value(path_expr: &ast::PathExpr, from: usize, value:
             }
             _ => Value::Missing,
         },
-        ast::PathSegment::ArrayIndex(_attr_name, idx) => match value {
-            Value::Array(a) => {
-                if *idx < a.len() {
-                    apply_path_to_value(path_expr, from + 1, &a[*idx])
-                } else {
-                    Value::Missing
+        ast::PathSegment::ArrayIndex(attr_name, idx) => {
+            let target = if attr_name.is_empty() {
+                value
+            } else {
+                match value {
+                    Value::Object(o) => match o.get(attr_name) {
+                        Some(v) => v,
+                        None => return Value::Missing,
+                    },
+                    _ => return Value::Missing,
                 }
+            };
+            match target {
+                Value::Array(a) => {
+                    if *idx < a.len() {
+                        apply_path_to_value(path_expr, from + 1, &a[*idx])
+                    } else {
+                        Value::Missing
+                    }
+                }
+                _ => Value::Missing,
             }
-            _ => Value::Missing,
-        },
+        }
         ast::PathSegment::Wildcard => {
             // [*] — iterate all elements of an array
             match value {

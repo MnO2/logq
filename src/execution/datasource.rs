@@ -741,8 +741,16 @@ fn extension_compression(path: &Path) -> Compression {
     }
 }
 
+/// Returns true for both standard zstd data frames (`28 b5 2f fd`) and zstd skippable frames
+/// (`50..=5f 2a 4d 18`, emitted at the start of `pzstd` multi-frame streams).
+fn is_zstd_magic(magic: &[u8]) -> bool {
+    magic.len() >= ZSTD_MAGIC.len()
+        && (magic[..ZSTD_MAGIC.len()] == ZSTD_MAGIC
+            || ((0x50..=0x5f).contains(&magic[0]) && magic[1] == 0x2a && magic[2] == 0x4d && magic[3] == 0x18))
+}
+
 fn detect_compression(path: &Path, magic: &[u8]) -> Compression {
-    if magic.len() >= ZSTD_MAGIC.len() && magic[..ZSTD_MAGIC.len()] == ZSTD_MAGIC {
+    if is_zstd_magic(magic) {
         Compression::Zstd
     } else if magic.len() >= GZIP_MAGIC.len() && magic[..GZIP_MAGIC.len()] == GZIP_MAGIC {
         Compression::Gzip
@@ -789,7 +797,7 @@ pub(crate) fn open_reader_auto_decompress<R: Read + 'static>(mut rdr: R) -> Read
     }
     let prefix = &magic[..filled];
     let chained = io::Cursor::new(prefix.to_vec()).chain(rdr);
-    if prefix.len() >= ZSTD_MAGIC.len() && prefix[..ZSTD_MAGIC.len()] == ZSTD_MAGIC {
+    if is_zstd_magic(prefix) {
         Ok(Box::new(zstd::stream::read::Decoder::new(chained)?))
     } else if prefix.len() >= GZIP_MAGIC.len() && prefix[..GZIP_MAGIC.len()] == GZIP_MAGIC {
         Ok(Box::new(MultiGzDecoder::new(chained)))
