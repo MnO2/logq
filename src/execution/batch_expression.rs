@@ -66,7 +66,7 @@ impl BoundExpression {
             }
             // `Node::materialize_subqueries` replaces every scalar subquery with its value
             // before streams are built, so the projection that runs holds a constant.
-            Expression::Subquery(_) => true,
+            Expression::Subquery(_, _) => true,
             Expression::Coalesce(exprs) => exprs.iter().all(Self::supports),
             Expression::NullIf(left, right) => Self::supports(left) && Self::supports(right),
         }
@@ -134,7 +134,7 @@ impl BoundExpression {
                     .as_ref()
                     .map(|value| Box::new(Self::bind_scoped(value, schema, scopes, scope, registry))),
             ),
-            Expression::Subquery(_) => {
+            Expression::Subquery(_, _) => {
                 unreachable!("Node::materialize_subqueries replaces scalar subqueries before binding")
             }
             Expression::Coalesce(exprs) => Self::Coalesce(
@@ -371,7 +371,7 @@ pub(crate) enum BoundFormula {
 impl BoundFormula {
     pub(crate) fn supports(formula: &Formula) -> bool {
         match formula {
-            Formula::Constant(_) | Formula::Exists(_) => true,
+            Formula::Constant(_) | Formula::Exists(_, _) => true,
             Formula::And(left, right) | Formula::Or(left, right) => Self::supports(left) && Self::supports(right),
             Formula::Not(inner) => Self::supports(inner),
             Formula::Predicate(_, left, right)
@@ -387,7 +387,7 @@ impl BoundFormula {
             Formula::In(value, items) | Formula::NotIn(value, items) => {
                 BoundExpression::supports(value) && items.iter().all(BoundExpression::supports)
             }
-            Formula::InSet { expr, .. } | Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) => {
+            Formula::InSet { expr, .. } | Formula::InSubquery(expr, _, _) | Formula::NotInSubquery(expr, _, _) => {
                 BoundExpression::supports(expr)
             }
             Formula::Between { expr, lower, upper, .. } => {
@@ -614,7 +614,7 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                     rewrite_expression(value, scope);
                 }
             }
-            Expression::Constant(_) | Expression::Subquery(_) => {}
+            Expression::Constant(_) | Expression::Subquery(_, _) => {}
             Expression::Coalesce(exprs) => {
                 for expr in exprs {
                     rewrite_expression(expr, scope);
@@ -652,7 +652,7 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                     rewrite_expression(item, scope);
                 }
             }
-            Formula::InSet { expr, .. } | Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) => {
+            Formula::InSet { expr, .. } | Formula::InSubquery(expr, _, _) | Formula::NotInSubquery(expr, _, _) => {
                 rewrite_expression(expr, scope);
             }
             Formula::Between { expr, lower, upper, .. } => {
@@ -660,7 +660,7 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                 rewrite_expression(lower, scope);
                 rewrite_expression(upper, scope);
             }
-            Formula::Constant(_) | Formula::Exists(_) => {}
+            Formula::Constant(_) | Formula::Exists(_, _) => {}
         }
     }
     let mut resolved = expression.clone();

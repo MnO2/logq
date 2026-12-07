@@ -24,6 +24,7 @@ fn empty_plan_ctx<'a>(
         uses_cte_source: false,
         forbidden_outer_aliases: aliases,
         enclosing_aliases: aliases,
+        defer_correlated_checks: None,
     }
 }
 
@@ -142,35 +143,41 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
         }
         ast::Expression::InSubquery(inner_expr, subquery) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
+            let mut suspected = Vec::new();
             let sub_node = parse_query_top_with_ctes(
                 *subquery.clone(),
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
                 ctx.enclosing_aliases,
+                Some(&mut suspected),
             )?;
-            types::Formula::InSubquery(expr, Box::new(sub_node))
+            types::Formula::InSubquery(expr, Box::new(sub_node), suspected)
         }
         ast::Expression::NotInSubquery(inner_expr, subquery) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
+            let mut suspected = Vec::new();
             let sub_node = parse_query_top_with_ctes(
                 *subquery.clone(),
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
                 ctx.enclosing_aliases,
+                Some(&mut suspected),
             )?;
-            types::Formula::NotInSubquery(expr, Box::new(sub_node))
+            types::Formula::NotInSubquery(expr, Box::new(sub_node), suspected)
         }
         ast::Expression::Exists(subquery) => {
+            let mut suspected = Vec::new();
             let sub_node = parse_query_top_with_ctes(
                 *subquery.clone(),
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
                 ctx.enclosing_aliases,
+                Some(&mut suspected),
             )?;
-            types::Formula::Exists(Box::new(sub_node))
+            types::Formula::Exists(Box::new(sub_node), suspected)
         }
         ast::Expression::Between(inner, lo, hi) => types::Formula::Between {
             expr: parse_value_expression_ctx(ctx, inner)?,
@@ -410,17 +417,19 @@ pub(super) fn parse_value_expression_ctx(
             Ok(Box::new(types::Expression::Cast(expr, cast_type.clone())))
         }
         ast::Expression::Subquery(stmt) => {
+            let mut suspected = Vec::new();
             let inner_node = parse_query_with_ctes(
                 *stmt.clone(),
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
                 ctx.enclosing_aliases,
+                Some(&mut suspected),
             )?;
             if let Some(columns) = output_arity(&inner_node).filter(|&columns| columns != 1) {
                 return Err(ParseError::ScalarSubqueryColumns(columns));
             }
-            Ok(Box::new(types::Expression::Subquery(Box::new(inner_node))))
+            Ok(Box::new(types::Expression::Subquery(Box::new(inner_node), suspected)))
         }
         ast::Expression::IsNull(_)
         | ast::Expression::IsNotNull(_)
@@ -442,11 +451,23 @@ pub(super) fn parse_value_expression_ctx(
 
 /// Reject qualified column paths (`outer_alias.field`) inside a subquery that reference an
 /// enclosing query's `FROM` alias rather than a table bound in the subquery itself.
+/// When the subquery reads schema-less JSONL (`defer_correlated_checks.is_some()`), defer
+/// the check to subquery evaluation so a genuine nested JSON object field with the same name
+/// as the outer alias (e.g. `SELECT n.id FROM it AS n WHERE n.id IN (SELECT n.x FROM r)`)
+/// succeeds while a missing correlated reference still fails with `CorrelatedSubquery`.
 pub(super) fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
     if path_expr.path_segments.len() >= 2 {
         if let Some(PathSegment::AttrName(alias)) = path_expr.path_segments.first() {
             if ctx.forbidden_outer_aliases.contains(alias) {
-                return Err(ParseError::CorrelatedSubquery(order_by::display(path_expr)));
+                let display = order_by::display(path_expr);
+                if let Some(deferred) = ctx.defer_correlated_checks {
+                    let mut list = deferred.borrow_mut();
+                    if !list.iter().any(|(existing, _)| existing == alias) {
+                        list.push((alias.clone(), display));
+                    }
+                    return Ok(());
+                }
+                return Err(ParseError::CorrelatedSubquery(display));
             }
         }
     }

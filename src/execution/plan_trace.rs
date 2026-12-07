@@ -86,6 +86,10 @@ pub(crate) fn render_physical_plan(root: &Node, variables: &Variables) -> Vec<St
     lines
 }
 
+fn sanitize_internal_name(name: &str) -> &str {
+    name.trim_start_matches('\u{0}')
+}
+
 fn format_path(path: &PathExpr) -> String {
     let mut out = String::new();
     for (i, seg) in path.path_segments.iter().enumerate() {
@@ -94,13 +98,13 @@ fn format_path(path: &PathExpr) -> String {
                 if i > 0 {
                     out.push('.');
                 }
-                out.push_str(name);
+                out.push_str(sanitize_internal_name(name));
             }
             PathSegment::ArrayIndex(name, idx) => {
                 if i > 0 && !name.is_empty() {
                     out.push('.');
                 }
-                out.push_str(name);
+                out.push_str(sanitize_internal_name(name));
                 out.push_str(&format!("[{idx}]"));
             }
             PathSegment::Wildcard => out.push_str("[*]"),
@@ -183,7 +187,7 @@ fn format_expr(expr: &Expression, vars: &Variables) -> String {
             s
         }
         Expression::Cast(inner, ty) => format!("CAST({} AS {ty:?})", format_expr(inner, vars)),
-        Expression::Subquery(_) => "(SUBQUERY)".to_string(),
+        Expression::Subquery(_, _) => "(SUBQUERY)".to_string(),
         Expression::Coalesce(exprs) => format!(
             "COALESCE({})",
             exprs
@@ -227,9 +231,9 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
             format_expr(e, vars),
             list.iter().map(|v| format_expr(v, vars)).collect::<Vec<_>>().join(", ")
         ),
-        Formula::InSubquery(e, _) => format!("{} IN (SUBQUERY)", format_expr(e, vars)),
-        Formula::NotInSubquery(e, _) => format!("{} NOT IN (SUBQUERY)", format_expr(e, vars)),
-        Formula::Exists(_) => "EXISTS (SUBQUERY)".to_string(),
+        Formula::InSubquery(e, _, _) => format!("{} IN (SUBQUERY)", format_expr(e, vars)),
+        Formula::NotInSubquery(e, _, _) => format!("{} NOT IN (SUBQUERY)", format_expr(e, vars)),
+        Formula::Exists(_, _) => "EXISTS (SUBQUERY)".to_string(),
         Formula::InSet { expr, negated, .. } => format!(
             "{} {} (<materialized set>)",
             format_expr(expr, vars),
@@ -253,13 +257,21 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
 fn format_named(named: &Named, vars: &Variables) -> String {
     match named {
         Named::Star => "*".to_string(),
-        Named::StarExcept(excluded) => format!("* EXCEPT ({})", excluded.join(", ")),
+        Named::StarExcept(excluded) => format!(
+            "* EXCEPT ({})",
+            excluded
+                .iter()
+                .map(|n| sanitize_internal_name(n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Named::Expression(expr, Some(alias)) => {
+            let clean_alias = sanitize_internal_name(alias);
             let rendered = format_expr(expr, vars);
-            if rendered == *alias {
+            if rendered == clean_alias {
                 rendered
             } else {
-                format!("{rendered} AS {alias}")
+                format!("{rendered} AS {clean_alias}")
             }
         }
         Named::Expression(expr, None) => format_expr(expr, vars),

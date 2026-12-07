@@ -201,6 +201,13 @@ impl JsonProjection {
         projection
     }
 
+    /// Ensure root field `name` is decoded as a full root value (unflattened).
+    pub(crate) fn include_root(&mut self, name: &str) {
+        self.root(name);
+        self.names.sort();
+        self.names.dedup();
+    }
+
     /// The JSON root fields a scan decodes, in column order.
     pub(crate) fn names(&self) -> &[String] {
         &self.names
@@ -391,7 +398,7 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
         Expression::Logic(formula) => {
             collect_formula_fields(formula, out);
         }
-        Expression::Subquery(_) => {
+        Expression::Subquery(_, _) => {
             // A subquery is not correlated (it is evaluated once, before the outer query, over
             // its own FROM), so it reads no field of the outer row.
         }
@@ -442,12 +449,12 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
                 collect_expr_fields(item, out);
             }
         }
-        Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) | Formula::InSet { expr, .. } => {
+        Formula::InSubquery(expr, _, _) | Formula::NotInSubquery(expr, _, _) | Formula::InSet { expr, .. } => {
             // Subqueries have their own independent projections; only the outer probe expression
             // reads fields from the outer table.
             collect_expr_fields(expr, out);
         }
-        Formula::Exists(_) => {}
+        Formula::Exists(_, _) => {}
         Formula::Between { expr, lower, upper, .. } => {
             collect_expr_fields(expr, out);
             collect_expr_fields(lower, out);

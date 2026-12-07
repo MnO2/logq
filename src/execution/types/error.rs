@@ -121,6 +121,10 @@ pub enum ExpressionError {
     /// A scalar subquery row (`SELECT *`) had several fields (SQL requires exactly one column).
     #[error("scalar subquery must return exactly one column")]
     SubqueryColumns,
+    /// A subquery referenced an enclosing query's alias (`outer.field`) that does not exist
+    /// as a field in the subquery's JSONL input.
+    #[error("correlated subquery reference `{0}` is not supported")]
+    CorrelatedSubquery(String),
 }
 
 /// A predicate evaluated as a value (`Expression::Logic`, a CASE condition) keeps its error, as

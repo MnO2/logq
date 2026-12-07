@@ -10,11 +10,13 @@ use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::json_reader::{
     CompiledTarget, KeyResolver, parse_targeted_columns_framed, parse_targeted_columns_window,
 };
+use crate::execution::semi_join::OuterAliasObserver;
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::simd::selection::SelectionVector;
 use std::io::BufRead;
+use std::sync::Arc;
 
 /// A bounded JSONL scan with query-local root names and no whole-file inference.
 /// The schema stays dynamic; homogeneous batches use primitive column storage.
@@ -35,6 +37,7 @@ pub(crate) struct JsonBatchScanOperator {
     dictionary: bool,
     /// Keep every row's line in a last column (`JsonProjection::with_line`).
     keep_lines: bool,
+    outer_alias_observer: Option<Arc<OuterAliasObserver>>,
 }
 
 /// A batch that keeps lines ends early once they reach this many bytes, so that its string
@@ -102,7 +105,13 @@ impl JsonBatchScanOperator {
             done: false,
             dictionary: false,
             keep_lines: projection.keeps_line(),
+            outer_alias_observer: None,
         }
+    }
+
+    pub(crate) fn with_outer_alias_observer(mut self, observer: Option<Arc<OuterAliasObserver>>) -> Self {
+        self.outer_alias_observer = observer;
+        self
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
@@ -267,6 +276,9 @@ impl BatchStream for JsonBatchScanOperator {
                         selection: SelectionVector::All,
                         len,
                     };
+                    if let Some(ref observer) = self.outer_alias_observer {
+                        observer.observe_batch(&batch);
+                    }
                     return self.failed.defer(batch, error);
                 }
             }
@@ -274,12 +286,16 @@ impl BatchStream for JsonBatchScanOperator {
         if len == 0 {
             return Ok(None);
         }
-        Ok(Some(ColumnBatch {
+        let batch = ColumnBatch {
             columns: finish(columns, lines, len),
             names: self.schema.names.clone(),
             selection: SelectionVector::All,
             len,
-        }))
+        };
+        if let Some(ref observer) = self.outer_alias_observer {
+            observer.observe_batch(&batch);
+        }
+        Ok(Some(batch))
     }
 
     fn schema(&self) -> &BatchSchema {

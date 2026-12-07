@@ -717,6 +717,7 @@ pub struct ReaderBuilder {
     capacity: usize,
     file_format: String,
     required_fields: Option<Arc<JsonProjection>>,
+    outer_alias_observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
 }
 
 pub trait RecordRead {
@@ -840,7 +841,16 @@ impl ReaderBuilder {
             capacity: 64 * (1 << 10),
             file_format,
             required_fields: None,
+            outer_alias_observer: None,
         }
+    }
+
+    pub(crate) fn with_outer_alias_observer(
+        mut self,
+        observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
+    ) -> Self {
+        self.outer_alias_observer = observer;
+        self
     }
 
     /// Materialize only these root fields for JSONL, validating all input values.
@@ -962,6 +972,7 @@ pub struct Reader<R> {
     regex_format: Option<RegexFormat>,
     json: super::json_reader::RecordDecoder,
     csv: Option<super::csv_batch_scan::CsvRowReader>,
+    outer_alias_observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
 }
 
 impl<R: io::Read> Reader<R> {
@@ -1003,6 +1014,7 @@ impl<R: io::Read> Reader<R> {
             regex_format,
             json: super::json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
             csv,
+            outer_alias_observer: builder.outer_alias_observer.clone(),
         })
     }
 }
@@ -1027,7 +1039,11 @@ impl<R: io::Read> RecordRead for Reader<R> {
             let more_data = self.rdr.read_line(&mut self.buf)?;
             return if more_data > 0 {
                 let variables = self.json.decode(&self.buf)?;
-                Ok(Some(Record::new_with_variables(variables)))
+                let record = Record::new_with_variables(variables);
+                if let Some(ref observer) = self.outer_alias_observer {
+                    observer.observe_record(&record);
+                }
+                Ok(Some(record))
             } else {
                 Ok(None)
             };

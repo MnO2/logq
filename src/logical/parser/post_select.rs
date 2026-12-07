@@ -18,6 +18,10 @@ pub(super) struct PostSelectClauses<'a> {
     /// True for `Query::Ordered` (set operations / parenthesized queries) where `ORDER BY`
     /// evaluates strictly on the child query's output rows rather than raw table inputs.
     pub(super) post_only_scope: bool,
+    /// For heterogeneous `UNION` queries whose branches have known, differing column names,
+    /// holds the union of all branch output column names (validated in `ORDER BY` expressions
+    /// such as `COALESCE(a, b)`).
+    pub(super) heterogeneous_names: Option<&'a HashSet<String>>,
     /// Hidden aggregate columns kept alive through `HAVING` for `ORDER BY` expressions.
     pub(super) order_agg_hidden: Vec<String>,
     /// Output column names in `SELECT` clause order for aggregate queries, so positional
@@ -49,7 +53,18 @@ pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     }
 }
 
-pub(super) fn output_columns_of_node(node: &types::Node) -> Option<Vec<order_by::OutputColumn>> {
+/// Static output column shape of a query node for outer `ORDER BY` resolution.
+pub(super) enum NodeOutputColumns {
+    /// Uniform known column list across all emitted rows.
+    Uniform(Vec<order_by::OutputColumn>),
+    /// Heterogeneous `UNION` whose branches have known, differing column names; holds the union
+    /// of column names across all branches.
+    Heterogeneous(HashSet<String>),
+    /// Dynamic schema (e.g. `SELECT *`).
+    Dynamic,
+}
+
+pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
     match node {
         types::Node::Map(named_list, _) => {
             if named_list.is_empty()
@@ -57,9 +72,9 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> Option<Vec<order_by:
                     .iter()
                     .any(|n| matches!(n, types::Named::Star | types::Named::StarExcept(_)))
             {
-                return None;
+                return NodeOutputColumns::Dynamic;
             }
-            Some(
+            NodeOutputColumns::Uniform(
                 named_list
                     .iter()
                     .enumerate()
@@ -103,23 +118,40 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> Option<Vec<order_by:
                     expr: None,
                 });
             }
-            Some(cols)
+            NodeOutputColumns::Uniform(cols)
         }
         types::Node::Filter(_, child)
         | types::Node::Distinct(child)
         | types::Node::Limit(_, child)
         | types::Node::Offset(_, child)
         | types::Node::OrderBy(_, _, child) => output_columns_of_node(child),
-        types::Node::Union(left, right)
-        | types::Node::Intersect(left, right, _)
-        | types::Node::Except(left, right, _) => {
-            let lcols = output_columns_of_node(left)?;
-            let rcols = output_columns_of_node(right)?;
-            let same_names =
-                lcols.len() == rcols.len() && lcols.iter().zip(rcols.iter()).all(|(l, r)| l.name == r.name);
-            same_names.then_some(lcols)
-        }
-        _ => None,
+        types::Node::Intersect(left, _, _) | types::Node::Except(left, _, _) => output_columns_of_node(left),
+        types::Node::Union(left, right) => match (output_columns_of_node(left), output_columns_of_node(right)) {
+            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Uniform(rcols)) => {
+                let same_names =
+                    lcols.len() == rcols.len() && lcols.iter().zip(rcols.iter()).all(|(l, r)| l.name == r.name);
+                if same_names {
+                    NodeOutputColumns::Uniform(lcols)
+                } else {
+                    let names: HashSet<String> = lcols.into_iter().chain(rcols).map(|c| c.name).collect();
+                    NodeOutputColumns::Heterogeneous(names)
+                }
+            }
+            (NodeOutputColumns::Heterogeneous(mut lnames), NodeOutputColumns::Uniform(rcols)) => {
+                lnames.extend(rcols.into_iter().map(|c| c.name));
+                NodeOutputColumns::Heterogeneous(lnames)
+            }
+            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Heterogeneous(mut rnames)) => {
+                rnames.extend(lcols.into_iter().map(|c| c.name));
+                NodeOutputColumns::Heterogeneous(rnames)
+            }
+            (NodeOutputColumns::Heterogeneous(mut lnames), NodeOutputColumns::Heterogeneous(rnames)) => {
+                lnames.extend(rnames);
+                NodeOutputColumns::Heterogeneous(lnames)
+            }
+            _ => NodeOutputColumns::Dynamic,
+        },
+        _ => NodeOutputColumns::Dynamic,
     }
 }
 
@@ -178,38 +210,6 @@ fn map_order_expr_columns(
             .clone()
             .try_map_children(|child| map_order_expr_columns(&child, f)),
     }
-}
-
-fn expr_references_computed_alias(
-    expr: &ast::Expression,
-    columns: &[order_by::OutputColumn],
-    table_aliases: &HashSet<String>,
-) -> bool {
-    let mut found = false;
-    fn check(
-        expr: &ast::Expression,
-        columns: &[order_by::OutputColumn],
-        table_aliases: &HashSet<String>,
-        found: &mut bool,
-    ) {
-        if *found {
-            return;
-        }
-        if let ast::Expression::Column(path) = expr {
-            if let Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) = path.path_segments.first() {
-                if let Some(col) = order_by::find_column(columns, name) {
-                    let single_attr = matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
-                    if col.path.is_none() && (single_attr || !table_aliases.contains(name)) {
-                        *found = true;
-                        return;
-                    }
-                }
-            }
-        }
-        expr.for_each_child(|child| check(child, columns, table_aliases, found));
-    }
-    check(expr, columns, table_aliases, &mut found);
-    found
 }
 
 fn push_hidden_expr(
@@ -278,7 +278,7 @@ pub(super) fn apply_order_offset_limit(
                             )));
                         }
                         PathExpr::new(vec![PathSegment::AttrName(names[(pos as usize) - 1].clone())])
-                    } else if let Some(columns) = output_columns {
+                    } else if let Some(columns) = output_columns.filter(|cols| !cols.is_empty()) {
                         if pos < 1 || (pos as usize) > columns.len() {
                             return Err(ParseError::InvalidArguments(format!(
                                 "ORDER BY position {pos} is out of range (1..={})",
@@ -312,6 +312,11 @@ pub(super) fn apply_order_offset_limit(
                         match output_columns {
                             None => {
                                 check_not_correlated(plan_ctx, &key)?;
+                                if clauses.heterogeneous_names.is_some() {
+                                    // Heterogeneous UNION branches have different column names: a bare
+                                    // column cannot be resolved uniformly across branches.
+                                    return Err(ParseError::OrderByNotInOutput(order_by::display(&key)));
+                                }
                                 validate_fixed_schema_column(plan_ctx, &key)?;
                                 key
                             }
@@ -325,7 +330,7 @@ pub(super) fn apply_order_offset_limit(
                                 }
                                 order_by::OrderKey::Input if clauses.post_only_scope => {
                                     check_not_correlated(plan_ctx, &key)?;
-                                    key
+                                    return Err(ParseError::OrderByNotInOutput(order_by::display(&key)));
                                 }
                                 order_by::OrderKey::Input => {
                                     check_not_correlated(plan_ctx, &key)?;
@@ -374,11 +379,22 @@ pub(super) fn apply_order_offset_limit(
                                     }
                                     order_by::OrderKey::Input => {
                                         check_not_correlated(plan_ctx, path)?;
-                                        Ok(path.clone())
+                                        Err(ParseError::OrderByNotInOutput(order_by::display(path)))
                                     }
                                 },
                                 None => {
                                     check_not_correlated(plan_ctx, path)?;
+                                    if let Some(branch_names) = clauses.heterogeneous_names {
+                                        let root = match path.path_segments.first() {
+                                            Some(PathSegment::AttrName(n) | PathSegment::ArrayIndex(n, _)) => {
+                                                Some(n.as_str())
+                                            }
+                                            _ => None,
+                                        };
+                                        if !root.is_some_and(|n| branch_names.contains(n)) {
+                                            return Err(ParseError::OrderByNotInOutput(order_by::display(path)));
+                                        }
+                                    }
                                     Ok(path.clone())
                                 }
                             }
@@ -394,93 +410,70 @@ pub(super) fn apply_order_offset_limit(
                             uses_cte_source: plan_ctx.uses_cte_source,
                             forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
                             enclosing_aliases: plan_ctx.enclosing_aliases,
+                            defer_correlated_checks: plan_ctx.defer_correlated_checks,
                         };
                         let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
-                        let path = push_hidden_expr(
-                            &mut post_hidden,
-                            logical_expr,
-                            cols_slice,
-                            &order_agg_hidden,
-                            "__order_post_",
-                        );
+                        let prefix = if output_columns.is_none() {
+                            "\u{0}__logq_order_post_"
+                        } else {
+                            "__order_post_"
+                        };
+                        let path =
+                            push_hidden_expr(&mut post_hidden, logical_expr, cols_slice, &order_agg_hidden, prefix);
                         if output_columns.is_none() {
                             star_excluded.push(path.unwrap_last());
                         }
                         path
                     }
                 }
-                expr => match output_columns {
-                    Some(columns) if !expr_references_computed_alias(&expr, columns, table_aliases) => {
-                        let rewritten = map_order_expr_columns(&expr, &mut |path| {
-                            if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
-                                if let Some(col) = order_by::find_column(columns, name) {
-                                    if let Some(src_path) = &col.path {
-                                        return Ok(src_path.clone());
-                                    }
-                                }
+                expr => {
+                    // SQL/PostgreSQL/DuckDB scoping: in non-aggregate, non-DISTINCT queries,
+                    // an ORDER BY expression (anything other than a bare column name or 1-based
+                    // ordinal) binds column names against the FROM input row rather than SELECT
+                    // aliases (e.g. `SELECT id, 0 - v AS v FROM it ORDER BY v + 0` sorts by input `v`).
+                    let input_parsing = common::ParsingContext {
+                        data_sources: plan_ctx.parsing.data_sources.clone(),
+                        registry: plan_ctx.parsing.registry.clone(),
+                        query_aliases: std::collections::HashSet::new(),
+                    };
+                    let input_ctx = PlanCtx {
+                        parsing: &input_parsing,
+                        ctes: plan_ctx.ctes,
+                        uses_cte_source: plan_ctx.uses_cte_source,
+                        forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
+                        enclosing_aliases: plan_ctx.enclosing_aliases,
+                        defer_correlated_checks: plan_ctx.defer_correlated_checks,
+                    };
+                    let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
+                    match output_columns {
+                        Some(columns) => {
+                            if let Some(existing) = order_by::resolve_expression(columns, &logical_expr) {
+                                existing
+                            } else {
+                                push_hidden_expr(
+                                    &mut select_hidden,
+                                    logical_expr,
+                                    columns,
+                                    &order_agg_hidden,
+                                    "__order_",
+                                )
                             }
-                            Ok(path.clone())
-                        })?;
-                        let logical_expr = *parse_value_expression_ctx(plan_ctx, &rewritten)?;
-                        if let Some(existing) = order_by::resolve_expression(columns, &logical_expr) {
-                            existing
-                        } else {
-                            push_hidden_expr(&mut select_hidden, logical_expr, columns, &order_agg_hidden, "__order_")
+                        }
+                        None => {
+                            // `SELECT * ... ORDER BY <expr>`: NUL-prefixed hidden column name
+                            // cannot collide with any user JSON field (e.g. `__order_post_0`).
+                            let path = push_hidden_expr(
+                                &mut post_hidden,
+                                logical_expr,
+                                &[],
+                                &order_agg_hidden,
+                                "\u{0}__logq_order_post_",
+                            );
+                            star_excluded.push(path.unwrap_last());
+                            path
                         }
                     }
-                    Some(columns) => {
-                        // References a computed SELECT alias (e.g. `SELECT a + 1 AS s ... ORDER BY s * 2`):
-                        // evaluate above SELECT so aliases aren't re-evaluated; carry any extra
-                        // unselected input columns through SELECT as hidden pass-throughs.
-                        let rewritten = map_order_expr_columns(
-                            &expr,
-                            &mut |path| match order_by::resolve_with_aliases(columns, path, table_aliases) {
-                                order_by::OrderKey::Output(resolved) => Ok(resolved),
-                                order_by::OrderKey::Input => {
-                                    check_not_correlated(plan_ctx, path)?;
-                                    validate_fixed_schema_column(plan_ctx, path)?;
-                                    let hidden_in = push_hidden_expr(
-                                        &mut select_hidden,
-                                        types::Expression::Variable(path.clone()),
-                                        columns,
-                                        &order_agg_hidden,
-                                        "__order_in_",
-                                    );
-                                    post_aliases.insert(hidden_in.unwrap_last());
-                                    Ok(hidden_in)
-                                }
-                            },
-                        )?;
-                        let post_parsing = common::ParsingContext {
-                            data_sources: plan_ctx.parsing.data_sources.clone(),
-                            registry: plan_ctx.parsing.registry.clone(),
-                            query_aliases: post_aliases.clone(),
-                        };
-                        let post_ctx = PlanCtx {
-                            parsing: &post_parsing,
-                            ctes: plan_ctx.ctes,
-                            uses_cte_source: plan_ctx.uses_cte_source,
-                            forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
-                            enclosing_aliases: plan_ctx.enclosing_aliases,
-                        };
-                        let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
-                        push_hidden_expr(
-                            &mut post_hidden,
-                            logical_expr,
-                            columns,
-                            &order_agg_hidden,
-                            "__order_post_",
-                        )
-                    }
-                    None => {
-                        // `SELECT * ... ORDER BY <expr>`
-                        let logical_expr = *parse_value_expression_ctx(plan_ctx, &expr)?;
-                        let path =
-                            push_hidden_expr(&mut post_hidden, logical_expr, &[], &order_agg_hidden, "__order_post_");
-                        star_excluded.push(path.unwrap_last());
-                        path
-                    }
-                },
+                }
             };
             // Flatten multi-segment / indexed sort keys (`obj.b`, `arr[0]`) into a hidden
             // single-segment column so `BatchOrderByOperator`, `MorselTopNStream`, and external
@@ -488,12 +481,17 @@ pub(super) fn apply_order_offset_limit(
             let sort_path = if matches!(sort_path.path_segments.as_slice(), [PathSegment::AttrName(_)]) {
                 sort_path
             } else {
+                let prefix = if output_columns.is_none() {
+                    "\u{0}__logq_order_path_"
+                } else {
+                    "__order_path_"
+                };
                 let path = push_hidden_expr(
                     &mut post_hidden,
                     types::Expression::Variable(sort_path),
                     cols_slice,
                     &order_agg_hidden,
-                    "__order_path_",
+                    prefix,
                 );
                 if output_columns.is_none() {
                     star_excluded.push(path.unwrap_last());

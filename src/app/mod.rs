@@ -421,6 +421,11 @@ fn render_planning_error(
             "ORDER BY outside the grouped output",
             Some("order by a GROUP BY key or an aggregate's output name".to_string()),
         ),
+        ParseError::OrderByNotInOutput(_) => (
+            find_identifier(query, "order"),
+            "ORDER BY outside the query output",
+            Some("order by an output column name shared across branches, or alias branches to match".to_string()),
+        ),
         ParseError::StdinReadMoreThanOnce(_) => (
             0,
             "stdin read more than once",
@@ -437,9 +442,10 @@ fn render_planning_error(
 }
 
 fn expression_error(error: &execution::types::StreamError) -> Option<&execution::types::ExpressionError> {
-    use execution::types::{EvaluateError, StreamError};
+    use execution::types::{CreateStreamError, EvaluateError, StreamError};
     match error {
         StreamError::Evaluate(EvaluateError::Expression(error)) | StreamError::Expression(error) => Some(error),
+        StreamError::Get(CreateStreamError::Stream(inner)) => expression_error(inner),
         _ => None,
     }
 }
@@ -585,6 +591,11 @@ fn render_runtime_error(query: &str, error: execution::types::StreamError) -> Ap
             subquery_offset(query),
             "scalar subquery",
             Some("a scalar subquery must return at most one row and exactly one column"),
+        ),
+        Some(ExpressionError::CorrelatedSubquery(_)) => (
+            subquery_offset(query),
+            "correlated subquery",
+            Some("logq supports only non-correlated subqueries; rewrite as a JOIN or CTE"),
         ),
         _ => (
             0,

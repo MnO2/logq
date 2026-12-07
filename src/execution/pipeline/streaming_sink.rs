@@ -768,6 +768,7 @@ mod tests {
             PipelineSource::FileJson {
                 input: input.clone(),
                 projection: proj.clone(),
+                outer_alias_observer: None,
             },
             Vec::new(),
             4,
@@ -796,6 +797,7 @@ mod tests {
             PipelineSource::FileJson {
                 input,
                 projection: proj,
+                outer_alias_observer: None,
             },
             Vec::new(),
             4,

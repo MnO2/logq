@@ -235,7 +235,7 @@ pub(super) fn stdin_reads(node: &types::Node) -> usize {
                     + otherwise.as_deref().map_or(0, expression)
             }
             types::Expression::Cast(inner, _) => expression(inner),
-            types::Expression::Subquery(node) => stdin_reads(node),
+            types::Expression::Subquery(node, _) => stdin_reads(node),
             types::Expression::Coalesce(exprs) => exprs.iter().map(expression).sum(),
             types::Expression::NullIf(l, r) => expression(l) + expression(r),
         }
@@ -258,10 +258,10 @@ pub(super) fn stdin_reads(node: &types::Node) -> usize {
             types::Formula::In(e, list) | types::Formula::NotIn(e, list) => {
                 expression(e) + list.iter().map(expression).sum::<usize>()
             }
-            types::Formula::InSubquery(e, node) | types::Formula::NotInSubquery(e, node) => {
+            types::Formula::InSubquery(e, node, _) | types::Formula::NotInSubquery(e, node, _) => {
                 expression(e) + stdin_reads(node)
             }
-            types::Formula::Exists(node) => stdin_reads(node),
+            types::Formula::Exists(node, _) => stdin_reads(node),
             types::Formula::Between { expr, lower, upper, .. } => {
                 expression(expr) + expression(lower) + expression(upper)
             }
@@ -473,6 +473,58 @@ pub(super) fn primary_file_format(
             | common::DataSource::Stdin(fmt, _) => fmt.clone(),
         })
     }
+}
+
+fn node_reads_jsonl(node: &types::Node) -> bool {
+    match node {
+        types::Node::DataSource(ds, _) => matches!(
+            ds,
+            common::DataSource::File(_, fmt, _)
+                | common::DataSource::Files(_, fmt, _)
+                | common::DataSource::Stdin(fmt, _)
+                if fmt == "jsonl"
+        ),
+        types::Node::Filter(_, child)
+        | types::Node::Map(_, child)
+        | types::Node::GroupBy(_, _, child)
+        | types::Node::Limit(_, child)
+        | types::Node::Offset(_, child)
+        | types::Node::OrderBy(_, _, child)
+        | types::Node::Distinct(child)
+        | types::Node::Alias(_, _, child) => node_reads_jsonl(child),
+        types::Node::CrossJoin(l, r)
+        | types::Node::LeftJoin(l, r, _)
+        | types::Node::HashJoin { left: l, right: r, .. }
+        | types::Node::Union(l, r)
+        | types::Node::Intersect(l, r, _)
+        | types::Node::Except(l, r, _) => node_reads_jsonl(l) || node_reads_jsonl(r),
+    }
+}
+
+/// Returns true when any table reference in `from_clause` reads JSONL data (directly or via a CTE),
+/// so a qualified path like `n.x` may refer to a nested JSON object field `"n"` rather than an
+/// enclosing query's table alias `n`.
+pub(super) fn from_clause_has_jsonl(
+    from_clause: &FromClause,
+    data_sources: &common::DataSourceRegistry,
+    ctes: &HashMap<String, types::Node>,
+) -> bool {
+    from_clause.collect_table_references().into_iter().any(|table_ref| {
+        let Some(PathSegment::AttrName(name)) = table_ref.path_expr.path_segments.first() else {
+            return false;
+        };
+        if let Some(cte_node) = ctes.get(name) {
+            return node_reads_jsonl(cte_node);
+        }
+        matches!(
+            data_sources.get(name),
+            Some(
+                common::DataSource::File(_, fmt, _)
+                    | common::DataSource::Files(_, fmt, _)
+                    | common::DataSource::Stdin(fmt, _)
+            ) if fmt == "jsonl"
+        )
+    })
 }
 
 pub(super) fn collect_query_aliases(

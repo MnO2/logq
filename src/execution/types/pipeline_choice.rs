@@ -129,9 +129,15 @@ impl Node {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        outer_alias_observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
     ) -> Option<CreateStreamResult<ExecutionStream>> {
         let plan = self.star_plan()?;
-        let (scan, projection) = Self::star_scan(&plan, variables)?;
+        let (scan, mut projection) = Self::star_scan(&plan, variables)?;
+        if let Some(obs) = outer_alias_observer {
+            for (alias, _) in obs.aliases() {
+                projection.include_root(alias);
+            }
+        }
         let stream = match scan.try_get_batch(BatchPlanCtx {
             variables,
             registry,
@@ -142,6 +148,7 @@ impl Node {
                 scoped_projections: None,
                 memory,
                 join_build: crate::execution::join_build::JoinBuild::Choose,
+                outer_alias_observer,
             },
         })? {
             Ok(stream) => stream,

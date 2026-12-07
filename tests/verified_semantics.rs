@@ -3370,6 +3370,84 @@ fn correlated_subqueries_are_rejected_while_non_correlated_succeed() {
         .unwrap();
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), r#"[{"id":2}]"#);
+
+    // JSONL nested object field whose top-level key happens to share the outer table alias
+    // (`SELECT n.id FROM it AS n WHERE n.id IN (SELECT n.x FROM r)`) must NOT be falsely
+    // rejected as a correlated subquery.
+    let it_path = dir.path().join("it.jsonl");
+    let r_path = dir.path().join("r.jsonl");
+    std::fs::write(&it_path, "{\"id\":1}\n{\"id\":3}\n{\"id\":5}\n").unwrap();
+    std::fs::write(&r_path, "{\"n\":{\"x\":3}}\n{\"n\":{\"x\":5}}\n").unwrap();
+    for (sql, expected) in [
+        (
+            "select n.id from it as n where n.id in (select n.x from r) order by n.id asc",
+            serde_json::json!([{"id": 3}, {"id": 5}]),
+        ),
+        (
+            "select n.id from it as n where exists (select 1 from r where n.x = 3) order by n.id asc",
+            serde_json::json!([{"id": 1}, {"id": 3}, {"id": 5}]),
+        ),
+        (
+            "select n.id from it as n where n.id = (select max(n.x) from r)",
+            serde_json::json!([{"id": 5}]),
+        ),
+    ] {
+        for threads in ["1", "4"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--table",
+                    &format!("it:jsonl={}", it_path.display()),
+                    "--table",
+                    &format!("r:jsonl={}", r_path.display()),
+                    sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "nested JSONL field subquery failed (threads={threads}) `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(actual, expected, "threads={threads} `{sql}`");
+        }
+    }
+    // Also verify the row pipeline (`stdin` for `r`).
+    let row_out = {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                &format!("it:jsonl={}", it_path.display()),
+                "--table",
+                "r:jsonl=stdin",
+                "select n.id from it as n where n.id in (select n.x from r) order by n.id asc",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"n\":{\"x\":3}}\n{\"n\":{\"x\":5}}\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    assert!(row_out.status.success(), "{}", String::from_utf8_lossy(&row_out.stderr));
+    let row_actual: serde_json::Value = serde_json::from_slice(&row_out.stdout).unwrap();
+    assert_eq!(row_actual, serde_json::json!([{"id": 3}, {"id": 5}]));
 }
 
 /// When row 0 fails at runtime in `--output json`, stdout must stay completely empty (never a
@@ -3665,13 +3743,33 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
         ]),
     );
 
-    // 6. Expression referencing a computed SELECT alias + unselected column.
+    // 6. SQL/PostgreSQL/DuckDB ORDER BY name binding:
+    //    - bare column (`ORDER BY a`) resolves to the SELECT output alias (`0 - a`)
+    //    - compound expression (`ORDER BY a + 0`) evaluates against the FROM input row (`a`)
+    //    - GROUP BY output alias (`ORDER BY total * 2`) still resolves in aggregate scope.
     assert_jsonl_pipelines_match_expected(
         &rows,
-        "select id, a + 1 as s from it order by s * 2 + b desc, id asc limit 2",
+        "select id, 0 - a as a from it order by a + 0 asc, id asc limit 2",
         serde_json::json!([
-            {"id": 4, "s": 11},
-            {"id": 6, "s": 5},
+            {"id": 1, "a": -1},
+            {"id": 3, "a": -2},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select id, 0 - a as a from it order by a asc, id asc limit 2",
+        serde_json::json!([
+            {"id": 4, "a": -10},
+            {"id": 2, "a": -5},
+        ]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &rows,
+        "select k, sum(a) as total from it group by k order by total * 2 desc",
+        serde_json::json!([
+            {"k": "Gamma", "total": 10},
+            {"k": "alpha", "total": 9},
+            {"k": "Beta", "total": 6},
         ]),
     );
 
@@ -3696,13 +3794,26 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
         ]),
     );
 
-    // 8. SELECT * with expression ORDER BY must NOT leak hidden __order_* columns.
+    // 8. SELECT * with expression ORDER BY must NOT leak hidden __order_* columns and must NOT
+    //    clobber or strip a user JSON field literally named `__order_post_0`.
     assert_jsonl_pipelines_match_expected(
         &rows,
         "select * from it order by a * 10 - b desc limit 2",
         serde_json::json!([
             {"id": 4, "k": "Gamma", "a": 10, "b": 1},
             {"id": 2, "k": "alpha", "a": 5, "b": 2},
+        ]),
+    );
+    let collision_rows = [
+        "{\"id\":1,\"a\":2,\"__order_post_0\":\"keep-a\"}",
+        "{\"id\":2,\"a\":9,\"__order_post_0\":\"keep-b\"}",
+    ];
+    assert_jsonl_pipelines_match_expected(
+        &collision_rows,
+        "select * from it order by a * 2 desc",
+        serde_json::json!([
+            {"id": 2, "a": 9, "__order_post_0": "keep-b"},
+            {"id": 1, "a": 2, "__order_post_0": "keep-a"},
         ]),
     );
 
@@ -3729,7 +3840,7 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
     let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(actual, serde_json::json!([{"k": "c", "v": 5}, {"k": "a", "v": 3}]));
 
-    // 10. Reject ungrouped / non-distinct / non-aggregate ORDER BY expressions cleanly.
+    // 10. Reject ungrouped / non-distinct / non-aggregate / out-of-output ORDER BY keys cleanly.
     for (bad_sql, expected_err) in [
         ("select k from it group by k order by a + 1 desc", "ORDER BY"),
         ("select distinct k from it order by a + 1 desc", "DISTINCT"),
@@ -3737,6 +3848,8 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
             "select a from it order by count(*) desc",
             "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT",
         ),
+        ("(select k from it) order by v", "must name an output column"),
+        ("(select k from it) order by v + 1", "must name an output column"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_logq"))
             .args(["query", "--table", &format!("it:jsonl={}", t1.display()), bad_sql])
@@ -3747,6 +3860,32 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
         assert!(
             stderr.contains(expected_err),
             "query `{bad_sql}`: expected {expected_err:?} in {stderr:?}"
+        );
+    }
+
+    // 11. Reject unknown or mismatched ORDER BY keys on set operations instead of silently ignoring them.
+    for bad_setop_sql in [
+        "select k from t1 union all select k from t2 order by v",
+        "select k as x from t1 union all select k as y from t2 order by y",
+        "select k as x from t1 union all select k as y from t2 order by x",
+        "select k as x from t1 union all select k as y from t2 order by 1",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--table",
+                &format!("t1:jsonl={}", t1.display()),
+                "--table",
+                &format!("t2:jsonl={}", t2.display()),
+                bad_setop_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for `{bad_setop_sql}`");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("ORDER BY"),
+            "query `{bad_setop_sql}`: expected ORDER BY diagnostic in {stderr:?}"
         );
     }
 }

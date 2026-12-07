@@ -287,6 +287,7 @@ struct JsonFileScan {
     path: PathBuf,
     schema: BatchSchema,
     projection: JsonProjection,
+    outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     cancelled: Arc<AtomicBool>,
     stream: Option<JsonBatchScanOperator>,
 }
@@ -299,16 +300,19 @@ impl BatchStream for JsonFileScan {
         if self.stream.is_none() {
             let reader = crate::execution::datasource::open_path(&self.path)
                 .map_err(|err| StreamError::Get(CreateStreamError::from(err)))?;
-            self.stream = Some(JsonBatchScanOperator::new_projected(
-                Box::new(BufReader::with_capacity(
-                    64 * 1024,
-                    CancellableReader {
-                        reader,
-                        cancelled: self.cancelled.clone(),
-                    },
-                )),
-                self.projection.clone(),
-            ));
+            self.stream = Some(
+                JsonBatchScanOperator::new_projected(
+                    Box::new(BufReader::with_capacity(
+                        64 * 1024,
+                        CancellableReader {
+                            reader,
+                            cancelled: self.cancelled.clone(),
+                        },
+                    )),
+                    self.projection.clone(),
+                )
+                .with_outer_alias_observer(self.outer_alias_observer.clone()),
+            );
         }
         self.stream.as_mut().unwrap().next_batch()
     }
@@ -464,6 +468,7 @@ pub(crate) enum PipelineSource {
     FileJson {
         input: Arc<FileInput>,
         projection: JsonProjection,
+        outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     },
     FileFixed {
         input: Arc<FileInput>,
@@ -483,6 +488,7 @@ pub(crate) enum PipelineSource {
     JsonFiles {
         paths: Arc<Vec<PathBuf>>,
         projection: JsonProjection,
+        outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     },
     /// Multi-file CSV/TSV shards, one shard per task.
     CsvFiles {
@@ -641,13 +647,17 @@ impl PipelineSource {
         cancelled: Arc<AtomicBool>,
     ) -> Box<dyn BatchStream> {
         match self {
-            PipelineSource::FileJson { input, projection } => {
+            PipelineSource::FileJson {
+                input,
+                projection,
+                outer_alias_observer,
+            } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
-                Box::new(JsonBatchScanOperator::new_projected(
-                    Box::new(reader),
-                    projection.clone(),
-                ))
+                Box::new(
+                    JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
+                        .with_outer_alias_observer(outer_alias_observer.clone()),
+                )
             }
             PipelineSource::FileFixed {
                 input,
@@ -682,10 +692,15 @@ impl PipelineSource {
                 cancelled,
                 stream: None,
             }),
-            PipelineSource::JsonFiles { paths, projection } => Box::new(JsonFileScan {
+            PipelineSource::JsonFiles {
+                paths,
+                projection,
+                outer_alias_observer,
+            } => Box::new(JsonFileScan {
                 path: paths[morsel_id].clone(),
                 schema: self.schema(),
                 projection: projection.clone(),
+                outer_alias_observer: outer_alias_observer.clone(),
                 cancelled,
                 stream: None,
             }),

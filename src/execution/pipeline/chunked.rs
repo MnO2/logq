@@ -54,6 +54,7 @@ pub(crate) fn csv_parallel_threshold() -> u64 {
 pub(crate) enum ChunkFormat {
     Json {
         projection: JsonProjection,
+        outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     },
     Delimited {
         delimiter: u8,
@@ -73,7 +74,7 @@ pub(crate) enum ChunkFormat {
 impl ChunkFormat {
     pub(crate) fn schema(&self) -> BatchSchema {
         match self {
-            ChunkFormat::Json { projection } => {
+            ChunkFormat::Json { projection, .. } => {
                 let names = projection.json_column_names();
                 BatchSchema {
                     types: vec![ColumnType::Mixed; names.len()],
@@ -115,10 +116,13 @@ impl ChunkFormat {
             terminal_read_error: chunk.terminal_read_error,
         };
         match self {
-            ChunkFormat::Json { projection } => Box::new(JsonBatchScanOperator::new_projected(
-                Box::new(reader),
-                projection.clone(),
-            )),
+            ChunkFormat::Json {
+                projection,
+                outer_alias_observer,
+            } => Box::new(
+                JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
+                    .with_outer_alias_observer(outer_alias_observer.clone()),
+            ),
             ChunkFormat::Delimited { delimiter, projection } => {
                 let headers = csv_headers.expect("delimited chunk carries parsed header row");
                 Box::new(CsvBatchScanOperator::new_projected_with_headers(

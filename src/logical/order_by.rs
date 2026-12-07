@@ -109,11 +109,6 @@ pub(super) fn resolve_expression(columns: &[OutputColumn], expr: &Expression) ->
         .map(|(_, selected)| output_path(&selected.name))
 }
 
-/// Look up the effective output column (last column with `name`).
-pub(super) fn find_column<'a>(columns: &'a [OutputColumn], name: &str) -> Option<&'a OutputColumn> {
-    column(columns, name)
-}
-
 /// The name of the `index`-th hidden sort column, distinct from every output name and `extra`.
 pub(super) fn hidden_name_with_prefix(
     columns: &[OutputColumn],

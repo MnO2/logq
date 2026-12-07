@@ -42,6 +42,8 @@ pub enum ParseError {
     OrderByNotInDistinct(String),
     #[error("ORDER BY `{0}` must name an output column or a GROUP BY key of the aggregate query")]
     OrderByNotGrouped(String),
+    #[error("ORDER BY `{0}` must name an output column of the query")]
+    OrderByNotInOutput(String),
     #[error("correlated subquery reference `{0}` is not supported")]
     CorrelatedSubquery(String),
 }

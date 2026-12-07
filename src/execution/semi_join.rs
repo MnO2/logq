@@ -14,8 +14,9 @@
 //!   `BatchExpressionOperator`, and parallel morsel workers probe it lock-free.
 
 use crate::common::types::{Value, Variables, f64_to_exact_i64};
-use crate::execution::batch::{BatchToRowAdapter, TypedColumn};
+use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, TypedColumn};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
+use crate::execution::stream::Record;
 use crate::execution::types::{
     CreateStreamError, CreateStreamResult, ExecutionStream, ExpressionError, Named, Node, StreamError, StreamResult,
 };
@@ -24,6 +25,82 @@ use hashbrown::HashSet;
 use ordered_float::OrderedFloat;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+/// Tracks whether JSONL rows scanned during subquery evaluation actually contain top-level
+/// fields whose names collide with an enclosing query's `FROM` alias.
+///
+/// If at least one JSONL row was scanned and none of them contained a suspected alias as a
+/// top-level field, the reference was a correlated outer-table reference rather than a nested
+/// JSON object field and evaluation raises [`ExpressionError::CorrelatedSubquery`].
+#[derive(Debug)]
+pub(crate) struct OuterAliasObserver {
+    aliases: Vec<(String, String)>,
+    saw_any_row: AtomicBool,
+    saw_alias: Vec<AtomicBool>,
+}
+
+impl OuterAliasObserver {
+    pub(crate) fn new(suspected: &[(String, String)]) -> Self {
+        let saw_alias = suspected.iter().map(|_| AtomicBool::new(false)).collect();
+        Self {
+            aliases: suspected.to_vec(),
+            saw_any_row: AtomicBool::new(false),
+            saw_alias,
+        }
+    }
+
+    pub(crate) fn aliases(&self) -> &[(String, String)] {
+        &self.aliases
+    }
+
+    pub(crate) fn observe_batch(&self, batch: &ColumnBatch) {
+        if batch.len == 0 {
+            return;
+        }
+        self.saw_any_row.store(true, AtomicOrdering::Relaxed);
+        for (idx, (alias, _)) in self.aliases.iter().enumerate() {
+            if self.saw_alias[idx].load(AtomicOrdering::Relaxed) {
+                continue;
+            }
+            for (col_idx, name) in batch.names.iter().enumerate() {
+                let matches = name == alias
+                    || name
+                        .strip_prefix(crate::execution::field_analysis::LEAF_COLUMN_PREFIX)
+                        .and_then(|rest| rest.split('\u{0}').next())
+                        == Some(alias.as_str());
+                if matches && batch.columns[col_idx].any_non_missing() {
+                    self.saw_alias[idx].store(true, AtomicOrdering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_record(&self, record: &Record) {
+        self.saw_any_row.store(true, AtomicOrdering::Relaxed);
+        let vars = record.to_variables();
+        for (idx, (alias, _)) in self.aliases.iter().enumerate() {
+            if !self.saw_alias[idx].load(AtomicOrdering::Relaxed) && vars.contains_key(alias) {
+                self.saw_alias[idx].store(true, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn verify(&self) -> CreateStreamResult<()> {
+        if !self.saw_any_row.load(AtomicOrdering::Relaxed) {
+            return Ok(());
+        }
+        for (idx, (_, display_path)) in self.aliases.iter().enumerate() {
+            if !self.saw_alias[idx].load(AtomicOrdering::Relaxed) {
+                return Err(CreateStreamError::Stream(Box::new(StreamError::Expression(
+                    ExpressionError::CorrelatedSubquery(display_path.clone()),
+                ))));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Maximum `(max - min)` span compacted into an O(1) dense bitset (`65_536` bits = 8 KB).
 const DENSE_INT_MAX_SPAN: u64 = 65_536;
@@ -325,6 +402,7 @@ impl SemiJoinSet {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
+        suspected_outer_aliases: &[(String, String)],
     ) -> CreateStreamResult<Arc<Self>> {
         if let Some(arity) = static_output_arity(subquery) {
             if arity != 1 {
@@ -332,11 +410,14 @@ impl SemiJoinSet {
             }
         }
 
-        let stream = subquery.get_execution_stream_with_memory_tracker(
+        let observer =
+            (!suspected_outer_aliases.is_empty()).then(|| Arc::new(OuterAliasObserver::new(suspected_outer_aliases)));
+        let stream = subquery.get_execution_stream_with_observer(
             variables.clone(),
             registry.clone(),
             threads,
             memory.clone(),
+            observer.as_ref(),
         )?;
         let mut builder = SemiJoinBuilder::new(memory);
 
@@ -436,6 +517,9 @@ impl SemiJoinSet {
             }
         }
 
+        if let Some(ref obs) = observer {
+            obs.verify()?;
+        }
         let set = builder.finalize().map_err(|e| CreateStreamError::Stream(Box::new(e)))?;
         Ok(Arc::new(set))
     }
@@ -448,36 +532,44 @@ impl SemiJoinSet {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
+        suspected_outer_aliases: &[(String, String)],
     ) -> CreateStreamResult<bool> {
+        let observer =
+            (!suspected_outer_aliases.is_empty()).then(|| Arc::new(OuterAliasObserver::new(suspected_outer_aliases)));
         let limited = Node::Limit(1, Box::new(subquery.clone()));
-        let stream = limited.get_execution_stream_with_memory_tracker(
+        let stream = limited.get_execution_stream_with_observer(
             variables.clone(),
             registry.clone(),
             threads,
             memory.clone(),
+            observer.as_ref(),
         )?;
-        match stream {
+        let found = match stream {
             ExecutionStream::Batches(mut batch_stream) => {
+                let mut found = false;
                 while let Some(batch) = batch_stream
                     .next_batch()
                     .map_err(|e| CreateStreamError::Stream(Box::new(e)))?
                 {
                     if batch.selection.count_active(batch.len) > 0 {
                         batch_stream.close();
-                        return Ok(true);
+                        found = true;
+                        break;
                     }
                 }
-                Ok(false)
+                found
             }
             other => {
                 let mut rows = other.into_rows();
-                let found = rows
-                    .next()
+                rows.next()
                     .map_err(|e| CreateStreamError::Stream(Box::new(e)))?
-                    .is_some();
-                Ok(found)
+                    .is_some()
             }
+        };
+        if let Some(ref obs) = observer {
+            obs.verify()?;
         }
+        Ok(found)
     }
 
     /// Evaluate a scalar subquery once, before the outer query runs: NULL when it yields no
@@ -491,24 +583,42 @@ impl SemiJoinSet {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
+        suspected_outer_aliases: &[(String, String)],
     ) -> CreateStreamResult<Value> {
         let fail = |error: ExpressionError| CreateStreamError::Stream(Box::new(StreamError::Expression(error)));
         if static_output_arity(subquery).is_some_and(|arity| arity != 1) {
             return Err(fail(ExpressionError::SubqueryColumns));
         }
+        let observer =
+            (!suspected_outer_aliases.is_empty()).then(|| Arc::new(OuterAliasObserver::new(suspected_outer_aliases)));
         let limited = Node::Limit(2, Box::new(subquery.clone()));
         let mut rows = limited
-            .get_execution_stream_with_memory_tracker(variables.clone(), registry.clone(), threads, memory.clone())?
+            .get_execution_stream_with_observer(
+                variables.clone(),
+                registry.clone(),
+                threads,
+                memory.clone(),
+                observer.as_ref(),
+            )?
             .into_rows();
         let next = |rows: &mut Box<dyn crate::execution::stream::RecordStream>| {
             rows.next().map_err(|e| CreateStreamError::Stream(Box::new(e)))
         };
         let Some(first) = next(&mut rows)? else {
+            if let Some(ref obs) = observer {
+                obs.verify()?;
+            }
             return Ok(Value::Null);
         };
         if next(&mut rows)?.is_some() {
             rows.close();
+            if let Some(ref obs) = observer {
+                obs.verify()?;
+            }
             return Err(fail(ExpressionError::SubqueryMultipleRows));
+        }
+        if let Some(ref obs) = observer {
+            obs.verify()?;
         }
         let fields = first.into_variables();
         if fields.len() > 1 {

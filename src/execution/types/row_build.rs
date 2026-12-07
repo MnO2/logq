@@ -28,8 +28,9 @@ fn projected_reader(
     bindings: &[crate::common::types::Binding],
     fields: Option<&JsonProjection>,
     scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+    observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
 ) -> ReaderBuilder {
-    let builder = ReaderBuilder::new(format.to_string());
+    let builder = ReaderBuilder::new(format.to_string()).with_outer_alias_observer(observer.cloned());
     if format == "jsonl" || crate::execution::datasource::is_delimited_format(format) {
         if let Some(fields) = fields {
             return builder.with_json_projection(fields.clone());
@@ -83,6 +84,7 @@ impl Node {
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
         required_roots: Option<&JsonProjection>,
+        observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
             Node::Map(named, source) => {
@@ -92,6 +94,7 @@ impl Node {
                     threads,
                     memory,
                     required_roots,
+                    observer,
                 )?;
                 Ok(Box::new(MapStream::new(named.clone(), variables, child, registry)))
             }
@@ -102,6 +105,7 @@ impl Node {
                     threads,
                     memory,
                     required_roots,
+                    observer,
                 )?;
                 Ok(Box::new(FilterStream::new(
                     *formula.clone(),
@@ -111,25 +115,58 @@ impl Node {
                 )))
             }
             Node::Distinct(source) => {
-                let child =
-                    source.get_expression_prefix_rows(variables, registry, threads, memory.clone(), required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                    observer,
+                )?;
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(child, memory)))
             }
             Node::Limit(count, source) => {
                 if *count == 0 {
                     return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
                 }
-                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    required_roots,
+                    observer,
+                )?;
                 Ok(Box::new(LimitStream::new(*count, child)))
             }
             Node::Offset(count, source) => {
-                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    required_roots,
+                    observer,
+                )?;
                 Ok(Box::new(OffsetStream::new(*count, child)))
             }
             Node::Alias(alias, preserve_bare, source) => {
-                let child_roots = source.required_json_projection(&variables);
-                let child =
-                    source.get_expression_prefix_rows(variables, registry, threads, memory, child_roots.as_ref())?;
+                let mut child_roots = source.required_json_projection(&variables);
+                if let Some(obs) = observer {
+                    if let Some(ref mut proj) = child_roots {
+                        for (alias, _) in obs.aliases() {
+                            proj.include_root(alias);
+                        }
+                    }
+                }
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    child_roots.as_ref(),
+                    observer,
+                )?;
                 let bindings = vec![crate::common::types::Binding {
                     path_expr: PathExpr::new(vec![]),
                     name: alias.clone(),
@@ -138,7 +175,7 @@ impl Node {
                 }];
                 Ok(Box::new(ProjectionStream::new(child, bindings)))
             }
-            _ => self.get_with_context(variables, registry, threads, memory, required_roots, None),
+            _ => self.get_with_context(variables, registry, threads, memory, required_roots, None, observer),
         }
     }
 
@@ -195,8 +232,31 @@ impl Node {
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
     ) -> CreateStreamResult<ExecutionStream> {
-        let required_roots = self.required_json_projection(&variables);
-        let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        self.get_execution_stream_with_observer(variables, registry, threads, memory, None)
+    }
+
+    pub(crate) fn get_execution_stream_with_observer(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+        observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
+    ) -> CreateStreamResult<ExecutionStream> {
+        let mut required_roots = self.required_json_projection(&variables);
+        let mut scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        if let Some(obs) = observer {
+            for (alias, _) in obs.aliases() {
+                if let Some(ref mut proj) = required_roots {
+                    proj.include_root(alias);
+                }
+                if let Some(ref mut sp) = scoped {
+                    for proj in sp.by_alias.values_mut() {
+                        proj.include_root(alias);
+                    }
+                }
+            }
+        }
         self.get_execution_stream_with_context(
             variables,
             registry,
@@ -204,6 +264,7 @@ impl Node {
             memory,
             required_roots.as_ref(),
             scoped.as_ref(),
+            observer,
         )
     }
 
@@ -223,9 +284,11 @@ impl Node {
             memory,
             required_roots.as_ref(),
             scoped.as_ref(),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_with_context(
         &self,
         variables: Variables,
@@ -234,11 +297,13 @@ impl Node {
         memory: crate::execution::memory::MemoryTracker,
         required_roots: Option<&JsonProjection>,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
-        self.get_execution_stream_with_context(variables, registry, threads, memory, required_roots, scoped)
+        self.get_execution_stream_with_context(variables, registry, threads, memory, required_roots, scoped, observer)
             .map(ExecutionStream::into_rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_execution_stream_with_context(
         &self,
         variables: Variables,
@@ -247,6 +312,7 @@ impl Node {
         memory: crate::execution::memory::MemoryTracker,
         required_roots: Option<&JsonProjection>,
         parent_scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
     ) -> CreateStreamResult<ExecutionStream> {
         if let Node::Limit(count, _) = self {
             if *count == 0 {
@@ -257,8 +323,20 @@ impl Node {
         }
         if self.has_subquery_formula() {
             let materialized = self.materialize_subqueries(&variables, &registry, threads, &memory)?;
-            let mat_roots = materialized.required_json_projection(&variables);
-            let mat_scoped = crate::execution::field_analysis::extract_scoped_projections(&materialized);
+            let mut mat_roots = materialized.required_json_projection(&variables);
+            let mut mat_scoped = crate::execution::field_analysis::extract_scoped_projections(&materialized);
+            if let Some(obs) = observer {
+                for (alias, _) in obs.aliases() {
+                    if let Some(ref mut proj) = mat_roots {
+                        proj.include_root(alias);
+                    }
+                    if let Some(ref mut sp) = mat_scoped {
+                        for proj in sp.by_alias.values_mut() {
+                            proj.include_root(alias);
+                        }
+                    }
+                }
+            }
             return materialized.get_execution_stream_with_context(
                 variables,
                 registry,
@@ -266,6 +344,7 @@ impl Node {
                 memory,
                 mat_roots.as_ref(),
                 mat_scoped.as_ref(),
+                observer,
             );
         }
         if let Node::Limit(count, source) = self {
@@ -275,20 +354,36 @@ impl Node {
                     .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
                     || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
             if source.prefix_requires_row_scan() && !join_may_spill {
-                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    required_roots,
+                    observer,
+                )?;
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
             }
         }
         // `SELECT *` over JSONL files: filter and sort on the columns those read, and decode
         // the full records only for the rows that are returned.
-        if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory) {
+        if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory, observer) {
             return stream;
         }
         // Try batch pipeline first for supported node patterns.
         // Skip for bare DataSource — the columnar round-trip (parse to columns →
         // BatchToRowAdapter back to rows) is slower than direct row-based parsing
         // when there's no downstream operator (Filter, GroupBy) that benefits.
-        let own_scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        let mut own_scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+        if let Some(obs) = observer {
+            if let Some(ref mut sp) = own_scoped {
+                for (alias, _) in obs.aliases() {
+                    for proj in sp.by_alias.values_mut() {
+                        proj.include_root(alias);
+                    }
+                }
+            }
+        }
         let effective_scoped = parent_scoped.or(own_scoped.as_ref());
         if !matches!(self, Node::DataSource(..))
             && self
@@ -311,6 +406,7 @@ impl Node {
                     scoped_projections: own_scoped.as_ref(),
                     memory: &memory,
                     join_build: crate::execution::join_build::JoinBuild::Choose,
+                    outer_alias_observer: observer,
                 },
             }) {
                 let batch_stream = batch_result?;
@@ -318,10 +414,19 @@ impl Node {
             }
         }
 
-        self.get_rows_with_context(variables, registry, threads, memory, required_roots, effective_scoped)
-            .map(ExecutionStream::Rows)
+        self.get_rows_with_context(
+            variables,
+            registry,
+            threads,
+            memory,
+            required_roots,
+            effective_scoped,
+            observer,
+        )
+        .map(ExecutionStream::Rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_rows_with_context(
         &self,
         variables: Variables,
@@ -330,6 +435,7 @@ impl Node {
         memory: crate::execution::memory::MemoryTracker,
         required_roots: Option<&JsonProjection>,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        observer: Option<&Arc<crate::execution::semi_join::OuterAliasObserver>>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
             Node::Filter(source, formula) => {
@@ -340,6 +446,7 @@ impl Node {
                     memory,
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 let stream = FilterStream::new(*formula.clone(), variables, record_stream, registry);
                 Ok(Box::new(stream))
@@ -352,6 +459,7 @@ impl Node {
                     memory,
                     required_roots,
                     scoped,
+                    observer,
                 )?;
 
                 let stream = MapStream::new(named_list.clone(), variables, record_stream, registry);
@@ -360,7 +468,8 @@ impl Node {
             }
             Node::DataSource(data_source, bindings) => match data_source {
                 DataSource::File(path, file_format, _table_name) => {
-                    let reader = projected_reader(file_format, bindings, required_roots, scoped).with_path(path)?;
+                    let reader =
+                        projected_reader(file_format, bindings, required_roots, scoped, observer).with_path(path)?;
                     let file_stream = LogFileStream::new(Box::new(reader));
 
                     if !bindings.is_empty() {
@@ -372,7 +481,8 @@ impl Node {
                     }
                 }
                 DataSource::Files(paths, file_format, _table_name) => {
-                    let reader = projected_reader(file_format, bindings, required_roots, scoped).with_paths(paths);
+                    let reader =
+                        projected_reader(file_format, bindings, required_roots, scoped, observer).with_paths(paths);
                     let file_stream = LogFileStream::new(Box::new(reader));
 
                     if !bindings.is_empty() {
@@ -384,8 +494,8 @@ impl Node {
                 }
                 DataSource::Stdin(file_format, _table_name) => {
                     let stdin_reader = crate::execution::datasource::open_stdin()?;
-                    let reader =
-                        projected_reader(file_format, bindings, required_roots, scoped).with_reader(stdin_reader)?;
+                    let reader = projected_reader(file_format, bindings, required_roots, scoped, observer)
+                        .with_reader(stdin_reader)?;
                     let stream = LogFileStream::new(Box::new(reader));
                     if bindings.is_empty() {
                         Ok(Box::new(stream))
@@ -402,6 +512,7 @@ impl Node {
                     memory.clone(),
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 let stream = GroupByStream::new_with_memory_tracker(
                     fields.clone(),
@@ -426,6 +537,7 @@ impl Node {
                         memory.clone(),
                         required_roots,
                         scoped,
+                        observer,
                     )?;
                     let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
                         *row_count as usize,
@@ -448,6 +560,7 @@ impl Node {
                                 memory.clone(),
                                 required_roots,
                                 scoped,
+                                observer,
                             )?;
                             let mut top_n = crate::execution::prefix_sort::BoundedTopN::new_with_memory_tracker(
                                 bound,
@@ -465,14 +578,28 @@ impl Node {
                         }
                     }
                 }
-                let record_stream =
-                    source.get_with_context(variables.clone(), registry, threads, memory, required_roots, scoped)?;
+                let record_stream = source.get_with_context(
+                    variables.clone(),
+                    registry,
+                    threads,
+                    memory,
+                    required_roots,
+                    scoped,
+                    observer,
+                )?;
                 let stream = LimitStream::new(*row_count, record_stream);
                 Ok(Box::new(stream))
             }
             Node::Offset(offset, source) => {
-                let record_stream =
-                    source.get_with_context(variables.clone(), registry, threads, memory, required_roots, scoped)?;
+                let record_stream = source.get_with_context(
+                    variables.clone(),
+                    registry,
+                    threads,
+                    memory,
+                    required_roots,
+                    scoped,
+                    observer,
+                )?;
                 Ok(Box::new(OffsetStream::new(*offset, record_stream)))
             }
             Node::OrderBy(column_names, orderings, source) => {
@@ -483,6 +610,7 @@ impl Node {
                     memory.clone(),
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 Ok(crate::execution::sort_spill::sort_records(
                     record_stream,
@@ -492,8 +620,15 @@ impl Node {
                 )?)
             }
             Node::Distinct(source) => {
-                let record_stream =
-                    source.get_with_context(variables, registry, threads, memory.clone(), required_roots, scoped)?;
+                let record_stream = source.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory.clone(),
+                    required_roots,
+                    scoped,
+                    observer,
+                )?;
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(record_stream, memory)))
             }
             Node::CrossJoin(left, right) => {
@@ -506,6 +641,7 @@ impl Node {
                     memory.clone(),
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 let right_node = *right.clone();
                 let right_variables = variables;
@@ -531,6 +667,7 @@ impl Node {
                     memory.clone(),
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 let right_node = *right.clone();
                 let right_variables = variables;
@@ -565,6 +702,7 @@ impl Node {
                     memory.clone(),
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 let right_stream = right.get_with_context(
                     variables.clone(),
@@ -573,6 +711,7 @@ impl Node {
                     memory.clone(),
                     required_roots,
                     scoped,
+                    observer,
                 )?;
                 // Keep qualified keys so residual predicates can evaluate against
                 // the same table scopes. HashJoinStream falls back to bare fields
@@ -610,7 +749,18 @@ impl Node {
                 Ok(Box::new(stream))
             }
             Node::Union(left, right) => {
-                let left_roots = left.required_json_projection(&variables);
+                let mut left_roots = left.required_json_projection(&variables);
+                let mut right_roots = right.required_json_projection(&variables);
+                if let Some(obs) = observer {
+                    for (alias, _) in obs.aliases() {
+                        if let Some(ref mut proj) = left_roots {
+                            proj.include_root(alias);
+                        }
+                        if let Some(ref mut proj) = right_roots {
+                            proj.include_root(alias);
+                        }
+                    }
+                }
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -618,18 +768,38 @@ impl Node {
                     memory.clone(),
                     left_roots.as_ref(),
                     None,
+                    observer,
                 )?;
                 let right_node = (**right).clone();
-                let right_roots = right.required_json_projection(&variables);
+                let right_observer = observer.cloned();
                 let make_right = Box::new(move || -> StreamResult<Box<dyn RecordStream>> {
                     right_node
-                        .get_with_context(variables, registry, threads, memory, right_roots.as_ref(), None)
+                        .get_with_context(
+                            variables,
+                            registry,
+                            threads,
+                            memory,
+                            right_roots.as_ref(),
+                            None,
+                            right_observer.as_ref(),
+                        )
                         .map_err(StreamError::from)
                 });
                 Ok(Box::new(UnionStream::new_lazy(left_stream, make_right)))
             }
             Node::Intersect(left, right, all) => {
-                let right_roots = right.required_json_projection(&variables);
+                let mut right_roots = right.required_json_projection(&variables);
+                let mut left_roots = left.required_json_projection(&variables);
+                if let Some(obs) = observer {
+                    for (alias, _) in obs.aliases() {
+                        if let Some(ref mut proj) = right_roots {
+                            proj.include_root(alias);
+                        }
+                        if let Some(ref mut proj) = left_roots {
+                            proj.include_root(alias);
+                        }
+                    }
+                }
                 let right_stream = right.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -637,15 +807,33 @@ impl Node {
                     memory.clone(),
                     right_roots.as_ref(),
                     None,
+                    observer,
                 )?;
                 let right_set = build_setop_right_set(right_stream, &memory)?;
-                let left_roots = left.required_json_projection(&variables);
-                let left_stream =
-                    left.get_with_context(variables, registry, threads, memory, left_roots.as_ref(), None)?;
+                let left_stream = left.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    left_roots.as_ref(),
+                    None,
+                    observer,
+                )?;
                 Ok(Box::new(IntersectStream::from_right_set(left_stream, right_set, *all)))
             }
             Node::Except(left, right, all) => {
-                let right_roots = right.required_json_projection(&variables);
+                let mut right_roots = right.required_json_projection(&variables);
+                let mut left_roots = left.required_json_projection(&variables);
+                if let Some(obs) = observer {
+                    for (alias, _) in obs.aliases() {
+                        if let Some(ref mut proj) = right_roots {
+                            proj.include_root(alias);
+                        }
+                        if let Some(ref mut proj) = left_roots {
+                            proj.include_root(alias);
+                        }
+                    }
+                }
                 let right_stream = right.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -653,17 +841,38 @@ impl Node {
                     memory.clone(),
                     right_roots.as_ref(),
                     None,
+                    observer,
                 )?;
                 let right_set = build_setop_right_set(right_stream, &memory)?;
-                let left_roots = left.required_json_projection(&variables);
-                let left_stream =
-                    left.get_with_context(variables, registry, threads, memory, left_roots.as_ref(), None)?;
+                let left_stream = left.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    left_roots.as_ref(),
+                    None,
+                    observer,
+                )?;
                 Ok(Box::new(ExceptStream::from_right_set(left_stream, right_set, *all)))
             }
             Node::Alias(alias, preserve_bare, child) => {
-                let child_roots = child.required_json_projection(&variables);
-                let child_stream =
-                    child.get_with_context(variables, registry, threads, memory, child_roots.as_ref(), None)?;
+                let mut child_roots = child.required_json_projection(&variables);
+                if let Some(obs) = observer {
+                    if let Some(ref mut proj) = child_roots {
+                        for (alias, _) in obs.aliases() {
+                            proj.include_root(alias);
+                        }
+                    }
+                }
+                let child_stream = child.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    child_roots.as_ref(),
+                    None,
+                    observer,
+                )?;
                 let bindings = vec![crate::common::types::Binding {
                     path_expr: PathExpr::new(vec![]),
                     name: alias.clone(),
