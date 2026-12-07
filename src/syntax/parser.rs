@@ -166,7 +166,7 @@ where
             if start_with_number(o) || all_underscore(o) || is_keyword(o) {
                 Err(nom::Err::Failure(nom::error::ParseError::from_error_kind(
                     i,
-                    nom::error::ErrorKind::Alpha, //FIXME: customize error
+                    nom::error::ErrorKind::Alpha,
                 )))
             } else {
                 Ok((i, o))
@@ -689,10 +689,16 @@ fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<
 fn order_by_clause(i: &str) -> IResult<&str, ast::OrderByExpression, nom::error::Error<&str>> {
     map(
         preceded(
-            tuple((tag_no_case("order"), space1, tag_no_case("by"), space1)),
+            tuple((
+                multispace0,
+                tag_no_case("order"),
+                multispace1,
+                tag_no_case("by"),
+                multispace1,
+            )),
             terminated(
                 separated_list0(delimited(multispace0, char(','), multispace0), ordering_term),
-                space0,
+                multispace0,
             ),
         ),
         ast::OrderByExpression::new,
@@ -1136,7 +1142,7 @@ fn select_clause_expression_list(i: &str) -> IResult<&str, ast::SelectClause, no
     map(select_expression_list, SelectClause::SelectExpressions)(i)
 }
 
-pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
+fn select_core(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
     let (i, _) = tag_no_case("select")(i)?;
     let (i, _) = multispace1(i)?;
     let (i, distinct) = opt(|i| {
@@ -1146,15 +1152,37 @@ pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::
     })(i)?;
     let distinct = distinct.unwrap_or(false);
 
-    let (i, (select_clause, from_cl, where_expr, group_by_expr, having_expr, order_by_expr)) = tuple((
+    let (i, (select_clause, from_cl, where_expr, group_by_expr, having_expr)) = tuple((
         alt((value_constructor, select_clause_expression_list)),
         from_clause,
         opt(where_expression),
         opt(group_by_expression),
         opt(having_expression),
-        opt(order_by_clause),
     ))(i)?;
 
+    Ok((
+        i,
+        ast::SelectStatement::new(
+            distinct,
+            select_clause,
+            from_cl,
+            where_expr,
+            group_by_expr,
+            having_expr,
+            None,
+            None,
+        ),
+    ))
+}
+
+type TrailingClauses = (
+    Option<ast::OrderByExpression>,
+    Option<ast::LimitExpression>,
+    Option<ast::OffsetExpression>,
+);
+
+fn order_limit_offset(i: &str) -> IResult<&str, TrailingClauses, nom::error::Error<&str>> {
+    let (i, order_by_expr) = opt(order_by_clause)(i)?;
     let (i, (limit_expr, offset_expr)) = match opt(limit_expression)(i)? {
         (i, Some(lim)) => {
             let (i, off) = opt(offset_expression)(i)?;
@@ -1170,39 +1198,91 @@ pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::
             (i, (lim, off))
         }
     };
-
-    Ok((
-        i,
-        ast::SelectStatement::new(
-            distinct,
-            select_clause,
-            from_cl,
-            where_expr,
-            group_by_expr,
-            having_expr,
-            order_by_expr,
-            limit_expr,
-        )
-        .with_offset(offset_expr),
-    ))
+    Ok((i, (order_by_expr, limit_expr, offset_expr)))
 }
 
-fn set_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::error::Error<&str>> {
+pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
+    let (i, mut stmt) = select_core(i)?;
+    let (i, (order_by_expr, limit_expr, offset_expr)) = order_limit_offset(i)?;
+    stmt.order_by_expr_opt = order_by_expr;
+    stmt.limit_expr_opt = limit_expr;
+    stmt.offset_expr_opt = offset_expr;
+    Ok((i, stmt))
+}
+
+fn keyword_boundary(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
+    not(satisfy(|c| c.is_alphanumeric() || c == '_'))(i)
+}
+
+fn intersect_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::error::Error<&str>> {
     alt((
-        map(tuple((tag_no_case("union"), multispace1, tag_no_case("all"))), |_| {
-            (ast::SetOperator::Union, true)
-        }),
-        map(tag_no_case("union"), |_| (ast::SetOperator::Union, false)),
         map(
-            tuple((tag_no_case("intersect"), multispace1, tag_no_case("all"))),
+            tuple((
+                tag_no_case("intersect"),
+                multispace1,
+                tag_no_case("all"),
+                keyword_boundary,
+            )),
             |_| (ast::SetOperator::Intersect, true),
         ),
-        map(tag_no_case("intersect"), |_| (ast::SetOperator::Intersect, false)),
-        map(tuple((tag_no_case("except"), multispace1, tag_no_case("all"))), |_| {
-            (ast::SetOperator::Except, true)
+        map(tuple((tag_no_case("intersect"), keyword_boundary)), |_| {
+            (ast::SetOperator::Intersect, false)
         }),
-        map(tag_no_case("except"), |_| (ast::SetOperator::Except, false)),
     ))(i)
+}
+
+fn union_except_operator(i: &str) -> IResult<&str, (ast::SetOperator, bool), nom::error::Error<&str>> {
+    alt((
+        map(
+            tuple((tag_no_case("union"), multispace1, tag_no_case("all"), keyword_boundary)),
+            |_| (ast::SetOperator::Union, true),
+        ),
+        map(tuple((tag_no_case("union"), keyword_boundary)), |_| {
+            (ast::SetOperator::Union, false)
+        }),
+        map(
+            tuple((tag_no_case("except"), multispace1, tag_no_case("all"), keyword_boundary)),
+            |_| (ast::SetOperator::Except, true),
+        ),
+        map(tuple((tag_no_case("except"), keyword_boundary)), |_| {
+            (ast::SetOperator::Except, false)
+        }),
+    ))(i)
+}
+
+fn set_op_term(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
+    let (i, _) = multispace0(i)?;
+    if let Ok((i_inner, _)) = char::<&str, nom::error::Error<&str>>('(')(i) {
+        let (i_inner, _) = multispace0(i_inner)?;
+        let (i_inner, q) = query(i_inner)?;
+        let (i_inner, _) = multispace0(i_inner)?;
+        let (i_after, _) = char(')')(i_inner)?;
+        Ok((i_after, (q, true)))
+    } else {
+        let (i_after, stmt) = select_core(i)?;
+        Ok((i_after, (ast::Query::Select(Box::new(stmt)), false)))
+    }
+}
+
+fn set_op_intersect(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
+    let (mut remaining, (mut result, mut wrapped)) = set_op_term(i)?;
+    loop {
+        let (i2, _) = multispace0(remaining)?;
+        if let Ok((i3, (op, all))) = intersect_operator(i2) {
+            let (i4, (right, _)) = set_op_term(i3)?;
+            result = ast::Query::SetOp {
+                op,
+                all,
+                left: Box::new(result),
+                right: Box::new(right),
+            };
+            wrapped = true;
+            remaining = i4;
+        } else {
+            break;
+        }
+    }
+    Ok((remaining, (result, wrapped)))
 }
 
 fn cte_definition(i: &str) -> IResult<&str, ast::Cte, nom::error::Error<&str>> {
@@ -1236,26 +1316,42 @@ fn with_clause(i: &str) -> IResult<&str, Vec<ast::Cte>, nom::error::Error<&str>>
 
 pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
     let (i, ctes_opt) = opt(with_clause)(i)?;
-    let (i, first) = select_query(i)?;
-    let mut result = ast::Query::Select(Box::new(first));
+    let (mut remaining, (mut result, mut wrapped)) = set_op_intersect(i)?;
 
-    // Parse trailing UNION/INTERSECT/EXCEPT
-    let mut remaining = i;
+    // SQL precedence: INTERSECT binds tighter than UNION and EXCEPT (each level left-associative).
     loop {
         let (i2, _) = multispace0(remaining)?;
-        if let Ok((i3, op)) = set_operator(i2) {
-            let (i4, _) = multispace1(i3)?;
-            let (i5, right_select) = select_query(i4)?;
-            let (op_type, all) = op;
+        if let Ok((i3, (op, all))) = union_except_operator(i2) {
+            let (i4, (right, _)) = set_op_intersect(i3)?;
             result = ast::Query::SetOp {
-                op: op_type,
+                op,
                 all,
                 left: Box::new(result),
-                right: Box::new(ast::Query::Select(Box::new(right_select))),
+                right: Box::new(right),
             };
-            remaining = i5;
+            wrapped = true;
+            remaining = i4;
         } else {
             break;
+        }
+    }
+
+    // Trailing ORDER BY / LIMIT / OFFSET apply to the entire query (not only the rightmost branch).
+    let (remaining, (order_by, limit, offset)) = order_limit_offset(remaining)?;
+    if order_by.is_some() || limit.is_some() || offset.is_some() {
+        if !wrapped {
+            if let ast::Query::Select(ref mut stmt) = result {
+                stmt.order_by_expr_opt = order_by;
+                stmt.limit_expr_opt = limit;
+                stmt.offset_expr_opt = offset;
+            }
+        } else {
+            result = ast::Query::Ordered {
+                query: Box::new(result),
+                order_by,
+                limit,
+                offset,
+            };
         }
     }
 

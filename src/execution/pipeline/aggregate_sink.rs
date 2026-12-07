@@ -935,7 +935,19 @@ impl BatchStream for MorselAggregateStream {
 
 #[cfg(test)]
 mod probe_tests {
-    use super::RepeatProbe;
+    use super::{HighCardinalityTail, PrecomputedBatchStream, RepeatProbe};
+    use crate::common::types::{Value, Variables};
+    use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
+    use crate::execution::batch_groupby::{BatchGroupByOperator, GroupConsumeResult, PartialAggregateState};
+    use crate::execution::types::{
+        Aggregate, CountAggregate, CountDistinctAggregate, Expression, Named, NamedAggregate,
+    };
+    use crate::functions::register_all;
+    use crate::simd::bitmap::Bitmap;
+    use crate::simd::padded_vec::PaddedVec;
+    use crate::simd::selection::SelectionVector;
+    use crate::syntax::ast::{PathExpr, PathSegment};
+    use std::sync::Arc;
 
     fn mix(mut x: u64) -> u64 {
         x ^= x >> 33;
@@ -943,6 +955,27 @@ mod probe_tests {
         x ^= x >> 33;
         x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
         x ^ (x >> 33)
+    }
+
+    fn path(name: &str) -> PathExpr {
+        PathExpr::new(vec![PathSegment::AttrName(name.to_string())])
+    }
+
+    fn run_chunk(
+        batch: ColumnBatch,
+        schema: BatchSchema,
+        keys: Vec<PathExpr>,
+        aggs: Vec<NamedAggregate>,
+    ) -> PartialAggregateState {
+        let registry = Arc::new(register_all().unwrap());
+        let stream = Box::new(PrecomputedBatchStream::new(vec![batch], schema));
+        match BatchGroupByOperator::new(stream, keys, aggs, Variables::default(), registry)
+            .consume_partial_or_spill(None, None)
+            .unwrap()
+        {
+            GroupConsumeResult::InMemory(state) => *state,
+            GroupConsumeResult::Spilled(_) => unreachable!("unlimited memory never spills"),
+        }
     }
 
     #[test]
@@ -956,5 +989,149 @@ mod probe_tests {
         assert!(again > 0.9, "{again}");
         // Too few sampled groups to judge.
         assert_eq!(RepeatProbe::default().repeated_share(&chunk(0..100)), None);
+    }
+
+    #[test]
+    fn high_cardinality_tail_activates_on_new_groups_and_falls_back_on_repeats() {
+        let schema = BatchSchema {
+            names: vec!["k".to_string()],
+            types: vec![ColumnType::Int64],
+        };
+        let keys = vec![path("k")];
+        let aggs = vec![NamedAggregate::new(
+            Aggregate::Count(CountAggregate::new(), Named::Star),
+            Some("n".to_string()),
+        )];
+        let make_chunk = |range: std::ops::Range<i64>| -> PartialAggregateState {
+            let values: Vec<i64> = range.collect();
+            let len = values.len();
+            let batch = ColumnBatch {
+                columns: vec![TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(values),
+                    null: Bitmap::all_set(len),
+                    missing: Bitmap::all_set(len),
+                }],
+                names: vec!["k".to_string()],
+                selection: SelectionVector::All,
+                len,
+            };
+            run_chunk(batch, schema.clone(), keys.clone(), aggs.clone())
+        };
+
+        let mut merged = make_chunk(0..5_000);
+        let mut tail = HighCardinalityTail::new(true);
+        assert!(!tail.active);
+
+        // Mostly brand-new keys -> activates tail mode.
+        tail.take(&mut merged, make_chunk(5_000..10_000)).unwrap();
+        assert!(tail.active);
+        assert!(!tail.distinct_mode);
+        assert!(tail.states.is_empty());
+
+        // Another fresh chunk stays deferred in `tail.states`.
+        tail.take(&mut merged, make_chunk(10_000..15_000)).unwrap();
+        assert!(tail.active);
+        assert_eq!(tail.states.len(), 1);
+
+        // Repeating > 50% of keys triggers fallback: drains tail serially into `merged` and disables tail.
+        tail.take(&mut merged, make_chunk(0..5_000)).unwrap();
+        assert!(!tail.active);
+        assert!(!tail.enabled);
+        assert!(tail.states.is_empty());
+        assert_eq!(merged.len(), 15_000);
+
+        let batches = PartialAggregateState::finish_merged(vec![merged], 1, usize::MAX).unwrap();
+        let (batch, _) = &batches[0];
+        assert_eq!(batch.len, 15_000);
+        assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[1], 0), Value::Int(2));
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[1], 5_000),
+            Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn high_cardinality_tail_activates_in_distinct_mode_and_falls_back_on_repeats() {
+        let schema = BatchSchema {
+            names: vec!["k".to_string(), "v".to_string()],
+            types: vec![ColumnType::Int64, ColumnType::Int64],
+        };
+        let keys = vec![path("k")];
+        let aggs = vec![
+            NamedAggregate::new(
+                Aggregate::Count(CountAggregate::new(), Named::Star),
+                Some("n".to_string()),
+            ),
+            NamedAggregate::new(
+                Aggregate::CountDistinct(
+                    CountDistinctAggregate::new(),
+                    Named::Expression(Expression::Variable(path("v")), Some("v".to_string())),
+                ),
+                Some("cd".to_string()),
+            ),
+        ];
+        let make_chunk = |range: std::ops::Range<i64>| -> PartialAggregateState {
+            let vals: Vec<i64> = range.collect();
+            let keys_col: Vec<i64> = vals.iter().map(|v| v % 2).collect();
+            let len = vals.len();
+            let batch = ColumnBatch {
+                columns: vec![
+                    TypedColumn::Int64 {
+                        data: PaddedVec::from_vec(keys_col),
+                        null: Bitmap::all_set(len),
+                        missing: Bitmap::all_set(len),
+                    },
+                    TypedColumn::Int64 {
+                        data: PaddedVec::from_vec(vals),
+                        null: Bitmap::all_set(len),
+                        missing: Bitmap::all_set(len),
+                    },
+                ],
+                names: vec!["k".to_string(), "v".to_string()],
+                selection: SelectionVector::All,
+                len,
+            };
+            run_chunk(batch, schema.clone(), keys.clone(), aggs.clone())
+        };
+
+        let mut merged = make_chunk(0..5_000);
+        let mut tail = HighCardinalityTail::new(true);
+
+        // Low outer group count (2), high distinct-element growth -> activates `distinct_mode`.
+        tail.take(&mut merged, make_chunk(5_000..10_000)).unwrap();
+        assert!(tail.active);
+        assert!(tail.distinct_mode);
+
+        // Fresh distinct chunk stays deferred.
+        tail.take(&mut merged, make_chunk(10_000..15_000)).unwrap();
+        assert!(tail.active);
+        assert_eq!(tail.states.len(), 1);
+
+        // Repeating > 50% distinct elements drains back into `merged` with exact counts.
+        tail.take(&mut merged, make_chunk(0..5_000)).unwrap();
+        assert!(!tail.active);
+        assert!(!tail.enabled);
+        assert!(tail.states.is_empty());
+
+        let batches = PartialAggregateState::finish_merged(vec![merged], 1, usize::MAX).unwrap();
+        let (batch, _) = &batches[0];
+        assert_eq!(batch.len, 2);
+        // Each of the 2 groups saw 10_000 total rows and 7_500 distinct values.
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[1], 0),
+            Value::Int(10_000)
+        );
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[2], 0),
+            Value::Int(7_500)
+        );
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[1], 1),
+            Value::Int(10_000)
+        );
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[2], 1),
+            Value::Int(7_500)
+        );
     }
 }

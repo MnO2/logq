@@ -6,6 +6,35 @@ use crate::common::types::{Value, f64_trunc_to_checked_i64};
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use ordered_float::OrderedFloat;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+/// Thread-local SplitMix64 PRNG seeded without panicking even if the system clock precedes the
+/// Unix epoch, giving each call an independent pseudo-random 64-bit word.
+pub(super) fn next_rand_u64() -> u64 {
+    static SEED_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    thread_local! {
+        static STATE: Cell<u64> = Cell::new({
+            let time_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            let seq = SEED_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, AtomicOrdering::Relaxed);
+            time_nanos ^ seq
+        });
+    }
+    STATE.with(|cell| {
+        let mut z = cell.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        cell.set(z);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    })
+}
+
+/// Uniform `[0.0, 1.0)` float with 53 bits of precision from [`next_rand_u64`].
+fn next_rand_unit_f64() -> f64 {
+    (next_rand_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+}
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // ── Existing operator-style functions ──
@@ -172,8 +201,22 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     Value::Int(d) => i32::try_from(*d).map_err(|_| ExpressionError::InvalidArguments)?,
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
+                if !val.is_finite() {
+                    return Ok(Value::Float(OrderedFloat(val)));
+                }
+                if decimals >= 309 {
+                    return Ok(Value::Float(OrderedFloat(val)));
+                }
+                if decimals <= -309 {
+                    return Ok(Value::Float(OrderedFloat(0.0)));
+                }
                 let factor = 10.0_f64.powi(decimals);
-                Ok(Value::Float(OrderedFloat((val * factor).round() / factor)))
+                let scaled = val * factor;
+                if !factor.is_finite() || factor == 0.0 || !scaled.is_finite() {
+                    let result = if decimals > 0 { val } else { 0.0 };
+                    return Ok(Value::Float(OrderedFloat(result)));
+                }
+                Ok(Value::Float(OrderedFloat(scaled.round() / factor)))
             }
         }),
     })?;
@@ -205,7 +248,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             })),
             Value::Float(v) => {
                 let f = v.into_inner();
-                Ok(Value::Float(OrderedFloat(if f > 0.0 {
+                Ok(Value::Float(OrderedFloat(if f.is_nan() {
+                    f
+                } else if f > 0.0 {
                     1.0
                 } else if f < 0.0 {
                     -1.0
@@ -440,6 +485,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Boolean(v.into_inner().is_nan())),
+            Value::Int(_) => Ok(Value::Boolean(false)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -451,6 +497,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::Float(v) => Ok(Value::Boolean(v.into_inner().is_finite())),
+            Value::Int(_) => Ok(Value::Boolean(true)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -465,6 +512,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 let f = v.into_inner();
                 Ok(Value::Boolean(!f.is_finite() && !f.is_nan()))
             }
+            Value::Int(_) => Ok(Value::Boolean(false)),
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -602,13 +650,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "rand".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|_args| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos();
-            Ok(Value::Float(OrderedFloat(nanos as f64 / 1_000_000_000.0)))
-        }),
+        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(next_rand_unit_f64())))),
     })?;
 
     // random (alias for rand)
@@ -616,13 +658,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "random".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|_args| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos();
-            Ok(Value::Float(OrderedFloat(nanos as f64 / 1_000_000_000.0)))
-        }),
+        func: Box::new(|_args| Ok(Value::Float(OrderedFloat(next_rand_unit_f64())))),
     })?;
 
     Ok(())
@@ -760,6 +796,21 @@ mod tests {
             ),
             Ok(Value::Float(OrderedFloat(314.0 / 100.0)))
         );
+        assert_eq!(
+            r.call("round", &[Value::Float(OrderedFloat(1.5)), Value::Int(400)]),
+            Ok(Value::Float(OrderedFloat(1.5)))
+        );
+        assert_eq!(
+            r.call("round", &[Value::Float(OrderedFloat(1.5)), Value::Int(-400)]),
+            Ok(Value::Float(OrderedFloat(0.0)))
+        );
+        match r.call("sign", &[Value::Float(OrderedFloat(f64::NAN))]) {
+            Ok(Value::Float(v)) => assert!(v.into_inner().is_nan()),
+            other => panic!("Expected Float(NaN), got {:?}", other),
+        }
+        assert_eq!(r.call("is_nan", &[Value::Int(42)]), Ok(Value::Boolean(false)));
+        assert_eq!(r.call("is_finite", &[Value::Int(42)]), Ok(Value::Boolean(true)));
+        assert_eq!(r.call("is_infinite", &[Value::Int(42)]), Ok(Value::Boolean(false)));
     }
 
     #[test]

@@ -320,6 +320,8 @@ partial def parseMultiQuery : SExp → Except String MultiQuery
     return .join3 kind1 t1 t2 keys1 (← parseResidual res1) kind2 t3 keys2 (← parseResidual res2) (← parseQuery body)
   | .list [.atom "setop", .atom op, .atom lt, lq, .atom rt, rq] => do
     return .setOp (← parseSetOpKind op) lt (← parseQuery lq) rt (← parseQuery rq)
+  | .list [.atom "ordered", inner, o, l, off] => do
+    return .ordered (← parseMultiQuery inner) (← parseOrder o) (← parseLimit l) (← parseOffset off)
   | .list [.atom "cte", .atom name, defQ, body] => do
     return .cte name (← parseMultiQuery defQ) (← parseMultiQuery body)
   | .list [.atom "in-sub", .atom neg, .atom tbl, .atom col, sub, body] => do

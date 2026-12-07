@@ -145,7 +145,6 @@ impl PercentileDiscAggregate {
 
     #[cfg(test)]
     pub(crate) fn get_aggregated(&self, key: &Option<Tuple>) -> AggregateResult<Value> {
-        //FIXME: expensive operation
         let mut v = self.partitions.get(key).unwrap().clone();
         v.sort_by(|a, b| match (a, b) {
             (Value::Int(i1), Value::Int(i2)) => match self.ordering {

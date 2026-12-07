@@ -15,9 +15,14 @@ are connected. The short version:
   testing: the model is compiled into a reference interpreter, and on random tables and
   queries the row, batch and parallel pipelines of the logq CLI must all return the model's
   answer, including when the answer is an error.
-* Building the model and running the differential test found **twenty-one defects** in logq
-  (section 6). All are fixed, each with a regression test that names the theorem it checks
-  where the defect is in modelled semantics.
+* Building the model and running the differential test found **twenty-four defects** in logq
+  (section 6 & `CHANGELOG.md`). All are fixed, each with a regression test that names the
+  theorem it checks where the defect is in modelled semantics.
+* Complementary fuzzing and UB checks cover the Rust boundary below the model: `cargo-fuzz`
+  differential targets for JSONL scanning (`fuzz/fuzz_targets/json_scan.rs`) and `SELECT *`
+  canonical fast-path validation (`fuzz/fuzz_targets/canonical_json.rs`), narrow-scope Miri
+  checks (`simd::padded_vec`, `simd::bitmap`, `common::types`, `find_special_swar`, `lz4`),
+  and `#[cfg(kani)]` bounded harnesses.
 
 This is the approach known as verification-guided development, used for example by AWS
 Cedar: a proved model plus differential testing of the production implementation against it.
@@ -93,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 331 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 334 headline theorems.
 
 ### Three-valued logic and predicates
 

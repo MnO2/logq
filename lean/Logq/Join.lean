@@ -15,8 +15,8 @@ the reference nested-loop join semantics (`HashJoinStream`, `src/execution/strea
   `leftKey : α → List Value`, `rightKey : β → List Value`, a row combiner `merge : α → β → γ`,
   a NULL-padded combiner for unmatched `LEFT JOIN` rows `nullPad : α → γ`, and an optional
   residual predicate `residual : α → β → Except ε Truth` (which may fail on a candidate match).
-* Equi-key matching uses `Value` equality (`eqv`: an `Int` never equals a `Float`; `-0.0 = 0.0`;
-  `NaN = NaN`), modelled via canonical keys `gkey` (`gkey_eq_iff`). Any row with `NULL` or
+* Equi-key matching uses `Value` equality (`eqv`: unified `Int`/`Float` equality where `1 = 1.0`,
+  `-0.0 = 0.0`, and `NaN = NaN`), modelled via canonical keys `gkey` (`gkey_eq_iff`). Any row with `NULL` or
   `MISSING` in any equi-key never matches (`hasAbsent`).
 * The hash table indexes non-absent right rows by `List GKey`, keeping matching right rows in
   build input order (matching `HashJoinStream`'s insertion-ordered index chains).

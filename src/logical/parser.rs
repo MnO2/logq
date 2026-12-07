@@ -55,6 +55,8 @@ pub enum ParseError {
     OrderByNotInDistinct(String),
     #[error("ORDER BY `{0}` must name an output column or a GROUP BY key of the aggregate query")]
     OrderByNotGrouped(String),
+    #[error("correlated subquery reference `{0}` is not supported")]
+    CorrelatedSubquery(String),
 }
 
 impl From<RegistryError> for ParseError {
@@ -77,15 +79,22 @@ struct PlanCtx<'a> {
     parsing: &'a common::ParsingContext,
     ctes: &'a HashMap<String, types::Node>,
     uses_cte_source: bool,
+    /// Enclosing query `FROM` aliases not bound in this subquery's own `FROM` clause.
+    forbidden_outer_aliases: &'a HashSet<String>,
+    /// All `FROM` aliases visible in this query (enclosing union local), passed to nested subqueries.
+    enclosing_aliases: &'a HashSet<String>,
 }
 
 #[cfg(test)]
 fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     let empty_ctes = HashMap::new();
+    let empty_aliases = HashSet::new();
     let pctx = PlanCtx {
         parsing: ctx,
         ctes: &empty_ctes,
         uses_cte_source: false,
+        forbidden_outer_aliases: &empty_aliases,
+        enclosing_aliases: &empty_aliases,
     };
     parse_logic_ctx(&pctx, expr)
 }
@@ -93,10 +102,13 @@ fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseRes
 #[cfg(test)]
 fn parse_logic_expression(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Expression>> {
     let empty_ctes = HashMap::new();
+    let empty_aliases = HashSet::new();
     let pctx = PlanCtx {
         parsing: ctx,
         ctes: &empty_ctes,
         uses_cte_source: false,
+        forbidden_outer_aliases: &empty_aliases,
+        enclosing_aliases: &empty_aliases,
     };
     parse_logic_expression_ctx(&pctx, expr)
 }
@@ -107,10 +119,13 @@ fn parse_value_expression(
     value_expr: &ast::Expression,
 ) -> ParseResult<Box<types::Expression>> {
     let empty_ctes = HashMap::new();
+    let empty_aliases = HashSet::new();
     let pctx = PlanCtx {
         parsing: ctx,
         ctes: &empty_ctes,
         uses_cte_source: false,
+        forbidden_outer_aliases: &empty_aliases,
+        enclosing_aliases: &empty_aliases,
     };
     parse_value_expression_ctx(&pctx, value_expr)
 }
@@ -118,10 +133,13 @@ fn parse_value_expression(
 #[cfg(test)]
 fn parse_condition(ctx: &common::ParsingContext, condition: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     let empty_ctes = HashMap::new();
+    let empty_aliases = HashSet::new();
     let pctx = PlanCtx {
         parsing: ctx,
         ctes: &empty_ctes,
         uses_cte_source: false,
+        forbidden_outer_aliases: &empty_aliases,
+        enclosing_aliases: &empty_aliases,
     };
     parse_condition_ctx(&pctx, condition)
 }
@@ -129,10 +147,13 @@ fn parse_condition(ctx: &common::ParsingContext, condition: &ast::Expression) ->
 #[cfg(test)]
 fn parse_aggregate(ctx: &ParsingContext, select_expr: &ast::SelectExpression) -> ParseResult<types::NamedAggregate> {
     let empty_ctes = HashMap::new();
+    let empty_aliases = HashSet::new();
     let pctx = PlanCtx {
         parsing: ctx,
         ctes: &empty_ctes,
         uses_cte_source: false,
+        forbidden_outer_aliases: &empty_aliases,
+        enclosing_aliases: &empty_aliases,
     };
     parse_aggregate_ctx(&pctx, select_expr)
 }
@@ -235,6 +256,7 @@ fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             Ok(Box::new(types::Formula::InSubquery(expr, Box::new(sub_node))))
         }
@@ -245,6 +267,7 @@ fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             Ok(Box::new(types::Formula::NotInSubquery(expr, Box::new(sub_node))))
         }
@@ -254,6 +277,7 @@ fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> ParseResult<Box
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             Ok(Box::new(types::Formula::Exists(Box::new(sub_node))))
         }
@@ -371,6 +395,7 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
             Ok(expr)
         }
         ast::Expression::Column(path_expr) => {
+            check_not_correlated(ctx, path_expr)?;
             validate_fixed_schema_column(ctx, path_expr)?;
             Ok(Box::new(types::Expression::Variable(path_expr.clone())))
         }
@@ -455,6 +480,7 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             let formula = Box::new(types::Formula::InSubquery(expr, Box::new(sub_node)));
             Ok(Box::new(types::Expression::Logic(formula)))
@@ -466,6 +492,7 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             let formula = Box::new(types::Formula::NotInSubquery(expr, Box::new(sub_node)));
             Ok(Box::new(types::Expression::Logic(formula)))
@@ -476,6 +503,7 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             let formula = Box::new(types::Formula::Exists(Box::new(sub_node)));
             Ok(Box::new(types::Expression::Logic(formula)))
@@ -493,6 +521,7 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
+                ctx.enclosing_aliases,
             )?;
             if let Some(columns) = output_arity(&inner_node).filter(|&columns| columns != 1) {
                 return Err(ParseError::ScalarSubqueryColumns(columns));
@@ -500,6 +529,19 @@ fn parse_value_expression_ctx(ctx: &PlanCtx<'_>, value_expr: &ast::Expression) -
             Ok(Box::new(types::Expression::Subquery(Box::new(inner_node))))
         }
     }
+}
+
+/// Reject qualified column paths (`outer_alias.field`) inside a subquery that reference an
+/// enclosing query's `FROM` alias rather than a table bound in the subquery itself.
+fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
+    if path_expr.path_segments.len() >= 2 {
+        if let Some(PathSegment::AttrName(alias)) = path_expr.path_segments.first() {
+            if ctx.forbidden_outer_aliases.contains(alias) {
+                return Err(ParseError::CorrelatedSubquery(super::order_by::display(path_expr)));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
@@ -662,6 +704,7 @@ fn parse_aggregate_ctx(ctx: &PlanCtx<'_>, select_expr: &ast::SelectExpression) -
                     }
                     let ordering = parse_ordering(within_group_clause.ordering_term.ordering.clone())?;
                     let column = within_group_clause.ordering_term.column_name.clone();
+                    check_not_correlated(ctx, &column)?;
                     validate_fixed_schema_column(ctx, &column)?;
                     match func_name.to_ascii_lowercase().as_str() {
                         "percentile_disc" => types::Aggregate::PercentileDisc(percentile, column, ordering),
@@ -1224,7 +1267,8 @@ pub(crate) fn parse_query_top(
     registry: Arc<FunctionRegistry>,
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
-    let node = parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes)?;
+    let empty_aliases = HashSet::new();
+    let node = parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases)?;
     // A second read of stdin would see it already consumed and answer from no rows.
     match stdin_reads(&node) {
         reads if reads > 1 => Err(ParseError::StdinReadMoreThanOnce(reads)),
@@ -1237,11 +1281,13 @@ fn parse_query_top_with_ctes(
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
     outer_ctes: &HashMap<String, types::Node>,
+    outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
     match q {
         ast::Query::With { ctes, body } => {
             let mut scoped_ctes = outer_ctes.clone();
             let mut local_names = HashSet::new();
+            let empty_aliases = HashSet::new();
             for cte in ctes {
                 if !local_names.insert(cte.name.clone()) {
                     return Err(ParseError::InvalidArguments(format!(
@@ -1249,16 +1295,22 @@ fn parse_query_top_with_ctes(
                         cte.name
                     )));
                 }
-                let cte_node =
-                    parse_query_top_with_ctes(*cte.query, data_sources.clone(), registry.clone(), &scoped_ctes)?;
+                let cte_node = parse_query_top_with_ctes(
+                    *cte.query,
+                    data_sources.clone(),
+                    registry.clone(),
+                    &scoped_ctes,
+                    &empty_aliases,
+                )?;
                 scoped_ctes.insert(cte.name, cte_node);
             }
-            parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes)
+            parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes, outer_aliases)
         }
-        ast::Query::Select(stmt) => parse_query_with_ctes(*stmt, data_sources, registry, outer_ctes),
+        ast::Query::Select(stmt) => parse_query_with_ctes(*stmt, data_sources, registry, outer_ctes, outer_aliases),
         ast::Query::SetOp { op, all, left, right } => {
-            let left_node = parse_query_top_with_ctes(*left, data_sources.clone(), registry.clone(), outer_ctes)?;
-            let right_node = parse_query_top_with_ctes(*right, data_sources, registry, outer_ctes)?;
+            let left_node =
+                parse_query_top_with_ctes(*left, data_sources.clone(), registry.clone(), outer_ctes, outer_aliases)?;
+            let right_node = parse_query_top_with_ctes(*right, data_sources, registry, outer_ctes, outer_aliases)?;
             match op {
                 ast::SetOperator::Union => {
                     let union_node = types::Node::Union(Box::new(left_node), Box::new(right_node));
@@ -1274,6 +1326,30 @@ fn parse_query_top_with_ctes(
                 ast::SetOperator::Except => Ok(types::Node::Except(Box::new(left_node), Box::new(right_node), all)),
             }
         }
+        ast::Query::Ordered {
+            query,
+            order_by,
+            limit,
+            offset,
+        } => {
+            let mut root = parse_query_top_with_ctes(*query, data_sources, registry, outer_ctes, outer_aliases)?;
+            if let Some(order_by_expr) = order_by {
+                let mut column_names = Vec::new();
+                let mut orderings = Vec::new();
+                for ordering_term in order_by_expr.ordering_terms {
+                    column_names.push(ordering_term.column_name);
+                    orderings.push(parse_ordering(ordering_term.ordering)?);
+                }
+                root = types::Node::OrderBy(column_names, orderings, Box::new(root));
+            }
+            if let Some(offset_expr) = offset {
+                root = types::Node::Offset(offset_expr.row_count, Box::new(root));
+            }
+            if let Some(limit_expr) = limit {
+                root = types::Node::Limit(limit_expr.row_count, Box::new(root));
+            }
+            Ok(super::optimizer::optimize_plan(root))
+        }
     }
 }
 
@@ -1284,7 +1360,8 @@ pub(crate) fn parse_query(
     registry: Arc<FunctionRegistry>,
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
-    parse_query_with_ctes(query, data_sources, registry, &empty_ctes)
+    let empty_aliases = HashSet::new();
+    parse_query_with_ctes(query, data_sources, registry, &empty_ctes, &empty_aliases)
 }
 
 fn parse_query_with_ctes(
@@ -1292,6 +1369,7 @@ fn parse_query_with_ctes(
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
     ctes: &HashMap<String, types::Node>,
+    outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
     let having_rewrite = super::having::rewrite(&mut query)?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
@@ -1346,6 +1424,18 @@ fn parse_query_with_ctes(
         }
     }
 
+    let local_aliases: HashSet<String> = from_clause
+        .collect_table_references()
+        .into_iter()
+        .map(get_alias_for_ref)
+        .collect();
+    let forbidden_outer_aliases: HashSet<String> = outer_aliases
+        .iter()
+        .filter(|alias| !local_aliases.contains(*alias))
+        .cloned()
+        .collect();
+    let enclosing_aliases: HashSet<String> = outer_aliases.union(&local_aliases).cloned().collect();
+
     let parsing_context = common::ParsingContext {
         data_sources: data_sources.clone(),
         registry: registry.clone(),
@@ -1355,6 +1445,8 @@ fn parse_query_with_ctes(
         parsing: &parsing_context,
         ctes,
         uses_cte_source,
+        forbidden_outer_aliases: &forbidden_outer_aliases,
+        enclosing_aliases: &enclosing_aliases,
     };
 
     let mut root = build_from_node(&plan_ctx, from_clause, false)?;
@@ -1778,6 +1870,7 @@ fn parse_query_with_ctes(
                         return Err(ParseError::OrderByNotInDistinct(super::order_by::display(&key)));
                     }
                     super::order_by::OrderKey::Input => {
+                        check_not_correlated(&plan_ctx, &key)?;
                         let name = match hidden.iter().find(|(path, _)| path == &key) {
                             Some((_, name)) => name.clone(),
                             None => {

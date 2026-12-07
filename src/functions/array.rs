@@ -334,24 +334,25 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 _ => return Err(ExpressionError::InvalidArguments),
             };
 
-            if start < 1 || length < 0 {
+            if start < 1 || length <= 0 {
                 return Ok(Value::Array(Vec::new()));
             }
 
-            let start_idx = (start - 1) as usize;
-            let end_idx = std::cmp::min(start_idx + length as usize, arr.len());
-
+            let Ok(start_idx) = usize::try_from(start - 1) else {
+                return Ok(Value::Array(Vec::new()));
+            };
             if start_idx >= arr.len() {
                 return Ok(Value::Array(Vec::new()));
             }
+            let len_usize = usize::try_from(length).unwrap_or(usize::MAX);
+            let end_idx = std::cmp::min(start_idx.saturating_add(len_usize), arr.len());
 
             let result: Vec<Value> = arr[start_idx..end_idx].to_vec();
             Ok(Value::Array(result))
         }),
     })?;
 
-    // shuffle: Deterministic "shuffle" (reverse) since we don't have rand.
-    // In a real implementation this would use a PRNG seeded with system time.
+    // shuffle: Fisher-Yates shuffle using the shared thread-local SplitMix64 PRNG.
     registry.register(FunctionDef {
         name: "shuffle".to_string(),
         arity: Arity::Exact(1),
@@ -359,7 +360,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::Array(arr) => {
                 let mut result = arr.clone();
-                result.reverse();
+                for i in (1..result.len()).rev() {
+                    let j = (super::arithmetic::next_rand_u64() as usize) % (i + 1);
+                    result.swap(i, j);
+                }
                 Ok(Value::Array(result))
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -592,5 +596,23 @@ mod tests {
             }
             _ => panic!("Expected array"),
         }
+    }
+
+    #[test]
+    fn test_slice_extreme_bounds_do_not_overflow() {
+        let r = make_registry();
+        let arr = int_array(&[10, 20, 30]);
+        assert_eq!(
+            r.call("slice", &[arr.clone(), Value::Int(i64::MIN), Value::Int(5)]),
+            Ok(Value::Array(vec![]))
+        );
+        assert_eq!(
+            r.call("slice", &[arr.clone(), Value::Int(2), Value::Int(i64::MAX)]),
+            Ok(int_array(&[20, 30]))
+        );
+        assert_eq!(
+            r.call("slice", &[arr, Value::Int(i64::MAX), Value::Int(i64::MAX)]),
+            Ok(Value::Array(vec![]))
+        );
     }
 }

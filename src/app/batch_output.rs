@@ -466,13 +466,15 @@ impl Drop for FormatPool {
     }
 }
 
-/// Writes one formatted batch. JSON-array chunks are joined with commas.
+/// Writes one formatted batch. JSON-array output defers the opening `[` until the first
+/// non-empty chunk so a row-0 runtime error leaves stdout completely empty rather than a
+/// dangling `[`.
 fn write_chunk<W: Write>(writer: &mut W, format: BatchFormat, chunk: &[u8], first: &mut bool) -> std::io::Result<()> {
     if chunk.is_empty() {
         return Ok(());
     }
-    if format.is_array() && !*first {
-        writer.write_all(b",")?;
+    if format.is_array() {
+        writer.write_all(if *first { b"[" } else { b"," })?;
     }
     *first = false;
     writer.write_all(chunk)
@@ -517,7 +519,12 @@ pub(super) fn write_batches<W: Write>(
                 write_chunk(writer, format, &buffer, &mut first)?;
                 inline += 1;
             }
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                if format.is_array() {
+                    writer.write_all(if first { b"[]\n" } else { b"]\n" })?;
+                }
+                return Ok(());
+            }
             Err(error) => return Err(render_runtime_error(query, error)),
         }
     };
@@ -555,6 +562,11 @@ pub(super) fn write_batches<W: Write>(
     }
     match stream_error {
         Some(error) => Err(render_runtime_error(query, error)),
-        None => Ok(()),
+        None => {
+            if format.is_array() {
+                writer.write_all(if first { b"[]\n" } else { b"]\n" })?;
+            }
+            Ok(())
+        }
     }
 }

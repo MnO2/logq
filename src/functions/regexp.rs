@@ -53,7 +53,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(s), Value::String(pattern)) => {
                 let group_index = if args.len() == 3 {
                     match &args[2] {
-                        Value::Int(i) => *i as usize,
+                        Value::Int(i) => usize::try_from(*i).map_err(|_| ExpressionError::InvalidArguments)?,
                         _ => return Err(ExpressionError::InvalidArguments),
                     }
                 } else {

@@ -57,6 +57,8 @@ inductive MultiQuery where
       (kind2 : JoinKind) (t3 : String)
       (keys2 : List (String × String)) (res2 : Option Cond) (body : Query)
   | setOp (op : SetOpKind) (leftTbl : String) (leftQ : Query) (rightTbl : String) (rightQ : Query)
+  /-- Trailing `ORDER BY` / `LIMIT` / `OFFSET` applied to a multi-table / set-operation query. -/
+  | ordered (inner : MultiQuery) (order : List (String × Dir)) (lim : Option Nat) (off : Option Nat)
   | cte (name : String) (defQ : MultiQuery) (body : MultiQuery)
   | inSubquery (neg : Bool) (outerTbl : String) (col : String) (sub : MultiQuery) (body : Query)
   | existsSubquery (neg : Bool) (outerTbl : String) (sub : MultiQuery) (body : Query)
@@ -494,6 +496,7 @@ def MultiQuery.isLimitZero : MultiQuery → Bool
   | .existsSubquery _ _ _ body => body.limit == some 0
   | .scalarSubquery _ _ body => body.limit == some 0
   | .setOp .. => false
+  | .ordered _ _ lim _ => lim == some 0
 
 /-- Output column names of a multi-table query (used when `LIMIT 0` returns no rows). -/
 def MultiQuery.outputColumns : MultiQuery → List String
@@ -505,6 +508,7 @@ def MultiQuery.outputColumns : MultiQuery → List String
   | .existsSubquery _ _ _ body => body.columns
   | .scalarSubquery _ _ body => body.columns
   | .setOp _ _ lq _ _ => lq.columns
+  | .ordered inner _ _ _ => inner.outputColumns
 
 /-- Extract the first column value from each row of a single-column subquery result. -/
 def firstColumnValues (res : Result) : Except EvalError (List Value) :=
@@ -536,6 +540,12 @@ def runMultiQuery (env : TableEnv) : MultiQuery → Except EvalError Result
   | .join3 k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body =>
     runJoin3Body env none k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
+  | .ordered inner order lim off =>
+    if lim == some 0 then .ok ⟨inner.outputColumns, []⟩
+    else do
+      let res ← runMultiQuery env inner
+      let rows := if order.isEmpty then res.rows else orderRows res.columns order res.rows
+      return ⟨res.columns, applyOffsetLimit off lim rows⟩
   | .cte name defQ body =>
     if body.isLimitZero then .ok ⟨body.outputColumns, []⟩
     else do
@@ -618,6 +628,12 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
   | .join3 k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body =>
     runJoin3Body env (some chunks) k1 t1 t2 keys1 res1 k2 t3 keys2 res2 body
   | .setOp op lt lq rt rq => runSetOp env op lt lq rt rq
+  | .ordered inner order lim off =>
+    if lim == some 0 then .ok ⟨inner.outputColumns, []⟩
+    else do
+      let res ← runMultiQueryChunked env chunks inner
+      let rows := if order.isEmpty then res.rows else orderRows res.columns order res.rows
+      return ⟨res.columns, applyOffsetLimit off lim rows⟩
   | .cte name defQ body =>
     if body.isLimitZero then .ok ⟨body.outputColumns, []⟩
     else do

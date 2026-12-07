@@ -157,6 +157,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
+    // Upper bound on dynamically repeated/padded string output to prevent OOM panics from
+    // queries such as `repeat('a', 9223372036854775807)`.
+    const MAX_GENERATED_STRING_BYTES: usize = 16 * 1024 * 1024;
+
     // repeat: repeat(string, count) → String
     registry.register(FunctionDef {
         name: "repeat".to_string(),
@@ -164,7 +168,18 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(s), Value::Int(n)) => {
-                let count = (*n).max(0) as usize;
+                if *n <= 0 || s.is_empty() {
+                    return Ok(Value::String(Default::default()));
+                }
+                let Ok(count) = usize::try_from(*n) else {
+                    return Err(ExpressionError::InvalidArguments);
+                };
+                if s.len()
+                    .checked_mul(count)
+                    .is_none_or(|total| total > MAX_GENERATED_STRING_BYTES)
+                {
+                    return Err(ExpressionError::InvalidArguments);
+                }
                 Ok(Value::String(s.repeat(count)))
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -179,7 +194,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::String(s) => {
                 let size = match &args[1] {
-                    Value::Int(n) => (*n).max(0) as usize,
+                    Value::Int(n) if *n <= 0 => 0usize,
+                    Value::Int(n) => usize::try_from(*n).map_err(|_| ExpressionError::InvalidArguments)?,
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
                 let pad = if args.len() == 3 {
@@ -199,6 +215,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     let pad_chars: Vec<char> = pad.chars().collect();
                     if pad_chars.is_empty() {
                         return Ok(Value::String(s.clone()));
+                    }
+                    let max_pad_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+                    if needed
+                        .checked_mul(max_pad_char_bytes)
+                        .and_then(|b| b.checked_add(s.len()))
+                        .is_none_or(|total| total > MAX_GENERATED_STRING_BYTES)
+                    {
+                        return Err(ExpressionError::InvalidArguments);
                     }
                     let mut prefix = String::new();
                     for i in 0..needed {
@@ -220,7 +244,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::String(s) => {
                 let size = match &args[1] {
-                    Value::Int(n) => (*n).max(0) as usize,
+                    Value::Int(n) if *n <= 0 => 0usize,
+                    Value::Int(n) => usize::try_from(*n).map_err(|_| ExpressionError::InvalidArguments)?,
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
                 let pad = if args.len() == 3 {
@@ -239,6 +264,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     let pad_chars: Vec<char> = pad.chars().collect();
                     if pad_chars.is_empty() {
                         return Ok(Value::String(s.clone()));
+                    }
+                    let max_pad_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+                    if needed
+                        .checked_mul(max_pad_char_bytes)
+                        .and_then(|b| b.checked_add(s.len()))
+                        .is_none_or(|total| total > MAX_GENERATED_STRING_BYTES)
+                    {
+                        return Err(ExpressionError::InvalidArguments);
                     }
                     let mut result = s.to_string();
                     for i in 0..needed {
@@ -915,6 +948,27 @@ mod tests {
                 &[Value::String("abc".into()), Value::String("ab".into())]
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_repeat_lpad_rpad_reject_excessive_output_size() {
+        let r = make_registry();
+        assert_eq!(
+            r.call("repeat", &[Value::String("a".into()), Value::Int(i64::MAX)]),
+            Err(ExpressionError::InvalidArguments)
+        );
+        assert_eq!(
+            r.call("repeat", &[Value::String("".into()), Value::Int(i64::MAX)]),
+            Ok(Value::String("".into()))
+        );
+        assert_eq!(
+            r.call("lpad", &[Value::String("a".into()), Value::Int(i64::MAX)]),
+            Err(ExpressionError::InvalidArguments)
+        );
+        assert_eq!(
+            r.call("rpad", &[Value::String("a".into()), Value::Int(i64::MAX)]),
+            Err(ExpressionError::InvalidArguments)
         );
     }
 }

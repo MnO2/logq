@@ -2168,7 +2168,11 @@ impl Gen<'_> {
             if let Some(w) = &filter {
                 write!(sql, " where {}", w.sql(rng)).unwrap();
             }
+            let has_local_clause = !order.is_empty() || limit.is_some() || offset.is_some();
             push_order_limit(&mut sql, rng, &order, limit, offset);
+            if has_local_clause {
+                sql = format!("({sql})");
+            }
             let proj_model: Vec<String> = proj.iter().map(|(n, e)| format!("({n} {})", e.model())).collect();
             let model = format!(
                 "(scan {} (proj {}) {} {} {} {})",
@@ -2181,10 +2185,22 @@ impl Gen<'_> {
             );
             (sql, model)
         };
-        let (lsql, lmodel) = make_branch(self, "a", false);
+        let (lsql, lmodel) = make_branch(self, "a", true);
         let (rsql, rmodel) = make_branch(self, "b", true);
-        let sql = format!("{lsql} {sql_op} {rsql}");
-        let model = format!("(setop {model_op} a {lmodel} b {rmodel})");
+        let mut sql = format!("{lsql} {sql_op} {rsql}");
+        let mut model = format!("(setop {model_op} a {lmodel} b {rmodel})");
+        if self.rng.chance(50) {
+            let outer_order = vec![("c0".to_string(), self.rng.chance(50))];
+            let outer_limit = self.rng.chance(60).then(|| self.rng.pick(&[0usize, 1, 3, 10]));
+            let outer_offset = self.rng.chance(30).then(|| self.rng.pick(&[0usize, 1, 2]));
+            push_order_limit(&mut sql, self.rng, &outer_order, outer_limit, outer_offset);
+            model = format!(
+                "(ordered {model} {} {} {})",
+                order_model(&outer_order),
+                limit_model(outer_limit),
+                offset_model(outer_offset)
+            );
+        }
         Query {
             sql,
             model,

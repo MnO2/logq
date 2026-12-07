@@ -47,7 +47,6 @@ criterion = "0.7"
 # Only the `mapped` backend of examples/json_scan_probe.rs maps files; logq itself reads them.
 memmap2 = "0.9"
 rand = "0.8"
-linked-hash-map = "0.5"
 proptest = "1"
 
 [[bench]]

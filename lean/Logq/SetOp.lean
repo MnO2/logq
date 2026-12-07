@@ -637,4 +637,39 @@ theorem partitionedExcept_eq_except (all : Bool) (numParts : Nat) (part : NamedK
   rw [exceptTaggedLoop_map_fst, List.zipIdx_map_fst]
   rfl
 
+/-! ## Set-operation outer clauses and SQL operator precedence -/
+
+/-- Counterexample: attaching a trailing `LIMIT k` only to the rightmost branch of `UNION ALL`
+(as parsing `select_query` greedily inside the set-op loop used to do) does not equal applying
+`LIMIT k` to the whole `UNION ALL`. -/
+theorem unionAll_take_rightOnly_ne_outer :
+    ∃ (l r : List Row) (k : Nat),
+      unionAll l (r.take k) ≠ (unionAll l r).take k := by
+  refine ⟨[[("v", .int 10)], [("v", .int 30)]], [[("v", .int 20)]], 1, ?_⟩
+  simp [unionAll]
+
+/-- Counterexample: SQL gives `INTERSECT` higher precedence than `UNION` (`a ∪ (b ∩ c)`), which
+disagrees with left-to-right parsing (`(a ∪ b) ∩ c`). -/
+theorem union_intersect_precedence_differs :
+    ∃ (a b c : List Row),
+      dedupNamed (unionAll a (intersect false b c)) ≠
+        intersect false (dedupNamed (unionAll a b)) c := by
+  let r1 : Row := [("v", .str "a")]
+  let r2 : Row := [("v", .str "b")]
+  refine ⟨[r1], [r2], [r2], ?_⟩
+  intro h
+  have h1 : dedupNamed (unionAll [r1] (intersect false [r2] [r2])) = [r1, r2] := by
+    simp [r1, r2, unionAll, intersect, intersectLoop, buildBag, countKey, dedupNamed, namedRowKey, gkey]
+  have h2 : intersect false (dedupNamed (unionAll [r1] [r2])) [r2] = [r2] := by
+    simp [r1, r2, unionAll, intersect, intersectLoop, buildBag, countKey, dedupNamed, namedRowKey, gkey]
+  rw [h1, h2] at h
+  have hlen := congrArg List.length h
+  simp at hlen
+
+/-- Outer `LIMIT 0` over any set-operation output always yields the empty list regardless of
+offset or ordering. -/
+theorem orderedSetOp_limit_zero (off : Option Nat) (rows : List (List Value)) :
+    applyOffsetLimit off (some 0) rows = [] := by
+  cases off <;> simp [applyOffsetLimit]
+
 end Logq.SetOp

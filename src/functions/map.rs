@@ -58,7 +58,12 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::Object(map), Value::String(key)) => Ok(map.get(key.as_str()).cloned().unwrap_or(Value::Null)),
             (Value::Array(arr), Value::Int(idx)) => {
-                let idx = (*idx - 1) as usize; // 1-based to 0-based
+                if *idx <= 0 {
+                    return Ok(Value::Null);
+                }
+                let Ok(idx) = usize::try_from(*idx - 1) else {
+                    return Ok(Value::Null);
+                };
                 Ok(arr.get(idx).cloned().unwrap_or(Value::Null))
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -183,7 +188,10 @@ mod tests {
         let r = make_registry();
         let arr = Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(30)]);
         assert_eq!(r.call("element_at", &[arr.clone(), Value::Int(2)]), Ok(Value::Int(20)));
-        assert_eq!(r.call("element_at", &[arr, Value::Int(10)]), Ok(Value::Null));
+        assert_eq!(r.call("element_at", &[arr.clone(), Value::Int(10)]), Ok(Value::Null));
+        assert_eq!(r.call("element_at", &[arr.clone(), Value::Int(0)]), Ok(Value::Null));
+        assert_eq!(r.call("element_at", &[arr.clone(), Value::Int(-1)]), Ok(Value::Null));
+        assert_eq!(r.call("element_at", &[arr, Value::Int(i64::MIN)]), Ok(Value::Null));
     }
 
     #[test]

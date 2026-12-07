@@ -29,6 +29,13 @@ pub(crate) enum Query {
         left: Box<Query>,
         right: Box<Query>,
     },
+    /// Trailing `ORDER BY` / `LIMIT` / `OFFSET` applied to a set-operation or parenthesized query.
+    Ordered {
+        query: Box<Query>,
+        order_by: Option<OrderByExpression>,
+        limit: Option<LimitExpression>,
+        offset: Option<OffsetExpression>,
+    },
     With {
         ctes: Vec<Cte>,
         body: Box<Query>,
@@ -106,11 +113,6 @@ impl SelectStatement {
             limit_expr_opt,
             offset_expr_opt: None,
         }
-    }
-
-    pub(crate) fn with_offset(mut self, offset_expr_opt: Option<OffsetExpression>) -> Self {
-        self.offset_expr_opt = offset_expr_opt;
-        self
     }
 }
 

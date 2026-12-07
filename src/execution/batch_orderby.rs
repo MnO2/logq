@@ -138,13 +138,22 @@ impl BatchOrderByOperator {
             .collect()
     }
 
+    /// Adopt column names from the first non-empty batch when the child stream had an empty
+    /// static schema (for example `UNION` whose left branch was `LIMIT 0`).
+    fn adopt_schema(&mut self, batch: &ColumnBatch) {
+        self.schema = BatchSchema {
+            names: batch.names.clone(),
+            types: vec![ColumnType::Mixed; batch.names.len()],
+        };
+    }
+
     fn consume_and_sort(&mut self) -> StreamResult<()> {
         if let Some(limit) = self.limit {
             return self.consume_top_n(limit);
         }
 
-        let keys = self.sort_keys();
-        let columns = self.schema.names.len();
+        let mut keys = self.sort_keys();
+        let mut columns = self.schema.names.len();
         let hook = self.spill_hook.unwrap_or_else(SpillHook::from_env);
         let mut store = RowStore::new(keys.clone(), columns);
         let mut runs: Option<SpilledRuns> = None;
@@ -153,6 +162,12 @@ impl BatchOrderByOperator {
         let limit = tracker.limit().unwrap_or(usize::MAX);
         let mut largest_batch = 0;
         while let Some(batch) = self.child.next_batch()? {
+            if columns == 0 && !batch.names.is_empty() {
+                self.adopt_schema(&batch);
+                keys = self.sort_keys();
+                columns = self.schema.names.len();
+                store = RowStore::new(keys.clone(), columns);
+            }
             if columns == 0 {
                 continue;
             }
@@ -325,6 +340,12 @@ impl BatchOrderByOperator {
         let mut top_n = BoundedTopN::new(limit, self.sort_columns.clone(), self.orderings.clone());
         let track_memory = self.memory.is_enabled();
         while let Some(mut batch) = self.child.next_batch()? {
+            if self.schema.names.is_empty() && !batch.names.is_empty() {
+                self.adopt_schema(&batch);
+            }
+            if self.schema.names.is_empty() {
+                continue;
+            }
             let mut input_memory = MemoryReservation::new(self.memory.tracker());
             if track_memory {
                 input_memory.add(estimate_batch(&batch))?;
@@ -375,10 +396,21 @@ impl BatchOrderByOperator {
     /// Top-N on single-name keys: typed keys are compared in place and only admitted rows are
     /// copied out of their batches (`ColumnTopN`); a row's position is its input index.
     fn consume_column_top_n(&mut self, limit: usize) -> StreamResult<()> {
-        let mut top_n = ColumnTopN::new(limit, self.sort_keys());
+        let mut top_n: Option<ColumnTopN> = if self.schema.names.is_empty() {
+            None
+        } else {
+            Some(ColumnTopN::new(limit, self.sort_keys()))
+        };
         let track_memory = self.memory.is_enabled();
         let mut first_row = 0u64;
         while let Some(mut batch) = self.child.next_batch()? {
+            if self.schema.names.is_empty() && !batch.names.is_empty() {
+                self.adopt_schema(&batch);
+            }
+            if self.schema.names.is_empty() {
+                continue;
+            }
+            let top_n = top_n.get_or_insert_with(|| ColumnTopN::new(limit, self.sort_keys()));
             let mut input_memory = MemoryReservation::new(self.memory.tracker());
             if track_memory {
                 input_memory.add(estimate_batch(&batch))?;
@@ -386,6 +418,9 @@ impl BatchOrderByOperator {
             top_n.push_batch(0, first_row, &mut batch, &mut self.memory)?;
             first_row += batch.len as u64;
         }
+        let Some(top_n) = top_n else {
+            return Ok(());
+        };
         #[cfg(test)]
         {
             self.peak_retained_rows = top_n.peak_rows();

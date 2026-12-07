@@ -8,7 +8,7 @@ use crate::execution::field_analysis::JsonProjection;
 use crate::execution::stream::{
     CrossJoinStream, DistinctStream, ExceptStream, FilterStream, GroupByStream, HashJoinStream, InMemoryStream,
     IntersectStream, LeftJoinStream, LimitStream, LogFileStream, MapStream, OffsetStream, ProjectionStream,
-    RecordStream, UnionStream,
+    RecordStream, UnionStream, build_setop_right_set,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
@@ -524,48 +524,42 @@ impl Node {
                     memory.clone(),
                     left_roots.as_ref(),
                 )?;
+                let right_node = (**right).clone();
                 let right_roots = right.required_json_projection(&variables);
-                let right_stream =
-                    right.get_with_context(variables, registry, threads, memory, right_roots.as_ref())?;
-                Ok(Box::new(UnionStream::new(left_stream, right_stream)))
+                let make_right = Box::new(move || -> StreamResult<Box<dyn RecordStream>> {
+                    right_node
+                        .get_with_context(variables, registry, threads, memory, right_roots.as_ref())
+                        .map_err(StreamError::from)
+                });
+                Ok(Box::new(UnionStream::new_lazy(left_stream, make_right)))
             }
             Node::Intersect(left, right, all) => {
-                let left_roots = left.required_json_projection(&variables);
-                let left_stream = left.get_with_context(
+                let right_roots = right.required_json_projection(&variables);
+                let right_stream = right.get_with_context(
                     variables.clone(),
                     registry.clone(),
                     threads,
                     memory.clone(),
-                    left_roots.as_ref(),
+                    right_roots.as_ref(),
                 )?;
-                let right_roots = right.required_json_projection(&variables);
-                let right_stream =
-                    right.get_with_context(variables, registry, threads, memory.clone(), right_roots.as_ref())?;
-                Ok(Box::new(IntersectStream::new_with_memory_tracker(
-                    left_stream,
-                    right_stream,
-                    *all,
-                    memory,
-                )?))
+                let right_set = build_setop_right_set(right_stream, &memory)?;
+                let left_roots = left.required_json_projection(&variables);
+                let left_stream = left.get_with_context(variables, registry, threads, memory, left_roots.as_ref())?;
+                Ok(Box::new(IntersectStream::from_right_set(left_stream, right_set, *all)))
             }
             Node::Except(left, right, all) => {
-                let left_roots = left.required_json_projection(&variables);
-                let left_stream = left.get_with_context(
+                let right_roots = right.required_json_projection(&variables);
+                let right_stream = right.get_with_context(
                     variables.clone(),
                     registry.clone(),
                     threads,
                     memory.clone(),
-                    left_roots.as_ref(),
+                    right_roots.as_ref(),
                 )?;
-                let right_roots = right.required_json_projection(&variables);
-                let right_stream =
-                    right.get_with_context(variables, registry, threads, memory.clone(), right_roots.as_ref())?;
-                Ok(Box::new(ExceptStream::new_with_memory_tracker(
-                    left_stream,
-                    right_stream,
-                    *all,
-                    memory,
-                )?))
+                let right_set = build_setop_right_set(right_stream, &memory)?;
+                let left_roots = left.required_json_projection(&variables);
+                let left_stream = left.get_with_context(variables, registry, threads, memory, left_roots.as_ref())?;
+                Ok(Box::new(ExceptStream::from_right_set(left_stream, right_set, *all)))
             }
             Node::Alias(alias, preserve_bare, child) => {
                 let child_roots = child.required_json_projection(&variables);

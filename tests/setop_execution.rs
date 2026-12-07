@@ -201,24 +201,40 @@ fn set_operations_handle_empty_inputs_and_errors_consistently() {
         assert!(!bad.status.success(), "right-side error must propagate for `{sql}`");
     }
 
-    // Demand-driven LIMIT on the right branch of UNION ALL must not read malformed lines
-    // past the limit and must match the row oracle.
-    let limit_sql = "select x from a union all select x from b limit 1";
+    // Demand-driven LIMIT on the whole UNION ALL (`select x from a union all select x from b limit 1`)
+    // stops after row 1 of `a` and never reads malformed `b`.
+    let outer_limit_sql = "select x from a union all select x from b limit 1";
     let data_bytes = fs::read(&data_path).unwrap();
-    let oracle_limit = run_setop_row_oracle(&data_bytes, &bad_path, limit_sql, "csv");
-    assert!(oracle_limit.status.success());
+    let oracle_outer_limit = run_setop_row_oracle(&data_bytes, &bad_path, outer_limit_sql, "csv");
+    assert!(oracle_outer_limit.status.success());
     for threads in [1, 4] {
-        let limited = run_setop(&data_path, &bad_path, limit_sql, threads, "csv");
+        let limited = run_setop(&data_path, &bad_path, outer_limit_sql, threads, "csv");
         assert!(
             limited.status.success(),
-            "demand-driven LIMIT on UNION ALL branch failed (threads={threads}): {}",
+            "demand-driven outer LIMIT on UNION ALL failed (threads={threads}): {}",
             String::from_utf8_lossy(&limited.stderr)
         );
-        assert_eq!(limited.stdout, oracle_limit.stdout);
+        assert_eq!(limited.stdout, oracle_outer_limit.stdout);
+        assert_eq!(String::from_utf8_lossy(&limited.stdout), "1\n");
+    }
+
+    // Parenthesized branch-local LIMIT on the right branch of UNION ALL does not read malformed
+    // lines past that branch's limit, while keeping all rows of the left branch.
+    let branch_limit_sql = "select x from a union all (select x from b limit 1)";
+    let oracle_branch_limit = run_setop_row_oracle(&data_bytes, &bad_path, branch_limit_sql, "csv");
+    assert!(oracle_branch_limit.status.success());
+    for threads in [1, 4] {
+        let limited = run_setop(&data_path, &bad_path, branch_limit_sql, threads, "csv");
+        assert!(
+            limited.status.success(),
+            "demand-driven branch LIMIT on UNION ALL failed (threads={threads}): {}",
+            String::from_utf8_lossy(&limited.stderr)
+        );
+        assert_eq!(limited.stdout, oracle_branch_limit.stdout);
         assert_eq!(String::from_utf8_lossy(&limited.stdout), "1\n2\n1\n");
     }
 
-    // ORDER BY + LIMIT on a UNION ALL branch must match the row oracle.
+    // Trailing ORDER BY + LIMIT applies to the entire UNION ALL (both branches), not only the right branch.
     let order_sql = "select x from a union all select x from b order by x desc limit 3";
     let oracle = run_setop_row_oracle(&data_bytes, &data_path, order_sql, "csv");
     assert!(oracle.status.success());
@@ -226,6 +242,26 @@ fn set_operations_handle_empty_inputs_and_errors_consistently() {
         let actual = run_setop(&data_path, &data_path, order_sql, threads, "csv");
         assert!(actual.status.success());
         assert_eq!(actual.stdout, oracle.stdout);
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), "2\n2\n1\n");
+    }
+
+    // UNION whose left branch is LIMIT 0 (empty static schema) followed by outer ORDER BY / top-N
+    // must still sort and emit the right branch's rows on every pipeline.
+    for limit_zero_sql in [
+        "(select x from a order by x limit 0) union select x from b order by x desc",
+        "(select x from a limit 0) union all select x from b order by x desc limit 1",
+    ] {
+        let oracle = run_setop_row_oracle(&data_bytes, &data_path, limit_zero_sql, "csv");
+        assert!(oracle.status.success());
+        for threads in [1, 4] {
+            let actual = run_setop(&data_path, &data_path, limit_zero_sql, threads, "csv");
+            assert!(actual.status.success());
+            assert_eq!(
+                actual.stdout, oracle.stdout,
+                "limit-0 left union mismatch for `{limit_zero_sql}`"
+            );
+            assert!(!actual.stdout.is_empty(), "rows dropped for `{limit_zero_sql}`");
+        }
     }
 }
 
@@ -356,8 +392,15 @@ fn union_all_limit_offset_pushdown_matches_row_oracle_and_preserves_lazy_errors(
         "with u as (select x from a union all select x from b) select x from u limit 3 offset 2",
         "with u as (select x from a union all select x from b) select x from u limit 4 offset 4",
         "with u as (select x from a union all select x from b) select x from u limit 0",
-        "with u as (select x from a order by x desc union all select x from b order by x desc) select x from u limit 2",
-        "with u as (select x from a order by x desc union all select x from b order by x desc) select x from u limit 3 offset 4",
+        "with u as ((select x from a order by x desc) union all (select x from b order by x desc)) select x from u limit 2",
+        "with u as ((select x from a order by x desc) union all (select x from b order by x desc)) select x from u limit 3 offset 4",
+        // Direct top-level UNION ALL with outer ORDER BY / LIMIT / OFFSET (no CTE wrapper needed).
+        "select x from a union all select x from b limit 3",
+        "select x from a union all select x from b limit 3 offset 2",
+        "select x from a union all select x from b order by x desc limit 3 offset 1",
+        "select x from a union select x from b order by x desc limit 3",
+        "select x from a intersect select x from b order by x desc",
+        "select x from a except select x from b order by x desc limit 2",
         // UNION (distinct): MUST NOT push LIMIT 2 into `a` (since `a` starts with duplicate 10, 10).
         "with u as (select x from a union select x from b) select x from u limit 2",
         "with u as (select x from a union select x from b) select x from u limit 3 offset 1",
@@ -396,5 +439,101 @@ fn union_all_limit_offset_pushdown_matches_row_oracle_and_preserves_lazy_errors(
             String::from_utf8_lossy(&actual.stderr)
         );
         assert_eq!(actual.stdout, oracle_lazy.stdout);
+    }
+}
+
+/// Trailing `ORDER BY` / `LIMIT` / `OFFSET` after a set operation applies to the entire set
+/// operation (not only the rightmost branch), and `INTERSECT` binds tighter than `UNION`/`EXCEPT`
+/// per standard SQL (`SetOp.unionAll_order_limit_ne_right_only`, `SetOp.union_intersect_precedence`).
+#[test]
+fn set_operations_outer_order_limit_and_intersect_precedence() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let c_path = dir.path().join("c.jsonl");
+    fs::write(&a_path, "{\"v\":10}\n{\"v\":30}\n{\"v\":100}\n{\"v\":5}\n").unwrap();
+    fs::write(&b_path, "{\"v\":20}\n{\"v\":50}\n{\"v\":2}\n{\"v\":30}\n").unwrap();
+    fs::write(&c_path, "{\"v\":50}\n").unwrap();
+
+    let run = |sql: &str, threads: &str| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("a:jsonl={}", a_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                "--table",
+                &format!("c:jsonl={}", c_path.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "query `{sql}` (threads={threads}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    for threads in ["1", "4"] {
+        assert_eq!(
+            run(
+                "select v from a union all select v from b order by v desc limit 2",
+                threads
+            ),
+            serde_json::json!([{"v": 100}, {"v": 50}]),
+            "UNION ALL outer ORDER BY LIMIT (threads={threads})"
+        );
+        assert_eq!(
+            run(
+                "select v from a union all select v from b order by v desc limit 2 offset 1",
+                threads
+            ),
+            serde_json::json!([{"v": 50}, {"v": 30}]),
+            "UNION ALL outer ORDER BY LIMIT OFFSET (threads={threads})"
+        );
+        assert_eq!(
+            run("select v from a union select v from b order by v desc limit 3", threads),
+            serde_json::json!([{"v": 100}, {"v": 50}, {"v": 30}]),
+            "UNION distinct outer ORDER BY LIMIT (threads={threads})"
+        );
+        assert_eq!(
+            run("select v from a intersect select v from b order by v desc", threads),
+            serde_json::json!([{"v": 30}]),
+            "INTERSECT outer ORDER BY (threads={threads})"
+        );
+        assert_eq!(
+            run(
+                "select v from a except select v from b order by v desc limit 2",
+                threads
+            ),
+            serde_json::json!([{"v": 100}, {"v": 10}]),
+            "EXCEPT outer ORDER BY LIMIT (threads={threads})"
+        );
+        // INTERSECT binds tighter than UNION: `a UNION (b INTERSECT c)` = {10, 30, 100, 5, 50},
+        // NOT `(a UNION b) INTERSECT c` = {50}.
+        assert_eq!(
+            run(
+                "select v from a union select v from b intersect select v from c order by v asc",
+                threads
+            ),
+            serde_json::json!([{"v": 5}, {"v": 10}, {"v": 30}, {"v": 50}, {"v": 100}]),
+            "INTERSECT precedence over UNION (threads={threads})"
+        );
+        // Parentheses override precedence cleanly: `(a UNION b) INTERSECT c` = {50}.
+        assert_eq!(
+            run(
+                "(select v from a union select v from b) intersect select v from c order by v asc",
+                threads
+            ),
+            serde_json::json!([{"v": 50}]),
+            "Parenthesized UNION inside INTERSECT (threads={threads})"
+        );
     }
 }

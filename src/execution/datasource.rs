@@ -812,11 +812,6 @@ pub(crate) fn path_is_compressed(path: &Path) -> io::Result<bool> {
     Ok(path_compression(path)? != Compression::None)
 }
 
-#[allow(dead_code)]
-pub(crate) fn path_is_gzip(path: &Path) -> io::Result<bool> {
-    Ok(path_compression(path)? == Compression::Gzip)
-}
-
 pub(crate) fn open_path(path: &Path) -> ReaderResult<Box<dyn Read>> {
     let mut file = File::open(path)?;
     let mut magic = [0_u8; 4];
@@ -886,7 +881,6 @@ impl ReaderBuilder {
         }
     }
 
-    #[allow(dead_code)]
     pub fn with_reader<R: io::Read>(&self, rdr: R) -> ReaderResult<Reader<R>> {
         Reader::new(self, rdr, self.file_format.clone())
     }
@@ -1012,9 +1006,6 @@ impl<R: io::Read> Reader<R> {
             csv,
         })
     }
-
-    #[allow(dead_code)]
-    fn close(&self) {}
 }
 
 impl<R: io::Read> RecordRead for Reader<R> {

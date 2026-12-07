@@ -929,14 +929,14 @@ fn an_unparseable_fixed_format_field_is_a_reader_error_on_every_pipeline() {
             &[ELB_BIG_BYTES, ELB_BAD_BYTES],
             "select elbname from it where sent_bytes * 1000000000000000 > 0",
             Some("64-bit integer range"),
-            "[".into(),
+            "".into(),
         ),
         // A parse error on the first row is reported before any evaluation.
         (
             &[ELB_BAD_BYTES, ELB_GOOD],
             "select elbname from it where sent_bytes > 0",
             Some("error: Reader Error"),
-            "[".into(),
+            "".into(),
         ),
         // A projected field of a row that passes the pushed-down WHERE fails at its row.
         (
@@ -957,7 +957,7 @@ fn an_unparseable_fixed_format_field_is_a_reader_error_on_every_pipeline() {
             &[ELB_GOOD, ELB_BAD_BYTES],
             "select count(*) as n from it where sent_bytes > 0",
             Some("error: Reader Error"),
-            "[".into(),
+            "".into(),
         ),
         // The scan accepts exactly what the row reader accepts: `+7` is 7.
         (
@@ -1024,7 +1024,7 @@ fn an_unparseable_fixed_format_field_fails_the_parallel_scan_at_its_row() {
         &path,
         "select count(*) as n from it where sent_bytes > 0",
         Some("error: Reader Error"),
-        "[",
+        "",
         &pipelines,
     );
     // Row 2,000's overflow comes before either bad row.
@@ -1032,7 +1032,7 @@ fn an_unparseable_fixed_format_field_fails_the_parallel_scan_at_its_row() {
         &path,
         "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
         Some("64-bit integer range"),
-        "[",
+        "",
         &pipelines,
     );
     // Row 1,000 is written; the projected timestamp of the next matching row fails.
@@ -1094,32 +1094,32 @@ fn a_fixed_format_line_that_fails_to_read_keeps_the_rows_before_it() {
             &[good, ELB_INVALID_UTF8],
             "select elbname from it where sent_bytes > 100",
             "error: Reader Error",
-            "[",
+            "",
         ),
         (
             &[ELB_INVALID_UTF8, good],
             "select elbname from it",
             "error: Reader Error",
-            "[",
+            "",
         ),
         // An earlier row's WHERE error wins, on the scan and on its COUNT(*) path.
         (
             &[big, ELB_INVALID_UTF8],
             "select elbname from it where sent_bytes * 1000000000000000 > 0",
             "64-bit integer range",
-            "[",
+            "",
         ),
         (
             &[big, ELB_INVALID_UTF8],
             "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
             "64-bit integer range",
-            "[",
+            "",
         ),
         (
             &[good, ELB_INVALID_UTF8],
             "select count(*) as n from it where sent_bytes > 0",
             "error: Reader Error",
-            "[",
+            "",
         ),
     ];
     for (lines, sql, failure, written) in cases {
@@ -1155,7 +1155,7 @@ fn a_fixed_format_line_that_fails_to_read_fails_the_parallel_scan_at_its_row() {
         &path,
         "select count(*) as n from it where sent_bytes * 1000000000000000 > 0",
         Some("64-bit integer range"),
-        "[",
+        "",
         &pipelines,
     );
     assert_elb_pipelines_agree(
@@ -3309,4 +3309,83 @@ fn order_by_outside_distinct_or_grouped_output_is_an_error() {
     ] {
         assert_all_fail(ORDER_INPUT, sql, "must name an output column or a GROUP BY key");
     }
+}
+
+/// Correlated subquery references (`outer_alias.col` inside a subquery whose `FROM` does not bind
+/// `outer_alias`) are rejected at planning time rather than silently evaluating to `MISSING`.
+#[test]
+fn correlated_subqueries_are_rejected_while_non_correlated_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(
+        &a_path,
+        "{\"id\":1,\"k\":\"x\",\"v\":10}\n{\"id\":2,\"k\":\"x\",\"v\":30}\n",
+    )
+    .unwrap();
+    std::fs::write(&b_path, "{\"id\":10,\"k\":\"x\",\"v\":20}\n").unwrap();
+
+    for sql in [
+        "select a.id from a where a.v > (select avg(b.v) from b where b.k = a.k)",
+        "select a.id from a where exists (select 1 from b where b.k = a.k and b.v > a.v)",
+        "select a.id from a where a.v in (select b.v from b where b.k = a.k)",
+        "select a.id from a as outer_a where outer_a.v > (select max(b.v) from b where b.k = outer_a.k)",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &format!("a:jsonl={}", a_path.display()),
+                "--table",
+                &format!("b:jsonl={}", b_path.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "correlated subquery `{sql}` should fail at planning time, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("correlated subquery"),
+            "expected correlated subquery diagnostic for `{sql}`, got: {stderr}"
+        );
+    }
+
+    // Non-correlated subquery over the same table name still succeeds.
+    let ok = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("a:jsonl={}", a_path.display()),
+            "select id from a where v >= (select max(v) from a)",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), r#"[{"id":2}]"#);
+}
+
+/// When row 0 fails at runtime in `--output json`, stdout must stay completely empty (never a
+/// dangling `[`), across row, 1-thread batch, and parallel pipelines.
+#[test]
+fn row_zero_error_in_json_output_writes_no_dangling_bracket() {
+    let input = "{\"v\": 10}\n{\"v\": 20}\n";
+    for (threads, row, name) in PIPELINES {
+        let out = query(input, "select lower(v) from it", threads, row);
+        assert!(!out.status.success(), "{name}: expected runtime error");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "",
+            "{name}: row-0 error must not emit dangling `[`"
+        );
+    }
+    // Empty result still emits `[]\n`.
+    assert_all(input, "select v from it where v > 999", "[]");
 }

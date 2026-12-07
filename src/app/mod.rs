@@ -276,6 +276,11 @@ fn render_planning_error(
             "stdin read more than once",
             Some("save the input to a file and query the file, or read stdin in one place only".to_string()),
         ),
+        ParseError::CorrelatedSubquery(_) => (
+            subquery_offset(query),
+            "correlated subquery",
+            Some("logq supports only non-correlated subqueries; rewrite as a JOIN or CTE".to_string()),
+        ),
     };
 
     crate::diagnostic::render(query, offset, &error.to_string(), label, hint.as_deref())
@@ -355,7 +360,7 @@ fn render_runtime_error(query: &str, error: execution::types::StreamError) -> Ap
         Some(ExpressionError::NumericOverflow) => (
             expression_offset(query),
             "integer overflow",
-            Some("integer results must fit in the signed 32-bit range"),
+            Some("integer results must fit in the signed 64-bit range"),
         ),
         Some(ExpressionError::UnknownFunction) => (
             expression_offset(query),
@@ -561,21 +566,21 @@ fn write_json_stream_threaded<W: Write>(
     query: &str,
     threads: usize,
 ) -> AppResult<()> {
-    if array {
-        writer.write_all(b"[")?;
-    }
     match stream {
         execution::types::ExecutionStream::Rows(mut rows) => {
             let mut first = true;
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
-                if array && !first {
-                    writer.write_all(b",")?;
+                if array {
+                    writer.write_all(if first { b"[" } else { b"," })?;
                 }
                 write_json_record(&mut writer, &record)?;
                 if !array {
                     writer.write_all(b"\n")?;
                 }
                 first = false;
+            }
+            if array {
+                writer.write_all(if first { b"[]\n" } else { b"]\n" })?;
             }
         }
         execution::types::ExecutionStream::Batches(batches) => {
@@ -594,9 +599,6 @@ fn write_json_stream_threaded<W: Write>(
             };
             batch_output::write_batches(&mut writer, batches, format, threads, query)?;
         }
-    }
-    if array {
-        writer.write_all(b"]\n")?;
     }
     writer.flush()?;
     Ok(())

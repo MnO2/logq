@@ -14,6 +14,17 @@ pub(crate) fn desugar_query(q: Query) -> Query {
             left: Box::new(desugar_query(*left)),
             right: Box::new(desugar_query(*right)),
         },
+        Query::Ordered {
+            query,
+            order_by,
+            limit,
+            offset,
+        } => Query::Ordered {
+            query: Box::new(desugar_query(*query)),
+            order_by,
+            limit,
+            offset,
+        },
         Query::With { ctes, body } => Query::With {
             ctes: ctes
                 .into_iter()

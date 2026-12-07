@@ -377,7 +377,7 @@ impl SpillFile {
         self.len
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn file(&self) -> Arc<File> {
         Arc::clone(&self.file)
     }

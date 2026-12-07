@@ -847,6 +847,12 @@ impl HashJoinTable {
             let workers = threads.min(data.len() / 16_384).max(1);
             if workers > 1 {
                 let n = data.len();
+                let mut scatter_res = MemoryReservation::new(reservation.tracker());
+                if scatter_res.is_enabled() {
+                    // Charge temporary `(Vec<i64>, Vec<u32>)` scatter buffers (~12 bytes/row)
+                    // so tight `--max-memory` budgets spill cleanly instead of overshooting.
+                    scatter_res.add(n.saturating_mul(12))?;
+                }
                 let chunk_size = n.div_ceil(workers);
                 let per_part_cap = (chunk_size / HASH_BUILD_PARTITIONS).saturating_add(16);
 
@@ -978,7 +984,7 @@ impl HashJoinTable {
         offsets: &[u32],
         present: Option<&[bool]>,
         threads: usize,
-        _reservation: &mut MemoryReservation,
+        reservation: &mut MemoryReservation,
     ) -> StreamResult<JoinHashIndex> {
         let n = offsets.len().saturating_sub(1);
         let hasher = DefaultHashBuilder::default();
@@ -988,6 +994,12 @@ impl HashJoinTable {
         if n >= PARALLEL_BUILD_MIN_ROWS && threads > 1 {
             let workers = threads.min(n / 16_384).max(1);
             if workers > 1 {
+                let mut scatter_res = MemoryReservation::new(reservation.tracker());
+                if scatter_res.is_enabled() {
+                    // Charge temporary `(Vec<u64>, Vec<u32>)` scatter buffers (~12 bytes/row)
+                    // so tight `--max-memory` budgets spill cleanly instead of overshooting.
+                    scatter_res.add(n.saturating_mul(12))?;
+                }
                 let chunk_size = n.div_ceil(workers);
                 let per_part_cap = (chunk_size / HASH_BUILD_PARTITIONS).saturating_add(16);
 

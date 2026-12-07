@@ -112,9 +112,11 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             Value::Missing => Ok(Value::Missing),
             Value::HttpRequest(r) => match &args[1] {
                 Value::Int(idx) => {
+                    let Ok(idx) = usize::try_from(*idx) else {
+                        return Ok(Value::Null);
+                    };
                     let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
                     if let Some(url_path_segments) = url.path_segments() {
-                        let idx = *idx as usize;
                         for (i, segment) in url_path_segments.enumerate() {
                             if i == idx {
                                 return Ok(Value::String(segment.into()));
@@ -141,12 +143,12 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             Value::Missing => Ok(Value::Missing),
             Value::HttpRequest(r) => match (&args[1], &args[2]) {
                 (Value::Int(idx), Value::String(target)) => {
+                    let idx_opt = usize::try_from(*idx).ok();
                     let url = r.parsed_url().map_err(|_| ExpressionError::InvalidArguments)?;
                     if let Some(url_path_segments) = url.path_segments() {
-                        let idx = *idx as usize;
                         let mut res = String::new();
                         for (i, segment) in url_path_segments.enumerate() {
-                            if i == idx {
+                            if idx_opt == Some(i) {
                                 res.push('/');
                                 res.push_str(target);
                             } else {

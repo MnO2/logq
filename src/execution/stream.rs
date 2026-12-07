@@ -1454,17 +1454,21 @@ impl RecordStream for HashJoinStream {
     }
 }
 
+type RowRightStreamFactory = Box<dyn FnOnce() -> StreamResult<Box<dyn RecordStream>>>;
+
 pub(crate) struct UnionStream {
     left: Box<dyn RecordStream>,
-    right: Box<dyn RecordStream>,
+    right_factory: Option<RowRightStreamFactory>,
+    right: Option<Box<dyn RecordStream>>,
     left_exhausted: bool,
 }
 
 impl UnionStream {
-    pub(crate) fn new(left: Box<dyn RecordStream>, right: Box<dyn RecordStream>) -> Self {
+    pub(crate) fn new_lazy(left: Box<dyn RecordStream>, make_right: RowRightStreamFactory) -> Self {
         UnionStream {
             left,
-            right,
+            right_factory: Some(make_right),
+            right: None,
             left_exhausted: false,
         }
     }
@@ -1472,10 +1476,9 @@ impl UnionStream {
 
 impl RecordStream for UnionStream {
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
-        vec![
-            crate::execution::plan_trace::PlanChild::Row(self.left.as_ref()),
-            crate::execution::plan_trace::PlanChild::Row(self.right.as_ref()),
-        ]
+        std::iter::once(crate::execution::plan_trace::PlanChild::Row(self.left.as_ref()))
+            .chain(self.right.as_deref().map(crate::execution::plan_trace::PlanChild::Row))
+            .collect()
     }
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
@@ -1483,39 +1486,54 @@ impl RecordStream for UnionStream {
             if let Some(record) = self.left.next()? {
                 return Ok(Some(record));
             }
+            self.left.close();
             self.left_exhausted = true;
         }
-        self.right.next()
+        if self.right.is_none() {
+            if let Some(factory) = self.right_factory.take() {
+                self.right = Some(factory()?);
+            } else {
+                return Ok(None);
+            }
+        }
+        self.right.as_mut().expect("right stream initialized").next()
     }
 
     fn close(&self) {
         self.left.close();
-        self.right.close();
+        if let Some(right) = &self.right {
+            right.close();
+        }
     }
+}
+
+pub(crate) type SetOpRightBag = std::collections::HashMap<Vec<(VariableName, Value)>, usize>;
+
+pub(crate) fn build_setop_right_set(
+    mut right: Box<dyn RecordStream>,
+    memory: &crate::execution::memory::MemoryTracker,
+) -> StreamResult<SetOpRightBag> {
+    let mut right_set = std::collections::HashMap::new();
+    while let Some(record) = right.next()? {
+        let key = record.to_tuples();
+        if !right_set.contains_key(&key) {
+            memory.add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
+        }
+        *right_set.entry(key).or_insert(0) += 1;
+    }
+    right.close();
+    Ok(right_set)
 }
 
 pub(crate) struct IntersectStream {
     left: Box<dyn RecordStream>,
-    right_set: std::collections::HashMap<Vec<(VariableName, Value)>, usize>,
+    right_set: SetOpRightBag,
     all: bool,
 }
 
 impl IntersectStream {
-    pub(crate) fn new_with_memory_tracker(
-        left: Box<dyn RecordStream>,
-        mut right: Box<dyn RecordStream>,
-        all: bool,
-        memory: crate::execution::memory::MemoryTracker,
-    ) -> StreamResult<Self> {
-        let mut right_set = std::collections::HashMap::new();
-        while let Some(record) = right.next()? {
-            let key = record.to_tuples();
-            if !right_set.contains_key(&key) {
-                memory.add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
-            }
-            *right_set.entry(key).or_insert(0) += 1;
-        }
-        Ok(IntersectStream { left, right_set, all })
+    pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: SetOpRightBag, all: bool) -> Self {
+        IntersectStream { left, right_set, all }
     }
 }
 
@@ -1548,26 +1566,13 @@ impl RecordStream for IntersectStream {
 
 pub(crate) struct ExceptStream {
     left: Box<dyn RecordStream>,
-    right_set: std::collections::HashMap<Vec<(VariableName, Value)>, usize>,
+    right_set: SetOpRightBag,
     all: bool,
 }
 
 impl ExceptStream {
-    pub(crate) fn new_with_memory_tracker(
-        left: Box<dyn RecordStream>,
-        mut right: Box<dyn RecordStream>,
-        all: bool,
-        memory: crate::execution::memory::MemoryTracker,
-    ) -> StreamResult<Self> {
-        let mut right_set = std::collections::HashMap::new();
-        while let Some(record) = right.next()? {
-            let key = record.to_tuples();
-            if !right_set.contains_key(&key) {
-                memory.add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
-            }
-            *right_set.entry(key).or_insert(0) += 1;
-        }
-        Ok(ExceptStream { left, right_set, all })
+    pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: SetOpRightBag, all: bool) -> Self {
+        ExceptStream { left, right_set, all }
     }
 }
 
