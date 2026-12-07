@@ -31,7 +31,6 @@ use hashbrown::hash_table::Entry;
 pub(crate) struct SpilledGroupPartitions {
     pub(crate) segments: Vec<Option<SpillSegment>>,
     pub(crate) seq_count: u64,
-    pub(crate) has_float_sum: bool,
 }
 
 pub(crate) enum GroupConsumeResult {
@@ -46,7 +45,6 @@ pub(crate) struct GroupSpillPartitions {
     writer: PartitionedSpillWriter,
     seed: u64,
     next_seq: u64,
-    has_float_sum: bool,
 }
 
 impl GroupSpillPartitions {
@@ -55,7 +53,6 @@ impl GroupSpillPartitions {
             writer: PartitionedSpillWriter::create(num_parts, flush_bytes)?,
             seed,
             next_seq: 0,
-            has_float_sum: false,
         })
     }
 
@@ -90,7 +87,6 @@ impl GroupSpillPartitions {
             }
             self.writer.maybe_flush(p)?;
         }
-        self.has_float_sum |= state.has_float_sum();
         state.clear_groups()?;
         Ok(())
     }
@@ -99,7 +95,6 @@ impl GroupSpillPartitions {
         Ok(SpilledGroupPartitions {
             segments: self.writer.finish()?,
             seq_count: self.next_seq,
-            has_float_sum: self.has_float_sum,
         })
     }
 }

@@ -63,7 +63,8 @@ assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNum
   strCmp_swap strCmp_le_trans strCmp_lt_trans strCmp_eq_iff lessThan_min_assoc lessThan_max_assoc
 
 -- Aggregation and merging of partial states (including exact integer-only SUM, family-partitioned MIN/MAX, FIRST/LAST, DISTINCT aggregates).
-assert_standard_axioms intOps_lawful SumState.combine_empty SumState.combine_addInt
+assert_standard_axioms intOps_lawful exactSumOps_lawful exactSumOps_comm
+  SumState.combine_empty SumState.combine_addInt
   SumState.combine_addF64 Acc.merge_step Acc.merge_step_error Acc.foldAcc_from
   Acc.foldAcc_append Acc.step_absent Acc.foldAcc_countStar Acc.foldAcc_count Acc.foldAcc_sum_absent
   Acc.foldAcc_sum_intOnly_append Acc.foldAcc_min_finalize Acc.foldAcc_max_finalize

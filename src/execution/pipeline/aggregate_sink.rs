@@ -532,7 +532,6 @@ impl MorselAggregateStream {
         let mut tail = HighCardinalityTail::new(budget.is_none() && workers > 1, has_distinct);
         let mut spilled_collector: Option<SpilledCollector> = None;
         let mut consumer_error: Option<StreamError> = None;
-        let mut float_sum = false;
 
         let flush_in_memory_into_collector = |states: &mut Vec<PartialAggregateState>,
                                               merged: &mut Option<PartialAggregateState>,
@@ -605,7 +604,6 @@ impl MorselAggregateStream {
 
             match item {
                 Some(Ok(GroupConsumeResult::Spilled(spilled_parts))) => {
-                    float_sum |= spilled_parts.has_float_sum;
                     if let Err(err) = flush_in_memory_into_collector(
                         &mut states,
                         &mut merged,
@@ -629,7 +627,6 @@ impl MorselAggregateStream {
                     unreachable!("parallel aggregation does not run ungrouped spill")
                 }
                 Some(Ok(GroupConsumeResult::InMemory(state))) => {
-                    float_sum |= state.has_float_sum();
                     if spilled_collector.is_some() {
                         if let Err(err) = flush_in_memory_into_collector(
                             &mut states,
@@ -708,43 +705,6 @@ impl MorselAggregateStream {
 
         if let Some(err) = consumer_error {
             return Err(err);
-        }
-
-        // A join built on its left input aggregated in order on one thread before its rows
-        // were emitted by the workers, and its float sums stay the sums of that order: a SUM
-        // that added a float in some range is not merged from the ranges' partial sums but
-        // taken again from the join's rows in order. The tables are in memory, so this
-        // reads no input. Integer sums are exact in any partition and keep the merge.
-        if float_sum {
-            if let Some(rows) = source.reopen_whole() {
-                states.clear();
-                merged = None;
-                tail.states.clear();
-                spilled_collector = None;
-                match BatchGroupByOperator::new(
-                    wrap_chain(rows, &ops),
-                    self.keys.clone(),
-                    self.aggregates.clone(),
-                    self.variables.clone(),
-                    self.registry.clone(),
-                )
-                .with_memory_tracker(self.memory.clone())
-                .consume_partial_or_spill(spill_cfg, None)?
-                {
-                    GroupConsumeResult::InMemory(state) => states.push(*state),
-                    GroupConsumeResult::UngroupedBatch(_) => {
-                        unreachable!("parallel aggregation does not run ungrouped spill")
-                    }
-                    GroupConsumeResult::Spilled(spilled) => {
-                        let part_lists = spilled
-                            .segments
-                            .into_iter()
-                            .map(|seg| seg.into_iter().map(|s| (s, 0u64)).collect())
-                            .collect();
-                        spilled_collector = Some((part_lists, spilled.seq_count));
-                    }
-                }
-            }
         }
 
         if let Some((part_lists, _)) = spilled_collector {

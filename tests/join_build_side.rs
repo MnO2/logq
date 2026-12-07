@@ -252,8 +252,8 @@ fn the_spelling_of_a_join_decides_its_row_order() {
     )]);
 }
 
-/// `Join.swap_changes_first`: FIRST and LAST read the ends of that order; a float SUM or AVG
-/// adds in it, and `1e100 + -1e100 + 1.0` is not `1.0 + 1e100 + -1e100`.
+/// `Join.swap_changes_first`: FIRST and LAST read the ends of the join order, while exact
+/// float SUM and AVG are order-independent (`1e100 + -1e100 + 1.0 == 1.0` in both orders).
 #[test]
 fn first_last_and_float_sums_follow_the_join_order() {
     assert_spellings(&[
@@ -267,15 +267,14 @@ fn first_last_and_float_sums_follow_the_join_order() {
             "sum(q.g) as s, avg(q.g) as a",
             "",
             "[{\"s\":1.0,\"a\":0.3333333333333333}]",
-            "[{\"s\":0.0,\"a\":0.0}]",
+            "[{\"s\":1.0,\"a\":0.3333333333333333}]",
         ),
     ]);
 }
 
-/// The workers emit a join built on its left input in ranges of left rows and may aggregate
-/// each range on its own, but a float SUM or AVG stays the sum of the rows in order: here
-/// `1.0 + 1e100 + -1e100` is `0.0`, where adding the ranges' sums (`1.0` and `0.0`) gives `1.0`.
-/// An integer SUM, COUNT, MIN, MAX, FIRST and LAST merge to the same result in any ranges.
+/// Exact order-independent float summation: even when a left-built join emits rows in
+/// per-range parallel morsels, `1.0 + 1e100 + -1e100 + 4 + 0.5` sums to exact `5.5`
+/// (`avg = 1.1`) across every thread count and morsel split, matching `ExactSum` in Lean.
 #[test]
 fn float_sums_over_a_left_built_join_are_those_of_the_rows_in_order() {
     let tables = Tables::new(&[
@@ -295,12 +294,12 @@ fn float_sums_over_a_left_built_join_are_those_of_the_rows_in_order() {
         ),
     ]);
     for (select, tail, expected) in [
-        ("sum(q.g) as s", "", "[{\"s\":4.5}]"),
-        ("avg(q.g) as a, count(*) as n", "", "[{\"a\":0.9,\"n\":5}]"),
+        ("sum(q.g) as s", "", "[{\"s\":5.5}]"),
+        ("avg(q.g) as a, count(*) as n", "", "[{\"a\":1.1,\"n\":5}]"),
         (
             "sum(q.g) as s, sum(q.i) as si, min(q.g) as mn, max(q.i) as mx, first(q.u) as f, last(q.u) as l",
             "",
-            "[{\"s\":4.5,\"si\":28,\"mn\":-1e+100,\"mx\":11,\"f\":\"q2\",\"l\":\"q5\"}]",
+            "[{\"s\":5.5,\"si\":28,\"mn\":-1e+100,\"mx\":11,\"f\":\"q2\",\"l\":\"q5\"}]",
         ),
         (
             "sum(q.i) as si, count(q.g) as c, first(p.t) as f",

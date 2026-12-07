@@ -623,15 +623,6 @@ impl PipelineSource {
         }
     }
 
-    /// The whole source as one stream on the calling thread, for a join built on its left
-    /// input, whose tables are in memory and can be emitted again; `None` for a scan.
-    pub(crate) fn reopen_whole(&self) -> Option<Box<dyn BatchStream>> {
-        match self {
-            PipelineSource::BucketJoin(join) => Some(join.open()),
-            _ => None,
-        }
-    }
-
     /// The table-alias scopes of the source's columns: none for a scan, whose alias the
     /// pipeline attaches itself, and those of the join's output for a join.
     pub(crate) fn scopes(&self) -> Vec<ColumnScope> {

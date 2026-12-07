@@ -139,12 +139,20 @@ fn parse_query_input(query_str: &str) -> AppResult<syntax::ast::Query> {
             let leading_whitespace = remaining.len() - remaining.trim_start().len();
             let offset = query_str.len() - remaining.len() + leading_whitespace;
             if is_depth_limit {
+                let (title, label, hint) = match syntax::parser::take_last_limit_kind() {
+                    Some(syntax::parser::ParseLimitKind::ChainLength) => (
+                        "expression chain length exceeded",
+                        "query contains too many chained operators or clauses",
+                        Some("split the expression or use IN (...) instead of a long chain"),
+                    ),
+                    Some(syntax::parser::ParseLimitKind::NestingDepth) | None => (
+                        "query nesting depth exceeded",
+                        "expression or query is nested too deeply",
+                        Some("simplify or flatten deeply nested expressions or subqueries"),
+                    ),
+                };
                 return Err(AppError::Syntax(crate::diagnostic::render(
-                    query_str,
-                    offset,
-                    "query nesting depth exceeded",
-                    "expression or query is nested too deeply",
-                    Some("simplify or flatten deeply nested expressions or subqueries"),
+                    query_str, offset, title, label, hint,
                 )));
             }
             let hint = syntax_hint(query_str, offset);

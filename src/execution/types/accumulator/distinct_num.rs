@@ -5,7 +5,7 @@ use super::SumState;
 use super::distinct::{distinct_hasher, distinct_mix_i64, distinct_partition_of};
 use crate::common;
 use crate::common::types::Value;
-use crate::execution::types::{AggregateError, AggregateResult, cardinality_value};
+use crate::execution::types::{AggregateError, AggregateResult};
 use ordered_float::OrderedFloat;
 
 /// Canonical numeric deduplication key matching `Logq.gkey` (`Int` and integral `Float` share
@@ -299,26 +299,23 @@ impl DistinctNumState {
         if count == 0 {
             return Ok(Value::Null);
         }
-        let mut total = 0.0f64;
+        let mut sum = SumState::Empty;
         match &self.inner {
             DistinctNumInner::IntOnly { values, .. } => {
                 for &i in values {
-                    total += i as f64;
+                    sum.add_int(i)?;
                 }
             }
             DistinctNumInner::Mixed { values, .. } => {
                 for &val in values {
                     match val {
-                        DistinctNumVal::Int(i) => total += i as f64,
-                        DistinctNumVal::Float(f) => total += f,
+                        DistinctNumVal::Int(i) => sum.add_int(i)?,
+                        DistinctNumVal::Float(f) => sum.add_f64(f),
                     }
                 }
             }
         }
-        let Value::Int(checked_count) = cardinality_value(count)? else {
-            unreachable!("checked cardinality is Int64");
-        };
-        Ok(Value::Float(OrderedFloat(total / checked_count as f64)))
+        sum.finalize_avg(count as u64)
     }
 
     #[inline]

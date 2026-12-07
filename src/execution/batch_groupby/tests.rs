@@ -1114,20 +1114,15 @@ fn keyed_operator(rows: &[(Value, Value)], with_aggregates: bool) -> BatchGroupB
 
 /// Sequential grouping written independently of the operator: groups in order of first
 /// occurrence under `Value` equality, each showing its first row's key value, with COUNT(v),
-/// COUNT(*), exact integer / f64 SUM(v), and f64 AVG(v).
+/// COUNT(*), exact SUM(v), and exact AVG(v).
 fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec<Vec<Value>> {
-    enum ModelSum {
-        Empty,
-        Int(i128),
-        Float(f64),
-    }
+    use crate::execution::types::SumState;
     struct Group {
         key: Value,
         count: i64,
         rows: i64,
-        sum: ModelSum,
-        total: f64,
-        numbers: i64,
+        sum: SumState,
+        numbers: u64,
     }
     let mut groups: Vec<Group> = Vec::new();
     for (key, value) in rows {
@@ -1138,8 +1133,7 @@ fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec
                     key: key.clone(),
                     count: 0,
                     rows: 0,
-                    sum: ModelSum::Empty,
-                    total: 0.0,
+                    sum: SumState::Empty,
                     numbers: 0,
                 });
                 groups.len() - 1
@@ -1152,21 +1146,11 @@ fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec
         }
         match value {
             Value::Int(v) => {
-                group.sum = match group.sum {
-                    ModelSum::Empty => ModelSum::Int(*v as i128),
-                    ModelSum::Int(s) => ModelSum::Int(s + *v as i128),
-                    ModelSum::Float(s) => ModelSum::Float(s + *v as f64),
-                };
-                group.total += *v as f64;
+                group.sum.add_int(*v).unwrap();
                 group.numbers += 1;
             }
             Value::Float(v) => {
-                group.sum = match group.sum {
-                    ModelSum::Empty => ModelSum::Float(v.0),
-                    ModelSum::Int(s) => ModelSum::Float(s as f64 + v.0),
-                    ModelSum::Float(s) => ModelSum::Float(s + v.0),
-                };
-                group.total += v.0;
+                group.sum.add_f64(v.0);
                 group.numbers += 1;
             }
             _ => {}
@@ -1179,16 +1163,8 @@ fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec
             if with_aggregates {
                 row.push(Value::Int(group.count));
                 row.push(Value::Int(group.rows));
-                row.push(match group.sum {
-                    ModelSum::Empty => Value::Null,
-                    ModelSum::Int(s) => Value::Int(i64::try_from(s).unwrap()),
-                    ModelSum::Float(s) => Value::Float(OrderedFloat(s)),
-                });
-                row.push(if group.numbers == 0 {
-                    Value::Null
-                } else {
-                    Value::Float(OrderedFloat(group.total / group.numbers as f64))
-                });
+                row.push(group.sum.finalize().unwrap());
+                row.push(group.sum.finalize_avg(group.numbers).unwrap());
             }
             row
         })

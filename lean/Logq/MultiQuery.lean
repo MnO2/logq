@@ -158,13 +158,13 @@ def aggJoinList (probeKey : Row → List Value) (merge : Row → Row → Row) (n
     (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
     (probeRows : List Row) : Except EvalError (List (List Value)) := do
   let kinds := aggs.map (·.2.kind)
-  let init : List (Group Float) :=
-    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
-  let step (gs : List (Group Float)) (r : Row) : Except EvalError (List (Group Float) × Bool) := do
+  let init : List (Group ExactSum) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
+  let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
     if !(← passesWhere r w) then return (gs, false)
     let kvals := keys.map r.get
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
-    let gs' ← Group.insertRow f64Ops kinds gs (kvals, args)
+    let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
     return (gs', false)
   let groups ← probeRows.foldlM (init := init) fun gs l => do
     let (gs', _) ← foldJoinRow probeKey merge nullPad resFn jt table step gs l
@@ -288,13 +288,13 @@ def aggFoldChunks (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (
     (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
     (probeChunks : List (List Row)) : Except EvalError (List (List Value)) := do
   let kinds := aggs.map (·.2.kind)
-  let init : List (Group Float) :=
-    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
-  let step (gs : List (Group Float)) (r : Row) : Except EvalError (List (Group Float) × Bool) := do
+  let init : List (Group ExactSum) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
+  let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
     if !(← passesWhere r w) then return (gs, false)
     let kvals := keys.map r.get
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
-    let gs' ← Group.insertRow f64Ops kinds gs (kvals, args)
+    let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
     return (gs', false)
   let states ← probeChunks.mapM fun chunk =>
     chunk.foldlM (init := init) fun gs l => do
@@ -302,7 +302,7 @@ def aggFoldChunks (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (
       return gs'
   let merged := match states with
     | [] => init
-    | s :: rest => rest.foldl (Group.mergeGroups f64Ops) s
+    | s :: rest => rest.foldl (Group.mergeGroups exactSumOps) s
   merged.mapM fun g => do
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals
@@ -490,13 +490,13 @@ def aggJoinChunked (probeKey : Row → List Value) (merge : Row → Row → Row)
     (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
     (probeChunks : List (List Row)) : Except EvalError (List (List Value)) := do
   let kinds := aggs.map (·.2.kind)
-  let init : List (Group Float) :=
-    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
-  let step (gs : List (Group Float)) (r : Row) : Except EvalError (List (Group Float) × Bool) := do
+  let init : List (Group ExactSum) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
+  let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
     if !(← passesWhere r w) then return (gs, false)
     let kvals := keys.map r.get
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
-    let gs' ← Group.insertRow f64Ops kinds gs (kvals, args)
+    let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
     return (gs', false)
   let states ← probeChunks.mapM fun chunk =>
     chunk.foldlM (init := init) fun gs l => do
@@ -504,7 +504,7 @@ def aggJoinChunked (probeKey : Row → List Value) (merge : Row → Row → Row)
       return gs'
   let merged := match states with
     | [] => init
-    | s :: rest => rest.foldl (Group.mergeGroups f64Ops) s
+    | s :: rest => rest.foldl (Group.mergeGroups exactSumOps) s
   merged.mapM fun g => do
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals

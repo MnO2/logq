@@ -61,8 +61,101 @@ structure SumOps.Lawful {σ : Type} (ops : SumOps σ) : Prop where
   add_zero : ∀ a, ops.add a ops.zero = a
   ofInt_add : ∀ a b, ops.ofInt (a + b) = ops.add (ops.ofInt a) (ops.ofInt b)
 
-/-- The f64 accumulator used by the executable model, as in Rust (`f64` sums for mixed/float
-SUM and AVG; integer-only SUM stays in exact `Int`/`i128` via `SumState.intOnly`). -/
+/-- Exact order-independent IEEE-754 binary64 sum accumulator matching Rust's
+`ExactFloatSum` (`src/execution/types/accumulator/exact_sum.rs`): finite `f64` and integer
+summands are tracked exactly in units of `2^-1074` (`scaled : Int`), while IEEE-754 non-finite
+flags (`posInf`, `negInf`, `nan`) and signed-zero tracking (`allNegZero`) form a commutative,
+associative monoid. -/
+structure ExactSum where
+  scaled : Int
+  posInf : Bool
+  negInf : Bool
+  nan : Bool
+  allNegZero : Bool
+  deriving DecidableEq, Repr, Inhabited
+
+namespace ExactSum
+
+def zero : ExactSum := ⟨0, false, false, false, true⟩
+
+def add (a b : ExactSum) : ExactSum :=
+  ⟨a.scaled + b.scaled,
+   a.posInf || b.posInf,
+   a.negInf || b.negInf,
+   a.nan || b.nan,
+   a.allNegZero && b.allNegZero⟩
+
+def ofInt (i : Int) : ExactSum :=
+  ⟨i * scale1074, false, false, false, false⟩
+
+def ofF64 (b : UInt64) : ExactSum :=
+  if f64IsNaN b then ⟨0, false, false, true, false⟩
+  else if f64IsInf b then
+    if f64Sign b then ⟨0, false, true, false, false⟩
+    else ⟨0, true, false, false, false⟩
+  else if f64Mag b == 0 then
+    ⟨0, false, false, false, f64Sign b⟩
+  else
+    ⟨if f64Sign b then -(f64Mag b : Int) else (f64Mag b : Int), false, false, false, false⟩
+
+/-- Round the exact real sum (`scaled · 2^-1074`) to IEEE-754 binary64 round-to-nearest-even,
+matching `ExactFloatSum::to_f64` in Rust bit-for-bit. -/
+def toF64Bits (s : ExactSum) : UInt64 :=
+  if s.nan || (s.posInf && s.negInf) then f64CanonicalNaN
+  else if s.posInf then 0x7FF0000000000000
+  else if s.negInf then 0xFFF0000000000000
+  else if s.scaled == 0 then
+    if s.allNegZero then 0x8000000000000000 else 0
+  else
+    let neg := s.scaled < 0
+    let signBit : UInt64 := if neg then 0x8000000000000000 else 0
+    let mag : Nat := s.scaled.natAbs
+    let msb : Nat := Nat.log2 mag
+    if msb < 52 then
+      signBit ||| UInt64.ofNat mag
+    else
+      let shift := msb - 52
+      let q := mag >>> shift
+      let rem := mag % (1 <<< shift)
+      let half := 1 <<< (shift - 1)
+      let roundUp := shift > 0 && (rem > half || (rem == half && q % 2 == 1))
+      let q1 := if roundUp then q + 1 else q
+      let (sig, shift1) :=
+        if q1 == (1 <<< 53) then (q1 >>> 1, shift + 1) else (q1, shift)
+      let expBits := shift1 + 1
+      if expBits >= 2047 then
+        if neg then 0xFFF0000000000000 else 0x7FF0000000000000
+      else
+        signBit ||| (UInt64.ofNat expBits <<< 52) ||| UInt64.ofNat (sig - (1 <<< 52))
+
+end ExactSum
+
+/-- Exact order-independent float/int `SumOps` used by the executable model and Rust's
+exact `SumState`. -/
+def exactSumOps : SumOps ExactSum where
+  zero := ExactSum.zero
+  add := ExactSum.add
+  ofInt := ExactSum.ofInt
+  ofF64 := ExactSum.ofF64
+
+theorem exactSumOps_lawful : exactSumOps.Lawful where
+  add_assoc a b c := by
+    cases a; cases b; cases c
+    simp [exactSumOps, ExactSum.add, Int.add_assoc, Bool.or_assoc, Bool.and_assoc]
+  zero_add a := by
+    cases a
+    simp [exactSumOps, ExactSum.zero, ExactSum.add]
+  add_zero a := by
+    cases a
+    simp [exactSumOps, ExactSum.zero, ExactSum.add]
+  ofInt_add a b := by
+    simp [exactSumOps, ExactSum.ofInt, ExactSum.add, Int.add_mul]
+
+theorem exactSumOps_comm (a b : ExactSum) : exactSumOps.add a b = exactSumOps.add b a := by
+  cases a; cases b
+  simp [exactSumOps, ExactSum.add, Int.add_comm, Bool.or_comm, Bool.and_comm]
+
+/-- Legacy naive f64 accumulator (retained for reference; the executable model uses `exactSumOps`). -/
 def f64Ops : SumOps Float where
   zero := 0.0
   add := (· + ·)

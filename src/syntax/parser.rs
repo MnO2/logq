@@ -29,14 +29,29 @@ use std::cell::Cell;
 
 /// Maximum recursive nesting depth for expressions, subqueries, and parenthesized query terms.
 const MAX_PARSE_DEPTH: usize = 96;
-/// Maximum cumulative depth of left-associative binary/postfix/set-op/join chains along one AST
-/// spine, preventing stack overflow during recursive planning, evaluation, or `Drop` on flat
-/// chains such as `1 + 1 + ...` or `a = 1 AND a = 1 AND ...`.
-const MAX_CHAIN_LENGTH: usize = 512;
+/// Maximum cumulative depth of non-balanced left-associative binary/postfix/set-op/join chains
+/// along one AST spine, preventing stack overflow during recursive planning, evaluation, or `Drop`.
+const MAX_CHAIN_LENGTH: usize = 768;
+/// Maximum terms in a flat `AND` or `OR` chain (folded into a balanced binary tree of depth
+/// `ceil(log2(n))`, so large boolean disjunctions/conjunctions stay shallow).
+const MAX_LOGICAL_CHAIN_LENGTH: usize = 8_192;
+
+/// Which parser safety guard rejected the last `ErrorKind::TooLarge` failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseLimitKind {
+    NestingDepth,
+    ChainLength,
+}
 
 thread_local! {
     static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CHAIN_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static LAST_LIMIT_KIND: Cell<Option<ParseLimitKind>> = const { Cell::new(None) };
+}
+
+/// Consume the parser limit kind recorded by the most recent `TooLarge` failure.
+pub(crate) fn take_last_limit_kind() -> Option<ParseLimitKind> {
+    LAST_LIMIT_KIND.with(|kind| kind.replace(None))
 }
 
 struct DepthGuard;
@@ -46,6 +61,7 @@ impl DepthGuard {
         PARSE_DEPTH.with(|depth| {
             let current = depth.get();
             if current >= MAX_PARSE_DEPTH {
+                LAST_LIMIT_KIND.with(|k| k.set(Some(ParseLimitKind::NestingDepth)));
                 Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)))
             } else {
                 depth.set(current + 1);
@@ -74,6 +90,7 @@ impl ChainGuard {
         CHAIN_DEPTH.with(|depth| {
             let current = depth.get();
             if current >= MAX_CHAIN_LENGTH {
+                LAST_LIMIT_KIND.with(|k| k.set(Some(ParseLimitKind::ChainLength)));
                 Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)))
             } else {
                 depth.set(current + 1);
@@ -90,6 +107,21 @@ impl Drop for ChainGuard {
             CHAIN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(self.added)));
         }
     }
+}
+
+/// Fold a flat associative `AND` / `OR` chain into a balanced binary tree (depth `ceil(log2(n))`).
+/// Short-circuiting 3-valued `AND` and `OR` are strictly associative even with runtime errors,
+/// and `mid = len.div_ceil(2)` preserves the exact left-associative AST for 1–3 terms.
+fn fold_balanced(op: ast::BinaryOperator, terms: &mut [Option<ast::Expression>]) -> ast::Expression {
+    debug_assert!(!terms.is_empty());
+    if terms.len() == 1 {
+        return terms[0].take().expect("balanced fold leaf present");
+    }
+    let mid = terms.len().div_ceil(2);
+    let (left_slice, right_slice) = terms.split_at_mut(mid);
+    let left = fold_balanced(op.clone(), left_slice);
+    let right = fold_balanced(op.clone(), right_slice);
+    ast::Expression::BinaryOperator(op, Box::new(left), Box::new(right))
 }
 
 /// Skip zero or more whitespace characters and SQL comments (`-- ...` to end of line,
@@ -1214,6 +1246,7 @@ fn parse_expression_at_precedence<'a>(
         parse_expression_atom(i0)?
     };
     let mut chain = ChainGuard::new();
+    let mut logical_run: Option<(ast::BinaryOperator, Vec<Option<ast::Expression>>)> = None;
     loop {
         if let Ok((i2, op)) = preceded(ws0, parse_expression_op)(i1) {
             let (op_precedence, op_left_associative) = match precedence_table.get(op) {
@@ -1229,18 +1262,46 @@ fn parse_expression_at_precedence<'a>(
                 break;
             }
 
-            chain.step(i1)?;
+            let op_enum = ast::BinaryOperator::from_str(op).unwrap();
+            let is_logical = matches!(op_enum, ast::BinaryOperator::And | ast::BinaryOperator::Or);
+            if !is_logical {
+                chain.step(i1)?;
+            }
             let (i3, b) = if op_left_associative {
                 parse_expression_at_precedence(i2, op_precedence + 1, precedence_table)?
             } else {
                 parse_expression_at_precedence(i2, op_precedence, precedence_table)?
             };
 
-            let op = ast::BinaryOperator::from_str(op).unwrap();
-            expr = ast::Expression::BinaryOperator(op, Box::new(expr), Box::new(b));
+            if is_logical {
+                match &mut logical_run {
+                    Some((run_op, terms)) if *run_op == op_enum => {
+                        if terms.len() >= MAX_LOGICAL_CHAIN_LENGTH {
+                            LAST_LIMIT_KIND.with(|k| k.set(Some(ParseLimitKind::ChainLength)));
+                            return Err(nom::Err::Failure(Error::new(i1, ErrorKind::TooLarge)));
+                        }
+                        terms.push(Some(b));
+                    }
+                    _ => {
+                        if let Some((prev_op, mut prev_terms)) = logical_run.take() {
+                            expr = fold_balanced(prev_op, &mut prev_terms);
+                        }
+                        let lhs = std::mem::replace(&mut expr, ast::Expression::Value(ast::Value::Boolean(false)));
+                        logical_run = Some((op_enum, vec![Some(lhs), Some(b)]));
+                    }
+                }
+            } else {
+                if let Some((prev_op, mut prev_terms)) = logical_run.take() {
+                    expr = fold_balanced(prev_op, &mut prev_terms);
+                }
+                expr = ast::Expression::BinaryOperator(op_enum, Box::new(expr), Box::new(b));
+            }
 
             i1 = i3;
         } else if current_precedence <= PREDICATE_PRECEDENCE {
+            if let Some((prev_op, mut prev_terms)) = logical_run.take() {
+                expr = fold_balanced(prev_op, &mut prev_terms);
+            }
             // A postfix predicate applies to the whole operand parsed so far, which binds at
             // least as tightly: `a + b IS NULL` is `(a + b) IS NULL`, while the right operand of
             // a comparison takes it first, so `a = b IS NULL` is `a = (b IS NULL)`.
@@ -1254,6 +1315,9 @@ fn parse_expression_at_precedence<'a>(
         } else {
             break;
         }
+    }
+    if let Some((run_op, mut terms)) = logical_run {
+        expr = fold_balanced(run_op, &mut terms);
     }
 
     Ok((i1, expr))
@@ -1565,6 +1629,7 @@ fn query_inner(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
 }
 
 pub(crate) fn query(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+    LAST_LIMIT_KIND.with(|k| k.set(None));
     let (i, _) = ws0(i)?;
     let (i, q) = query_inner(i)?;
     let (i, _) = ws0(i)?;

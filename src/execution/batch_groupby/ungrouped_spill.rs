@@ -17,8 +17,8 @@ use crate::execution::group_key::encode_value as encode_group_key_value;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
 use crate::execution::sort_spill::{SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment,
-    choose_hash_partitions, encode_value as spill_encode_value, partition_hash, put_bytes, spill_io_error,
+    MAX_SPILL_RECURSION_DEPTH, PartitionedSpillWriter, SpillBlockReader, SpillSegment, choose_hash_partitions,
+    encode_value as spill_encode_value, partition_hash, put_bytes, spill_io_error,
 };
 use crate::execution::types::{
     AccumulatorKind, AccumulatorState, AggregateDef, AggregateError, Ordering, StreamError, StreamResult, SumState,
@@ -26,7 +26,6 @@ use crate::execution::types::{
 };
 use hashbrown::HashMap;
 use hashbrown::hash_map::EntryRef;
-use ordered_float::OrderedFloat;
 
 const KEY_OVERHEAD: usize = 64;
 
@@ -42,7 +41,6 @@ enum SlotSpill {
         writer: PartitionedSpillWriter,
         key_buf: Vec<u8>,
         next_seq: u64,
-        saw_float: bool,
     },
     Percentile {
         percentile: f64,
@@ -121,14 +119,10 @@ impl UngroupedSpill {
                     let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
                     let mut key_buf = Vec::new();
                     let mut next_seq = 0u64;
-                    let mut saw_float = false;
                     let mut spill_err: Option<StreamError> = None;
                     state.for_each_value(|val| {
                         if spill_err.is_some() {
                             return;
-                        }
-                        if matches!(val, Value::Float(_)) {
-                            saw_float = true;
                         }
                         key_buf.clear();
                         encode_group_key_value(&val, &mut key_buf);
@@ -151,7 +145,6 @@ impl UngroupedSpill {
                         writer,
                         key_buf,
                         next_seq,
-                        saw_float,
                     });
                 }
                 AccumulatorState::PercentileDisc(state) => {
@@ -161,6 +154,7 @@ impl UngroupedSpill {
                     let mut runs = SpilledRuns::create(hook)?;
                     let mut buf: Vec<(u64, Value)> =
                         state.values.drain(..).enumerate().map(|(i, v)| (i as u64, v)).collect();
+                    state.values_payload_bytes = 0;
                     let next_seq = buf.len() as u64;
                     flush_percentile_run(&mut buf, ordering, &mut runs)?;
                     slots.push(SlotSpill::Percentile {
@@ -210,13 +204,10 @@ impl UngroupedSpill {
                 writer,
                 key_buf,
                 next_seq,
-                saw_float,
                 ..
             } => {
-                match val {
-                    Value::Int(_) => {}
-                    Value::Float(_) => *saw_float = true,
-                    _ => return Err(StreamError::Aggregate(AggregateError::InvalidType)),
+                if !matches!(val, Value::Int(_) | Value::Float(_)) {
+                    return Err(StreamError::Aggregate(AggregateError::InvalidType));
                 }
                 key_buf.clear();
                 encode_group_key_value(val, key_buf);
@@ -268,14 +259,9 @@ impl UngroupedSpill {
                     }
                     cardinality_value(total)?
                 }
-                SlotSpill::NumDistinct {
-                    is_avg,
-                    writer,
-                    saw_float,
-                    ..
-                } => {
+                SlotSpill::NumDistinct { is_avg, writer, .. } => {
                     let segs = writer.finish()?;
-                    finalize_num_distinct(segs, is_avg, saw_float, &tracker)?
+                    finalize_num_distinct(segs, is_avg, &tracker)?
                 }
                 SlotSpill::Percentile {
                     percentile,
@@ -393,54 +379,38 @@ fn decode_num_record(reader: &mut SpillBlockReader) -> std::io::Result<(u64, Vec
 }
 
 struct NumDedupAcc<'a> {
-    saw_float: bool,
-    runs: &'a mut SpilledRuns,
-    int_sum: &'a mut SumState,
-    int_count: &'a mut u64,
+    sum: &'a mut SumState,
+    count: &'a mut u64,
     tracker: &'a MemoryTracker,
 }
 
 fn dedup_num_partition(seg: SpillSegment, seed: u64, depth: usize, acc: &mut NumDedupAcc<'_>) -> StreamResult<()> {
-    let (_, flush_bytes) = choose_hash_partitions(acc.tracker.limit());
     let attempt: StreamResult<Option<()>> = (|| {
-        let mut seen: HashMap<Vec<u8>, (u64, Value)> = HashMap::new();
+        let mut seen: HashMap<Vec<u8>, Value> = HashMap::new();
         let mut mem = MemoryReservation::new(acc.tracker.clone());
         let mut reader = SpillBlockReader::open(seg.clone());
         while !reader.is_exhausted() {
-            let (seq, key, val) = decode_num_record(&mut reader).map_err(spill_io_error)?;
+            let (_seq, key, val) = decode_num_record(&mut reader).map_err(spill_io_error)?;
             let EntryRef::Vacant(entry) = seen.entry_ref(key.as_slice()) else {
                 continue;
             };
             let entry_bytes = KEY_OVERHEAD
                 .saturating_add(key.len())
-                .saturating_add(std::mem::size_of::<(u64, Value)>());
+                .saturating_add(std::mem::size_of::<Value>());
             if mem.is_enabled() && mem.add(entry_bytes).is_err() {
                 return Ok(None);
             }
-            entry.insert((seq, val));
+            entry.insert(val);
         }
-        if !acc.saw_float {
-            for (_, (_, val)) in seen {
-                let Value::Int(i) = val else {
-                    return Err(StreamError::Aggregate(AggregateError::InvalidType));
-                };
-                acc.int_sum.add_int(i)?;
-                *acc.int_count = acc
-                    .int_count
-                    .checked_add(1)
-                    .ok_or(AggregateError::CardinalityOverflow)?;
+        // `SumState` is exact and commutative/associative for both integers and floats,
+        // so deduplicated values fold directly per partition without order-preserving runs.
+        for (_, val) in seen {
+            match val {
+                Value::Int(i) => acc.sum.add_int(i)?,
+                Value::Float(f) => acc.sum.add_f64(f.into_inner()),
+                _ => return Err(StreamError::Aggregate(AggregateError::InvalidType)),
             }
-        } else {
-            let mut items: Vec<(u64, Value)> = seen.into_values().collect();
-            items.sort_unstable_by_key(|(seq, _)| *seq);
-            let mut writer = SpillBlockWriter::create(flush_bytes)?;
-            for item in items {
-                item.encode(writer.buf());
-                writer.maybe_flush()?;
-            }
-            if let Some(run_seg) = writer.finish()? {
-                acc.runs.push_segment(run_seg);
-            }
+            *acc.count = acc.count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
         }
         Ok(Some(()))
     })();
@@ -477,67 +447,23 @@ fn dedup_num_partition(seg: SpillSegment, seed: u64, depth: usize, acc: &mut Num
 fn finalize_num_distinct(
     segs: Vec<Option<SpillSegment>>,
     is_avg: bool,
-    saw_float: bool,
     tracker: &MemoryTracker,
 ) -> StreamResult<Value> {
-    let mut runs = SpilledRuns::create(SpillHook::from_env())?;
     let mut sum = SumState::Empty;
     let mut count = 0u64;
     let mut acc = NumDedupAcc {
-        saw_float,
-        runs: &mut runs,
-        int_sum: &mut sum,
-        int_count: &mut count,
+        sum: &mut sum,
+        count: &mut count,
         tracker,
     };
     for seg in segs.into_iter().flatten() {
         dedup_num_partition(seg, 0, 0, &mut acc)?;
     }
-    if !saw_float {
-        if count == 0 {
-            return Ok(Value::Null);
-        }
-        if is_avg {
-            let total = match sum {
-                SumState::IntOnly(lo, hi) => SumState::int_total(lo, hi) as f64,
-                SumState::Float(f) => f.into_inner(),
-                SumState::Empty => return Ok(Value::Null),
-            };
-            let Value::Int(checked_count) = cardinality_value(count)? else {
-                unreachable!();
-            };
-            return Ok(Value::Float(OrderedFloat(total / checked_count as f64)));
-        }
-        return Ok(sum.finalize()?);
-    }
-
-    if runs.is_empty() {
-        return Ok(Value::Null);
-    }
-    let mut merge = runs.into_merge(tracker, Box::new(|a: &(u64, Value), b: &(u64, Value)| a.0.cmp(&b.0)))?;
-    let mut float_total = 0.0f64;
-    while let Some((_, val)) = merge.next()? {
-        match val {
-            Value::Int(i) => {
-                sum.add_int(i)?;
-                float_total += i as f64;
-            }
-            Value::Float(f) => {
-                sum.add_f64(f.into_inner());
-                float_total += f.into_inner();
-            }
-            _ => return Err(StreamError::Aggregate(AggregateError::InvalidType)),
-        }
-        count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
-    }
     if count == 0 {
         return Ok(Value::Null);
     }
     if is_avg {
-        let Value::Int(checked_count) = cardinality_value(count)? else {
-            unreachable!();
-        };
-        Ok(Value::Float(OrderedFloat(float_total / checked_count as f64)))
+        Ok(sum.finalize_avg(count)?)
     } else {
         Ok(sum.finalize()?)
     }

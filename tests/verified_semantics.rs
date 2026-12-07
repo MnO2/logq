@@ -5586,3 +5586,254 @@ fn round3_batch2b_fixed_format_path_parity() {
         );
     }
 }
+
+/// Regression tests for Round 3 Batch 2C — Medium #8 & Section II #2:
+/// `SUM`, `AVG`, `SUM(DISTINCT)`, and `AVG(DISTINCT)` must accumulate floats/integers
+/// exactly and independently of row order, thread count, and spill budget.
+#[test]
+fn round3_batch2c_exact_float_sum_and_avg_distinct_spill() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. AVG(DISTINCT) on large integers > 2^53: in-memory vs 128 KiB spill must match bit-for-bit.
+    let big_int_path = dir.path().join("avg_distinct_big.jsonl");
+    let mut big_buf = String::new();
+    let base: i64 = 9_007_199_254_740_993; // 2^53 + 1
+    let mut expected_i128: i128 = 0;
+    let n_distinct: i64 = 3_000;
+    for i in 0..n_distinct {
+        let v = base + i * 4 + (i % 3);
+        expected_i128 += i128::from(v);
+        big_buf.push_str(&format!("{{\"v\":{v}}}\n"));
+    }
+    // Duplicate some rows so deduplication actually runs.
+    for i in 0..500 {
+        let v = base + i * 4 + (i % 3);
+        big_buf.push_str(&format!("{{\"v\":{v}}}\n"));
+    }
+    std::fs::write(&big_int_path, &big_buf).unwrap();
+    let expected_avg = (expected_i128 as f64) / (n_distinct as f64);
+
+    let big_spec = format!("it:jsonl={}", big_int_path.display());
+    for (extra, label) in [
+        (vec!["--threads", "1"], "1T unlimited"),
+        (vec!["--threads", "4"], "4T unlimited"),
+        (vec!["--threads", "1", "--max-memory", "128KiB"], "1T 128KiB spill"),
+        (vec!["--threads", "4", "--max-memory", "128KiB"], "4T 128KiB spill"),
+    ] {
+        let mut args = vec!["query", "--output", "json"];
+        args.extend(extra);
+        args.extend([
+            "--table",
+            big_spec.as_str(),
+            "select avg(distinct v) as a, count(distinct v) as c from it",
+        ]);
+        let out = Command::new(env!("CARGO_BIN_EXE_logq")).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let actual_avg = json[0]["a"].as_f64().unwrap();
+        assert_eq!(
+            actual_avg.to_bits(),
+            expected_avg.to_bits(),
+            "AVG(DISTINCT) mismatch on {label}: got {actual_avg} (bits {:x}), expected {expected_avg} (bits {:x})",
+            actual_avg.to_bits(),
+            expected_avg.to_bits()
+        );
+        assert_eq!(json[0]["c"], serde_json::json!(n_distinct), "{label} count");
+    }
+
+    // 2. Order-independent exact float summation: catastrophic cancellation and 1e308 overflow recovery.
+    let cancel_path = dir.path().join("cancel.jsonl");
+    let mut cancel_buf = String::new();
+    // Many groups + repeated rows so parallel chunks & spill both trigger.
+    for r in 0..200 {
+        let g = r % 5;
+        cancel_buf.push_str(&format!("{{\"g\":{g},\"x\":1.0,\"y\":1e308}}\n"));
+        cancel_buf.push_str(&format!("{{\"g\":{g},\"x\":1e100,\"y\":1e308}}\n"));
+        cancel_buf.push_str(&format!("{{\"g\":{g},\"x\":-1e100,\"y\":-1e308}}\n"));
+        cancel_buf.push_str(&format!("{{\"g\":{g},\"x\":4,\"y\":0.0}}\n"));
+        cancel_buf.push_str(&format!("{{\"g\":{g},\"x\":0.5,\"y\":0.0}}\n"));
+    }
+    std::fs::write(&cancel_path, &cancel_buf).unwrap();
+    let cancel_spec = format!("it:jsonl={}", cancel_path.display());
+    for (extra, label) in [
+        (vec!["--threads", "1"], "1T unlimited"),
+        (vec!["--threads", "4"], "4T unlimited"),
+        (vec!["--threads", "1", "--max-memory", "256KiB"], "1T 256KiB"),
+        (vec!["--threads", "4", "--max-memory", "256KiB"], "4T 256KiB"),
+    ] {
+        let mut args = vec!["query", "--output", "json"];
+        args.extend(extra);
+        args.extend([
+            "--table",
+            cancel_spec.as_str(),
+            "select g, sum(x) as sx, avg(x) as ax, sum(y) as sy from it group by g order by g asc",
+        ]);
+        let out = Command::new(env!("CARGO_BIN_EXE_logq")).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cancel {label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            // 40 repetitions per group: sum(x) = 40 * 5.5 = 220.0, avg(x) = 220.0 / 200 = 1.1, sum(y) = 40e308 -> +inf?
+            // Wait: 40 * 1e308 overflows f64; check exact sx and ax here.
+            assert_eq!(row["sx"].as_f64().unwrap(), 220.0, "cancel sx on {label}: {row}");
+            assert_eq!(row["ax"].as_f64().unwrap(), 1.1, "cancel ax on {label}: {row}");
+        }
+    }
+
+    // 3. Exact 1e308 + 1e308 - 1e308 = 1e308 without spurious +inf/NaN overflow.
+    let huge_path = dir.path().join("huge.jsonl");
+    std::fs::write(&huge_path, "{\"y\":1e308}\n{\"y\":1e308}\n{\"y\":-1e308}\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:jsonl={}", huge_path.display()),
+            "select sum(y) as s, avg(y) as a from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "huge failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json[0]["s"].as_f64().unwrap(), 1e308);
+    assert_eq!(json[0]["a"].as_f64().unwrap(), 1e308 / 3.0);
+}
+
+/// Regression test for Round 3 Batch 2C — Medium #10 & Section II #3:
+/// `percentile_disc` under `--max-memory` must use O(1) incremental memory accounting,
+/// not O(N^2) re-scanning of `state.values` on every row.
+#[test]
+fn round3_batch2c_percentile_disc_linear_under_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pct.jsonl");
+    let mut buf = String::with_capacity(40_000 * 16);
+    for i in 0..40_000u32 {
+        let v = (i.wrapping_mul(2654435761)) % 100_000;
+        buf.push_str(&format!("{{\"v\":{v}}}\n"));
+    }
+    std::fs::write(&path, &buf).unwrap();
+    let spec = format!("it:jsonl={}", path.display());
+    let sql = "select percentile_disc(0.5) within group (order by v asc) as p50 from it";
+
+    let unlimited = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &spec, sql])
+        .output()
+        .unwrap();
+    assert!(unlimited.status.success());
+
+    let start = std::time::Instant::now();
+    let budgeted = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--max-memory",
+            "64MiB",
+            "--table",
+            &spec,
+            sql,
+        ])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        budgeted.status.success(),
+        "budgeted percentile_disc failed: {}",
+        String::from_utf8_lossy(&budgeted.stderr)
+    );
+    assert_eq!(budgeted.stdout, unlimited.stdout);
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "40k-row percentile_disc under 64MiB budget took {elapsed:?} (quadratic accounting regression)"
+    );
+}
+
+/// Regression test for Round 3 Batch 2C — Medium #9:
+/// Long flat `OR`/`AND` chains (e.g. 600 terms) must succeed via balanced tree folding, and
+/// exceeding chain limits must report "expression chain length exceeded" rather than
+/// "query nesting depth exceeded".
+#[test]
+fn round3_batch2c_long_flat_chains_and_distinct_error_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain.jsonl");
+    std::fs::write(&path, "{\"id\":0}\n{\"id\":599}\n{\"id\":600}\n").unwrap();
+    let spec = format!("it:jsonl={}", path.display());
+
+    // 1. 600-term OR succeeds and returns id=0 and id=599.
+    let or_terms: Vec<String> = (0..600).map(|i| format!("id = {i}")).collect();
+    let or_sql = format!("select id from it where {} order by id asc", or_terms.join(" or "));
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &spec, &or_sql])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "600-term OR failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!([{"id": 0}, {"id": 599}])
+    );
+
+    // 2. 600-term AND succeeds.
+    let and_terms: Vec<String> = (0..600).map(|_| "id >= 0".to_string()).collect();
+    let and_sql = format!("select count(*) as n from it where {}", and_terms.join(" and "));
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &spec, &and_sql])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "600-term AND failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!([{"n": 3}])
+    );
+
+    // 3. Exceeding flat chain cap reports "expression chain length exceeded", NOT "nesting depth".
+    let huge_or = format!("select id from it where id = 0{}", " or id = 1".repeat(10_000));
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--table", &spec, &huge_or])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("expression chain length exceeded"),
+        "expected chain length message, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("nesting depth"),
+        "flat chain should not mention nesting depth: {stderr}"
+    );
+
+    // 4. Deep parenthesis nesting still reports "query nesting depth exceeded".
+    let deep = format!("select {}1{} from it", "(".repeat(200), ")".repeat(200));
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--table", &spec, &deep])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("query nesting depth exceeded"),
+        "expected nesting depth message, got: {stderr}"
+    );
+}

@@ -661,7 +661,7 @@ fn merge_accumulator_ref(left: &mut AccumulatorState, right: &AccumulatorState) 
             Ok(())
         }
         (AccumulatorState::Sum(a), AccumulatorState::Sum(b)) => {
-            a.merge(*b)?;
+            a.merge_ref(b)?;
             Ok(())
         }
         (
@@ -671,7 +671,7 @@ fn merge_accumulator_ref(left: &mut AccumulatorState, right: &AccumulatorState) 
                 count: other_count,
             },
         ) => {
-            *sum += *other_sum;
+            sum.merge_ref(other_sum)?;
             *count = count
                 .checked_add(*other_count)
                 .ok_or(AggregateError::CardinalityOverflow)?;
@@ -702,7 +702,7 @@ pub(super) fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorS
                 count: other_count,
             },
         ) => {
-            *sum += other_sum;
+            sum.merge(other_sum)?;
             *count = count
                 .checked_add(other_count)
                 .ok_or(AggregateError::CardinalityOverflow)?;
@@ -727,10 +727,10 @@ pub(super) fn merge_accumulator(left: &mut AccumulatorState, right: AccumulatorS
             a.merge_from(*b);
         }
         (AccumulatorState::GroupAs(a), AccumulatorState::GroupAs(b)) => {
-            a.extend(b);
+            a.extend_from(*b);
         }
         (AccumulatorState::PercentileDisc(a), AccumulatorState::PercentileDisc(b)) => {
-            a.values.extend(b.values);
+            a.extend_from(*b);
         }
         (AccumulatorState::ApproxCountDistinct(a), AccumulatorState::ApproxCountDistinct(b)) => {
             a.merge(&b);

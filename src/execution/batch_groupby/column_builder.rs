@@ -322,13 +322,13 @@ impl TypedColumnBuilder {
                 let v = i64::try_from(SumState::int_total(*lo, *hi)).map_err(|_| AggregateError::NumericOverflow)?;
                 self.push_int(v);
             }
-            AccumulatorState::Sum(SumState::Float(total)) => self.push_float(total.into_inner()),
+            AccumulatorState::Sum(sum) => self.push_float(sum.to_f64()),
             AccumulatorState::Avg { sum, count } => {
                 if *count == 0 {
                     self.push_null();
                 } else {
                     let checked = i64::try_from(*count).map_err(|_| AggregateError::CardinalityOverflow)?;
-                    self.push_float(sum.into_inner() / checked as f64);
+                    self.push_float(sum.to_f64() / checked as f64);
                 }
             }
             AccumulatorState::ApproxCountDistinct(hll) => {
@@ -357,13 +357,13 @@ impl TypedColumnBuilder {
                 let v = i64::try_from(SumState::int_total(*lo, *hi)).map_err(|_| AggregateError::NumericOverflow)?;
                 self.push_int(v);
             }
-            AccumulatorState::Sum(SumState::Float(total)) => self.push_float(total.into_inner()),
+            AccumulatorState::Sum(sum) => self.push_float(sum.to_f64()),
             AccumulatorState::Avg { sum, count } => {
                 if *count == 0 {
                     self.push_null();
                 } else {
                     let checked = i64::try_from(*count).map_err(|_| AggregateError::CardinalityOverflow)?;
-                    self.push_float(sum.into_inner() / checked as f64);
+                    self.push_float(sum.to_f64() / checked as f64);
                 }
             }
             AccumulatorState::ApproxCountDistinct(hll) => {

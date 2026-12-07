@@ -280,8 +280,8 @@ fn parser_rejects_empty_order_by_unclosed_comment_and_deep_nesting_cleanly() {
         assert!(out.stdout.is_empty(), "{name} should produce no stdout");
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
-            stderr.contains("query nesting depth exceeded"),
-            "{name}: expected depth limit diagnostic, got {stderr:#?}"
+            stderr.contains("expression chain length exceeded"),
+            "{name}: expected chain length diagnostic, got {stderr:#?}"
         );
     }
 }

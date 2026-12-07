@@ -694,14 +694,28 @@ fn accumulate_ungrouped(
                 (AccumulatorState::Avg { sum, count }, TypedColumn::Int64 { data, .. }) => {
                     let rows = active.count_ones();
                     if rows > 0 {
-                        if rows == batch.len {
+                        if sum.is_int_compatible() {
+                            let mut batch_sum: i128 = 0;
+                            if rows == batch.len {
+                                for &v in data.iter().take(batch.len) {
+                                    batch_sum += i128::from(v);
+                                }
+                            } else {
+                                for row in 0..batch.len {
+                                    if active.is_set(row) {
+                                        batch_sum += i128::from(data[row]);
+                                    }
+                                }
+                            }
+                            sum.add_int_i128(batch_sum)?;
+                        } else if rows == batch.len {
                             for &v in data.iter().take(batch.len) {
-                                *sum += v as f64;
+                                sum.add_int(v)?;
                             }
                         } else {
                             for row in 0..batch.len {
                                 if active.is_set(row) {
-                                    *sum += data[row] as f64;
+                                    sum.add_int(data[row])?;
                                 }
                             }
                         }
@@ -716,6 +730,11 @@ fn accumulate_ungrouped(
                     // Multiplying by a zero mask lets inactive NaN/Inf poison
                     // the sum. Do not perform arithmetic on inactive values.
                     if rows > 0 {
+                        let before = if reservation.is_enabled() {
+                            size_of::<AccumulatorState>() + sum_state.estimated_payload_bytes()
+                        } else {
+                            0
+                        };
                         if rows == batch.len {
                             for &v in data.iter().take(batch.len) {
                                 sum_state.add_f64(v);
@@ -727,26 +746,43 @@ fn accumulate_ungrouped(
                                 }
                             }
                         }
+                        if reservation.is_enabled() {
+                            let after = size_of::<AccumulatorState>() + sum_state.estimated_payload_bytes();
+                            if after > before {
+                                reservation.add_buffered(after - before)?;
+                            }
+                        }
                     }
                     continue;
                 }
                 (AccumulatorState::Avg { sum, count }, TypedColumn::Float64 { data, .. }) => {
                     let rows = active.count_ones();
                     if rows > 0 {
+                        let before = if reservation.is_enabled() {
+                            size_of::<AccumulatorState>() + sum.estimated_payload_bytes()
+                        } else {
+                            0
+                        };
                         if rows == batch.len {
                             for &v in data.iter().take(batch.len) {
-                                *sum += v;
+                                sum.add_f64(v);
                             }
                         } else {
                             for row in 0..batch.len {
                                 if active.is_set(row) {
-                                    *sum += data[row];
+                                    sum.add_f64(data[row]);
                                 }
                             }
                         }
                         *count = count
                             .checked_add(rows as u64)
                             .ok_or(AggregateError::CardinalityOverflow)?;
+                        if reservation.is_enabled() {
+                            let after = size_of::<AccumulatorState>() + sum.estimated_payload_bytes();
+                            if after > before {
+                                reservation.add_buffered(after - before)?;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -899,6 +935,14 @@ fn accumulate_column_present(state: &mut AccumulatorState, column: &TypedColumn,
     match (state, column) {
         (AccumulatorState::Sum(sum), TypedColumn::Int64 { data, .. }) => sum.add_int(data[row])?,
         (AccumulatorState::Sum(sum), TypedColumn::Float64 { data, .. }) => sum.add_f64(data[row]),
+        (AccumulatorState::Avg { sum, count }, TypedColumn::Int64 { data, .. }) => {
+            sum.add_int(data[row])?;
+            *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
+        }
+        (AccumulatorState::Avg { sum, count }, TypedColumn::Float64 { data, .. }) => {
+            sum.add_f64(data[row]);
+            *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
+        }
         (AccumulatorState::Min(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], false),
         (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], true),
         (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], false),
@@ -1207,6 +1251,14 @@ fn accumulate_column(state: &mut AccumulatorState, column: &TypedColumn, row: us
     match (state, column) {
         (AccumulatorState::Sum(sum), TypedColumn::Int64 { data, .. }) => sum.add_int(data[row])?,
         (AccumulatorState::Sum(sum), TypedColumn::Float64 { data, .. }) => sum.add_f64(data[row]),
+        (AccumulatorState::Avg { sum, count }, TypedColumn::Int64 { data, .. }) => {
+            sum.add_int(data[row])?;
+            *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
+        }
+        (AccumulatorState::Avg { sum, count }, TypedColumn::Float64 { data, .. }) => {
+            sum.add_f64(data[row]);
+            *count = count.checked_add(1).ok_or(AggregateError::CardinalityOverflow)?;
+        }
         (AccumulatorState::Min(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], false),
         (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], true),
         (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], false),
@@ -1381,25 +1433,15 @@ fn records_to_batch(names: &[String], records: std::collections::VecDeque<Record
 
 pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
     let payload = match accumulator {
+        AccumulatorState::Sum(sum) | AccumulatorState::Avg { sum, .. } => sum.estimated_payload_bytes(),
         AccumulatorState::Min(ext) | AccumulatorState::Max(ext) => ext.estimated_payload_bytes(),
         AccumulatorState::First(value) | AccumulatorState::Last(value) => value.as_ref().map_or(0, estimate_value),
         AccumulatorState::CountDistinct(set) => set.estimated_payload_bytes(),
         AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state) => state.estimated_payload_bytes(),
-        AccumulatorState::GroupAs(values) => {
-            values.capacity() * size_of::<Value>() + values.iter().map(estimate_value).sum::<usize>()
-        }
-        AccumulatorState::PercentileDisc(state) => {
-            size_of::<crate::execution::types::PercentileDiscState>()
-                + state.values.capacity() * size_of::<Value>()
-                + state.values.iter().map(estimate_value).sum::<usize>()
-        }
+        AccumulatorState::GroupAs(state) => state.estimated_payload_bytes(),
+        AccumulatorState::PercentileDisc(state) => state.estimated_payload_bytes(),
         AccumulatorState::ApproxCountDistinct(_) => 512,
-        AccumulatorState::ApproxPercentile(state) => {
-            size_of::<crate::execution::types::ApproxPercentileState>()
-                + 100 * 32
-                + state.buffer.capacity() * size_of::<Value>()
-                + state.buffer.iter().map(estimate_value).sum::<usize>()
-        }
+        AccumulatorState::ApproxPercentile(state) => state.estimated_payload_bytes(),
         _ => 0,
     };
     size_of::<AccumulatorState>() + payload

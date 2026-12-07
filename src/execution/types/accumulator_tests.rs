@@ -110,7 +110,7 @@ fn test_accumulator_state_new_first_last() {
 fn test_accumulator_state_new_group_as() {
     let state = AccumulatorState::new(&AccumulatorKind::GroupAs);
     match state {
-        AccumulatorState::GroupAs(v) => assert!(v.is_empty()),
+        AccumulatorState::GroupAs(v) => assert!(v.values.is_empty()),
         _ => panic!("expected GroupAs"),
     }
 }
@@ -180,7 +180,7 @@ fn test_avg_accumulate() {
     state.accumulate(&Value::Int(20)).unwrap();
     match &state {
         AccumulatorState::Avg { sum, count } => {
-            assert_eq!(sum.into_inner(), 30.0);
+            assert_eq!(sum.to_f64(), 30.0);
             assert_eq!(*count, 2);
         }
         _ => panic!("expected Avg"),
@@ -243,7 +243,7 @@ fn test_group_as_accumulate() {
     state.accumulate(&Value::Int(1)).unwrap();
     state.accumulate(&Value::Int(2)).unwrap();
     match &state {
-        AccumulatorState::GroupAs(v) => assert_eq!(v.len(), 2),
+        AccumulatorState::GroupAs(v) => assert_eq!(v.values.len(), 2),
         _ => panic!("expected GroupAs"),
     }
 }
@@ -444,8 +444,8 @@ fn test_accumulator_merge_count_star() {
 
 #[test]
 fn test_accumulator_merge_sum() {
-    let mut a = AccumulatorState::Sum(SumState::Float(OrderedFloat(3.0f64)));
-    let b = AccumulatorState::Sum(SumState::Float(OrderedFloat(7.0f64)));
+    let mut a = AccumulatorState::Sum(SumState::FloatSingle(OrderedFloat(3.0f64)));
+    let b = AccumulatorState::Sum(SumState::FloatSingle(OrderedFloat(7.0f64)));
     a.merge(&b);
     assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(10.0f64)));
 }
@@ -453,7 +453,7 @@ fn test_accumulator_merge_sum() {
 #[test]
 fn test_accumulator_merge_sum_none_left() {
     let mut a = AccumulatorState::Sum(SumState::Empty);
-    let b = AccumulatorState::Sum(SumState::Float(OrderedFloat(5.0f64)));
+    let b = AccumulatorState::Sum(SumState::FloatSingle(OrderedFloat(5.0f64)));
     a.merge(&b);
     assert_eq!(a.finalize().unwrap(), Value::Float(OrderedFloat(5.0f64)));
 }
@@ -461,11 +461,11 @@ fn test_accumulator_merge_sum_none_left() {
 #[test]
 fn test_accumulator_merge_avg() {
     let mut a = AccumulatorState::Avg {
-        sum: OrderedFloat(10.0f64),
+        sum: SumState::FloatSingle(OrderedFloat(10.0f64)),
         count: 2,
     };
     let b = AccumulatorState::Avg {
-        sum: OrderedFloat(20.0f64),
+        sum: SumState::FloatSingle(OrderedFloat(20.0f64)),
         count: 3,
     };
     a.merge(&b);
@@ -563,11 +563,11 @@ fn test_group_state_merge() {
     ];
     let mut gs_a = GroupState::new(&defs);
     gs_a.accumulators[0] = AccumulatorState::CountStar(3);
-    gs_a.accumulators[1] = AccumulatorState::Sum(SumState::Float(OrderedFloat(10.0f64)));
+    gs_a.accumulators[1] = AccumulatorState::Sum(SumState::FloatSingle(OrderedFloat(10.0f64)));
 
     let mut gs_b = GroupState::new(&defs);
     gs_b.accumulators[0] = AccumulatorState::CountStar(2);
-    gs_b.accumulators[1] = AccumulatorState::Sum(SumState::Float(OrderedFloat(5.0f64)));
+    gs_b.accumulators[1] = AccumulatorState::Sum(SumState::FloatSingle(OrderedFloat(5.0f64)));
 
     gs_a.merge(&gs_b);
     assert_eq!(gs_a.accumulators[0].finalize().unwrap(), Value::Int(5));

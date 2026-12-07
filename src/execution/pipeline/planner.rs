@@ -7,7 +7,7 @@
 use crate::common::types::{DataSource, Variables};
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnScope};
 use crate::execution::batch_expression::BoundFormula;
-use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateState, TopNPruneSpec};
+use crate::execution::batch_groupby::{BatchGroupByOperator, TopNPruneSpec};
 use crate::execution::batch_hash_join::HashJoinTable;
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::BatchExpressionOperator;
@@ -739,23 +739,6 @@ fn extract_pipeline(
     Some(Ok((source, ops)))
 }
 
-/// Whether the pipeline rooted at `node` would have a join built on its left input as its
-/// source (the leaf `extract_pipeline` stops at), by the plan alone.
-fn leaf_is_left_built_join(node: &Node, options: BatchOptions<'_>) -> bool {
-    match node {
-        Node::Filter(child, _) | Node::Map(_, child) => leaf_is_left_built_join(child, options),
-        Node::HashJoin {
-            left, right, join_type, ..
-        } => {
-            (options.join_build == JoinBuild::Choose
-                && crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_none()
-                && planned_build_side(left, right, *join_type) == BuildSide::Left)
-                || leaf_is_left_built_join(left, options)
-        }
-        _ => false,
-    }
-}
-
 /// Whether a stage of the pipeline rooted at `node` is a projection that computes values
 /// (the stages `extract_pipeline` compiles to [`WorkerOp::ExpressionProject`]).
 fn has_computed_projection(node: &Node, scoped: Option<&ScopedProjections>) -> bool {
@@ -904,15 +887,6 @@ fn parallel_aggregation_stream(
         threads: workers,
         ..ctx.options
     });
-    // Over a join built on its left input the aggregate is that of the join's rows in order,
-    // float additions included. AVG accumulates in `f64` whatever its input, so it is taken
-    // on the consumer from the rows the workers emit in order; the other aggregates merge
-    // exactly unless a SUM meets a float, which the sink checks (`MorselAggregateStream`).
-    if !PartialAggregateState::merges_exactly_without_float_sums(aggregates)
-        && leaf_is_left_built_join(source_node, ctx.options)
-    {
-        return None;
-    }
     // Grouping by a time bucket of a fixed-format timestamp has its own operator, which reads
     // the fixed-format scan directly and never evaluates the bucket's `Map`; it keeps that plan.
     if Node::is_time_bucket_groupby(keys, source_node, ctx.variables) {

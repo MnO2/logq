@@ -520,53 +520,55 @@ def AggCall.arg : AggCall → Expr
   | .countDistinct e | .sumDistinct e | .avgDistinct e => e
 
 /-- `AccumulatorState::finalize`: integer-only `SUM` (and `SUM(DISTINCT)`) checks `i64` range at
-finalization; mixed/float `SUM` and `AVG` produce `Float64`; counts check `i64` range. -/
-def finalize : Acc Float → Except EvalError Value
+finalization; mixed/float `SUM` and `AVG` round the exact `ExactSum` total to IEEE-754 binary64
+round-to-nearest-even (`ExactSum.toF64Bits`); counts check `i64` range. -/
+def finalize : Acc ExactSum → Except EvalError Value
   | .countStar n | .count n =>
     if inI64 n then .ok (.int n) else .error .numericOverflow
   | .sum .empty => .ok .null
   | .sum (.intOnly s) =>
     if inI64 s then .ok (.int s) else .error .numericOverflow
-  | .sum (.float s) => .ok (.float s.toBits)
+  | .sum (.float s) => .ok (.float s.toF64Bits)
   | .avg _ 0 => .ok .null
   | .avg s n =>
-    if inI64 n then .ok (.float (s / n.toFloat).toBits) else .error .numericOverflow
+    if inI64 n then .ok (.float (Float.ofBits s.toF64Bits / n.toFloat).toBits)
+    else .error .numericOverflow
   | .min st | .max st => .ok (st.finalize.getD .null)
   | .first v | .last v => .ok (v.getD .null)
   | .countDistinct seen =>
     if inI64 seen.length then .ok (.int seen.length) else .error .numericOverflow
   | .sumDistinct seen =>
-    let st := seen.foldl (fun (acc : SumState Float) (_, v) =>
+    let st := seen.foldl (fun (acc : SumState ExactSum) (_, v) =>
       match v with
-      | .int i => SumState.addInt f64Ops acc i
-      | .float b => SumState.addF64 f64Ops acc b
+      | .int i => SumState.addInt exactSumOps acc i
+      | .float b => SumState.addF64 exactSumOps acc b
       | _ => acc) .empty
     match st with
     | .empty => .ok .null
     | .intOnly s => if inI64 s then .ok (.int s) else .error .numericOverflow
-    | .float s => .ok (.float s.toBits)
+    | .float s => .ok (.float s.toF64Bits)
   | .avgDistinct seen =>
     if seen.isEmpty then .ok .null
     else
-      let total := seen.foldl (fun (acc : Float) (_, v) =>
+      let total := seen.foldl (fun (acc : ExactSum) (_, v) =>
         match v with
-        | .int i => acc + Float.ofInt i
-        | .float b => acc + Float.ofBits b
-        | _ => acc) 0.0
-      if inI64 seen.length then .ok (.float (total / seen.length.toFloat).toBits)
+        | .int i => exactSumOps.add acc (exactSumOps.ofInt i)
+        | .float b => exactSumOps.add acc (exactSumOps.ofF64 b)
+        | _ => acc) exactSumOps.zero
+      if inI64 seen.length then .ok (.float (Float.ofBits total.toF64Bits / seen.length.toFloat).toBits)
       else .error .numericOverflow
 
 /-- Grouped (or global) aggregation over the rows that pass WHERE. -/
 def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
     (rows : List Row) : Except EvalError (List (List Value)) := do
   let kinds := aggs.map (·.2.kind)
-  let init : List (Group Float) :=
-    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
+  let init : List (Group ExactSum) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
   let groups ← rows.foldlM (init := init) fun gs r => do
     if !(← passesWhere r w) then return gs
     let kvals := keys.map r.get
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
-    Group.insertRow f64Ops kinds gs (kvals, args)
+    Group.insertRow exactSumOps kinds gs (kvals, args)
   groups.mapM fun g => do
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals
@@ -630,23 +632,22 @@ def runQuery (rows : List Row) (q : Query) : Except EvalError Result :=
 
 /-- Chunked parallel aggregation matching `MorselAggregateStream`: build one partial group
 state per shard in task order, merge partial states in task order with `Group.merge`, then
-finalize. For every aggregate except IEEE-754 float `SUM`/`AVG`, `Group.groupAcc_chunks` proves
-this equals `aggregate` bit-for-bit; for float `SUM`/`AVG`, it models the exact task-order
-partial-sum merge of the given shard layout. -/
+finalize. With `exactSumOps` (`exactSumOps_lawful`), `Group.groupAcc_chunks` proves this
+equals `aggregate` bit-for-bit for ALL aggregates including float `SUM`/`AVG`. -/
 def aggregateChunked (keys : List String) (aggs : List (String × AggCall)) (w : Option Cond)
     (chunks : List (List Row)) : Except EvalError (List (List Value)) := do
   let kinds := aggs.map (·.2.kind)
-  let init : List (Group Float) :=
-    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init f64Ops)⟩] else []
+  let init : List (Group ExactSum) :=
+    if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
   let states ← chunks.mapM fun chunk =>
     chunk.foldlM (init := init) fun gs r => do
       if !(← passesWhere r w) then return gs
       let kvals := keys.map r.get
       let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
-      Group.insertRow f64Ops kinds gs (kvals, args)
+      Group.insertRow exactSumOps kinds gs (kvals, args)
   let merged := match states with
     | [] => init
-    | s :: rest => rest.foldl (Group.mergeGroups f64Ops) s
+    | s :: rest => rest.foldl (Group.mergeGroups exactSumOps) s
   merged.mapM fun g => do
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals
