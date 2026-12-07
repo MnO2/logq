@@ -220,8 +220,9 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
 /// kept and further ones dropped, as `chrono` drops them. A leap second (`:60`) and a comma
 /// before the fraction are rejected, as DuckDB rejects them. Text this does not read goes to
 /// `chrono`'s RFC 3339 reader ([`parse_rfc3339_slow`]), which adds the Unicode minus sign in
-/// an `−HH:MM` offset. Out of line, so that [`parse_rfc3339_bytes`] stays small.
-#[inline(never)]
+/// an `−HH:MM` offset. Out of line and cold, so that [`parse_rfc3339_bytes`] stays small and
+/// its callers lay out the usual spellings as the hot path.
+#[cold]
 fn parse_timestamp_spellings(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
     if bytes.len() >= 19
         && bytes[4] == b'-'
