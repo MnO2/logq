@@ -6,3 +6,7 @@ program.md
 scripts/bench_e2e/data/
 scripts/bench_e2e/results/
 __pycache__/
+video/
+docs/performance-audit-2026-09-05.md
+docs/performance-review-2026-12-06.md
+
