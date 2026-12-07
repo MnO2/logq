@@ -152,12 +152,6 @@ impl TypedColumn {
         null.count_ones() == len && missing.count_ones() == len
     }
 
-    /// Returns true when at least one row in this column is non-missing (present or explicit `NULL`).
-    #[inline]
-    pub(crate) fn any_non_missing(&self) -> bool {
-        self.masks().1.count_ones() > 0
-    }
-
     /// Gather rows at `indices` into a new typed column preserving NULL/MISSING bitmaps.
     pub(crate) fn gather(&self, indices: &[u32]) -> TypedColumn {
         let n = indices.len();

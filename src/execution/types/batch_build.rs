@@ -81,7 +81,6 @@ impl Node {
             scoped_projections,
             memory,
             join_build,
-            outer_alias_observer,
         } = ctx.options;
         let single_alias: Option<(String, bool)> = match bindings {
             [] => None,
@@ -141,7 +140,6 @@ impl Node {
                 let origin = origin_for(data_source);
                 if file_format == "jsonl" {
                     let fields = effective_json?.clone();
-                    let observer = outer_alias_observer.cloned();
                     return Some(
                         open(data_source)
                             .map(|reader| {
@@ -149,7 +147,6 @@ impl Node {
                                     Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)),
                                     fields,
                                 )
-                                .with_outer_alias_observer(observer)
                                 .with_origin(origin);
                                 wrap_scope(Box::new(scan))
                             })
@@ -318,7 +315,6 @@ impl Node {
                 };
                 let shard_json = effective_json.cloned();
                 let memory = memory.clone();
-                let shard_observer = outer_alias_observer.cloned();
                 let stream = crate::execution::batch::LazyConcatBatchStream::new(batch_schema, move || {
                     let Some(path) = paths.next() else {
                         return Ok(None);
@@ -336,7 +332,6 @@ impl Node {
                             scoped_projections: None,
                             memory: &memory,
                             join_build,
-                            outer_alias_observer: shard_observer.as_ref(),
                         },
                     )
                     .unwrap_or_else(|| {
@@ -893,33 +888,12 @@ impl Node {
             threads,
             memory,
             join_build,
-            outer_alias_observer,
             ..
         } = ctx.options;
-        let mut left_json = left.required_json_projection(ctx.variables);
-        let mut left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
-        let mut right_json = right.required_json_projection(ctx.variables);
-        let mut right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
-        if let Some(obs) = outer_alias_observer {
-            for (alias, _) in obs.aliases() {
-                if let Some(ref mut proj) = left_json {
-                    proj.include_root(alias);
-                }
-                if let Some(ref mut sp) = left_scoped {
-                    for proj in sp.by_alias.values_mut() {
-                        proj.include_root(alias);
-                    }
-                }
-                if let Some(ref mut proj) = right_json {
-                    proj.include_root(alias);
-                }
-                if let Some(ref mut sp) = right_scoped {
-                    for proj in sp.by_alias.values_mut() {
-                        proj.include_root(alias);
-                    }
-                }
-            }
-        }
+        let left_json = left.required_json_projection(ctx.variables);
+        let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
+        let right_json = right.required_json_projection(ctx.variables);
+        let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
         if left
             .batch_support(left_json.is_some(), left_scoped.as_ref(), ctx.variables)
             .is_err()
@@ -941,7 +915,6 @@ impl Node {
                 scoped_projections: left_scoped.as_ref(),
                 memory,
                 join_build,
-                outer_alias_observer,
             },
         ) {
             Some(Ok(stream)) => stream,
@@ -952,7 +925,6 @@ impl Node {
         let right_vars = ctx.variables.clone();
         let right_registry = ctx.registry.clone();
         let right_memory = memory.clone();
-        let right_observer = outer_alias_observer.cloned();
         let right_fields = right.compute_required_fields_for_batch();
         let make_right = Box::new(move || -> StreamResult<Box<dyn BatchStream>> {
             right_node
@@ -967,7 +939,6 @@ impl Node {
                         scoped_projections: right_scoped.as_ref(),
                         memory: &right_memory,
                         join_build,
-                        outer_alias_observer: right_observer.as_ref(),
                     },
                 )
                 .unwrap_or_else(|| {
@@ -993,33 +964,12 @@ impl Node {
             threads,
             memory,
             join_build,
-            outer_alias_observer,
             ..
         } = ctx.options;
-        let mut left_json = left.required_json_projection(ctx.variables);
-        let mut left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
-        let mut right_json = right.required_json_projection(ctx.variables);
-        let mut right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
-        if let Some(obs) = outer_alias_observer {
-            for (alias, _) in obs.aliases() {
-                if let Some(ref mut proj) = left_json {
-                    proj.include_root(alias);
-                }
-                if let Some(ref mut sp) = left_scoped {
-                    for proj in sp.by_alias.values_mut() {
-                        proj.include_root(alias);
-                    }
-                }
-                if let Some(ref mut proj) = right_json {
-                    proj.include_root(alias);
-                }
-                if let Some(ref mut sp) = right_scoped {
-                    for proj in sp.by_alias.values_mut() {
-                        proj.include_root(alias);
-                    }
-                }
-            }
-        }
+        let left_json = left.required_json_projection(ctx.variables);
+        let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
+        let right_json = right.required_json_projection(ctx.variables);
+        let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
         if left
             .batch_support(left_json.is_some(), left_scoped.as_ref(), ctx.variables)
             .is_err()
@@ -1041,7 +991,6 @@ impl Node {
                 scoped_projections: right_scoped.as_ref(),
                 memory,
                 join_build,
-                outer_alias_observer,
             },
         ) {
             Some(Ok(stream)) => stream,
@@ -1067,7 +1016,6 @@ impl Node {
                 scoped_projections: left_scoped.as_ref(),
                 memory,
                 join_build,
-                outer_alias_observer,
             },
         ) {
             Some(Ok(stream)) => stream,
@@ -1101,23 +1049,10 @@ impl Node {
             threads,
             memory,
             join_build,
-            outer_alias_observer,
             ..
         } = ctx.options;
-        let mut child_json = child.required_json_projection(ctx.variables);
-        let mut child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
-        if let Some(obs) = outer_alias_observer {
-            for (alias, _) in obs.aliases() {
-                if let Some(ref mut proj) = child_json {
-                    proj.include_root(alias);
-                }
-                if let Some(ref mut sp) = child_scoped {
-                    for proj in sp.by_alias.values_mut() {
-                        proj.include_root(alias);
-                    }
-                }
-            }
-        }
+        let child_json = child.required_json_projection(ctx.variables);
+        let child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
         if child
             .batch_support(child_json.is_some(), child_scoped.as_ref(), ctx.variables)
             .is_err()
@@ -1136,7 +1071,6 @@ impl Node {
                 scoped_projections: child_scoped.as_ref(),
                 memory,
                 join_build,
-                outer_alias_observer,
             },
         ) {
             Some(Ok(stream)) => stream,

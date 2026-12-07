@@ -3377,24 +3377,61 @@ fn correlated_subqueries_are_rejected_while_non_correlated_succeed() {
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), r#"[{"id":2}]"#);
 
-    // JSONL nested object field whose top-level key happens to share the outer table alias
-    // (`SELECT n.id FROM it AS n WHERE n.id IN (SELECT n.x FROM r)`) must NOT be falsely
-    // rejected as a correlated subquery.
+    // Correlated-subquery detection is strictly static at planning time (never data-, LIMIT-,
+    // or row-order-dependent): a qualified path starting with an enclosing table alias is always
+    // rejected as correlated, while qualifying an inner nested object with an explicit inner table
+    // alias (`FROM r AS r ... r.n.x`) or using a distinct outer alias always succeeds.
     let it_path = dir.path().join("it.jsonl");
     let r_path = dir.path().join("r.jsonl");
     std::fs::write(&it_path, "{\"id\":1}\n{\"id\":3}\n{\"id\":5}\n").unwrap();
     std::fs::write(&r_path, "{\"n\":{\"x\":3}}\n{\"n\":{\"x\":5}}\n").unwrap();
+    for bad_sql in [
+        "select n.id from it as n where n.id in (select n.x from r)",
+        "select n.id from it as n where n.id in (select n.x from r limit 1)",
+        "select n.id from it as n where exists (select 1 from r where n.x = 3)",
+        "select n.id from it as n where n.id = (select max(n.x) from r)",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &format!("it:jsonl={}", it_path.display()),
+                "--table",
+                &format!("r:jsonl={}", r_path.display()),
+                bad_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "static correlated rule must reject `{bad_sql}`, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("correlated subquery"),
+            "expected correlated subquery diagnostic for `{bad_sql}`, got: {stderr}"
+        );
+    }
+    // Qualifying the inner nested object with an explicit inner alias (`r.n.x`) works across
+    // all pipelines, regardless of LIMIT or row order.
     for (sql, expected) in [
         (
-            "select n.id from it as n where n.id in (select n.x from r) order by n.id asc",
+            "select n.id from it as n where n.id in (select r.n.x from r as r) order by n.id asc",
             serde_json::json!([{"id": 3}, {"id": 5}]),
         ),
         (
-            "select n.id from it as n where exists (select 1 from r where n.x = 3) order by n.id asc",
+            "select n.id from it as n where n.id in (select r.n.x from r as r limit 1) order by n.id asc",
+            serde_json::json!([{"id": 3}]),
+        ),
+        (
+            "select n.id from it as n where exists (select 1 from r as r where r.n.x = 3) order by n.id asc",
             serde_json::json!([{"id": 1}, {"id": 3}, {"id": 5}]),
         ),
         (
-            "select n.id from it as n where n.id = (select max(n.x) from r)",
+            "select n.id from it as n where n.id = (select max(r.n.x) from r as r)",
             serde_json::json!([{"id": 5}]),
         ),
     ] {
@@ -3416,7 +3453,7 @@ fn correlated_subqueries_are_rejected_while_non_correlated_succeed() {
                 .unwrap();
             assert!(
                 out.status.success(),
-                "nested JSONL field subquery failed (threads={threads}) `{sql}`: {}",
+                "inner-qualified nested JSONL field subquery failed (threads={threads}) `{sql}`: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -3436,7 +3473,7 @@ fn correlated_subqueries_are_rejected_while_non_correlated_succeed() {
                 &format!("it:jsonl={}", it_path.display()),
                 "--table",
                 "r:jsonl=stdin",
-                "select n.id from it as n where n.id in (select n.x from r) order by n.id asc",
+                "select n.id from it as n where n.id in (select r.n.x from r as r) order by n.id asc",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -3881,12 +3918,41 @@ fn order_by_arbitrary_expressions_across_aggregates_distinct_star_and_setops() {
         );
     }
 
-    // 11. Reject unknown or mismatched ORDER BY keys on set operations instead of silently ignoring them.
+    // 11. Set-operation output takes the left branch's column names positionally (standard SQL /
+    //     DuckDB): `ORDER BY x` and `ORDER BY 1` work on `select k as x ... union all select k as y`,
+    //     while unknown or right-only names (`v`, `y`) are rejected.
+    for good_setop_sql in [
+        "select k as x from t1 union all select k as y from t2 order by x asc",
+        "select k as x from t1 union all select k as y from t2 order by 1 asc",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &format!("t1:jsonl={}", t1.display()),
+                "--table",
+                &format!("t2:jsonl={}", t2.display()),
+                good_setop_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "expected success for `{good_setop_sql}`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!([{"x": "a"}, {"x": "b"}, {"x": "c"}, {"x": "d"}]),
+            "`{good_setop_sql}`"
+        );
+    }
     for bad_setop_sql in [
         "select k from t1 union all select k from t2 order by v",
         "select k as x from t1 union all select k as y from t2 order by y",
-        "select k as x from t1 union all select k as y from t2 order by x",
-        "select k as x from t1 union all select k as y from t2 order by 1",
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_logq"))
             .args([
@@ -3991,7 +4057,8 @@ fn batch_a_correctness_and_safety_regressions() {
         serde_json::json!([{"mn": 1, "mx": 3, "av": 2.0, "m2": 777, "s": 9}]),
     );
 
-    // 6. Heterogeneous UNION ALL + ORDER BY expression keeps columns from both branches.
+    // 6. Set operation with differing branch column names aligns positionally to left branch names
+    //    (standard SQL / DuckDB): `ORDER BY a` sorts rows from both branches under column `a`.
     let t1 = dir.path().join("t1.jsonl");
     let t2 = dir.path().join("t2.jsonl");
     std::fs::write(&t1, "{\"a\":10}\n").unwrap();
@@ -4005,7 +4072,7 @@ fn batch_a_correctness_and_safety_regressions() {
             &format!("t1:jsonl={}", t1.display()),
             "--table",
             &format!("t2:jsonl={}", t2.display()),
-            "(select a from t1 union all select b from t2) order by coalesce(a, b) desc",
+            "(select a from t1 union all select b from t2) order by a * 2 desc",
         ])
         .output()
         .unwrap();
@@ -4015,7 +4082,7 @@ fn batch_a_correctness_and_safety_regressions() {
         String::from_utf8_lossy(&union_out.stderr)
     );
     let union_json: serde_json::Value = serde_json::from_slice(&union_out.stdout).unwrap();
-    assert_eq!(union_json, serde_json::json!([{"b": 20}, {"a": 10}]));
+    assert_eq!(union_json, serde_json::json!([{"a": 20}, {"a": 10}]));
 
     // 7. GROUP AS with HAVING (unaliased aggregate slot alignment) and GROUP AS alias (`g AS grp`).
     let gas_out = Command::new(env!("CARGO_BIN_EXE_logq"))
@@ -5193,4 +5260,94 @@ fn round3_batch1_high_priority_regressions() {
     );
     let join_star_json: serde_json::Value = serde_json::from_slice(&join_star.stdout).unwrap();
     assert_eq!(join_star_json, serde_json::json!([{"id": 2, "v": "a2", "w": "b2"}]));
+}
+
+/// Regression tests for Round 3 Batch 2A:
+/// 5 & 11. Positional set-operation column alignment (`UNION`/`INTERSECT`/`EXCEPT` + heterogeneous `ORDER BY`).
+#[test]
+fn round3_batch2a_setop_positional_alignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let t1 = dir.path().join("t1.jsonl");
+    let t2 = dir.path().join("t2.jsonl");
+    std::fs::write(&t1, "{\"id\":1,\"a\":10}\n{\"id\":2,\"a\":20}\n{\"id\":3,\"a\":30}\n").unwrap();
+    std::fs::write(&t2, "{\"rid\":2,\"v\":99}\n{\"rid\":4,\"v\":5}\n").unwrap();
+
+    let run = |sql: &str, threads: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &format!("t1:jsonl={}", t1.display()),
+                "--table",
+                &format!("t2:jsonl={}", t2.display()),
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` (threads={threads}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    for threads in ["1", "4"] {
+        // EXCEPT matches positionally (matching DuckDB: {1, 2, 3} \ {2, 4} = {1, 3}).
+        assert_eq!(
+            run("select id from t1 except select rid from t2 order by id asc", threads),
+            serde_json::json!([{"id": 1}, {"id": 3}]),
+            "except threads={threads}"
+        );
+        // INTERSECT matches positionally ({1, 2, 3} ∩ {2, 4} = {2}).
+        assert_eq!(
+            run("select id from t1 intersect select rid from t2", threads),
+            serde_json::json!([{"id": 2}]),
+            "intersect threads={threads}"
+        );
+        // UNION (distinct) deduplicates positionally ({1, 2, 3} ∪ {2, 4} = {1, 2, 3, 4}).
+        assert_eq!(
+            run(
+                "select id as x from t1 union select rid from t2 order by x asc",
+                threads
+            ),
+            serde_json::json!([{"x": 1}, {"x": 2}, {"x": 3}, {"x": 4}]),
+            "union distinct threads={threads}"
+        );
+        // UNION ALL with different column names accepts ORDER BY left alias AND positional ORDER BY 1.
+        assert_eq!(
+            run(
+                "select id as x from t1 union all select v from t2 order by x desc limit 2",
+                threads
+            ),
+            serde_json::json!([{"x": 99}, {"x": 5}]),
+            "union all order by alias threads={threads}"
+        );
+        assert_eq!(
+            run(
+                "select id as x from t1 union all select v from t2 order by 1 asc limit 2",
+                threads
+            ),
+            serde_json::json!([{"x": 1}, {"x": 2}]),
+            "union all order by 1 threads={threads}"
+        );
+    }
+
+    // Mismatched arity between set-operation branches is rejected cleanly.
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("t1:jsonl={}", t1.display()),
+            "--table",
+            &format!("t2:jsonl={}", t2.display()),
+            "select id from t1 union all select rid, v from t2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success(), "mismatched setop arity must fail");
 }

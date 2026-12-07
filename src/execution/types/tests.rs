@@ -79,7 +79,6 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                 scoped_projections: None,
                 memory: &memory,
                 join_build: Default::default(),
-                outer_alias_observer: None,
             }),
         )
         .is_some(),
@@ -98,7 +97,6 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                     scoped_projections: None,
                     memory,
                     join_build: Default::default(),
-                    outer_alias_observer: None,
                 }),
             )
             .is_none(),
@@ -166,7 +164,6 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
                     scoped_projections: None,
                     memory: &default_mem,
                     join_build: Default::default(),
-                    outer_alias_observer: None,
                 },
             },
         )
@@ -454,7 +451,6 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
                     scoped_projections: None,
                     memory,
                     join_build: Default::default(),
-                    outer_alias_observer: None,
                 },
             )
             .unwrap()
@@ -516,7 +512,6 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
         scoped_projections: None,
         memory: &memory,
         join_build: Default::default(),
-        outer_alias_observer: None,
     };
     let empty_vars = Variables::new();
     let plan_ctx = |threads| BatchPlanCtx {
@@ -534,10 +529,10 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
         vec![
             named[0].clone(),
             Named::Expression(
-                Expression::Subquery(
-                    Box::new(Node::DataSource(DataSource::Stdin("jsonl".into(), "it".into()), vec![])),
-                    Vec::new(),
-                ),
+                Expression::Subquery(Box::new(Node::DataSource(
+                    DataSource::Stdin("jsonl".into(), "it".into()),
+                    vec![],
+                ))),
                 Some("q".into()),
             ),
         ],
@@ -560,7 +555,6 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
         scoped_projections: None,
         memory: &memory,
         join_build: Default::default(),
-        outer_alias_observer: None,
     };
     let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
     let keys = vec![path("g"), path("x")];

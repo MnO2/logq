@@ -187,7 +187,7 @@ fn format_expr(expr: &Expression, vars: &Variables) -> String {
             s
         }
         Expression::Cast(inner, ty) => format!("CAST({} AS {ty:?})", format_expr(inner, vars)),
-        Expression::Subquery(_, _) => "(SUBQUERY)".to_string(),
+        Expression::Subquery(_) => "(SUBQUERY)".to_string(),
         Expression::Coalesce(exprs) => format!(
             "COALESCE({})",
             exprs
@@ -231,9 +231,9 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
             format_expr(e, vars),
             list.iter().map(|v| format_expr(v, vars)).collect::<Vec<_>>().join(", ")
         ),
-        Formula::InSubquery(e, _, _) => format!("{} IN (SUBQUERY)", format_expr(e, vars)),
-        Formula::NotInSubquery(e, _, _) => format!("{} NOT IN (SUBQUERY)", format_expr(e, vars)),
-        Formula::Exists(_, _) => "EXISTS (SUBQUERY)".to_string(),
+        Formula::InSubquery(e, _) => format!("{} IN (SUBQUERY)", format_expr(e, vars)),
+        Formula::NotInSubquery(e, _) => format!("{} NOT IN (SUBQUERY)", format_expr(e, vars)),
+        Formula::Exists(_) => "EXISTS (SUBQUERY)".to_string(),
         Formula::InSet { expr, negated, .. } => format!(
             "{} {} (<materialized set>)",
             format_expr(expr, vars),

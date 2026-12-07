@@ -801,7 +801,6 @@ pub struct ReaderBuilder {
     capacity: usize,
     file_format: String,
     required_fields: Option<Arc<JsonProjection>>,
-    outer_alias_observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
     source_label: Option<String>,
 }
 
@@ -926,21 +925,12 @@ impl ReaderBuilder {
             capacity: 64 * (1 << 10),
             file_format,
             required_fields: None,
-            outer_alias_observer: None,
             source_label: None,
         }
     }
 
     pub(crate) fn with_source_label(mut self, label: impl Into<String>) -> Self {
         self.source_label = Some(label.into());
-        self
-    }
-
-    pub(crate) fn with_outer_alias_observer(
-        mut self,
-        observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
-    ) -> Self {
-        self.outer_alias_observer = observer;
         self
     }
 
@@ -1069,7 +1059,6 @@ pub struct Reader<R> {
     regex_format: Option<RegexFormat>,
     json: super::json_reader::RecordDecoder,
     csv: Option<super::csv_batch_scan::CsvRowReader>,
-    outer_alias_observer: Option<Arc<super::semi_join::OuterAliasObserver>>,
     source_label: Option<String>,
     line_number: usize,
 }
@@ -1122,7 +1111,6 @@ impl<R: io::Read> Reader<R> {
             regex_format,
             json: super::json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
             csv,
-            outer_alias_observer: builder.outer_alias_observer.clone(),
             source_label,
             line_number: 0,
         })
@@ -1165,11 +1153,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
             return if more_data > 0 {
                 self.line_number += 1;
                 let variables = self.json.decode(&self.buf).map_err(|e| self.wrap_line_err(e.into()))?;
-                let record = Record::new_with_variables(variables);
-                if let Some(ref observer) = self.outer_alias_observer {
-                    observer.observe_record(&record);
-                }
-                Ok(Some(record))
+                Ok(Some(Record::new_with_variables(variables)))
             } else {
                 Ok(None)
             };

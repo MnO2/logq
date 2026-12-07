@@ -81,8 +81,6 @@ pub(crate) struct BatchOptions<'a> {
     pub(crate) memory: &'a crate::execution::memory::MemoryTracker,
     /// Whether the hash joins at and below the node may build on their left input.
     pub(crate) join_build: crate::execution::join_build::JoinBuild,
-    /// Optional observer for deferred JSONL correlated-subquery field checks.
-    pub(crate) outer_alias_observer: Option<&'a std::sync::Arc<crate::execution::semi_join::OuterAliasObserver>>,
 }
 
 /// Shared planning context passed through parallel pipeline planning and batch stream builders.

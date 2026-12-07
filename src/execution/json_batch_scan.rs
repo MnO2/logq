@@ -11,13 +11,11 @@ use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::json_reader::{
     CompiledTarget, KeyResolver, parse_targeted_columns_framed, parse_targeted_columns_window,
 };
-use crate::execution::semi_join::OuterAliasObserver;
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
 use crate::simd::selection::SelectionVector;
 use std::io::BufRead;
-use std::sync::Arc;
 
 /// A bounded JSONL scan with query-local root names and no whole-file inference.
 /// The schema stays dynamic; homogeneous batches use primitive column storage.
@@ -38,7 +36,6 @@ pub(crate) struct JsonBatchScanOperator {
     dictionary: bool,
     /// Keep every row's line in a last column (`JsonProjection::with_line`).
     keep_lines: bool,
-    outer_alias_observer: Option<Arc<OuterAliasObserver>>,
     origin: Option<InputOrigin>,
     lines_read: usize,
 }
@@ -108,15 +105,9 @@ impl JsonBatchScanOperator {
             done: false,
             dictionary: false,
             keep_lines: projection.keeps_line(),
-            outer_alias_observer: None,
             origin: None,
             lines_read: 0,
         }
-    }
-
-    pub(crate) fn with_outer_alias_observer(mut self, observer: Option<Arc<OuterAliasObserver>>) -> Self {
-        self.outer_alias_observer = observer;
-        self
     }
 
     pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
@@ -307,9 +298,6 @@ impl BatchStream for JsonBatchScanOperator {
                         selection: SelectionVector::All,
                         len,
                     };
-                    if let Some(ref observer) = self.outer_alias_observer {
-                        observer.observe_batch(&batch);
-                    }
                     return self.failed.defer(batch, error);
                 }
             }
@@ -323,9 +311,6 @@ impl BatchStream for JsonBatchScanOperator {
             selection: SelectionVector::All,
             len,
         };
-        if let Some(ref observer) = self.outer_alias_observer {
-            observer.observe_batch(&batch);
-        }
         Ok(Some(batch))
     }
 

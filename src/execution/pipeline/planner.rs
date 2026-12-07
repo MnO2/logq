@@ -152,7 +152,6 @@ fn table_source(
         json_fields,
         scoped_projections,
         memory,
-        outer_alias_observer,
         ..
     } = options;
     let single_alias: Option<(String, bool)> = match bindings {
@@ -189,7 +188,6 @@ fn table_source(
                 (
                     ChunkFormat::Json {
                         projection: leaf_json_proj?.clone(),
-                        outer_alias_observer: outer_alias_observer.cloned(),
                     },
                     0,
                 )
@@ -257,7 +255,6 @@ fn table_source(
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
-                        outer_alias_observer: outer_alias_observer.cloned(),
                     }
                 } else if crate::execution::datasource::is_regex_format(format) {
                     match regex_scan(format)? {
@@ -304,13 +301,11 @@ fn table_source(
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
-                        outer_alias_observer: outer_alias_observer.cloned(),
                     }
                 } else if allow_multi_files {
                     PipelineSource::JsonFiles {
                         paths: Arc::new(paths.clone()),
                         projection: leaf_json_proj?.clone(),
-                        outer_alias_observer: outer_alias_observer.cloned(),
                     }
                 } else {
                     return None;
@@ -319,7 +314,6 @@ fn table_source(
                 PipelineSource::JsonFiles {
                     paths: Arc::new(paths.clone()),
                     projection: leaf_json_proj?.clone(),
-                    outer_alias_observer: outer_alias_observer.cloned(),
                 }
             } else {
                 return None;

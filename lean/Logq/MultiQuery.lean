@@ -433,8 +433,14 @@ def dedupNamedRows (rows : List Row) : List Row :=
 def resultToRows (res : Result) : List Row :=
   res.rows.map fun vs => res.columns.zip vs
 
+/-- Convert a query result to named rows using the target column names (`lres.columns`),
+matching SQL positional alignment of set-operation branches. -/
+def resultToRowsWithCols (cols : List String) (res : Result) : List Row :=
+  res.rows.map fun vs => cols.zip vs
+
 /-- Execute a set operation query using `Logq.SetOp`. `UNION` evaluates left then right;
-`INTERSECT` and `EXCEPT` materialize right first to build the multiplicity map, then stream left. -/
+`INTERSECT` and `EXCEPT` materialize right first to build the multiplicity map, then stream left.
+Branches align positionally under the left branch's column names. -/
 def runSetOp (env : TableEnv) (op : SetOpKind)
     (leftTbl : String) (leftQ : Query) (rightTbl : String) (rightQ : Query) :
     Except EvalError Result :=
@@ -442,32 +448,38 @@ def runSetOp (env : TableEnv) (op : SetOpKind)
   | .unionAll => do
     let lres ← runQuery (env.get leftTbl) leftQ
     let rres ← runQuery (env.get rightTbl) rightQ
-    let out := SetOp.unionAll (resultToRows lres) (resultToRows rres)
+    if lres.columns.length != rres.columns.length then .error .invalidArguments else
+    let out := SetOp.unionAll (resultToRows lres) (resultToRowsWithCols lres.columns rres)
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
   | .union => do
     let lres ← runQuery (env.get leftTbl) leftQ
     let rres ← runQuery (env.get rightTbl) rightQ
-    let out := dedupNamedRows (SetOp.unionAll (resultToRows lres) (resultToRows rres))
+    if lres.columns.length != rres.columns.length then .error .invalidArguments else
+    let out := dedupNamedRows (SetOp.unionAll (resultToRows lres) (resultToRowsWithCols lres.columns rres))
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
   | .intersect => do
     let rres ← runQuery (env.get rightTbl) rightQ
     let lres ← runQuery (env.get leftTbl) leftQ
-    let out := SetOp.intersect false (resultToRows lres) (resultToRows rres)
+    if lres.columns.length != rres.columns.length then .error .invalidArguments else
+    let out := SetOp.intersect false (resultToRows lres) (resultToRowsWithCols lres.columns rres)
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
   | .intersectAll => do
     let rres ← runQuery (env.get rightTbl) rightQ
     let lres ← runQuery (env.get leftTbl) leftQ
-    let out := SetOp.intersect true (resultToRows lres) (resultToRows rres)
+    if lres.columns.length != rres.columns.length then .error .invalidArguments else
+    let out := SetOp.intersect true (resultToRows lres) (resultToRowsWithCols lres.columns rres)
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
   | .except => do
     let rres ← runQuery (env.get rightTbl) rightQ
     let lres ← runQuery (env.get leftTbl) leftQ
-    let out := SetOp.except false (resultToRows lres) (resultToRows rres)
+    if lres.columns.length != rres.columns.length then .error .invalidArguments else
+    let out := SetOp.except false (resultToRows lres) (resultToRowsWithCols lres.columns rres)
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
   | .exceptAll => do
     let rres ← runQuery (env.get rightTbl) rightQ
     let lres ← runQuery (env.get leftTbl) leftQ
-    let out := SetOp.except true (resultToRows lres) (resultToRows rres)
+    if lres.columns.length != rres.columns.length then .error .invalidArguments else
+    let out := SetOp.except true (resultToRows lres) (resultToRowsWithCols lres.columns rres)
     return ⟨lres.columns, out.map (·.map Prod.snd)⟩
 
 /-- Chunked parallel join + `WHERE` + `GROUP BY` matching morsel-parallel probing of an

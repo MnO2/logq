@@ -333,7 +333,6 @@ struct JsonFileScan {
     path: PathBuf,
     schema: BatchSchema,
     projection: JsonProjection,
-    outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     cancelled: Arc<AtomicBool>,
     stream: Option<JsonBatchScanOperator>,
 }
@@ -357,7 +356,6 @@ impl BatchStream for JsonFileScan {
                     )),
                     self.projection.clone(),
                 )
-                .with_outer_alias_observer(self.outer_alias_observer.clone())
                 .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
             );
         }
@@ -525,7 +523,6 @@ pub(crate) enum PipelineSource {
     FileJson {
         input: Arc<FileInput>,
         projection: JsonProjection,
-        outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     },
     FileFixed {
         input: Arc<FileInput>,
@@ -545,7 +542,6 @@ pub(crate) enum PipelineSource {
     JsonFiles {
         paths: Arc<Vec<PathBuf>>,
         projection: JsonProjection,
-        outer_alias_observer: Option<Arc<crate::execution::semi_join::OuterAliasObserver>>,
     },
     /// Multi-file CSV/TSV shards, one shard per task.
     CsvFiles {
@@ -704,19 +700,11 @@ impl PipelineSource {
         cancelled: Arc<AtomicBool>,
     ) -> Box<dyn BatchStream> {
         match self {
-            PipelineSource::FileJson {
-                input,
-                projection,
-                outer_alias_observer,
-            } => {
+            PipelineSource::FileJson { input, projection } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
                 let origin = reader.origin();
-                Box::new(
-                    JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
-                        .with_outer_alias_observer(outer_alias_observer.clone())
-                        .with_origin(origin),
-                )
+                Box::new(JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone()).with_origin(origin))
             }
             PipelineSource::FileFixed {
                 input,
@@ -755,15 +743,10 @@ impl PipelineSource {
                 cancelled,
                 stream: None,
             }),
-            PipelineSource::JsonFiles {
-                paths,
-                projection,
-                outer_alias_observer,
-            } => Box::new(JsonFileScan {
+            PipelineSource::JsonFiles { paths, projection } => Box::new(JsonFileScan {
                 path: paths[morsel_id].clone(),
                 schema: self.schema(),
                 projection: projection.clone(),
-                outer_alias_observer: outer_alias_observer.clone(),
                 cancelled,
                 stream: None,
             }),

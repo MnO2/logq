@@ -258,9 +258,8 @@ pub(crate) enum Expression {
     Function(String, Vec<Named>),
     Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
     Cast(Box<Expression>, ast::CastType),
-    /// Non-correlated subquery materialized to a single value, plus any deferred
-    /// `(outer_alias, display_path)` checks for schema-less JSONL inputs.
-    Subquery(Box<Node>, Vec<(String, String)>),
+    /// Non-correlated scalar subquery materialized to a single value.
+    Subquery(Box<Node>),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
 }
@@ -338,12 +337,9 @@ impl Expression {
                     variables,
                 )
             }
-            Expression::Subquery(node, suspected) => {
+            Expression::Subquery(node) => {
                 let (physical_node, node_variables) = node.physical();
-                (
-                    Box::new(execution::Expression::Subquery(physical_node, suspected.clone())),
-                    node_variables,
-                )
+                (Box::new(execution::Expression::Subquery(physical_node)), node_variables)
             }
             Expression::Coalesce(exprs) => {
                 let mut physical_exprs = Vec::with_capacity(exprs.len());
@@ -385,9 +381,9 @@ pub(crate) enum Formula {
     NotILike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
-    InSubquery(Box<Expression>, Box<Node>, Vec<(String, String)>),
-    NotInSubquery(Box<Expression>, Box<Node>, Vec<(String, String)>),
-    Exists(Box<Node>, Vec<(String, String)>),
+    InSubquery(Box<Expression>, Box<Node>),
+    NotInSubquery(Box<Expression>, Box<Node>),
+    Exists(Box<Node>),
     Between {
         expr: Box<Expression>,
         lower: Box<Expression>,
@@ -522,38 +518,27 @@ impl Formula {
                     variables,
                 )
             }
-            Formula::InSubquery(expr, subquery, suspected) => {
+            Formula::InSubquery(expr, subquery) => {
                 let (physical_expr, expr_variables) = expr.physical();
                 let (physical_sub, sub_variables) = subquery.physical();
                 let variables = common::merge(&expr_variables, &sub_variables);
                 (
-                    Box::new(execution::Formula::InSubquery(
-                        physical_expr,
-                        physical_sub,
-                        suspected.clone(),
-                    )),
+                    Box::new(execution::Formula::InSubquery(physical_expr, physical_sub)),
                     variables,
                 )
             }
-            Formula::NotInSubquery(expr, subquery, suspected) => {
+            Formula::NotInSubquery(expr, subquery) => {
                 let (physical_expr, expr_variables) = expr.physical();
                 let (physical_sub, sub_variables) = subquery.physical();
                 let variables = common::merge(&expr_variables, &sub_variables);
                 (
-                    Box::new(execution::Formula::NotInSubquery(
-                        physical_expr,
-                        physical_sub,
-                        suspected.clone(),
-                    )),
+                    Box::new(execution::Formula::NotInSubquery(physical_expr, physical_sub)),
                     variables,
                 )
             }
-            Formula::Exists(subquery, suspected) => {
+            Formula::Exists(subquery) => {
                 let (physical_sub, sub_variables) = subquery.physical();
-                (
-                    Box::new(execution::Formula::Exists(physical_sub, suspected.clone())),
-                    sub_variables,
-                )
+                (Box::new(execution::Formula::Exists(physical_sub)), sub_variables)
             }
             Formula::Between {
                 expr,

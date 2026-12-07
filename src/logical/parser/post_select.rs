@@ -21,10 +21,6 @@ pub(super) struct PostSelectClauses<'a> {
     /// True for `Query::Ordered` (set operations / parenthesized queries) where `ORDER BY`
     /// evaluates strictly on the child query's output rows rather than raw table inputs.
     pub(super) post_only_scope: bool,
-    /// For heterogeneous `UNION` queries whose branches have known, differing column names,
-    /// holds the union of all branch output column names (validated in `ORDER BY` expressions
-    /// such as `COALESCE(a, b)`).
-    pub(super) heterogeneous_names: Option<&'a HashSet<String>>,
     /// Hidden aggregate columns kept alive through `HAVING` for `ORDER BY` expressions.
     pub(super) order_agg_hidden: Vec<String>,
     /// Output column names in `SELECT` clause order for aggregate queries, so positional
@@ -59,13 +55,10 @@ pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     }
 }
 
-/// Static output column shape of a query node for outer `ORDER BY` resolution.
+/// Static output column shape of a query node for outer `ORDER BY` and set-op alignment.
 pub(super) enum NodeOutputColumns {
     /// Uniform known column list across all emitted rows.
     Uniform(Vec<order_by::OutputColumn>),
-    /// Heterogeneous `UNION` whose branches have known, differing column names; holds the union
-    /// of column names across all branches.
-    Heterogeneous(HashSet<String>),
     /// Dynamic schema (e.g. `SELECT *`).
     Dynamic,
 }
@@ -131,29 +124,14 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
         | types::Node::Limit(_, child)
         | types::Node::Offset(_, child)
         | types::Node::OrderBy(_, _, child) => output_columns_of_node(child),
-        types::Node::Intersect(left, _, _) | types::Node::Except(left, _, _) => output_columns_of_node(left),
-        types::Node::Union(left, right) => match (output_columns_of_node(left), output_columns_of_node(right)) {
-            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Uniform(rcols)) => {
-                let same_names =
-                    lcols.len() == rcols.len() && lcols.iter().zip(rcols.iter()).all(|(l, r)| l.name == r.name);
-                if same_names {
-                    NodeOutputColumns::Uniform(lcols)
-                } else {
-                    let names: HashSet<String> = lcols.into_iter().chain(rcols).map(|c| c.name).collect();
-                    NodeOutputColumns::Heterogeneous(names)
-                }
-            }
-            (NodeOutputColumns::Heterogeneous(mut lnames), NodeOutputColumns::Uniform(rcols)) => {
-                lnames.extend(rcols.into_iter().map(|c| c.name));
-                NodeOutputColumns::Heterogeneous(lnames)
-            }
-            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Heterogeneous(mut rnames)) => {
-                rnames.extend(lcols.into_iter().map(|c| c.name));
-                NodeOutputColumns::Heterogeneous(rnames)
-            }
-            (NodeOutputColumns::Heterogeneous(mut lnames), NodeOutputColumns::Heterogeneous(rnames)) => {
-                lnames.extend(rnames);
-                NodeOutputColumns::Heterogeneous(lnames)
+        types::Node::Union(left, right)
+        | types::Node::Intersect(left, right, _)
+        | types::Node::Except(left, right, _) => match (output_columns_of_node(left), output_columns_of_node(right)) {
+            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Uniform(_)) => NodeOutputColumns::Uniform(lcols),
+            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Dynamic)
+                if !matches!(node, types::Node::Union(..)) =>
+            {
+                NodeOutputColumns::Uniform(lcols)
             }
             _ => NodeOutputColumns::Dynamic,
         },
@@ -517,11 +495,6 @@ pub(super) fn apply_order_offset_limit(
                         match output_columns {
                             None => {
                                 check_not_correlated(plan_ctx, &key)?;
-                                if clauses.heterogeneous_names.is_some() {
-                                    // Heterogeneous UNION branches have different column names: a bare
-                                    // column cannot be resolved uniformly across branches.
-                                    return Err(ParseError::OrderByNotInOutput(order_by::display(&key)));
-                                }
                                 validate_fixed_schema_column(plan_ctx, &key)?;
                                 key
                             }
@@ -589,17 +562,6 @@ pub(super) fn apply_order_offset_limit(
                                 },
                                 None => {
                                     check_not_correlated(plan_ctx, path)?;
-                                    if let Some(branch_names) = clauses.heterogeneous_names {
-                                        let root = match path.path_segments.first() {
-                                            Some(PathSegment::AttrName(n) | PathSegment::ArrayIndex(n, _)) => {
-                                                Some(n.as_str())
-                                            }
-                                            _ => None,
-                                        };
-                                        if !root.is_some_and(|n| branch_names.contains(n)) {
-                                            return Err(ParseError::OrderByNotInOutput(order_by::display(path)));
-                                        }
-                                    }
                                     Ok(path.clone())
                                 }
                             }
@@ -615,7 +577,6 @@ pub(super) fn apply_order_offset_limit(
                             uses_cte_source: plan_ctx.uses_cte_source,
                             forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
                             enclosing_aliases: plan_ctx.enclosing_aliases,
-                            defer_correlated_checks: plan_ctx.defer_correlated_checks,
                         };
                         let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
                         let prefix = if output_columns.is_none() {
@@ -669,7 +630,6 @@ pub(super) fn apply_order_offset_limit(
                                     uses_cte_source: plan_ctx.uses_cte_source,
                                     forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
                                     enclosing_aliases: plan_ctx.enclosing_aliases,
-                                    defer_correlated_checks: plan_ctx.defer_correlated_checks,
                                 };
                                 let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
                                 push_hidden_expr(
@@ -691,7 +651,6 @@ pub(super) fn apply_order_offset_limit(
                                     uses_cte_source: plan_ctx.uses_cte_source,
                                     forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
                                     enclosing_aliases: plan_ctx.enclosing_aliases,
-                                    defer_correlated_checks: plan_ctx.defer_correlated_checks,
                                 };
                                 let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
                                 if let Some(existing) = order_by::resolve_expression(columns, &logical_expr) {
@@ -719,7 +678,6 @@ pub(super) fn apply_order_offset_limit(
                                 uses_cte_source: plan_ctx.uses_cte_source,
                                 forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
                                 enclosing_aliases: plan_ctx.enclosing_aliases,
-                                defer_correlated_checks: plan_ctx.defer_correlated_checks,
                             };
                             let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
                             // `SELECT * ... ORDER BY <expr>`: NUL-prefixed hidden column name

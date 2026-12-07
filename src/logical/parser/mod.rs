@@ -15,8 +15,8 @@ pub(super) use expr::is_aggregate_name;
 use self::expr::{parse_aggregate, parse_condition, parse_logic, parse_logic_expression, parse_value_expression};
 use self::expr::{parse_logic_ctx, parse_value_expression_ctx};
 use self::from::{
-    build_from_node, check_env, collect_query_aliases, extract_equi_predicates_from_ast, from_clause_has_jsonl,
-    get_alias_for_ref, primary_file_format, stdin_reads,
+    build_from_node, check_env, collect_query_aliases, extract_equi_predicates_from_ast, get_alias_for_ref,
+    primary_file_format, stdin_reads,
 };
 use self::group_by::{
     SelectPlanState, apply_group_by_and_having, bind_select_clause, expand_group_by_ordinals, resolve_group_by_keys,
@@ -32,7 +32,6 @@ use crate::common::types::ParsingContext;
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{self, FromClause, PathExpr, PathSegment};
 use hashbrown::{HashMap, HashSet};
-use std::cell::RefCell;
 use std::sync::Arc;
 
 struct PlanCtx<'a> {
@@ -43,10 +42,6 @@ struct PlanCtx<'a> {
     forbidden_outer_aliases: &'a HashSet<String>,
     /// All `FROM` aliases visible in this query (enclosing union local), passed to nested subqueries.
     enclosing_aliases: &'a HashSet<String>,
-    /// When `Some`, this subquery reads schema-less JSONL so references `outer_alias.field`
-    /// are recorded here and checked against the actual JSONL input at subquery evaluation time
-    /// instead of unconditionally failing at plan time.
-    defer_correlated_checks: Option<&'a RefCell<Vec<(String, String)>>>,
 }
 
 /// Apply `WHERE` before `SELECT` projection (SQL order: `FROM -> WHERE -> SELECT`), rewriting
@@ -94,11 +89,64 @@ pub(crate) fn parse_query_top(
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let node = parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases, None)?;
+    let node = parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases)?;
     // A second read of stdin would see it already consumed and answer from no rows.
     match stdin_reads(&node) {
         reads if reads > 1 => Err(ParseError::StdinReadMoreThanOnce(reads)),
         _ => Ok(node),
+    }
+}
+
+/// Align `right_node`'s output column names positionally to `left_cols` (SQL/DuckDB semantics
+/// for `UNION`, `INTERSECT`, and `EXCEPT`).
+fn align_setop_right_columns(
+    right_node: types::Node,
+    left_cols: &[super::order_by::OutputColumn],
+    right_cols: &[super::order_by::OutputColumn],
+) -> types::Node {
+    fn try_rename_in_place(node: types::Node, target_names: &[&str]) -> Result<types::Node, types::Node> {
+        match node {
+            types::Node::Map(mut named_list, child)
+                if named_list.len() == target_names.len()
+                    && !named_list
+                        .iter()
+                        .any(|n| matches!(n, types::Named::Star | types::Named::StarExcept(_))) =>
+            {
+                for (named, &target) in named_list.iter_mut().zip(target_names.iter()) {
+                    if let types::Named::Expression(_, name_opt) = named {
+                        *name_opt = Some(target.to_string());
+                    }
+                }
+                Ok(types::Node::Map(named_list, child))
+            }
+            types::Node::Limit(n, inner) => match try_rename_in_place(*inner, target_names) {
+                Ok(renamed) => Ok(types::Node::Limit(n, Box::new(renamed))),
+                Err(orig) => Err(types::Node::Limit(n, Box::new(orig))),
+            },
+            types::Node::Offset(n, inner) => match try_rename_in_place(*inner, target_names) {
+                Ok(renamed) => Ok(types::Node::Offset(n, Box::new(renamed))),
+                Err(orig) => Err(types::Node::Offset(n, Box::new(orig))),
+            },
+            other => Err(other),
+        }
+    }
+
+    let target_names: Vec<&str> = left_cols.iter().map(|c| c.name.as_str()).collect();
+    match try_rename_in_place(right_node, &target_names) {
+        Ok(renamed) => renamed,
+        Err(orig) => {
+            let rename_items: Vec<types::Named> = right_cols
+                .iter()
+                .zip(left_cols.iter())
+                .map(|(r, l)| {
+                    types::Named::Expression(
+                        types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(r.name.clone())])),
+                        Some(l.name.clone()),
+                    )
+                })
+                .collect();
+            types::Node::Map(rename_items, Box::new(orig))
+        }
     }
 }
 
@@ -108,7 +156,6 @@ fn parse_query_top_with_ctes(
     registry: Arc<FunctionRegistry>,
     outer_ctes: &HashMap<String, types::Node>,
     outer_aliases: &HashSet<String>,
-    mut deferred_outer_checks: Option<&mut Vec<(String, String)>>,
 ) -> ParseResult<types::Node> {
     match q {
         ast::Query::With { ctes, body } => {
@@ -128,44 +175,31 @@ fn parse_query_top_with_ctes(
                     registry.clone(),
                     &scoped_ctes,
                     &empty_aliases,
-                    None,
                 )?;
                 scoped_ctes.insert(cte.name, cte_node);
             }
-            parse_query_top_with_ctes(
-                *body,
-                data_sources,
-                registry,
-                &scoped_ctes,
-                outer_aliases,
-                deferred_outer_checks,
-            )
+            parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes, outer_aliases)
         }
-        ast::Query::Select(stmt) => parse_query_with_ctes(
-            *stmt,
-            data_sources,
-            registry,
-            outer_ctes,
-            outer_aliases,
-            deferred_outer_checks,
-        ),
+        ast::Query::Select(stmt) => parse_query_with_ctes(*stmt, data_sources, registry, outer_ctes, outer_aliases),
         ast::Query::SetOp { op, all, left, right } => {
-            let left_node = parse_query_top_with_ctes(
-                *left,
-                data_sources.clone(),
-                registry.clone(),
-                outer_ctes,
-                outer_aliases,
-                deferred_outer_checks.as_deref_mut(),
-            )?;
-            let right_node = parse_query_top_with_ctes(
-                *right,
-                data_sources,
-                registry,
-                outer_ctes,
-                outer_aliases,
-                deferred_outer_checks,
-            )?;
+            let left_node =
+                parse_query_top_with_ctes(*left, data_sources.clone(), registry.clone(), outer_ctes, outer_aliases)?;
+            let mut right_node = parse_query_top_with_ctes(*right, data_sources, registry, outer_ctes, outer_aliases)?;
+            if let (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Uniform(rcols)) =
+                (output_columns_of_node(&left_node), output_columns_of_node(&right_node))
+            {
+                if lcols.len() != rcols.len() {
+                    return Err(ParseError::InvalidArguments(format!(
+                        "set operation branches must have the same number of columns (left has {}, right has {})",
+                        lcols.len(),
+                        rcols.len()
+                    )));
+                }
+                let same_names = lcols.iter().zip(rcols.iter()).all(|(l, r)| l.name == r.name);
+                if !same_names {
+                    right_node = align_setop_right_columns(right_node, &lcols, &rcols);
+                }
+            }
             match op {
                 ast::SetOperator::Union => {
                     let union_node = types::Node::Union(Box::new(left_node), Box::new(right_node));
@@ -193,22 +227,15 @@ fn parse_query_top_with_ctes(
                 registry.clone(),
                 outer_ctes,
                 outer_aliases,
-                deferred_outer_checks,
             )?;
-            let (output_columns, heterogeneous_names) = match output_columns_of_node(&root) {
-                NodeOutputColumns::Uniform(cols) => (Some(cols), None),
-                NodeOutputColumns::Heterogeneous(names) => (None, Some(names)),
-                NodeOutputColumns::Dynamic => (None, None),
+            let output_columns = match output_columns_of_node(&root) {
+                NodeOutputColumns::Uniform(cols) => Some(cols),
+                NodeOutputColumns::Dynamic => None,
             };
             let mut query_aliases = std::collections::HashSet::new();
             if let Some(cols) = &output_columns {
                 for col in cols {
                     query_aliases.insert(col.name.clone());
-                }
-            }
-            if let Some(names) = &heterogeneous_names {
-                for name in names {
-                    query_aliases.insert(name.clone());
                 }
             }
             let forbidden_outer_aliases: HashSet<String> = outer_aliases
@@ -228,7 +255,6 @@ fn parse_query_top_with_ctes(
                 uses_cte_source: true,
                 forbidden_outer_aliases: &forbidden_outer_aliases,
                 enclosing_aliases: outer_aliases,
-                defer_correlated_checks: None,
             };
             root = apply_order_offset_limit(
                 &plan_ctx,
@@ -241,7 +267,6 @@ fn parse_query_top_with_ctes(
                     distinct: false,
                     aggregate: false,
                     post_only_scope: true,
-                    heterogeneous_names: heterogeneous_names.as_ref(),
                     order_agg_hidden: Vec::new(),
                     positional_names: None,
                     table_aliases: &empty_local,
@@ -261,7 +286,7 @@ pub(crate) fn parse_query(
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    parse_query_with_ctes(query, data_sources, registry, &empty_ctes, &empty_aliases, None)
+    parse_query_with_ctes(query, data_sources, registry, &empty_ctes, &empty_aliases)
 }
 
 fn parse_query_with_ctes(
@@ -270,7 +295,6 @@ fn parse_query_with_ctes(
     registry: Arc<FunctionRegistry>,
     ctes: &HashMap<String, types::Node>,
     outer_aliases: &HashSet<String>,
-    deferred_outer_checks: Option<&mut Vec<(String, String)>>,
 ) -> ParseResult<types::Node> {
     expand_group_by_ordinals(&mut query)?;
     let compound_select = super::having::rewrite_compound_select(&mut query)?;
@@ -286,8 +310,6 @@ fn parse_query_with_ctes(
         )
     });
     let file_format = primary_file_format(&query.from_clause, &data_sources, ctes)?;
-    let can_defer_correlated =
-        deferred_outer_checks.is_some() && from_clause_has_jsonl(&query.from_clause, &data_sources, ctes);
     let query_aliases = collect_query_aliases(&query, having_rewrite.referenced);
 
     let local_aliases: HashSet<String> = query
@@ -303,7 +325,6 @@ fn parse_query_with_ctes(
         .cloned()
         .collect();
     let enclosing_aliases: HashSet<String> = outer_aliases.union(&local_aliases).cloned().collect();
-    let local_deferred = RefCell::new(Vec::<(String, String)>::new());
 
     let parsing_context = common::ParsingContext {
         data_sources,
@@ -316,7 +337,6 @@ fn parse_query_with_ctes(
         uses_cte_source,
         forbidden_outer_aliases: &forbidden_outer_aliases,
         enclosing_aliases: &enclosing_aliases,
-        defer_correlated_checks: can_defer_correlated.then_some(&local_deferred),
     };
 
     let mut root = build_from_node(&plan_ctx, &query.from_clause, false)?;
@@ -435,7 +455,6 @@ fn parse_query_with_ctes(
             uses_cte_source: plan_ctx.uses_cte_source,
             forbidden_outer_aliases: plan_ctx.forbidden_outer_aliases,
             enclosing_aliases: plan_ctx.enclosing_aliases,
-            defer_correlated_checks: plan_ctx.defer_correlated_checks,
         };
         let mut post_map_items = Vec::with_capacity(compound.items.len() + order_agg_hidden.len());
         for item in &compound.items {
@@ -462,21 +481,12 @@ fn parse_query_with_ctes(
             distinct: query.distinct,
             aggregate,
             post_only_scope: false,
-            heterogeneous_names: None,
             order_agg_hidden,
             positional_names,
             table_aliases: &local_aliases,
             referenced_input_columns: &referenced_input_columns,
         },
     )?;
-
-    if let Some(out) = deferred_outer_checks {
-        for (alias, display_path) in local_deferred.into_inner() {
-            if !out.iter().any(|(existing, _)| existing == &alias) {
-                out.push((alias, display_path));
-            }
-        }
-    }
 
     Ok(super::optimizer::optimize_plan(root))
 }

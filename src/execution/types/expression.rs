@@ -47,7 +47,7 @@ pub enum Expression {
     Function(String, Vec<Named>),
     Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
     Cast(Box<Expression>, CastType),
-    Subquery(Box<Node>, Vec<(String, String)>),
+    Subquery(Box<Node>),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
 }
@@ -167,7 +167,7 @@ impl Expression {
             // `Node::materialize_subqueries` replaces every scalar subquery with its value before
             // a stream is built, so none reaches row evaluation. Evaluating it here with this
             // row's variables would let the row's fields shadow the subquery's own columns.
-            Expression::Subquery(_, _) => Err(ExpressionError::InvalidArguments),
+            Expression::Subquery(_) => Err(ExpressionError::InvalidArguments),
             Expression::Coalesce(exprs) => {
                 if exprs.is_empty() {
                     return Ok(Value::Null);
@@ -338,9 +338,9 @@ pub enum Formula {
     NotILike(Box<Expression>, Box<Expression>),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
-    InSubquery(Box<Expression>, Box<Node>, Vec<(String, String)>),
-    NotInSubquery(Box<Expression>, Box<Node>, Vec<(String, String)>),
-    Exists(Box<Node>, Vec<(String, String)>),
+    InSubquery(Box<Expression>, Box<Node>),
+    NotInSubquery(Box<Expression>, Box<Node>),
+    Exists(Box<Node>),
     InSet {
         expr: Box<Expression>,
         set: Arc<crate::execution::semi_join::SemiJoinSet>,
@@ -659,46 +659,33 @@ impl Formula {
                     })
                 }
             }
-            Formula::InSubquery(expr, subquery, suspected) | Formula::NotInSubquery(expr, subquery, suspected) => {
+            Formula::InSubquery(expr, subquery) | Formula::NotInSubquery(expr, subquery) => {
                 let negated = matches!(self, Formula::NotInSubquery(..));
                 let empty_vars = Variables::new();
                 let mem = crate::execution::memory::MemoryTracker::default();
-                let set = crate::execution::semi_join::SemiJoinSet::build(
-                    subquery,
-                    &empty_vars,
-                    registry,
-                    1,
-                    &mem,
-                    suspected,
-                )
-                .map_err(|err| match err {
-                    CreateStreamError::Stream(inner) => match *inner {
-                        StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
+                let set = crate::execution::semi_join::SemiJoinSet::build(subquery, &empty_vars, registry, 1, &mem)
+                    .map_err(|err| match err {
+                        CreateStreamError::Stream(inner) => match *inner {
+                            StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
+                            _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
+                        },
                         _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                    },
-                    _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                })?;
+                    })?;
                 let val = expr.expression_value_in_env(env, registry)?;
                 Ok(set.probe_value(&val, negated))
             }
-            Formula::Exists(subquery, suspected) => {
+            Formula::Exists(subquery) => {
                 let empty_vars = Variables::new();
                 let mem = crate::execution::memory::MemoryTracker::default();
-                let exists = crate::execution::semi_join::SemiJoinSet::eval_exists(
-                    subquery,
-                    &empty_vars,
-                    registry,
-                    1,
-                    &mem,
-                    suspected,
-                )
-                .map_err(|err| match err {
-                    CreateStreamError::Stream(inner) => match *inner {
-                        StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
-                        _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                    },
-                    _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                })?;
+                let exists =
+                    crate::execution::semi_join::SemiJoinSet::eval_exists(subquery, &empty_vars, registry, 1, &mem)
+                        .map_err(|err| match err {
+                            CreateStreamError::Stream(inner) => match *inner {
+                                StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
+                                _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
+                            },
+                            _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
+                        })?;
                 Ok(Some(exists))
             }
         }
@@ -823,7 +810,7 @@ impl Formula {
             Formula::Between { expr, lower, upper, .. } => {
                 expr.has_subquery_formula() || lower.has_subquery_formula() || upper.has_subquery_formula()
             }
-            Formula::InSubquery(_, _, _) | Formula::NotInSubquery(_, _, _) | Formula::Exists(_, _) => true,
+            Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => true,
         }
     }
 
@@ -911,31 +898,29 @@ impl Formula {
                 upper: Box::new(upper.materialize_subqueries(variables, registry, threads, memory)?),
                 negated: *negated,
             }),
-            Formula::InSubquery(expr, subquery, suspected) => {
+            Formula::InSubquery(expr, subquery) => {
                 let expr = expr.materialize_subqueries(variables, registry, threads, memory)?;
-                let set = crate::execution::semi_join::SemiJoinSet::build(
-                    subquery, variables, registry, threads, memory, suspected,
-                )?;
+                let set =
+                    crate::execution::semi_join::SemiJoinSet::build(subquery, variables, registry, threads, memory)?;
                 Ok(Formula::InSet {
                     expr: Box::new(expr),
                     set,
                     negated: false,
                 })
             }
-            Formula::NotInSubquery(expr, subquery, suspected) => {
+            Formula::NotInSubquery(expr, subquery) => {
                 let expr = expr.materialize_subqueries(variables, registry, threads, memory)?;
-                let set = crate::execution::semi_join::SemiJoinSet::build(
-                    subquery, variables, registry, threads, memory, suspected,
-                )?;
+                let set =
+                    crate::execution::semi_join::SemiJoinSet::build(subquery, variables, registry, threads, memory)?;
                 Ok(Formula::InSet {
                     expr: Box::new(expr),
                     set,
                     negated: true,
                 })
             }
-            Formula::Exists(subquery, suspected) => {
+            Formula::Exists(subquery) => {
                 let exists = crate::execution::semi_join::SemiJoinSet::eval_exists(
-                    subquery, variables, registry, threads, memory, suspected,
+                    subquery, variables, registry, threads, memory,
                 )?;
                 Ok(Formula::Constant(exists))
             }
@@ -946,7 +931,7 @@ impl Formula {
 impl Expression {
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
-            Expression::Subquery(_, _) => true,
+            Expression::Subquery(_) => true,
             Expression::Constant(_) | Expression::Variable(_) => false,
             Expression::Logic(f) => f.has_subquery_formula(),
             Expression::Function(_, args) => args.iter().any(Named::has_subquery_formula),
@@ -972,10 +957,8 @@ impl Expression {
         match self {
             Expression::Constant(v) => Ok(Expression::Constant(v.clone())),
             Expression::Variable(p) => Ok(Expression::Variable(p.clone())),
-            Expression::Subquery(node, suspected) => Ok(Expression::Constant(
-                crate::execution::semi_join::SemiJoinSet::eval_scalar(
-                    node, variables, registry, threads, memory, suspected,
-                )?,
+            Expression::Subquery(node) => Ok(Expression::Constant(
+                crate::execution::semi_join::SemiJoinSet::eval_scalar(node, variables, registry, threads, memory)?,
             )),
             Expression::Logic(f) => Ok(Expression::Logic(Box::new(
                 f.materialize_subqueries(variables, registry, threads, memory)?,

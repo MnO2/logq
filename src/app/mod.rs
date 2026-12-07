@@ -450,7 +450,10 @@ fn render_planning_error(
         ParseError::CorrelatedSubquery(_) => (
             subquery_offset(query),
             "correlated subquery",
-            Some("logq supports only non-correlated subqueries; rewrite as a JOIN or CTE".to_string()),
+            Some(
+                "logq supports only non-correlated subqueries; rewrite as a JOIN or CTE, or qualify an inner nested field with the inner table's alias (e.g. FROM r AS r ... r.n.x)"
+                    .to_string(),
+            ),
         ),
     };
 
@@ -607,11 +610,6 @@ fn render_runtime_error(query: &str, error: execution::types::StreamError) -> Ap
             subquery_offset(query),
             "scalar subquery",
             Some("a scalar subquery must return at most one row and exactly one column"),
-        ),
-        Some(ExpressionError::CorrelatedSubquery(_)) => (
-            subquery_offset(query),
-            "correlated subquery",
-            Some("logq supports only non-correlated subqueries; rewrite as a JOIN or CTE"),
         ),
         _ => (
             0,
