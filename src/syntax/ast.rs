@@ -245,6 +245,213 @@ pub(crate) enum Expression {
     Subquery(Box<SelectStatement>), // A parenthesized SELECT statement used as a scalar expression
 }
 
+impl Expression {
+    /// Invoke `f` on every direct child [`Expression`] in evaluation order (not descending into
+    /// inner subqueries, which own their own scopes).
+    pub(crate) fn for_each_child<'a>(&'a self, mut f: impl FnMut(&'a Expression)) {
+        match self {
+            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}
+            Expression::BinaryOperator(_, l, r)
+            | Expression::Like(l, r)
+            | Expression::NotLike(l, r)
+            | Expression::ILike(l, r)
+            | Expression::NotILike(l, r) => {
+                f(l);
+                f(r);
+            }
+            Expression::UnaryOperator(_, inner)
+            | Expression::IsNull(inner)
+            | Expression::IsNotNull(inner)
+            | Expression::IsMissing(inner)
+            | Expression::IsNotMissing(inner)
+            | Expression::Cast(inner, _)
+            | Expression::InSubquery(inner, _)
+            | Expression::NotInSubquery(inner, _) => f(inner),
+            Expression::In(inner, list) | Expression::NotIn(inner, list) => {
+                f(inner);
+                for item in list {
+                    f(item);
+                }
+            }
+            Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+                f(v);
+                f(lo);
+                f(hi);
+            }
+            Expression::FuncCall(_, args, within) => {
+                for arg in args {
+                    if let SelectExpression::Expression(inner, _) = arg {
+                        f(inner);
+                    }
+                }
+                if let Some(within) = within {
+                    f(&within.ordering_term.expr);
+                }
+            }
+            Expression::DistinctFuncCall(_, args) => {
+                for arg in args {
+                    if let SelectExpression::Expression(inner, _) = arg {
+                        f(inner);
+                    }
+                }
+            }
+            Expression::CaseWhenExpression(cwe) => {
+                for (cond, then_expr) in &cwe.branches {
+                    f(cond);
+                    f(then_expr);
+                }
+                if let Some(else_expr) = &cwe.else_expr {
+                    f(else_expr);
+                }
+            }
+        }
+    }
+
+    /// Fallibly visit every direct child [`Expression`] mutably (not descending into subqueries).
+    pub(crate) fn try_for_each_child_mut<E>(
+        &mut self,
+        mut f: impl FnMut(&mut Expression) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}
+            Expression::BinaryOperator(_, l, r)
+            | Expression::Like(l, r)
+            | Expression::NotLike(l, r)
+            | Expression::ILike(l, r)
+            | Expression::NotILike(l, r) => {
+                f(l)?;
+                f(r)?;
+            }
+            Expression::UnaryOperator(_, inner)
+            | Expression::IsNull(inner)
+            | Expression::IsNotNull(inner)
+            | Expression::IsMissing(inner)
+            | Expression::IsNotMissing(inner)
+            | Expression::Cast(inner, _)
+            | Expression::InSubquery(inner, _)
+            | Expression::NotInSubquery(inner, _) => f(inner)?,
+            Expression::In(inner, list) | Expression::NotIn(inner, list) => {
+                f(inner)?;
+                for item in list {
+                    f(item)?;
+                }
+            }
+            Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+                f(v)?;
+                f(lo)?;
+                f(hi)?;
+            }
+            Expression::FuncCall(_, args, within) => {
+                for arg in args {
+                    if let SelectExpression::Expression(inner, _) = arg {
+                        f(inner)?;
+                    }
+                }
+                if let Some(within) = within {
+                    f(&mut within.ordering_term.expr)?;
+                }
+            }
+            Expression::DistinctFuncCall(_, args) => {
+                for arg in args {
+                    if let SelectExpression::Expression(inner, _) = arg {
+                        f(inner)?;
+                    }
+                }
+            }
+            Expression::CaseWhenExpression(cwe) => {
+                for (cond, then_expr) in &mut cwe.branches {
+                    f(cond)?;
+                    f(then_expr)?;
+                }
+                if let Some(else_expr) = &mut cwe.else_expr {
+                    f(else_expr)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fallibly transform every direct child [`Expression`] (not descending into subqueries).
+    pub(crate) fn try_map_children<E>(
+        self,
+        mut f: impl FnMut(Expression) -> Result<Expression, E>,
+    ) -> Result<Expression, E> {
+        let map_se = |se: SelectExpression, f: &mut dyn FnMut(Expression) -> Result<Expression, E>| match se {
+            SelectExpression::Star => Ok(SelectExpression::Star),
+            SelectExpression::Expression(inner, alias) => Ok(SelectExpression::Expression(Box::new(f(*inner)?), alias)),
+        };
+        Ok(match self {
+            leaf @ (Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_)) => {
+                leaf
+            }
+            Expression::BinaryOperator(op, l, r) => Expression::BinaryOperator(op, Box::new(f(*l)?), Box::new(f(*r)?)),
+            Expression::UnaryOperator(op, inner) => Expression::UnaryOperator(op, Box::new(f(*inner)?)),
+            Expression::Like(l, r) => Expression::Like(Box::new(f(*l)?), Box::new(f(*r)?)),
+            Expression::NotLike(l, r) => Expression::NotLike(Box::new(f(*l)?), Box::new(f(*r)?)),
+            Expression::ILike(l, r) => Expression::ILike(Box::new(f(*l)?), Box::new(f(*r)?)),
+            Expression::NotILike(l, r) => Expression::NotILike(Box::new(f(*l)?), Box::new(f(*r)?)),
+            Expression::IsNull(inner) => Expression::IsNull(Box::new(f(*inner)?)),
+            Expression::IsNotNull(inner) => Expression::IsNotNull(Box::new(f(*inner)?)),
+            Expression::IsMissing(inner) => Expression::IsMissing(Box::new(f(*inner)?)),
+            Expression::IsNotMissing(inner) => Expression::IsNotMissing(Box::new(f(*inner)?)),
+            Expression::Cast(inner, ty) => Expression::Cast(Box::new(f(*inner)?), ty),
+            Expression::InSubquery(inner, q) => Expression::InSubquery(Box::new(f(*inner)?), q),
+            Expression::NotInSubquery(inner, q) => Expression::NotInSubquery(Box::new(f(*inner)?), q),
+            Expression::In(inner, list) => Expression::In(
+                Box::new(f(*inner)?),
+                list.into_iter().map(&mut f).collect::<Result<Vec<_>, _>>()?,
+            ),
+            Expression::NotIn(inner, list) => Expression::NotIn(
+                Box::new(f(*inner)?),
+                list.into_iter().map(&mut f).collect::<Result<Vec<_>, _>>()?,
+            ),
+            Expression::Between(v, lo, hi) => {
+                Expression::Between(Box::new(f(*v)?), Box::new(f(*lo)?), Box::new(f(*hi)?))
+            }
+            Expression::NotBetween(v, lo, hi) => {
+                Expression::NotBetween(Box::new(f(*v)?), Box::new(f(*lo)?), Box::new(f(*hi)?))
+            }
+            Expression::FuncCall(name, args, within) => {
+                let mut mapped_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    mapped_args.push(map_se(arg, &mut f)?);
+                }
+                let mapped_within = match within {
+                    Some(w) => Some(WithinGroupClause::new(OrderByExpression::new(vec![OrderingTerm {
+                        expr: f(w.ordering_term.expr)?,
+                        ordering: w.ordering_term.ordering,
+                    }]))),
+                    None => None,
+                };
+                Expression::FuncCall(name, mapped_args, mapped_within)
+            }
+            Expression::DistinctFuncCall(name, args) => {
+                let mut mapped_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    mapped_args.push(map_se(arg, &mut f)?);
+                }
+                Expression::DistinctFuncCall(name, mapped_args)
+            }
+            Expression::CaseWhenExpression(cwe) => {
+                let mut branches = Vec::with_capacity(cwe.branches.len());
+                for (cond, then_expr) in cwe.branches {
+                    branches.push((f(cond)?, f(then_expr)?));
+                }
+                let else_expr = cwe.else_expr.map(|e| f(*e).map(Box::new)).transpose()?;
+                Expression::CaseWhenExpression(CaseWhenExpression { branches, else_expr })
+            }
+        })
+    }
+
+    /// Infallibly transform every direct child [`Expression`] (not descending into subqueries).
+    pub(crate) fn map_children(self, mut f: impl FnMut(Expression) -> Expression) -> Expression {
+        match self.try_map_children::<std::convert::Infallible>(|e| Ok(f(e))) {
+            Ok(mapped) => mapped,
+            Err(never) => match never {},
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum CastType {
     Int,

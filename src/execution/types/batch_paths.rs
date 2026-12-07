@@ -326,7 +326,7 @@ impl Node {
     }
 
     /// Whether grouping `source` by `keys` is the time-bucket grouping of a fixed-format
-    /// timestamp, which `BatchStreamingGroupByOperator` computes over the source's lenient scan.
+    /// timestamp, which `BatchStreamingGroupByOperator` computes directly over the fixed-format scan.
     pub(crate) fn is_time_bucket_groupby(keys: &[PathExpr], source: &Node, variables: &Variables) -> bool {
         Self::detect_time_bucket_groupby(keys, source, variables).is_some()
     }

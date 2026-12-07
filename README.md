@@ -163,6 +163,7 @@ order by err_count desc
 select * from it where backend_processing_time > 1.0
 select * from it where status <> 200 and status != 204
 select * from it where user_agent like '%Chrome%'
+select * from it where user_agent ilike '%chrome%'
 select * from it where backend_processing_time between 0.1 and 0.5
 select * from it where elb_status_code in ('500', '502', '503')
 select * from it where user_id in (select id from vip_users)
@@ -175,7 +176,7 @@ select case when elb_status_code = '200' then 'ok'
 from it
 ```
 
-Operator precedence (loosest to tightest, all left-associative): `OR`; `AND`; `NOT`; `=`, `!=`, `<>`; `<`, `<=`, `>`, `>=`; `IS`, `LIKE`, `IN`, `BETWEEN`; `+`, `-`, `||`; `*`, `/`, `%`.
+Operator precedence (loosest to tightest, all left-associative except prefix unary `-`/`+`): `OR`; `AND`; `NOT`; `=`, `!=`, `<>`; `<`, `<=`, `>`, `>=`; `IS`, `[NOT] LIKE`, `[NOT] ILIKE`, `[NOT] IN`, `[NOT] BETWEEN`; `+`, `-`, `||`; `*`, `/`, `%`; unary `-`, `+`.
 
 ### Aggregation, Grouping, and HAVING
 
@@ -185,10 +186,11 @@ select count(*), count(distinct user_id), sum(sent_bytes), avg(latency),
        min(latency), max(latency)
 from it
 
--- GROUP BY columns, arbitrary expressions, time buckets, or SELECT aliases
-select time_bucket('5m', timestamp) as bucket, service, count(*) as n
+-- GROUP BY columns, arbitrary expressions, time buckets, SELECT aliases, or 1-based ordinals
+select time_bucket('5m', timestamp) as bucket, service,
+       count(*) as n, round(sum(sent_bytes) * 1.0 / count(*), 2) as avg_bytes
 from it
-group by bucket, service
+group by 1, service
 having count(*) > 10 and sum(sent_bytes) > 100000
 
 -- GROUP BY without aggregates (distinct keys)
@@ -205,8 +207,9 @@ from it
 ### ORDER BY, LIMIT, and OFFSET
 
 ```sql
--- ASC is the default sort direction; arbitrary expressions and aggregates are supported
-select service, latency from it order by service, latency desc limit 20 offset 40
+-- ASC is the default sort direction; NULLS FIRST / NULLS LAST, 1-based ordinals,
+-- arbitrary expressions, and aggregates are supported
+select service, latency from it order by service, latency desc nulls last limit 20 offset 40
 select service, sum(bytes) as total from it group by service order by count(*) desc limit 10
 ```
 
@@ -282,13 +285,13 @@ logq query 'select request_id, count(*) from it group by request_id' \
 
 When `--max-memory` is at least `128 KiB`, worker parallelism scales to fit the budget (with backpressure on streaming queues) and all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
 
-- **`ORDER BY` (full sort and `ORDER BY ... LIMIT`)** — external k-way merge sort (`sort_spill.rs`)
-- **`GROUP BY`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration
+- **`ORDER BY` (full sort and `ORDER BY ... LIMIT`)** — external k-way merge sort (`sort_spill.rs`, including mid-stream `ColumnTopN` spill)
+- **`GROUP BY` and ungrouped `DISTINCT`/`PERCENTILE_DISC`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration (`ungrouped_spill.rs` for ungrouped `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC`)
 - **`DISTINCT`** — hash-partitioned spill restoring exact first-occurrence order
-- **`HashJoin` (`INNER`/`LEFT`, with or without `LIMIT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
+- **`HashJoin` (`INNER`/`LEFT`/`RIGHT`, with or without `LIMIT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
 - **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order and multiset counts
 
-Budgets below `128 KiB` or unspillable operators (`percentile_disc`, `approx_count_distinct`, `approx_percentile`, `GROUP AS`, `RIGHT JOIN`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
+Budgets below `128 KiB` or unspillable operators (grouped `percentile_disc`, `approx_count_distinct`, `approx_percentile`, `GROUP AS`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
 
 ## Other Commands
 
@@ -314,12 +317,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **331 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting & top-N, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **345 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison, `%` modulo, and key encoding, `LIKE`, parallel & spilled aggregation (`GROUP BY`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` / `RIGHT JOIN` shadowing & 3-table chained joins, set operations (`UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
-The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table, `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join, CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
+The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table, `HAVING`, `SELECT *` (mixed clean/dirty JSONL, byte-exact against the row oracle), 2- and 3-table chained join (including bare-column `RIGHT JOIN`), CTE, subquery, and set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (331 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (345 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

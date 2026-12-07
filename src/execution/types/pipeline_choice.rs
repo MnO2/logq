@@ -1,5 +1,5 @@
-//! Which pipeline runs a plan: batch support and its fallback reasons, the `SELECT *`
-//! late-materialization plan, and the reader of fixed-format sources below each node.
+//! Which pipeline runs a plan: batch support and its fallback reasons, and the `SELECT *`
+//! late-materialization plan.
 
 use super::*;
 use crate::common::types::{DataSource, Variables};
@@ -217,7 +217,7 @@ impl Node {
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
         variables: &Variables,
     ) -> Result<(), BatchFallback> {
-        self.batch_support_with(projected_json, scoped, variables, true, None)
+        self.batch_support_with_memory(projected_json, scoped, variables, None)
     }
 
     pub(super) fn batch_support_with_memory(
@@ -225,21 +225,6 @@ impl Node {
         projected_json: bool,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
         variables: &Variables,
-        max_memory: Option<usize>,
-    ) -> Result<(), BatchFallback> {
-        self.batch_support_with(projected_json, scoped, variables, true, max_memory)
-    }
-
-    /// `batch_support`, or with `fixed_projections` off the rule it had while computed
-    /// projections over fixed-format sources, and every plan over a regex-format source, still
-    /// ran on the row pipeline; that rule decides which reader a fixed-format source keeps
-    /// ([`Node::fixed_scan_below`]).
-    fn batch_support_with(
-        &self,
-        projected_json: bool,
-        scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
-        variables: &Variables,
-        fixed_projections: bool,
         max_memory: Option<usize>,
     ) -> Result<(), BatchFallback> {
         match self {
@@ -277,13 +262,6 @@ impl Node {
                 if crate::execution::datasource::is_regex_format(format) {
                     // A regex format's scan reads the captures the query names, or all of them
                     // when it reads whole records; an aliased table needs its own projection.
-                    // Under the earlier rule these sources were read by the row reader.
-                    if !fixed_projections {
-                        return Err(BatchFallback {
-                            node: "DataSource",
-                            reason: format!("dynamic format `{format}`"),
-                        });
-                    }
                     if !bindings.is_empty() && !has_json_proj {
                         return Err(BatchFallback {
                             node: "DataSource",
@@ -305,7 +283,7 @@ impl Node {
                 Ok(())
             }
             Node::Filter(source, _) | Node::Distinct(source) | Node::Offset(_, source) => {
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
+                source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::Limit(_, source) => {
                 let join_may_spill = source.has_hash_join()
@@ -317,7 +295,7 @@ impl Node {
                         reason: "prefix LIMIT keeps expression evaluation and JSON parsing demand-driven".into(),
                     });
                 }
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
+                source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::OrderBy(keys, _, source) => {
                 if keys.iter().any(|path| {
@@ -328,7 +306,7 @@ impl Node {
                         reason: "nested sort keys require row path evaluation".into(),
                     });
                 }
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
+                source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::Map(named_list, source) => {
                 let is_simple = crate::execution::pipeline::planner::is_simple_projection(named_list, scoped);
@@ -336,12 +314,6 @@ impl Node {
                     return Err(BatchFallback {
                         node: "Map",
                         reason: "unsupported projection expression (subquery or wildcard scope)".to_string(),
-                    });
-                }
-                if !fixed_projections && !is_simple && !source.reads_only_jsonl() {
-                    return Err(BatchFallback {
-                        node: "Map",
-                        reason: "computed projections over fixed formats ran on rows".into(),
                     });
                 }
                 if named_list
@@ -354,19 +326,15 @@ impl Node {
                         reason: "bare SELECT * avoids a column-to-row round trip".to_string(),
                     });
                 }
-                source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
+                source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::GroupBy(keys, _, source) => {
                 if let Some(params) = Self::detect_time_bucket_groupby(keys, source, variables) {
-                    params.map_source.batch_support_with(
-                        projected_json,
-                        scoped,
-                        variables,
-                        fixed_projections,
-                        max_memory,
-                    )
+                    params
+                        .map_source
+                        .batch_support_with_memory(projected_json, scoped, variables, max_memory)
                 } else {
-                    source.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
+                    source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
                 }
             }
             Node::CrossJoin(..) => Err(BatchFallback {
@@ -399,30 +367,18 @@ impl Node {
                         reason: "unsupported join residual predicate".to_string(),
                     });
                 }
-                left.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)?;
-                right.batch_support_with(projected_json, scoped, variables, fixed_projections, max_memory)
+                left.batch_support_with_memory(projected_json, scoped, variables, max_memory)?;
+                right.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
                 // Each branch of a set operation is an independent query with its own
                 // required JSON / scoped projections.
                 let left_proj = left.required_json_projection(variables);
                 let left_scoped = crate::execution::field_analysis::extract_scoped_projections(left);
-                left.batch_support_with(
-                    left_proj.is_some(),
-                    left_scoped.as_ref(),
-                    variables,
-                    fixed_projections,
-                    max_memory,
-                )?;
+                left.batch_support_with_memory(left_proj.is_some(), left_scoped.as_ref(), variables, max_memory)?;
                 let right_proj = right.required_json_projection(variables);
                 let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
-                right.batch_support_with(
-                    right_proj.is_some(),
-                    right_scoped.as_ref(),
-                    variables,
-                    fixed_projections,
-                    max_memory,
-                )
+                right.batch_support_with_memory(right_proj.is_some(), right_scoped.as_ref(), variables, max_memory)
             }
             Node::Alias(alias, _, child) => {
                 if !scoped.is_some_and(|sp| sp.by_alias.contains_key(alias)) {
@@ -433,13 +389,7 @@ impl Node {
                 }
                 let child_proj = child.required_json_projection(variables);
                 let child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
-                child.batch_support_with(
-                    child_proj.is_some(),
-                    child_scoped.as_ref(),
-                    variables,
-                    fixed_projections,
-                    max_memory,
-                )
+                child.batch_support_with_memory(child_proj.is_some(), child_scoped.as_ref(), variables, max_memory)
             }
         }
     }
@@ -460,28 +410,6 @@ impl Node {
             | Node::Alias(_, _, source) => source.find_datasource_format(),
             Node::GroupBy(_, _, source) => source.find_datasource_format(),
             _ => None,
-        }
-    }
-
-    /// Whether every source below this node is JSONL, whose batch scan has the row reader's
-    /// values and errors.
-    fn reads_only_jsonl(&self) -> bool {
-        match self {
-            Node::HashJoin { left, right, .. }
-            | Node::Union(left, right)
-            | Node::Intersect(left, right, _)
-            | Node::Except(left, right, _) => left.reads_only_jsonl() && right.reads_only_jsonl(),
-            Node::Filter(source, _)
-            | Node::Map(_, source)
-            | Node::Limit(_, source)
-            | Node::Offset(_, source)
-            | Node::Distinct(source)
-            | Node::OrderBy(_, _, source)
-            | Node::GroupBy(_, _, source)
-            | Node::Alias(_, _, source) => source.reads_only_jsonl(),
-            _ => self
-                .find_datasource_format()
-                .is_some_and(|format| format == "jsonl" || crate::execution::datasource::is_delimited_format(&format)),
         }
     }
 

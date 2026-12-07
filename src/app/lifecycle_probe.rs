@@ -19,7 +19,7 @@ impl Prepared {
         let syntax = parse_query_input(query)?;
         let registry = Arc::new(crate::functions::register_all()?);
         let logical = plan_query(query, syntax, sources, registry.clone())?;
-        let (node, variables) = logical.physical(&mut crate::logical::types::PhysicalPlanCreator::new())?;
+        let (node, variables) = logical.physical();
         Ok(Self {
             query: query.to_owned(),
             node,

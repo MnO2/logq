@@ -1289,6 +1289,123 @@ pub(crate) fn partition_hash(key_bytes: &[u8], seed: u64) -> u64 {
     h ^ (h >> 33)
 }
 
+const SPILL_SCHEMA_DRAIN_ROWS: usize = 4096;
+
+/// Shared merged-run drain for spilled row streams tagged with `(seq, schema_id, values)`.
+///
+/// Groups consecutive rows that share the same `schema_id` and column count into dense
+/// `TypedColumn::Mixed` batches bounded by `max_batch_bytes`, and surfaces any deferred
+/// child `pending_error` only after all valid prefix rows have drained.
+pub(crate) struct SpilledSchemaRowDrain {
+    merge: Option<crate::execution::sort_spill::RunMerge<(u64, u32, Vec<Value>)>>,
+    schemas: Vec<Vec<String>>,
+    peeked: Option<(u64, u32, Vec<Value>)>,
+    max_batch_bytes: usize,
+    pending_error: Option<StreamError>,
+    done: bool,
+}
+
+impl SpilledSchemaRowDrain {
+    pub(crate) fn empty() -> Self {
+        Self {
+            merge: None,
+            schemas: Vec::new(),
+            peeked: None,
+            max_batch_bytes: 0,
+            pending_error: None,
+            done: true,
+        }
+    }
+
+    pub(crate) fn new(
+        merge: Option<crate::execution::sort_spill::RunMerge<(u64, u32, Vec<Value>)>>,
+        schemas: Vec<Vec<String>>,
+        max_batch_bytes: usize,
+        pending_error: Option<StreamError>,
+    ) -> Self {
+        let done = merge.is_none() && pending_error.is_none();
+        Self {
+            merge,
+            schemas,
+            peeked: None,
+            max_batch_bytes,
+            pending_error,
+            done,
+        }
+    }
+
+    pub(crate) fn next_batch(&mut self, default_names: &[String]) -> StreamResult<Option<ColumnBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let Some(merge) = self.merge.as_mut() else {
+            self.done = true;
+            if let Some(err) = self.pending_error.take() {
+                return Err(err);
+            }
+            return Ok(None);
+        };
+        let first = match self.peeked.take() {
+            Some(row) => row,
+            None => match merge.next()? {
+                Some(row) => row,
+                None => {
+                    self.done = true;
+                    self.merge = None;
+                    if let Some(err) = self.pending_error.take() {
+                        return Err(err);
+                    }
+                    return Ok(None);
+                }
+            },
+        };
+        let target_sid = first.1;
+        let num_cols = first.2.len();
+        let mut batch_bytes: usize = first
+            .2
+            .iter()
+            .map(|v| std::mem::size_of::<Value>() + crate::execution::memory::estimate_value(v))
+            .sum();
+        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
+        for (col, val) in cols.iter_mut().zip(first.2) {
+            col.push(val);
+        }
+        let mut row_count = 1usize;
+        while row_count < SPILL_SCHEMA_DRAIN_ROWS && batch_bytes < self.max_batch_bytes {
+            match merge.next()? {
+                Some(row) if row.1 == target_sid && row.2.len() == num_cols => {
+                    for val in &row.2 {
+                        batch_bytes = batch_bytes.saturating_add(
+                            std::mem::size_of::<Value>() + crate::execution::memory::estimate_value(val),
+                        );
+                    }
+                    for (col, val) in cols.iter_mut().zip(row.2) {
+                        col.push(val);
+                    }
+                    row_count += 1;
+                }
+                Some(other) => {
+                    self.peeked = Some(other);
+                    break;
+                }
+                None => {
+                    self.merge = None;
+                    if self.pending_error.is_none() {
+                        self.done = true;
+                    }
+                    break;
+                }
+            }
+        }
+        let names = self
+            .schemas
+            .get(target_sid as usize)
+            .cloned()
+            .unwrap_or_else(|| default_names.to_vec());
+        Ok(Some(ColumnBatch::from_mixed_columns(cols, names, row_count)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

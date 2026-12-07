@@ -1,8 +1,10 @@
 use super::*;
-use crate::common::types::Value;
+use crate::common::types::{Value, Variables};
 use crate::execution::stream::{Record, RecordStream};
-use crate::execution::types;
-use crate::execution::types::Expression;
+use crate::execution::types::{self, Expression, Named};
+use crate::syntax::ast;
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 #[test]
 fn test_limit_stream() {

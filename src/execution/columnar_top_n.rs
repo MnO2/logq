@@ -12,7 +12,7 @@
 //! heaps merge by `(keys, position)` into the sequential answer (`topN_worker_heaps`).
 
 use crate::common::types::Value;
-use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ColumnValueRef, TypedColumn};
+use crate::execution::batch::{ColumnBatch, ColumnValueRef, TypedColumn};
 use crate::execution::columnar_sort::SortKey;
 use crate::execution::memory::{MemoryReservation, estimate_values};
 use crate::execution::prefix_sort::{compare_value_with_str_ordered, compare_values_ordered};
@@ -64,22 +64,6 @@ fn compare_cell(column: &TypedColumn, row: usize, value: &Value, ordering: Order
             ColumnValueRef::Owned(cell) => compare_values_ordered(&cell, value, ordering),
             ColumnValueRef::Borrowed(cell) => compare_values_ordered(cell, value, ordering),
         },
-    }
-}
-
-/// Mixed columns own their values: moving them out avoids cloning strings and trees. Other
-/// encodings build the one value.
-fn take_value(column: &mut TypedColumn, row: usize) -> Value {
-    if let TypedColumn::Mixed { data, null, missing } = column {
-        if !missing.is_set(row) {
-            Value::Missing
-        } else if !null.is_set(row) {
-            Value::Null
-        } else {
-            std::mem::replace(&mut data[row], Value::Missing)
-        }
-    } else {
-        BatchToRowAdapter::extract_value(column, row)
     }
 }
 
@@ -181,7 +165,7 @@ impl ColumnTopN {
             if full && !self.beats_root(batch, row, position) {
                 continue;
             }
-            let values: Vec<Value> = batch.columns.iter_mut().map(|column| take_value(column, row)).collect();
+            let values: Vec<Value> = batch.columns.iter_mut().map(|column| column.take_value(row)).collect();
             let bytes = std::mem::size_of::<HeldRow>().saturating_add(estimate_values(&values));
             let held = HeldRow {
                 values,

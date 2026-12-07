@@ -10,10 +10,10 @@
 //! `Int(1) == Float(1.0)`, `-0.0 == 0.0`, and every NaN equals every NaN.
 
 use crate::common::types::Value;
-use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, TypedColumn};
+use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch};
 use crate::execution::group_key::encode_column;
-use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
-use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::sort_spill::{SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
     MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter,
     SpillSegment, choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error,
@@ -27,7 +27,6 @@ use hashbrown::hash_map::EntryRef;
 
 /// Retained bytes per unique key stored in the right-side multiset, beyond the encoded bytes.
 const KEY_OVERHEAD: usize = 64;
-const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
 
 type RightStreamFactory = Box<dyn FnOnce() -> StreamResult<Box<dyn BatchStream>>>;
 
@@ -248,17 +247,6 @@ enum SetFilterMode {
     Except { all: bool },
 }
 
-struct SpilledSetFilterStream {
-    merge: Option<RunMerge<(u64, u32, Vec<Value>)>>,
-    left_schemas: Vec<Vec<String>>,
-    peeked: Option<(u64, u32, Vec<Value>)>,
-    max_batch_bytes: usize,
-    /// Deferred non-budget error from `left`, surfaced only after all valid prefix rows drain
-    /// so an outer `LIMIT` satisfied by earlier rows never loses its prefix semantics.
-    pending_error: Option<StreamError>,
-    done: bool,
-}
-
 enum SetFilterState {
     InMemory {
         left: Box<dyn BatchStream>,
@@ -269,7 +257,7 @@ enum SetFilterState {
         left: Box<dyn BatchStream>,
         spilled_right: SpilledRightRowBag,
     },
-    SpilledDraining(SpilledSetFilterStream),
+    SpilledDraining(crate::execution::spill::SpilledSchemaRowDrain),
 }
 
 /// Batch-native `INTERSECT [ALL]` and `EXCEPT [ALL]` operator.
@@ -336,7 +324,7 @@ impl BatchSetFilterOperator {
         mut left: Box<dyn BatchStream>,
         spilled_right: SpilledRightRowBag,
         mode: SetFilterMode,
-    ) -> StreamResult<SpilledSetFilterStream> {
+    ) -> StreamResult<crate::execution::spill::SpilledSchemaRowDrain> {
         let tracker = spilled_right.memory.clone();
         let num_parts = spilled_right.segments.len();
         let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
@@ -428,14 +416,12 @@ impl BatchSetFilterOperator {
         } else {
             Some(runs.into_merge(&tracker, Box::new(|a: &(u64, u32, Vec<Value>), b| a.0.cmp(&b.0)))?)
         };
-        Ok(SpilledSetFilterStream {
-            done: merge.is_none() && pending_error.is_none(),
+        Ok(crate::execution::spill::SpilledSchemaRowDrain::new(
             merge,
             left_schemas,
-            peeked: None,
             max_batch_bytes,
             pending_error,
-        })
+        ))
     }
 }
 
@@ -604,97 +590,6 @@ fn eval_spilled_setop_partition(
     }
 }
 
-impl SpilledSetFilterStream {
-    fn next_batch(&mut self, default_names: &[String]) -> StreamResult<Option<ColumnBatch>> {
-        if self.done {
-            return Ok(None);
-        }
-        let Some(merge) = self.merge.as_mut() else {
-            self.done = true;
-            if let Some(err) = self.pending_error.take() {
-                return Err(err);
-            }
-            return Ok(None);
-        };
-        let first = match self.peeked.take() {
-            Some(row) => row,
-            None => match merge.next()? {
-                Some(row) => row,
-                None => {
-                    self.done = true;
-                    self.merge = None;
-                    if let Some(err) = self.pending_error.take() {
-                        return Err(err);
-                    }
-                    return Ok(None);
-                }
-            },
-        };
-        let target_sid = first.1;
-        let num_cols = first.2.len();
-        let mut batch_bytes: usize = first
-            .2
-            .iter()
-            .map(|v| std::mem::size_of::<Value>() + estimate_value(v))
-            .sum();
-        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
-        for (col, val) in cols.iter_mut().zip(first.2) {
-            col.push(val);
-        }
-        let mut row_count = 1usize;
-        while row_count < SPILL_OUTPUT_BATCH_ROWS && batch_bytes < self.max_batch_bytes {
-            match merge.next()? {
-                Some(row) if row.1 == target_sid && row.2.len() == num_cols => {
-                    for val in &row.2 {
-                        batch_bytes = batch_bytes.saturating_add(std::mem::size_of::<Value>() + estimate_value(val));
-                    }
-                    for (col, val) in cols.iter_mut().zip(row.2) {
-                        col.push(val);
-                    }
-                    row_count += 1;
-                }
-                Some(other) => {
-                    self.peeked = Some(other);
-                    break;
-                }
-                None => {
-                    self.merge = None;
-                    if self.pending_error.is_none() {
-                        self.done = true;
-                    }
-                    break;
-                }
-            }
-        }
-        let names = self
-            .left_schemas
-            .get(target_sid as usize)
-            .cloned()
-            .unwrap_or_else(|| default_names.to_vec());
-        let columns = cols
-            .into_iter()
-            .map(|data| {
-                let mut null = Bitmap::all_set(row_count);
-                let mut missing = Bitmap::all_set(row_count);
-                for (i, v) in data.iter().enumerate() {
-                    match v {
-                        Value::Missing => missing.unset(i),
-                        Value::Null => null.unset(i),
-                        _ => {}
-                    }
-                }
-                TypedColumn::Mixed { data, null, missing }
-            })
-            .collect();
-        Ok(Some(ColumnBatch {
-            columns,
-            names,
-            selection: SelectionVector::All,
-            len: row_count,
-        }))
-    }
-}
-
 impl BatchStream for BatchSetFilterOperator {
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
         self.child_plans
@@ -705,15 +600,10 @@ impl BatchStream for BatchSetFilterOperator {
 
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if matches!(self.state, SetFilterState::SpilledPending { .. }) {
-            let dummy = SpilledSetFilterStream {
-                merge: None,
-                left_schemas: Vec::new(),
-                peeked: None,
-                max_batch_bytes: 0,
-                pending_error: None,
-                done: true,
-            };
-            let prev = std::mem::replace(&mut self.state, SetFilterState::SpilledDraining(dummy));
+            let prev = std::mem::replace(
+                &mut self.state,
+                SetFilterState::SpilledDraining(crate::execution::spill::SpilledSchemaRowDrain::empty()),
+            );
             let SetFilterState::SpilledPending { left, spilled_right } = prev else {
                 unreachable!();
             };

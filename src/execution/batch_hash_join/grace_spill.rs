@@ -758,27 +758,11 @@ impl BatchStream for GraceHashJoinOperator {
         }
 
         if row_count > 0 {
-            let columns = cols
-                .into_iter()
-                .map(|data| {
-                    let mut null = Bitmap::all_set(row_count);
-                    let mut missing = Bitmap::all_set(row_count);
-                    for (i, v) in data.iter().enumerate() {
-                        match v {
-                            Value::Missing => missing.unset(i),
-                            Value::Null => null.unset(i),
-                            _ => {}
-                        }
-                    }
-                    TypedColumn::Mixed { data, null, missing }
-                })
-                .collect();
-            return Ok(Some(ColumnBatch {
-                columns,
-                names: self.schema.names.clone(),
-                selection: SelectionVector::All,
-                len: row_count,
-            }));
+            return Ok(Some(ColumnBatch::from_mixed_columns(
+                cols,
+                self.schema.names.clone(),
+                row_count,
+            )));
         }
 
         if let Some((_, err)) = draining.earliest_error.take() {

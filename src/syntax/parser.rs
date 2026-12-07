@@ -181,9 +181,7 @@ fn is_keyword(s: &str) -> bool {
             .iter()
             .any(|kw| kw.eq_ignore_ascii_case(s)),
         b'j' => ["join"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
-        b'l' => ["lateral", "left", "like", "limit"]
-            .iter()
-            .any(|kw| kw.eq_ignore_ascii_case(s)),
+        b'l' => ["left", "like", "limit"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
         b'm' => ["missing"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
         b'n' => ["not", "null"].iter().any(|kw| kw.eq_ignore_ascii_case(s)),
         b'o' => ["on", "or", "order", "outer"]
@@ -592,10 +590,10 @@ fn table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Er
             opt(preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier)),
             opt(preceded(tuple((ws0, tag_no_case("at"), ws1)), identifier)),
         )),
-        |(path_expr, as_clasue, at_clause)| {
+        |(path_expr, as_clause, at_clause)| {
             ast::TableReference::new(
                 path_expr,
-                as_clasue.map(|s| s.to_string()),
+                as_clause.map(|s| s.to_string()),
                 at_clause.map(|s| s.to_string()),
             )
         },

@@ -34,8 +34,6 @@ pub enum AppError {
     #[error("{0}")]
     Runtime(String),
     #[error("{0}")]
-    PhysicalPlan(#[from] logical::types::PhysicalPlanError),
-    #[error("{0}")]
     CreateStream(#[from] execution::types::CreateStreamError),
     #[error("{0}")]
     Stream(#[from] execution::types::StreamError),
@@ -72,7 +70,6 @@ impl PartialEq for AppError {
                 | (AppError::Parse(_), AppError::Parse(_))
                 | (AppError::Planning(_), AppError::Planning(_))
                 | (AppError::Runtime(_), AppError::Runtime(_))
-                | (AppError::PhysicalPlan(_), AppError::PhysicalPlan(_))
                 | (AppError::CreateStream(_), AppError::CreateStream(_))
                 | (AppError::Stream(_), AppError::Stream(_))
                 | (AppError::InvalidLogFileFormat(_), AppError::InvalidLogFileFormat(_))
@@ -203,11 +200,109 @@ fn syntax_hint(query: &str, offset: usize) -> Option<String> {
         .map(|candidate| format!("did you mean `{candidate}`?"))
 }
 
+/// Return byte ranges of SQL code in `query`, excluding single/double-quoted string literals,
+/// `--` line comments, and `/* ... */` block comments so diagnostic offsets never point inside
+/// comments or string literals.
+fn sql_code_spans(query: &str) -> Vec<(usize, usize)> {
+    let bytes = query.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                if seg_start < i {
+                    spans.push((seg_start, i));
+                }
+                i += 1;
+                while i < len {
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < len && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                seg_start = i;
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                if seg_start < i {
+                    spans.push((seg_start, i));
+                }
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                seg_start = i;
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                if seg_start < i {
+                    spans.push((seg_start, i));
+                }
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if seg_start < len {
+        spans.push((seg_start, len));
+    }
+    spans
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let left_ok = !text[..start].chars().next_back().is_some_and(is_ident_char);
+    let right_ok = !text[end..].chars().next().is_some_and(is_ident_char);
+    left_ok && right_ok
+}
+
 fn find_identifier(query: &str, identifier: &str) -> usize {
-    query
-        .to_ascii_lowercase()
-        .find(&identifier.to_ascii_lowercase())
-        .unwrap_or(0)
+    if identifier.is_empty() {
+        return 0;
+    }
+    let lowered_ident = identifier.to_ascii_lowercase();
+    let spans = sql_code_spans(query);
+    let mut fallback: Option<usize> = None;
+    for (start, end) in spans {
+        let slice = &query[start..end];
+        let lowered_slice = slice.to_ascii_lowercase();
+        if lowered_slice.len() != slice.len() {
+            // Non-ASCII byte-length-changing casefold: fall back to direct substring check.
+            if fallback.is_none() {
+                if let Some(pos) = lowered_slice.find(&lowered_ident) {
+                    if slice.is_char_boundary(pos) {
+                        fallback = Some(start + pos);
+                    }
+                }
+            }
+            continue;
+        }
+        for (rel, _) in lowered_slice.match_indices(&lowered_ident) {
+            let abs = start + rel;
+            let abs_end = abs + lowered_ident.len();
+            if is_word_boundary(query, abs, abs_end) {
+                return abs;
+            }
+            if fallback.is_none() {
+                fallback = Some(abs);
+            }
+        }
+    }
+    fallback.unwrap_or(0)
 }
 
 fn render_planning_error(
@@ -235,12 +330,51 @@ fn render_planning_error(
             (find_identifier(query, name), "unknown column", hint)
         }
         ParseError::InvalidArguments(details) => {
-            let name = details.split_whitespace().next().unwrap_or("");
-            (
-                find_identifier(query, name),
-                "invalid function arguments",
-                Some("check the function's argument count and types".to_string()),
-            )
+            let lowered = details.to_ascii_lowercase();
+            if lowered.contains("order by") {
+                (
+                    find_identifier(query, "order"),
+                    "invalid ORDER BY clause",
+                    Some("check ORDER BY columns, positions, and expressions".to_string()),
+                )
+            } else if lowered.contains("group by") {
+                (
+                    find_identifier(query, "group"),
+                    "invalid GROUP BY clause",
+                    Some("check GROUP BY columns, positions, and expressions".to_string()),
+                )
+            } else if lowered.contains("where") {
+                (
+                    find_identifier(query, "where"),
+                    "invalid WHERE clause",
+                    Some("aggregate functions belong in SELECT or HAVING, not WHERE".to_string()),
+                )
+            } else if lowered.contains("set operation")
+                || lowered.contains("union")
+                || lowered.contains("intersect")
+                || lowered.contains("except")
+            {
+                (
+                    find_identifier(query, "union")
+                        .max(find_identifier(query, "intersect"))
+                        .max(find_identifier(query, "except")),
+                    "invalid set operation",
+                    Some("all branches of a set operation must return the same number of columns".to_string()),
+                )
+            } else if lowered.contains("select value") {
+                (
+                    find_identifier(query, "value"),
+                    "invalid SELECT VALUE clause",
+                    Some("check the SELECT VALUE expression and GROUP BY compatibility".to_string()),
+                )
+            } else {
+                let name = details.split_whitespace().next().unwrap_or("");
+                (
+                    find_identifier(query, name),
+                    "invalid function arguments",
+                    Some("check the function's argument count and types".to_string()),
+                )
+            }
         }
         ParseError::HavingClauseWithoutGroupBy => (
             find_identifier(query, "having"),
@@ -310,26 +444,73 @@ fn expression_error(error: &execution::types::StreamError) -> Option<&execution:
     }
 }
 
-/// The first parenthesized `SELECT`, where a subquery starts.
+/// The first parenthesized `SELECT` or `WITH` (including `((SELECT ...))`), where a subquery starts.
 fn subquery_offset(query: &str) -> usize {
-    let lowered = query.to_ascii_lowercase();
-    lowered
-        .match_indices('(')
-        .map(|(offset, _)| offset)
-        .find(|&offset| lowered[offset + 1..].trim_start().starts_with("select"))
-        .unwrap_or(0)
+    for (start, end) in sql_code_spans(query) {
+        let slice = &query[start..end];
+        for (rel, _) in slice.match_indices('(') {
+            let abs = start + rel;
+            let rest = query[abs + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+            for kw in ["select", "with"] {
+                if rest.len() >= kw.len()
+                    && rest[..kw.len()].eq_ignore_ascii_case(kw)
+                    && !rest[kw.len()..].chars().next().is_some_and(is_ident_char)
+                {
+                    return abs;
+                }
+            }
+        }
+    }
+    0
 }
 
 fn expression_offset(query: &str) -> usize {
-    let lowered = query.to_ascii_lowercase();
-    if let Some(offset) = lowered.find("cast") {
-        return offset;
+    let spans = sql_code_spans(query);
+    for &(start, end) in &spans {
+        let slice = &query[start..end];
+        let lowered = slice.to_ascii_lowercase();
+        if lowered.len() == slice.len() {
+            for (rel, _) in lowered.match_indices("cast") {
+                let abs = start + rel;
+                let abs_end = abs + 4;
+                if is_word_boundary(query, abs, abs_end) && query[abs_end..].trim_start().starts_with('(') {
+                    return abs;
+                }
+            }
+        }
     }
-    ["||", "+", "-", "*", "/", "%"]
-        .into_iter()
-        .filter_map(|operator| query.find(operator))
-        .min()
-        .unwrap_or(0)
+    let mut best: Option<usize> = None;
+    for &(start, end) in &spans {
+        let slice = &query[start..end];
+        for operator in ["||", "+", "-", "*", "/", "%"] {
+            for (rel, _) in slice.match_indices(operator) {
+                let abs = start + rel;
+                if operator == "*" {
+                    // Skip wildcard `*` in `SELECT *`, `table.*`, and `COUNT(*)`.
+                    let before = query[..abs].trim_end();
+                    let after = query[abs + 1..].trim_start();
+                    let prev_word: String = before
+                        .chars()
+                        .rev()
+                        .take_while(|c| is_ident_char(*c))
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    let is_wildcard = before.ends_with('.')
+                        || before.ends_with('(')
+                        || after.starts_with(')')
+                        || prev_word.eq_ignore_ascii_case("select")
+                        || prev_word.eq_ignore_ascii_case("distinct");
+                    if is_wildcard {
+                        continue;
+                    }
+                }
+                best = Some(best.map_or(abs, |cur| cur.min(abs)));
+            }
+        }
+    }
+    best.unwrap_or(0)
 }
 
 /// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`).
@@ -632,6 +813,15 @@ fn write_json_stream_threaded<W: Write>(
     Ok(())
 }
 
+/// Deduplicate column names in last-occurrence order, matching `LinkedHashMap::insert` and
+/// [`json_output_columns`].
+fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
+    let mut seen = hashbrown::HashSet::with_capacity(cols.len());
+    let mut kept: Vec<String> = cols.into_iter().rev().filter(|c| seen.insert(c.clone())).collect();
+    kept.reverse();
+    kept
+}
+
 /// Writes the result as CSV: rows through one `csv` writer, batches formatted natively
 /// (`batch_output`) with the same cell text and quoting.
 fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
@@ -644,7 +834,7 @@ fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
             {
                 return None;
             }
-            Some(
+            Some(dedup_last_occurrence(
                 named_list
                     .iter()
                     .enumerate()
@@ -654,7 +844,7 @@ fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
                         Named::Star | Named::StarExcept(_) => unreachable!(),
                     })
                     .collect(),
-            )
+            ))
         }
         Node::GroupBy(fields, aggs, _) => {
             let mut cols: Vec<String> = fields.iter().map(|p| p.unwrap_last()).collect();
@@ -665,7 +855,7 @@ fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
                         .unwrap_or_else(|| format!("_{}", fields.len() + i + 1)),
                 );
             }
-            Some(cols)
+            Some(dedup_last_occurrence(cols))
         }
         Node::Filter(child, _)
         | Node::Limit(_, child)
@@ -755,8 +945,7 @@ pub fn explain_with_options(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry)?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
 
     let pipeline = physical_plan.execution_pipeline_with_variables_and_memory(&variables, max_memory);
     let batch = matches!(pipeline, execution::types::ExecutionPipeline::Batch);
@@ -796,8 +985,7 @@ pub fn explain_analyze(
     let q = parse_query_input(query_str)?;
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
     let creation_error = |error: execution::types::CreateStreamError| match error {
         execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
         error => AppError::CreateStream(error),
@@ -869,8 +1057,7 @@ pub fn run_with_options(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
 
     // A blocking operator can fail while it consumes its input during construction; render
     // that row error exactly like one raised later by `next()`.
@@ -941,8 +1128,7 @@ pub(crate) fn run_to_vec(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
 
     let mut stream = physical_plan.get(variables, registry, threads)?;
     let mut results = Vec::new();
@@ -964,8 +1150,7 @@ pub fn run_to_records(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
 
     let mut stream = physical_plan.get(variables, registry, threads)?;
     let mut results = Vec::new();
@@ -987,8 +1172,7 @@ pub fn run_to_records_with_registry(
     let q = parse_query_input(query_str)?;
 
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
 
     let mut stream = physical_plan.get(variables, registry, threads)?;
     let mut results = Vec::new();

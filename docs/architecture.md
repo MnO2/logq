@@ -5,7 +5,7 @@ and pulls results through row or columnar batch operators. Both paths share the
 runtime value model, function registry, and query memory tracker.
 
 ```text
-SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
+SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
                                                     ↓
                                              logical/types.rs
                                                     ↓
@@ -24,10 +24,10 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 | `src/app/` | Parse/plan orchestration (`mod.rs`), diagnostics, library entry points, batch-native output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction, `HAVING` binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num}.rs`) |
-| `src/execution/stream.rs` | Row records and pull operators |
-| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
+| `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
+| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels/` | Bound scalar expressions for batch projections; typed column kernels (`mod.rs`, `case.rs`, `arithmetic.rs`, `cast.rs`, `string.rs`, `datetime.rs`) with the error frontier |
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `planner.rs`) |
@@ -53,32 +53,37 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser.rs
 
 The nom parser turns the query into `ast::Query`: a `With { ctes, body }` wrapper for
 non-recursive CTEs, a boxed `SelectStatement`, or a `SetOp` with left/right queries.
-SELECT statements contain projection, FROM, and optional filtering, grouping
-(including arbitrary expressions and SELECT aliases, with or without aggregates),
-HAVING, ordering (defaulting to `ASC`), LIMIT, and OFFSET clauses. Keywords are
-case-insensitive. Expressions include nested paths, array indices, literals,
-arithmetic, comparisons (`!=` and `<>`), boolean operators, casts, function calls,
-`COUNT/SUM/AVG(DISTINCT expr)`, CASE, scalar subqueries, `[NOT] IN (SELECT ...)`,
-and `[NOT] EXISTS (SELECT ...)`. The application rejects unconsumed query text.
+SELECT statements contain projection (including compound aggregate expressions such as
+`round(avg(x), 2)`), FROM, and optional filtering, grouping (including arbitrary expressions,
+SELECT aliases, and 1-based ordinals, with or without aggregates), HAVING, ordering (defaulting
+to `ASC`, with `NULLS FIRST` / `NULLS LAST`, arbitrary expressions, and 1-based ordinals), LIMIT,
+and OFFSET clauses. Keywords are case-insensitive. Expressions include nested paths, array
+indices, literals, unary `-`/`+`, arithmetic (`+`, `-`, `*`, `/`, `%`), comparisons (`!=` and
+`<>`), `LIKE`/`ILIKE`, boolean operators, casts, function calls, `COUNT/SUM/AVG(DISTINCT expr)`,
+CASE, scalar subqueries, `[NOT] IN (SELECT ...)`, and `[NOT] EXISTS (SELECT ...)`. Multiline SQL,
+`--` / `/* ... */` comments, and optional trailing `;` are supported; the application rejects
+unconsumed query text.
 
 The AST types in `syntax/ast.rs` are the source of truth for supported syntax;
 `tests/conformance/` records selected PartiQL examples and explicit exclusions.
 
 ### 2. Desugaring (`syntax/desugar.rs`)
 
-This recursive pass rewrites syntactic sugar before planning:
+This recursive pass rewrites syntactic sugar before planning when operands are safe to duplicate
+(subqueries and non-deterministic calls such as `rand()`/`now()` keep native single-evaluation
+nodes):
 
 | Input | Core behavior |
 | --- | --- |
-| `x BETWEEN a AND b` | `x >= a AND x <= b` |
-| `x NOT BETWEEN a AND b` | `x < a OR x > b` |
-| `COALESCE(a, b, ...)` | CASE branches skip both NULL and MISSING |
-| `NULLIF(a, b)` | `CASE WHEN a = b THEN NULL ELSE a END` |
+| `x BETWEEN a AND b` | `x >= a AND x <= b` (native single-eval `Between` if `x` has subqueries/non-deterministic calls) |
+| `x NOT BETWEEN a AND b` | `x < a OR x > b` (native single-eval `NotBetween` if `x` has subqueries/non-deterministic calls) |
+| `COALESCE(a, b, ...)` | CASE branches skip both NULL and MISSING (native single-eval `Coalesce` when unsafe to duplicate) |
+| `NULLIF(a, b)` | `CASE WHEN a = b THEN NULL ELSE a END` (native single-eval `NullIf` when unsafe to duplicate) |
 
 Rewrites also traverse nested expressions and subqueries. Changes here must
 preserve three-valued logic and branch evaluation behavior.
 
-### 3. Logical Planning (`logical/parser.rs`)
+### 3. Logical Planning (`logical/parser/`)
 
 Planning resolves table references against `DataSourceRegistry`, separates
 aggregate inputs from scalar projection, and builds an operator tree. Filters
@@ -171,24 +176,17 @@ after logical planning:
 operators. Unsupported parents can still consume a batch child through
 `BatchToRowAdapter`.
 
-Fixed-format files support typed batch scans, with two readers of a line
-(`FixedScanMode` in `batch_scan.rs`). The lenient one strips the quotes of a string,
-skips blank lines and looks only at the fields the query reads — the pushed-down
-WHERE's fields of every row and the projected fields of the rows that pass it — where
-a token the row reader rejects ends the scan with `Reader Error` after the rows before
-it. The row-compatible one is the row reader exactly: every line is a record, strings
-keep their quotes, tokens end where the row tokenizer ends them, and a rejected token
-in any field of any line ends the scan the same way.
-Computed projections over fixed formats run in batches on either; which one a source
-gets is the reader it had while such projections still ran on rows
-(`Node::fixed_scan_below`): row-compatible where the row pipeline reached the source
-itself, lenient below the first subtree that could run in batches without the
-projection (a filter, a plain projection). JSONL batching requires a known set
-of required root fields, which can be empty for `count(*)`. Required object paths
-prune unreferenced nested siblings while preserving full consumed-line validation.
-Whole-object references override narrower masks; array/index/wildcard and scoped
-shapes retain their safe full-value fallback. Nested selected values still use
-dynamic `Value` storage.
+Fixed-format sources (`elb`, `alb`, `s3`, `squid`) share one SIMD tokenizer
+(`batch_tokenizer::tokenize_line_into`), one `strip_quotes` rule for `DataType::String` fields,
+blank-line skipping, and column pruning across both the row reader and `BatchScanOperator`
+(files and `stdin` alike). Two-phase filter pushdown parses pushed-down `WHERE` fields first
+and materializes projected fields only for passing rows, ending the scan with `Reader Error`
+after earlier valid rows on any unparseable read token. Computed projections over fixed formats
+run directly in the batch pipeline. JSONL batching requires a known set of required root fields,
+which can be empty for `count(*)`. Required object paths prune unreferenced nested siblings
+while preserving full consumed-line validation, and static nested `AttrName` leaf paths extract
+directly into typed scalar columns (`CompiledTarget::Nested`). Whole-object references override
+narrower masks; array/index/wildcard and scoped shapes retain their safe full-value fallback.
 
 Files of the regex formats — `clf`, `combined` and `--format-file` definitions — have a
 batch scan of their own (`regex_batch_scan.rs`). It matches each line once and builds typed
@@ -220,7 +218,7 @@ qualified (`MISSING`) versus bare (`NULL`/left-fallback) semantics. Set operatio
 (`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`) also execute in the batch pipeline
 via `BatchUnionOperator`, `BatchSetFilterOperator`, and multi-schema `BatchDistinctOperator`,
 opening right-hand inputs lazily on `UNION ALL` and computing independent per-branch
-projections. Non-equi cross/outer joins, stdin of a fixed format, complex table bindings, bare scans
+projections. Non-equi cross/outer joins, complex table bindings, bare scans
 (`SELECT *` over a regex or fixed format with nothing else) and unsupported expression
 shapes retain row operators. Prefix LIMIT paths preserve
 demand-driven parsing and expression evaluation so they need not read later invalid rows.
@@ -382,13 +380,14 @@ or the same stages over a join built on its left input)
 into a `PipelineSource` and a bottom-up chain of `WorkerOp` stages executed inside
 parallel workers. A source is one plain file of at least 16 MiB read in newline-aligned
 ranges (JSONL, a fixed format, or a regex format: `FileJson`, `FileFixed`, `FileRegex`), the
-shards of a JSONL, CSV/TSV, or regex-format table, one per task and opened by the worker that
-scans it, gzip and zstd shards included (`JsonFiles`, `CsvFiles`, `RegexFiles`), or a unified
-record-aligned `ChunkedStream` (`src/execution/pipeline/chunked.rs`) for any single compressed
-file (`.gz` or `.zst` across JSONL, CSV, TSV, regex, and fixed formats), standard input of JSONL,
-CSV/TSV and regex formats (`ChunkInput::Stdin`, read once; `stdin_reads_in_batches`), as well as single plain
-CSV/TSV files of at least 2 MiB (using a 3-state quote-aware RFC 4180 framer so multiline quoted
-fields are never split across chunks). `ChunkedStream` feeds `MorselStreamingStream`,
+shards of a JSONL, CSV/TSV, fixed-format, or regex-format table, one per task and opened by the
+worker that scans it, gzip and zstd shards included (`JsonFiles`, `CsvFiles`, `FixedFiles`,
+`RegexFiles`), or a unified record-aligned `ChunkedStream` (`src/execution/pipeline/chunked.rs`)
+for any single compressed file (`.gz` or `.zst` across JSONL, CSV, TSV, regex, and fixed
+formats), standard input of every format (`ChunkInput::Stdin`, read once with transparent
+gzip/zstd decompression; `stdin_reads_in_batches`), as well as single plain CSV/TSV files of at
+least 2 MiB (using a 3-state quote-aware RFC 4180 framer so multiline quoted fields are never
+split across chunks). `ChunkedStream` feeds `MorselStreamingStream`,
 `MorselAggregateStream`, `DISTINCT`, `MorselTopNStream` (`ORDER BY ... LIMIT k`), and `HashJoin` probing while
 preserving exact chunk order, earliest-error precedence, demand-driven cancellation, and
 `--max-memory` accounting (falling back to sequential streaming below 2 MiB so tight budgets stay
@@ -519,12 +518,13 @@ Under `--max-memory` (at least `MIN_HASH_SPILL_BUDGET = 128 KiB`), all five stat
 operators spill to LZ4-compressed anonymous temporary files (`src/execution/spill.rs`,
 per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
 
-- **External `ORDER BY` (`sort_spill.rs`)**: when retained rows no longer fit — or would leave
-  too little budget for upstream parallel scan queues — they are sorted and written as an
-  LZ4-compressed run, then merged in one or more passes (`kWayMerge_eq_stableSort`,
-  `kWayMerge_passes`), reclaiming each pass's temporary file immediately when the next pass
+- **External `ORDER BY` & Top-N (`sort_spill.rs`, `columnar_top_n.rs`)**: when retained rows (or
+  a bounded `ColumnTopN` heap) no longer fit — or would leave too little budget for upstream
+  parallel scan queues — they are sorted and written as an LZ4-compressed run, then merged in
+  one or more passes (`kWayMerge_eq_stableSort`, `kWayMerge_passes`, `topNSpillToRuns_eq_take`,
+  `topNSpillToRuns_passes`), reclaiming each pass's temporary file immediately when the next pass
   consumes it. The row pipeline's `ORDER BY` spills the same way.
-- **External `GROUP BY` (`batch_groupby/spill.rs`, `MorselAggregateStream`)**: when retained groups
+- **External `GROUP BY` & Ungrouped Aggregates (`batch_groupby/{spill,ungrouped_spill}.rs`, `MorselAggregateStream`)**: when retained groups
   exceed the budget (or a per-worker soft flush threshold), partial states (including lossless
   encoded states for all 13 exact SQL/PartiQL accumulators) are hash-partitioned into `P`
   LZ4-compressed partitions multiplexed into one shared anonymous `SpillFile` per worker
@@ -532,6 +532,8 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   merged in parallel across budget-bounded workers (falling back to serial full-budget merge
   and recursive skew repartitioning up to depth 4 under fresh seeds), and k-way merged by
   `first_seq` to restore exact first-occurrence group order (`spillGroupBy_eq_groupAcc`).
+  Ungrouped `COUNT(DISTINCT)`, `SUM(DISTINCT)`, `AVG(DISTINCT)`, and `PERCENTILE_DISC` also
+  spill externally (`ungrouped_spill.rs`).
   `MemoryTracker` is lock-free (`AtomicUsize`) with per-reservation chunked local headroom
   (`MemoryReservation::add_buffered` / `flush_headroom`) to avoid cross-core contention.
 - **External `DISTINCT` (`batch_distinct.rs`)**: when the seen-key set reaches the spill
@@ -693,8 +695,8 @@ different days (logq counts them from 0000-12-31, a Sunday; DuckDB from Monday 2
 ## Log Format Readers
 
 `ReaderBuilder` constructs readers for paths, sorted file lists, or stdin.
-File compression is detected from extension (`.gz`, `.zst`, `.zstd`) or magic bytes
-(gzip `1f 8b`, zstd `28 b5 2f fd`); stdin expects decoded text. Decoding supports
+Compression is detected from extension (`.gz`, `.zst`, `.zstd`) or magic bytes
+(gzip `1f 8b`, zstd `28 b5 2f fd`) for both files and `stdin`. Decoding supports
 concatenated gzip members and multi-frame zstd streams with errors propagated from
 later frames. Fixed-format schemas describe field names and types; tokenization handles
 quoted log fields. Custom TOML regex definitions supply named captures and optional
@@ -725,8 +727,8 @@ lines. A prefix LIMIT can stop before later lines are consumed.
 `app::run_with_memory_limit` consumes the result and formats output:
 
 - **Table:** prettytable-rs, buffers rows until completion.
-- **CSV:** csv writer, streams rows without a header.
-- **JSON:** writes one array incrementally.
+- **CSV:** csv writer, streams rows (without a header by default; pass `--header` to emit one).
+- **JSON:** writes one array incrementally, deferring `[` until the first row is emitted (so row-0 errors leave stdout clean).
 - **NDJSON:** writes one object per line.
 
 CSV, JSON and NDJSON take batches when the plan produces them

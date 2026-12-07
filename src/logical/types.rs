@@ -7,16 +7,6 @@ use crate::execution::types as execution;
 use crate::syntax::ast;
 use crate::syntax::ast::PathExpr;
 use ordered_float::OrderedFloat;
-use std::result;
-
-pub(crate) type PhysicalResult<T> = result::Result<T, PhysicalPlanError>;
-
-#[derive(thiserror::Error, PartialEq, Eq, Debug)]
-pub enum PhysicalPlanError {
-    #[error("Type Mismatch")]
-    #[allow(dead_code)]
-    TypeMisMatch,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LogicalJoinType {
@@ -52,106 +42,125 @@ pub(crate) enum Node {
 }
 
 impl Node {
-    pub(crate) fn physical(
-        &self,
-        physical_plan_creator: &mut PhysicalPlanCreator,
-    ) -> PhysicalResult<(Box<execution::Node>, common::Variables)> {
+    /// Apply `f` to every direct child [`Node`] of `self`, rebuilding `self` with the transformed
+    /// children. Useful for bottom-up and top-down logical optimizer passes.
+    pub(crate) fn map_children(self, mut f: impl FnMut(Node) -> Node) -> Node {
+        match self {
+            Node::DataSource(..) => self,
+            Node::Filter(formula, source) => Node::Filter(formula, Box::new(f(*source))),
+            Node::Map(named, source) => Node::Map(named, Box::new(f(*source))),
+            Node::GroupBy(fields, aggs, source) => Node::GroupBy(fields, aggs, Box::new(f(*source))),
+            Node::Limit(n, source) => Node::Limit(n, Box::new(f(*source))),
+            Node::Offset(n, source) => Node::Offset(n, Box::new(f(*source))),
+            Node::OrderBy(keys, dirs, source) => Node::OrderBy(keys, dirs, Box::new(f(*source))),
+            Node::Distinct(source) => Node::Distinct(Box::new(f(*source))),
+            Node::CrossJoin(left, right) => Node::CrossJoin(Box::new(f(*left)), Box::new(f(*right))),
+            Node::LeftJoin(left, right, cond) => Node::LeftJoin(Box::new(f(*left)), Box::new(f(*right)), cond),
+            Node::HashJoin {
+                left,
+                right,
+                equi_keys,
+                residual,
+                join_type,
+            } => Node::HashJoin {
+                left: Box::new(f(*left)),
+                right: Box::new(f(*right)),
+                equi_keys,
+                residual,
+                join_type,
+            },
+            Node::Union(left, right) => Node::Union(Box::new(f(*left)), Box::new(f(*right))),
+            Node::Intersect(left, right, all) => Node::Intersect(Box::new(f(*left)), Box::new(f(*right)), all),
+            Node::Except(left, right, all) => Node::Except(Box::new(f(*left)), Box::new(f(*right)), all),
+            Node::Alias(alias, preserve_bare, source) => Node::Alias(alias, preserve_bare, Box::new(f(*source))),
+        }
+    }
+
+    pub(crate) fn physical(&self) -> (Box<execution::Node>, common::Variables) {
         match self {
             Node::DataSource(data_source, bindings) => {
                 let node = execution::Node::DataSource(data_source.clone(), bindings.clone());
                 let variables = common::empty_variables();
 
-                Ok((Box::new(node), variables))
+                (Box::new(node), variables)
             }
             Node::Filter(formula, source) => {
-                let (physical_formula, formula_variables) = formula.physical(physical_plan_creator)?;
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let (physical_formula, formula_variables) = formula.physical();
+                let (child, child_variables) = source.physical();
 
                 let return_variables = common::merge(&formula_variables, &child_variables);
                 let filter = execution::Node::Filter(child, physical_formula);
-                Ok((Box::new(filter), return_variables))
+                (Box::new(filter), return_variables)
             }
             Node::Map(expressions, source) => {
                 let mut physical_expressions: Vec<execution::Named> = Vec::new();
                 let mut total_expression_variables = common::empty_variables();
 
                 for expression in expressions.iter() {
-                    let (physical_expression, expression_variables) = expression.physical(physical_plan_creator)?;
+                    let (physical_expression, expression_variables) = expression.physical();
                     physical_expressions.push(*physical_expression);
                     total_expression_variables = common::merge(&total_expression_variables, &expression_variables);
                 }
 
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let (child, child_variables) = source.physical();
                 let return_variables = common::merge(&total_expression_variables, &child_variables);
 
                 let node = execution::Node::Map(physical_expressions, child);
 
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
-            Node::GroupBy(fields, named_aggergates, source) => {
+            Node::GroupBy(fields, named_aggregates, source) => {
                 let mut variables = common::empty_variables();
 
                 let mut physical_aggregates = Vec::new();
-                for named_aggregate in named_aggergates.iter() {
-                    let (physical_aggregate, aggregate_variables) = named_aggregate.physical(physical_plan_creator)?;
+                for named_aggregate in named_aggregates.iter() {
+                    let (physical_aggregate, aggregate_variables) = named_aggregate.physical();
                     variables = common::merge(&variables, &aggregate_variables);
                     physical_aggregates.push(physical_aggregate);
                 }
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let (child, child_variables) = source.physical();
                 let return_variables = common::merge(&variables, &child_variables);
 
                 let node = execution::Node::GroupBy(fields.clone(), physical_aggregates, child);
 
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::Limit(row_count, source) => {
-                let variables = common::empty_variables();
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
-                let return_variables = common::merge(&variables, &child_variables);
+                let (child, child_variables) = source.physical();
                 let node = execution::Node::Limit(*row_count, child);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), child_variables)
             }
             Node::Offset(row_count, source) => {
-                let variables = common::empty_variables();
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
-                let return_variables = common::merge(&variables, &child_variables);
+                let (child, child_variables) = source.physical();
                 let node = execution::Node::Offset(*row_count, child);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), child_variables)
             }
             Node::OrderBy(column_names, orderings, source) => {
-                let variables = common::empty_variables();
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
-                let return_variables = common::merge(&variables, &child_variables);
-
-                let mut physical_orderings = Vec::new();
-                for ordering in orderings.iter() {
-                    let physical_ordering = ordering.physical()?;
-                    physical_orderings.push(physical_ordering);
-                }
-
+                let (child, child_variables) = source.physical();
+                let physical_orderings: Vec<_> = orderings.iter().map(Ordering::physical).collect();
                 let node = execution::Node::OrderBy(column_names.clone(), physical_orderings, child);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), child_variables)
             }
             Node::Distinct(source) => {
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let (child, child_variables) = source.physical();
                 let node = execution::Node::Distinct(child);
-                Ok((Box::new(node), child_variables))
+                (Box::new(node), child_variables)
             }
             Node::CrossJoin(left, right) => {
-                let (left_child, left_variables) = left.physical(physical_plan_creator)?;
-                let (right_child, right_variables) = right.physical(physical_plan_creator)?;
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
                 let return_variables = common::merge(&left_variables, &right_variables);
                 let node = execution::Node::CrossJoin(left_child, right_child);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::LeftJoin(left, right, condition) => {
-                let (left_child, left_variables) = left.physical(physical_plan_creator)?;
-                let (right_child, right_variables) = right.physical(physical_plan_creator)?;
-                let (physical_condition, condition_variables) = condition.physical(physical_plan_creator)?;
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
+                let (physical_condition, condition_variables) = condition.physical();
                 let return_variables =
                     common::merge(&left_variables, &common::merge(&right_variables, &condition_variables));
                 let node = execution::Node::LeftJoin(left_child, right_child, physical_condition);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::HashJoin {
                 left,
@@ -160,12 +169,12 @@ impl Node {
                 residual,
                 join_type,
             } => {
-                let (left_child, left_variables) = left.physical(physical_plan_creator)?;
-                let (right_child, right_variables) = right.physical(physical_plan_creator)?;
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
                 let mut return_variables = common::merge(&left_variables, &right_variables);
                 let physical_residual = match residual {
                     Some(r) => {
-                        let (pr, rv) = r.physical(physical_plan_creator)?;
+                        let (pr, rv) = r.physical();
                         return_variables = common::merge(&return_variables, &rv);
                         Some(pr)
                     }
@@ -183,33 +192,33 @@ impl Node {
                     residual: physical_residual,
                     join_type: exec_join_type,
                 };
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::Union(left, right) => {
-                let (left_child, left_variables) = left.physical(physical_plan_creator)?;
-                let (right_child, right_variables) = right.physical(physical_plan_creator)?;
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
                 let return_variables = common::merge(&left_variables, &right_variables);
                 let node = execution::Node::Union(left_child, right_child);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::Intersect(left, right, all) => {
-                let (left_child, left_variables) = left.physical(physical_plan_creator)?;
-                let (right_child, right_variables) = right.physical(physical_plan_creator)?;
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
                 let return_variables = common::merge(&left_variables, &right_variables);
                 let node = execution::Node::Intersect(left_child, right_child, *all);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::Except(left, right, all) => {
-                let (left_child, left_variables) = left.physical(physical_plan_creator)?;
-                let (right_child, right_variables) = right.physical(physical_plan_creator)?;
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
                 let return_variables = common::merge(&left_variables, &right_variables);
                 let node = execution::Node::Except(left_child, right_child, *all);
-                Ok((Box::new(node), return_variables))
+                (Box::new(node), return_variables)
             }
             Node::Alias(alias, preserve_bare, source) => {
-                let (child, child_variables) = source.physical(physical_plan_creator)?;
+                let (child, child_variables) = source.physical();
                 let node = execution::Node::Alias(alias.clone(), *preserve_bare, child);
-                Ok((Box::new(node), child_variables))
+                (Box::new(node), child_variables)
             }
         }
     }
@@ -223,23 +232,20 @@ pub(crate) enum Named {
 }
 
 impl Named {
-    pub(crate) fn physical(
-        &self,
-        physical_plan_creator: &mut PhysicalPlanCreator,
-    ) -> PhysicalResult<(Box<execution::Named>, common::Variables)> {
+    pub(crate) fn physical(&self) -> (Box<execution::Named>, common::Variables) {
         match self {
             Named::Expression(expr, name) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                Ok((
+                let (physical_expr, expr_variables) = expr.physical();
+                (
                     Box::new(execution::Named::Expression(*physical_expr, name.clone())),
                     expr_variables,
-                ))
+                )
             }
-            Named::Star => Ok((Box::new(execution::Named::Star), common::empty_variables())),
-            Named::StarExcept(excluded) => Ok((
+            Named::Star => (Box::new(execution::Named::Star), common::empty_variables()),
+            Named::StarExcept(excluded) => (
                 Box::new(execution::Named::StarExcept(excluded.clone())),
                 common::empty_variables(),
-            )),
+            ),
         }
     }
 }
@@ -258,105 +264,100 @@ pub(crate) enum Expression {
 }
 
 impl Expression {
-    pub(crate) fn physical(
-        &self,
-        physical_plan_creator: &mut PhysicalPlanCreator,
-    ) -> PhysicalResult<(Box<execution::Expression>, common::Variables)> {
+    pub(crate) fn physical(&self) -> (Box<execution::Expression>, common::Variables) {
         match self {
             Expression::Constant(value) => {
                 // Literal values have no row name. Hoisting them as variables
                 // lets JSON fields shadow literals and makes field pruning
                 // mistake real source columns for constant bindings.
-                Ok((
+                (
                     Box::new(execution::Expression::Constant(value.clone())),
                     common::Variables::default(),
-                ))
+                )
             }
-            Expression::Variable(name) => {
-                let node = Box::new(execution::Expression::Variable(name.clone()));
-                let variables = common::empty_variables();
-
-                Ok((node, variables))
-            }
+            Expression::Variable(name) => (
+                Box::new(execution::Expression::Variable(name.clone())),
+                common::empty_variables(),
+            ),
             Expression::Logic(formula) => {
-                let (expr, variables) = formula.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Expression::Logic(expr)), variables))
+                let (expr, variables) = formula.physical();
+                (Box::new(execution::Expression::Logic(expr)), variables)
             }
             Expression::Function(name, arguments) => {
                 let mut physical_args = Vec::new();
                 let mut variables = common::empty_variables();
 
                 for arg in arguments.iter() {
-                    let (physical_arg, physical_variables) = arg.physical(physical_plan_creator)?;
+                    let (physical_arg, physical_variables) = arg.physical();
                     physical_args.push(*physical_arg);
                     variables = common::merge(&variables, &physical_variables);
                 }
 
-                Ok((
+                (
                     Box::new(execution::Expression::Function(
                         name.to_ascii_lowercase(),
                         physical_args,
                     )),
                     variables,
-                ))
+                )
             }
             Expression::Branch(branches, else_expr) => {
                 let mut variables = common::empty_variables();
                 let mut physical_branches = Vec::new();
 
                 for (condition, then_expr) in branches {
-                    let (condition_expr, condition_variables) = condition.physical(physical_plan_creator)?;
+                    let (condition_expr, condition_variables) = condition.physical();
                     variables = common::merge(&variables, &condition_variables);
 
-                    let (then_expr, then_variables) = then_expr.physical(physical_plan_creator)?;
+                    let (then_expr, then_variables) = then_expr.physical();
                     variables = common::merge(&variables, &then_variables);
 
                     physical_branches.push((condition_expr, then_expr));
                 }
 
                 if let Some(e) = else_expr {
-                    let (else_expr, else_variables) = e.physical(physical_plan_creator)?;
+                    let (else_expr, else_variables) = e.physical();
                     variables = common::merge(&variables, &else_variables);
-                    Ok((
+                    (
                         Box::new(execution::Expression::Branch(physical_branches, Some(else_expr))),
                         variables,
-                    ))
+                    )
                 } else {
-                    Ok((
+                    (
                         Box::new(execution::Expression::Branch(physical_branches, None)),
                         variables,
-                    ))
+                    )
                 }
             }
             Expression::Cast(inner, cast_type) => {
-                let (physical_inner, variables) = inner.physical(physical_plan_creator)?;
-                Ok((
+                let (physical_inner, variables) = inner.physical();
+                (
                     Box::new(execution::Expression::Cast(physical_inner, cast_type.clone())),
                     variables,
-                ))
+                )
             }
             Expression::Subquery(node) => {
-                let (physical_node, node_variables) = node.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Expression::Subquery(physical_node)), node_variables))
+                let (physical_node, node_variables) = node.physical();
+                (Box::new(execution::Expression::Subquery(physical_node)), node_variables)
             }
             Expression::Coalesce(exprs) => {
                 let mut physical_exprs = Vec::with_capacity(exprs.len());
                 let mut variables = common::empty_variables();
                 for expr in exprs {
-                    let (physical_expr, expr_vars) = expr.physical(physical_plan_creator)?;
+                    let (physical_expr, expr_vars) = expr.physical();
                     physical_exprs.push(*physical_expr);
                     variables = common::merge(&variables, &expr_vars);
                 }
-                Ok((Box::new(execution::Expression::Coalesce(physical_exprs)), variables))
+                (Box::new(execution::Expression::Coalesce(physical_exprs)), variables)
             }
             Expression::NullIf(left, right) => {
-                let (physical_left, left_vars) = left.physical(physical_plan_creator)?;
-                let (physical_right, right_vars) = right.physical(physical_plan_creator)?;
+                let (physical_left, left_vars) = left.physical();
+                let (physical_right, right_vars) = right.physical();
                 let variables = common::merge(&left_vars, &right_vars);
-                Ok((
+                (
                     Box::new(execution::Expression::NullIf(physical_left, physical_right)),
                     variables,
-                ))
+                )
             }
         }
     }
@@ -402,150 +403,141 @@ pub(crate) enum LogicPrefixOp {
 }
 
 impl Formula {
-    pub(crate) fn physical(
-        &self,
-        physical_plan_creator: &mut PhysicalPlanCreator,
-    ) -> PhysicalResult<(Box<execution::Formula>, common::Variables)> {
+    pub(crate) fn physical(&self) -> (Box<execution::Formula>, common::Variables) {
         match self {
             Formula::InfixOperator(op, left_formula, right_formula) => {
-                let (left, left_variables) = left_formula.physical(physical_plan_creator)?;
-                let (right, right_variables) = right_formula.physical(physical_plan_creator)?;
+                let (left, left_variables) = left_formula.physical();
+                let (right, right_variables) = right_formula.physical();
                 let return_variables = common::merge(&left_variables, &right_variables);
 
                 match op {
-                    LogicInfixOp::And => Ok((Box::new(execution::Formula::And(left, right)), return_variables)),
-                    LogicInfixOp::Or => Ok((Box::new(execution::Formula::Or(left, right)), return_variables)),
+                    LogicInfixOp::And => (Box::new(execution::Formula::And(left, right)), return_variables),
+                    LogicInfixOp::Or => (Box::new(execution::Formula::Or(left, right)), return_variables),
                 }
             }
             Formula::PrefixOperator(op, child_formula) => match op {
                 LogicPrefixOp::Not => {
-                    let (child, child_variables) = child_formula.physical(physical_plan_creator)?;
-                    Ok((Box::new(execution::Formula::Not(child)), child_variables))
+                    let (child, child_variables) = child_formula.physical();
+                    (Box::new(execution::Formula::Not(child)), child_variables)
                 }
             },
-            Formula::Constant(b) => {
-                let node = Box::new(execution::Formula::Constant(*b));
-                let variables = common::Variables::default();
-
-                Ok((node, variables))
-            }
+            Formula::Constant(b) => (Box::new(execution::Formula::Constant(*b)), common::Variables::default()),
             Formula::Predicate(relation, left_expr, right_expr) => {
-                let (left, left_variables) = left_expr.physical(physical_plan_creator)?;
-                let (right, right_variables) = right_expr.physical(physical_plan_creator)?;
-                let physical_relation = relation.physical()?;
-
+                let (left, left_variables) = left_expr.physical();
+                let (right, right_variables) = right_expr.physical();
+                let physical_relation = relation.physical();
                 let return_variables = common::merge(&left_variables, &right_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::Predicate(physical_relation, left, right)),
                     return_variables,
-                ))
+                )
             }
             Formula::IsNull(expr) => {
-                let (physical_expr, variables) = expr.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Formula::IsNull(physical_expr)), variables))
+                let (physical_expr, variables) = expr.physical();
+                (Box::new(execution::Formula::IsNull(physical_expr)), variables)
             }
             Formula::IsNotNull(expr) => {
-                let (physical_expr, variables) = expr.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Formula::IsNotNull(physical_expr)), variables))
+                let (physical_expr, variables) = expr.physical();
+                (Box::new(execution::Formula::IsNotNull(physical_expr)), variables)
             }
             Formula::IsMissing(expr) => {
-                let (physical_expr, variables) = expr.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Formula::IsMissing(physical_expr)), variables))
+                let (physical_expr, variables) = expr.physical();
+                (Box::new(execution::Formula::IsMissing(physical_expr)), variables)
             }
             Formula::IsNotMissing(expr) => {
-                let (physical_expr, variables) = expr.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Formula::IsNotMissing(physical_expr)), variables))
+                let (physical_expr, variables) = expr.physical();
+                (Box::new(execution::Formula::IsNotMissing(physical_expr)), variables)
             }
             Formula::ExpressionPredicate(expr) => {
-                let (physical_expr, variables) = expr.physical(physical_plan_creator)?;
-                Ok((
+                let (physical_expr, variables) = expr.physical();
+                (
                     Box::new(execution::Formula::ExpressionPredicate(physical_expr)),
                     variables,
-                ))
+                )
             }
             Formula::Like(expr, pattern) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                let (physical_pattern, pattern_variables) = pattern.physical(physical_plan_creator)?;
+                let (physical_expr, expr_variables) = expr.physical();
+                let (physical_pattern, pattern_variables) = pattern.physical();
                 let return_variables = common::merge(&expr_variables, &pattern_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::Like(physical_expr, physical_pattern)),
                     return_variables,
-                ))
+                )
             }
             Formula::NotLike(expr, pattern) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                let (physical_pattern, pattern_variables) = pattern.physical(physical_plan_creator)?;
+                let (physical_expr, expr_variables) = expr.physical();
+                let (physical_pattern, pattern_variables) = pattern.physical();
                 let return_variables = common::merge(&expr_variables, &pattern_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::NotLike(physical_expr, physical_pattern)),
                     return_variables,
-                ))
+                )
             }
             Formula::ILike(expr, pattern) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                let (physical_pattern, pattern_variables) = pattern.physical(physical_plan_creator)?;
+                let (physical_expr, expr_variables) = expr.physical();
+                let (physical_pattern, pattern_variables) = pattern.physical();
                 let return_variables = common::merge(&expr_variables, &pattern_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::ILike(physical_expr, physical_pattern)),
                     return_variables,
-                ))
+                )
             }
             Formula::NotILike(expr, pattern) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                let (physical_pattern, pattern_variables) = pattern.physical(physical_plan_creator)?;
+                let (physical_expr, expr_variables) = expr.physical();
+                let (physical_pattern, pattern_variables) = pattern.physical();
                 let return_variables = common::merge(&expr_variables, &pattern_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::NotILike(physical_expr, physical_pattern)),
                     return_variables,
-                ))
+                )
             }
             Formula::In(expr, list) => {
-                let (physical_expr, mut variables) = expr.physical(physical_plan_creator)?;
+                let (physical_expr, mut variables) = expr.physical();
                 let mut physical_list = Vec::new();
                 for item in list {
-                    let (physical_item, item_variables) = item.physical(physical_plan_creator)?;
+                    let (physical_item, item_variables) = item.physical();
                     variables = common::merge(&variables, &item_variables);
                     physical_list.push(*physical_item);
                 }
-                Ok((
+                (
                     Box::new(execution::Formula::In(physical_expr, physical_list)),
                     variables,
-                ))
+                )
             }
             Formula::NotIn(expr, list) => {
-                let (physical_expr, mut variables) = expr.physical(physical_plan_creator)?;
+                let (physical_expr, mut variables) = expr.physical();
                 let mut physical_list = Vec::new();
                 for item in list {
-                    let (physical_item, item_variables) = item.physical(physical_plan_creator)?;
+                    let (physical_item, item_variables) = item.physical();
                     variables = common::merge(&variables, &item_variables);
                     physical_list.push(*physical_item);
                 }
-                Ok((
+                (
                     Box::new(execution::Formula::NotIn(physical_expr, physical_list)),
                     variables,
-                ))
+                )
             }
             Formula::InSubquery(expr, subquery) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
+                let (physical_expr, expr_variables) = expr.physical();
+                let (physical_sub, sub_variables) = subquery.physical();
                 let variables = common::merge(&expr_variables, &sub_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::InSubquery(physical_expr, physical_sub)),
                     variables,
-                ))
+                )
             }
             Formula::NotInSubquery(expr, subquery) => {
-                let (physical_expr, expr_variables) = expr.physical(physical_plan_creator)?;
-                let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
+                let (physical_expr, expr_variables) = expr.physical();
+                let (physical_sub, sub_variables) = subquery.physical();
                 let variables = common::merge(&expr_variables, &sub_variables);
-                Ok((
+                (
                     Box::new(execution::Formula::NotInSubquery(physical_expr, physical_sub)),
                     variables,
-                ))
+                )
             }
             Formula::Exists(subquery) => {
-                let (physical_sub, sub_variables) = subquery.physical(physical_plan_creator)?;
-                Ok((Box::new(execution::Formula::Exists(physical_sub)), sub_variables))
+                let (physical_sub, sub_variables) = subquery.physical();
+                (Box::new(execution::Formula::Exists(physical_sub)), sub_variables)
             }
             Formula::Between {
                 expr,
@@ -553,11 +545,11 @@ impl Formula {
                 upper,
                 negated,
             } => {
-                let (physical_expr, expr_vars) = expr.physical(physical_plan_creator)?;
-                let (physical_lower, lower_vars) = lower.physical(physical_plan_creator)?;
-                let (physical_upper, upper_vars) = upper.physical(physical_plan_creator)?;
+                let (physical_expr, expr_vars) = expr.physical();
+                let (physical_lower, lower_vars) = lower.physical();
+                let (physical_upper, upper_vars) = upper.physical();
                 let variables = common::merge(&common::merge(&expr_vars, &lower_vars), &upper_vars);
-                Ok((
+                (
                     Box::new(execution::Formula::Between {
                         expr: physical_expr,
                         lower: physical_lower,
@@ -565,18 +557,9 @@ impl Formula {
                         negated: *negated,
                     }),
                     variables,
-                ))
+                )
             }
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PhysicalPlanCreator;
-
-impl PhysicalPlanCreator {
-    pub(crate) fn new() -> Self {
-        PhysicalPlanCreator
     }
 }
 
@@ -591,15 +574,12 @@ impl NamedAggregate {
         NamedAggregate { aggregate, name_opt }
     }
 
-    pub(crate) fn physical(
-        &self,
-        physical_plan_creator: &mut PhysicalPlanCreator,
-    ) -> PhysicalResult<(execution::NamedAggregate, common::Variables)> {
-        let (physical_aggregate, expr_variables) = self.aggregate.physical(physical_plan_creator)?;
-        Ok((
+    pub(crate) fn physical(&self) -> (execution::NamedAggregate, common::Variables) {
+        let (physical_aggregate, expr_variables) = self.aggregate.physical();
+        (
             execution::NamedAggregate::new(physical_aggregate, self.name_opt.clone()),
             expr_variables,
-        ))
+        )
     }
 }
 
@@ -622,105 +602,111 @@ pub(crate) enum Aggregate {
 }
 
 impl Aggregate {
-    pub(crate) fn physical(
-        &self,
-        physical_plan_creator: &mut PhysicalPlanCreator,
-    ) -> PhysicalResult<(execution::Aggregate, common::Variables)> {
+    pub(crate) fn physical(&self) -> (execution::Aggregate, common::Variables) {
         match self {
             Aggregate::GroupAs(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let group_as_aggregate = execution::GroupAsAggregate::new();
-                let aggregate = execution::Aggregate::GroupAs(group_as_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::GroupAs(execution::GroupAsAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::Avg(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let avg_aggregate = execution::AvgAggregate::new();
-                let aggregate = execution::Aggregate::Avg(avg_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::Avg(execution::AvgAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::Count(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let count_aggregate = execution::CountAggregate::new();
-                let aggregate = execution::Aggregate::Count(count_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::Count(execution::CountAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::Sum(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let sum_aggregate = execution::SumAggregate::new();
-                let aggregate = execution::Aggregate::Sum(sum_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::Sum(execution::SumAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::First(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let first_aggregate = execution::FirstAggregate::new();
-                let aggregate = execution::Aggregate::First(first_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::First(execution::FirstAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::Last(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let last_aggregate = execution::LastAggregate::new();
-                let aggregate = execution::Aggregate::Last(last_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::Last(execution::LastAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::Min(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let min_aggregate = execution::MinAggregate::new();
-                let aggregate = execution::Aggregate::Min(min_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::Min(execution::MinAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::Max(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let max_aggregate = execution::MaxAggregate::new();
-                let aggregate = execution::Aggregate::Max(max_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::Max(execution::MaxAggregate::new(), *physical_named),
+                    variables,
+                )
             }
             Aggregate::ApproxCountDistinct(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                let approx_count_distinct_aggregate = execution::ApproxCountDistinctAggregate::new();
-                let aggregate =
-                    execution::Aggregate::ApproxCountDistinct(approx_count_distinct_aggregate, *physical_named);
-                Ok((aggregate, variables))
+                let (physical_named, variables) = named.physical();
+                (
+                    execution::Aggregate::ApproxCountDistinct(
+                        execution::ApproxCountDistinctAggregate::new(),
+                        *physical_named,
+                    ),
+                    variables,
+                )
             }
             Aggregate::CountDistinct(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                Ok((
+                let (physical_named, variables) = named.physical();
+                (
                     execution::Aggregate::CountDistinct(execution::CountDistinctAggregate::new(), *physical_named),
                     variables,
-                ))
+                )
             }
             Aggregate::SumDistinct(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                Ok((
+                let (physical_named, variables) = named.physical();
+                (
                     execution::Aggregate::SumDistinct(execution::SumDistinctAggregate::new(), *physical_named),
                     variables,
-                ))
+                )
             }
             Aggregate::AvgDistinct(named) => {
-                let (physical_named, variables) = named.physical(physical_plan_creator)?;
-                Ok((
+                let (physical_named, variables) = named.physical();
+                (
                     execution::Aggregate::AvgDistinct(execution::AvgDistinctAggregate::new(), *physical_named),
                     variables,
-                ))
+                )
             }
             Aggregate::PercentileDisc(percentile, column_name, ordering) => {
-                let variables = common::empty_variables();
-                let physical_ordering = ordering.physical()?;
-
+                let physical_ordering = ordering.physical();
                 let percentile_disc_aggregate = execution::PercentileDiscAggregate::new(*percentile, physical_ordering);
-                let aggregate =
-                    execution::Aggregate::PercentileDisc(percentile_disc_aggregate, column_name.unwrap_last());
-                Ok((aggregate, variables))
+                (
+                    execution::Aggregate::PercentileDisc(percentile_disc_aggregate, column_name.unwrap_last()),
+                    common::empty_variables(),
+                )
             }
             Aggregate::ApproxPercentile(percentile, column_name, ordering) => {
-                let variables = common::empty_variables();
-                let physical_ordering = ordering.physical()?;
-
+                let physical_ordering = ordering.physical();
                 let approx_percentile_aggregate =
                     execution::ApproxPercentileAggregate::new(*percentile, physical_ordering);
-                let aggregate =
-                    execution::Aggregate::ApproxPercentile(approx_percentile_aggregate, column_name.unwrap_last());
-                Ok((aggregate, variables))
+                (
+                    execution::Aggregate::ApproxPercentile(approx_percentile_aggregate, column_name.unwrap_last()),
+                    common::empty_variables(),
+                )
             }
         }
     }
@@ -737,14 +723,14 @@ pub(crate) enum Relation {
 }
 
 impl Relation {
-    pub(crate) fn physical(&self) -> PhysicalResult<execution::Relation> {
+    pub(crate) fn physical(&self) -> execution::Relation {
         match self {
-            Relation::Equal => Ok(execution::Relation::Equal),
-            Relation::NotEqual => Ok(execution::Relation::NotEqual),
-            Relation::MoreThan => Ok(execution::Relation::MoreThan),
-            Relation::LessThan => Ok(execution::Relation::LessThan),
-            Relation::GreaterEqual => Ok(execution::Relation::GreaterEqual),
-            Relation::LessEqual => Ok(execution::Relation::LessEqual),
+            Relation::Equal => execution::Relation::Equal,
+            Relation::NotEqual => execution::Relation::NotEqual,
+            Relation::MoreThan => execution::Relation::MoreThan,
+            Relation::LessThan => execution::Relation::LessThan,
+            Relation::GreaterEqual => execution::Relation::GreaterEqual,
+            Relation::LessEqual => execution::Relation::LessEqual,
         }
     }
 }
@@ -758,12 +744,12 @@ pub(crate) enum Ordering {
 }
 
 impl Ordering {
-    pub(crate) fn physical(&self) -> PhysicalResult<execution::Ordering> {
+    pub(crate) fn physical(&self) -> execution::Ordering {
         match self {
-            Ordering::Asc => Ok(execution::Ordering::Asc),
-            Ordering::Desc => Ok(execution::Ordering::Desc),
-            Ordering::AscNullsFirst => Ok(execution::Ordering::AscNullsFirst),
-            Ordering::DescNullsLast => Ok(execution::Ordering::DescNullsLast),
+            Ordering::Asc => execution::Ordering::Asc,
+            Ordering::Desc => execution::Ordering::Desc,
+            Ordering::AscNullsFirst => execution::Ordering::AscNullsFirst,
+            Ordering::DescNullsLast => execution::Ordering::DescNullsLast,
         }
     }
 }
@@ -776,7 +762,7 @@ mod test {
     #[test]
     fn test_relation_gen_physical() {
         let rel = Relation::Equal;
-        let ans = rel.physical().unwrap();
+        let ans = rel.physical();
         let expected = execution::Relation::Equal;
 
         assert_eq!(expected, ans);
@@ -789,8 +775,7 @@ mod test {
             Box::new(Formula::Constant(true)),
             Box::new(Formula::Constant(false)),
         );
-        let mut physical_plan_creator = PhysicalPlanCreator::new();
-        let (physical_formula, variables) = formula.physical(&mut physical_plan_creator).unwrap();
+        let (physical_formula, variables) = formula.physical();
         let expected_formula = execution::Formula::And(
             Box::new(execution::Formula::Constant(true)),
             Box::new(execution::Formula::Constant(false)),
@@ -805,8 +790,7 @@ mod test {
     #[test]
     fn test_expression_gen_physical() {
         let expr = Expression::Constant(common::Value::Int(1));
-        let mut physical_plan_creator = PhysicalPlanCreator::new();
-        let (physical_expr, variables) = expr.physical(&mut physical_plan_creator).unwrap();
+        let (physical_expr, variables) = expr.physical();
         let expected_formula = execution::Expression::Constant(common::Value::Int(1));
 
         let expected_variables = common::Variables::default();
@@ -847,8 +831,7 @@ mod test {
             )),
         );
 
-        let mut physical_plan_creator = PhysicalPlanCreator::new();
-        let (physical_formula, variables) = filter.physical(&mut physical_plan_creator).unwrap();
+        let (physical_formula, variables) = filter.physical();
 
         let expected_filtered_formula = execution::Formula::Predicate(
             execution::Relation::Equal,
@@ -940,8 +923,7 @@ mod test {
         let fields = vec![path_expr_b.clone()];
         let group_by = Node::GroupBy(fields, named_aggregates, Box::new(filter));
 
-        let mut physical_plan_creator = PhysicalPlanCreator::new();
-        let (physical_formula, variables) = group_by.physical(&mut physical_plan_creator).unwrap();
+        let (physical_formula, variables) = group_by.physical();
 
         let expected_filtered_formula = execution::Formula::Predicate(
             execution::Relation::Equal,
@@ -1024,8 +1006,7 @@ mod test {
             join_type: LogicalJoinType::Inner,
         };
 
-        let mut creator = PhysicalPlanCreator::new();
-        let result = hash_join.physical(&mut creator);
-        assert!(result.is_ok());
+        let (physical, _) = hash_join.physical();
+        assert!(matches!(*physical, execution::Node::HashJoin { .. }));
     }
 }

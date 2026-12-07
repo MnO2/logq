@@ -126,105 +126,36 @@ fn should_not_duplicate(expr: &Expression) -> bool {
         Expression::Subquery(_)
         | Expression::InSubquery(_, _)
         | Expression::NotInSubquery(_, _)
-        | Expression::Exists(_) => true,
-        Expression::FuncCall(name, args, within) => {
+        | Expression::Exists(_) => return true,
+        Expression::FuncCall(name, _, _)
             if matches!(
                 name.to_ascii_lowercase().as_str(),
                 "rand" | "random" | "shuffle" | "now"
-            ) {
-                return true;
-            }
-            args.iter().any(|arg| match arg {
-                SelectExpression::Expression(inner, _) => should_not_duplicate(inner),
-                SelectExpression::Star => false,
-            }) || within
-                .as_ref()
-                .is_some_and(|w| should_not_duplicate(&w.ordering_term.expr))
+            ) =>
+        {
+            return true;
         }
-        Expression::DistinctFuncCall(_, args) => args.iter().any(|arg| match arg {
-            SelectExpression::Expression(inner, _) => should_not_duplicate(inner),
-            SelectExpression::Star => false,
-        }),
-        Expression::BinaryOperator(_, l, r)
-        | Expression::Like(l, r)
-        | Expression::NotLike(l, r)
-        | Expression::ILike(l, r)
-        | Expression::NotILike(l, r) => should_not_duplicate(l) || should_not_duplicate(r),
-        Expression::UnaryOperator(_, inner)
-        | Expression::IsNull(inner)
-        | Expression::IsNotNull(inner)
-        | Expression::IsMissing(inner)
-        | Expression::IsNotMissing(inner)
-        | Expression::Cast(inner, _) => should_not_duplicate(inner),
-        Expression::In(inner, list) | Expression::NotIn(inner, list) => {
-            should_not_duplicate(inner) || list.iter().any(should_not_duplicate)
-        }
-        Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
-            should_not_duplicate(v) || should_not_duplicate(lo) || should_not_duplicate(hi)
-        }
-        Expression::CaseWhenExpression(cwe) => {
-            cwe.branches
-                .iter()
-                .any(|(c, t)| should_not_duplicate(c) || should_not_duplicate(t))
-                || cwe.else_expr.as_deref().is_some_and(should_not_duplicate)
-        }
-        Expression::Column(_) | Expression::Value(_) => false,
+        _ => {}
     }
+    let mut found = false;
+    expr.for_each_child(|child| {
+        if !found && should_not_duplicate(child) {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Recursively walk an expression, rewriting sugar nodes.
 /// Rewrites BETWEEN (Step 17), COALESCE/NULLIF (Step 21).
 pub(crate) fn desugar_expr(expr: Expression) -> Expression {
     match expr {
-        Expression::BinaryOperator(op, l, r) => {
-            Expression::BinaryOperator(op, Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r)))
-        }
-        Expression::UnaryOperator(op, inner) => Expression::UnaryOperator(op, Box::new(desugar_expr(*inner))),
-        Expression::CaseWhenExpression(cwe) => {
-            let branches = cwe
-                .branches
-                .into_iter()
-                .map(|(cond, then_e)| (desugar_expr(cond), desugar_expr(then_e)))
-                .collect();
-            let else_expr = cwe.else_expr.map(|e| Box::new(desugar_expr(*e)));
-            Expression::CaseWhenExpression(CaseWhenExpression { branches, else_expr })
-        }
         Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("coalesce") => {
             desugar_coalesce(name, args)
         }
         Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("nullif") => {
             desugar_nullif(name, args)
         }
-        Expression::FuncCall(name, args, within) => {
-            let args = args.into_iter().map(desugar_select_expr).collect();
-            let within = within.map(|w| {
-                WithinGroupClause::new(OrderByExpression::new(vec![OrderingTerm {
-                    expr: desugar_expr(w.ordering_term.expr),
-                    ordering: w.ordering_term.ordering,
-                }]))
-            });
-            Expression::FuncCall(name, args, within)
-        }
-        Expression::DistinctFuncCall(name, args) => {
-            let args = args.into_iter().map(desugar_select_expr).collect();
-            Expression::DistinctFuncCall(name, args)
-        }
-        Expression::IsNull(inner) => Expression::IsNull(Box::new(desugar_expr(*inner))),
-        Expression::IsNotNull(inner) => Expression::IsNotNull(Box::new(desugar_expr(*inner))),
-        Expression::IsMissing(inner) => Expression::IsMissing(Box::new(desugar_expr(*inner))),
-        Expression::IsNotMissing(inner) => Expression::IsNotMissing(Box::new(desugar_expr(*inner))),
-        Expression::Like(l, r) => Expression::Like(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
-        Expression::NotLike(l, r) => Expression::NotLike(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
-        Expression::ILike(l, r) => Expression::ILike(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
-        Expression::NotILike(l, r) => Expression::NotILike(Box::new(desugar_expr(*l)), Box::new(desugar_expr(*r))),
-        Expression::In(expr, list) => Expression::In(
-            Box::new(desugar_expr(*expr)),
-            list.into_iter().map(desugar_expr).collect(),
-        ),
-        Expression::NotIn(expr, list) => Expression::NotIn(
-            Box::new(desugar_expr(*expr)),
-            list.into_iter().map(desugar_expr).collect(),
-        ),
         Expression::InSubquery(expr, q) => {
             Expression::InSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
         }
@@ -232,6 +163,7 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
             Expression::NotInSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
         }
         Expression::Exists(q) => Expression::Exists(Box::new(desugar_query(*q))),
+        Expression::Subquery(stmt) => Expression::Subquery(Box::new(desugar_statement(*stmt))),
         Expression::Between(expr, lo, hi) => {
             // BETWEEN(x, lo, hi) → x >= lo AND x <= hi when `x` is safe to evaluate twice;
             // keep native `Between` when `x` contains a subquery or non-deterministic call.
@@ -278,10 +210,7 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
                 )),
             )
         }
-        Expression::Cast(inner, cast_type) => Expression::Cast(Box::new(desugar_expr(*inner)), cast_type),
-        Expression::Subquery(stmt) => Expression::Subquery(Box::new(desugar_statement(*stmt))),
-        // Leaf nodes — no children to recurse into
-        Expression::Column(_) | Expression::Value(_) => expr,
+        other => other.map_children(desugar_expr),
     }
 }
 

@@ -7,65 +7,7 @@ use hashbrown::{HashMap, HashSet};
 
 fn visit(expression: &Expression, visitor: &mut impl FnMut(&Expression)) {
     visitor(expression);
-    match expression {
-        Expression::BinaryOperator(_, left, right)
-        | Expression::Like(left, right)
-        | Expression::NotLike(left, right)
-        | Expression::ILike(left, right)
-        | Expression::NotILike(left, right) => {
-            visit(left, visitor);
-            visit(right, visitor);
-        }
-        Expression::UnaryOperator(_, inner)
-        | Expression::IsNull(inner)
-        | Expression::IsNotNull(inner)
-        | Expression::IsMissing(inner)
-        | Expression::IsNotMissing(inner)
-        | Expression::Cast(inner, _) => visit(inner, visitor),
-        Expression::In(inner, values) | Expression::NotIn(inner, values) => {
-            visit(inner, visitor);
-            for value in values {
-                visit(value, visitor);
-            }
-        }
-        Expression::InSubquery(inner, _) | Expression::NotInSubquery(inner, _) => {
-            visit(inner, visitor);
-        }
-        Expression::Exists(_) => {}
-        Expression::Between(value, lower, upper) | Expression::NotBetween(value, lower, upper) => {
-            for child in [value, lower, upper] {
-                visit(child, visitor);
-            }
-        }
-        Expression::FuncCall(_, args, within) => {
-            for argument in args {
-                if let SelectExpression::Expression(inner, _) = argument {
-                    visit(inner, visitor);
-                }
-            }
-            if let Some(within) = within {
-                visit(&within.ordering_term.expr, visitor);
-            }
-        }
-        Expression::DistinctFuncCall(_, args) => {
-            for argument in args {
-                if let SelectExpression::Expression(inner, _) = argument {
-                    visit(inner, visitor);
-                }
-            }
-        }
-        Expression::CaseWhenExpression(case) => {
-            for (condition, value) in &case.branches {
-                visit(condition, visitor);
-                visit(value, visitor);
-            }
-            if let Some(value) = &case.else_expr {
-                visit(value, visitor);
-            }
-        }
-        // A subquery has its own grouping scope and is planned independently.
-        Expression::Subquery(_) | Expression::Column(_) | Expression::Value(_) => {}
-    }
+    expression.for_each_child(|child| visit(child, visitor));
 }
 
 fn reserve_path(path: &PathExpr, reserved: &mut HashSet<String>) {
@@ -221,55 +163,7 @@ impl Binder {
             return Ok(());
         }
         let mut bound_out = bound_out;
-        match expression {
-            Expression::BinaryOperator(_, left, right)
-            | Expression::Like(left, right)
-            | Expression::NotLike(left, right)
-            | Expression::ILike(left, right)
-            | Expression::NotILike(left, right) => {
-                self.bind(left, bound_out.as_deref_mut())?;
-                self.bind(right, bound_out)?;
-            }
-            Expression::UnaryOperator(_, inner)
-            | Expression::IsNull(inner)
-            | Expression::IsNotNull(inner)
-            | Expression::IsMissing(inner)
-            | Expression::IsNotMissing(inner)
-            | Expression::Cast(inner, _) => self.bind(inner, bound_out)?,
-            Expression::In(inner, values) | Expression::NotIn(inner, values) => {
-                self.bind(inner, bound_out.as_deref_mut())?;
-                for value in values {
-                    self.bind(value, bound_out.as_deref_mut())?;
-                }
-            }
-            Expression::InSubquery(inner, _) | Expression::NotInSubquery(inner, _) => {
-                self.bind(inner, bound_out)?;
-            }
-            Expression::Exists(_) => {}
-            Expression::Between(value, lower, upper) | Expression::NotBetween(value, lower, upper) => {
-                self.bind(value, bound_out.as_deref_mut())?;
-                self.bind(lower, bound_out.as_deref_mut())?;
-                self.bind(upper, bound_out)?;
-            }
-            Expression::FuncCall(_, args, _) | Expression::DistinctFuncCall(_, args) => {
-                for argument in args {
-                    if let SelectExpression::Expression(inner, _) = argument {
-                        self.bind(inner, bound_out.as_deref_mut())?;
-                    }
-                }
-            }
-            Expression::CaseWhenExpression(case) => {
-                for (condition, value) in &mut case.branches {
-                    self.bind(condition, bound_out.as_deref_mut())?;
-                    self.bind(value, bound_out.as_deref_mut())?;
-                }
-                if let Some(value) = &mut case.else_expr {
-                    self.bind(value, bound_out)?;
-                }
-            }
-            Expression::Subquery(_) | Expression::Column(_) | Expression::Value(_) => {}
-        }
-        Ok(())
+        expression.try_for_each_child_mut(|child| self.bind(child, bound_out.as_deref_mut()))
     }
 }
 
@@ -487,112 +381,16 @@ impl CompoundBinder<'_> {
             }
         }
 
-        Ok(match expr {
+        match expr {
             Expression::Column(path) => {
                 if let Some(rebuilt) = match_group_key_prefix(path, self.keys, self.local_aliases) {
-                    Expression::Column(rebuilt)
+                    Ok(Expression::Column(rebuilt))
                 } else {
-                    return Err(ParseError::GroupByFieldsMismatch);
+                    Err(ParseError::GroupByFieldsMismatch)
                 }
             }
-            Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => expr.clone(),
-            Expression::BinaryOperator(op, l, r) => Expression::BinaryOperator(
-                op.clone(),
-                Box::new(self.rewrite_expr(l, None)?),
-                Box::new(self.rewrite_expr(r, None)?),
-            ),
-            Expression::UnaryOperator(op, inner) => {
-                Expression::UnaryOperator(op.clone(), Box::new(self.rewrite_expr(inner, None)?))
-            }
-            Expression::FuncCall(name, args, within) => {
-                let new_args = args
-                    .iter()
-                    .map(|arg| match arg {
-                        SelectExpression::Star => Ok(SelectExpression::Star),
-                        SelectExpression::Expression(inner, alias) => Ok(SelectExpression::Expression(
-                            Box::new(self.rewrite_expr(inner, None)?),
-                            alias.clone(),
-                        )),
-                    })
-                    .collect::<ParseResult<Vec<_>>>()?;
-                Expression::FuncCall(name.clone(), new_args, within.clone())
-            }
-            Expression::DistinctFuncCall(name, args) => {
-                let new_args = args
-                    .iter()
-                    .map(|arg| match arg {
-                        SelectExpression::Star => Ok(SelectExpression::Star),
-                        SelectExpression::Expression(inner, alias) => Ok(SelectExpression::Expression(
-                            Box::new(self.rewrite_expr(inner, None)?),
-                            alias.clone(),
-                        )),
-                    })
-                    .collect::<ParseResult<Vec<_>>>()?;
-                Expression::DistinctFuncCall(name.clone(), new_args)
-            }
-            Expression::CaseWhenExpression(cwe) => {
-                let branches = cwe
-                    .branches
-                    .iter()
-                    .map(|(c, t)| Ok((self.rewrite_expr(c, None)?, self.rewrite_expr(t, None)?)))
-                    .collect::<ParseResult<Vec<_>>>()?;
-                let else_expr = cwe
-                    .else_expr
-                    .as_ref()
-                    .map(|e| self.rewrite_expr(e, None).map(Box::new))
-                    .transpose()?;
-                Expression::CaseWhenExpression(ast::CaseWhenExpression { branches, else_expr })
-            }
-            Expression::IsNull(inner) => Expression::IsNull(Box::new(self.rewrite_expr(inner, None)?)),
-            Expression::IsNotNull(inner) => Expression::IsNotNull(Box::new(self.rewrite_expr(inner, None)?)),
-            Expression::IsMissing(inner) => Expression::IsMissing(Box::new(self.rewrite_expr(inner, None)?)),
-            Expression::IsNotMissing(inner) => Expression::IsNotMissing(Box::new(self.rewrite_expr(inner, None)?)),
-            Expression::Like(l, r) => Expression::Like(
-                Box::new(self.rewrite_expr(l, None)?),
-                Box::new(self.rewrite_expr(r, None)?),
-            ),
-            Expression::NotLike(l, r) => Expression::NotLike(
-                Box::new(self.rewrite_expr(l, None)?),
-                Box::new(self.rewrite_expr(r, None)?),
-            ),
-            Expression::ILike(l, r) => Expression::ILike(
-                Box::new(self.rewrite_expr(l, None)?),
-                Box::new(self.rewrite_expr(r, None)?),
-            ),
-            Expression::NotILike(l, r) => Expression::NotILike(
-                Box::new(self.rewrite_expr(l, None)?),
-                Box::new(self.rewrite_expr(r, None)?),
-            ),
-            Expression::In(inner, vals) => Expression::In(
-                Box::new(self.rewrite_expr(inner, None)?),
-                vals.iter()
-                    .map(|v| self.rewrite_expr(v, None))
-                    .collect::<ParseResult<Vec<_>>>()?,
-            ),
-            Expression::NotIn(inner, vals) => Expression::NotIn(
-                Box::new(self.rewrite_expr(inner, None)?),
-                vals.iter()
-                    .map(|v| self.rewrite_expr(v, None))
-                    .collect::<ParseResult<Vec<_>>>()?,
-            ),
-            Expression::InSubquery(inner, sub) => {
-                Expression::InSubquery(Box::new(self.rewrite_expr(inner, None)?), sub.clone())
-            }
-            Expression::NotInSubquery(inner, sub) => {
-                Expression::NotInSubquery(Box::new(self.rewrite_expr(inner, None)?), sub.clone())
-            }
-            Expression::Between(v, lo, hi) => Expression::Between(
-                Box::new(self.rewrite_expr(v, None)?),
-                Box::new(self.rewrite_expr(lo, None)?),
-                Box::new(self.rewrite_expr(hi, None)?),
-            ),
-            Expression::NotBetween(v, lo, hi) => Expression::NotBetween(
-                Box::new(self.rewrite_expr(v, None)?),
-                Box::new(self.rewrite_expr(lo, None)?),
-                Box::new(self.rewrite_expr(hi, None)?),
-            ),
-            Expression::Cast(inner, ty) => Expression::Cast(Box::new(self.rewrite_expr(inner, None)?), ty.clone()),
-        })
+            other => other.clone().try_map_children(|child| self.rewrite_expr(&child, None)),
+        }
     }
 }
 

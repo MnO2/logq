@@ -1,0 +1,218 @@
+//! Row execution: [`Record`] and the pull-based [`RecordStream`] operators (scan, filter,
+//! map, limit, distinct, grouping, joins, set operations). Records preserve insertion order;
+//! LIMIT stops pulling as soon as it has its rows.
+
+mod group_by;
+mod join;
+mod scan;
+mod setop;
+
+pub use group_by::GroupByStream;
+pub(crate) use join::{CrossJoinStream, HashJoinStream, LeftJoinStream, RowHashJoinSpec};
+#[cfg(test)]
+pub(crate) use join::{JoinKey, extract_key};
+pub(crate) use scan::ProjectionStream;
+pub use scan::{FilterStream, LimitStream, MapStream, OffsetStream};
+pub(crate) use setop::{DistinctStream, ExceptStream, IntersectStream, UnionStream, build_setop_right_set};
+
+use super::datasource::RecordRead;
+use super::types::StreamResult;
+use crate::common;
+use crate::common::types::{Value, VariableName, Variables};
+use crate::syntax::ast;
+use linked_hash_map::LinkedHashMap;
+use prettytable::Cell;
+use std::collections::VecDeque;
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Record {
+    variables: LinkedHashMap<String, Value>,
+}
+
+impl Record {
+    pub fn new(field_names: &[VariableName], data: Vec<Value>) -> Self {
+        let mut variables = LinkedHashMap::with_capacity(field_names.len());
+        for (i, v) in data.into_iter().enumerate() {
+            variables.insert(field_names[i].clone(), v);
+        }
+
+        Record { variables }
+    }
+
+    pub(crate) fn new_with_variables(variables: Variables) -> Self {
+        Record { variables }
+    }
+
+    pub(crate) fn into_variables(self) -> Variables {
+        self.variables
+    }
+
+    pub(crate) fn get(&self, field_name: &ast::PathExpr) -> Value {
+        common::types::get_value_by_path_expr(field_name, 0, &self.variables)
+    }
+
+    /// Get a reference to a value for a single-segment path. Returns None for
+    /// multi-segment paths or missing values (caller must fall back to get()).
+    #[inline]
+    pub(crate) fn get_ref(&self, field_name: &ast::PathExpr) -> Option<&Value> {
+        if field_name.path_segments.len() == 1 {
+            if let ast::PathSegment::AttrName(ref name) = field_name.path_segments[0] {
+                return self.variables.get(name);
+            }
+        }
+        None
+    }
+
+    /// Direct field access by bare name for focused record assertions.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get_field_value(&self, field_name: &str) -> Option<&Value> {
+        self.variables.get(field_name)
+    }
+
+    pub(crate) fn alias(&mut self, bindings: &[common::types::Binding]) {
+        for binding in bindings.iter() {
+            let val = if binding.path_expr.path_segments.is_empty() {
+                Value::Object(Box::new(self.variables.clone()))
+            } else {
+                common::types::get_value_by_path_expr(&binding.path_expr, 0, &self.variables)
+            };
+            self.variables.insert(binding.name.clone(), val);
+        }
+    }
+
+    pub(crate) fn project(&self, field_names: &[VariableName]) -> Record {
+        let mut variables = Variables::with_capacity(field_names.len());
+        for name in field_names {
+            if let Some(v) = self.variables.get(name) {
+                variables.insert(name.clone(), v.clone());
+            }
+        }
+        Record::new_with_variables(variables)
+    }
+
+    pub(crate) fn get_many(&self, field_names: &[ast::PathExpr]) -> Vec<Value> {
+        let mut ret = Vec::with_capacity(field_names.len());
+        for name in field_names {
+            let v = common::types::get_value_by_path_expr(name, 0, &self.variables);
+            ret.push(v);
+        }
+        ret
+    }
+
+    pub fn to_variables(&self) -> &Variables {
+        &self.variables as &Variables
+    }
+
+    pub fn to_tuples(&self) -> Vec<(VariableName, Value)> {
+        self.variables.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    pub fn into_tuples(self) -> Vec<(VariableName, Value)> {
+        self.variables.into_iter().collect()
+    }
+
+    pub(crate) fn to_row(&self) -> Vec<Cell> {
+        self.variables
+            .values()
+            .map(|val| match val {
+                Value::String(s) => Cell::new(s),
+                Value::Int(i) => Cell::new(&i.to_string()),
+                Value::Float(f) => Cell::new(&f.to_string()),
+                Value::Boolean(b) => Cell::new(&b.to_string()),
+                Value::Null => Cell::new("<null>"),
+                Value::DateTime(dt) => Cell::new(&dt.to_string()),
+                Value::HttpRequest(request) => Cell::new(&request.to_string()),
+                Value::Host(host) => Cell::new(&host.to_string()),
+                Value::Missing => Cell::new("<null>"),
+                Value::Object(_) => Cell::new("{...}"),
+                Value::Array(_) => Cell::new("[...]"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn merge(&self, other: &Record) -> Record {
+        let mut variables = self.variables.clone();
+        for (k, v) in other.variables.iter() {
+            variables.insert(k.clone(), v.clone());
+        }
+        Record { variables }
+    }
+
+    pub(crate) fn to_csv_record(&self) -> Vec<String> {
+        self.variables
+            .values()
+            .map(|val| match val {
+                Value::String(s) => s.to_string(),
+                Value::Int(i) => i.to_string(),
+                Value::Float(f) => f.to_string(),
+                Value::Boolean(b) => b.to_string(),
+                Value::Null => "<null>".to_string(),
+                Value::DateTime(dt) => dt.to_string(),
+                Value::HttpRequest(request) => request.to_string(),
+                Value::Host(host) => host.to_string(),
+                Value::Missing => "<null>".to_string(),
+                Value::Object(_) => "{...}".to_string(),
+                Value::Array(_) => "[...]".to_string(),
+            })
+            .collect()
+    }
+}
+
+pub trait RecordStream {
+    fn next(&mut self) -> StreamResult<Option<Record>>;
+    fn close(&self);
+    /// The operator and the choices it was built with, for `explain --analyze`; by default
+    /// its type name.
+    fn describe(&self) -> String {
+        crate::execution::plan_trace::short_type_name(std::any::type_name_of_val(self))
+    }
+    /// The streams this operator reads, for `explain --analyze`.
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        Vec::new()
+    }
+}
+
+pub struct InMemoryStream {
+    pub(crate) data: VecDeque<Record>,
+}
+
+impl InMemoryStream {
+    pub fn new(data: VecDeque<Record>) -> InMemoryStream {
+        InMemoryStream { data }
+    }
+}
+
+impl RecordStream for InMemoryStream {
+    fn next(&mut self) -> StreamResult<Option<Record>> {
+        Ok(self.data.pop_front())
+    }
+
+    fn close(&self) {}
+}
+
+pub(crate) struct LogFileStream {
+    pub(crate) reader: Box<dyn RecordRead>,
+}
+
+impl LogFileStream {
+    pub(crate) fn new(reader: Box<dyn RecordRead>) -> Self {
+        LogFileStream { reader }
+    }
+}
+
+impl RecordStream for LogFileStream {
+    fn next(&mut self) -> StreamResult<Option<Record>> {
+        if let Some(record) = self.reader.read_record()? {
+            Ok(Some(record))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn close(&self) {}
+}
+
+#[cfg(test)]
+#[path = "../stream_tests.rs"]
+mod tests;

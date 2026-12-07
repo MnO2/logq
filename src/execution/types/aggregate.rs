@@ -80,7 +80,6 @@ pub enum Aggregate {
 
 impl Aggregate {
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn add_record(&mut self, key: &Option<Tuple>, value: &Value) -> AggregateResult<()> {
         match self {
             Aggregate::GroupAs(agg, _) => agg.add_record(key, value),

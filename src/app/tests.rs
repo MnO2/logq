@@ -634,7 +634,7 @@ fn native_json_query_output_matches_existing_execution_and_limit_errors() {
         let registry = Arc::new(functions::register_all().unwrap());
         let query_ast = super::parse_query_input(query).unwrap();
         let node = super::plan_query(query, query_ast, sources, registry.clone()).unwrap();
-        let (plan, variables) = node.physical(&mut logical::types::PhysicalPlanCreator::new()).unwrap();
+        let (plan, variables) = node.physical();
         for memory in [None, Some(1024 * 1024), Some(1)] {
             for array in [true, false] {
                 let native = plan.get_output_with_memory_limit(variables.clone(), registry.clone(), 1, memory);
@@ -744,8 +744,7 @@ fn run_to_bytes(
     let q = parse_query_input(query_str)?;
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let mut physical_plan_creator = logical::types::PhysicalPlanCreator::new();
-    let (physical_plan, variables) = node.physical(&mut physical_plan_creator)?;
+    let (physical_plan, variables) = node.physical();
     let stream = physical_plan.get_output_with_memory_limit(variables, registry, threads, None)?;
     let mut bytes = Vec::new();
     match output_mode {
@@ -792,6 +791,7 @@ fn test_run_explain_mode() {
 
     let data_source = common::types::DataSource::File(file_path, file_format.clone(), table_name.clone());
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
+    explain(query_str, data_sources.clone()).unwrap();
     let rows = run_to_vec(query_str, data_sources, 1).unwrap();
 
     assert_eq!(
@@ -2944,8 +2944,7 @@ fn star_zero_dom_clean_and_dirty_lines_match_row_oracle_byte_for_byte() {
             .collect();
             let q = parse_query_input(query).unwrap();
             let node = plan_query(query, q, sources, registry.clone()).unwrap();
-            let mut creator = logical::types::PhysicalPlanCreator::new();
-            let (physical_plan, variables) = node.physical(&mut creator).unwrap();
+            let (physical_plan, variables) = node.physical();
 
             let star_stream = physical_plan
                 .get_output_with_memory_limit(variables.clone(), registry.clone(), 2, None)

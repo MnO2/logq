@@ -73,8 +73,10 @@ impl Number {
 /// Where [`Scanner::parse_string`] left the decoded text.
 #[derive(Clone, Copy)]
 enum Text {
-    /// No escapes: the content is the input span.
-    Span(usize, usize),
+    /// No escapes: the content is the input span `start..end`, and `ascii` records whether
+    /// `find_special` proved every byte in `start..end` has its high bit clear (valid UTF-8
+    /// without re-scanning).
+    Span { start: usize, end: usize, ascii: bool },
     /// Escapes were decoded into the scratch buffer.
     Scratch,
 }
@@ -222,20 +224,11 @@ fn find_special_swar(bytes: &[u8], mut pos: usize) -> (Option<usize>, bool) {
 struct Scanner<'a, const WINDOW: bool> {
     bytes: &'a [u8],
     pos: usize,
-    /// Whether the last [`Text::Span`] from [`Scanner::parse_string`] is pure
-    /// ASCII, straight from the string scan. Only fresh for the span that
-    /// call returned: [`Scanner::validate_text`] must run before the next
-    /// `parse_string`.
-    span_ascii: bool,
 }
 
 impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            span_ascii: false,
-        }
+        Self { bytes, pos: 0 }
     }
 
     #[inline]
@@ -273,33 +266,35 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     /// Validates a string the caller will not resolve into UTF-8 text (an
     /// ignored value, an ignored object key, or a root key compared as
     /// bytes), so that an accepted window line is valid UTF-8 in full,
-    /// exactly as `read_line` required. Must run right after the
-    /// `parse_string` that produced `text`: a span its scan saw as pure
-    /// ASCII needs no second look.
+    /// exactly as `read_line` required. A span its scan proved pure ASCII
+    /// needs no second look.
     #[inline]
     fn validate_text(&self, text: Text) -> Fast<()> {
-        if WINDOW && !self.span_ascii {
-            if let Text::Span(start, end) = text {
+        if WINDOW {
+            if let Text::Span {
+                start,
+                end,
+                ascii: false,
+            } = text
+            {
                 self.str_span(start, end)?;
             }
         }
         Ok(())
     }
 
-    /// A span's text while `span_ascii` is fresh for it: pure-ASCII spans
-    /// convert without being read again, everything else takes the checked
-    /// conversion. Only for the span the last `parse_string` returned.
+    /// A span's text: pure-ASCII spans convert without being read again,
+    /// everything else takes the checked conversion.
     #[inline]
-    fn trusted_span(&self, start: usize, end: usize) -> Fast<&'a str> {
-        if self.span_ascii {
+    fn trusted_span(&self, start: usize, end: usize, ascii: bool) -> Fast<&'a str> {
+        if ascii {
             let span = &self.bytes[start..end];
             debug_assert!(span.is_ascii());
-            // SAFETY: `span_ascii` was set by the `parse_string` call that
-            // produced exactly this span, from the string scan seeing every
-            // scanned byte's high bit clear; an all-ASCII span is valid
-            // UTF-8. `find_special`'s flag is tested exhaustively against a
-            // byte-at-a-time model, and every test build re-checks the span
-            // through the debug assertion above.
+            // SAFETY: `ascii` is bundled directly into the `Text::Span` produced
+            // by `parse_string` from the string scan seeing every scanned byte's
+            // high bit clear; an all-ASCII span is valid UTF-8. `find_special`'s
+            // flag is tested exhaustively against a byte-at-a-time model, and
+            // every test build re-checks the span through the debug assertion above.
             Ok(unsafe { std::str::from_utf8_unchecked(span) })
         } else {
             self.str_span(start, end)
@@ -307,15 +302,13 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     }
 
     /// The decoded text: the input span, or the scratch escapes landed in.
-    /// Like [`Scanner::trusted_span`], only valid right after the
-    /// `parse_string` that produced `text`.
     #[inline]
     fn resolve_text<'b>(&self, scratch: &'b str, text: Text) -> Fast<&'b str>
     where
         'a: 'b,
     {
         match text {
-            Text::Span(start, end) => self.trusted_span(start, end),
+            Text::Span { start, end, ascii } => self.trusted_span(start, end, ascii),
             Text::Scratch => Ok(scratch),
         }
     }
@@ -328,7 +321,7 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         'a: 'b,
     {
         match text {
-            Text::Span(start, end) => &self.bytes[start..end],
+            Text::Span { start, end, .. } => &self.bytes[start..end],
             Text::Scratch => scratch.as_bytes(),
         }
     }
@@ -366,8 +359,11 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         match self.bytes[special] {
             b'"' => {
                 self.pos += 1;
-                self.span_ascii = !high;
-                return Ok(Text::Span(start, special));
+                return Ok(Text::Span {
+                    start,
+                    end: special,
+                    ascii: !high,
+                });
             }
             b'\\' => {}
             _ => return Err(FastError::Bail),
@@ -385,7 +381,6 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 b'"' => {
                     self.pos += 1;
                     // Scratch text was validated chunk by chunk above.
-                    self.span_ascii = false;
                     return Ok(Text::Scratch);
                 }
                 b'\\' => {}
@@ -966,14 +961,16 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                     let retained: Option<(Cow<'a, str>, Option<&JsonFieldProjection>)> = match children {
                         None => {
                             let text: Cow<'a, str> = match key {
-                                Text::Span(start, end) => Cow::Borrowed(self.trusted_span(start, end)?),
+                                Text::Span { start, end, ascii } => {
+                                    Cow::Borrowed(self.trusted_span(start, end, ascii)?)
+                                }
                                 Text::Scratch => Cow::Owned(scratch.clone()),
                             };
                             Some((text, None))
                         }
                         Some(fields) => match key {
-                            Text::Span(start, end) => {
-                                let key_str = self.trusted_span(start, end)?;
+                            Text::Span { start, end, ascii } => {
+                                let key_str = self.trusted_span(start, end, ascii)?;
                                 fields.get(key_str).map(|child| (Cow::Borrowed(key_str), Some(child)))
                             }
                             Text::Scratch => fields
@@ -1258,7 +1255,7 @@ pub(crate) fn decode_fast(line: &str, roots: Option<(&mut KeyResolver, &[JsonFie
         let retained: Option<(Cow<'_, str>, Option<&JsonFieldProjection>)> = match &mut roots {
             None => {
                 let text = match key {
-                    Text::Span(start, end) => Cow::Borrowed(scanner.trusted_span(start, end)?),
+                    Text::Span { start, end, ascii } => Cow::Borrowed(scanner.trusted_span(start, end, ascii)?),
                     Text::Scratch => Cow::Owned(scratch.clone()),
                 };
                 Some((text, None))
@@ -1267,9 +1264,10 @@ pub(crate) fn decode_fast(line: &str, roots: Option<(&mut KeyResolver, &[JsonFie
                 let field = keys.resolve(position, scanner.text_bytes(&scratch, key));
                 match (field, key) {
                     (None, _) => None,
-                    (Some(idx), Text::Span(start, end)) => {
-                        Some((Cow::Borrowed(scanner.trusted_span(start, end)?), Some(&fields[idx])))
-                    }
+                    (Some(idx), Text::Span { start, end, ascii }) => Some((
+                        Cow::Borrowed(scanner.trusted_span(start, end, ascii)?),
+                        Some(&fields[idx]),
+                    )),
                     (Some(idx), Text::Scratch) => Some((Cow::Owned(scratch.clone()), Some(&fields[idx]))),
                 }
             }

@@ -315,52 +315,7 @@ pub(crate) fn push_filters_below_joins(node: Node) -> Node {
                 other => Node::Filter(formula, Box::new(other)),
             }
         }
-        Node::Map(named, child) => Node::Map(named, Box::new(push_filters_below_joins(*child))),
-        Node::GroupBy(keys, aggs, child) => Node::GroupBy(keys, aggs, Box::new(push_filters_below_joins(*child))),
-        Node::Limit(n, child) => Node::Limit(n, Box::new(push_filters_below_joins(*child))),
-        Node::Offset(n, child) => Node::Offset(n, Box::new(push_filters_below_joins(*child))),
-        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(push_filters_below_joins(*child))),
-        Node::Distinct(child) => Node::Distinct(Box::new(push_filters_below_joins(*child))),
-        Node::CrossJoin(l, r) => Node::CrossJoin(
-            Box::new(push_filters_below_joins(*l)),
-            Box::new(push_filters_below_joins(*r)),
-        ),
-        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
-            Box::new(push_filters_below_joins(*l)),
-            Box::new(push_filters_below_joins(*r)),
-            cond,
-        ),
-        Node::HashJoin {
-            left,
-            right,
-            equi_keys,
-            residual,
-            join_type,
-        } => Node::HashJoin {
-            left: Box::new(push_filters_below_joins(*left)),
-            right: Box::new(push_filters_below_joins(*right)),
-            equi_keys,
-            residual,
-            join_type,
-        },
-        Node::Union(l, r) => Node::Union(
-            Box::new(push_filters_below_joins(*l)),
-            Box::new(push_filters_below_joins(*r)),
-        ),
-        Node::Intersect(l, r, all) => Node::Intersect(
-            Box::new(push_filters_below_joins(*l)),
-            Box::new(push_filters_below_joins(*r)),
-            all,
-        ),
-        Node::Except(l, r, all) => Node::Except(
-            Box::new(push_filters_below_joins(*l)),
-            Box::new(push_filters_below_joins(*r)),
-            all,
-        ),
-        Node::Alias(alias, preserve_bare, child) => {
-            Node::Alias(alias, preserve_bare, Box::new(push_filters_below_joins(*child)))
-        }
-        leaf @ Node::DataSource(..) => leaf,
+        other => other.map_children(push_filters_below_joins),
     }
 }
 
@@ -407,52 +362,7 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
             };
             Node::GroupBy(keys, aggs, Box::new(child))
         }
-        Node::Filter(f, child) => Node::Filter(f, Box::new(dedup_groupby_map_projections(*child))),
-        Node::Map(named, child) => Node::Map(named, Box::new(dedup_groupby_map_projections(*child))),
-        Node::Limit(n, child) => Node::Limit(n, Box::new(dedup_groupby_map_projections(*child))),
-        Node::Offset(n, child) => Node::Offset(n, Box::new(dedup_groupby_map_projections(*child))),
-        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(dedup_groupby_map_projections(*child))),
-        Node::Distinct(child) => Node::Distinct(Box::new(dedup_groupby_map_projections(*child))),
-        Node::CrossJoin(l, r) => Node::CrossJoin(
-            Box::new(dedup_groupby_map_projections(*l)),
-            Box::new(dedup_groupby_map_projections(*r)),
-        ),
-        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
-            Box::new(dedup_groupby_map_projections(*l)),
-            Box::new(dedup_groupby_map_projections(*r)),
-            cond,
-        ),
-        Node::HashJoin {
-            left,
-            right,
-            equi_keys,
-            residual,
-            join_type,
-        } => Node::HashJoin {
-            left: Box::new(dedup_groupby_map_projections(*left)),
-            right: Box::new(dedup_groupby_map_projections(*right)),
-            equi_keys,
-            residual,
-            join_type,
-        },
-        Node::Union(l, r) => Node::Union(
-            Box::new(dedup_groupby_map_projections(*l)),
-            Box::new(dedup_groupby_map_projections(*r)),
-        ),
-        Node::Intersect(l, r, all) => Node::Intersect(
-            Box::new(dedup_groupby_map_projections(*l)),
-            Box::new(dedup_groupby_map_projections(*r)),
-            all,
-        ),
-        Node::Except(l, r, all) => Node::Except(
-            Box::new(dedup_groupby_map_projections(*l)),
-            Box::new(dedup_groupby_map_projections(*r)),
-            all,
-        ),
-        Node::Alias(alias, preserve_bare, child) => {
-            Node::Alias(alias, preserve_bare, Box::new(dedup_groupby_map_projections(*child)))
-        }
-        leaf @ Node::DataSource(..) => leaf,
+        other => other.map_children(dedup_groupby_map_projections),
     }
 }
 
@@ -466,10 +376,9 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
 /// Applies when every aggregate is `COUNT(DISTINCT x)` of the same plain column `x`, `x` is not
 /// a key, and every key is a plain column.
 pub(crate) fn rewrite_count_distinct(node: Node) -> Node {
-    let recurse = |child: Box<Node>| Box::new(rewrite_count_distinct(*child));
     match node {
         Node::GroupBy(keys, aggregates, child) => {
-            let child = recurse(child);
+            let child = Box::new(rewrite_count_distinct(*child));
             let Some(column) = count_distinct_column(&keys, &aggregates) else {
                 return Node::GroupBy(keys, aggregates, child);
             };
@@ -486,32 +395,7 @@ pub(crate) fn rewrite_count_distinct(node: Node) -> Node {
                 .collect();
             Node::GroupBy(keys, counts, Box::new(Node::GroupBy(pair_keys, Vec::new(), child)))
         }
-        Node::Filter(f, child) => Node::Filter(f, recurse(child)),
-        Node::Map(named, child) => Node::Map(named, recurse(child)),
-        Node::Limit(n, child) => Node::Limit(n, recurse(child)),
-        Node::Offset(n, child) => Node::Offset(n, recurse(child)),
-        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, recurse(child)),
-        Node::Distinct(child) => Node::Distinct(recurse(child)),
-        Node::CrossJoin(l, r) => Node::CrossJoin(recurse(l), recurse(r)),
-        Node::LeftJoin(l, r, cond) => Node::LeftJoin(recurse(l), recurse(r), cond),
-        Node::HashJoin {
-            left,
-            right,
-            equi_keys,
-            residual,
-            join_type,
-        } => Node::HashJoin {
-            left: recurse(left),
-            right: recurse(right),
-            equi_keys,
-            residual,
-            join_type,
-        },
-        Node::Union(l, r) => Node::Union(recurse(l), recurse(r)),
-        Node::Intersect(l, r, all) => Node::Intersect(recurse(l), recurse(r), all),
-        Node::Except(l, r, all) => Node::Except(recurse(l), recurse(r), all),
-        Node::Alias(alias, preserve_bare, child) => Node::Alias(alias, preserve_bare, recurse(child)),
-        leaf @ Node::DataSource(..) => leaf,
+        other => other.map_children(rewrite_count_distinct),
     }
 }
 
@@ -549,64 +433,13 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
                 Node::Map(named, Box::new(child))
             }
         }
-        Node::Filter(f, child) => {
-            Node::Filter(f, Box::new(eliminate_redundant_star_maps(*child, has_outer_projection)))
-        }
         Node::GroupBy(keys, aggs, child) => {
             Node::GroupBy(keys, aggs, Box::new(eliminate_redundant_star_maps(*child, true)))
         }
-        Node::Limit(n, child) => Node::Limit(n, Box::new(eliminate_redundant_star_maps(*child, has_outer_projection))),
-        Node::Offset(n, child) => {
-            Node::Offset(n, Box::new(eliminate_redundant_star_maps(*child, has_outer_projection)))
+        Node::Filter(..) | Node::Limit(..) | Node::Offset(..) | Node::OrderBy(..) | Node::Distinct(..) => {
+            node.map_children(|c| eliminate_redundant_star_maps(c, has_outer_projection))
         }
-        Node::OrderBy(cols, ords, child) => Node::OrderBy(
-            cols,
-            ords,
-            Box::new(eliminate_redundant_star_maps(*child, has_outer_projection)),
-        ),
-        Node::Distinct(child) => Node::Distinct(Box::new(eliminate_redundant_star_maps(*child, has_outer_projection))),
-        Node::CrossJoin(l, r) => Node::CrossJoin(
-            Box::new(eliminate_redundant_star_maps(*l, false)),
-            Box::new(eliminate_redundant_star_maps(*r, false)),
-        ),
-        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
-            Box::new(eliminate_redundant_star_maps(*l, false)),
-            Box::new(eliminate_redundant_star_maps(*r, false)),
-            cond,
-        ),
-        Node::HashJoin {
-            left,
-            right,
-            equi_keys,
-            residual,
-            join_type,
-        } => Node::HashJoin {
-            left: Box::new(eliminate_redundant_star_maps(*left, false)),
-            right: Box::new(eliminate_redundant_star_maps(*right, false)),
-            equi_keys,
-            residual,
-            join_type,
-        },
-        Node::Union(l, r) => Node::Union(
-            Box::new(eliminate_redundant_star_maps(*l, false)),
-            Box::new(eliminate_redundant_star_maps(*r, false)),
-        ),
-        Node::Intersect(l, r, all) => Node::Intersect(
-            Box::new(eliminate_redundant_star_maps(*l, false)),
-            Box::new(eliminate_redundant_star_maps(*r, false)),
-            all,
-        ),
-        Node::Except(l, r, all) => Node::Except(
-            Box::new(eliminate_redundant_star_maps(*l, false)),
-            Box::new(eliminate_redundant_star_maps(*r, false)),
-            all,
-        ),
-        Node::Alias(alias, preserve_bare, child) => Node::Alias(
-            alias,
-            preserve_bare,
-            Box::new(eliminate_redundant_star_maps(*child, false)),
-        ),
-        leaf @ Node::DataSource(..) => leaf,
+        other => other.map_children(|c| eliminate_redundant_star_maps(c, false)),
     }
 }
 
@@ -878,52 +711,7 @@ pub(crate) fn push_having_below_groupby(node: Node) -> Node {
                 other => Node::Filter(formula, Box::new(other)),
             }
         }
-        Node::Map(named, child) => Node::Map(named, Box::new(push_having_below_groupby(*child))),
-        Node::GroupBy(keys, aggs, child) => Node::GroupBy(keys, aggs, Box::new(push_having_below_groupby(*child))),
-        Node::Limit(n, child) => Node::Limit(n, Box::new(push_having_below_groupby(*child))),
-        Node::Offset(n, child) => Node::Offset(n, Box::new(push_having_below_groupby(*child))),
-        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(push_having_below_groupby(*child))),
-        Node::Distinct(child) => Node::Distinct(Box::new(push_having_below_groupby(*child))),
-        Node::CrossJoin(l, r) => Node::CrossJoin(
-            Box::new(push_having_below_groupby(*l)),
-            Box::new(push_having_below_groupby(*r)),
-        ),
-        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
-            Box::new(push_having_below_groupby(*l)),
-            Box::new(push_having_below_groupby(*r)),
-            cond,
-        ),
-        Node::HashJoin {
-            left,
-            right,
-            equi_keys,
-            residual,
-            join_type,
-        } => Node::HashJoin {
-            left: Box::new(push_having_below_groupby(*left)),
-            right: Box::new(push_having_below_groupby(*right)),
-            equi_keys,
-            residual,
-            join_type,
-        },
-        Node::Union(l, r) => Node::Union(
-            Box::new(push_having_below_groupby(*l)),
-            Box::new(push_having_below_groupby(*r)),
-        ),
-        Node::Intersect(l, r, all) => Node::Intersect(
-            Box::new(push_having_below_groupby(*l)),
-            Box::new(push_having_below_groupby(*r)),
-            all,
-        ),
-        Node::Except(l, r, all) => Node::Except(
-            Box::new(push_having_below_groupby(*l)),
-            Box::new(push_having_below_groupby(*r)),
-            all,
-        ),
-        Node::Alias(alias, preserve_bare, child) => {
-            Node::Alias(alias, preserve_bare, Box::new(push_having_below_groupby(*child)))
-        }
-        leaf @ Node::DataSource(..) => leaf,
+        other => other.map_children(push_having_below_groupby),
     }
 }
 
@@ -981,52 +769,7 @@ pub(crate) fn push_limit_into_union_all(node: Node) -> Node {
             };
             Node::Limit(k, Box::new(child))
         }
-        Node::Offset(m, child) => Node::Offset(m, Box::new(push_limit_into_union_all(*child))),
-        Node::Filter(f, child) => Node::Filter(f, Box::new(push_limit_into_union_all(*child))),
-        Node::Map(named, child) => Node::Map(named, Box::new(push_limit_into_union_all(*child))),
-        Node::GroupBy(keys, aggs, child) => Node::GroupBy(keys, aggs, Box::new(push_limit_into_union_all(*child))),
-        Node::OrderBy(cols, ords, child) => Node::OrderBy(cols, ords, Box::new(push_limit_into_union_all(*child))),
-        Node::Distinct(child) => Node::Distinct(Box::new(push_limit_into_union_all(*child))),
-        Node::CrossJoin(l, r) => Node::CrossJoin(
-            Box::new(push_limit_into_union_all(*l)),
-            Box::new(push_limit_into_union_all(*r)),
-        ),
-        Node::LeftJoin(l, r, cond) => Node::LeftJoin(
-            Box::new(push_limit_into_union_all(*l)),
-            Box::new(push_limit_into_union_all(*r)),
-            cond,
-        ),
-        Node::HashJoin {
-            left,
-            right,
-            equi_keys,
-            residual,
-            join_type,
-        } => Node::HashJoin {
-            left: Box::new(push_limit_into_union_all(*left)),
-            right: Box::new(push_limit_into_union_all(*right)),
-            equi_keys,
-            residual,
-            join_type,
-        },
-        Node::Union(l, r) => Node::Union(
-            Box::new(push_limit_into_union_all(*l)),
-            Box::new(push_limit_into_union_all(*r)),
-        ),
-        Node::Intersect(l, r, all) => Node::Intersect(
-            Box::new(push_limit_into_union_all(*l)),
-            Box::new(push_limit_into_union_all(*r)),
-            all,
-        ),
-        Node::Except(l, r, all) => Node::Except(
-            Box::new(push_limit_into_union_all(*l)),
-            Box::new(push_limit_into_union_all(*r)),
-            all,
-        ),
-        Node::Alias(alias, preserve_bare, child) => {
-            Node::Alias(alias, preserve_bare, Box::new(push_limit_into_union_all(*child)))
-        }
-        leaf @ Node::DataSource(..) => leaf,
+        other => other.map_children(push_limit_into_union_all),
     }
 }
 

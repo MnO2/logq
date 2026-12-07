@@ -463,9 +463,8 @@ fn table_source(
                 return None;
             }
         }
-        // Standard input is read once, in order, by the stream source's framer thread. Fixed
-        // formats keep the row reader on stdin: their batch scan reads some lines differently
-        // (`docs/verification.md`, section 7).
+        // Standard input is read once, in order, by the stream source's framer thread
+        // (auto-decompressing gzip and zstd streams by magic bytes).
         DataSource::Stdin(format, _)
             if chunked_budget_ok && crate::execution::datasource::stdin_reads_in_batches(format) =>
         {
@@ -915,7 +914,7 @@ fn parallel_aggregation_stream(
         return None;
     }
     // Grouping by a time bucket of a fixed-format timestamp has its own operator, which reads
-    // the lenient scan and never evaluates the bucket's `Map`; it keeps that plan.
+    // the fixed-format scan directly and never evaluates the bucket's `Map`; it keeps that plan.
     if Node::is_time_bucket_groupby(keys, source_node, ctx.variables) {
         return None;
     }

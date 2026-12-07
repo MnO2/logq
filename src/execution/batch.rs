@@ -76,6 +76,22 @@ pub(crate) enum ColumnValueRef<'a> {
 }
 
 impl TypedColumn {
+    /// Extract `row` as an owned [`Value`]. Mixed columns move their value out to avoid cloning
+    /// strings, objects, and arrays; other typed encodings decode only the selected row.
+    pub(crate) fn take_value(&mut self, row: usize) -> Value {
+        if let TypedColumn::Mixed { data, null, missing } = self {
+            if !missing.is_set(row) {
+                Value::Missing
+            } else if !null.is_set(row) {
+                Value::Null
+            } else {
+                std::mem::replace(&mut data[row], Value::Missing)
+            }
+        } else {
+            BatchToRowAdapter::extract_value(self, row)
+        }
+    }
+
     pub(crate) fn value_ref(&self, row: usize) -> ColumnValueRef<'_> {
         match self {
             Self::Utf8 {
@@ -338,6 +354,31 @@ pub struct ColumnBatch {
 }
 
 impl ColumnBatch {
+    /// Build a dense `Mixed`-column [`ColumnBatch`] from pre-transposed column value vectors.
+    pub(crate) fn from_mixed_columns(cols: Vec<Vec<Value>>, names: Vec<String>, len: usize) -> Self {
+        let columns = cols
+            .into_iter()
+            .map(|data| {
+                let mut null = Bitmap::all_set(len);
+                let mut missing = Bitmap::all_set(len);
+                for (i, v) in data.iter().enumerate() {
+                    match v {
+                        Value::Missing => missing.unset(i),
+                        Value::Null => null.unset(i),
+                        _ => {}
+                    }
+                }
+                TypedColumn::Mixed { data, null, missing }
+            })
+            .collect();
+        ColumnBatch {
+            columns,
+            names,
+            selection: SelectionVector::All,
+            len,
+        }
+    }
+
     /// When a selective filter leaves fewer than `1 / divisor` of rows active, compact into
     /// a dense batch so inactive string arenas and column storage are freed on the worker
     /// thread rather than held in reorder queues or dropped on the single consumer thread.
