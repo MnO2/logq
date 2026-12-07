@@ -95,7 +95,6 @@ fn rejects_leap_seconds_comma_fractions_and_text_outside_the_grammar() {
         "2026-12-06T10:20:30,5Z",
         "2026-12-06T10:20:30,5",
         "2026-04-07T10:13:47,25+05",
-        "2026-12-06T24:00:00Z",
         "2026-12-06T23:60:00Z",
         "2026-02-30T00:00:00Z",
         "2026-02-29",
@@ -104,7 +103,8 @@ fn rejects_leap_seconds_comma_fractions_and_text_outside_the_grammar() {
         "2026-13-01",
         "2026-00-01",
         "2026-01-00",
-        // Spellings outside the grammar (DuckDB reads some of them).
+        // Spellings outside the grammar (DuckDB reads some of them, `24:00` as the next midnight).
+        "2026-12-06T24:00:00Z",
         "",
         "2026",
         "2026-12",
