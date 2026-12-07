@@ -1270,6 +1270,262 @@ impl Gen<'_> {
         );
         Query { sql, model, compare }
     }
+
+    /// Randomized coverage of modern SQL features added across Batches 1–3:
+    /// 0: `ORDER BY <expr>` with input-row name binding (including SELECT alias shadowing `0 - x AS x`),
+    /// 1: 1-based positional `ORDER BY` ordinals (`ORDER BY 2 DESC, 1 ASC`) on scan and grouped queries,
+    /// 2: `FROM it AS t` and `FROM it t` mixing qualified `t.col` and bare `col`,
+    /// 3: `SELECT VALUE <col> FROM it ... ORDER BY <input_col>`.
+    fn modern_sql_query(&mut self, variant: usize) -> Query {
+        match variant % 4 {
+            0 => {
+                // `ORDER BY <arith_expr>` with optional shadowing alias `0 - x AS x`.
+                let shadow = self.rng.chance(60);
+                let col1 = if shadow {
+                    (
+                        "x".to_string(),
+                        E::Arith("-", Box::new(E::Lit(V::Int(0))), Box::new(E::Col("x"))),
+                    )
+                } else {
+                    ("c1".to_string(), self.expr(1))
+                };
+                let columns = [("c0".to_string(), self.column()), col1];
+                let filter = self.rng.chance(45).then(|| self.cond(1));
+                let ord_expr = E::Arith(
+                    self.rng.pick(&["+", "-", "*"]),
+                    Box::new(E::Col(self.rng.pick(&["x", "y"]))),
+                    Box::new(E::Lit(V::Int(self.rng.below(5) as i64 - 1))),
+                );
+                let ord_dir = self.rng.chance(50);
+                let tie_col = self.rng.pick(&["k", "c0"]).to_string();
+                let tie_dir = self.rng.chance(50);
+                let limit = self.limit();
+                let offset = self.offset();
+                let rng = &mut *self.rng;
+                let items: Vec<_> = columns.iter().map(|(c, e)| format!("{} as {c}", e.sql(rng))).collect();
+                let mut sql = format!("select {} from it", items.join(", "));
+                if let Some(c) = &filter {
+                    write!(sql, " where {}", c.sql(rng)).unwrap();
+                }
+                write!(
+                    sql,
+                    " order by {} {}, {tie_col} {}",
+                    ord_expr.sql(rng),
+                    if ord_dir { "desc" } else { "asc" },
+                    if tie_dir { "desc" } else { "asc" }
+                )
+                .unwrap();
+                if let Some(n) = limit {
+                    write!(sql, " limit {n}").unwrap();
+                }
+                if let Some(n) = offset {
+                    write!(sql, " offset {n}").unwrap();
+                }
+                let mut proj: Vec<_> = columns.iter().map(|(c, e)| format!("({c} {})", e.model())).collect();
+                proj.push(format!("(__ok_0 {})", ord_expr.model()));
+                let model_order = vec![("__ok_0".to_string(), ord_dir), (tie_col, tie_dir)];
+                let model = format!(
+                    "(scan 0 (proj {}) {} {} {} {})",
+                    proj.join(" "),
+                    where_model(&filter),
+                    order_model(&model_order),
+                    limit_model(limit),
+                    offset_model(offset)
+                );
+                Query {
+                    sql,
+                    model,
+                    compare: Compare::Exact,
+                }
+            }
+            1 => {
+                // 1-based positional `ORDER BY` ordinals on either a scan or GROUP BY query.
+                let filter = self.rng.chance(45).then(|| self.cond(1));
+                let limit = self.limit();
+                let offset = self.offset();
+                if self.rng.chance(50) {
+                    let columns: Vec<(String, E)> = (0..3).map(|i| (format!("c{i}"), self.expr(1))).collect();
+                    let pos1 = 1 + self.rng.below(3);
+                    let pos2 = 1 + (pos1 % 3);
+                    let dir1 = self.rng.chance(50);
+                    let dir2 = self.rng.chance(50);
+                    let rng = &mut *self.rng;
+                    let items: Vec<_> = columns.iter().map(|(c, e)| format!("{} as {c}", e.sql(rng))).collect();
+                    let mut sql = format!("select {} from it", items.join(", "));
+                    if let Some(c) = &filter {
+                        write!(sql, " where {}", c.sql(rng)).unwrap();
+                    }
+                    write!(
+                        sql,
+                        " order by {pos1} {}, {pos2} {}",
+                        if dir1 { "desc" } else { "asc" },
+                        if dir2 { "desc" } else { "asc" }
+                    )
+                    .unwrap();
+                    if let Some(n) = limit {
+                        write!(sql, " limit {n}").unwrap();
+                    }
+                    if let Some(n) = offset {
+                        write!(sql, " offset {n}").unwrap();
+                    }
+                    let proj: Vec<_> = columns.iter().map(|(c, e)| format!("({c} {})", e.model())).collect();
+                    let model_order = vec![(columns[pos1 - 1].0.clone(), dir1), (columns[pos2 - 1].0.clone(), dir2)];
+                    let model = format!(
+                        "(scan 0 (proj {}) {} {} {} {})",
+                        proj.join(" "),
+                        where_model(&filter),
+                        order_model(&model_order),
+                        limit_model(limit),
+                        offset_model(offset)
+                    );
+                    Query {
+                        sql,
+                        model,
+                        compare: Compare::Exact,
+                    }
+                } else {
+                    let agg_func = self.rng.pick(&["countstar", "count", "min", "max"]);
+                    let arg = (agg_func != "countstar").then(|| E::Col(self.rng.pick(&["x", "y", "s"])));
+                    let agg = Agg { func: agg_func, arg };
+                    let dir1 = self.rng.chance(50);
+                    let dir2 = self.rng.chance(50);
+                    let agg_first = self.rng.chance(50);
+                    let rng = &mut *self.rng;
+                    let agg_text = agg_sql(&agg, rng);
+                    let select_items = if agg_first {
+                        format!("{agg_text} as a0, k")
+                    } else {
+                        format!("k, {agg_text} as a0")
+                    };
+                    let mut sql = format!("select {select_items} from it");
+                    if let Some(c) = &filter {
+                        write!(sql, " where {}", c.sql(rng)).unwrap();
+                    }
+                    write!(
+                        sql,
+                        " group by k order by 2 {}, 1 {}",
+                        if dir1 { "desc" } else { "asc" },
+                        if dir2 { "desc" } else { "asc" }
+                    )
+                    .unwrap();
+                    if let Some(n) = limit {
+                        write!(sql, " limit {n}").unwrap();
+                    }
+                    if let Some(n) = offset {
+                        write!(sql, " offset {n}").unwrap();
+                    }
+                    let agg_model = match &agg.arg {
+                        None => "(a0 countstar)".to_string(),
+                        Some(e) => format!("(a0 {} {})", agg.func, e.model()),
+                    };
+                    let model_order = if agg_first {
+                        vec![("k".to_string(), dir1), ("a0".to_string(), dir2)]
+                    } else {
+                        vec![("a0".to_string(), dir1), ("k".to_string(), dir2)]
+                    };
+                    let model = format!(
+                        "(agg (keys k) (aggs {agg_model}) {} {} {} {})",
+                        where_model(&filter),
+                        order_model(&model_order),
+                        limit_model(limit),
+                        offset_model(offset)
+                    );
+                    Query {
+                        sql,
+                        model,
+                        compare: Compare::Exact,
+                    }
+                }
+            }
+            2 => {
+                // `FROM it AS t` and `FROM it t` mixing bare columns and qualified `t.col`.
+                let use_as = self.rng.chance(50);
+                let c0_name = self.rng.pick(&["k", "x", "y", "s"]);
+                let c1_name = self.rng.pick(&["k", "x", "y", "b"]);
+                let ord_name = self.rng.pick(&["k", "x", "y", "s"]);
+                let q0 = if self.rng.chance(50) {
+                    format!("t.{c0_name}")
+                } else {
+                    c0_name.to_string()
+                };
+                let q1 = if self.rng.chance(50) {
+                    format!("t.{c1_name}")
+                } else {
+                    c1_name.to_string()
+                };
+                let q_ord = if self.rng.chance(50) {
+                    format!("t.{ord_name}")
+                } else {
+                    ord_name.to_string()
+                };
+                let filter_col = self.rng.pick(&["k", "x", "b"]);
+                let filter_lit = self.literal();
+                let use_filter = self.rng.chance(60);
+                let filter_qual = if self.rng.chance(50) {
+                    format!("t.{filter_col}")
+                } else {
+                    filter_col.to_string()
+                };
+                let filter = use_filter.then(|| C::Cmp("!=", E::Col(filter_col), E::Lit(filter_lit.clone())));
+                let dir = self.rng.chance(50);
+                let limit = self.limit();
+                let rng = &mut *self.rng;
+                let from = if use_as { "from it as t" } else { "from it t" };
+                let mut sql = format!("select {q0} as c0, {q1} as c1 {from}");
+                if use_filter {
+                    write!(sql, " where {filter_qual} != {}", filter_lit.sql(rng)).unwrap();
+                }
+                write!(sql, " order by {q_ord} {}", if dir { "desc" } else { "asc" }).unwrap();
+                if let Some(n) = limit {
+                    write!(sql, " limit {n}").unwrap();
+                }
+                let model = format!(
+                    "(scan 0 (proj (c0 (col {c0_name})) (c1 (col {c1_name}))) {} (order ({ord_name} {})) {} (offset))",
+                    where_model(&filter),
+                    if dir { "desc" } else { "asc" },
+                    limit_model(limit)
+                );
+                Query {
+                    sql,
+                    model,
+                    compare: Compare::Exact,
+                }
+            }
+            _ => {
+                // `SELECT VALUE <col> FROM it [WHERE ...] ORDER BY <input_col> [LIMIT ...]`.
+                let val_col = self.rng.pick(&["k", "x", "y", "s", "b"]);
+                let ord_col = self.rng.pick(&["k", "x", "y", "s", "b"]);
+                let filter = self.rng.chance(50).then(|| self.cond(1));
+                let dir = self.rng.chance(50);
+                let limit = self.limit();
+                let offset = self.offset();
+                let rng = &mut *self.rng;
+                let mut sql = format!("select value {val_col} from it");
+                if let Some(c) = &filter {
+                    write!(sql, " where {}", c.sql(rng)).unwrap();
+                }
+                write!(sql, " order by {ord_col} {}", if dir { "desc" } else { "asc" }).unwrap();
+                if let Some(n) = limit {
+                    write!(sql, " limit {n}").unwrap();
+                }
+                if let Some(n) = offset {
+                    write!(sql, " offset {n}").unwrap();
+                }
+                let model = format!(
+                    "(scan 0 (proj ({val_col} (col {val_col}))) {} (order ({ord_col} {})) {} {})",
+                    where_model(&filter),
+                    if dir { "desc" } else { "asc" },
+                    limit_model(limit),
+                    offset_model(offset)
+                );
+                Query {
+                    sql,
+                    model,
+                    compare: Compare::Exact,
+                }
+            }
+        }
+    }
 }
 
 fn push_order_limit(
@@ -1461,10 +1717,12 @@ fn same_star_row(model: &[M], columns: &[String], json: &Json) -> bool {
 
 fn same_row(model: &[M], columns: &[String], json: &Json) -> bool {
     let Some(object) = json.as_object() else { return false };
-    object.len() == columns.len()
+    let visible = columns.iter().filter(|c| !c.starts_with("__ok_")).count();
+    object.len() == visible
         && columns
             .iter()
             .zip(model)
+            .filter(|(c, _)| !c.starts_with("__ok_"))
             .all(|(c, m)| object.get(c).is_some_and(|j| same_value(m, j)))
 }
 
@@ -1619,6 +1877,8 @@ const TOPN_QUERIES: usize = 4;
 
 /// `GROUP BY … HAVING …` queries per table (covering hidden aggregates and verified pushdown).
 const HAVING_QUERIES: usize = 6;
+/// Modern SQL feature queries per table (`ORDER BY` exprs & ordinals, `FROM it [AS] t`, `SELECT VALUE ... ORDER BY`).
+const MODERN_SQL_QUERIES: usize = 4;
 
 /// Run the model on a table and queries; returns `(sequential_answers, chunked_answers)` where
 /// `chunked_answers` models the exact 3-shard parallel task merge at `(cut1, cut2)` so even
@@ -1704,6 +1964,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         generated.extend((0..DISTINCT_QUERIES).map(|_| generator.distinct_query()));
         generated.extend((0..TOPN_QUERIES).map(|_| generator.topn_query()));
         generated.extend((0..HAVING_QUERIES).map(|_| generator.having_query()));
+        generated.extend((0..MODERN_SQL_QUERIES).map(|v| generator.modern_sql_query(v)));
         generated
     };
     let (seq_answers, chunked_answers) = model_answers(

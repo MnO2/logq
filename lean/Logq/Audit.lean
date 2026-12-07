@@ -124,7 +124,8 @@ assert_standard_axioms Sort.stableSort_get_eq_ranked
 -- LIMIT pushdown, outer ORDER BY/LIMIT, and SQL INTERSECT precedence).
 assert_standard_axioms SetOp.unionAll_chunks SetOp.intersect_batch_chunks SetOp.except_batch_chunks
   SetOp.intersect_all_count SetOp.intersect_distinct_count SetOp.except_all_count
-  SetOp.except_distinct_spec SetOp.partitionedIntersect_eq_intersect SetOp.partitionedExcept_eq_except
+  SetOp.except_distinct_count SetOp.except_distinct_spec
+  SetOp.partitionedIntersect_eq_intersect SetOp.partitionedExcept_eq_except
   SetOp.unionAll_take_pushdown SetOp.unionAll_offset_limit_pushdown
   SetOp.union_distinct_take_pushdown_unsound
   SetOp.unionAll_take_rightOnly_ne_outer SetOp.union_intersect_precedence_differs

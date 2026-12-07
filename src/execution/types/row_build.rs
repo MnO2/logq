@@ -848,12 +848,18 @@ impl Node {
                     variables,
                     registry,
                     threads,
-                    memory,
+                    memory.clone(),
                     left_roots.as_ref(),
                     None,
                     observer,
                 )?;
-                Ok(Box::new(ExceptStream::from_right_set(left_stream, right_set, *all)))
+                let except_stream: Box<dyn RecordStream> =
+                    Box::new(ExceptStream::from_right_set(left_stream, right_set, *all));
+                if *all {
+                    Ok(except_stream)
+                } else {
+                    Ok(Box::new(DistinctStream::new_with_memory_tracker(except_stream, memory)))
+                }
             }
             Node::Alias(alias, preserve_bare, child) => {
                 let mut child_roots = child.required_json_projection(&variables);

@@ -537,3 +537,108 @@ fn set_operations_outer_order_limit_and_intersect_precedence() {
         );
     }
 }
+
+#[test]
+fn except_deduplicates_left_rows_and_spills_with_empty_right() {
+    let dir = tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let empty_path = dir.path().join("empty.jsonl");
+    let a_bytes = concat!(
+        "{\"x\":1}\n",
+        "{\"x\":4}\n",
+        "{\"x\":2}\n",
+        "{\"x\":4}\n",
+        "{\"x\":4}\n",
+        "{\"x\":3}\n",
+        "{\"x\":3}\n",
+    )
+    .as_bytes();
+    let b_bytes = b"{\"x\":1}\n{\"x\":2}\n";
+    fs::write(&a_path, a_bytes).unwrap();
+    fs::write(&b_path, b_bytes).unwrap();
+    fs::write(&empty_path, b"").unwrap();
+
+    // `EXCEPT` (distinct) deduplicates surviving left rows in first-occurrence order,
+    // while `EXCEPT ALL` preserves duplicates (matching SQL and DuckDB).
+    let except_distinct_oracle =
+        run_setop_row_oracle(a_bytes, &b_path, "select x from a except select x from b", "csv");
+    assert!(except_distinct_oracle.status.success());
+    assert_eq!(String::from_utf8_lossy(&except_distinct_oracle.stdout), "4\n3\n");
+
+    let except_all_oracle = run_setop_row_oracle(a_bytes, &b_path, "select x from a except all select x from b", "csv");
+    assert!(except_all_oracle.status.success());
+    assert_eq!(String::from_utf8_lossy(&except_all_oracle.stdout), "4\n4\n4\n3\n3\n");
+
+    for threads in [1, 4] {
+        let distinct_batch = run_setop(
+            &a_path,
+            &b_path,
+            "select x from a except select x from b",
+            threads,
+            "csv",
+        );
+        assert!(distinct_batch.status.success());
+        assert_eq!(distinct_batch.stdout, except_distinct_oracle.stdout);
+
+        let all_batch = run_setop(
+            &a_path,
+            &b_path,
+            "select x from a except all select x from b",
+            threads,
+            "csv",
+        );
+        assert!(all_batch.status.success());
+        assert_eq!(all_batch.stdout, except_all_oracle.stdout);
+    }
+
+    // High-cardinality left table with empty right table must still deduplicate and spill
+    // cleanly under `--max-memory 256KiB`.
+    let big_left = dir.path().join("big_left.jsonl");
+    let mut buf = String::new();
+    for i in 0..4_000usize {
+        let k = (i * 19) % 2_000;
+        buf.push_str(&format!("{{\"x\":\"except-spill-{k:05}-padding-0123456789abcdef\"}}\n"));
+    }
+    fs::write(&big_left, buf.as_bytes()).unwrap();
+    let big_arg = format!("a:jsonl={}", big_left.display());
+    let empty_arg = format!("b:jsonl={}", empty_path.display());
+    let unbudgeted = run_setop(
+        &big_left,
+        &empty_path,
+        "select x from a except select x from b",
+        1,
+        "csv",
+    );
+    assert!(unbudgeted.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&unbudgeted.stdout).lines().count(),
+        2_000,
+        "EXCEPT with empty right must deduplicate 4,000 rows into 2,000 unique rows"
+    );
+    for threads in ["1", "4"] {
+        let spilled = run_cli(
+            &[
+                "query",
+                "--output",
+                "csv",
+                "--threads",
+                threads,
+                "--max-memory",
+                "256KiB",
+                "--table",
+                &big_arg,
+                "--table",
+                &empty_arg,
+                "select x from a except select x from b",
+            ],
+            None,
+        );
+        assert!(
+            spilled.status.success(),
+            "EXCEPT empty-right spill failed (threads={threads}): {}",
+            String::from_utf8_lossy(&spilled.stderr)
+        );
+        assert_eq!(spilled.stdout, unbudgeted.stdout);
+    }
+}

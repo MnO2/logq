@@ -24,8 +24,9 @@ Each row is a list of `(columnName, Value)` pairs (`Row`), keyed by
 * `except all left right`: builds a multiplicity map from `right` and streams `left`:
   - `all = true` (`EXCEPT ALL`): drops `r` while its remaining count in `right` is `> 0`
     (decrementing by 1), otherwise emits `r`.
-  - `all = false` (`EXCEPT`): emits `r` iff its key is absent from `right` (matching
-    `ExceptStream`'s exact behaviour, which does not deduplicate left rows).
+  - `all = false` (`EXCEPT`): emits the first occurrence of each distinct row `r` whose key
+    is absent from `right` (matching SQL / DuckDB set difference, implemented as
+    `Distinct(ExceptAntiFilter(left, right))`).
 
 ## Results
 
@@ -39,8 +40,10 @@ Each row is a list of `(columnName, Value)` pairs (`Row`), keyed by
   `EXCEPT ALL` equals `countKey k left - countKey k right`.
 * `intersect_distinct_count`: for every key `k`, `INTERSECT` emits `1` row with key `k` if
   `k` occurs in both `left` and `right`, and `0` otherwise.
-* `except_distinct_spec`: `EXCEPT` (`all = false`) equals filtering `left` to rows whose key
-  does not appear in `right`.
+* `except_distinct_count`: for every key `k`, `EXCEPT` emits `1` row with key `k` if `k`
+  occurs in `left` and does not occur in `right`, and `0` otherwise.
+* `except_distinct_spec`: `EXCEPT` (`all = false`) equals deduplicating `left` filtered to
+  rows whose key does not appear in `right`.
 -/
 
 namespace Logq.SetOp
@@ -90,6 +93,10 @@ def decBag (bag : Bag) (k : NamedKey) : Bag :=
 /-- Clear key `k` to 0 in `bag` (used by `INTERSECT` without `ALL`). -/
 def clearBag (bag : Bag) (k : NamedKey) : Bag :=
   fun k' => if k' = k then 0 else bag k'
+
+/-- Mark key `k` as already emitted (`1`) in `bag` (used by `EXCEPT` without `ALL`). -/
+def markBag (bag : Bag) (k : NamedKey) : Bag :=
+  fun k' => if k' = k then 1 else bag k'
 
 /-! ## UNION -/
 
@@ -190,7 +197,7 @@ def exceptLoop (all : Bool) (bag : Bag) : List Row → List Row × Bag
       if bag k > 0 then
         exceptLoop all bag rs
       else
-        let (out, bag') := exceptLoop all bag rs
+        let (out, bag') := exceptLoop all (markBag bag k) rs
         (r :: out, bag')
 
 /-- `EXCEPT` / `EXCEPT ALL`. -/
@@ -365,23 +372,85 @@ theorem except_all_count (k : NamedKey) (left right : List Row) :
     countKey k (except true left right) = countKey k left - countKey k right :=
   countKey_exceptLoop_all k (buildBag right) left
 
-theorem exceptLoop_false_eq_filter (bag : Bag) (left : List Row) :
-    (exceptLoop false bag left).1 = left.filter (fun r => bag (namedRowKey r) == 0) := by
-  induction left with
-  | nil => rfl
+theorem countKey_exceptLoop_distinct (k : NamedKey) (bag : Bag) (left : List Row) :
+    countKey k (exceptLoop false bag left).1 =
+      if countKey k left > 0 ∧ bag k = 0 then 1 else 0 := by
+  induction left generalizing bag with
+  | nil => simp [exceptLoop, countKey]
   | cons r rs ih =>
-    simp only [exceptLoop, Bool.false_eq_true, ite_false, List.filter_cons]
-    by_cases hpos : bag (namedRowKey r) > 0
-    · have hnz : (bag (namedRowKey r) == 0) = false := by
-        cases h : bag (namedRowKey r) <;> simp_all
-      simp [hpos, hnz, ih]
-    · have hz : bag (namedRowKey r) = 0 := by omega
-      simp [hz, ih]
+    simp only [exceptLoop, Bool.false_eq_true, ite_false]
+    rw [countKey_cons]
+    by_cases hkr : namedRowKey r = k
+    · subst hkr
+      by_cases hpos : bag (namedRowKey r) > 0
+      · simp only [hpos, ite_true]
+        rw [ih bag]
+        have hnz : bag (namedRowKey r) ≠ 0 := by omega
+        simp [hnz]
+      · have hz : bag (namedRowKey r) = 0 := by omega
+        simp only [hpos, ite_false, countKey_cons, ite_true]
+        rw [ih (markBag bag (namedRowKey r))]
+        simp [markBag, hz]
+    · by_cases hpos : bag (namedRowKey r) > 0
+      · simp only [hpos, ite_true, hkr, ite_false, Nat.zero_add]
+        exact ih bag
+      · simp only [hpos, ite_false, countKey_cons, hkr, Nat.zero_add]
+        rw [ih (markBag bag (namedRowKey r))]
+        have hne : k ≠ namedRowKey r := fun h => hkr h.symm
+        simp [markBag, hne]
 
-/-- **`EXCEPT` (distinct-right anti-filter):** matches `ExceptStream`'s exact filter semantics. -/
+/-- **`EXCEPT` (distinct) multiplicity:** each key appears once iff present in `left` and absent from `right`. -/
+theorem except_distinct_count (k : NamedKey) (left right : List Row) :
+    countKey k (except false left right) =
+      if countKey k left > 0 ∧ countKey k right = 0 then 1 else 0 :=
+  countKey_exceptLoop_distinct k (buildBag right) left
+
+private theorem dedup_filter_eq_exceptLoop (bag₀ : Bag) :
+    ∀ (left : List Row) (acc : List Row) (seen : List NamedKey),
+      ((left.filter fun r => bag₀ (namedRowKey r) == 0).foldl
+        (fun (st : List Row × List NamedKey) r =>
+          let k := namedRowKey r
+          if st.2.contains k then st else (st.1 ++ [r], st.2 ++ [k]))
+        (acc, seen)).1 =
+      acc ++ (exceptLoop false (fun k => if seen.contains k then 1 else bag₀ k) left).1
+  | [], acc, _ => by simp [exceptLoop]
+  | r :: rs, acc, seen => by
+    simp only [List.filter_cons, exceptLoop, Bool.false_eq_true, ite_false]
+    by_cases hzero : bag₀ (namedRowKey r) = 0
+    · simp only [hzero, beq_self_eq_true, ↓reduceIte, List.foldl_cons]
+      cases hseen : seen.contains (namedRowKey r) with
+      | true =>
+        simp only [↓reduceIte, Nat.one_pos]
+        exact dedup_filter_eq_exceptLoop bag₀ rs acc seen
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, Nat.not_lt_zero]
+        have hmark :
+            markBag (fun k => if seen.contains k = true then 1 else bag₀ k) (namedRowKey r) =
+            (fun k => if (seen ++ [namedRowKey r]).contains k = true then 1 else bag₀ k) := by
+          funext k
+          simp only [markBag, List.contains_append, List.contains_cons, List.contains_nil,
+            Bool.or_false, Bool.or_eq_true, beq_iff_eq]
+          by_cases hk : k = namedRowKey r
+          · subst hk; simp
+          · simp [hk]
+        rw [hmark]
+        rw [dedup_filter_eq_exceptLoop bag₀ rs (acc ++ [r]) (seen ++ [namedRowKey r])]
+        simp [List.append_assoc]
+    · have hbeq : (bag₀ (namedRowKey r) == 0) = false := by
+        cases h : bag₀ (namedRowKey r) <;> simp_all
+      have hpos : (if seen.contains (namedRowKey r) = true then 1 else bag₀ (namedRowKey r)) > 0 := by
+        cases seen.contains (namedRowKey r) <;> simp <;> omega
+      simp only [hbeq, Bool.false_eq_true, ↓reduceIte, hpos]
+      exact dedup_filter_eq_exceptLoop bag₀ rs acc seen
+
+/-- **`EXCEPT` (distinct) specification:** `except false left right` equals deduplicating
+`left` filtered to rows whose key does not appear in `right` (`Distinct(ExceptAntiFilter)`). -/
 theorem except_distinct_spec (left right : List Row) :
-    except false left right = left.filter (fun r => countKey (namedRowKey r) right == 0) :=
-  exceptLoop_false_eq_filter (buildBag right) left
+    except false left right = dedupNamed (left.filter (fun r => countKey (namedRowKey r) right == 0)) := by
+  unfold except dedupNamed
+  have h := dedup_filter_eq_exceptLoop (buildBag right) left [] []
+  simp only [List.nil_append, List.contains_nil, Bool.false_eq_true, ↓reduceIte] at h
+  exact h.symm
 
 /-! ## Partitioned hash spill for INTERSECT and EXCEPT -/
 
@@ -412,7 +481,7 @@ def exceptTaggedLoop (all : Bool) (bag : Bag) : List (Row × Nat) → List (Row 
       if bag k > 0 then
         exceptTaggedLoop all bag es
       else
-        let (out, bag') := exceptTaggedLoop all bag es
+        let (out, bag') := exceptTaggedLoop all (markBag bag k) es
         (e :: out, bag')
 
 private theorem intersectTaggedLoop_map_fst (all : Bool) (bag : Bag) (tagged : List (Row × Nat)) :
@@ -448,7 +517,7 @@ private theorem exceptTaggedLoop_map_fst (all : Bool) (bag : Bag) (tagged : List
       split
       · exact ih bag
       · simp only [List.map_cons]
-        exact congrArg (e.1 :: ·) (ih bag)
+        exact congrArg (e.1 :: ·) (ih (markBag bag (namedRowKey e.1)))
 
 private theorem intersectTaggedLoop_sublist (all : Bool) (bag : Bag) (tagged : List (Row × Nat)) :
     (intersectTaggedLoop all bag tagged).1.Sublist tagged := by
@@ -478,7 +547,7 @@ private theorem exceptTaggedLoop_sublist (all : Bool) (bag : Bag) (tagged : List
       simp only [exceptTaggedLoop, Bool.false_eq_true, ite_false]
       split
       · exact List.Sublist.cons e (ih bag)
-      · exact List.Sublist.cons_cons e (ih bag)
+      · exact List.Sublist.cons_cons e (ih (markBag bag (namedRowKey e.1)))
 
 private theorem buildBag_filter_eq (q : NamedKey → Bool) (right : List Row) (k : NamedKey)
     (hq : q k = true) :
@@ -563,7 +632,10 @@ private theorem exceptTaggedLoop_filter_comm (all : Bool) (q : NamedKey → Bool
         split
         · exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
         · simp only [List.filter_cons, hqe, Bool.false_eq_true, ↓reduceIte]
-          exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
+          apply exceptTaggedLoop_filter_comm false q es bag₁ _
+          intro k hqk
+          have hne : k ≠ namedRowKey e.1 := fun h => by rw [h, hqe] at hqk; cases hqk
+          simp [markBag, hne, hbag k hqk]
       | true =>
         simp only [↓reduceIte, exceptTaggedLoop, Bool.false_eq_true,
           hbag (namedRowKey e.1) hqe]
@@ -571,7 +643,11 @@ private theorem exceptTaggedLoop_filter_comm (all : Bool) (q : NamedKey → Bool
         · exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
         · simp only [List.filter_cons, hqe, ↓reduceIte]
           congr 1
-          exact exceptTaggedLoop_filter_comm false q es bag₁ bag₂ hbag
+          apply exceptTaggedLoop_filter_comm false q es _ _
+          intro k hqk
+          by_cases hk : k = namedRowKey e.1
+          · subst hk; simp [markBag]
+          · simp [markBag, hk, hbag k hqk]
 
 /-- **Partitioned hash spill for `INTERSECT [ALL]` equals sequential `INTERSECT [ALL]`.**
 Hash-partitioning `right` and sequence-tagged `left` (`left.zipIdx 0`) into `numParts` buckets

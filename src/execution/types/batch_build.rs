@@ -1052,7 +1052,13 @@ impl Node {
             crate::execution::batch_setop::BatchSetFilterOperator::new_except(left_stream, bag, all)
         }
         .with_right_plan(right_plan);
-        Some(Ok(Box::new(op) as Box<dyn BatchStream>))
+        let stream: Box<dyn BatchStream> = Box::new(op);
+        if !intersect && !all {
+            let distinct = crate::execution::batch_distinct::BatchDistinctOperator::new(stream)
+                .with_memory_tracker(memory.clone());
+            return Some(Ok(Box::new(distinct) as Box<dyn BatchStream>));
+        }
+        Some(Ok(stream))
     }
 
     fn build_alias_batch(
