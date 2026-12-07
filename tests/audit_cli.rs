@@ -231,3 +231,129 @@ fn cast_and_postfix_predicates_compose_with_spaced_operators() {
         assert_eq!(output.stdout, b"{\"x\":1}\n", "{predicate}");
     }
 }
+
+/// A date function whose result leaves chrono's timestamp range fails the query at its row:
+/// the rows before it are written, then the diagnostic, with exit status 1. This holds on the
+/// row pipeline (stdin on the row reader) and on the batch pipelines (stdin read in batches,
+/// and a file on one and four threads). `date_add` used to panic inside chrono and abort the
+/// process (exit status 101), as `date_trunc` and a day `time_bucket` did at the ends of the
+/// range.
+#[test]
+fn date_function_overflow_fails_at_its_row_without_panicking() {
+    let directory = tempfile::tempdir().unwrap();
+    let elb_line = |sent_bytes: &str| {
+        format!(
+            "2019-06-07T18:45:31.000001Z elb1 1.1.1.1:1 2.2.2.2:2 0.5 0.25 0.125 200 200 7 {sent_bytes} \
+             \"GET https://example.com:443/a?b=1 HTTP/1.1\" \"Mozilla/5.0 (X11) Agent\" cipher TLSv1.2\n"
+        )
+    };
+    let elb = ["12", "13", "9000000000000", "14"].map(elb_line).concat();
+    let jsonl = |amounts: [i64; 4], timestamp: &str| {
+        amounts
+            .iter()
+            .map(|n| format!("{{\"n\":{n},\"ts\":\"{timestamp}\"}}\n"))
+            .collect::<String>()
+    };
+    // Epoch seconds of chrono's first and last whole seconds.
+    let first = chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp();
+    let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp();
+    let overflow = "error: Numeric result exceeds the 64-bit integer range\n";
+    let midnight = "{\"n\":0,\"t\":\"1970-01-01 00:00:00 +01:00\"}\n";
+    let cases = [
+        // `TimeDelta::days` out of bounds.
+        (
+            "elb",
+            elb,
+            "select sent_bytes, date_add('day', sent_bytes, timestamp) as t from it",
+            concat!(
+                "{\"sent_bytes\":12,\"t\":\"2019-06-19 18:45:31.000001 +00:00\"}\n",
+                "{\"sent_bytes\":13,\"t\":\"2019-06-20 18:45:31.000001 +00:00\"}\n",
+            )
+            .to_string(),
+            overflow,
+        ),
+        // `TimeDelta::seconds` out of bounds, on ISO 8601 strings.
+        (
+            "jsonl",
+            jsonl([1, 2, i64::MAX, 3], "2019-06-07T18:45:31Z"),
+            "select n, date_add('second', n, ts) as t from it",
+            concat!(
+                "{\"n\":1,\"t\":\"2019-06-07 18:45:32 +00:00\"}\n",
+                "{\"n\":2,\"t\":\"2019-06-07 18:45:33 +00:00\"}\n",
+            )
+            .to_string(),
+            overflow,
+        ),
+        // In `TimeDelta`, past chrono's last date.
+        (
+            "jsonl",
+            jsonl([1, 2, 100_000_000, 3], "2019-06-07T18:45:31Z"),
+            "select n, date_add('day', n, ts) as t from it",
+            concat!(
+                "{\"n\":1,\"t\":\"2019-06-08 18:45:31 +00:00\"}\n",
+                "{\"n\":2,\"t\":\"2019-06-09 18:45:31 +00:00\"}\n",
+            )
+            .to_string(),
+            overflow,
+        ),
+        // The first instant at +01:00 reads 01:00 locally; its local midnight is out of range.
+        (
+            "jsonl",
+            jsonl([0, 0, first, 0], "1970-01-01T01:00:00+01:00"),
+            "select n, date_trunc('day', date_add('second', n, ts)) as t from it",
+            midnight.repeat(2),
+            overflow,
+        ),
+        // The last instant at +01:00 is past chrono's last local date.
+        (
+            "jsonl",
+            jsonl([0, 0, last, 0], "1970-01-01T01:00:00+01:00"),
+            "select n, time_bucket('1d', date_add('second', n, ts)) as t from it",
+            midnight.repeat(2),
+            "error: TimeInterval Not Supported Yet\n",
+        ),
+    ];
+    for (format, input, sql, written, error) in cases {
+        let path = directory.path().join(format!("input.{format}"));
+        std::fs::write(&path, &input).unwrap();
+        for (pipeline, source, threads) in [
+            ("row", "stdin", "1"),
+            ("stdin batch", "stdin", "1"),
+            ("file batch", "file", "1"),
+            ("file parallel", "file", "4"),
+        ] {
+            let table = match source {
+                "stdin" => format!("it:{format}=stdin"),
+                _ => format!("it:{format}={}", path.display()),
+            };
+            let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+            command
+                .args([
+                    "query",
+                    "--output",
+                    "ndjson",
+                    "--threads",
+                    threads,
+                    "--table",
+                    &table,
+                    sql,
+                ])
+                .stdin(match source {
+                    "stdin" => Stdio::from(std::fs::File::open(&path).unwrap()),
+                    _ => Stdio::null(),
+                });
+            if pipeline == "row" {
+                command.env("LOGQ_STDIN_ROW_READER", "1");
+            } else {
+                command.env_remove("LOGQ_STDIN_ROW_READER");
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{pipeline}: `{sql}`: {stderr}");
+            assert!(stderr.starts_with(error), "{pipeline}: `{sql}`: {stderr}");
+            assert!(stderr.contains("--> query:1:"), "{pipeline}: `{sql}`: {stderr}");
+            assert!(!stderr.contains("panicked"), "{pipeline}: `{sql}`: {stderr}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), written, "{pipeline}: `{sql}`");
+        }
+    }
+}

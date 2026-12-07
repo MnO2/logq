@@ -5,8 +5,8 @@ use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use chrono::Datelike;
-use chrono::Duration;
 use chrono::NaiveDate;
+use chrono::TimeDelta;
 use chrono::TimeZone;
 use chrono::Timelike;
 use ordered_float::OrderedFloat;
@@ -266,7 +266,9 @@ impl CompiledTimeBucket {
                 .and_then(|dt| dt.with_minute(0))
                 .and_then(|dt| dt.with_hour(dt.hour() / n * n)),
             Self::Days(n) => {
-                let day = i64::from(timestamp.date_naive().num_days_from_ce());
+                // `Datelike` reads the local date even when it is past chrono's last date or
+                // before its first, where `date_naive` panics; a bucket outside them is `None`.
+                let day = i64::from(timestamp.num_days_from_ce());
                 let n = i64::from(*n);
                 let bucket_day = day.div_euclid(n) * n;
                 i32::try_from(bucket_day)
@@ -435,13 +437,18 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(unit), Value::Int(amount)) => {
                 let dt = extract_timestamp(&args[2])?;
                 let duration = match unit.as_str() {
-                    "second" => Duration::seconds(*amount),
-                    "minute" => Duration::minutes(*amount),
-                    "hour" => Duration::hours(*amount),
-                    "day" => Duration::days(*amount),
+                    "second" => TimeDelta::try_seconds(*amount),
+                    "minute" => TimeDelta::try_minutes(*amount),
+                    "hour" => TimeDelta::try_hours(*amount),
+                    "day" => TimeDelta::try_days(*amount),
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
-                Ok(Value::DateTime(dt + duration))
+                // An amount outside `TimeDelta` (±i64::MAX milliseconds) or a result outside
+                // chrono's years -262143 to 262142 overflows, as checked Int64 arithmetic does.
+                duration
+                    .and_then(|duration| dt.checked_add_signed(duration))
+                    .map(Value::DateTime)
+                    .ok_or(ExpressionError::NumericOverflow)
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -478,23 +485,23 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::String(unit) => {
                 let dt = extract_timestamp(&args[1])?;
-                let new_dt = match unit.as_str() {
-                    "second" => dt.with_nanosecond(0).unwrap(),
-                    "minute" => dt.with_nanosecond(0).and_then(|d| d.with_second(0)).unwrap(),
+                let truncated = match unit.as_str() {
+                    "second" => dt.with_nanosecond(0),
+                    "minute" => dt.with_nanosecond(0).and_then(|d| d.with_second(0)),
                     "hour" => dt
                         .with_nanosecond(0)
                         .and_then(|d| d.with_second(0))
-                        .and_then(|d| d.with_minute(0))
-                        .unwrap(),
+                        .and_then(|d| d.with_minute(0)),
                     "day" => dt
                         .with_nanosecond(0)
                         .and_then(|d| d.with_second(0))
                         .and_then(|d| d.with_minute(0))
-                        .and_then(|d| d.with_hour(0))
-                        .unwrap(),
+                        .and_then(|d| d.with_hour(0)),
                     _ => return Err(ExpressionError::InvalidArguments),
                 };
-                Ok(Value::DateTime(new_dt))
+                // Truncating only moves the instant back, so `None` means the local boundary
+                // precedes chrono's first instant: an overflow, as for `date_add`.
+                truncated.map(Value::DateTime).ok_or(ExpressionError::NumericOverflow)
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -1117,5 +1124,306 @@ mod tests {
                 "bad={bad:?}"
             );
         }
+    }
+
+    /// chrono's first instant (`-262143-01-01T00:00:00Z`) seen at a UTC offset of `offset_secs`.
+    fn first_instant(offset_secs: i32) -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::DateTime::<chrono::Utc>::MIN_UTC.with_timezone(&chrono::FixedOffset::east_opt(offset_secs).unwrap())
+    }
+
+    /// chrono's last instant (`+262142-12-31T23:59:59.999999999Z`) seen at a UTC offset of
+    /// `offset_secs`.
+    fn last_instant(offset_secs: i32) -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&chrono::FixedOffset::east_opt(offset_secs).unwrap())
+    }
+
+    /// A UTC instant of a year that RFC 3339's four digits cannot spell.
+    fn utc(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> chrono::DateTime<chrono::FixedOffset> {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, second))
+            .unwrap()
+            .and_utc()
+            .fixed_offset()
+    }
+
+    /// An amount outside chrono's `TimeDelta` (±`i64::MAX` milliseconds), or a result outside
+    /// its timestamp range (years -262143 to 262142), is an overflow, as an `Int64` result
+    /// outside its range is. Both used to panic in chrono and abort the process.
+    #[test]
+    fn date_add_out_of_range_is_numeric_overflow() {
+        let r = make_registry();
+        let text = "2019-06-07T18:45:31.000001Z";
+        for timestamp in [make_datetime(text), Value::String(text.into())] {
+            for (unit, amount) in [
+                // Outside `TimeDelta`.
+                ("second", i64::MAX),
+                ("second", i64::MIN),
+                ("second", i64::MAX / 1_000 + 1),
+                ("minute", i64::MAX),
+                ("minute", i64::MIN),
+                ("hour", i64::MAX / 3_600),
+                ("hour", i64::MIN),
+                ("day", 9_000_000_000_000),
+                ("day", i64::MAX),
+                ("day", i64::MIN),
+                // Inside `TimeDelta`, past the last or before the first instant.
+                ("second", i64::MAX / 1_000),
+                ("second", -(i64::MAX / 1_000)),
+                ("day", 100_000_000),
+                ("day", -100_000_000),
+            ] {
+                assert_eq!(
+                    r.call(
+                        "date_add",
+                        &[Value::String(unit.into()), Value::Int(amount), timestamp.clone()]
+                    ),
+                    Err(ExpressionError::NumericOverflow),
+                    "date_add({unit}, {amount}, {timestamp:?})"
+                );
+            }
+        }
+    }
+
+    /// `date_add` reaches the first and the last whole second of the range exactly, keeping
+    /// the timestamp's offset; one second further overflows.
+    #[test]
+    fn date_add_reaches_the_ends_of_the_timestamp_range() {
+        let r = make_registry();
+        let start = chrono::DateTime::parse_from_rfc3339("2019-06-07T18:45:31+01:00").unwrap();
+        let first = first_instant(3_600);
+        let last = last_instant(3_600).with_nanosecond(0).unwrap();
+        for (end, step) in [(first, -1), (last, 1)] {
+            let amount = end.timestamp() - start.timestamp();
+            let reached = r.call(
+                "date_add",
+                &[
+                    Value::String("second".into()),
+                    Value::Int(amount),
+                    Value::DateTime(start),
+                ],
+            );
+            assert_eq!(reached, Ok(Value::DateTime(end)));
+            let Ok(Value::DateTime(reached)) = reached else {
+                unreachable!()
+            };
+            assert_eq!(reached.offset(), start.offset());
+            assert_eq!(
+                r.call(
+                    "date_add",
+                    &[
+                        Value::String("second".into()),
+                        Value::Int(amount + step),
+                        Value::DateTime(start),
+                    ]
+                ),
+                Err(ExpressionError::NumericOverflow)
+            );
+        }
+    }
+
+    /// Truncating the local clock moves the instant back by at most a day, which leaves the
+    /// range when the instant is within one UTC offset of the first instant: an overflow, as
+    /// `date_add` before the first instant is. `date_trunc` used to unwrap it and panic.
+    #[test]
+    fn date_trunc_before_the_first_instant_is_numeric_overflow() {
+        let r = make_registry();
+        for (offset_secs, in_range) in [
+            // The local clock reads 01:00 on chrono's first date.
+            (3_600, &["second", "minute", "hour"][..]),
+            // 00:30: the hour boundary is half an hour before the first instant.
+            (1_800, &["second", "minute"][..]),
+            // 23:00 on the day before chrono's first date.
+            (-3_600, &["second", "minute", "hour"][..]),
+        ] {
+            let timestamp = first_instant(offset_secs);
+            for unit in ["second", "minute", "hour", "day"] {
+                let expected = if in_range.contains(&unit) {
+                    Ok(Value::DateTime(timestamp))
+                } else {
+                    Err(ExpressionError::NumericOverflow)
+                };
+                assert_eq!(
+                    r.call("date_trunc", &[Value::String(unit.into()), Value::DateTime(timestamp)]),
+                    expected,
+                    "date_trunc({unit}, {timestamp:?})"
+                );
+            }
+        }
+        // At the last instant truncation stays in range, past chrono's last date included.
+        let last = last_instant(3_600);
+        for (unit, expected) in [
+            ("second", utc(262_142, 12, 31, 23, 59, 59)),
+            ("minute", utc(262_142, 12, 31, 23, 59, 0)),
+            ("hour", utc(262_142, 12, 31, 23, 0, 0)),
+            ("day", utc(262_142, 12, 31, 23, 0, 0)),
+        ] {
+            assert_eq!(
+                r.call("date_trunc", &[Value::String(unit.into()), Value::DateTime(last)]),
+                Ok(Value::DateTime(expected)),
+                "date_trunc({unit}, {last:?})"
+            );
+        }
+    }
+
+    /// A day bucket reads the local date without panicking when the local clock is past
+    /// chrono's last date or before its first; a bucket outside the range is the error the
+    /// shorter intervals already return there.
+    #[test]
+    fn time_bucket_days_outside_the_local_date_range_are_errors() {
+        let r = make_registry();
+        for timestamp in [last_instant(3_600), first_instant(-3_600)] {
+            assert_eq!(
+                r.call("time_bucket", &[Value::String("1d".into()), Value::DateTime(timestamp)]),
+                Err(ExpressionError::TimeIntervalNotSupported),
+                "{timestamp:?}"
+            );
+        }
+        // The last whole day of the range buckets as before.
+        let last_day = last_instant(0);
+        let midnight = utc(262_142, 12, 31, 0, 0, 0);
+        assert_eq!(
+            r.call("time_bucket", &[Value::String("1d".into()), Value::DateTime(last_day)]),
+            Ok(Value::DateTime(midnight))
+        );
+    }
+
+    /// The first and last instants are less than `TimeDelta::MAX` apart, so `date_diff`
+    /// cannot overflow in any unit (chrono's `signed_duration_since` is always in range).
+    #[test]
+    fn date_diff_spans_the_whole_timestamp_range() {
+        let r = make_registry();
+        let (first, last) = (first_instant(3_600), last_instant(-3_600));
+        let seconds = last.timestamp() - first.timestamp();
+        for (unit, per) in [("second", 1), ("minute", 60), ("hour", 3_600), ("day", 86_400)] {
+            assert_eq!(
+                r.call(
+                    "date_diff",
+                    &[
+                        Value::String(unit.into()),
+                        Value::DateTime(first),
+                        Value::DateTime(last),
+                    ]
+                ),
+                Ok(Value::Int(seconds / per)),
+                "{unit}"
+            );
+            assert_eq!(
+                r.call(
+                    "date_diff",
+                    &[
+                        Value::String(unit.into()),
+                        Value::DateTime(last),
+                        Value::DateTime(first),
+                    ]
+                ),
+                Ok(Value::Int(-seconds / per)),
+                "{unit}"
+            );
+        }
+    }
+
+    /// No date or time function panics: each one over the ends of the range at several
+    /// offsets, leap seconds, extreme amounts and epochs, every unit and several intervals
+    /// returns a value or an error.
+    #[test]
+    fn date_functions_return_values_or_errors_on_extreme_arguments() {
+        let r = make_registry();
+        let mut timestamps = vec![
+            // Leap seconds (chrono represents :60 as 59 s and 1e9+ ns).
+            Value::String("2016-12-31T23:59:60.5+01:00".into()),
+            Value::String("2016-12-31T23:59:60Z".into()),
+            Value::String("0000-01-01T00:00:00+23:59".into()),
+            Value::String("9999-12-31T23:59:59.999999999-23:59".into()),
+            make_datetime("2019-06-07T18:45:31.000001Z"),
+        ];
+        for offset_secs in [-86_399, -3_600, -1_800, 0, 1_800, 3_600, 86_399] {
+            for timestamp in [first_instant(offset_secs), last_instant(offset_secs)] {
+                timestamps.push(Value::DateTime(timestamp));
+            }
+        }
+        let limit = i64::MAX / 1_000;
+        let span = last_instant(0).timestamp() - first_instant(0).timestamp();
+        let amounts = [
+            i64::MIN,
+            -limit - 1,
+            -limit,
+            -span,
+            -1,
+            0,
+            1,
+            span,
+            limit,
+            limit + 1,
+            i64::MAX,
+        ];
+        let units = ["second", "minute", "hour", "day", "week"];
+        let intervals = ["1s", "15s", "1m", "5m", "1h", "2h", "1d", "2d", "7d", "4294967295d"];
+        let unary = [
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "millisecond",
+            "quarter",
+            "week",
+            "day_of_week",
+            "day_of_year",
+            "to_unixtime",
+        ];
+
+        let mut panicked = Vec::new();
+        let mut call = |name: &str, args: Vec<Value>| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.call(name, &args)));
+            if result.is_err() {
+                panicked.push(format!("{name}{args:?}"));
+            }
+        };
+        for timestamp in &timestamps {
+            for name in unary {
+                call(name, vec![timestamp.clone()]);
+            }
+            for unit in ["year", "month", "day", "hour", "minute", "second"] {
+                call("date_part", vec![Value::String(unit.into()), timestamp.clone()]);
+            }
+            for interval in intervals {
+                call("time_bucket", vec![Value::String(interval.into()), timestamp.clone()]);
+            }
+            for unit in units {
+                call("date_trunc", vec![Value::String(unit.into()), timestamp.clone()]);
+                for amount in amounts {
+                    call(
+                        "date_add",
+                        vec![Value::String(unit.into()), Value::Int(amount), timestamp.clone()],
+                    );
+                }
+                for other in &timestamps {
+                    call(
+                        "date_diff",
+                        vec![Value::String(unit.into()), timestamp.clone(), other.clone()],
+                    );
+                }
+            }
+        }
+        for epoch in amounts
+            .into_iter()
+            .chain([first_instant(0).timestamp(), last_instant(0).timestamp()])
+        {
+            call("from_unixtime", vec![Value::Int(epoch)]);
+        }
+        assert!(
+            panicked.is_empty(),
+            "{} calls panicked:\n{}",
+            panicked.len(),
+            panicked.join("\n")
+        );
     }
 }
