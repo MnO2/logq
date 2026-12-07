@@ -1,8 +1,9 @@
 //! Type functions: `typeof` and `try_cast`.
 
 use crate::common::types::{Value, f64_trunc_to_checked_i64};
-use crate::execution::types::ExpressionError;
+use crate::execution::types::{ExpressionError, cast_value};
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
+use crate::syntax::ast::CastType;
 use ordered_float::OrderedFloat;
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
@@ -72,6 +73,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     Value::Int(i) => Ok(Value::Boolean(*i != 0)),
                     _ => Ok(Value::Null),
                 },
+                // `CAST(... AS TIMESTAMP)`, with NULL for what it rejects.
+                "timestamp" | "datetime" => Ok(cast_value(value.clone(), &CastType::Timestamp).unwrap_or(Value::Null)),
                 _ => Ok(Value::Null),
             },
             _ => Err(ExpressionError::InvalidArguments),
@@ -225,6 +228,46 @@ mod tests {
                 &[Value::String("true".into()), Value::String("boolean".into())]
             ),
             Ok(Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn try_cast_to_timestamp_reads_timestamp_text_and_is_null_otherwise() {
+        let r = make_registry();
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-04-07T10:13:47.25+05:45").unwrap();
+        for target in ["timestamp", "TIMESTAMP", "datetime"] {
+            let Ok(Value::DateTime(actual)) = r.call(
+                "try_cast",
+                &[
+                    Value::String("2026-04-07 10:13:47.25+0545".into()),
+                    Value::String(target.into()),
+                ],
+            ) else {
+                panic!("{target}: expected a timestamp");
+            };
+            assert_eq!((actual, actual.offset()), (expected, expected.offset()), "{target}");
+            assert_eq!(
+                r.call("try_cast", &[Value::DateTime(expected), Value::String(target.into())]),
+                Ok(Value::DateTime(expected))
+            );
+            for value in [
+                Value::String("2026-04-07T25:00:00Z".into()),
+                Value::String("".into()),
+                Value::Int(0),
+                Value::Float(OrderedFloat(0.5)),
+                Value::Boolean(false),
+            ] {
+                assert_eq!(
+                    r.call("try_cast", &[value.clone(), Value::String(target.into())]),
+                    Ok(Value::Null),
+                    "{target}: {value:?}"
+                );
+            }
+        }
+        // `typeof` names a timestamp `datetime`, and `try_cast` accepts that name.
+        assert_eq!(
+            r.call("typeof", &[Value::DateTime(expected)]),
+            Ok(Value::String("datetime".into()))
         );
     }
 

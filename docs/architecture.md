@@ -649,7 +649,38 @@ Typed columns represent Int64, Float64, Boolean, UTF-8, dictionary UTF-8,
 DateTime, or Mixed values. Their `missing` bitmap marks field presence, and their
 `null` bitmap marks non-NULL values. A value is readable only when both bits are
 set. Dictionary strings and typed kernels must preserve the same results as
-their ordinary UTF-8 and row equivalents.
+their ordinary UTF-8 and row equivalents. A `DateTime` column holds UTC instants in
+microseconds; timestamps with another offset or a finer fraction stay `Mixed` values.
+
+Timestamps (`Value::DateTime`) keep the UTC offset they were written with and nanoseconds.
+Equality, hashing, grouping and ordering compare instants; `time_bucket`, `date_trunc`,
+`date_part` and the field functions work on the local clock of the timestamp's own offset;
+output prints chrono's form, `2026-07-11 00:05:00.137 +00:00`. The ELB/ALB `timestamp`
+fields, CLF/combined timestamps and `datetime:` regex captures are parsed by their readers.
+JSONL and CSV timestamps are strings, which every date and time function reads where it takes a
+timestamp, and `CAST(x AS TIMESTAMP)` (alias `DATETIME`) turns into one, with the same parser
+(`datetime::parse_rfc3339_bytes`): `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
+`hh:mm:ss` with an optional `.` fraction (nine digits kept), then an optional offset — `Z`/`z`,
+`±HH:MM`, `±HHMM` or `±HH`; none means UTC, and a date alone is its midnight, UTC. Text that is
+not a timestamp is the function's `Invalid Arguments`, or the cast's `Type Mismatch`
+(`try_cast(x, 'timestamp')` gives NULL). A fast ASCII path reads every such spelling; what it
+does not read goes to `chrono`'s RFC 3339 reader, which adds only the Unicode minus sign in a
+`−HH:MM` offset. The ELB/ALB time-bucket grouping (`TimeBucketProjection`) reads text the same
+way, so ALB's `request_creation_time` string buckets on every pipeline.
+
+DuckDB 2.0.1's `ts::timestamp` reads such text too but drops the offset (keeping the local
+clock) and the digits past microseconds; with one offset throughout a column both answer alike
+(the 1 GB benchmark queries are answer-checked against it). With mixed offsets they group
+differently: for `10:13Z`, `10:13+02:00` and `08:13Z`, 1-hour buckets are `10:00 +00:00`
+(1 row) and `10:00 +02:00` (2 rows: the same instant as `08:00Z`, shown with its first row's
+offset) in logq, and `08:00` (1 row) and `10:00` (2 rows) in DuckDB. The spellings differ at
+the edges: both reject leap seconds (`23:59:60`) and a comma before the fraction; only logq
+reads a lowercase `t` or `z` and the Unicode minus sign; DuckDB alone reads others, such as
+fields of other lengths (one-digit months, days and hours; three- or five-digit years), a
+missing seconds field, `24:00`, an empty fraction, offset minutes of 60, `UTC`, trailing spaces
+and a space before the offset. `n days` buckets other than 1, 2, 3 and 6 days start on
+different days (logq counts them from 0000-12-31, a Sunday; DuckDB from Monday 2000-01-03), and
+`date_part` returns a float where DuckDB returns an integer.
 
 ## Log Format Readers
 

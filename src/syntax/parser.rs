@@ -738,6 +738,9 @@ fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<
         map(tag_no_case("string"), |_| ast::CastType::Varchar),
         map(tag_no_case("boolean"), |_| ast::CastType::Boolean),
         map(tag_no_case("bool"), |_| ast::CastType::Boolean),
+        map(tag_no_case("timestamp"), |_| ast::CastType::Timestamp),
+        // `typeof` names a timestamp `datetime`.
+        map(tag_no_case("datetime"), |_| ast::CastType::Timestamp),
     ))(i)?;
     let (i, _) = multispace0(i)?;
     let (i, _) = tag(")")(i)?;

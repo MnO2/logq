@@ -249,7 +249,11 @@ select x, count(*) from it group by d[0] as x
 ```sql
 select cast(elb_status_code as int), 'status: ' || elb_status_code from it
 select coalesce(c, 0), nullif(a, 0) from it
+select time_bucket('5m', ts) as bucket, count(*) as n from it group by bucket   -- JSONL/CSV string timestamps
+select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 ```
+
+`CAST` targets are `int`/`integer`, `float`, `varchar`/`string`, `boolean`/`bool`, and `timestamp` (alias `datetime`). The date and time functions and `CAST(x AS TIMESTAMP)` read ISO 8601 / RFC 3339 text: `YYYY-MM-DD`, optionally followed by `T` (or `t`, or a space) and `hh:mm:ss` with an optional `.` fraction, then an optional offset `Z`, `+hh:mm`, `+hhmm` or `+hh` (or `-`). Without an offset a timestamp is UTC; a date alone is its midnight. Leap seconds (`23:59:60`) and a comma before the fraction are rejected, as in DuckDB. Text that is not a timestamp is an error in row order (`Type Mismatch` for a cast, `Invalid Arguments` for a function); `try_cast` gives `NULL` instead. Timestamps keep their offset: grouping compares instants and `time_bucket` works on the timestamp's own clock, while DuckDB's `::timestamp` drops the offset, so the two agree whenever a column uses one offset throughout.
 
 **Scalar functions:** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_path_segments`, `url_path_bucket`, `time_bucket`, `date_part`, `host_name`, `host_port`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`.
 

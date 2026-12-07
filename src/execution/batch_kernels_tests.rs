@@ -6,7 +6,7 @@ use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
 
 /// A test cell: MISSING, NULL, or a value.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum Cell<T> {
     Missing,
     Null,
@@ -115,6 +115,12 @@ fn same(left: &Value, right: &Value) -> bool {
         (Value::Float(left), Value::Float(right)) => left.to_bits() == right.to_bits(),
         (Value::Int(left), Value::Int(right)) => left == right,
         (Value::Int(_) | Value::Float(_), _) | (_, Value::Int(_) | Value::Float(_)) => false,
+        // `DateTime` equality is the instant's: the offset and nanoseconds must agree as well.
+        (Value::DateTime(left), Value::DateTime(right)) => {
+            left == right
+                && left.offset() == right.offset()
+                && left.timestamp_subsec_nanos() == right.timestamp_subsec_nanos()
+        }
         _ => left == right,
     }
 }
@@ -547,7 +553,13 @@ fn cast_to(expression: Expression, kind: CastType) -> Expression {
     Expression::Cast(Box::new(expression), kind)
 }
 
-const KINDS: [CastType; 4] = [CastType::Int, CastType::Float, CastType::Varchar, CastType::Boolean];
+const KINDS: [CastType; 5] = [
+    CastType::Int,
+    CastType::Float,
+    CastType::Varchar,
+    CastType::Boolean,
+    CastType::Timestamp,
+];
 
 #[test]
 fn push_i64_writes_the_decimal_text_of_to_string() {
@@ -612,6 +624,10 @@ fn cast_kernels_match_rows_for_every_source_and_target_type() {
                     TypedColumn::Int64 { .. } | TypedColumn::Float64 { .. },
                     CastType::Boolean
                 ) | (TypedColumn::Boolean { .. }, CastType::Float)
+                    | (
+                        TypedColumn::Int64 { .. } | TypedColumn::Float64 { .. } | TypedColumn::Boolean { .. },
+                        CastType::Timestamp
+                    )
             );
             assert_eq!(used, !rejected, "{expression:?}");
         }
@@ -1224,6 +1240,14 @@ fn kernel_shape_is_decided_without_a_batch() {
         (call("Concat", vec![field("s"), text("!")]), true),
         (call("date_part", vec![text("hour"), field("a")]), true),
         (call("time_bucket", vec![text("5m"), field("a")]), true),
+        (cast_to(field("s"), CastType::Timestamp), true),
+        (
+            call(
+                "time_bucket",
+                vec![text("5m"), cast_to(field("s"), CastType::Timestamp)],
+            ),
+            true,
+        ),
         (
             call(
                 "plus",
@@ -1504,4 +1528,170 @@ fn iso_string_date_part_and_time_bucket_kernels_match_rows() {
             "expected TypedColumn::DateTime for UTC time_bucket({col})"
         );
     }
+}
+
+/// Timestamp text: UTC and other offsets, every precision, the forms of the grammar, and cells
+/// that are not timestamps, around NULL and MISSING.
+const TIMESTAMP_TEXT: &[Cell<&[u8]>] = &[
+    Is(b"2026-07-11T00:07:00.137Z"),
+    Is(b"2026-07-11T00:04:59.999Z"),
+    Null,
+    Is(b"2026-07-11 23:59:59.123456"),
+    Missing,
+    Is(b"2026-07-11T00:07:00.137Z"),
+    Is(b"1969-12-31T23:59:59.999999Z"),
+    Is(b"2024-02-29"),
+    Is(b"2026-07-11 00:05:00+0000"),
+    Is(b"2026-12-06 10:20:30"),
+    Is(b"2026-12-06"),
+    Is(b"2026-07-11t00:07:00z"),
+];
+
+const OFFSET_TEXT: &[Cell<&[u8]>] = &[
+    Is(b"2026-04-07T10:13:47.987654321+05:45"),
+    Is(b"2026-04-07T10:13:47Z"),
+    Missing,
+    Is(b"2015-11-01 18:45:37.691548-03:30"),
+    Null,
+    Is(b"1969-12-31T23:59:59.999999999-03:30"),
+    Is(b"2026-04-07T23:59:59.5+0100"),
+    Is(b"2026-04-07T10:13:47.1234567891-08"),
+    Is(b"2026-04-07T00:00:00.000000001-12"),
+];
+
+const NOT_TIMESTAMPS: &[&[u8]] = &[
+    b"",
+    b"garbage",
+    b"2026-02-30T00:00:00Z",
+    b"2026-07-11T23:59:60Z",
+    b"2026-07-11T23:59:60",
+    b"2026-04-07T23:59:59,5+0100",
+    b"2026-07-11 00:05:00 +00:00",
+    b" 2026-07-11T00:00:00Z",
+    b"2026-07-11T00:00:00 UTC",
+    b"2026-07-11T00:00Z",
+    b"\xff2026-07-11",
+    b"2026-07-11T00:00:00\xc3",
+];
+
+fn timestamp_expressions(name: &str) -> Vec<Expression> {
+    let mut expressions = vec![cast_to(field(name), CastType::Timestamp)];
+    for unit in ["second", "minute", "hour", "day", "month", "year", "bogus"] {
+        expressions.push(call("date_part", vec![text(unit), field(name)]));
+        expressions.push(call(
+            "date_part",
+            vec![text(unit), cast_to(field(name), CastType::Timestamp)],
+        ));
+    }
+    for interval in [
+        "15s",
+        "5m",
+        "5 minutes",
+        "2h",
+        "1d",
+        "2 days",
+        "7 days",
+        "0s",
+        "7s",
+        "bogus",
+    ] {
+        expressions.push(call("time_bucket", vec![text(interval), field(name)]));
+        expressions.push(call(
+            "time_bucket",
+            vec![text(interval), cast_to(field(name), CastType::Timestamp)],
+        ));
+    }
+    expressions
+}
+
+#[test]
+fn timestamp_text_kernels_match_rows_on_plain_and_dictionary_strings() {
+    let mut sources: Vec<Vec<Cell<&[u8]>>> = vec![TIMESTAMP_TEXT.to_vec(), OFFSET_TEXT.to_vec()];
+    for bad in NOT_TIMESTAMPS {
+        // A cell that is not a timestamp behind good ones and absent ones, and repeated.
+        sources.push(vec![
+            Is(b"2026-07-11T00:07:00.137Z"),
+            Null,
+            Missing,
+            Is(b"2026-04-07T10:13:47+05:45"),
+            Is(*bad),
+            Is(b"2026-07-11T00:07:00.137Z"),
+            Is(*bad),
+        ]);
+        sources.push(vec![Is(*bad)]);
+    }
+    for cells in &sources {
+        for column in [utf8(cells), dict(cells)] {
+            for expression in timestamp_expressions("ts") {
+                // Every expression over a typed operand runs as a kernel, except a function of
+                // a cast that left offsets or nanoseconds in a dynamic column.
+                let used = kernel_matches_rows(&expression, &[("ts", column.clone())]);
+                let over_cast = matches!(&expression, Expression::Function(_, arguments)
+                    if matches!(arguments.last(), Some(Named::Expression(Expression::Cast(..), _))));
+                assert!(used || over_cast, "{expression:?} over {cells:?}");
+            }
+        }
+    }
+}
+
+/// The column a kernel gives for `expression` over the cells of `ts`, with every row active.
+fn kernel_column(expression: &Expression, cells: &[Cell<&[u8]>]) -> TypedColumn {
+    let len = cells.len();
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let batch = ColumnBatch {
+        columns: vec![utf8(cells)],
+        names: vec!["ts".into()],
+        selection: SelectionVector::All,
+        len,
+    };
+    let schema = BatchSchema {
+        names: batch.names.clone(),
+        types: vec![ColumnType::Utf8],
+    };
+    let mut bound = BoundExpression::bind(expression, &schema, &Variables::new(), &registry);
+    let mut frontier = Frontier::new(len);
+    let active = Bitmap::all_set(len);
+    let operand = bound
+        .evaluate_column(&kernel_input(&batch, &registry), &active, &mut frontier)
+        .unwrap_or_else(|| panic!("{expression:?} has a kernel"));
+    assert!(frontier.into_failure().is_none(), "{expression:?}");
+    operand.into_output(len, &active)
+}
+
+#[test]
+fn utc_timestamps_in_whole_microseconds_make_a_typed_column_and_others_keep_their_values() {
+    let utc: &[Cell<&[u8]>] = &[
+        Is(b"2026-07-11T00:07:00.137Z"),
+        Null,
+        Is(b"2026-07-11 00:07:00.123456"),
+        Missing,
+    ];
+    let offset: &[Cell<&[u8]>] = &[Is(b"2026-07-11T00:07:00.137Z"), Is(b"2026-07-11T02:07:00+02:00")];
+    let nanos: &[Cell<&[u8]>] = &[Is(b"2026-07-11T00:07:00.123456789Z"), Null];
+    let cast = cast_to(field("ts"), CastType::Timestamp);
+    let bucket = call("time_bucket", vec![text("5m"), field("ts")]);
+    let hour = call("date_part", vec![text("hour"), field("ts")]);
+    assert!(matches!(kernel_column(&cast, utc), TypedColumn::DateTime { .. }));
+    assert!(matches!(kernel_column(&bucket, utc), TypedColumn::DateTime { .. }));
+    // A bucket has no fraction, so nanosecond timestamps still bucket into a typed column.
+    assert!(matches!(kernel_column(&bucket, nanos), TypedColumn::DateTime { .. }));
+    assert!(matches!(kernel_column(&cast, nanos), TypedColumn::Mixed { .. }));
+    assert!(matches!(kernel_column(&cast, offset), TypedColumn::Mixed { .. }));
+    assert!(matches!(kernel_column(&bucket, offset), TypedColumn::Mixed { .. }));
+    assert!(matches!(kernel_column(&hour, offset), TypedColumn::Float64 { .. }));
+    let Value::DateTime(local) = BatchToRowAdapter::extract_value(&kernel_column(&bucket, offset), 1) else {
+        panic!("a bucket");
+    };
+    assert_eq!(local.to_rfc3339(), "2026-07-11T02:05:00+02:00");
+    // Over a typed timestamp column, a cast to a timestamp is the column itself.
+    assert!(kernel_matches_rows(
+        &call(
+            "time_bucket",
+            vec![
+                text("5m"),
+                cast_to(cast_to(field("ts"), CastType::Timestamp), CastType::Timestamp)
+            ]
+        ),
+        &[("ts", utf8(utc))]
+    ));
 }

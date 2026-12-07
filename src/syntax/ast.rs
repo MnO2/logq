@@ -246,6 +246,8 @@ pub(crate) enum CastType {
     Float,
     Varchar,
     Boolean,
+    /// A date-time (`Value::DateTime`) read from timestamp text (`datetime::parse_rfc3339_bytes`).
+    Timestamp,
 }
 
 pub(crate) type FuncName = String;

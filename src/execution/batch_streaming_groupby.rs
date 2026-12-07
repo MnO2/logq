@@ -14,7 +14,7 @@ use crate::execution::batch_groupby::BatchGroupByOperator;
 use crate::execution::memory::MemoryTracker;
 use crate::execution::types::{ExpressionError, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
-use crate::functions::datetime::CompiledTimeBucket;
+use crate::functions::datetime::{CompiledTimeBucket, parse_timestamp_str};
 use crate::simd::bitmap::Bitmap;
 use crate::syntax::ast::{PathExpr, PathSegment};
 
@@ -109,15 +109,21 @@ impl TimeBucketProjection {
         match timestamp {
             Value::Null => Ok(Value::Null),
             Value::Missing => Ok(Value::Missing),
-            Value::DateTime(timestamp) => {
+            // A timestamp, or timestamp text (ALB's `request_creation_time`), read as the
+            // `time_bucket` function reads it: text first, then the interval.
+            other => {
+                let timestamp = match other {
+                    Value::DateTime(timestamp) => *timestamp,
+                    Value::String(text) => parse_timestamp_str(text)?,
+                    _ => return Err(StreamError::Expression(ExpressionError::InvalidArguments)),
+                };
                 // Scalar null propagation never evaluates an invalid interval
                 // for NULL/MISSING timestamps, or on an empty input stream.
                 if self.compiled.is_none() {
                     self.compiled = Some(CompiledTimeBucket::parse(&self.interval)?);
                 }
-                Ok(Value::DateTime(self.compiled.as_ref().unwrap().apply(timestamp)?))
+                Ok(Value::DateTime(self.compiled.as_ref().unwrap().apply(&timestamp)?))
             }
-            _ => Err(StreamError::Expression(ExpressionError::InvalidArguments)),
         }
     }
 }

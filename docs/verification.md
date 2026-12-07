@@ -285,7 +285,10 @@ found so far (the frontier).
   `substring`, `char_length`).
 * `castColumn_spec`: columnar `CAST` skipping `NULL`/`MISSING` cells during the error scan
   finds the exact first failing active row and writes `castFn (col i)` on every active row
-  before the frontier.
+  before the frontier. `CAST(… AS TIMESTAMP)` over string columns scans the same way, but
+  through timestamps, which the model has no values for; it is tested against the bound row
+  evaluator instead (`timestamp_text_kernels_match_rows_on_plain_and_dictionary_strings`), as
+  are the `date_part` and `time_bucket` kernels over timestamp text.
 * `mergeBranches_spec`, `mergePieces_disjoint_perm`: merging pairwise-disjoint `CASE` branch
   pieces into one output column produces the active branch's value on every row regardless of
   the order in which disjoint branches are scattered.
@@ -913,8 +916,13 @@ deliberate or need a product decision:
 * **Language outside the differential fragment**: scalar subqueries over the outer table itself
   (the row pipeline of the test reads that table from stdin, which can be read only once; the
   generated subqueries read another table with the same column names), non-equi/cross joins,
-  GROUP AS, percentiles, approximate aggregates, DateTime/Host/HttpRequest values, object and
+  GROUP AS, percentiles, approximate aggregates, DateTime/Host/HttpRequest values (with them
+  `CAST(… AS TIMESTAMP)` and the timestamp text of `datetime::parse_rfc3339_bytes`), object and
   array paths, and the function library beyond arithmetic and CAST remain outside the Lean model.
+  Timestamp text is covered by property tests against chrono (`functions::timestamp_text_tests`),
+  kernel tests against the row evaluator, and `tests/string_timestamps.rs`, which runs every
+  pipeline (row, batch, parallel, parallel stdin, forced spill; JSONL and CSV) and checks errors
+  at the same row.
 * **Input formats**: JSON validation and selective parsing, ELB/ALB/S3/Squid/CLF/regex
   readers, gzip decoding.
 * **Resource behaviour**: the `--max-memory` accounting, worker queues, cancellation and
@@ -957,7 +965,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `compare_values`, `type_rank` | `Value.sortCmp`, `Value.typeRank` |
 | `value_less_than` | `Value.lessThan` |
 | `src/functions/arithmetic.rs`, `FunctionDef::call` | `Value.arith` |
-| `cast_value` | `castValue`, `f64TruncToCheckedI64` |
+| `cast_value` (the `INT`, `FLOAT`, `VARCHAR` and `BOOLEAN` targets) | `castValue`, `f64TruncToCheckedI64` |
 | `like_pattern_to_regex` | `Like.likePatternToRegex`, `Like.tokenize` |
 | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `insertDistinctKey`/`mergeDistinctKeys`, `insertDistinctVal`/`mergeDistinctVals`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |

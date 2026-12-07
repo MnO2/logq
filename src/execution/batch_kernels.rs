@@ -817,7 +817,7 @@ fn evaluated_rows(column: &TypedColumn, active: &Bitmap, frontier: &Frontier) ->
 
 /// `CAST(operand AS kind)` (`cast_value`) for a typed operand: NULL and MISSING pass through,
 /// and a value that does not convert is its row's error. Sources without a typed kernel —
-/// `Mixed` and timestamp columns, and pairs of types `cast_value` always rejects — are `None`.
+/// `Mixed` columns, and pairs of types `cast_value` always rejects — are `None`.
 fn cast<'a>(
     operand: Operand<'a>,
     kind: &CastType,
@@ -844,8 +844,20 @@ fn cast<'a>(
         (TypedColumn::Int64 { .. }, CastType::Int)
         | (TypedColumn::Float64 { .. }, CastType::Float)
         | (TypedColumn::Boolean { .. }, CastType::Boolean)
-        | (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Varchar) => {
+        | (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Varchar)
+        | (TypedColumn::DateTime { .. }, CastType::Timestamp) => {
             return Some(Operand::Column(column));
+        }
+        (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, CastType::Timestamp) => {
+            let mut timestamps = vec![None; len];
+            parse_strings(
+                &column,
+                active,
+                frontier,
+                |text| crate::functions::datetime::parse_timestamp_str(text).ok(),
+                |row, timestamp| timestamps[row] = Some(timestamp),
+            );
+            timestamp_column(timestamps, null, missing)
         }
         (TypedColumn::Int64 { data, .. }, CastType::Float) => TypedColumn::Float64 {
             data: PaddedVec::from_vec(data.iter().map(|&value| value as f64).collect()),
@@ -940,6 +952,42 @@ fn cast<'a>(
         _ => return None,
     };
     Some(Operand::Column(Cow::Owned(output)))
+}
+
+/// The column of `CAST(text AS TIMESTAMP)` from the timestamps read on the evaluated rows: a
+/// typed `DateTime` column when every one is UTC in whole microseconds, which that column holds
+/// exactly (UTC microseconds), and otherwise a `Mixed` column of the `Value::DateTime`s with
+/// their offsets and nanoseconds.
+fn timestamp_column(
+    timestamps: Vec<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    null: &Bitmap,
+    missing: &Bitmap,
+) -> TypedColumn {
+    let typed = timestamps
+        .iter()
+        .flatten()
+        .all(|timestamp| timestamp.offset().local_minus_utc() == 0 && timestamp.timestamp_subsec_nanos() % 1000 == 0);
+    if typed {
+        TypedColumn::DateTime {
+            data: PaddedVec::from_vec(
+                timestamps
+                    .iter()
+                    .map(|timestamp| timestamp.map_or(0, |timestamp| timestamp.timestamp_micros()))
+                    .collect(),
+            ),
+            null: null.clone(),
+            missing: missing.clone(),
+        }
+    } else {
+        TypedColumn::Mixed {
+            data: timestamps
+                .into_iter()
+                .map(|timestamp| timestamp.map_or(Value::Null, Value::DateTime))
+                .collect(),
+            null: null.clone(),
+            missing: missing.clone(),
+        }
+    }
 }
 
 /// `value.to_string()` appended to `out`.

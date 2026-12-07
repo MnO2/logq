@@ -1692,6 +1692,69 @@ fn test_cast_identity() {
     );
 }
 
+fn cast_constant(value: Value, kind: CastType) -> ExpressionResult<Value> {
+    Expression::Cast(Box::new(Expression::Constant(value)), kind)
+        .expression_value(&Variables::default(), &test_registry())
+}
+
+#[test]
+fn cast_to_timestamp_reads_iso_8601_text_with_its_offset_and_nanoseconds() {
+    for (text, expected) in [
+        ("2026-07-11T00:00:00.137Z", "2026-07-11T00:00:00.137+00:00"),
+        (
+            "2026-04-07T10:13:47.987654321+05:45",
+            "2026-04-07T10:13:47.987654321+05:45",
+        ),
+        ("2026-04-07 10:13:47-07", "2026-04-07T10:13:47-07:00"),
+        ("2026-12-06T10:20:30+0800", "2026-12-06T10:20:30+08:00"),
+        ("2026-07-11T00:00:00", "2026-07-11T00:00:00+00:00"),
+        ("2026-07-11", "2026-07-11T00:00:00+00:00"),
+    ] {
+        let expected = chrono::DateTime::parse_from_rfc3339(expected).unwrap();
+        let Ok(Value::DateTime(actual)) = cast_constant(Value::String(text.into()), CastType::Timestamp) else {
+            panic!("{text:?} should cast to a timestamp");
+        };
+        assert_eq!(actual, expected, "{text:?}");
+        assert_eq!(actual.offset(), expected.offset(), "{text:?}");
+        assert_eq!(
+            actual.timestamp_subsec_nanos(),
+            expected.timestamp_subsec_nanos(),
+            "{text:?}"
+        );
+    }
+    let timestamp = Value::DateTime(chrono::DateTime::parse_from_rfc3339("2026-04-07T10:13:47.5+05:45").unwrap());
+    assert_eq!(
+        cast_constant(timestamp.clone(), CastType::Timestamp),
+        Ok(timestamp),
+        "a timestamp is its own cast"
+    );
+    assert_eq!(cast_constant(Value::Null, CastType::Timestamp), Ok(Value::Null));
+    assert_eq!(cast_constant(Value::Missing, CastType::Timestamp), Ok(Value::Missing));
+}
+
+#[test]
+fn cast_to_timestamp_rejects_other_text_and_types_like_every_cast() {
+    for value in [
+        Value::String("".into()),
+        Value::String("garbage".into()),
+        Value::String("2026-02-30T00:00:00Z".into()),
+        Value::String("2026-07-11T23:59:60Z".into()),
+        Value::String("2026-07-11T10:20:30,5Z".into()),
+        Value::String(" 2026-07-11T00:00:00Z".into()),
+        Value::String("2026-07-11T00:00:00 UTC".into()),
+        Value::Int(1_783_728_000),
+        Value::Float(OrderedFloat(1.5)),
+        Value::Boolean(true),
+        Value::Array(vec![Value::String("2026-07-11".into())]),
+    ] {
+        assert_eq!(
+            cast_constant(value.clone(), CastType::Timestamp),
+            Err(ExpressionError::TypeMismatch),
+            "{value:?}"
+        );
+    }
+}
+
 #[test]
 fn test_cast_float_to_string() {
     let vars = Variables::default();

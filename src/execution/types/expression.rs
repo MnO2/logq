@@ -113,7 +113,9 @@ impl Expression {
     }
 }
 
-/// Shared scalar cast semantics for row evaluation and bound batch kernels.
+/// Shared scalar cast semantics for row evaluation and bound batch kernels. `TIMESTAMP` reads
+/// the timestamp text of the date and time functions (`datetime::parse_timestamp_str`); it gives
+/// date-times, which the Lean model's `castValue` (the other four targets) does not have.
 pub(crate) fn cast_value(val: Value, cast_type: &CastType) -> ExpressionResult<Value> {
     match (&val, cast_type) {
         (Value::Null, _) => Ok(Value::Null),
@@ -146,6 +148,10 @@ pub(crate) fn cast_value(val: Value, cast_type: &CastType) -> ExpressionResult<V
             "false" => Ok(Value::Boolean(false)),
             _ => Err(ExpressionError::TypeMismatch),
         },
+        (Value::DateTime(_), CastType::Timestamp) => Ok(val),
+        (Value::String(s), CastType::Timestamp) => crate::functions::datetime::parse_timestamp_str(s)
+            .map(Value::DateTime)
+            .map_err(|_| ExpressionError::TypeMismatch),
         _ => Err(ExpressionError::TypeMismatch),
     }
 }

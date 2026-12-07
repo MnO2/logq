@@ -30,3 +30,6 @@ pub fn register_all() -> Result<FunctionRegistry, RegistryError> {
     type_conversion::register(&mut registry)?;
     Ok(registry)
 }
+
+#[cfg(test)]
+mod timestamp_text_tests;

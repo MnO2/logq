@@ -1510,6 +1510,39 @@ fn test_cast_string_alias() {
 }
 
 #[test]
+fn cast_to_timestamp_and_its_datetime_alias_parse() {
+    let column = |name: &str| {
+        Box::new(ast::Expression::Column(PathExpr::new(vec![PathSegment::AttrName(
+            name.to_string(),
+        )])))
+    };
+    for (sql, inner) in [
+        ("cast(ts as timestamp)", "ts"),
+        ("CAST(ts AS TIMESTAMP)", "ts"),
+        ("cast(ts as DateTime)", "ts"),
+        // `timestamp` is also an ordinary column name: the type comes after `AS`.
+        ("cast(timestamp as timestamp)", "timestamp"),
+    ] {
+        let (rest, expr) = expression(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert!(rest.trim().is_empty(), "{sql}: unconsumed {rest:?}");
+        assert_eq!(
+            expr,
+            ast::Expression::Cast(column(inner), ast::CastType::Timestamp),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "select time_bucket('5m', cast(ts as timestamp)) as t, count(*) as n from it group by t",
+        "select x from it where cast(ts as timestamp) > cast('2026-07-11' as timestamp) order by x asc",
+    ] {
+        let (rest, _) = query(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert!(rest.trim().is_empty(), "{sql}: unconsumed {rest:?}");
+    }
+    let (rest, _) = expression("cast(ts as timestamptz)").map_or(("error", ()), |(rest, _)| (rest, ()));
+    assert!(!rest.trim().is_empty(), "timestamptz is not a cast type");
+}
+
+#[test]
 fn test_cast_in_select() {
     let result = select_query("select cast(a as int) from it");
     assert!(result.is_ok(), "CAST in SELECT should parse, got: {:?}", result);

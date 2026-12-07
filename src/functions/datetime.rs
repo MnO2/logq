@@ -11,7 +11,7 @@ use chrono::TimeZone;
 use chrono::Timelike;
 use ordered_float::OrderedFloat;
 
-/// Parsed local calendar fields and UTC offset of an RFC 3339 timestamp string.
+/// Parsed local calendar fields and UTC offset of timestamp text ([`parse_rfc3339_bytes`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParsedRfc3339 {
     pub(crate) year: i32,
@@ -92,11 +92,61 @@ impl ParsedRfc3339 {
     }
 }
 
-/// Fast ASCII RFC 3339 parser matching `chrono::DateTime::parse_from_rfc3339` on all inputs
-/// (falling back to `chrono` for leap seconds, >9 fractional digits, or unusual valid forms).
+/// The UTC offset that ends timestamp text, in seconds: none (UTC), `Z`/`z`, `±HH:MM`, `±HHMM`
+/// or `±HH`, with hours `00`-`23` and minutes `00`-`59`.
+#[inline]
+fn parse_offset_suffix(suffix: &[u8]) -> Option<i32> {
+    let (sign, digits) = match suffix {
+        [] | [b'Z' | b'z'] => return Some(0),
+        [sign @ (b'+' | b'-'), digits @ ..] => (*sign, digits),
+        _ => return None,
+    };
+    let (hours, minutes) = match digits.len() {
+        2 => (parse_2_digits(digits, 0)?, 0),
+        4 => (parse_2_digits(digits, 0)?, parse_2_digits(digits, 2)?),
+        5 if digits[2] == b':' => (parse_2_digits(digits, 0)?, parse_2_digits(digits, 3)?),
+        _ => return None,
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let magnitude = (hours * 3600 + minutes * 60) as i32;
+    Some(if sign == b'+' { magnitude } else { -magnitude })
+}
+
+/// Fast ASCII parser of ISO 8601 / RFC 3339 timestamp text, the spellings DuckDB's
+/// `CAST(… AS TIMESTAMP)` reads: `YYYY-MM-DD`, optionally followed by `T`, `t` or a space and
+/// `hh:mm:ss` with an optional `.` fraction, then an optional offset ([`parse_offset_suffix`]).
+/// No offset is UTC and a date alone its midnight, UTC; the first nine fraction digits are
+/// kept and further ones dropped, as `chrono` drops them. A leap second (`:60`) and a comma
+/// before the fraction are rejected, as DuckDB rejects them. Text this path does not read goes
+/// to `chrono`'s RFC 3339 reader ([`parse_rfc3339_slow`]), which adds the Unicode minus sign
+/// in an `−HH:MM` offset.
 #[inline]
 pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
-    if bytes.len() >= 20
+    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        if let (Some(y_hi), Some(y_lo), Some(month), Some(day)) = (
+            parse_2_digits(bytes, 0),
+            parse_2_digits(bytes, 2),
+            parse_2_digits(bytes, 5),
+            parse_2_digits(bytes, 8),
+        ) {
+            let year = (y_hi * 100 + y_lo) as i32;
+            if (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month) {
+                return Ok(ParsedRfc3339 {
+                    year,
+                    month,
+                    day,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    nanos: 0,
+                    offset_secs: 0,
+                });
+            }
+        }
+    }
+    if bytes.len() >= 19
         && bytes[4] == b'-'
         && bytes[7] == b'-'
         && matches!(bytes[10], b'T' | b't' | b' ')
@@ -132,14 +182,9 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
                         if d >= 10 {
                             break;
                         }
-                        if scale > 0 {
-                            nanos += u32::from(d) * scale;
-                            scale /= 10;
-                        } else {
-                            // >9 fractional digits: defer to chrono for identical behavior.
-                            frac_ok = false;
-                            break;
-                        }
+                        // Digits past the ninth are dropped, as chrono drops them.
+                        nanos += u32::from(d) * scale;
+                        scale /= 10;
                         pos += 1;
                     }
                     if pos == start {
@@ -147,40 +192,17 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
                     }
                 }
                 if frac_ok {
-                    match bytes.get(pos) {
-                        Some(b'Z' | b'z') if pos + 1 == bytes.len() => {
-                            return Ok(ParsedRfc3339 {
-                                year,
-                                month,
-                                day,
-                                hour,
-                                minute,
-                                second,
-                                nanos,
-                                offset_secs: 0,
-                            });
-                        }
-                        Some(&sign @ (b'+' | b'-')) if pos + 6 == bytes.len() && bytes[pos + 3] == b':' => {
-                            if let (Some(oh), Some(om)) =
-                                (parse_2_digits(bytes, pos + 1), parse_2_digits(bytes, pos + 4))
-                            {
-                                if oh <= 23 && om <= 59 {
-                                    let mag = (oh * 3600 + om * 60) as i32;
-                                    let offset_secs = if sign == b'+' { mag } else { -mag };
-                                    return Ok(ParsedRfc3339 {
-                                        year,
-                                        month,
-                                        day,
-                                        hour,
-                                        minute,
-                                        second,
-                                        nanos,
-                                        offset_secs,
-                                    });
-                                }
-                            }
-                        }
-                        _ => {}
+                    if let Some(offset_secs) = parse_offset_suffix(&bytes[pos..]) {
+                        return Ok(ParsedRfc3339 {
+                            year,
+                            month,
+                            day,
+                            hour,
+                            minute,
+                            second,
+                            nanos,
+                            offset_secs,
+                        });
                     }
                 }
             }
@@ -193,6 +215,11 @@ pub(crate) fn parse_rfc3339_bytes(bytes: &[u8]) -> Result<ParsedRfc3339, Express
 fn parse_rfc3339_slow(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ExpressionError::InvalidArguments)?;
     let dt = chrono::DateTime::parse_from_rfc3339(text).map_err(|_| ExpressionError::InvalidArguments)?;
+    // chrono reads a leap second (`23:59:60`) as 59 seconds and a nanosecond count of a
+    // second or more; DuckDB rejects it, and so does logq.
+    if dt.nanosecond() >= 1_000_000_000 {
+        return Err(ExpressionError::InvalidArguments);
+    }
     Ok(ParsedRfc3339 {
         year: dt.year(),
         month: dt.month(),
@@ -205,7 +232,7 @@ fn parse_rfc3339_slow(bytes: &[u8]) -> Result<ParsedRfc3339, ExpressionError> {
     })
 }
 
-/// Parses an RFC 3339 / ISO-8601 timestamp string into a `DateTime<FixedOffset>`.
+/// Parses ISO 8601 / RFC 3339 timestamp text ([`parse_rfc3339_bytes`]) into a `DateTime<FixedOffset>`.
 #[inline]
 pub(crate) fn parse_timestamp_str(s: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
     parse_rfc3339_bytes(s.as_bytes())?.to_datetime()
