@@ -98,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 334 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 336 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -471,15 +471,18 @@ found so far (the frontier).
 * `scanRows_offset_prefix`: a scan with `LIMIT n OFFSET m` depends only on the shortest input
   prefix yielding `m + n` rows.
 * `runQuery_limit_zero`: `LIMIT 0` returns no rows and evaluates nothing.
-* `pruneJson_all_id`, `pruneJson_lookup_eq`, `decodePruned_isSome_iff`, `decodePruned_lookup_eq`:
-  nested JSON projection pruning (`field_analysis.rs` + `json_reader.rs` validating skipped
-  subtrees with `skip_value`) accepts the exact same lines and returns identical values for
-  every path covered by the projection mask as full DOM decoding.
+* `pruneJson_all_id`, `pruneJson_lookup_eq`, `decodePruned_isSome_iff`, `decodePruned_lookup_eq`,
+  `streamFlat_eq_rawLookupPath`, `decodeFlatLeaf_eq_decodeFull`:
+  nested JSON projection pruning and static leaf-path direct extraction (`field_analysis.rs`,
+  `json_tokenizer.rs`, `json_reader.rs` validating skipped subtrees and non-objects with
+  `skip_value` and resetting flattened leaf slots to `MISSING` on duplicate enclosing keys)
+  accept the exact same lines and return identical values for every covered path as full
+  last-key-wins DOM decoding.
 
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 331 headline theorems depends on anything other than Lean's three standard
+build if any of the 336 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 

@@ -1214,4 +1214,70 @@ theorem decodePruned_lookup_eq (valid : JsonVal → Bool) (p : List String) (m :
   | false => rfl
   | true => exact pruneJson_lookup_eq p m j hcov
 
+/-- Last-key-wins lookup over raw JSON object entries (models duplicate keys). -/
+def rawLookupLast (k : String) : List (String × JsonVal) → Option JsonVal
+  | [] => none
+  | (k', v) :: rest =>
+    match rawLookupLast k rest with
+    | some v' => some v'
+    | none => if k' == k then some v else none
+
+/-- Look up a multi-segment path in a raw JSON value with last-key-wins duplicate-key semantics. -/
+def rawLookupPath : List String → JsonVal → Option JsonVal
+  | [], j => some j
+  | k :: rest, .obj fs => (rawLookupLast k fs).bind (rawLookupPath rest)
+  | _ :: _, _ => none
+
+/-- One step of streaming flat-leaf extraction (`CompiledTarget::Nested` in `json_tokenizer.rs` /
+`json_reader.rs`): whenever key `k` reappears, the leaf slot resets to `none` (`put_missing`)
+before scanning the replacement value along `rest`, leaving `none` if the replacement is a
+non-object or omits `rest`. -/
+def streamFlatStep (k : String) (rest : List String) (acc : Option JsonVal)
+    (kv : String × JsonVal) : Option JsonVal :=
+  if kv.1 == k then rawLookupPath rest kv.2 else acc
+
+private theorem foldl_streamFlatStep (k : String) (rest : List String)
+    (fs : List (String × JsonVal)) (acc : Option JsonVal) :
+    fs.foldl (streamFlatStep k rest) acc =
+      match rawLookupLast k fs with
+      | some v => rawLookupPath rest v
+      | none => acc := by
+  induction fs generalizing acc with
+  | nil => rfl
+  | cons kv tail ih =>
+    rcases kv with ⟨k', v⟩
+    simp only [List.foldl_cons, rawLookupLast]
+    rw [ih]
+    cases htail : rawLookupLast k tail with
+    | some v' => rfl
+    | none =>
+      simp only [streamFlatStep]
+      cases hEq : (k' == k) <;> rfl
+
+/-- **Flattened static nested JSON leaf extraction equivalence**: streaming a root object's raw
+key-value entries directly into a flat leaf slot — resetting the slot to `MISSING` (`none`)
+whenever an enclosing key reappears — produces the exact same value as full last-key-wins DOM
+decoding followed by nested path lookup (`rawLookupPath`). -/
+theorem streamFlat_eq_rawLookupPath (k : String) (rest : List String)
+    (fs : List (String × JsonVal)) :
+    fs.foldl (streamFlatStep k rest) none = rawLookupPath (k :: rest) (.obj fs) := by
+  rw [foldl_streamFlatStep]
+  simp only [rawLookupPath]
+  cases rawLookupLast k fs <;> rfl
+
+/-- Validated streaming flat-leaf decode: accepts or rejects the exact same JSON lines as
+`decodeFull` (validating skipped siblings and non-objects in full) and yields the same leaf value
+as full decoding followed by `rawLookupPath`. -/
+def decodeFlatLeaf (valid : JsonVal → Bool) (k : String) (rest : List String)
+    (fs : List (String × JsonVal)) : Option (Option JsonVal) :=
+  if valid (.obj fs) then some (fs.foldl (streamFlatStep k rest) none) else none
+
+theorem decodeFlatLeaf_eq_decodeFull (valid : JsonVal → Bool) (k : String) (rest : List String)
+    (fs : List (String × JsonVal)) :
+    decodeFlatLeaf valid k rest fs = (decodeFull valid (.obj fs)).map (rawLookupPath (k :: rest)) := by
+  unfold decodeFlatLeaf decodeFull
+  cases valid (.obj fs) with
+  | false => rfl
+  | true => exact congrArg some (streamFlat_eq_rawLookupPath k rest fs)
+
 end Logq

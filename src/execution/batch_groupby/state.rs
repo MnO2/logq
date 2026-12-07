@@ -452,7 +452,7 @@ impl PartialAggregateState {
                 if self.reservation.is_enabled() {
                     // Charge the canonical 9-byte size so a later promotion to `Bytes` stays within budget.
                     let charge = estimate_group(9, &self.accumulators[first..], None);
-                    if let Err(error) = self.reservation.add(charge) {
+                    if let Err(error) = self.reservation.add_buffered(charge) {
                         self.accumulators.truncate(first);
                         return Err(error);
                     }
@@ -497,7 +497,7 @@ impl PartialAggregateState {
                 if self.reservation.is_enabled() {
                     // Charge canonical 9 + len bytes so a later promotion to `Bytes` stays within budget.
                     let charge = estimate_group(9 + bytes.len(), &self.accumulators[first..], None);
-                    if let Err(error) = self.reservation.add(charge) {
+                    if let Err(error) = self.reservation.add_buffered(charge) {
                         self.accumulators.truncate(first);
                         return Err(error);
                     }
@@ -538,7 +538,7 @@ impl PartialAggregateState {
                     .extend(defs.iter().map(|def| AccumulatorState::new(&def.kind)));
                 if self.reservation.is_enabled() {
                     let charge = estimate_group(bytes.len(), &self.accumulators[first..], exact.as_deref());
-                    if let Err(error) = self.reservation.add(charge) {
+                    if let Err(error) = self.reservation.add_buffered(charge) {
                         self.accumulators.truncate(first);
                         return Err(error);
                     }

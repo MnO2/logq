@@ -772,11 +772,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
         // Truncated frame header
-        let truncated = SpillSegment {
-            file: seg1.file,
-            offset: seg1.offset,
-            bytes: 4,
-        };
+        let truncated = SpillSegment::single(seg1.file, seg1.extents[0].offset, 4);
         let mut reader = RunReader::open(truncated);
         assert!(Vec::<Value>::decode(&mut reader).is_err());
     }

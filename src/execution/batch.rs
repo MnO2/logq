@@ -427,9 +427,42 @@ pub(crate) fn resolve_column_path(
     scopes: &[ColumnScope],
     path: &crate::syntax::ast::PathExpr,
 ) -> Option<(usize, usize)> {
+    use crate::execution::field_analysis::{LEAF_COLUMN_PREFIX, leaf_column_name};
     use crate::syntax::ast::PathSegment;
+
+    let find_leaf = |segments: &[PathSegment], predicate: &dyn Fn(&ColumnScope) -> bool| -> Option<(usize, usize)> {
+        if segments.len() < 2 || !names.iter().any(|n| n.starts_with(LEAF_COLUMN_PREFIX)) {
+            return None;
+        }
+        let mut attr_prefix: Vec<&str> = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match seg {
+                PathSegment::AttrName(s) if !s.contains('\u{0}') => attr_prefix.push(s.as_str()),
+                _ => break,
+            }
+        }
+        for depth in (2..=attr_prefix.len()).rev() {
+            let candidate = leaf_column_name(&attr_prefix[..depth]);
+            let found = if scopes.is_empty() {
+                names.iter().rposition(|n| n == &candidate)
+            } else {
+                names
+                    .iter()
+                    .zip(scopes.iter())
+                    .rposition(|(n, s)| predicate(s) && n == &candidate)
+            };
+            if let Some(i) = found {
+                return Some((i, depth));
+            }
+        }
+        None
+    };
+
     let first = path.path_segments.first()?;
     if scopes.is_empty() {
+        if let Some(found) = find_leaf(&path.path_segments, &|_| true) {
+            return Some(found);
+        }
         return match first {
             PathSegment::AttrName(name) => names.iter().rposition(|n| n == name).map(|i| (i, 1)),
             PathSegment::ArrayIndex(name, _) => names.iter().rposition(|n| n == name).map(|i| (i, 0)),
@@ -439,6 +472,9 @@ pub(crate) fn resolve_column_path(
     debug_assert_eq!(names.len(), scopes.len());
     if let PathSegment::AttrName(alias) = first {
         if scopes.iter().any(|s| s.matches_alias(alias)) {
+            if let Some((i, depth)) = find_leaf(&path.path_segments[1..], &|s| s.matches_alias(alias)) {
+                return Some((i, 1 + depth));
+            }
             let second = path.path_segments.get(1)?;
             return match second {
                 PathSegment::AttrName(col) => names
@@ -454,6 +490,9 @@ pub(crate) fn resolve_column_path(
                 _ => None,
             };
         }
+    }
+    if let Some(found) = find_leaf(&path.path_segments, &|s| s.allows_bare()) {
+        return Some(found);
     }
     match first {
         PathSegment::AttrName(col) => names

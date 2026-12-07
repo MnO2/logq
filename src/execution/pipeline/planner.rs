@@ -5,7 +5,7 @@
 //! parallel sink (streaming, aggregation, distinct, or top-N).
 
 use crate::common::types::{DataSource, Variables};
-use crate::execution::batch::{BatchStream, ColumnScope};
+use crate::execution::batch::{BatchSchema, BatchStream, ColumnScope};
 use crate::execution::batch_expression::BoundFormula;
 use crate::execution::batch_groupby::{BatchGroupByOperator, PartialAggregateState, TopNPruneSpec};
 use crate::execution::batch_hash_join::HashJoinTable;
@@ -56,6 +56,29 @@ pub(crate) fn is_simple_projection(named_list: &[Named], scoped: Option<&ScopedP
             _ => false,
         },
         Named::Star => true,
+        _ => false,
+    })
+}
+
+/// Whether `named_list` can be executed by a zero-copy `BatchProjectOperator` against the concrete
+/// input `schema` and `scopes`, including flattened static nested JSON leaf columns.
+pub(crate) fn is_simple_projection_for_schema(
+    named_list: &[Named],
+    schema: &BatchSchema,
+    scopes: &[ColumnScope],
+) -> bool {
+    use crate::execution::batch::resolve_column_path;
+    named_list.iter().all(|named| match named {
+        Named::Star => true,
+        Named::Expression(Expression::Variable(path), alias) => match path.path_segments.as_slice() {
+            [PathSegment::AttrName(_)] => true,
+            [PathSegment::AttrName(a), PathSegment::AttrName(_)] if scopes.iter().any(|s| s.matches_alias(a)) => true,
+            _ => {
+                alias.is_some()
+                    && resolve_column_path(&schema.names, scopes, path)
+                        .is_some_and(|(_, next)| next >= path.path_segments.len())
+            }
+        },
         _ => false,
     })
 }
@@ -664,7 +687,7 @@ fn extract_pipeline(
                 registry: registry.clone(),
             },
             RawStage::Map(named_list) => {
-                if is_simple_projection(named_list, scoped_projections) {
+                if is_simple_projection_for_schema(named_list, &current_schema, &current_scopes) {
                     let mut projection = Vec::new();
                     for named in *named_list {
                         match named {

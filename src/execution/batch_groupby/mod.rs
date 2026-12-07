@@ -13,7 +13,9 @@
 // are encoded from columns directly, so dictionary strings and existing groups
 // do not require a row map or a cloned Value tuple.
 use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
-use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
+use crate::execution::batch::{
+    BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnScope, ColumnType, TypedColumn, resolve_column_path,
+};
 use crate::execution::group_key::{
     cell_is_exact, compare_encoded_value, decode_value, encode_column, encode_value, skip_encoded_value, value_is_exact,
 };
@@ -187,15 +189,16 @@ impl BatchGroupByOperator {
         let mut key_bytes = Vec::new();
         let mut dict_groups = Vec::new();
         let mut row_vars = Variables::new();
+        let child_scopes = self.child.scopes().to_vec();
         while let Some(batch) = self.child.next_batch()? {
             let sources: Vec<_> = defs
                 .iter()
-                .map(|def| resolve_extraction(&def.extraction, &batch, &self.variables))
+                .map(|def| resolve_extraction(&def.extraction, &batch, &child_scopes, &self.variables))
                 .collect();
             let keys: Vec<_> = self
                 .group_keys
                 .iter()
-                .map(|path| resolve_key(path, &batch, &self.variables))
+                .map(|path| resolve_key(path, &batch, &child_scopes, &self.variables))
                 .collect();
             if keys.is_empty() && sources.iter().all(InputSource::is_direct) {
                 accumulate_ungrouped(
@@ -317,6 +320,7 @@ impl BatchGroupByOperator {
             drop(state);
             Ok(GroupConsumeResult::Spilled(sp.finish()?))
         } else {
+            state.reservation.flush_headroom();
             Ok(GroupConsumeResult::InMemory(Box::new(state)))
         }
     }
@@ -466,12 +470,29 @@ fn resolve_name<'a>(name: &str, batch: &ColumnBatch, variables: &'a Variables) -
 fn resolve_extraction<'a>(
     extraction: &'a ExtractionStrategy,
     batch: &ColumnBatch,
+    scopes: &[ColumnScope],
     variables: &'a Variables,
 ) -> InputSource<'a> {
     match extraction {
         ExtractionStrategy::None => InputSource::None,
-        ExtractionStrategy::Expression(Expression::Variable(path)) if simple_name(path).is_some() => {
-            resolve_name(simple_name(path).unwrap(), batch, variables)
+        ExtractionStrategy::Expression(Expression::Variable(path)) => {
+            if let Some(name) = simple_name(path) {
+                resolve_name(name, batch, variables)
+            } else if let Some((index, next)) = resolve_column_path(&batch.names, scopes, path) {
+                if next >= path.path_segments.len() {
+                    InputSource::Column(index)
+                } else {
+                    InputSource::Expression(match extraction {
+                        ExtractionStrategy::Expression(expr) => expr,
+                        _ => unreachable!(),
+                    })
+                }
+            } else {
+                InputSource::Expression(match extraction {
+                    ExtractionStrategy::Expression(expr) => expr,
+                    _ => unreachable!(),
+                })
+            }
         }
         ExtractionStrategy::Expression(expression) => InputSource::Expression(expression),
         ExtractionStrategy::ColumnLookup(name) => resolve_name(name, batch, variables),
@@ -484,12 +505,23 @@ enum KeySource<'a> {
     Value(&'a Value),
     Path(&'a PathExpr),
 }
-fn resolve_key<'a>(path: &'a PathExpr, batch: &ColumnBatch, variables: &'a Variables) -> KeySource<'a> {
+fn resolve_key<'a>(
+    path: &'a PathExpr,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &'a Variables,
+) -> KeySource<'a> {
     if let Some(name) = simple_name(path) {
         match resolve_name(name, batch, variables) {
             InputSource::Column(index) => KeySource::Column(index),
             InputSource::Value(value) => KeySource::Value(value),
             _ => unreachable!(),
+        }
+    } else if let Some((index, next)) = resolve_column_path(&batch.names, scopes, path) {
+        if next >= path.path_segments.len() {
+            KeySource::Column(index)
+        } else {
+            KeySource::Path(path)
         }
     } else {
         KeySource::Path(path)
@@ -523,14 +555,25 @@ fn encode_key(
     }
 }
 fn fill_row(batch: &ColumnBatch, row: usize, variables: &mut Variables) {
+    let has_leaves = batch
+        .names
+        .iter()
+        .any(|n| n.starts_with(crate::execution::field_analysis::LEAF_COLUMN_PREFIX));
     // Only fallback expressions need row materialization. Reuse map nodes for a
     // stable schema while removing old names if a child changes its schema.
-    if variables.len() != batch.names.len() || variables.keys().zip(&batch.names).any(|(left, right)| left != right) {
+    if has_leaves
+        || variables.len() != batch.names.len()
+        || variables.keys().zip(&batch.names).any(|(left, right)| left != right)
+    {
         variables.clear();
     }
     for (name, column) in batch.names.iter().zip(&batch.columns) {
         let value = BatchToRowAdapter::extract_value(column, row);
-        if let Some(slot) = variables.get_mut(name) {
+        if let Some(segments) = crate::execution::field_analysis::parse_leaf_column_name(name) {
+            if !matches!(value, Value::Missing) {
+                crate::execution::field_analysis::insert_nested_row_var(variables, segments, value);
+            }
+        } else if let Some(slot) = variables.get_mut(name) {
             *slot = value;
         } else {
             variables.insert(name.clone(), value);
@@ -1143,12 +1186,12 @@ fn update_charge(
     previous: usize,
 ) -> StreamResult<()> {
     if reservation.is_enabled() {
-        reservation.resize(
-            reservation
-                .bytes()
-                .saturating_sub(previous)
-                .saturating_add(estimate_accumulator(accumulator)),
-        )?;
+        let after = estimate_accumulator(accumulator);
+        if after > previous {
+            reservation.add_buffered(after - previous)?;
+        } else if after < previous {
+            reservation.resize(reservation.bytes().saturating_sub(previous - after))?;
+        }
     }
     Ok(())
 }

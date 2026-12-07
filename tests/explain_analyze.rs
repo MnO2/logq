@@ -292,7 +292,7 @@ fn analyze_shows_hidden_sort_columns_keeping_the_parallel_sort() {
         ),
         (
             "select k from it order by n.x desc limit 3 offset 2",
-            "MorselTopNStream [source FileJson, 4 workers, stages [ExpressionProject], top-N 5]",
+            "MorselTopNStream [source FileJson, 4 workers, stages [SimpleProject], top-N 5]",
             "select k, n.x as h from it order by h desc limit 3 offset 2",
             "h",
         ),

@@ -256,7 +256,11 @@ impl Node {
                         // Derive the schema without opening any file. The
                         // factory retains one owned query context, not one per path.
                         let batch_schema = if is_projected_dynamic {
-                            let names = effective_json?.names().to_vec();
+                            let names = if file_format == "jsonl" {
+                                effective_json?.json_column_names()
+                            } else {
+                                effective_json?.names().to_vec()
+                            };
                             BatchSchema {
                                 types: vec![ColumnType::Mixed; names.len()],
                                 names,
@@ -501,7 +505,13 @@ impl Node {
                 }
                 match source.try_get_batch_limited(variables, registry, required_fields, row_limit, options) {
                     Some(Ok(batch_stream)) => {
-                        if !is_simple {
+                        let is_simple_for_stream = is_simple
+                            || crate::execution::pipeline::planner::is_simple_projection_for_schema(
+                                named_list,
+                                batch_stream.schema(),
+                                batch_stream.scopes(),
+                            );
+                        if !is_simple_for_stream {
                             // A row Map below LIMIT is evaluated only for the
                             // requested active rows. Scan limits are hints and
                             // sequential scans can return a larger batch.

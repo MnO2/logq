@@ -15,9 +15,9 @@ use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, SpillBlockReader, SpillBlockWriter, SpillSegment,
-    choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error, spill_output_batch_bytes,
-    spill_row_threshold,
+    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter,
+    SpillSegment, choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error,
+    spill_output_batch_bytes, spill_row_threshold,
 };
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -139,7 +139,7 @@ impl RightRowBag {
         let mut schemas: Vec<Vec<String>> = Vec::new();
         let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut reservation = MemoryReservation::new(memory.clone());
-        let mut writers: Option<Vec<SpillBlockWriter>> = None;
+        let mut writers: Option<PartitionedSpillWriter> = None;
         let mut key = Vec::new();
 
         while let Some(batch) = right.next_batch()? {
@@ -162,11 +162,11 @@ impl RightRowBag {
                     encode_column(column, row, &mut key);
                 }
                 if let Some(ws) = writers.as_mut() {
-                    let p = (partition_hash(&key, 0) as usize) % ws.len();
-                    let buf = ws[p].buf();
+                    let p = (partition_hash(&key, 0) as usize) % ws.num_parts();
+                    let buf = ws.buf(p);
                     put_bytes(buf, &key);
                     buf.extend_from_slice(&1u64.to_le_bytes());
-                    ws[p].maybe_flush()?;
+                    ws.maybe_flush(p)?;
                     continue;
                 }
                 let hook_hit = spill_hook.is_some_and(|n| counts.len() >= n);
@@ -194,24 +194,21 @@ impl RightRowBag {
                         };
                         if need_spill {
                             let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
-                            let mut ws = Vec::with_capacity(num_parts);
-                            for _ in 0..num_parts {
-                                ws.push(SpillBlockWriter::create(flush_bytes)?);
-                            }
+                            let mut ws = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
                             for (k, c) in counts.drain() {
                                 let p = (partition_hash(&k, 0) as usize) % num_parts;
-                                let buf = ws[p].buf();
+                                let buf = ws.buf(p);
                                 put_bytes(buf, &k);
                                 buf.extend_from_slice(&(c as u64).to_le_bytes());
-                                ws[p].maybe_flush()?;
+                                ws.maybe_flush(p)?;
                             }
                             counts = HashMap::new();
                             reservation.resize(0)?;
                             let p = (partition_hash(&key, 0) as usize) % num_parts;
-                            let buf = ws[p].buf();
+                            let buf = ws.buf(p);
                             put_bytes(buf, &key);
                             buf.extend_from_slice(&1u64.to_le_bytes());
-                            ws[p].maybe_flush()?;
+                            ws.maybe_flush(p)?;
                             writers = Some(ws);
                         } else {
                             entry.insert(1);
@@ -222,13 +219,9 @@ impl RightRowBag {
         }
         right.close();
         if let Some(ws) = writers {
-            let mut segments = Vec::with_capacity(ws.len());
-            for w in ws {
-                segments.push(w.finish()?);
-            }
             Ok(RightRowIndex::Spilled(SpilledRightRowBag {
                 schemas,
-                segments,
+                segments: ws.finish()?,
                 memory,
             }))
         } else {
@@ -330,10 +323,7 @@ impl BatchSetFilterOperator {
         let tracker = spilled_right.memory.clone();
         let num_parts = spilled_right.segments.len();
         let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
-        let mut left_writers = Vec::with_capacity(num_parts);
-        for _ in 0..num_parts {
-            left_writers.push(SpillBlockWriter::create(flush_bytes)?);
-        }
+        let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
         let mut unmatched_writer = SpillBlockWriter::create(flush_bytes)?;
         let mut left_schemas: Vec<Vec<String>> = Vec::new();
         let mut key_buf = Vec::new();
@@ -375,7 +365,7 @@ impl BatchSetFilterOperator {
                             encode_column(col, row, &mut key_buf);
                         }
                         let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
-                        let buf = left_writers[p].buf();
+                        let buf = left_writer.buf(p);
                         buf.extend_from_slice(&cur_seq.to_le_bytes());
                         buf.extend_from_slice(&left_sid.to_le_bytes());
                         put_bytes(buf, &key_buf);
@@ -384,7 +374,7 @@ impl BatchSetFilterOperator {
                             let val = BatchToRowAdapter::extract_value(col, row);
                             encode_value(&val, buf);
                         }
-                        left_writers[p].maybe_flush()?;
+                        left_writer.maybe_flush(p)?;
                     }
                 }
             }
@@ -395,10 +385,7 @@ impl BatchSetFilterOperator {
         if let Some(unmatched_seg) = unmatched_writer.finish()? {
             runs.push_segment(unmatched_seg);
         }
-        let mut left_segs = Vec::with_capacity(num_parts);
-        for w in left_writers {
-            left_segs.push(w.finish()?);
-        }
+        let left_segs = left_writer.finish()?;
         for (right_seg, left_seg) in spilled_right.segments.into_iter().zip(left_segs) {
             if let Some(left_seg) = left_seg {
                 eval_spilled_setop_partition(right_seg, left_seg, mode, 0, 0, &mut runs, &tracker)?;
@@ -543,22 +530,18 @@ fn eval_spilled_setop_partition(
             }
             let next_seed = seed + 1;
             let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
-            let mut sub_r = Vec::with_capacity(sub_parts);
-            let mut sub_l = Vec::with_capacity(sub_parts);
-            for _ in 0..sub_parts {
-                sub_r.push(SpillBlockWriter::create(sub_flush)?);
-                sub_l.push(SpillBlockWriter::create(sub_flush)?);
-            }
+            let mut sub_r = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+            let mut sub_l = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
             {
                 let mut reader = SpillBlockReader::open(rseg);
                 while !reader.is_exhausted() {
                     let key = reader.bytes().map_err(spill_io_error)?;
                     let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
                     let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
-                    let buf = sub_r[q].buf();
+                    let buf = sub_r.buf(q);
                     put_bytes(buf, &key);
                     buf.extend_from_slice(&count.to_le_bytes());
-                    sub_r[q].maybe_flush()?;
+                    sub_r.maybe_flush(q)?;
                 }
             }
             {
@@ -567,7 +550,7 @@ fn eval_spilled_setop_partition(
                     let (seq, left_sid, key, values) =
                         decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
                     let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
-                    let buf = sub_l[q].buf();
+                    let buf = sub_l.buf(q);
                     buf.extend_from_slice(&seq.to_le_bytes());
                     buf.extend_from_slice(&left_sid.to_le_bytes());
                     put_bytes(buf, &key);
@@ -575,17 +558,11 @@ fn eval_spilled_setop_partition(
                     for val in &values {
                         encode_value(val, buf);
                     }
-                    sub_l[q].maybe_flush()?;
+                    sub_l.maybe_flush(q)?;
                 }
             }
-            let mut sub_r_segs = Vec::with_capacity(sub_parts);
-            for w in sub_r {
-                sub_r_segs.push(w.finish()?);
-            }
-            let mut sub_l_segs = Vec::with_capacity(sub_parts);
-            for w in sub_l {
-                sub_l_segs.push(w.finish()?);
-            }
+            let sub_r_segs = sub_r.finish()?;
+            let sub_l_segs = sub_l.finish()?;
             for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
                 if let Some(sl) = sl {
                     eval_spilled_setop_partition(sr, sl, mode, next_seed, depth + 1, runs, tracker)?;

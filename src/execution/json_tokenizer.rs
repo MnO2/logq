@@ -17,7 +17,7 @@
 use crate::common::types::{Value, Variables};
 use crate::execution::field_analysis::JsonFieldProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
-use crate::execution::json_reader::{KeyResolver, insert_preserving_order};
+use crate::execution::json_reader::{CompiledTarget, KeyResolver, insert_preserving_order, mark_seen_index};
 use ordered_float::OrderedFloat;
 use std::borrow::Cow;
 
@@ -767,13 +767,14 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         }
     }
 
-    /// A wanted root value, written straight into its column. Nested values are
+    /// A wanted value at nesting `depth`, written straight into its column. Nested values are
     /// decoded directly with the same Int64 / Float64 validation and projection.
     fn parse_value_into_column(
         &mut self,
         column: &mut JsonColumnBuilder,
         projection: Option<&JsonFieldProjection>,
         scratch: &mut String,
+        depth: usize,
     ) -> Fast<()> {
         match self.peek().ok_or(FastError::Bail)? {
             b'"' => {
@@ -794,12 +795,108 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
                 column.put_null();
             }
             b'{' | b'[' => {
-                let value = self.parse_value(projection, scratch, 1)?;
+                let value = self.parse_value(projection, scratch, depth)?;
                 column.put_value(value);
             }
             _ => return Err(FastError::Bail),
         }
         Ok(())
+    }
+
+    /// Scans a JSON object whose selected descendants are flattened into leaf columns.
+    /// Non-object values are validated in full with `skip_value` while leaving leaf columns
+    /// `MISSING`; duplicate object keys reset their subtree's leaf columns so last key wins.
+    fn parse_nested_into_columns(
+        &mut self,
+        keys: &mut KeyResolver,
+        children: &mut [CompiledTarget],
+        columns: &mut [JsonColumnBuilder],
+        scratch: &mut String,
+        depth: usize,
+    ) -> Fast<()> {
+        if self.peek() != Some(b'{') {
+            return self.skip_value(scratch, depth);
+        }
+        if depth >= MAX_FAST_DEPTH {
+            return Err(FastError::Bail);
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        let mut seen_bits = 0u64;
+        let mut seen_extra: Option<Vec<bool>> = None;
+        let total = children.len();
+        let mut position = 0;
+        loop {
+            let index = if let Some((next_pos, field)) = keys.match_predicted_quoted(position, self.bytes, self.pos) {
+                self.pos = next_pos;
+                field
+            } else {
+                if self.peek() != Some(b'"') {
+                    return Err(FastError::Bail);
+                }
+                let key = self.parse_string(scratch)?;
+                self.validate_text(key)?;
+                keys.resolve(position, self.text_bytes(scratch, key))
+            };
+            position += 1;
+            if self.peek() == Some(b':') {
+                self.pos += 1;
+            } else {
+                self.skip_ws();
+                self.expect(b':')?;
+            }
+            if matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.skip_ws();
+            }
+            match index {
+                Some(idx) => {
+                    let already_seen = mark_seen_index(idx, &mut seen_bits, &mut seen_extra, total);
+                    match &mut children[idx] {
+                        CompiledTarget::Direct { col_idx, projection } => {
+                            self.parse_value_into_column(&mut columns[*col_idx], Some(projection), scratch, depth + 1)?;
+                        }
+                        CompiledTarget::Nested {
+                            leaf_start,
+                            leaf_end,
+                            keys: child_keys,
+                            children: grand_children,
+                        } => {
+                            if already_seen {
+                                for col in &mut columns[*leaf_start..*leaf_end] {
+                                    col.put_missing();
+                                }
+                            }
+                            self.parse_nested_into_columns(child_keys, grand_children, columns, scratch, depth + 1)?;
+                        }
+                    }
+                }
+                None => self.skip_value(scratch, depth + 1)?,
+            }
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        self.skip_ws();
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => self.skip_ws(),
+                        b'}' => return Ok(()),
+                        _ => return Err(FastError::Bail),
+                    }
+                }
+            }
+        }
     }
 
     /// Materializes a JSON value (scalar or nested container) with optional
@@ -921,11 +1018,121 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
     }
 }
 
+/// Framed fast path for compiled targets (flat roots and flattened nested leaves).
+pub(crate) fn parse_targets_fast(
+    line: &str,
+    keys: &mut KeyResolver,
+    targets: &mut [CompiledTarget],
+    columns: &mut [JsonColumnBuilder],
+) -> Fast<()> {
+    parse_targets_scan::<false>(line.as_bytes(), keys, targets, columns).map(|_| ())
+}
+
+/// Window fast path for compiled targets (flat roots and flattened nested leaves).
+pub(crate) fn parse_targets_fast_window(
+    window: &[u8],
+    keys: &mut KeyResolver,
+    targets: &mut [CompiledTarget],
+    columns: &mut [JsonColumnBuilder],
+) -> Result<usize, Bail> {
+    parse_targets_scan::<true>(window, keys, targets, columns).map_err(|_| Bail)
+}
+
+fn parse_targets_scan<const WINDOW: bool>(
+    bytes: &[u8],
+    keys: &mut KeyResolver,
+    targets: &mut [CompiledTarget],
+    columns: &mut [JsonColumnBuilder],
+) -> Fast<usize> {
+    let mut scanner = Scanner::<WINDOW>::new(bytes);
+    let mut scratch = String::new();
+    scanner.skip_ws();
+    scanner.expect(b'{')?;
+    scanner.skip_ws();
+    if scanner.peek() == Some(b'}') {
+        scanner.pos += 1;
+        return scanner.finish();
+    }
+    let mut seen_bits = 0u64;
+    let mut seen_extra: Option<Vec<bool>> = None;
+    let total = targets.len();
+    let mut position = 0;
+    loop {
+        let index = if let Some((next_pos, field)) = keys.match_predicted_quoted(position, scanner.bytes, scanner.pos) {
+            scanner.pos = next_pos;
+            field
+        } else {
+            if scanner.peek() != Some(b'"') {
+                return Err(FastError::Bail);
+            }
+            let key = scanner.parse_string(&mut scratch)?;
+            scanner.validate_text(key)?;
+            keys.resolve(position, scanner.text_bytes(&scratch, key))
+        };
+        position += 1;
+        if scanner.peek() == Some(b':') {
+            scanner.pos += 1;
+        } else {
+            scanner.skip_ws();
+            scanner.expect(b':')?;
+        }
+        if matches!(scanner.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            scanner.skip_ws();
+        }
+        match index {
+            Some(index) => {
+                let already_seen = mark_seen_index(index, &mut seen_bits, &mut seen_extra, total);
+                match &mut targets[index] {
+                    CompiledTarget::Direct { col_idx, projection } => {
+                        scanner.parse_value_into_column(&mut columns[*col_idx], Some(projection), &mut scratch, 1)?;
+                    }
+                    CompiledTarget::Nested {
+                        leaf_start,
+                        leaf_end,
+                        keys: child_keys,
+                        children,
+                    } => {
+                        if already_seen {
+                            for col in &mut columns[*leaf_start..*leaf_end] {
+                                col.put_missing();
+                            }
+                        }
+                        scanner.parse_nested_into_columns(child_keys, children, columns, &mut scratch, 1)?;
+                    }
+                }
+            }
+            None => scanner.skip_value(&mut scratch, 1)?,
+        }
+        match scanner.peek() {
+            Some(b',') => {
+                scanner.pos += 1;
+                if matches!(scanner.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    scanner.skip_ws();
+                }
+            }
+            Some(b'}') => {
+                scanner.pos += 1;
+                break;
+            }
+            _ => {
+                scanner.skip_ws();
+                match scanner.next_byte()? {
+                    b',' => scanner.skip_ws(),
+                    b'}' => break,
+                    _ => return Err(FastError::Bail),
+                }
+            }
+        }
+    }
+    scanner.finish()
+}
+
 /// The fast path of [`parse_projected_columns`]
 /// (`super::json_reader::parse_projected_columns`): `begin_row` has run, and an
 /// `Err` hands the whole line to the serde_json path (preserving
 /// [`FastError::NumberOutOfRange`] when an integer exceeds signed Int64 or a
 /// decimal overflows finite Float64).
+#[cfg(test)]
 pub(crate) fn parse_columns_fast(
     line: &str,
     keys: &mut KeyResolver,
@@ -944,6 +1151,7 @@ pub(crate) fn parse_columns_fast(
 /// the line classically and re-parses it, repeating any column writes left
 /// behind, so acceptance, values, errors and positions stay those of the
 /// line-at-a-time path.
+#[cfg(test)]
 pub(crate) fn parse_columns_fast_window(
     window: &[u8],
     keys: &mut KeyResolver,
@@ -953,6 +1161,7 @@ pub(crate) fn parse_columns_fast_window(
     parse_columns_scan::<true>(window, keys, columns, projection).map_err(|_| Bail)
 }
 
+#[cfg(test)]
 fn parse_columns_scan<const WINDOW: bool>(
     bytes: &[u8],
     keys: &mut KeyResolver,
@@ -994,7 +1203,7 @@ fn parse_columns_scan<const WINDOW: bool>(
         match index {
             Some(index) => {
                 let field = projection.and_then(|fields| fields.get(index));
-                scanner.parse_value_into_column(&mut columns[index], field, &mut scratch)?;
+                scanner.parse_value_into_column(&mut columns[index], field, &mut scratch, 1)?;
             }
             None => scanner.skip_value(&mut scratch, 1)?,
         }

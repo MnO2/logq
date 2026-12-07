@@ -1204,13 +1204,24 @@ fn row_truths(
     // Unsupported expressions (notably subqueries) keep their row context.
     // Reuse row-map nodes and keys; scope is borrowed rather than cloned per row.
     let mut row_vars = Variables::with_capacity(batch.columns.len());
+    let has_leaves = batch
+        .names
+        .iter()
+        .any(|n| n.starts_with(crate::execution::field_analysis::LEAF_COLUMN_PREFIX));
     for row in 0..batch.len {
         if !active.is_set(row) {
             continue;
         }
+        if has_leaves {
+            row_vars.clear();
+        }
         for (index, column) in batch.columns.iter().enumerate() {
             let value = BatchToRowAdapter::extract_value(column, row);
-            if let Some(existing) = row_vars.get_mut(batch.names[index].as_str()) {
+            if let Some(segments) = crate::execution::field_analysis::parse_leaf_column_name(&batch.names[index]) {
+                if !matches!(value, Value::Missing) {
+                    crate::execution::field_analysis::insert_nested_row_var(&mut row_vars, segments, value);
+                }
+            } else if let Some(existing) = row_vars.get_mut(batch.names[index].as_str()) {
                 *existing = value;
             } else {
                 row_vars.insert(batch.names[index].clone(), value);

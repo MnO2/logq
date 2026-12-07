@@ -527,9 +527,13 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
 - **External `GROUP BY` (`batch_groupby/spill.rs`, `MorselAggregateStream`)**: when retained groups
   exceed the budget (or a per-worker soft flush threshold), partial states (including lossless
   encoded states for all 13 exact SQL/PartiQL accumulators) are hash-partitioned into `P`
-  LZ4-compressed partitions, recursively repartitioned on skew (up to depth 4 under fresh
-  seeds), merged per partition in sequence order, and k-way merged by `first_seq` to restore
-  exact first-occurrence group order (`spillGroupBy_eq_groupAcc`).
+  LZ4-compressed partitions multiplexed into one shared anonymous `SpillFile` per worker
+  (`PartitionedSpillWriter` with multi-extent `SpillSegment`s read via positional `pread`),
+  merged in parallel across budget-bounded workers (falling back to serial full-budget merge
+  and recursive skew repartitioning up to depth 4 under fresh seeds), and k-way merged by
+  `first_seq` to restore exact first-occurrence group order (`spillGroupBy_eq_groupAcc`).
+  `MemoryTracker` is lock-free (`AtomicUsize`) with per-reservation chunked local headroom
+  (`MemoryReservation::add_buffered` / `flush_headroom`) to avoid cross-core contention.
 - **External `DISTINCT` (`batch_distinct.rs`)**: when the seen-key set reaches the spill
   threshold, seen keys and remaining rows are hash-partitioned into `P` LZ4-compressed buckets,
   deduplicated independently per bucket (with recursive skew repartitioning), and k-way merged

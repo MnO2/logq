@@ -21,8 +21,8 @@ use crate::execution::group_key::{encode_column, encode_value as encode_key_valu
 use crate::execution::memory::{MemoryTracker, estimate_value};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, SpillBlockReader, SpillBlockWriter, SpillSegment, choose_hash_partitions, decode_batch,
-    encode_batch_rows, partition_hash, spill_io_error, spill_output_batch_bytes,
+    MAX_SPILL_RECURSION_DEPTH, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment,
+    choose_hash_partitions, decode_batch, encode_batch_rows, partition_hash, spill_io_error, spill_output_batch_bytes,
 };
 use crate::execution::types::{Formula, LogicalJoinType, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -95,9 +95,9 @@ pub(super) fn flush_build_columns_to_partitions(
     key_fields: &[PathExpr],
     resolved_keys: &[Option<(usize, usize)>],
     seed: u64,
-    writers: &mut [SpillBlockWriter],
+    writers: &mut PartitionedSpillWriter,
 ) -> StreamResult<()> {
-    let num_parts = writers.len();
+    let num_parts = writers.num_parts();
     let mut key_buf = Vec::new();
     let mut part_rows: Vec<Vec<usize>> = (0..num_parts).map(|_| Vec::new()).collect();
     let mut offset = 0usize;
@@ -125,8 +125,8 @@ pub(super) fn flush_build_columns_to_partitions(
         }
         for (p, rows) in part_rows.iter().enumerate() {
             if !rows.is_empty() {
-                encode_batch_rows(&chunk, Some(rows), writers[p].buf());
-                writers[p].maybe_flush()?;
+                encode_batch_rows(&chunk, Some(rows), writers.buf(p));
+                writers.maybe_flush(p)?;
             }
         }
         offset = end;
@@ -142,11 +142,11 @@ pub(super) fn scatter_right_batch(
     key_fields: &[PathExpr],
     resolved_keys: &[Option<(usize, usize)>],
     seed: u64,
-    writers: &mut [SpillBlockWriter],
+    writers: &mut PartitionedSpillWriter,
     part_rows: &mut [Vec<usize>],
     key_buf: &mut Vec<u8>,
 ) -> StreamResult<()> {
-    let num_parts = writers.len();
+    let num_parts = writers.num_parts();
     for p in part_rows.iter_mut() {
         p.clear();
     }
@@ -161,8 +161,8 @@ pub(super) fn scatter_right_batch(
     }
     for (p, rows) in part_rows.iter().enumerate() {
         if !rows.is_empty() {
-            encode_batch_rows(batch, Some(rows), writers[p].buf());
-            writers[p].maybe_flush()?;
+            encode_batch_rows(batch, Some(rows), writers.buf(p));
+            writers.maybe_flush(p)?;
         }
     }
     Ok(())
@@ -334,10 +334,7 @@ impl GraceHashJoinOperator {
             alias: "\u{0}".to_string(),
         });
 
-        let mut left_writers = Vec::with_capacity(num_parts);
-        for _ in 0..num_parts {
-            left_writers.push(SpillBlockWriter::create(flush_bytes)?);
-        }
+        let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
         let mut absent_writer = if join_type == LogicalJoinType::Left {
             Some(SpillBlockWriter::create(flush_bytes)?)
         } else {
@@ -405,8 +402,8 @@ impl GraceHashJoinOperator {
             }
             for (p, rows) in part_rows.iter().enumerate() {
                 if !rows.is_empty() {
-                    encode_batch_rows(&batch, Some(rows), left_writers[p].buf());
-                    left_writers[p].maybe_flush()?;
+                    encode_batch_rows(&batch, Some(rows), left_writer.buf(p));
+                    left_writer.maybe_flush(p)?;
                 }
             }
         }
@@ -416,10 +413,7 @@ impl GraceHashJoinOperator {
             Some(aw) => aw.finish()?,
             None => None,
         };
-        let mut left_segs = Vec::with_capacity(num_parts);
-        for w in left_writers {
-            left_segs.push(w.finish()?);
-        }
+        let left_segs = left_writer.finish()?;
 
         let cfg = GraceProbeConfig {
             left_names_with_seq,
@@ -522,12 +516,8 @@ fn process_grace_partition(
         Err(StreamError::MemoryBudgetExceeded) if depth < MAX_SPILL_RECURSION_DEPTH => {
             let next_seed = seed + 1;
             let (sub_parts, sub_flush) = choose_hash_partitions(cfg.tracker.limit());
-            let mut sub_r_writers = Vec::with_capacity(sub_parts);
-            let mut sub_l_writers = Vec::with_capacity(sub_parts);
-            for _ in 0..sub_parts {
-                sub_r_writers.push(SpillBlockWriter::create(sub_flush)?);
-                sub_l_writers.push(SpillBlockWriter::create(sub_flush)?);
-            }
+            let mut sub_r_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+            let mut sub_l_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
             let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
             let mut key_buf = Vec::new();
             let mut non_empty_r_parts = 0usize;
@@ -542,7 +532,7 @@ fn process_grace_partition(
                         &cfg.right_key_fields,
                         &cfg.resolved_right_keys,
                         next_seed,
-                        &mut sub_r_writers,
+                        &mut sub_r_writer,
                         &mut part_rows,
                         &mut key_buf,
                     )?;
@@ -583,21 +573,15 @@ fn process_grace_partition(
                     }
                     for (p, rows) in part_rows.iter().enumerate() {
                         if !rows.is_empty() {
-                            encode_batch_rows(&batch, Some(rows), sub_l_writers[p].buf());
-                            sub_l_writers[p].maybe_flush()?;
+                            encode_batch_rows(&batch, Some(rows), sub_l_writer.buf(p));
+                            sub_l_writer.maybe_flush(p)?;
                         }
                     }
                 }
             }
 
-            let mut sub_r_segs = Vec::with_capacity(sub_parts);
-            for w in sub_r_writers {
-                sub_r_segs.push(w.finish()?);
-            }
-            let mut sub_l_segs = Vec::with_capacity(sub_parts);
-            for w in sub_l_writers {
-                sub_l_segs.push(w.finish()?);
-            }
+            let sub_r_segs = sub_r_writer.finish()?;
+            let sub_l_segs = sub_l_writer.finish()?;
             for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
                 if let Some(sl) = sl {
                     process_grace_partition(sr, sl, next_seed, depth + 1, cfg, runs, earliest_error)?;

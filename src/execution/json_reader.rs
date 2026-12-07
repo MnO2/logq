@@ -12,7 +12,7 @@
 //! and decides, so every error keeps serde_json's message and position.
 
 use crate::common::types::{Value, Variables};
-use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};
+use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection, JsonTarget};
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use ordered_float::OrderedFloat;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -222,26 +222,235 @@ pub(crate) fn parse_projected_columns(
     parse_projected_columns_framed(line, keys, columns, projection)
 }
 
-/// The batch scan's window fast path: `begin_row` runs here, then the scanner
-/// takes the row and its line extent straight from the reader window. On
-/// `Bail` the row stays begun, with possibly a prefix of its writes behind;
-/// the caller frames the complete line as `read_line` would and hands it to
-/// [`parse_projected_columns_framed`], which repeats those writes and decides.
-pub(crate) fn parse_projected_columns_window(
+/// Mutable per-scanner target tree pairing each flattened nested JSON object with its own
+/// [`KeyResolver`] so key-order prediction (`match_predicted_quoted`) applies at every nesting
+/// level.
+#[derive(Debug)]
+pub(crate) enum CompiledTarget {
+    Direct {
+        col_idx: usize,
+        projection: JsonFieldProjection,
+    },
+    Nested {
+        leaf_start: usize,
+        leaf_end: usize,
+        keys: KeyResolver,
+        children: Vec<CompiledTarget>,
+    },
+}
+
+impl CompiledTarget {
+    pub(crate) fn from_target(target: &JsonTarget) -> Self {
+        match target {
+            JsonTarget::Direct { col_idx, projection } => Self::Direct {
+                col_idx: *col_idx,
+                projection: projection.clone(),
+            },
+            JsonTarget::Nested {
+                leaf_start,
+                leaf_end,
+                children,
+            } => {
+                let child_names: Vec<&str> = children.iter().map(|(k, _)| k.as_str()).collect();
+                let keys = KeyResolver::new(&child_names);
+                let compiled_children = children.iter().map(|(_, t)| Self::from_target(t)).collect();
+                Self::Nested {
+                    leaf_start: *leaf_start,
+                    leaf_end: *leaf_end,
+                    keys,
+                    children: compiled_children,
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mark_seen_index(idx: usize, bits: &mut u64, extra: &mut Option<Vec<bool>>, total: usize) -> bool {
+    if idx < 64 {
+        let mask = 1u64 << idx;
+        let was = (*bits & mask) != 0;
+        *bits |= mask;
+        was
+    } else {
+        let vec = extra.get_or_insert_with(|| vec![false; total]);
+        let was = vec[idx];
+        vec[idx] = true;
+        was
+    }
+}
+
+/// The batch scan's window fast path for compiled targets (flat roots and flattened nested leaves).
+/// On `Bail`, resets the current row to `MISSING` across all columns so the subsequent framed
+/// re-parse starts from a clean slate even when nested objects had duplicate keys.
+pub(crate) fn parse_targeted_columns_window(
     window: &[u8],
     keys: &mut KeyResolver,
+    targets: &mut [CompiledTarget],
     columns: &mut [JsonColumnBuilder],
-    projection: Option<&[JsonFieldProjection]>,
 ) -> Result<usize, crate::execution::json_tokenizer::Bail> {
     for column in columns.iter_mut() {
         column.begin_row();
     }
-    crate::execution::json_tokenizer::parse_columns_fast_window(window, keys, columns, projection)
+    match crate::execution::json_tokenizer::parse_targets_fast_window(window, keys, targets, columns) {
+        Ok(consumed) => Ok(consumed),
+        Err(bail) => {
+            for column in columns.iter_mut() {
+                column.put_missing();
+            }
+            Err(bail)
+        }
+    }
+}
+
+/// One complete framed line parsed into compiled targets, falling back to `serde_json` on bail.
+pub(crate) fn parse_targeted_columns_framed(
+    line: &str,
+    keys: &mut KeyResolver,
+    targets: &mut [CompiledTarget],
+    columns: &mut [JsonColumnBuilder],
+) -> Result<(), serde_json::Error> {
+    let range_error = match crate::execution::json_tokenizer::parse_targets_fast(line, keys, targets, columns) {
+        Ok(()) => return Ok(()),
+        Err(crate::execution::json_tokenizer::FastError::NumberOutOfRange) => true,
+        Err(crate::execution::json_tokenizer::FastError::Bail) => false,
+    };
+    for column in columns.iter_mut() {
+        column.put_missing();
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(line);
+    (&mut deserializer).deserialize_map(TargetedColumnsVisitor { keys, targets, columns })?;
+    deserializer.end()?;
+    if range_error {
+        return Err(serde::de::Error::custom("number out of range"));
+    }
+    Ok(())
+}
+
+struct TargetedColumnsVisitor<'a> {
+    keys: &'a mut KeyResolver,
+    targets: &'a mut [CompiledTarget],
+    columns: &'a mut [JsonColumnBuilder],
+}
+
+impl<'de> Visitor<'de> for TargetedColumnsVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen_bits = 0u64;
+        let mut seen_extra: Option<Vec<bool>> = None;
+        let total = self.targets.len();
+        let mut position = 0;
+        while let Some(index) = map.next_key_seed(ColumnKeySeed {
+            keys: &mut *self.keys,
+            position,
+        })? {
+            position += 1;
+            if let Some(index) = index {
+                let already_seen = mark_seen_index(index, &mut seen_bits, &mut seen_extra, total);
+                match &mut self.targets[index] {
+                    CompiledTarget::Direct { col_idx, projection } => {
+                        map.next_value_seed(ColumnValueSeed(&mut self.columns[*col_idx], Some(projection)))?;
+                    }
+                    CompiledTarget::Nested {
+                        leaf_start,
+                        leaf_end,
+                        keys,
+                        children,
+                    } => {
+                        if already_seen {
+                            for col in &mut self.columns[*leaf_start..*leaf_end] {
+                                col.put_missing();
+                            }
+                        }
+                        map.next_value_seed(NestedObjectSeed {
+                            keys,
+                            children,
+                            columns: &mut *self.columns,
+                        })?;
+                    }
+                }
+            } else {
+                map.next_value_seed(ValueSeed::<false>(None))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deserializes a JSON value targeted by a flattened [`CompiledTarget::Nested`] node: objects
+/// populate leaf columns directly, while non-object values (null, scalar, array) are validated
+/// in full and leave all descendant leaf columns `MISSING`.
+struct NestedObjectSeed<'a> {
+    keys: &'a mut KeyResolver,
+    children: &'a mut [CompiledTarget],
+    columns: &'a mut [JsonColumnBuilder],
+}
+
+impl<'de> DeserializeSeed<'de> for NestedObjectSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NestedObjectSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_bool(value).map(|_| ())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_i64(value).map(|_| ())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_u64(value).map(|_| ())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_f64(value).map(|_| ())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_str(value).map(|_| ())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_string(value).map(|_| ())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        ValueSeed::<false>(None).visit_unit().map(|_| ())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        ValueSeed::<false>(None).visit_seq(seq).map(|_| ())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        TargetedColumnsVisitor {
+            keys: self.keys,
+            targets: self.children,
+            columns: self.columns,
+        }
+        .visit_map(map)
+    }
 }
 
 /// One complete line, framed as `read_line` frames it, parsed into the row
-/// that [`parse_projected_columns`] or [`parse_projected_columns_window`]
-/// began.
+/// that [`parse_projected_columns`] began.
+#[cfg(test)]
 pub(crate) fn parse_projected_columns_framed(
     line: &str,
     keys: &mut KeyResolver,
@@ -268,12 +477,14 @@ pub(crate) fn parse_projected_columns_framed(
     Ok(())
 }
 
+#[cfg(test)]
 struct ColumnsVisitor<'a> {
     keys: &'a mut KeyResolver,
     columns: &'a mut [JsonColumnBuilder],
     projection: Option<&'a [JsonFieldProjection]>,
 }
 
+#[cfg(test)]
 impl<'de> Visitor<'de> for ColumnsVisitor<'_> {
     type Value = ();
 
@@ -890,16 +1101,36 @@ mod tests {
         }
 
         let input = rows.join("\n");
-        let mut scan = JsonBatchScanOperator::new_projected(Box::new(std::io::Cursor::new(input)), projection.clone());
-        let batch = scan.next_batch().unwrap().unwrap();
-        assert_eq!(batch.len, rows.len());
-        for (index, (row, expected)) in rows.iter().zip(&expected).enumerate() {
-            for (name, column) in batch.names.iter().zip(&batch.columns) {
-                assert_eq!(
-                    BatchToRowAdapter::extract_value(column, index),
-                    expected.get(name).cloned().unwrap_or(Value::Missing),
-                    "column reader, field {name:?}: {row}"
-                );
+        for (label, proj) in [
+            ("column reader (flattened)", projection.clone()),
+            (
+                "column reader (unflattened)",
+                projection.clone().without_leaf_flattening(),
+            ),
+        ] {
+            let mut scan = JsonBatchScanOperator::new_projected(Box::new(std::io::Cursor::new(input.clone())), proj);
+            let batch = scan.next_batch().unwrap().unwrap();
+            assert_eq!(batch.len, rows.len());
+            for (index, (row, expected)) in rows.iter().zip(&expected).enumerate() {
+                for (name, column) in batch.names.iter().zip(&batch.columns) {
+                    let want = if let Some(mut segs) = crate::execution::field_analysis::parse_leaf_column_name(name) {
+                        let mut cur = segs.next().and_then(|first| expected.get(first));
+                        for seg in segs {
+                            cur = match cur {
+                                Some(Value::Object(map)) => map.get(seg),
+                                _ => None,
+                            };
+                        }
+                        cur.cloned().unwrap_or(Value::Missing)
+                    } else {
+                        expected.get(name).cloned().unwrap_or(Value::Missing)
+                    };
+                    assert_eq!(
+                        BatchToRowAdapter::extract_value(column, index),
+                        want,
+                        "{label}, field {name:?}: {row}"
+                    );
+                }
             }
         }
     }

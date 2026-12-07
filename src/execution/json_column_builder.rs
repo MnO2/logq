@@ -66,6 +66,23 @@ impl JsonColumnBuilder {
         self.missing.set(row);
     }
 
+    /// Reset the current row back to `MISSING`, reclaiming any UTF-8 bytes written for it.
+    /// Used when a duplicate enclosing JSON object overwrites an earlier occurrence whose
+    /// flattened leaf columns were already written, or when resetting a bailed line before re-run.
+    pub(crate) fn put_missing(&mut self) {
+        let row = self.len - 1;
+        match &mut self.data {
+            ColumnData::Utf8 { data, offsets } => {
+                data.truncate(offsets[row] as usize);
+                offsets[row + 1] = data.len() as u32;
+            }
+            ColumnData::Mixed(data) => data[row] = Value::Missing,
+            _ => {}
+        }
+        self.null.set(row);
+        self.missing.unset(row);
+    }
+
     pub(crate) fn put_int(&mut self, value: i64) {
         if matches!(self.data, ColumnData::Empty) {
             let mut data = Vec::with_capacity(BATCH_SIZE + 8);

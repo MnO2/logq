@@ -47,12 +47,149 @@ impl JsonFieldProjection {
 /// the JSON keys of a row.
 pub(crate) const LINE_COLUMN: &str = "\u{0}line";
 
+/// Internal prefix for flattened static nested JSON leaf columns (`\0leaf\0root\0child...`).
+/// Any JSON root or nested key containing a NUL byte stays unflattened so this encoding is
+/// strictly injective and never collides with [`LINE_COLUMN`] or user field names.
+pub(crate) const LEAF_COLUMN_PREFIX: &str = "\u{0}leaf\u{0}";
+
+/// Canonical internal batch column name for a flattened static nested JSON leaf path (`>= 2` segments).
+pub(crate) fn leaf_column_name(segments: &[&str]) -> String {
+    debug_assert!(segments.len() >= 2);
+    let cap = LEAF_COLUMN_PREFIX.len() + segments.iter().map(|s| s.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push_str(LEAF_COLUMN_PREFIX);
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            out.push('\u{0}');
+        }
+        out.push_str(seg);
+    }
+    out
+}
+
+/// Split a flattened leaf column name back into its attribute path segments, if it is one.
+pub(crate) fn parse_leaf_column_name(name: &str) -> Option<std::str::Split<'_, char>> {
+    name.strip_prefix(LEAF_COLUMN_PREFIX).map(|rest| rest.split('\u{0}'))
+}
+
+/// Insert a non-missing flattened leaf value back into nested `Value::Object` maps inside a
+/// fallback row `Variables` map (used only on rare non-vectorized row fallbacks).
+pub(crate) fn insert_nested_row_var<'a>(
+    vars: &mut Variables,
+    mut segments: std::str::Split<'a, char>,
+    value: crate::common::types::Value,
+) {
+    use crate::common::types::Value;
+    let Some(first) = segments.next() else { return };
+    let rest: Vec<&str> = segments.collect();
+    if rest.is_empty() {
+        vars.insert(first.to_string(), value);
+        return;
+    }
+    let entry = vars
+        .entry(first.to_string())
+        .or_insert_with(|| Value::Object(Box::new(Variables::new())));
+    let mut current = entry;
+    for &seg in &rest[..rest.len() - 1] {
+        let Value::Object(map) = current else { return };
+        current = map
+            .entry(seg.to_string())
+            .or_insert_with(|| Value::Object(Box::new(Variables::new())));
+    }
+    if let Value::Object(map) = current {
+        map.insert(rest[rest.len() - 1].to_string(), value);
+    }
+}
+
+/// Precompiled per-field extraction target for [`crate::execution::json_batch_scan::JsonBatchScanOperator`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JsonTarget {
+    /// Write the field's value directly into `columns[col_idx]`.
+    Direct {
+        col_idx: usize,
+        projection: JsonFieldProjection,
+    },
+    /// Traverse a static nested JSON object directly into leaf columns `leaf_start..leaf_end`
+    /// without building intermediate `Value::Object` / `LinkedHashMap` containers.
+    Nested {
+        leaf_start: usize,
+        leaf_end: usize,
+        /// Sorted `(child_key, target)` entries for deterministic column layout.
+        children: Vec<(String, JsonTarget)>,
+    },
+}
+
+/// Compiled JSONL batch scan plan derived from a [`JsonProjection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JsonScanPlan {
+    /// Deduplicated root JSON field names in scan order.
+    pub(crate) root_names: Vec<String>,
+    /// One extraction target per root in `root_names`.
+    pub(crate) root_targets: Vec<JsonTarget>,
+    /// Output batch column names (flattened leaf names + unflattened root names), excluding [`LINE_COLUMN`].
+    pub(crate) column_names: Vec<String>,
+}
+
+impl JsonFieldProjection {
+    fn can_flatten_subtree(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Object(children) => {
+                !children.is_empty()
+                    && children
+                        .iter()
+                        .all(|(k, child)| !k.contains('\u{0}') && child.can_flatten_subtree())
+            }
+        }
+    }
+
+    fn compile_target(&self, path: &mut Vec<String>, column_names: &mut Vec<String>) -> JsonTarget {
+        match self {
+            Self::All => {
+                let col_idx = column_names.len();
+                let name = if path.len() == 1 {
+                    path[0].clone()
+                } else {
+                    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                    leaf_column_name(&refs)
+                };
+                column_names.push(name);
+                JsonTarget::Direct {
+                    col_idx,
+                    projection: Self::All,
+                }
+            }
+            Self::Object(children) => {
+                let leaf_start = column_names.len();
+                let mut keys: Vec<&String> = children.keys().collect();
+                keys.sort();
+                let mut compiled_children = Vec::with_capacity(keys.len());
+                for key in keys {
+                    path.push(key.clone());
+                    let child_target = children[key].compile_target(path, column_names);
+                    path.pop();
+                    compiled_children.push((key.clone(), child_target));
+                }
+                let leaf_end = column_names.len();
+                JsonTarget::Nested {
+                    leaf_start,
+                    leaf_end,
+                    children: compiled_children,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JsonProjection {
     names: Vec<String>,
     fields: HashMap<String, JsonFieldProjection>,
     all: bool,
     line: bool,
+    /// Set on the nullable side of an outer join so unmatched rows NULL-pad the root object
+    /// (`b.req = NULL` -> `b.req.status = MISSING`) rather than NULL-padding a flattened leaf.
+    disable_leaf_flattening: bool,
 }
 
 impl JsonProjection {
@@ -81,9 +218,63 @@ impl JsonProjection {
         self.line
     }
 
+    #[cfg(test)]
+    pub(crate) fn without_leaf_flattening(mut self) -> Self {
+        self.disable_leaf_flattening = true;
+        self
+    }
+
     /// The columns of a scan's batches: the decoded fields, then the line if it is kept.
     pub(crate) fn column_names(&self) -> Vec<String> {
         let mut names = self.names.clone();
+        if self.line {
+            names.push(LINE_COLUMN.to_string());
+        }
+        names
+    }
+
+    /// Compile this projection into a JSONL batch scan plan that flattens pure static nested
+    /// `AttrName` leaf paths into direct typed columns whenever sound.
+    pub(crate) fn json_scan_plan(&self) -> JsonScanPlan {
+        let mut seen = hashbrown::HashSet::with_capacity(self.names.len());
+        let mut root_names = Vec::with_capacity(self.names.len());
+        let mut root_targets = Vec::with_capacity(self.names.len());
+        let mut column_names = Vec::with_capacity(self.names.len());
+        let mut path_buf = Vec::new();
+        for field in &self.names {
+            if !seen.insert(field.as_str()) {
+                continue;
+            }
+            let proj = &self.fields[field];
+            root_names.push(field.clone());
+            let can_flatten = !self.disable_leaf_flattening
+                && !field.contains('\u{0}')
+                && matches!(proj, JsonFieldProjection::Object(_))
+                && proj.can_flatten_subtree();
+            if can_flatten {
+                path_buf.clear();
+                path_buf.push(field.clone());
+                root_targets.push(proj.compile_target(&mut path_buf, &mut column_names));
+            } else {
+                let col_idx = column_names.len();
+                column_names.push(field.clone());
+                root_targets.push(JsonTarget::Direct {
+                    col_idx,
+                    projection: proj.clone(),
+                });
+            }
+        }
+        JsonScanPlan {
+            root_names,
+            root_targets,
+            column_names,
+        }
+    }
+
+    /// The columns emitted by [`crate::execution::json_batch_scan::JsonBatchScanOperator`]:
+    /// flattened static nested leaf columns plus unflattened roots, then [`LINE_COLUMN`] if kept.
+    pub(crate) fn json_column_names(&self) -> Vec<String> {
+        let mut names = self.json_scan_plan().column_names;
         if self.line {
             names.push(LINE_COLUMN.to_string());
         }
@@ -643,8 +834,14 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
         }
     }
 
-    // Collect `(alias, preserve_bare)` for all leaf `DataSource`s under the scoped root.
-    fn collect_aliases(node: &Node, out: &mut Vec<(String, bool)>) -> bool {
+    // Collect `(alias, preserve_bare)` for all leaf `DataSource`s under the scoped root,
+    // tracking aliases that can be NULL-padded by an enclosing outer join.
+    fn collect_aliases(
+        node: &Node,
+        nullable: bool,
+        out: &mut Vec<(String, bool)>,
+        nullable_aliases: &mut HashSet<String>,
+    ) -> bool {
         match node {
             Node::DataSource(_, bindings) => {
                 if bindings.len() != 1 {
@@ -658,12 +855,18 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                     // Duplicate aliases in the same join tree stay on row fallback.
                     return false;
                 }
+                if nullable {
+                    nullable_aliases.insert(b.name.clone());
+                }
                 out.push((b.name.clone(), b.preserve_source));
                 true
             }
             Node::Alias(alias, preserve_bare, _) => {
                 if out.iter().any(|(a, _)| a == alias) {
                     return false;
+                }
+                if nullable {
+                    nullable_aliases.insert(alias.clone());
                 }
                 out.push((alias.clone(), *preserve_bare));
                 true
@@ -674,8 +877,16 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
             | Node::Limit(_, source)
             | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
-            | Node::Distinct(source) => collect_aliases(source, out),
-            Node::HashJoin { left, right, .. } => collect_aliases(left, out) && collect_aliases(right, out),
+            | Node::Distinct(source) => collect_aliases(source, nullable, out, nullable_aliases),
+            Node::HashJoin {
+                left, right, join_type, ..
+            } => {
+                use crate::execution::types::LogicalJoinType;
+                let left_null = nullable || matches!(join_type, LogicalJoinType::Right);
+                let right_null = nullable || matches!(join_type, LogicalJoinType::Left);
+                collect_aliases(left, left_null, out, nullable_aliases)
+                    && collect_aliases(right, right_null, out, nullable_aliases)
+            }
             Node::CrossJoin(..) | Node::LeftJoin(..) | Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
                 false
             }
@@ -684,7 +895,8 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
 
     let scoped_root = find_scoped_root(node)?;
     let mut aliases = Vec::new();
-    if !collect_aliases(scoped_root, &mut aliases) || aliases.is_empty() {
+    let mut nullable_aliases = HashSet::new();
+    if !collect_aliases(scoped_root, false, &mut aliases, &mut nullable_aliases) || aliases.is_empty() {
         return None;
     }
 
@@ -700,8 +912,11 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
     if collector.unsupported {
         return None;
     }
-    for proj in collector.projections.by_alias.values_mut() {
+    for (alias, proj) in &mut collector.projections.by_alias {
         proj.names.sort();
+        if nullable_aliases.contains(alias) {
+            proj.disable_leaf_flattening = true;
+        }
     }
     Some(collector.projections)
 }

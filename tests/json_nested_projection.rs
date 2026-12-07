@@ -156,3 +156,99 @@ fn nested_projection_collects_filter_aggregate_and_order_dependencies() {
         &[json!({"v":3}), json!({"v":1})],
     );
 }
+
+#[test]
+fn nested_static_leaves_preserve_missing_vs_null_on_duplicate_keys_and_outer_joins() {
+    let input = concat!(
+        "{\"req\":{\"status\":200,\"id\":\"a\"},\"req\":{\"other\":1}}\n",
+        "{\"req\":{\"status\":null,\"id\":\"b\"}}\n",
+        "{\"req\":null}\n",
+        "{\"req\":42}\n",
+        "{\"req\":[1,2]}\n",
+        "{}\n",
+        "{\"req\":{\"status\":503,\"id\":\"c\"},\"\\u0072eq\":{\"status\":201}}\n",
+    );
+    assert_query(
+        input,
+        "select req.status as s, req.status is missing as sm, req.status is null as sn, req.id is missing as im from it",
+        &[
+            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":null,"sm":false,"sn":true,"im":false}),
+            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":201,"sm":false,"sn":false,"im":true}),
+        ],
+    );
+
+    // LEFT JOIN nullable side must keep `b.req.status` MISSING (not NULL) on unmatched rows.
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, "{\"id\":1}\n{\"id\":2}\n").unwrap();
+    std::fs::write(&b_path, "{\"id\":1,\"req\":{\"status\":200}}\n").unwrap();
+    let a_arg = format!("a:jsonl={}", a_path.display());
+    let b_arg = format!("b:jsonl={}", b_path.display());
+    let sql = "select a.id as id, b.req.status as s, b.req.status is missing as sm, b.req.status is null as sn from a left join b on a.id = b.id order by id";
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                threads,
+                "--table",
+                &a_arg,
+                "--table",
+                &b_arg,
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let rows: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id":1,"s":200,"sm":false,"sn":false}),
+                json!({"id":2,"s":null,"sm":true,"sn":false}),
+            ],
+            "threads={threads}"
+        );
+    }
+
+    // explain --analyze confirms flattened static nested queries run SimpleProject (not ExpressionProject).
+    let nested_path = dir.path().join("nested.jsonl");
+    let mut big = String::new();
+    for i in 0..200_000 {
+        big.push_str(&format!(
+            "{{\"req\":{{\"id\":\"r-{i:06}\",\"status\":{}}},\"resp\":{{\"latency\":{}.5}},\"client\":{{\"region\":\"r{}\"}}}}\n",
+            200 + (i % 5),
+            i % 100,
+            i % 3
+        ));
+    }
+    std::fs::write(&nested_path, &big).unwrap();
+    let table_arg = format!("it:jsonl={}", nested_path.display());
+    for sql in [
+        "select req.status as s, count(*) as n from it group by req.status",
+        "select req.id as id, resp.latency as l from it order by resp.latency desc, req.id limit 10",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["explain", "--analyze", "--threads", "4", "--table", &table_arg, sql])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("SimpleProject") && !stdout.contains("ExpressionProject"),
+            "expected flattened SimpleProject for `{sql}`, got:\n{stdout}"
+        );
+    }
+}

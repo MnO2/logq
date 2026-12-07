@@ -714,8 +714,14 @@ impl MorselAggregateStream {
             let names = output_names(&self.keys, &self.aggregates);
             let stride = self.aggregates.len();
             let key_columns = names.len().saturating_sub(stride);
-            let stream =
-                SpilledGroupOutputStream::from_partitions(part_lists, names, key_columns, stride, self.memory.clone())?;
+            let stream = SpilledGroupOutputStream::from_partitions_with_threads(
+                part_lists,
+                names,
+                key_columns,
+                stride,
+                self.memory.clone(),
+                workers,
+            )?;
             self.spilled = Some(self.spilled_output(stream));
             return Ok(Vec::new());
         }
@@ -744,8 +750,14 @@ impl MorselAggregateStream {
             let names = output_names(&self.keys, &self.aggregates);
             let stride = self.aggregates.len();
             let key_columns = names.len().saturating_sub(stride);
-            let stream =
-                SpilledGroupOutputStream::from_partitions(part_lists, names, key_columns, stride, self.memory.clone())?;
+            let stream = SpilledGroupOutputStream::from_partitions_with_threads(
+                part_lists,
+                names,
+                key_columns,
+                stride,
+                self.memory.clone(),
+                workers,
+            )?;
             self.spilled = Some(self.spilled_output(stream));
             return Ok(Vec::new());
         }

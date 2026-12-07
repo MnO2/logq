@@ -472,9 +472,14 @@ impl PipelineSource {
 
     pub(crate) fn schema(&self) -> BatchSchema {
         match self {
-            PipelineSource::FileJson { projection, .. }
-            | PipelineSource::JsonFiles { projection, .. }
-            | PipelineSource::CsvFiles { projection, .. } => BatchSchema {
+            PipelineSource::FileJson { projection, .. } | PipelineSource::JsonFiles { projection, .. } => {
+                let names = projection.json_column_names();
+                BatchSchema {
+                    types: vec![ColumnType::Mixed; names.len()],
+                    names,
+                }
+            }
+            PipelineSource::CsvFiles { projection, .. } => BatchSchema {
                 types: vec![ColumnType::Mixed; projection.column_names().len()],
                 names: projection.column_names(),
             },

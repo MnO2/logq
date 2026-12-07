@@ -5,9 +5,11 @@ use crate::common::types::Value;
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
-use crate::execution::field_analysis::{JsonFieldProjection, JsonProjection};
+use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
-use crate::execution::json_reader::{KeyResolver, parse_projected_columns_framed, parse_projected_columns_window};
+use crate::execution::json_reader::{
+    CompiledTarget, KeyResolver, parse_targeted_columns_framed, parse_targeted_columns_window,
+};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVecBuilder;
@@ -19,9 +21,12 @@ use std::io::BufRead;
 pub(crate) struct JsonBatchScanOperator {
     reader: Box<dyn BufRead>,
     schema: BatchSchema,
-    /// Resolves root keys to columns and remembers the previous row's key order.
+    /// Resolves root keys to target indices and remembers the previous row's key order.
     keys: KeyResolver,
-    field_projections: Vec<JsonFieldProjection>,
+    /// Per-root extraction targets (direct columns or flattened static nested object subtrees).
+    targets: Vec<CompiledTarget>,
+    /// Number of decoded value columns (excluding the optional trailing `LINE_COLUMN`).
+    column_count: usize,
     /// Assembles a line that crosses reader windows for the framing fallback.
     spill: Vec<u8>,
     /// A failed line's error, raised after the batch of the complete lines before it.
@@ -76,30 +81,22 @@ impl JsonBatchScanOperator {
     }
 
     pub(crate) fn new_projected(reader: Box<dyn BufRead>, projection: JsonProjection) -> Self {
-        let fields = projection.names();
-        let mut seen = hashbrown::HashSet::with_capacity(fields.len());
-        let mut names = Vec::with_capacity(fields.len());
-        let mut field_projections = Vec::with_capacity(fields.len());
-        for field in fields {
-            if seen.insert(field.as_str()) {
-                names.push(field.clone());
-                field_projections.push(projection.fields()[field].clone());
-            }
+        let plan = projection.json_scan_plan();
+        let column_count = plan.column_names.len();
+        let targets: Vec<CompiledTarget> = plan.root_targets.iter().map(CompiledTarget::from_target).collect();
+        let mut names = plan.column_names;
+        if projection.keeps_line() {
+            names.push(crate::execution::field_analysis::LINE_COLUMN.to_string());
         }
         Self {
             reader,
-            keys: KeyResolver::new(&names),
-            schema: {
-                // The line column is not a JSON field: it follows the decoded ones.
-                if projection.keeps_line() {
-                    names.push(crate::execution::field_analysis::LINE_COLUMN.to_string());
-                }
-                BatchSchema {
-                    types: vec![ColumnType::Mixed; names.len()],
-                    names,
-                }
+            keys: KeyResolver::new(&plan.root_names),
+            targets,
+            column_count,
+            schema: BatchSchema {
+                types: vec![ColumnType::Mixed; names.len()],
+                names,
             },
-            field_projections,
             spill: Vec::new(),
             failed: DeferredError::default(),
             done: false,
@@ -141,8 +138,8 @@ fn scan_line(
     reader: &mut dyn BufRead,
     spill: &mut Vec<u8>,
     keys: &mut KeyResolver,
+    targets: &mut [CompiledTarget],
     columns: &mut [JsonColumnBuilder],
-    projection: &[JsonFieldProjection],
     mut lines: Option<&mut Lines>,
 ) -> StreamResult<Option<()>> {
     await_data(reader)?;
@@ -150,7 +147,7 @@ fn scan_line(
     if window.is_empty() {
         return Ok(None);
     }
-    if let Ok(consumed) = parse_projected_columns_window(window, keys, columns, Some(projection)) {
+    if let Ok(consumed) = parse_targeted_columns_window(window, keys, targets, columns) {
         // The bytes the window scan took are the line `read_line` would frame here.
         let kept = match lines.as_deref_mut() {
             Some(lines) => lines.push(&window[..consumed]),
@@ -166,7 +163,7 @@ fn scan_line(
     if let Some(end) = memchr::memchr(b'\n', window) {
         let parsed = std::str::from_utf8(&window[..=end])
             .ok()
-            .map(|line| parse_projected_columns_framed(line, keys, columns, Some(projection)).is_ok());
+            .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
         let kept = match (parsed, lines.as_deref_mut()) {
             (Some(true), Some(lines)) => lines.push(&window[..=end]),
             _ => Ok(()),
@@ -207,7 +204,7 @@ fn scan_line(
     }
     let parsed = std::str::from_utf8(spill)
         .ok()
-        .map(|line| parse_projected_columns_framed(line, keys, columns, Some(projection)).is_ok());
+        .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
     match parsed {
         Some(true) => match lines {
             Some(lines) => lines.push(spill).map(Some),
@@ -223,9 +220,7 @@ impl BatchStream for JsonBatchScanOperator {
         if self.done {
             return Ok(None);
         }
-        let mut columns: Vec<_> = (0..self.field_projections.len())
-            .map(|_| JsonColumnBuilder::new())
-            .collect();
+        let mut columns: Vec<_> = (0..self.column_count).map(|_| JsonColumnBuilder::new()).collect();
         let mut lines = self.keep_lines.then(Lines::default);
         let dictionary = self.dictionary;
         // The decoded columns, then the lines of the first `len` rows: a failed line has
@@ -241,8 +236,8 @@ impl BatchStream for JsonBatchScanOperator {
                 &mut *self.reader,
                 &mut self.spill,
                 &mut self.keys,
+                &mut self.targets,
                 &mut columns,
-                &self.field_projections,
                 lines.as_mut(),
             ) {
                 Ok(Some(())) => len += 1,
@@ -391,6 +386,7 @@ mod tests {
     use crate::common::types::Value;
     use crate::execution::batch::{BATCH_SIZE, BatchToRowAdapter};
     use crate::execution::datasource::{ReaderBuilder, RecordRead};
+    use crate::execution::field_analysis::{JsonFieldProjection, leaf_column_name};
     use ordered_float::OrderedFloat;
     use std::io::{BufReader, Cursor, Write};
 
@@ -429,15 +425,95 @@ mod tests {
         let input = r#"{"z":{"keep":1,"drop":2},"whole":{"left":3,"right":4},"a":{"deep":{"keep":5}},"\u0061":{"deep":{"keep":6,"drop":7},"drop":8}}"#;
         let mut scan = JsonBatchScanOperator::new_projected(Box::new(Cursor::new(input)), projection);
         let batch = scan.next_batch().unwrap().unwrap();
-        assert_eq!(batch.names, ["a", "whole", "z"]);
-        let expected = crate::execution::json_reader::parse_record(
-            r#"{"a":{"deep":{"keep":6}},"whole":{"left":3,"right":4},"z":{"keep":1}}"#,
-            None,
-        )
-        .unwrap();
-        for (name, column) in batch.names.iter().zip(&batch.columns) {
-            assert_eq!(&BatchToRowAdapter::extract_value(column, 0), &expected[name], "{name}");
-        }
+        assert_eq!(
+            batch.names,
+            [
+                leaf_column_name(&["a", "deep", "keep"]),
+                "whole".to_string(),
+                leaf_column_name(&["z", "keep"]),
+            ]
+        );
+        assert!(matches!(batch.columns[0], TypedColumn::Int64 { .. }));
+        assert!(matches!(batch.columns[2], TypedColumn::Int64 { .. }));
+        assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[0], 0), Value::Int(6));
+        assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[2], 0), Value::Int(1));
+        let expected_whole = crate::execution::json_reader::parse_record(r#"{"left":3,"right":4}"#, None).unwrap();
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&batch.columns[1], 0),
+            Value::Object(Box::new(expected_whole))
+        );
+    }
+
+    #[test]
+    fn flattened_nested_leaves_reset_on_duplicate_outer_key_and_validate_non_objects() {
+        use crate::common::types::DataSource;
+        use crate::execution::field_analysis::extract_required_json_fields;
+        use crate::execution::types::{Expression, Named, Node};
+        use crate::syntax::ast::{PathExpr, PathSegment};
+        let path = |segs: &[&str]| {
+            Named::Expression(
+                Expression::Variable(PathExpr::new(
+                    segs.iter().map(|s| PathSegment::AttrName((*s).into())).collect(),
+                )),
+                None,
+            )
+        };
+        let plan = Node::Map(
+            vec![path(&["req", "status"]), path(&["req", "id"])],
+            Box::new(Node::DataSource(DataSource::Stdin("jsonl".into(), "it".into()), vec![])),
+        );
+        let projection = extract_required_json_fields(&plan).unwrap();
+        // Fast path and serde_json fallback (escaped key `\u0072eq`) must agree on:
+        // - normal row -> typed Int64 + Utf8
+        // - duplicate outer key dropping a leaf -> MISSING
+        // - duplicate outer key replacing with non-object -> MISSING
+        // - non-object first occurrence -> MISSING
+        // - null leaf -> NULL (distinct from MISSING)
+        let input = concat!(
+            "{\"req\":{\"id\":\"r1\",\"status\":200}}\n",
+            "{\"req\":{\"id\":\"r2\",\"status\":500},\"req\":{\"other\":9}}\n",
+            "{\"req\":{\"id\":\"r3\",\"status\":404},\"\\u0072eq\":{\"other\":9}}\n",
+            "{\"req\":{\"id\":\"r4\",\"status\":201},\"req\":null}\n",
+            "{\"req\":123}\n",
+            "{\"req\":{\"id\":null,\"status\":null}}\n",
+        );
+        let mut scan = JsonBatchScanOperator::new_projected(Box::new(Cursor::new(input)), projection);
+        let batch = scan.next_batch().unwrap().unwrap();
+        assert_eq!(batch.len, 6);
+        assert_eq!(
+            batch.names,
+            [leaf_column_name(&["req", "id"]), leaf_column_name(&["req", "status"])]
+        );
+        assert!(matches!(batch.columns[0], TypedColumn::Utf8 { .. }));
+        assert!(matches!(batch.columns[1], TypedColumn::Int64 { .. }));
+        let got_id: Vec<Value> = (0..6)
+            .map(|r| BatchToRowAdapter::extract_value(&batch.columns[0], r))
+            .collect();
+        let got_status: Vec<Value> = (0..6)
+            .map(|r| BatchToRowAdapter::extract_value(&batch.columns[1], r))
+            .collect();
+        assert_eq!(
+            got_id,
+            vec![
+                Value::String("r1".into()),
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+                Value::Null,
+            ]
+        );
+        assert_eq!(
+            got_status,
+            vec![
+                Value::Int(200),
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+                Value::Missing,
+                Value::Null,
+            ]
+        );
     }
 
     #[test]

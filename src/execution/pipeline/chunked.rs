@@ -74,7 +74,14 @@ pub(crate) enum ChunkFormat {
 impl ChunkFormat {
     pub(crate) fn schema(&self) -> BatchSchema {
         match self {
-            ChunkFormat::Json { projection } | ChunkFormat::Delimited { projection, .. } => BatchSchema {
+            ChunkFormat::Json { projection } => {
+                let names = projection.json_column_names();
+                BatchSchema {
+                    types: vec![ColumnType::Mixed; names.len()],
+                    names,
+                }
+            }
+            ChunkFormat::Delimited { projection, .. } => BatchSchema {
                 types: vec![ColumnType::Mixed; projection.column_names().len()],
                 names: projection.column_names(),
             },

@@ -8,7 +8,9 @@ use crate::execution::batch::{
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
-use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillBlockWriter, choose_hash_partitions, spill_row_threshold};
+use crate::execution::spill::{
+    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, choose_hash_partitions, spill_row_threshold,
+};
 use crate::execution::types::{LogicalJoinType, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
@@ -191,10 +193,7 @@ impl HashJoinTable {
                                    reservation: &mut MemoryReservation|
          -> StreamResult<SpilledRightJoinTable> {
             let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
-            let mut writers = Vec::with_capacity(num_parts);
-            for _ in 0..num_parts {
-                writers.push(SpillBlockWriter::create(flush_bytes)?);
-            }
+            let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
             if num_indexed > 0 {
                 flush_build_columns_to_partitions(
                     &columns,
@@ -247,10 +246,7 @@ impl HashJoinTable {
                 )?;
             }
             right.close();
-            let mut segments = Vec::with_capacity(num_parts);
-            for w in writers {
-                segments.push(w.finish()?);
-            }
+            let segments = writers.finish()?;
             Ok(SpilledRightJoinTable {
                 names: names.clone(),
                 scopes: scopes.clone(),
@@ -389,10 +385,7 @@ impl HashJoinTable {
             Ok(idx) => idx,
             Err(StreamError::MemoryBudgetExceeded) if num_indexed > 1 => {
                 let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
-                let mut writers = Vec::with_capacity(num_parts);
-                for _ in 0..num_parts {
-                    writers.push(SpillBlockWriter::create(flush_bytes)?);
-                }
+                let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
                 flush_build_columns_to_partitions(
                     &columns,
                     &names,
@@ -404,10 +397,7 @@ impl HashJoinTable {
                 )?;
                 drop(columns);
                 reservation.resize(0)?;
-                let mut segments = Vec::with_capacity(num_parts);
-                for w in writers {
-                    segments.push(w.finish()?);
-                }
+                let segments = writers.finish()?;
                 return Ok(JoinBuildResult::Spilled(SpilledRightJoinTable {
                     names,
                     scopes,

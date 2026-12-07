@@ -146,6 +146,7 @@ assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows
   runQuery_orderInput
   having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound having_pushdown_sum_error_unsound
   pruneJson_all_id pruneJson_lookup_eq decodePruned_isSome_iff decodePruned_lookup_eq
+  streamFlat_eq_rawLookupPath decodeFlatLeaf_eq_decodeFull
 
 -- LIKE.
 assert_standard_axioms Like.likeMatch_iff Like.regex_dotAll_iff Like.regex_default_iff

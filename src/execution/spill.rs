@@ -18,7 +18,9 @@ use crate::simd::selection::SelectionVector;
 use linked_hash_map::LinkedHashMap;
 use ordered_float::OrderedFloat;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 /// Flag set in bit 31 of `stored_word` when the payload is LZ4-compressed.
@@ -346,17 +348,77 @@ pub(crate) fn lz4_decompress(src: &[u8], expected_len: usize, out: &mut Vec<u8>)
 }
 
 // ---------------------------------------------------------------------------
-// Framed compressed spill segments (each pass/partition owns its own Arc<File>)
+// Framed compressed spill segments (each pass/worker shares one Arc<File>)
 // ---------------------------------------------------------------------------
 
-/// One contiguous range of compressed frames inside an anonymous spill file.
-/// Cloning or keeping only the segments of the active pass lets dropped passes release
-/// their temporary disk space immediately.
+#[cfg(unix)]
+#[inline]
+fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut f = file;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
+#[cfg(unix)]
+#[inline]
+fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+    let mut f = file;
+    f.seek(SeekFrom::Start(offset))?;
+    f.write_all(buf)
+}
+
+/// One contiguous byte range `(offset, bytes)` of compressed frames inside a shared spill file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpillExtent {
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+}
+
+/// One or more compressed frame extents belonging to one run or hash partition inside an
+/// anonymous spill file.
+///
+/// Single-run spills hold one inline extent; multiplexed hash-partition spills
+/// ([`PartitionedSpillWriter`]) share a single `Arc<File>` across all partitions and record each
+/// flushed block's `(offset, bytes)` as an extent. Positional reads (`read_exact_at` on Unix)
+/// let multiple threads read disjoint partitions from the same `Arc<File>` concurrently.
 #[derive(Clone, Debug)]
 pub(crate) struct SpillSegment {
     pub(crate) file: Arc<File>,
-    pub(crate) offset: u64,
-    pub(crate) bytes: u64,
+    pub(crate) extents: smallvec::SmallVec<[SpillExtent; 2]>,
+}
+
+impl SpillSegment {
+    pub(crate) fn single(file: Arc<File>, offset: u64, bytes: u64) -> Self {
+        let mut extents = smallvec::SmallVec::new();
+        if bytes > 0 {
+            extents.push(SpillExtent { offset, bytes });
+        }
+        Self { file, extents }
+    }
+
+    pub(crate) fn from_extents(file: Arc<File>, extents: smallvec::SmallVec<[SpillExtent; 2]>) -> Option<Self> {
+        if extents.is_empty() {
+            None
+        } else {
+            Some(Self { file, extents })
+        }
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.extents.iter().map(|e| e.bytes).sum()
+    }
 }
 
 /// Append-only anonymous spill file producing [`SpillSegment`]s.
@@ -382,7 +444,8 @@ impl SpillFile {
         Arc::clone(&self.file)
     }
 
-    pub(crate) fn append_frame(&mut self, raw: &[u8], scratch: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn append_frame(&mut self, raw: &[u8], scratch: &mut Vec<u8>) -> io::Result<SpillExtent> {
+        let start = self.len;
         for chunk in raw.chunks(MAX_FRAME_BYTES) {
             let raw_len = chunk.len() as u32;
             lz4_compress(chunk, scratch);
@@ -397,13 +460,14 @@ impl SpillFile {
             header[..4].copy_from_slice(&raw_len.to_le_bytes());
             header[4..8].copy_from_slice(&stored_word.to_le_bytes());
 
-            let mut f = &*self.file;
-            f.seek(SeekFrom::Start(self.len))?;
-            f.write_all(&header)?;
-            f.write_all(payload)?;
+            write_all_at_offset(&self.file, self.len, &header)?;
+            write_all_at_offset(&self.file, self.len + 8, payload)?;
             self.len += 8 + payload.len() as u64;
         }
-        Ok(())
+        Ok(SpillExtent {
+            offset: start,
+            bytes: self.len - start,
+        })
     }
 
     /// Copy an existing compressed segment verbatim into this file (no decompression),
@@ -411,24 +475,20 @@ impl SpillFile {
     /// entire temporary file immediately.
     pub(crate) fn copy_segment(&mut self, seg: &SpillSegment) -> io::Result<SpillSegment> {
         let start = self.len;
-        let mut src = &*seg.file;
-        src.seek(SeekFrom::Start(seg.offset))?;
-        let mut dst = &*self.file;
-        dst.seek(SeekFrom::Start(self.len))?;
-        let mut remaining = seg.bytes;
         let mut buf = [0u8; 16 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(buf.len() as u64) as usize;
-            src.read_exact(&mut buf[..want])?;
-            dst.write_all(&buf[..want])?;
-            remaining -= want as u64;
+        for ext in &seg.extents {
+            let mut src_pos = ext.offset;
+            let mut remaining = ext.bytes;
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                read_exact_at_offset(&seg.file, src_pos, &mut buf[..want])?;
+                write_all_at_offset(&self.file, self.len, &buf[..want])?;
+                src_pos += want as u64;
+                self.len += want as u64;
+                remaining -= want as u64;
+            }
         }
-        self.len += seg.bytes;
-        Ok(SpillSegment {
-            file: Arc::clone(&self.file),
-            offset: start,
-            bytes: seg.bytes,
-        })
+        Ok(SpillSegment::single(Arc::clone(&self.file), start, self.len - start))
     }
 
     /// Snapshot the bytes written since `start` as a standalone [`SpillSegment`].
@@ -437,11 +497,7 @@ impl SpillFile {
         if bytes == 0 {
             None
         } else {
-            Some(SpillSegment {
-                file: Arc::clone(&self.file),
-                offset: start,
-                bytes,
-            })
+            Some(SpillSegment::single(Arc::clone(&self.file), start, bytes))
         }
     }
 }
@@ -493,13 +549,91 @@ impl SpillBlockWriter {
     }
 }
 
-/// Sequential reader over one LZ4-framed [`SpillSegment`].
+/// Hash-partitioned buffered writer multiplexing all `num_parts` partitions into ONE shared
+/// anonymous [`SpillFile`], avoiding opening `num_parts` separate temporary files per worker.
+pub(crate) struct PartitionedSpillWriter {
+    file: SpillFile,
+    bufs: Vec<Vec<u8>>,
+    extents: Vec<smallvec::SmallVec<[SpillExtent; 2]>>,
+    comp_buf: Vec<u8>,
+    flush_bytes: usize,
+}
+
+impl PartitionedSpillWriter {
+    pub(crate) fn create(num_parts: usize, flush_bytes: usize) -> StreamResult<Self> {
+        Ok(Self {
+            file: SpillFile::create()?,
+            bufs: (0..num_parts).map(|_| Vec::new()).collect(),
+            extents: (0..num_parts).map(|_| smallvec::SmallVec::new()).collect(),
+            comp_buf: Vec::new(),
+            flush_bytes: flush_bytes.max(4096),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn num_parts(&self) -> usize {
+        self.bufs.len()
+    }
+
+    #[inline]
+    pub(crate) fn buf(&mut self, part: usize) -> &mut Vec<u8> {
+        &mut self.bufs[part]
+    }
+
+    #[inline]
+    pub(crate) fn maybe_flush(&mut self, part: usize) -> StreamResult<()> {
+        if self.bufs[part].len() >= self.flush_bytes {
+            self.flush_part(part)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_part(&mut self, part: usize) -> StreamResult<()> {
+        if !self.bufs[part].is_empty() {
+            let ext = self
+                .file
+                .append_frame(&self.bufs[part], &mut self.comp_buf)
+                .map_err(spill_io_error)?;
+            if ext.bytes > 0 {
+                // Merge contiguous extents when two consecutive flushes belong to the same partition.
+                if let Some(last) = self.extents[part].last_mut() {
+                    if last.offset + last.bytes == ext.offset {
+                        last.bytes += ext.bytes;
+                    } else {
+                        self.extents[part].push(ext);
+                    }
+                } else {
+                    self.extents[part].push(ext);
+                }
+            }
+            self.bufs[part].clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> StreamResult<Vec<Option<SpillSegment>>> {
+        for p in 0..self.bufs.len() {
+            self.flush_part(p)?;
+        }
+        let file = self.file.file;
+        Ok(self
+            .extents
+            .into_iter()
+            .map(|exts| SpillSegment::from_extents(Arc::clone(&file), exts))
+            .collect())
+    }
+}
+
+/// Sequential reader over one LZ4-framed [`SpillSegment`] (single or multi-extent).
 /// Decompresses one frame at a time into `buffer`; provides both low-level binary reads
 /// (for [`sort_spill`] and group/row records) and whole-batch reads ([`decode_batch`]).
 pub(crate) struct SpillBlockReader {
     file: Arc<File>,
+    extents: smallvec::SmallVec<[SpillExtent; 2]>,
+    extent_idx: usize,
     position: u64,
     end: u64,
+    remaining_bytes: u64,
     buffer: Vec<u8>,
     compressed: Vec<u8>,
     at: usize,
@@ -507,10 +641,18 @@ pub(crate) struct SpillBlockReader {
 
 impl SpillBlockReader {
     pub(crate) fn open(segment: SpillSegment) -> Self {
+        let remaining_bytes = segment.total_bytes();
+        let (position, end) = segment
+            .extents
+            .first()
+            .map_or((0, 0), |ext| (ext.offset, ext.offset + ext.bytes));
         Self {
             file: segment.file,
-            position: segment.offset,
-            end: segment.offset + segment.bytes,
+            extents: segment.extents,
+            extent_idx: 0,
+            position,
+            end,
+            remaining_bytes,
             buffer: Vec::new(),
             compressed: Vec::new(),
             at: 0,
@@ -519,29 +661,32 @@ impl SpillBlockReader {
 
     #[inline]
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.at == self.buffer.len() && self.position == self.end
+        self.at == self.buffer.len() && self.remaining_bytes == 0
     }
 
     /// Lower-bound remaining uncompressed bytes (exact within the current frame, plus at least
-    /// `end - position` when compressed frames remain; used only as a corrupt-length sanity guard).
+    /// `remaining_bytes` when compressed frames remain; used only as a corrupt-length sanity guard).
     fn max_plausible_len(&self) -> u64 {
         let in_buf = (self.buffer.len() - self.at) as u64;
         // LZ4 worst-case expansion ratio is ~255x; cap generously for corrupt-header defense
         // without rejecting highly compressible long strings spanning a single frame.
-        in_buf.saturating_add((self.end - self.position).saturating_mul(256))
+        in_buf.saturating_add(self.remaining_bytes.saturating_mul(256))
     }
 
     fn refill(&mut self) -> io::Result<()> {
-        if self.position == self.end {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        while self.position == self.end {
+            self.extent_idx += 1;
+            let Some(ext) = self.extents.get(self.extent_idx) else {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            };
+            self.position = ext.offset;
+            self.end = ext.offset + ext.bytes;
         }
         if self.end - self.position < 8 {
             return Err(corrupt("truncated frame header"));
         }
         let mut header = [0u8; 8];
-        let mut f = &*self.file;
-        f.seek(SeekFrom::Start(self.position))?;
-        f.read_exact(&mut header)?;
+        read_exact_at_offset(&self.file, self.position, &mut header)?;
         let raw_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         let stored_word = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let is_compressed = (stored_word & FLAG_COMPRESSED) != 0;
@@ -552,16 +697,18 @@ impl SpillBlockReader {
 
         if is_compressed {
             self.compressed.resize(stored_len, 0);
-            f.read_exact(&mut self.compressed)?;
+            read_exact_at_offset(&self.file, self.position + 8, &mut self.compressed)?;
             lz4_decompress(&self.compressed, raw_len, &mut self.buffer)?;
         } else {
             if stored_len != raw_len {
                 return Err(corrupt("raw frame length mismatch"));
             }
             self.buffer.resize(raw_len, 0);
-            f.read_exact(&mut self.buffer)?;
+            read_exact_at_offset(&self.file, self.position + 8, &mut self.buffer)?;
         }
-        self.position += 8 + stored_len as u64;
+        let frame_bytes = 8 + stored_len as u64;
+        self.position += frame_bytes;
+        self.remaining_bytes -= frame_bytes;
         self.at = 0;
         Ok(())
     }
@@ -1343,10 +1490,11 @@ mod tests {
             writer.maybe_flush().unwrap();
         }
         let seg = writer.finish().unwrap().unwrap();
+        let seg_bytes = seg.total_bytes();
         assert!(
-            (seg.bytes as usize) * 5 < raw_total,
+            (seg_bytes as usize) * 5 < raw_total,
             "expected >5x on-disk compression, got {} bytes for {} raw bytes",
-            seg.bytes,
+            seg_bytes,
             raw_total
         );
         let mut reader = SpillBlockReader::open(seg);
@@ -1356,6 +1504,51 @@ mod tests {
         }
         assert_eq!(decoded.len(), raw_total);
         assert!(decoded.starts_with(line));
+    }
+
+    #[test]
+    fn partitioned_spill_writer_multiplexes_extents_and_supports_parallel_reads() {
+        let num_parts = 16;
+        let mut writer = PartitionedSpillWriter::create(num_parts, 4096).unwrap();
+        let mut expected: Vec<Vec<u8>> = vec![Vec::new(); num_parts];
+        // Interleave writes across partitions so each partition spans multiple non-contiguous extents.
+        for round in 0..80u32 {
+            for (p, exp) in expected.iter_mut().enumerate() {
+                let payload = format!("part={p:02},round={round:04},pad=0123456789abcdef0123456789abcdef\n");
+                writer.buf(p).extend_from_slice(payload.as_bytes());
+                exp.extend_from_slice(payload.as_bytes());
+                writer.maybe_flush(p).unwrap();
+            }
+        }
+        let segments = writer.finish().unwrap();
+        assert_eq!(segments.len(), num_parts);
+        // Every non-empty partition shares the single underlying Arc<File> and has >1 extent.
+        let first_file = Arc::as_ptr(&segments[0].as_ref().unwrap().file);
+        for seg in segments.iter().flatten() {
+            assert_eq!(Arc::as_ptr(&seg.file), first_file);
+            assert!(seg.extents.len() >= 2, "expected multiple interleaved extents");
+        }
+        // Read all partitions concurrently from the shared Arc<File> via std::thread::scope.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = segments
+                .into_iter()
+                .enumerate()
+                .map(|(p, seg)| {
+                    let exp = &expected[p];
+                    scope.spawn(move || {
+                        let mut reader = SpillBlockReader::open(seg.unwrap());
+                        let mut got = Vec::with_capacity(exp.len());
+                        while !reader.is_exhausted() {
+                            got.push(reader.byte().unwrap());
+                        }
+                        assert_eq!(&got, exp, "partition {p} mismatch");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
 

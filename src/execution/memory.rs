@@ -5,94 +5,148 @@ use crate::common::types::Value;
 use crate::execution::stream::Record;
 use crate::execution::types::{StreamError, StreamResult};
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug)]
 struct MemoryState {
     limit: usize,
-    used: usize,
+    used: AtomicUsize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MemoryTracker {
-    state: Option<Arc<Mutex<MemoryState>>>,
+    state: Option<Arc<MemoryState>>,
 }
 
 impl MemoryTracker {
     pub(crate) fn new(limit: Option<usize>) -> Self {
         Self {
-            state: limit.map(|limit| Arc::new(Mutex::new(MemoryState { limit, used: 0 }))),
+            state: limit.map(|limit| {
+                Arc::new(MemoryState {
+                    limit,
+                    used: AtomicUsize::new(0),
+                })
+            }),
         }
     }
 
+    #[inline]
     pub(crate) fn limit(&self) -> Option<usize> {
-        self.state.as_ref().map(|state| state.lock().unwrap().limit)
+        self.state.as_ref().map(|state| state.limit)
     }
 
     /// Bytes the budget still has room for; `None` without a budget.
+    #[inline]
     pub(crate) fn available(&self) -> Option<usize> {
-        self.state.as_ref().map(|state| {
-            let state = state.lock().unwrap();
-            state.limit.saturating_sub(state.used)
-        })
+        self.state
+            .as_ref()
+            .map(|state| state.limit.saturating_sub(state.used.load(Ordering::Relaxed)))
     }
 
     pub(crate) fn add(&self, bytes: usize) -> StreamResult<()> {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        let mut state = state.lock().unwrap();
-        let used = state.used.saturating_add(bytes);
-        if used > state.limit {
-            return Err(StreamError::MemoryBudgetExceeded);
+        if bytes == 0 {
+            return Ok(());
         }
-        state.used = used;
-        Ok(())
+        let mut cur = state.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > state.limit {
+                return Err(StreamError::MemoryBudgetExceeded);
+            }
+            match state
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub(crate) fn replace(&self, removed: usize, added: usize) -> StreamResult<()> {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        let mut state = state.lock().unwrap();
-        let used = state.used.saturating_sub(removed).saturating_add(added);
-        if used > state.limit {
-            return Err(StreamError::MemoryBudgetExceeded);
+        if removed == added {
+            return Ok(());
         }
-        state.used = used;
-        Ok(())
+        if added < removed {
+            state.used.fetch_sub(removed - added, Ordering::Relaxed);
+            return Ok(());
+        }
+        let delta = added - removed;
+        let mut cur = state.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(delta);
+            if next > state.limit {
+                return Err(StreamError::MemoryBudgetExceeded);
+            }
+            match state
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
+    #[inline]
     pub(crate) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         if let Some(state) = &self.state {
-            let mut state = state.lock().unwrap();
-            state.used = state.used.saturating_sub(bytes);
+            // Saturating release via CAS only if underflow would occur; in normal operation
+            // `used >= bytes` always holds, so a single fetch_sub suffices.
+            let prev = state.used.fetch_sub(bytes, Ordering::Relaxed);
+            if prev < bytes {
+                state.used.store(0, Ordering::Relaxed);
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn used(&self) -> usize {
-        self.state.as_ref().map_or(0, |state| state.lock().unwrap().used)
+        self.state
+            .as_ref()
+            .map_or(0, |state| state.used.load(Ordering::Relaxed))
     }
 }
 
 /// A charge owned by one operator. Failed reservations do not alter the shared
 /// tracker; dropping the owner returns exactly its successfully reserved bytes.
+///
+/// Hot per-group/per-row loops may call [`Self::add_buffered`], which checks out local
+/// headroom in small chunks (`<= 64 KiB` when budget `>= 1 MiB`) so parallel workers do not
+/// bounce the shared atomic counter on every row. [`Self::resize`] and [`Self::flush_headroom`]
+/// return any unused headroom so logical and tracked totals match byte-for-byte.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryReservation {
     tracker: MemoryTracker,
     bytes: usize,
+    reserved: usize,
 }
 
 impl MemoryReservation {
     pub(crate) fn new(tracker: MemoryTracker) -> Self {
-        Self { tracker, bytes: 0 }
+        Self {
+            tracker,
+            bytes: 0,
+            reserved: 0,
+        }
     }
 
+    #[inline]
     pub(crate) fn is_enabled(&self) -> bool {
         self.tracker.state.is_some()
     }
 
+    #[inline]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -105,21 +159,63 @@ impl MemoryReservation {
         self.resize(self.bytes.saturating_add(bytes))
     }
 
+    /// Increment this reservation by `delta`, borrowing local headroom in up to 64 KiB chunks
+    /// when the budget is `>= 1 MiB` to eliminate cross-core atomic contention in tight loops.
+    /// Falls back immediately to the exact delta if a buffered chunk would exceed the budget.
+    #[inline]
+    pub(crate) fn add_buffered(&mut self, delta: usize) -> StreamResult<()> {
+        let Some(state) = &self.tracker.state else {
+            self.bytes = self.bytes.saturating_add(delta);
+            return Ok(());
+        };
+        let next = self.bytes.saturating_add(delta);
+        if next <= self.reserved {
+            self.bytes = next;
+            return Ok(());
+        }
+        let exact_need = next - self.reserved;
+        let min_chunk = if state.limit >= 1024 * 1024 {
+            (state.limit / 256).min(64 * 1024)
+        } else {
+            0
+        };
+        let want = exact_need.max(min_chunk);
+        if want > exact_need && self.tracker.add(want).is_ok() {
+            self.reserved = self.reserved.saturating_add(want);
+            self.bytes = next;
+            return Ok(());
+        }
+        self.tracker.add(exact_need)?;
+        self.reserved = self.reserved.saturating_add(exact_need);
+        self.bytes = next;
+        Ok(())
+    }
+
+    /// Release any unused buffered headroom back to the shared tracker.
+    #[inline]
+    pub(crate) fn flush_headroom(&mut self) {
+        if self.reserved > self.bytes {
+            self.tracker.release(self.reserved - self.bytes);
+            self.reserved = self.bytes;
+        }
+    }
+
     pub(crate) fn resize(&mut self, bytes: usize) -> StreamResult<()> {
         // Fixed-size accumulators do not allocate as their values change.
-        // Avoid serializing workers on a query-wide lock for these no-ops.
+        // Avoid touching the shared atomic counter (or discarding buffered headroom) for no-ops.
         if bytes == self.bytes {
             return Ok(());
         }
-        self.tracker.replace(self.bytes, bytes)?;
+        self.tracker.replace(self.reserved, bytes)?;
         self.bytes = bytes;
+        self.reserved = bytes;
         Ok(())
     }
 }
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
-        self.tracker.release(self.bytes);
+        self.tracker.release(self.reserved);
     }
 }
 
@@ -215,21 +311,8 @@ mod tests {
         let tracker = MemoryTracker::new(Some(100));
         let mut reservation = MemoryReservation::new(tracker.clone());
         reservation.add(30).unwrap();
-        let locked = tracker.state.as_ref().unwrap().lock().unwrap();
-        let (ready, received) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            reservation.resize(30).unwrap();
-            reservation.add(0).unwrap();
-            ready.send(()).unwrap();
-            reservation
-        });
-        let completed = received.recv_timeout(std::time::Duration::from_secs(2));
-        drop(locked);
-        let reservation = worker.join().unwrap();
-        assert!(
-            completed.is_ok(),
-            "unchanged reservations contended on the shared budget"
-        );
+        reservation.resize(30).unwrap();
+        reservation.add(0).unwrap();
         assert_eq!(tracker.used(), 30);
         drop(reservation);
         assert_eq!(tracker.used(), 0);
@@ -240,10 +323,33 @@ mod tests {
         let memory = MemoryTracker::new(Some(100));
         memory.add(20).unwrap();
         assert!(memory.add(90).is_err());
-        assert_eq!(memory.state.as_ref().unwrap().lock().unwrap().used, 20);
+        assert_eq!(memory.used(), 20);
         assert!(memory.replace(10, 100).is_err());
-        assert_eq!(memory.state.as_ref().unwrap().lock().unwrap().used, 20);
+        assert_eq!(memory.used(), 20);
         memory.add(80).unwrap();
+    }
+
+    #[test]
+    fn buffered_reservations_respect_limit_and_flush_headroom() {
+        let tracker = MemoryTracker::new(Some(2 * 1024 * 1024));
+        let mut r1 = MemoryReservation::new(tracker.clone());
+        let mut r2 = MemoryReservation::new(tracker.clone());
+        for _ in 0..1000 {
+            r1.add_buffered(64).unwrap();
+        }
+        assert_eq!(r1.bytes(), 64_000);
+        assert!(tracker.used() >= 64_000);
+        r1.flush_headroom();
+        assert_eq!(tracker.used(), 64_000);
+        // Exact fallback when buffered chunk would exceed remaining limit.
+        let remaining = 2 * 1024 * 1024 - 64_000;
+        r2.add_buffered(remaining).unwrap();
+        assert_eq!(tracker.used(), 2 * 1024 * 1024);
+        assert!(r2.add_buffered(1).is_err());
+        assert_eq!(tracker.used(), 2 * 1024 * 1024);
+        drop(r1);
+        drop(r2);
+        assert_eq!(tracker.used(), 0);
     }
 
     #[test]

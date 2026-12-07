@@ -18,9 +18,9 @@ use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch, estimate_value};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, SpillBlockReader, SpillBlockWriter, SpillSegment,
-    choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error, spill_output_batch_bytes,
-    spill_row_threshold,
+    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter,
+    SpillSegment, choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error,
+    spill_output_batch_bytes, spill_row_threshold,
 };
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -119,17 +119,17 @@ impl BatchDistinctOperator {
         sid: u32,
         start_row: usize,
         seq: &mut u64,
-        row_writers: &mut [SpillBlockWriter],
+        row_writer: &mut PartitionedSpillWriter,
         key_buf: &mut Vec<u8>,
     ) -> StreamResult<()> {
-        let num_parts = row_writers.len();
+        let num_parts = row_writer.num_parts();
         for row in start_row..batch.len {
             if !batch.selection.is_active(row, batch.len) {
                 continue;
             }
             Self::encode_row_key(batch, sid, row, key_buf);
             let p = (partition_hash(key_buf, 0) as usize) % num_parts;
-            let buf = row_writers[p].buf();
+            let buf = row_writer.buf(p);
             buf.extend_from_slice(&seq.to_le_bytes());
             buf.extend_from_slice(&sid.to_le_bytes());
             put_bytes(buf, key_buf);
@@ -138,7 +138,7 @@ impl BatchDistinctOperator {
                 let value = BatchToRowAdapter::extract_value(column, row);
                 encode_value(&value, buf);
             }
-            row_writers[p].maybe_flush()?;
+            row_writer.maybe_flush(p)?;
             *seq += 1;
         }
         Ok(())
@@ -147,17 +147,13 @@ impl BatchDistinctOperator {
     fn transition_to_spill(&mut self, current_batch: Option<(&ColumnBatch, u32, usize)>) -> StreamResult<()> {
         let tracker = self.memory.tracker();
         let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
-        let mut key_writers = Vec::with_capacity(num_parts);
-        let mut row_writers = Vec::with_capacity(num_parts);
-        for _ in 0..num_parts {
-            key_writers.push(SpillBlockWriter::create(flush_bytes)?);
-            row_writers.push(SpillBlockWriter::create(flush_bytes)?);
-        }
+        let mut key_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut row_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
 
         for (key_bytes, ()) in self.seen.drain() {
             let p = (partition_hash(&key_bytes, 0) as usize) % num_parts;
-            put_bytes(key_writers[p].buf(), &key_bytes);
-            key_writers[p].maybe_flush()?;
+            put_bytes(key_writer.buf(p), &key_bytes);
+            key_writer.maybe_flush(p)?;
         }
         self.seen = HashMap::new();
         self.memory.resize(0)?;
@@ -165,21 +161,15 @@ impl BatchDistinctOperator {
         let mut seq: u64 = 0;
         let mut key_buf = Vec::new();
         if let Some((batch, sid, start_row)) = current_batch {
-            Self::spill_batch_from(batch, sid, start_row, &mut seq, &mut row_writers, &mut key_buf)?;
+            Self::spill_batch_from(batch, sid, start_row, &mut seq, &mut row_writer, &mut key_buf)?;
         }
         while let Some(batch) = self.child.next_batch()? {
             let sid = self.schema_id(&batch.names);
-            Self::spill_batch_from(&batch, sid, 0, &mut seq, &mut row_writers, &mut key_buf)?;
+            Self::spill_batch_from(&batch, sid, 0, &mut seq, &mut row_writer, &mut key_buf)?;
         }
 
-        let mut key_segs = Vec::with_capacity(num_parts);
-        for writer in key_writers {
-            key_segs.push(writer.finish()?);
-        }
-        let mut row_segs = Vec::with_capacity(num_parts);
-        for writer in row_writers {
-            row_segs.push(writer.finish()?);
-        }
+        let key_segs = key_writer.finish()?;
+        let row_segs = row_writer.finish()?;
 
         let mut runs = SpilledRuns::create(SpillHook::from_env())?;
         for (key_seg, row_seg) in key_segs.into_iter().zip(row_segs) {
@@ -360,20 +350,16 @@ fn dedup_spilled_partition(
             }
             let next_seed = seed + 1;
             let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
-            let mut sub_key_writers = Vec::with_capacity(sub_parts);
-            let mut sub_row_writers = Vec::with_capacity(sub_parts);
-            for _ in 0..sub_parts {
-                sub_key_writers.push(SpillBlockWriter::create(sub_flush)?);
-                sub_row_writers.push(SpillBlockWriter::create(sub_flush)?);
-            }
+            let mut sub_key_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+            let mut sub_row_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
 
             if let Some(kseg) = key_seg {
                 let mut reader = SpillBlockReader::open(kseg);
                 while !reader.is_exhausted() {
                     let key = reader.bytes().map_err(spill_io_error)?;
                     let p = (partition_hash(&key, next_seed) as usize) % sub_parts;
-                    put_bytes(sub_key_writers[p].buf(), &key);
-                    sub_key_writers[p].maybe_flush()?;
+                    put_bytes(sub_key_writer.buf(p), &key);
+                    sub_key_writer.maybe_flush(p)?;
                 }
             }
             {
@@ -381,7 +367,7 @@ fn dedup_spilled_partition(
                 while !reader.is_exhausted() {
                     let (seq, sid, key, values) = decode_spilled_distinct_row(&mut reader).map_err(spill_io_error)?;
                     let p = (partition_hash(&key, next_seed) as usize) % sub_parts;
-                    let buf = sub_row_writers[p].buf();
+                    let buf = sub_row_writer.buf(p);
                     buf.extend_from_slice(&seq.to_le_bytes());
                     buf.extend_from_slice(&sid.to_le_bytes());
                     put_bytes(buf, &key);
@@ -389,18 +375,12 @@ fn dedup_spilled_partition(
                     for value in &values {
                         encode_value(value, buf);
                     }
-                    sub_row_writers[p].maybe_flush()?;
+                    sub_row_writer.maybe_flush(p)?;
                 }
             }
 
-            let mut sub_key_segs = Vec::with_capacity(sub_parts);
-            for writer in sub_key_writers {
-                sub_key_segs.push(writer.finish()?);
-            }
-            let mut sub_row_segs = Vec::with_capacity(sub_parts);
-            for writer in sub_row_writers {
-                sub_row_segs.push(writer.finish()?);
-            }
+            let sub_key_segs = sub_key_writer.finish()?;
+            let sub_row_segs = sub_row_writer.finish()?;
             for (sk, sr) in sub_key_segs.into_iter().zip(sub_row_segs) {
                 if let Some(sr) = sr {
                     dedup_spilled_partition(sk, sr, next_seed, depth + 1, runs, tracker)?;
