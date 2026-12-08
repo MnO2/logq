@@ -318,7 +318,7 @@ impl Node {
                 }
                 if named_list
                     .iter()
-                    .any(|named| matches!(named, Named::Star | Named::StarExcept(_)))
+                    .any(|named| matches!(named, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
                     && matches!(source.as_ref(), Node::DataSource(..))
                 {
                     return Err(BatchFallback {

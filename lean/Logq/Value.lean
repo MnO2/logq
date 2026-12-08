@@ -193,17 +193,15 @@ def cmpI64F64 (i : Int) (b : UInt64) : Ordering :=
 
 /-! ## Unified Equality -/
 
-/-- The canonical key of a value under unified numeric equality (`PartialEq`/`Hash` on `Value`
-and canonical encoding in `batch_groupby`/`batch_distinct`/`batch_hash_join`/`batch_setop`):
-`Int64` and `Float64` share `.num (k : NumKey)`, so `Int64(1) == Float64(1.0)`,
-`Int64(0) == Float64(0.0) == Float64(-0.0)`, all NaNs collapse to `.num .nan`, and
-`Int64(2^53 + 1) != Float64(2^53.0)`. -/
+/-- The canonical key of a value under unified grouping/set equality (`group_key.rs` and
+PartiQL §11.1.1): `Int64` and `Float64` share `.num (k : NumKey)` (`Int64(1) == Float64(1.0)`,
+`Int64(0) == Float64(0.0) == Float64(-0.0)`, all NaNs collapse to `.num .nan`,
+`Int64(2^53 + 1) != Float64(2^53.0)`), and `NULL` and `MISSING` unify to `.null`. -/
 inductive GKey where
   | num (k : NumKey)
   | bool (b : Bool)
   | str (s : String)
   | null
-  | missing
   deriving DecidableEq, Repr
 
 /-- The canonical key of a value. -/
@@ -213,9 +211,19 @@ def gkey : Value → GKey
   | .bool b => .bool b
   | .str s => .str s
   | .null => .null
-  | .missing => .missing
+  | .missing => .null
 
-/-- Unified `PartialEq` on `Value`, restricted to the modelled variants. -/
+/-- Coerce `MISSING` to `NULL` (PartiQL §11.1.1 for `GROUP BY` keys). -/
+def coerceMissingToNull : Value → Value
+  | .missing => .null
+  | v => v
+
+/-- Coercing `MISSING` to `NULL` preserves the canonical grouping key. -/
+theorem gkey_coerceMissingToNull (v : Value) : gkey (coerceMissingToNull v) = gkey v := by
+  cases v <;> rfl
+
+/-- Unified equality on `Value` (`gkey a == gkey b`), unifying numeric `Int64`/`Float64`
+and equating `NULL` with `MISSING` for grouping, `DISTINCT`, and set operations. -/
 def eqv (a b : Value) : Bool := gkey a == gkey b
 
 /-! ## Strings -/

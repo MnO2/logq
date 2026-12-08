@@ -222,7 +222,7 @@ pub(super) fn stdin_reads(node: &types::Node) -> usize {
     fn named(named: &types::Named) -> usize {
         match named {
             types::Named::Expression(e, _) => expression(e),
-            types::Named::Star | types::Named::StarExcept(_) => 0,
+            types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => 0,
         }
     }
     fn expression(e: &types::Expression) -> usize {

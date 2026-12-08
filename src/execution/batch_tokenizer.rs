@@ -2,68 +2,11 @@
 //! for the batch scans of the fixed formats.
 
 /// Tokenize a single line into field byte ranges (start, end).
-/// Mirrors the existing LogTokenizer but works on &[u8] and returns
-/// byte offsets instead of string slices. Uses memchr for SIMD-accelerated
-/// delimiter scanning.
+/// Test helper delegating to [`tokenize_line_into`] so tests exercise the production tokenizer.
 #[cfg(test)]
 pub(crate) fn tokenize_line(line: &[u8]) -> Vec<(usize, usize)> {
     let mut fields = Vec::with_capacity(20);
-    let mut pos = 0;
-    let len = line.len();
-
-    while pos < len {
-        // Skip whitespace
-        while pos < len && line[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= len {
-            break;
-        }
-
-        match line[pos] {
-            b'"' => {
-                let start = pos;
-                pos += 1;
-                if let Some(offset) = memchr::memchr(b'"', &line[pos..]) {
-                    pos += offset + 1;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-            b'\'' => {
-                let start = pos;
-                pos += 1;
-                if let Some(offset) = memchr::memchr(b'\'', &line[pos..]) {
-                    pos += offset + 1;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-            b'[' => {
-                let start = pos;
-                pos += 1;
-                if let Some(offset) = memchr::memchr(b']', &line[pos..]) {
-                    pos += offset + 1;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-            _ => {
-                let start = pos;
-                // SIMD scan for next delimiter (space, tab, or quote start)
-                if let Some(offset) = memchr::memchr3(b' ', b'\t', b'"', &line[pos..]) {
-                    pos += offset;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-        }
-    }
-
+    tokenize_line_into(line, &mut fields);
     fields
 }
 

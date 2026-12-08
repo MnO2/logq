@@ -1696,3 +1696,48 @@ fn utc_timestamps_in_whole_microseconds_make_a_typed_column_and_others_keep_thei
         &[("ts", utf8(utc))]
     ));
 }
+
+#[test]
+fn coalesce_kernel_matches_rows_and_preserves_error_frontier() {
+    let expressions = vec![
+        Expression::Coalesce(vec![]),
+        Expression::Coalesce(vec![field("n")]),
+        Expression::Coalesce(vec![field("n"), int(0)]),
+        Expression::Coalesce(vec![field("n"), field("p"), int(-1)]),
+        Expression::Coalesce(vec![
+            Expression::Constant(Value::Null),
+            field("m"),
+            call("upper", vec![field("s")]),
+            text("fallback"),
+        ]),
+        Expression::Coalesce(vec![
+            Expression::Constant(Value::Null),
+            Expression::Constant(Value::Missing),
+        ]),
+        // Error in first arg vs error in fallback arg: fallback must only run on NULL/MISSING rows
+        // strictly before the frontier of an earlier arg's failure.
+        Expression::Coalesce(vec![field("n"), cast_to(field("s"), CastType::Int)]),
+        Expression::Coalesce(vec![
+            cast_to(field("s"), CastType::Int),
+            call("times", vec![field("p"), int(1 << 40)]),
+        ]),
+        Expression::Coalesce(vec![
+            call("times", vec![field("p"), int(1 << 40)]),
+            cast_to(field("s"), CastType::Int),
+        ]),
+        Expression::Coalesce(vec![int(42), cast_to(text("bad"), CastType::Int)]),
+    ];
+    for seed in 0..8 {
+        let columns = case_columns(seed);
+        for expression in &expressions {
+            assert!(kernel_matches_rows(expression, &columns), "seed {seed}: {expression:?}");
+        }
+    }
+
+    // Mismatched branch types cleanly decline to row evaluator.
+    let columns = case_columns(1);
+    assert!(!kernel_matches_rows(
+        &Expression::Coalesce(vec![field("n"), text("fallback")]),
+        &columns
+    ));
+}

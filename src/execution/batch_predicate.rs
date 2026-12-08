@@ -678,8 +678,9 @@ fn evaluate_column_absence_truth(
     }
     let (null, missing) = column.masks();
     let yes = match formula {
-        Formula::IsNull(_) => missing.and(&null.not(len)),
-        Formula::IsNotNull(_) => missing.and(&null.not(len)).not(len),
+        // PartiQL §8: IS NULL is true for both NULL and MISSING (present iff both bits set).
+        Formula::IsNull(_) => null.and(missing).not(len),
+        Formula::IsNotNull(_) => null.and(missing),
         Formula::IsMissing(_) => missing.not(len),
         Formula::IsNotMissing(_) => missing.clone(),
         _ => unreachable!(),
@@ -852,7 +853,7 @@ fn evaluate_column_in_truth(
                 *matches = needles.contains(&entry) as u8;
             }
             let mut result_bytes = vec![0u8; len];
-            kernels::dict_broadcast(codes, &match_table, &mut result_bytes);
+            kernels::dict_broadcast(&codes[..len], &match_table, &mut result_bytes);
             (Bitmap::pack_from_bytes(&result_bytes), null.and(missing))
         }
         TypedColumn::Int64 { data, null, missing } => {
@@ -1034,7 +1035,7 @@ fn evaluate_column_vs_constant(
                 };
             }
             let mut result_bytes = vec![0u8; len];
-            kernels::dict_broadcast(codes, &match_table, &mut result_bytes);
+            kernels::dict_broadcast(&codes[..len], &match_table, &mut result_bytes);
             let bm = Bitmap::pack_from_bytes(&result_bytes);
             if col.all_present(len) {
                 Ok(bm)
@@ -1047,13 +1048,14 @@ fn evaluate_column_vs_constant(
         (TypedColumn::Int64 { data, null, missing }, Value::Int(threshold)) => {
             let threshold = *threshold;
             let mut result_bytes = vec![0u8; len];
+            let slice = &data[..len];
             match relation {
-                Relation::Equal => kernels::filter_eq_i64(data, threshold, &mut result_bytes),
-                Relation::MoreThan => kernels::filter_gt_i64(data, threshold, &mut result_bytes),
-                Relation::LessThan => kernels::filter_lt_i64(data, threshold, &mut result_bytes),
-                Relation::GreaterEqual => kernels::filter_ge_i64(data, threshold, &mut result_bytes),
-                Relation::LessEqual => kernels::filter_le_i64(data, threshold, &mut result_bytes),
-                Relation::NotEqual => kernels::filter_ne_i64(data, threshold, &mut result_bytes),
+                Relation::Equal => kernels::filter_eq_i64(slice, threshold, &mut result_bytes),
+                Relation::MoreThan => kernels::filter_gt_i64(slice, threshold, &mut result_bytes),
+                Relation::LessThan => kernels::filter_lt_i64(slice, threshold, &mut result_bytes),
+                Relation::GreaterEqual => kernels::filter_ge_i64(slice, threshold, &mut result_bytes),
+                Relation::LessEqual => kernels::filter_le_i64(slice, threshold, &mut result_bytes),
+                Relation::NotEqual => kernels::filter_ne_i64(slice, threshold, &mut result_bytes),
             }
             let bm = Bitmap::pack_from_bytes(&result_bytes);
             if col.all_present(len) {
@@ -1067,13 +1069,14 @@ fn evaluate_column_vs_constant(
         (TypedColumn::Float64 { data, null, missing }, Value::Float(threshold)) => {
             let t = threshold.into_inner();
             let mut result_bytes = vec![0u8; len];
+            let slice = &data[..len];
             match relation {
-                Relation::Equal => kernels::filter_eq_f64(data, t, &mut result_bytes),
-                Relation::GreaterEqual => kernels::filter_ge_f64(data, t, &mut result_bytes),
-                Relation::MoreThan => kernels::filter_gt_f64(data, t, &mut result_bytes),
-                Relation::LessThan => kernels::filter_lt_f64(data, t, &mut result_bytes),
-                Relation::LessEqual => kernels::filter_le_f64(data, t, &mut result_bytes),
-                Relation::NotEqual => kernels::filter_ne_f64(data, t, &mut result_bytes),
+                Relation::Equal => kernels::filter_eq_f64(slice, t, &mut result_bytes),
+                Relation::GreaterEqual => kernels::filter_ge_f64(slice, t, &mut result_bytes),
+                Relation::MoreThan => kernels::filter_gt_f64(slice, t, &mut result_bytes),
+                Relation::LessThan => kernels::filter_lt_f64(slice, t, &mut result_bytes),
+                Relation::LessEqual => kernels::filter_le_f64(slice, t, &mut result_bytes),
+                Relation::NotEqual => kernels::filter_ne_f64(slice, t, &mut result_bytes),
             }
             let bm = Bitmap::pack_from_bytes(&result_bytes);
             if col.all_present(len) {

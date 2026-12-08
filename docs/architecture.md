@@ -24,13 +24,13 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/app/` | Parse/plan orchestration (`mod.rs`), diagnostics, library entry points, batch-native output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
-| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num}.rs`) |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels/` | Bound scalar expressions for batch projections; typed column kernels (`mod.rs`, `case.rs`, `arithmetic.rs`, `cast.rs`, `string.rs`, `datetime.rs`) with the error frontier |
-| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `planner.rs`) |
+| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `planner.rs`) |
 | `src/execution/json_tokenizer.rs`, `json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | SIMD (`aarch64` NEON / `x86_64` SSE2) JSON scanning, predicted raw-key matching, zero-multiply number skipping, full validation, selective retention, direct column construction |
 | `src/execution/csv_batch_scan.rs` | Shared RFC 4180 CSV/TSV parser, dynamic cell typer, row reader, and columnar batch scanner with column pruning |
 | `src/execution/datasource.rs`, `regex_format.rs` | Readers, gzip/zstd compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
@@ -154,9 +154,11 @@ after logical planning:
    output names to source paths so downstream join pushdown composes automatically) when
    grouping has explicit non-empty keys, every `HAVING` conjunct is error-free, and every
    aggregate is total (`COUNT(*)`, `COUNT`, `MIN`, `MAX`, `FIRST`, `LAST`, `COUNT(DISTINCT)`),
-   refusing ungrouped `HAVING` and fallible aggregates such as `SUM`/`AVG`
-   (`groupAcc_filter_keyPred`, `having_pushdown_ungrouped_unsound`, and
-   `having_pushdown_sum_error_unsound`).
+   refusing ungrouped `HAVING`, fallible aggregates such as `SUM`/`AVG`, and predicates
+   distinguishing `MISSING` from `NULL` (`IS [NOT] MISSING`, since `GROUP BY` coerces
+   `MISSING` group keys to `NULL` before `HAVING`)
+   (`groupAcc_filter_keyPred`, `having_pushdown_ungrouped_unsound`,
+   `having_pushdown_sum_error_unsound`, and `having_pushdown_isMissing_unsound`).
 4. **Error-free join predicate pushdown** (`push_filters_below_joins`): pushes
    single-side conjuncts below `INNER` joins (left or right) and `LEFT` joins
    (left side only) when every conjunct and any join residual predicate is statically

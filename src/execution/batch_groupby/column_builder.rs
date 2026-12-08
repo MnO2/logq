@@ -299,7 +299,6 @@ impl TypedColumnBuilder {
                 self.promote_to_mixed();
                 self.push_mixed_present(Value::DateTime(dt.fixed_offset()));
             }
-            8 => self.push_missing(),
             _ => return None,
         }
         Some(())

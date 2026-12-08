@@ -154,9 +154,9 @@ fn await_data(reader: &mut dyn BufRead) -> Result<(), ScanLineError> {
 /// a line crossing windows in `spill`, validate the complete line's UTF-8,
 /// and hand the line verbatim to the line parsers, so every acceptance,
 /// value, error and position stays that of read_line framing. `Ok(None)` is
-/// the end of input at a line boundary; a reader that ends mid-attempt (a
-/// cancelled scan) may leave its begun row behind, which the batch's `len`
-/// never exposes.
+/// the end of input at a line boundary; if the reader ends mid-attempt (a
+/// cancelled scan), any begun row is rolled back so every column stays at
+/// its prior length.
 fn scan_line(
     reader: &mut dyn BufRead,
     spill: &mut Vec<u8>,
@@ -170,6 +170,7 @@ fn scan_line(
     if window.is_empty() {
         return Ok(None);
     }
+    let rows_before = columns.first().map_or(0, JsonColumnBuilder::len);
     if let Ok(consumed) = parse_targeted_columns_window(window, keys, targets, columns) {
         // The bytes the window scan took are the line `read_line` would frame here.
         let kept = match lines.as_deref_mut() {
@@ -225,7 +226,11 @@ fn scan_line(
     }
     if spill.is_empty() {
         // The reader ended at this line boundary between the two looks (a
-        // cancelled scan): end of input, as read_line would report it.
+        // cancelled scan): roll back the row begun by `parse_targeted_columns_window`
+        // so finished columns match `batch.len` (and bitmap word counts stay valid).
+        for column in columns.iter_mut() {
+            column.rollback_to(rows_before);
+        }
         return Ok(None);
     }
     let Ok(line) = std::str::from_utf8(spill) else {
@@ -272,6 +277,9 @@ impl BatchStream for JsonBatchScanOperator {
                     len += 1;
                 }
                 Ok(None) => {
+                    for column in &mut columns {
+                        column.rollback_to(len);
+                    }
                     self.done = true;
                     break;
                 }
@@ -305,6 +313,7 @@ impl BatchStream for JsonBatchScanOperator {
         if len == 0 {
             return Ok(None);
         }
+        debug_assert!(columns.iter().all(|column| column.len() == len));
         let batch = ColumnBatch {
             columns: finish(columns, lines, len),
             names: self.schema.names.clone(),

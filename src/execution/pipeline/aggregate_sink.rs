@@ -174,6 +174,7 @@ pub(crate) struct MorselAggregateStream {
     schema: BatchSchema,
     top_n_prune: Option<TopNPruneSpec>,
     distinct_counts: Option<DistinctCountSpec>,
+    preserve_missing_keys: bool,
     consumed: bool,
     output_memory: MemoryReservation,
     pending: VecDeque<(ColumnBatch, MemoryReservation)>,
@@ -189,6 +190,7 @@ pub(crate) struct AggregateSpec {
     pub(crate) aggregates: Vec<NamedAggregate>,
     pub(crate) variables: Variables,
     pub(crate) registry: Arc<FunctionRegistry>,
+    pub(crate) preserve_missing_keys: bool,
 }
 
 impl MorselAggregateStream {
@@ -205,6 +207,7 @@ impl MorselAggregateStream {
             aggregates,
             variables,
             registry,
+            preserve_missing_keys,
         } = spec;
         let (input_schema, _) = chain_schema_and_scopes(&source, &ops);
         let (workers, _, _) = source.plan_morsels(threads, MorselSplit::WorkerRanges);
@@ -240,6 +243,7 @@ impl MorselAggregateStream {
             schema,
             top_n_prune,
             distinct_counts: None,
+            preserve_missing_keys,
             consumed: false,
             output_memory: MemoryReservation::default(),
             pending: VecDeque::new(),
@@ -349,6 +353,7 @@ impl MorselAggregateStream {
             self.registry.clone(),
         )
         .with_memory_tracker(self.memory.clone())
+        .with_preserve_missing_keys(self.preserve_missing_keys)
         .consume_partial()
     }
 
@@ -435,6 +440,7 @@ impl MorselAggregateStream {
             let variables = variables.clone();
             let registry = registry.clone();
             let memory = memory.clone();
+            let preserve_missing_keys = self.preserve_missing_keys;
             let spawn_res = std::thread::Builder::new()
                 .name(format!("logq-scan-{worker_idx}"))
                 .spawn(move || {
@@ -453,6 +459,7 @@ impl MorselAggregateStream {
                                 registry.clone(),
                             )
                             .with_memory_tracker(memory.clone())
+                            .with_preserve_missing_keys(preserve_missing_keys)
                             .consume_partial_or_spill(spill_cfg, soft_flush_bytes)
                         }))
                         .unwrap_or_else(|_| Err(StreamError::General("parallel aggregate worker panicked".into())));
@@ -479,8 +486,10 @@ impl MorselAggregateStream {
             match spawn_res {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
-                    stop_and_join_workers(shared, handles, framer_handle.take());
+                    // Drop the local `ChunkReceiver` clone before joining workers and the framer,
+                    // so a framer blocked on a full `sync_channel` unblocks once active workers exit.
                     drop(chunked_rx);
+                    stop_and_join_workers(shared, handles, framer_handle.take());
                     return Err(StreamError::General(format!(
                         "could not start parallel aggregate worker: {error}"
                     )));

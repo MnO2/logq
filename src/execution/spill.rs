@@ -691,7 +691,7 @@ impl SpillBlockReader {
         let stored_word = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let is_compressed = (stored_word & FLAG_COMPRESSED) != 0;
         let stored_len = (stored_word & STORED_LEN_MASK) as usize;
-        if raw_len > MAX_FRAME_BYTES || stored_len as u64 > (self.end - self.position - 8) {
+        if raw_len == 0 || raw_len > MAX_FRAME_BYTES || stored_len as u64 > (self.end - self.position - 8) {
             return Err(corrupt("frame size out of bounds"));
         }
 
@@ -743,20 +743,25 @@ impl SpillBlockReader {
         Ok(bytes)
     }
 
-    pub(crate) fn len(&mut self) -> io::Result<usize> {
+    fn varint_usize(&mut self) -> io::Result<usize> {
         let mut len = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
             len |= u64::from(b & 0x7F) << shift;
             if b & 0x80 == 0 {
-                return if len <= self.max_plausible_len() {
-                    Ok(len as usize)
-                } else {
-                    Err(corrupt("length"))
-                };
+                return usize::try_from(len).map_err(|_| corrupt("length"));
             }
         }
         Err(corrupt("length"))
+    }
+
+    pub(crate) fn len(&mut self) -> io::Result<usize> {
+        let len = self.varint_usize()?;
+        if (len as u64) <= self.max_plausible_len() {
+            Ok(len)
+        } else {
+            Err(corrupt("length"))
+        }
     }
 
     pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
@@ -1150,10 +1155,21 @@ fn encode_full_batch(batch: &ColumnBatch, out: &mut Vec<u8>) {
 
 /// Decode one columnar [`ColumnBatch`] written by [`encode_batch_rows`].
 pub(crate) fn decode_batch(reader: &mut SpillBlockReader, names: Vec<String>) -> io::Result<ColumnBatch> {
-    let n = reader.len()?;
-    let num_cols = reader.len()?;
+    let n = reader.varint_usize()?;
+    let num_cols = reader.varint_usize()?;
     if num_cols != names.len() {
         return Err(corrupt("batch column count mismatch"));
+    }
+    // Every encoded column carries at least a 1-byte tag plus two 64-bit-aligned bitmaps
+    // (`null` and `missing`, 16 bytes per 64 rows). Validate `n` against that true minimum
+    // rather than assuming >= 1 byte/row, so dense bit-packed batches (e.g. 1-col Boolean
+    // or all-NULL Mixed, 0.25-0.375 B/row) and 0-column batches are never rejected as corrupt.
+    if num_cols > 0 && n > 0 {
+        let bitmap_bytes_per_col = (n.div_ceil(64) as u64).saturating_mul(16);
+        let min_bytes = (num_cols as u64).saturating_mul(1u64.saturating_add(bitmap_bytes_per_col));
+        if min_bytes > reader.max_plausible_len() {
+            return Err(corrupt("length"));
+        }
     }
     let mut columns = Vec::with_capacity(num_cols);
     if n == 0 {
@@ -1666,6 +1682,86 @@ mod tests {
                 h.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn decode_batch_accepts_sub_byte_per_row_batches_and_rejects_corrupt_len() {
+        // 1-column Boolean batch (< 1 byte/row uncompressed) fitting in a single frame.
+        for n in [100usize, 4096] {
+            let mut data = Bitmap::all_unset(n);
+            for r in (0..n).step_by(2) {
+                data.set(r);
+            }
+            let batch = ColumnBatch {
+                columns: vec![TypedColumn::Boolean {
+                    data,
+                    null: Bitmap::all_set(n),
+                    missing: Bitmap::all_set(n),
+                }],
+                names: vec!["b".to_string()],
+                selection: SelectionVector::All,
+                len: n,
+            };
+            let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+            encode_batch_rows(&batch, None, writer.buf());
+            let seg = writer.finish().unwrap().unwrap();
+            let mut reader = SpillBlockReader::open(seg);
+            let decoded = decode_batch(&mut reader, vec!["b".to_string()]).unwrap();
+            assert_eq!(decoded.len, n);
+            let TypedColumn::Boolean { data, .. } = &decoded.columns[0] else {
+                panic!("expected Boolean column");
+            };
+            for r in 0..n {
+                assert_eq!(data.is_set(r), r % 2 == 0);
+            }
+            assert!(reader.is_exhausted());
+        }
+
+        // 1-column all-NULL Mixed batch (0.25 bytes/row uncompressed).
+        let n = 256;
+        let mixed_batch = ColumnBatch {
+            columns: vec![TypedColumn::Mixed {
+                data: vec![Value::Null; n],
+                null: Bitmap::all_unset(n),
+                missing: Bitmap::all_set(n),
+            }],
+            names: vec!["m".to_string()],
+            selection: SelectionVector::All,
+            len: n,
+        };
+        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        encode_batch_rows(&mixed_batch, None, writer.buf());
+        let seg = writer.finish().unwrap().unwrap();
+        let mut reader = SpillBlockReader::open(seg);
+        let decoded = decode_batch(&mut reader, vec!["m".to_string()]).unwrap();
+        assert_eq!(decoded.len, n);
+        assert!(reader.is_exhausted());
+
+        // 0-column batch (0 bytes/row).
+        let zero_col = ColumnBatch {
+            columns: Vec::new(),
+            names: Vec::new(),
+            selection: SelectionVector::All,
+            len: 1000,
+        };
+        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        encode_batch_rows(&zero_col, None, writer.buf());
+        let seg = writer.finish().unwrap().unwrap();
+        let mut reader = SpillBlockReader::open(seg);
+        let decoded = decode_batch(&mut reader, Vec::new()).unwrap();
+        assert_eq!(decoded.len, 1000);
+        assert!(decoded.columns.is_empty());
+
+        // Corrupt inflated row count with 1 column is still rejected immediately before allocation.
+        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        put_len(writer.buf(), 1_000_000_000);
+        put_len(writer.buf(), 1);
+        let seg = writer.finish().unwrap().unwrap();
+        let mut reader = SpillBlockReader::open(seg);
+        let Err(err) = decode_batch(&mut reader, vec!["x".to_string()]) else {
+            panic!("expected corrupt length error");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
 

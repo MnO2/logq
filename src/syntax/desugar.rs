@@ -1,6 +1,6 @@
-//! Rewrites syntactic sugar into core expressions before planning: `BETWEEN` and
-//! `NOT BETWEEN` into comparisons, `COALESCE` into nested CASE, `NULLIF` into CASE. The
-//! rewrites preserve three-valued logic and evaluation order.
+//! Rewrites simple leaf `BETWEEN`/`NOT BETWEEN` into range comparisons before planning,
+//! simplifies trivial 0-/1-arg `COALESCE`, and keeps multi-arg `COALESCE`, `NULLIF`, and
+//! non-leaf `BETWEEN` native so expressions are evaluated once without exponential AST growth.
 
 use super::ast::*;
 
@@ -39,10 +39,10 @@ pub(crate) fn desugar_query(q: Query) -> Query {
 }
 
 /// Post-parse AST transformation pass.
-/// Rewrites syntactic sugar nodes into core AST nodes:
-/// - BETWEEN(x, lo, hi) → x >= lo AND x <= hi
-/// - COALESCE(a, b, ...) → nested CASE WHEN IS NOT NULL/MISSING
-/// - NULLIF(a, b) → CASE WHEN a = b THEN NULL ELSE a END
+/// Rewrites leaf `BETWEEN`/`NOT BETWEEN` into comparisons for range predicate pushdown, and
+/// simplifies 0-/1-argument `COALESCE`. Multi-argument `COALESCE`, `NULLIF`, and non-leaf
+/// `BETWEEN` stay native so the planner lowers them to `Expression::Coalesce`,
+/// `Expression::NullIf`, and `Formula::Between` in linear AST size with single evaluation.
 pub(crate) fn desugar_statement(stmt: SelectStatement) -> SelectStatement {
     SelectStatement {
         distinct: stmt.distinct,
@@ -119,35 +119,14 @@ fn desugar_select_expr(se: SelectExpression) -> SelectExpression {
     }
 }
 
-/// Whether duplicating `expr` during desugaring would re-run a subquery (breaking single-pass
-/// `stdin` reads and wasting work) or call a non-deterministic function multiple times per row.
-fn should_not_duplicate(expr: &Expression) -> bool {
-    match expr {
-        Expression::Subquery(_)
-        | Expression::InSubquery(_, _)
-        | Expression::NotInSubquery(_, _)
-        | Expression::Exists(_) => return true,
-        Expression::FuncCall(name, _, _)
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "rand" | "random" | "shuffle" | "now"
-            ) =>
-        {
-            return true;
-        }
-        _ => {}
-    }
-    let mut found = false;
-    expr.for_each_child(|child| {
-        if !found && should_not_duplicate(child) {
-            found = true;
-        }
-    });
-    found
+/// Only leaf expressions (`Column` or literal `Value`) may be duplicated by `BETWEEN` desugaring:
+/// duplicating compound expressions risks exponential AST blowup ($2^k$) and re-evaluates
+/// expensive, fallible, non-deterministic, or subquery expressions twice per row.
+fn is_leaf_expr(expr: &Expression) -> bool {
+    matches!(expr, Expression::Column(_) | Expression::Value(_))
 }
 
-/// Recursively walk an expression, rewriting sugar nodes.
-/// Rewrites BETWEEN (Step 17), COALESCE/NULLIF (Step 21).
+/// Recursively walk an expression, rewriting leaf `BETWEEN` and trivial `COALESCE` forms.
 pub(crate) fn desugar_expr(expr: Expression) -> Expression {
     match expr {
         Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("coalesce") => {
@@ -165,12 +144,12 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
         Expression::Exists(q) => Expression::Exists(Box::new(desugar_query(*q))),
         Expression::Subquery(stmt) => Expression::Subquery(Box::new(desugar_statement(*stmt))),
         Expression::Between(expr, lo, hi) => {
-            // BETWEEN(x, lo, hi) → x >= lo AND x <= hi when `x` is safe to evaluate twice;
-            // keep native `Between` when `x` contains a subquery or non-deterministic call.
+            // BETWEEN(x, lo, hi) → x >= lo AND x <= hi only when `x` is a leaf column/literal
+            // (enabling SIMD range kernels and scan pushdown without AST blowup or re-evaluation).
             let x = desugar_expr(*expr);
             let lo = desugar_expr(*lo);
             let hi = desugar_expr(*hi);
-            if should_not_duplicate(&x) {
+            if !is_leaf_expr(&x) {
                 return Expression::Between(Box::new(x), Box::new(lo), Box::new(hi));
             }
             Expression::BinaryOperator(
@@ -188,12 +167,11 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
             )
         }
         Expression::NotBetween(expr, lo, hi) => {
-            // NOT BETWEEN(x, lo, hi) → x < lo OR x > hi when `x` is safe to evaluate twice;
-            // keep native `NotBetween` when `x` contains a subquery or non-deterministic call.
+            // NOT BETWEEN(x, lo, hi) → x < lo OR x > hi only when `x` is a leaf column/literal.
             let x = desugar_expr(*expr);
             let lo = desugar_expr(*lo);
             let hi = desugar_expr(*hi);
-            if should_not_duplicate(&x) {
+            if !is_leaf_expr(&x) {
                 return Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi));
             }
             Expression::BinaryOperator(
@@ -214,10 +192,9 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
     }
 }
 
-/// COALESCE(a, b, c, ...) →
-///   CASE WHEN a IS NOT NULL AND a IS NOT MISSING THEN a
-///        ELSE COALESCE(b, c, ...) END
-/// Base cases: COALESCE() → NULL, COALESCE(a) → a
+/// Simplify `COALESCE()` → `NULL` and `COALESCE(a)` → `a`; preserve 2+ argument `COALESCE`
+/// so the logical planner lowers it directly to native `Expression::Coalesce` without
+/// triplicating arguments into nested `CASE` expressions.
 fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
     if args.iter().any(|se| matches!(se, SelectExpression::Star)) {
         return Expression::FuncCall(
@@ -226,92 +203,25 @@ fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
             None,
         );
     }
-    let exprs: Vec<Expression> = args
-        .iter()
-        .map(|se| match se {
-            SelectExpression::Expression(e, _) => (**e).clone(),
-            SelectExpression::Star => unreachable!(),
-        })
-        .collect();
-
-    if exprs.is_empty() {
-        return Expression::Value(Value::Null);
-    }
-
-    if exprs.len() == 1 {
-        return desugar_expr(exprs.into_iter().next().unwrap());
-    }
-
-    if exprs[..exprs.len() - 1].iter().any(should_not_duplicate) {
-        return Expression::FuncCall(
-            name.to_string(),
-            exprs
-                .into_iter()
-                .map(|e| SelectExpression::Expression(Box::new(desugar_expr(e)), None))
-                .collect(),
-            None,
-        );
-    }
-
-    let first = desugar_expr(exprs[0].clone());
-    let rest_args: Vec<SelectExpression> = exprs[1..]
-        .iter()
-        .map(|e| SelectExpression::Expression(Box::new(e.clone()), None))
-        .collect();
-    let rest = desugar_coalesce(name, &rest_args);
-
-    Expression::CaseWhenExpression(CaseWhenExpression {
-        branches: vec![(
-            Expression::BinaryOperator(
-                BinaryOperator::And,
-                Box::new(Expression::IsNotNull(Box::new(first.clone()))),
-                Box::new(Expression::IsNotMissing(Box::new(first.clone()))),
-            ),
-            first,
-        )],
-        else_expr: Some(Box::new(rest)),
-    })
-}
-
-/// NULLIF(a, b) → CASE WHEN a = b THEN NULL ELSE a END
-fn desugar_nullif(name: &str, args: &[SelectExpression]) -> Expression {
-    if args.len() != 2 || args.iter().any(|se| matches!(se, SelectExpression::Star)) {
-        // Invalid NULLIF — preserve arguments so planner rejects it cleanly
-        return Expression::FuncCall(
+    match args {
+        [] => Expression::Value(Value::Null),
+        [SelectExpression::Expression(e, _)] => desugar_expr((**e).clone()),
+        _ => Expression::FuncCall(
             name.to_string(),
             args.iter().cloned().map(desugar_select_expr).collect(),
             None,
-        );
+        ),
     }
-    let exprs: Vec<Expression> = args
-        .iter()
-        .map(|se| match se {
-            SelectExpression::Expression(e, _) => (**e).clone(),
-            SelectExpression::Star => unreachable!(),
-        })
-        .collect();
+}
 
-    let a = desugar_expr(exprs[0].clone());
-    let b = desugar_expr(exprs[1].clone());
-
-    if should_not_duplicate(&a) {
-        return Expression::FuncCall(
-            name.to_string(),
-            vec![
-                SelectExpression::Expression(Box::new(a), None),
-                SelectExpression::Expression(Box::new(b), None),
-            ],
-            None,
-        );
-    }
-
-    Expression::CaseWhenExpression(CaseWhenExpression {
-        branches: vec![(
-            Expression::BinaryOperator(BinaryOperator::Equal, Box::new(a.clone()), Box::new(b)),
-            Expression::Value(Value::Null),
-        )],
-        else_expr: Some(Box::new(a)),
-    })
+/// Preserve `NULLIF(a, b)` with desugared arguments so the logical planner lowers it directly
+/// to native `Expression::NullIf` without duplicating `a` into a `CASE` expression.
+fn desugar_nullif(name: &str, args: &[SelectExpression]) -> Expression {
+    Expression::FuncCall(
+        name.to_string(),
+        args.iter().cloned().map(desugar_select_expr).collect(),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -386,75 +296,65 @@ mod tests {
     }
 
     #[test]
-    fn test_desugar_coalesce_two_args() {
-        // COALESCE(a, b) → CASE WHEN a IS NOT NULL AND a IS NOT MISSING THEN a ELSE b END
-        let a = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
-        let b = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("b".to_string())]));
-        let coalesce = Expression::FuncCall(
-            "coalesce".to_string(),
-            vec![
-                SelectExpression::Expression(Box::new(a.clone()), None),
-                SelectExpression::Expression(Box::new(b.clone()), None),
-            ],
-            None,
+    fn test_desugar_between_non_leaf_stays_native() {
+        // Compound LHS stays native `Between` to avoid exponential AST growth and re-evaluation.
+        let x = Expression::BinaryOperator(
+            BinaryOperator::Plus,
+            Box::new(Expression::Column(PathExpr::new(vec![PathSegment::AttrName(
+                "x".to_string(),
+            )]))),
+            Box::new(Expression::Value(Value::Integral(1))),
         );
-        let result = desugar_expr(coalesce);
-        let expected = Expression::CaseWhenExpression(CaseWhenExpression {
-            branches: vec![(
-                Expression::BinaryOperator(
-                    BinaryOperator::And,
-                    Box::new(Expression::IsNotNull(Box::new(a.clone()))),
-                    Box::new(Expression::IsNotMissing(Box::new(a.clone()))),
-                ),
-                a,
-            )],
-            else_expr: Some(Box::new(b)),
-        });
-        assert_eq!(result, expected);
+        let lo = Expression::Value(Value::Integral(1));
+        let hi = Expression::Value(Value::Integral(10));
+        let between = Expression::Between(Box::new(x.clone()), Box::new(lo.clone()), Box::new(hi.clone()));
+        assert_eq!(desugar_expr(between.clone()), between);
+
+        let not_between = Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi));
+        assert_eq!(desugar_expr(not_between.clone()), not_between);
     }
 
     #[test]
-    fn test_desugar_coalesce_three_args() {
-        // COALESCE(a, b, c) → nested CASE WHEN
+    fn test_desugar_coalesce_preserves_multi_arg_native() {
+        // Multi-arg COALESCE stays a FuncCall so the planner lowers it to native `Expression::Coalesce`
+        // without triplicating arguments into nested CASE expressions.
         let a = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
         let b = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("b".to_string())]));
-        let c = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("c".to_string())]));
         let coalesce = Expression::FuncCall(
             "coalesce".to_string(),
             vec![
                 SelectExpression::Expression(Box::new(a.clone()), None),
                 SelectExpression::Expression(Box::new(b.clone()), None),
-                SelectExpression::Expression(Box::new(c.clone()), None),
             ],
             None,
         );
-        let result = desugar_expr(coalesce);
+        let result = desugar_expr(coalesce.clone());
+        assert_eq!(result, coalesce);
 
-        // Should be CASE WHEN a IS NOT NULL AND a IS NOT MISSING THEN a
-        //   ELSE CASE WHEN b IS NOT NULL AND b IS NOT MISSING THEN b ELSE c END END
-        let inner = Expression::CaseWhenExpression(CaseWhenExpression {
-            branches: vec![(
-                Expression::BinaryOperator(
-                    BinaryOperator::And,
-                    Box::new(Expression::IsNotNull(Box::new(b.clone()))),
-                    Box::new(Expression::IsNotMissing(Box::new(b.clone()))),
+        // Nested arguments inside COALESCE are still desugared (e.g. COALESCE(a) -> a).
+        let nested = Expression::FuncCall(
+            "COALESCE".to_string(),
+            vec![
+                SelectExpression::Expression(
+                    Box::new(Expression::FuncCall(
+                        "coalesce".to_string(),
+                        vec![SelectExpression::Expression(Box::new(a.clone()), None)],
+                        None,
+                    )),
+                    None,
                 ),
-                b,
-            )],
-            else_expr: Some(Box::new(c)),
-        });
-        let expected = Expression::CaseWhenExpression(CaseWhenExpression {
-            branches: vec![(
-                Expression::BinaryOperator(
-                    BinaryOperator::And,
-                    Box::new(Expression::IsNotNull(Box::new(a.clone()))),
-                    Box::new(Expression::IsNotMissing(Box::new(a.clone()))),
-                ),
-                a,
-            )],
-            else_expr: Some(Box::new(inner)),
-        });
-        assert_eq!(result, expected);
+                SelectExpression::Expression(Box::new(b), None),
+            ],
+            None,
+        );
+        match desugar_expr(nested) {
+            Expression::FuncCall(name, args, None) => {
+                assert!(name.eq_ignore_ascii_case("coalesce"));
+                assert_eq!(args.len(), 2);
+                assert!(matches!(&args[0], SelectExpression::Expression(e, None) if **e == a));
+            }
+            other => panic!("Expected FuncCall, got {:?}", other),
+        }
     }
 
     #[test]
@@ -479,67 +379,71 @@ mod tests {
     }
 
     #[test]
-    fn test_desugar_coalesce_case_insensitive() {
-        // COALESCE should be recognized case-insensitively
+    fn test_desugar_nullif_stays_native() {
+        // NULLIF(a, b) stays a FuncCall so the planner lowers it to native `Expression::NullIf`
+        // without duplicating `a` into a CASE expression.
         let a = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
         let b = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("b".to_string())]));
-        let coalesce = Expression::FuncCall(
-            "COALESCE".to_string(),
-            vec![
-                SelectExpression::Expression(Box::new(a.clone()), None),
-                SelectExpression::Expression(Box::new(b.clone()), None),
-            ],
-            None,
-        );
-        let result = desugar_expr(coalesce);
-        match result {
-            Expression::CaseWhenExpression(_) => {} // desugared correctly
-            other => panic!("Expected CaseWhenExpression, got {:?}", other),
+        for name in ["nullif", "NULLIF"] {
+            let nullif = Expression::FuncCall(
+                name.to_string(),
+                vec![
+                    SelectExpression::Expression(Box::new(a.clone()), None),
+                    SelectExpression::Expression(Box::new(b.clone()), None),
+                ],
+                None,
+            );
+            assert_eq!(desugar_expr(nullif.clone()), nullif);
         }
     }
 
     #[test]
-    fn test_desugar_nullif() {
-        // NULLIF(a, b) → CASE WHEN a = b THEN NULL ELSE a END
-        let a = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
-        let b = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("b".to_string())]));
-        let nullif = Expression::FuncCall(
-            "nullif".to_string(),
-            vec![
-                SelectExpression::Expression(Box::new(a.clone()), None),
-                SelectExpression::Expression(Box::new(b.clone()), None),
-            ],
-            None,
-        );
-        let result = desugar_expr(nullif);
-        let expected = Expression::CaseWhenExpression(CaseWhenExpression {
-            branches: vec![(
-                Expression::BinaryOperator(BinaryOperator::Equal, Box::new(a.clone()), Box::new(b)),
-                Expression::Value(Value::Null),
-            )],
-            else_expr: Some(Box::new(a)),
-        });
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn test_desugar_nullif_case_insensitive() {
-        // NULLIF should be recognized case-insensitively
-        let a = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
-        let b = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("b".to_string())]));
-        let nullif = Expression::FuncCall(
-            "NULLIF".to_string(),
-            vec![
-                SelectExpression::Expression(Box::new(a.clone()), None),
-                SelectExpression::Expression(Box::new(b.clone()), None),
-            ],
-            None,
-        );
-        let result = desugar_expr(nullif);
-        match result {
-            Expression::CaseWhenExpression(_) => {} // desugared correctly
-            other => panic!("Expected CaseWhenExpression, got {:?}", other),
+    fn test_desugar_deeply_nested_coalesce_nullif_between_linear() {
+        // Depth-50 nesting would produce 3^50 / 2^50 nodes under AST-duplicating desugaring.
+        let mut expr = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
+        for _ in 0..50 {
+            expr = Expression::FuncCall(
+                "coalesce".to_string(),
+                vec![
+                    SelectExpression::Expression(Box::new(expr), None),
+                    SelectExpression::Expression(Box::new(Expression::Value(Value::Integral(1))), None),
+                ],
+                None,
+            );
         }
+        let desugared = desugar_expr(expr.clone());
+        assert_eq!(desugared, expr);
+
+        let mut nullif_expr = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
+        for _ in 0..50 {
+            nullif_expr = Expression::FuncCall(
+                "nullif".to_string(),
+                vec![
+                    SelectExpression::Expression(Box::new(nullif_expr), None),
+                    SelectExpression::Expression(Box::new(Expression::Value(Value::Integral(0))), None),
+                ],
+                None,
+            );
+        }
+        assert_eq!(desugar_expr(nullif_expr.clone()), nullif_expr);
+
+        let mut between_expr = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("a".to_string())]));
+        for _ in 0..50 {
+            between_expr = Expression::Between(
+                Box::new(between_expr),
+                Box::new(Expression::Value(Value::Integral(0))),
+                Box::new(Expression::Value(Value::Integral(1))),
+            );
+        }
+        // Only the innermost leaf `a BETWEEN 0 AND 1` expands; all 49 outer levels stay native.
+        let _ = desugar_expr(between_expr);
+
+        // Wide flat COALESCE (2000 args) stays flat with no O(N^2) blowup.
+        let wide_args: Vec<SelectExpression> = (0..2000)
+            .map(|i| SelectExpression::Expression(Box::new(Expression::Value(Value::Integral(i))), None))
+            .collect();
+        let wide = Expression::FuncCall("coalesce".to_string(), wide_args, None);
+        assert_eq!(desugar_expr(wide.clone()), wide);
     }
 
     #[test]

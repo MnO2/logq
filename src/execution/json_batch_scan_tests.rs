@@ -882,3 +882,79 @@ fn test_json_batch_duplicate_scalar_types_and_presence_match_row_reader() {
         }
     }
 }
+
+/// A reader that returns valid lines, then an incomplete fragment on one `fill_buf` (causing
+/// `parse_targeted_columns_window` to call `begin_row` and bail), then EOF on the next `fill_buf`
+/// (simulating a cancelled parallel scan). Every column must roll back to `batch.len`.
+#[test]
+fn cancelled_scan_after_window_bail_rolls_back_columns_and_bitmaps() {
+    struct CancelAfterBailReader {
+        prefix: Vec<u8>,
+        pos: usize,
+        bailed_once: bool,
+    }
+    impl std::io::Read for CancelAfterBailReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl std::io::BufRead for CancelAfterBailReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.pos < self.prefix.len() {
+                return Ok(&self.prefix[self.pos..]);
+            }
+            if !self.bailed_once {
+                self.bailed_once = true;
+                // No newline -> `parse_targeted_columns_window` calls `begin_row` and bails.
+                return Ok(b"{\"a\":999,\"s\":\"partial\"");
+            }
+            // Cancelled between window attempt and framed fallback -> EOF.
+            Ok(&[])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.prefix.len());
+        }
+    }
+
+    // Exactly 64 valid rows: an unrolled-back row 65 would expand bitmaps to 2 words and panic
+    // downstream SIMD kernels sized for `batch.len == 64`.
+    let prefix = (0..64)
+        .map(|i| format!("{{\"a\":{i},\"s\":\"v{i}\"}}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let reader = CancelAfterBailReader {
+        prefix,
+        pos: 0,
+        bailed_once: false,
+    };
+    let mut scan = JsonBatchScanOperator::new(Box::new(reader), vec!["a".into(), "s".into()]);
+    let batch = scan.next_batch().unwrap().unwrap();
+    assert_eq!(batch.len, 64);
+    assert_eq!(batch.columns.len(), 2);
+    match &batch.columns[0] {
+        TypedColumn::Int64 { data, null, missing } => {
+            assert_eq!(data.len(), 64);
+            assert_eq!(null.words.len(), 1);
+            assert_eq!(missing.words.len(), 1);
+        }
+        _ => panic!("expected Int64 column"),
+    }
+    match &batch.columns[1] {
+        TypedColumn::Utf8 {
+            offsets, null, missing, ..
+        } => {
+            assert_eq!(offsets.len(), 65);
+            assert_eq!(null.words.len(), 1);
+            assert_eq!(missing.words.len(), 1);
+        }
+        TypedColumn::DictUtf8 {
+            codes, null, missing, ..
+        } => {
+            assert_eq!(codes.len(), 64);
+            assert_eq!(null.words.len(), 1);
+            assert_eq!(missing.words.len(), 1);
+        }
+        _ => panic!("expected Utf8/DictUtf8 column"),
+    }
+    assert!(scan.next_batch().unwrap().is_none());
+}

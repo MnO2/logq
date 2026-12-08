@@ -249,10 +249,11 @@ fn distinct_keeps_null_missing_and_typed_values_apart() {
         r#"{"a":null,"b":null,"a_kind":"null","b_kind":"missing"}"#,
     ];
     assert_eq!(assert_same_everywhere(&layouts, typed), expected);
-    // Without the tags, NULL and MISSING remain distinct rows while 1 == 1.0 and -0.0 == 0.0 == 0 unify.
+    // Without the tags, PartiQL §11.1.1 unifies NULL and MISSING (along with 1 == 1.0 and
+    // -0.0 == 0.0 == 0), collapsing the 4 absent combinations into 1 row and (1, null)/(1, missing) into 1 row.
     assert_eq!(
         assert_same_everywhere(&layouts, "select distinct a, b from it").len(),
-        14
+        10
     );
     // 1 (unified with 1.0), '1', -0.0 (unified with 0.0 and 0), both objects, [1], '[1]', true, 'true', NULL.
     assert_eq!(

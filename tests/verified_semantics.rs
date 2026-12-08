@@ -3257,9 +3257,8 @@ fn jsonl_and_csv_iso_string_timestamps_work_in_time_bucket_and_date_part() {
         serde_json::json!([
             {"b": "2026-07-11 00:00:00 +00:00", "h": 0.0, "n": 2},
             {"b": "2026-07-11 02:05:00 +02:00", "h": 2.0, "n": 1},
-            // PartiQL keeps NULL and MISSING as separate groups (both serialize as JSON null).
-            {"b": null, "h": null, "n": 1},
-            {"b": null, "h": null, "n": 1},
+            // PartiQL §11.1.1 unifies NULL and MISSING group keys into a single NULL group.
+            {"b": null, "h": null, "n": 2},
         ]),
     );
 
@@ -3450,7 +3449,8 @@ fn order_by_sorts_by_input_columns_outside_the_select_list() {
         assert_all(ORDER_INPUT, sql, expected);
     }
 
-    // Projecting the sort column away keeps MISSING and NULL apart.
+    // Projecting the sort column away preserves MISSING vs NULL (IS MISSING distinguishes
+    // them; PartiQL §8 makes IS NULL true for both).
     assert_all(
         concat!(
             "{\"id\":\"a\",\"v\":1,\"n\":{\"x\":5}}\n",
@@ -3460,7 +3460,7 @@ fn order_by_sorts_by_input_columns_outside_the_select_list() {
         ),
         "with s as (select id, v as w from it order by n.x) select id, w is missing as m, w is null as u from s",
         concat!(
-            r#"[{"id":"a","m":false,"u":false},{"id":"d","m":true,"u":false},"#,
+            r#"[{"id":"a","m":false,"u":false},{"id":"d","m":true,"u":true},"#,
             r#"{"id":"c","m":false,"u":false},{"id":"e","m":false,"u":true}]"#,
         ),
     );
@@ -6274,4 +6274,333 @@ fn round3_batch3a_low_priority_regressions() {
         );
         assert_eq!(out.stdout, tight_unlim.stdout, "top-N under {budget} mismatch");
     }
+}
+
+/// 0.5.0 PartiQL NULL/MISSING consistency (§8, §11.1.1) and qualified star (`SELECT x.*`, §6.3.2)
+/// across row (stdin), batch (1t), parallel (4t), and forced-spill pipelines.
+#[test]
+fn partiql_null_missing_semantics_and_qualified_star_across_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- Part 1: MISSING IS NULL / IS NOT NULL (PartiQL §8) ---
+    let null_input = concat!("{\"id\":1,\"g\":\"a\"}\n", "{\"id\":2,\"g\":null}\n", "{\"id\":3}\n",);
+    assert_all(
+        null_input,
+        "select id, g is null as n, g is not null as nn, g is missing as m, g is not missing as nm from it order by id",
+        concat!(
+            r#"[{"id":1,"n":false,"nn":true,"m":false,"nm":true},"#,
+            r#"{"id":2,"n":true,"nn":false,"m":false,"nm":true},"#,
+            r#"{"id":3,"n":true,"nn":false,"m":true,"nm":false}]"#,
+        ),
+    );
+    assert_all(
+        null_input,
+        "select id, coalesce(g, 'x') as c, case when g is null then 'x' else g end as w from it order by id",
+        concat!(
+            r#"[{"id":1,"c":"a","w":"a"},"#,
+            r#"{"id":2,"c":"x","w":"x"},"#,
+            r#"{"id":3,"c":"x","w":"x"}]"#,
+        ),
+    );
+
+    // LEFT JOIN anti-join pattern: `WHERE b.w IS NULL` must return unmatched rows!
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(
+        &a_path,
+        "{\"id\":1,\"x\":10}\n{\"id\":2,\"x\":20}\n{\"id\":3,\"x\":30}\n",
+    )
+    .unwrap();
+    std::fs::write(&b_path, "{\"id\":1,\"w\":100}\n{\"id\":3,\"w\":null}\n").unwrap();
+    let a_spec = format!("a:jsonl={}", a_path.display());
+    let b_spec = format!("b:jsonl={}", b_path.display());
+    for (threads, stdin_left) in [("1", true), ("1", false), ("4", false)] {
+        let left_spec = if stdin_left {
+            "a:jsonl=stdin".to_string()
+        } else {
+            a_spec.clone()
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            threads,
+            "--table",
+            &left_spec,
+            "--table",
+            &b_spec,
+            "select a.id as id from a left join b on a.id = b.id where b.w is null order by id",
+        ]);
+        if stdin_left {
+            cmd.stdin(Stdio::from(std::fs::File::open(&a_path).unwrap()));
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "LEFT JOIN WHERE b.w IS NULL failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{"id": 2}, {"id": 3}]),
+            "threads={threads}, stdin_left={stdin_left}"
+        );
+    }
+
+    // --- Part 2: GROUP BY / DISTINCT / Set Ops unify NULL and MISSING (PartiQL §11.1.1) ---
+    let group_input = "{\"g\":\"a\"}\n{}\n{\"g\":null}\n";
+    let group_path = dir.path().join("group.jsonl");
+    std::fs::write(&group_path, group_input).unwrap();
+    let group_spec = format!("it:jsonl={}", group_path.display());
+    assert_all(
+        group_input,
+        "select g, count(*) as n from it group by g order by g asc",
+        r#"[{"g":"a","n":1},{"g":null,"n":2}]"#,
+    );
+    // Multi-key GROUP BY with an inexact float key (1.0) alongside MISSING vs NULL must still coerce MISSING -> NULL.
+    let multi_key_input = "{\"f\":1.0}\n{\"g\":null,\"f\":1}\n";
+    assert_all(
+        multi_key_input,
+        "with r as (select g, f, count(*) as n from it group by g, f) select g is missing as m, g is null as u, f, n from r",
+        r#"[{"m":false,"u":true,"f":1.0,"n":2}]"#,
+    );
+    // HAVING pushdown guard (`having_pushdown_isMissing_unsound`): GROUP BY coerces MISSING -> NULL
+    // BEFORE HAVING, so `HAVING g IS MISSING` must yield 0 rows and `HAVING g IS NOT MISSING` yields all groups.
+    assert_all(
+        group_input,
+        "select g, count(*) as n from it group by g having g is missing",
+        r#"[]"#,
+    );
+    assert_all(
+        group_input,
+        "select g, count(*) as n from it group by g having g is not missing order by g asc",
+        r#"[{"g":"a","n":1},{"g":null,"n":2}]"#,
+    );
+    // Forced-spill GROUP BY and DISTINCT unify NULL & MISSING and preserve first-occurrence MISSING on DISTINCT.
+    for (env_key, sql, expected) in [
+        (
+            "LOGQ_SPILL_GROUP_ROWS",
+            "select g, count(*) as n from it group by g order by g asc",
+            serde_json::json!([{"g":"a","n":1},{"g":null,"n":2}]),
+        ),
+        (
+            "LOGQ_SPILL_DISTINCT_ROWS",
+            "with d as (select distinct g from it) select g, g is missing as m, g is null as u from d",
+            serde_json::json!([
+                {"g":"a","m":false,"u":false},
+                {"g":null,"m":true,"u":true},
+            ]),
+        ),
+    ] {
+        for threads in ["1", "4"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .env(env_key, "1")
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--table",
+                    &group_spec,
+                    sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{env_key} threads={threads} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed, expected, "{env_key} threads={threads} `{sql}`");
+        }
+    }
+    // DISTINCT first-occurrence MISSING vs NULL parity across row, batch, and parallel pipelines.
+    assert_all(
+        group_input,
+        "with d as (select distinct g from it) select g, g is missing as m, g is null as u from d",
+        r#"[{"g":"a","m":false,"u":false},{"g":null,"m":true,"u":true}]"#,
+    );
+    // Set operations: UNION, INTERSECT [ALL], EXCEPT [ALL] unify NULL and MISSING across pipelines.
+    let set_l = dir.path().join("set_l.jsonl");
+    let set_r = dir.path().join("set_r.jsonl");
+    std::fs::write(&set_l, "{}\n{\"g\":\"a\"}\n").unwrap();
+    std::fs::write(&set_r, "{\"g\":null}\n{\"g\":\"b\"}\n").unwrap();
+    let set_l_spec = format!("l:jsonl={}", set_l.display());
+    let set_r_spec = format!("r:jsonl={}", set_r.display());
+    for (sql, expected) in [
+        (
+            "select g from l union select g from r order by g asc",
+            serde_json::json!([{"g":"a"},{"g":"b"},{"g":null}]),
+        ),
+        (
+            "select g from l intersect select g from r",
+            serde_json::json!([{"g":null}]),
+        ),
+        (
+            "select g from l intersect all select g from r",
+            serde_json::json!([{"g":null}]),
+        ),
+        ("select g from l except select g from r", serde_json::json!([{"g":"a"}])),
+        (
+            "select g from l except all select g from r",
+            serde_json::json!([{"g":"a"}]),
+        ),
+    ] {
+        for (threads, stdin_l) in [("1", true), ("1", false), ("4", false)] {
+            let l_arg = if stdin_l {
+                "l:jsonl=stdin".to_string()
+            } else {
+                set_l_spec.clone()
+            };
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                &l_arg,
+                "--table",
+                &set_r_spec,
+                sql,
+            ]);
+            if stdin_l {
+                cmd.stdin(Stdio::from(std::fs::File::open(&set_l).unwrap()));
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "setop `{sql}` threads={threads} stdin_l={stdin_l} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed, expected, "setop `{sql}` threads={threads} stdin_l={stdin_l}");
+        }
+    }
+
+    // --- Part 3: SELECT x.* qualified star expansion (PartiQL §6.3.2) ---
+    let star_input = "{\"id\":1,\"k\":10}\n{\"id\":2,\"k\":20}\n";
+    assert_all(
+        star_input,
+        "select x.* from it as x order by id",
+        r#"[{"id":1,"k":10},{"id":2,"k":20}]"#,
+    );
+    assert_all(
+        star_input,
+        "select it.* from it order by it.id",
+        r#"[{"id":1,"k":10},{"id":2,"k":20}]"#,
+    );
+    assert_all(
+        star_input,
+        "with c as (select id, k from it) select c.* from c order by id desc",
+        r#"[{"id":2,"k":20},{"id":1,"k":10}]"#,
+    );
+
+    // Join qualified star: `SELECT a.*, b.w` keeps `a.id` (no right-side overwrite) and supports `ORDER BY a.id`;
+    // `SELECT a.*, b.*` on LEFT JOIN expands matched `b` and emits no bogus fields on unmatched rows.
+    let jb_path = dir.path().join("jb.jsonl");
+    std::fs::write(&jb_path, "{\"id\":1,\"w\":100}\n").unwrap();
+    let jb_spec = format!("b:jsonl={}", jb_path.display());
+    for (sql, expected) in [
+        (
+            "select a.*, b.w from a join b on a.id = b.id order by a.id",
+            serde_json::json!([{"id":1,"x":10,"w":100}]),
+        ),
+        (
+            "select a.*, b.* from a left join b on a.id = b.id order by a.id",
+            serde_json::json!([
+                {"id":1,"x":10,"w":100},
+                {"id":2,"x":20},
+                {"id":3,"x":30},
+            ]),
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query", "--output", "json", "--table", &a_spec, "--table", &jb_spec, sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "join qualified star `{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed, expected, "join qualified star `{sql}`");
+    }
+
+    // Nested object qualified star (PartiQL §6.3.2 Example 24) vs aliased path-wildcard array (`nested.* AS values`).
+    let nested_star_input = concat!(
+        "{\"nested\":{\"a\":1,\"b\":2}}\n",
+        "{\"nested\":\"foo\"}\n",
+        "{\"nested\":null}\n",
+        "{}\n",
+    );
+    assert_all(
+        nested_star_input,
+        "select nested.* from it",
+        r#"[{"a":1,"b":2},{"_1":"foo"},{},{}]"#,
+    );
+    assert_all(
+        "{\"nested\":{\"a\":1,\"b\":2}}\n",
+        "select t.nested.* from it as t",
+        r#"[{"a":1,"b":2}]"#,
+    );
+    assert_all(
+        "{\"nested\":{\"a\":1,\"b\":2}}\n",
+        "select nested.* as values from it",
+        r#"[{"values":[1,2]}]"#,
+    );
+
+    // Fixed-format ELB qualified star.
+    let elb_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "e:elb=data/AWSELB.log",
+            "select e.* from e limit 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        elb_out.status.success(),
+        "ELB qualified star failed: {}",
+        String::from_utf8_lossy(&elb_out.stderr)
+    );
+    let elb_rows: serde_json::Value = serde_json::from_slice(&elb_out.stdout).unwrap();
+    assert!(
+        elb_rows.as_array().is_some_and(|arr| arr.len() == 1
+            && arr[0]
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("elb_status_code"))),
+        "expected expanded ELB tuple, got {elb_rows}"
+    );
+
+    // Correlated outer table alias in `outer_t.*` inside a subquery is statically rejected.
+    let corr_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &a_spec,
+            "--table",
+            &b_spec,
+            "select (select outer_t.* from b limit 1) from a as outer_t",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !corr_out.status.success(),
+        "expected correlated outer_t.* to be rejected"
+    );
 }

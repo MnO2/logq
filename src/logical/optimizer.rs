@@ -419,15 +419,35 @@ fn count_distinct_column(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> Op
     column.cloned()
 }
 
+/// Whether records emitted by `node` may carry table-alias scopes (`record_scopes` / `ColumnScope`).
+/// `Map([Named::Star])` strips table scopes at runtime (`Record::without_scopes()`), so it must
+/// not be eliminated when its child can carry live scopes.
+fn node_may_carry_scopes(node: &Node) -> bool {
+    match node {
+        Node::DataSource(_, bindings) => !bindings.is_empty(),
+        Node::Alias(..) | Node::CrossJoin(..) | Node::LeftJoin(..) | Node::HashJoin { .. } => true,
+        Node::Map(..) | Node::GroupBy(..) => false,
+        Node::Filter(_, child)
+        | Node::Limit(_, child)
+        | Node::Offset(_, child)
+        | Node::OrderBy(_, _, child)
+        | Node::Distinct(child) => node_may_carry_scopes(child),
+        Node::Union(l, r) | Node::Intersect(l, r, _) | Node::Except(l, r, _) => {
+            node_may_carry_scopes(l) || node_may_carry_scopes(r)
+        }
+    }
+}
+
 /// Strip redundant inner `Map([Named::Star], child)` nodes that sit beneath an outer
-/// projection or filter (common with `WITH c AS (SELECT * FROM t WHERE ...) SELECT col FROM c`).
+/// projection or filter (common with `WITH c AS (SELECT * FROM t WHERE ...) SELECT col FROM c`),
+/// while preserving any `Map([Named::Star])` whose child can carry live table-alias scopes.
 /// Top-level `Map([Named::Star], child)` is preserved for star-scan dispatch.
 fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node {
     match node {
         Node::Map(named, child) => {
             let is_pure_star = named.len() == 1 && matches!(&named[0], Named::Star);
             let child = eliminate_redundant_star_maps(*child, true);
-            if is_pure_star && has_outer_projection {
+            if is_pure_star && has_outer_projection && !node_may_carry_scopes(&child) {
                 child
             } else {
                 Node::Map(named, Box::new(child))
@@ -446,7 +466,7 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
 /// Whether an aggregate argument is guaranteed not to fail during row evaluation.
 fn is_total_named_arg(named: &Named) -> bool {
     match named {
-        Named::Star | Named::StarExcept(_) => true,
+        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => true,
         Named::Expression(expr, _) => is_error_free_expr(expr),
     }
 }
@@ -475,7 +495,7 @@ fn is_total_aggregate(agg: &Aggregate) -> bool {
 /// Output column name of a `Named` projection item when statically known.
 fn named_output_name(named: &Named) -> Option<&str> {
     match named {
-        Named::Star | Named::StarExcept(_) => None,
+        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
         Named::Expression(_, Some(alias)) => Some(alias.as_str()),
         Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
             Some(PathSegment::AttrName(name)) => Some(name.as_str()),
@@ -485,9 +505,25 @@ fn named_output_name(named: &Named) -> Option<&str> {
     }
 }
 
+/// Whether `formula` can distinguish `MISSING` from `NULL`. Because `GROUP BY` coerces
+/// `MISSING` group keys to `NULL` before `HAVING` (PartiQL §11.1.1), such predicates are
+/// unsound to push below `GroupBy` (`having_pushdown_isMissing_unsound` in `lean/Logq/Query.lean`).
+fn formula_distinguishes_missing(formula: &Formula) -> bool {
+    match formula {
+        Formula::IsMissing(_) | Formula::IsNotMissing(_) => true,
+        Formula::PrefixOperator(_, inner) => formula_distinguishes_missing(inner),
+        Formula::InfixOperator(_, l, r) => formula_distinguishes_missing(l) || formula_distinguishes_missing(r),
+        _ => false,
+    }
+}
+
 /// Whether a single error-free `HAVING` conjunct references at least one column and ONLY
-/// plain single-segment group key output names present in `key_map`.
+/// plain single-segment group key output names present in `key_map`, and does not distinguish
+/// `MISSING` from `NULL`.
 fn is_pushable_having_conjunct(conjunct: &Formula, key_map: &HashMap<String, PathExpr>) -> bool {
+    if formula_distinguishes_missing(conjunct) {
+        return false;
+    }
     let mut paths = Vec::new();
     collect_formula_paths(conjunct, &mut paths);
     if paths.is_empty() {

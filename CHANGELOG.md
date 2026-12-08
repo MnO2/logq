@@ -1,5 +1,33 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased
+
+### Breaking Changes
+
+- **PartiQL `NULL`/`MISSING` semantics alignment (PartiQL Spec §8 & §11.1.1)**:
+  - `IS NULL` now returns `true` for both `NULL` and `MISSING`, and `IS NOT NULL` returns `false` for both (fixing `a LEFT JOIN b ... WHERE b.w IS NULL` and making `CASE WHEN g IS NULL ...` consistent with `COALESCE(g, ...)`). `IS [NOT] MISSING` continues to distinguish `MISSING` from `NULL`.
+  - `GROUP BY` coerces `MISSING` group keys to `NULL` before grouping, unifying `NULL` and `MISSING` into a single `NULL` group across row, batch, parallel, and spilled pipelines (guarded in `push_having_below_groupby` so `HAVING k IS [NOT] MISSING` is never pushed below `GroupBy`).
+  - `DISTINCT`, `UNION`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` unify `NULL` and `MISSING` under canonical key tag `4` while preserving first-occurrence values verbatim across row, batch, parallel, and spilled pipelines.
+- **Qualified star projection (`SELECT x.*`, PartiQL Spec §6.3.2)**:
+  - Unaliased `SELECT x.*`, `SELECT t.*`, `SELECT a.*, b.w`, `SELECT nested.*`, and `SELECT t.nested.*` now expand the table alias's or nested object's attributes into the output tuple (and wrap non-object scalars into synthetic `_1`, `_2`, ... columns) instead of returning `{"_0": [...]}`. Aliased forms (`SELECT nested.* AS values`) preserve PartiQL path-wildcard array semantics.
+
+### Fixed
+
+- **Parser & AST lowering**:
+  - Removed exponential AST duplication in `COALESCE`, `NULLIF`, and non-leaf `BETWEEN` (`src/syntax/desugar.rs`), and added a vectorized `BoundExpression::Coalesce` kernel preserving exact row-major error precedence.
+  - Allowed optional whitespace before `(` in function calls (`round (x, 2)`, `count (*)`).
+- **Execution safety, spill & concurrency**:
+  - Fixed parallel JSON batch scan cancellation rollback (`rollback_to`) and defense-in-depth `&data[..len]` / `&codes[..len]` SIMD slicing in `batch_predicate.rs` and `batch_groupby/mod.rs` to prevent worker out-of-bounds panics when another worker fails first.
+  - Fixed `spill.rs` `decode_batch` plausibility validation for sub-byte-per-row batches (1-col `Boolean`, all-NULL `Mixed`, 0-col) and rejected zero-byte frames in `refill()`.
+  - Fixed `ProjectionStream::next` premature EOF on empty unnested arrays and added proper `close()` propagation.
+  - Fixed `eliminate_redundant_star_maps` to preserve `Map([Star])` scope boundaries above aliased sources/CTEs.
+  - Fixed `static_plan_columns` empty-result CSV header derivation for `Star`/`StarExcept` over fixed-format CTEs and `GroupBy`.
+  - Fixed `MorselAggregateStream` spawn-error cleanup to drop `chunked_rx` before joining the feeder thread, preventing deadlock.
+  - Aligned row Grace Hash Join error cutoff (`seq > *err_seq`) with `BatchHashJoinOperator` so earlier matches of a failing probe row are emitted consistently.
+- **Formal verification, CI, packaging & docs**:
+  - Updated the Lean 4 model and proofs to **354 audited theorems** (`Value.gkey_coerceMissingToNull`, `evalCond_isNull_absent`, `having_pushdown_isMissing_unsound`) and synced PartiQL conformance cases.
+  - Fixed `.github/workflows/CI.yml` clippy to pass `--all-features`, `.gitignore` to whitelist `data/*.log`, `Cargo.toml` crate packaging excludes, and stale documentation references (`README.md`, `docs/architecture.md`, `docs/verification.md`).
+
 ## 0.4.0 - 2026-12-07
 
 ### Breaking Changes
@@ -112,7 +140,7 @@
 ### next performance milestones (2026-09-05)
 
 - Borrow nested batch values when resolving paths, retain movable columns in mixed projections, and evaluate supported complex predicates without copying unrelated columns. Preserve aliases, active masks, lazy errors and demand-driven LIMIT; budgeted mixed projections retain their existing materialization policy.
-- Add answer-checked narrow/wide, predicate-selectivity, plain/gzip and 1/8/32/125-file controls, with paired CPU/wall measurements and reproducible input manifests. Track independent follow-on work in [the milestone plan](docs/plans/2026-09-05-performance-next-milestones.md).
+- Add answer-checked narrow/wide, predicate-selectivity, plain/gzip and 1/8/32/125-file controls, with paired CPU/wall measurements and reproducible input manifests.
 - Execute eligible JSONL shards through one bounded worker pool with per-file filtering, projection and partial aggregation, including independent gzip decoders. Preserve ordered merging and cancellation; non-regular inputs retain lazy sequential processing so later FIFOs cannot block earlier errors.
 - Use flate2's Rust zlib-rs backend after isolated decode/parse/CLI comparisons; keep the pinned flate2 version and Rust 1.85 compatibility requirement.
 - Pipeline eligible single-gzip full aggregations through bounded decoded chunks and worker-local filters, expressions and aggregate states. Count the decoder within `--threads`; preserve one-thread and memory-budget fallbacks, decoded-prefix errors, cancellation and worker teardown.
@@ -128,7 +156,7 @@
 - Execute supported JSONL projections and computed aggregate inputs with bound batch expressions. Preserve active-row masks, lazy CASE branches, duplicate aliases and demand-driven expression LIMIT behavior; fixed-format expressions retain their existing reader semantics.
 - Correct computed SUM/AVG/COUNT inputs that previously read missing projection fields. Keep separate function occurrences independent and report COUNT/approximate cardinality outside the public Int32 range instead of silently narrowing, including the fixed-format COUNT scan fast path.
 - Add deterministic paired workloads with independent answer checking, thread/CPU/RSS controls and reproducible provenance. Add identical-kernel JSON reader and allocation probes; JSON dictionary construction remains experimental because measured total query cost did not show a stable benefit.
-- Track implementation and the acceptance criteria for subsequent aggregation, Top-K, shard scheduling, spilling, columnar reuse and numeric-width work in [the expansion plan](docs/plans/2026-09-05-performance-expansion.md).
+- Track implementation and the acceptance criteria for subsequent aggregation, Top-K, shard scheduling, spilling, columnar reuse and numeric-width work.
 - Recorded paired 100K/500K-row workloads, isolated scanner/allocation experiments and original JSONL/ELB/ClickHouse controls in [the expansion report](docs/performance/2026-09-05-expansion.md), including the remaining COUNT gap and CPU/RSS tradeoffs.
 
 ### performance corrections (2026-09-05)

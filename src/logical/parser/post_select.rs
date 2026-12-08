@@ -39,9 +39,12 @@ pub(super) struct PostSelectClauses<'a> {
 /// `semi_join::static_output_arity` computes it for the physical plan.
 pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     match node {
-        types::Node::Map(named_list, _) => (!named_list
-            .iter()
-            .any(|named| matches!(named, types::Named::Star | types::Named::StarExcept(_))))
+        types::Node::Map(named_list, _) => (!named_list.iter().any(|named| {
+            matches!(
+                named,
+                types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_)
+            )
+        }))
         .then_some(named_list.len()),
         types::Node::GroupBy(keys, aggregates, _) => Some(keys.len() + aggregates.len()),
         types::Node::Filter(_, child)
@@ -68,9 +71,12 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
     match node {
         types::Node::Map(named_list, _) => {
             if named_list.is_empty()
-                || named_list
-                    .iter()
-                    .any(|n| matches!(n, types::Named::Star | types::Named::StarExcept(_)))
+                || named_list.iter().any(|n| {
+                    matches!(
+                        n,
+                        types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_)
+                    )
+                })
             {
                 return NodeOutputColumns::Dynamic;
             }
@@ -88,7 +94,9 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
                                 expr: None,
                             }
                         }
-                        types::Named::Star | types::Named::StarExcept(_) => unreachable!(),
+                        types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
+                            unreachable!()
+                        }
                     })
                     .collect(),
             )
@@ -178,7 +186,9 @@ pub(super) fn build_output_columns(
                     types::Named::Expression(expression, name) => {
                         order_by::OutputColumn::new(name.clone().unwrap_or_else(|| format!("_{position}")), expression)
                     }
-                    types::Named::Star | types::Named::StarExcept(_) => unreachable!("a SELECT list without `*`"),
+                    types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
+                        unreachable!("a SELECT list without `*`")
+                    }
                 })
                 .collect()
         }
@@ -428,11 +438,16 @@ impl<'a> OrderByBinder<'a> {
             "__order_path_"
         };
         let cols = self.output_columns.unwrap_or(&[]);
-        let target = if self.is_pure_star {
-            &mut self.select_hidden
-        } else {
-            &mut self.post_hidden
-        };
+        let is_table_qualified = matches!(
+            sort_path.path_segments.first(),
+            Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
+        );
+        let target =
+            if self.is_pure_star || (!self.post_scope_only && self.output_columns.is_none() && is_table_qualified) {
+                &mut self.select_hidden
+            } else {
+                &mut self.post_hidden
+            };
         let path = push_hidden_expr(
             target,
             types::Expression::Variable(sort_path),

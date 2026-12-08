@@ -69,21 +69,33 @@ impl RecordStream for GroupByStream {
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if self.group_iterator.is_none() {
-            // Each group with the position of its first occurrence.
-            let mut groups: HashMap<Option<Tuple>, (usize, GroupState)> = HashMap::new();
+            // Keyed by canonical `group_key::encode_value` bytes so PartiQL §11.1.1 grouping
+            // equality (NULL/MISSING unified, Int/Float unified, nested objects/arrays) matches
+            // `BatchGroupByOperator` and `Lean` exactly. Each entry stores `(first_pos, rep_key, state)`.
+            let mut groups: HashMap<Vec<u8>, (usize, Option<Tuple>, GroupState)> = HashMap::new();
+            let mut key_bytes = Vec::new();
             let has_scope = !self.variables.is_empty();
             while let Some(record) = self.source.next()? {
                 let variables = record.to_variables();
                 let scope: Option<&Variables> = if has_scope { Some(&self.variables) } else { None };
                 let env = EvalEnv::new(variables, record.scopes(), scope);
 
+                key_bytes.clear();
                 let key = if self.keys.is_empty() {
                     None
                 } else {
-                    Some(record.get_many(&self.keys))
+                    let coerced: Tuple = record
+                        .get_many(&self.keys)
+                        .into_iter()
+                        .map(crate::execution::group_key::coerce_missing_to_null)
+                        .collect();
+                    for val in &coerced {
+                        crate::execution::group_key::encode_value(val, &mut key_bytes);
+                    }
+                    Some(coerced)
                 };
 
-                if !groups.contains_key(&key) {
+                if !groups.contains_key(&key_bytes) {
                     let key_size = key
                         .as_deref()
                         .map(crate::execution::memory::estimate_values)
@@ -97,9 +109,9 @@ impl RecordStream for GroupByStream {
 
                 let missing = Value::Missing;
                 let position = groups.len();
-                let (_, state) = groups
-                    .entry(key)
-                    .or_insert_with(|| (position, GroupState::new(&self.aggregate_defs)));
+                let (_, _, state) = groups
+                    .entry_ref(&key_bytes)
+                    .or_insert_with(|| (position, key, GroupState::new(&self.aggregate_defs)));
                 let charge_enabled = self.memory.limit().is_some();
                 for (i, def) in self.aggregate_defs.iter().enumerate() {
                     let before = if charge_enabled {
@@ -137,12 +149,12 @@ impl RecordStream for GroupByStream {
             // Empty-input global aggregate: emit one row with defaults
             if groups.is_empty() && self.keys.is_empty() {
                 let state = GroupState::new(&self.aggregate_defs);
-                groups.insert(None, (0, state));
+                groups.insert(Vec::new(), (0, None, state));
             }
 
             // Hash order varies from run to run; emit groups in order of first occurrence.
-            let mut ordered: Vec<_> = groups.into_iter().collect();
-            ordered.sort_unstable_by_key(|(_, (position, _))| *position);
+            let mut ordered: Vec<_> = groups.into_values().collect();
+            ordered.sort_unstable_by_key(|(position, _, _)| *position);
 
             let mut fields: Vec<VariableName> = Vec::with_capacity(self.keys.len() + self.aggregate_defs.len());
             if !self.keys.is_empty() {
@@ -165,7 +177,7 @@ impl RecordStream for GroupByStream {
             }
 
             let mut records: Vec<Record> = Vec::with_capacity(ordered.len());
-            for (key, (_, mut state)) in ordered {
+            for (_, key, mut state) in ordered {
                 let mut values: Vec<Value> = Vec::with_capacity(fields.len());
                 if let Some(values_in_key) = key {
                     values.extend(values_in_key);

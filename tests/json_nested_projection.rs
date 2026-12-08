@@ -172,12 +172,12 @@ fn nested_static_leaves_preserve_missing_vs_null_on_duplicate_keys_and_outer_joi
         input,
         "select req.status as s, req.status is missing as sm, req.status is null as sn, req.id is missing as im from it",
         &[
-            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":null,"sm":true,"sn":true,"im":true}),
             json!({"s":null,"sm":false,"sn":true,"im":false}),
-            json!({"s":null,"sm":true,"sn":false,"im":true}),
-            json!({"s":null,"sm":true,"sn":false,"im":true}),
-            json!({"s":null,"sm":true,"sn":false,"im":true}),
-            json!({"s":null,"sm":true,"sn":false,"im":true}),
+            json!({"s":null,"sm":true,"sn":true,"im":true}),
+            json!({"s":null,"sm":true,"sn":true,"im":true}),
+            json!({"s":null,"sm":true,"sn":true,"im":true}),
+            json!({"s":null,"sm":true,"sn":true,"im":true}),
             json!({"s":201,"sm":false,"sn":false,"im":true}),
         ],
     );
@@ -217,7 +217,8 @@ fn nested_static_leaves_preserve_missing_vs_null_on_duplicate_keys_and_outer_joi
             rows,
             vec![
                 json!({"id":1,"s":200,"sm":false,"sn":false}),
-                json!({"id":2,"s":null,"sm":true,"sn":false}),
+                // PartiQL §8: `b.req.status` is MISSING (sm=true), and IS NULL is true for MISSING too (sn=true).
+                json!({"id":2,"s":null,"sm":true,"sn":true}),
             ],
             "threads={threads}"
         );

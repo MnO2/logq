@@ -224,7 +224,7 @@ def evalCond (r : Row) : Cond → Except EvalError Truth
   | .isNull e neg =>
     match evalExpr r e with
     | .error err => .error err
-    | .ok v => .ok (some ((v == .null) != neg))
+    | .ok v => .ok (some (v.isAbsent != neg))
   | .isMissing e neg =>
     match evalExpr r e with
     | .error err => .error err
@@ -595,7 +595,7 @@ def aggregate (keys : List String) (aggs : List (String × AggCall)) (w : Option
     if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
   let groups ← rows.foldlM (init := init) fun gs r => do
     if !(← passesWhere r w) then return gs
-    let kvals := keys.map r.get
+    let kvals := keys.map fun k => coerceMissingToNull (r.get k)
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
     Group.insertRow exactSumOps kinds gs (kvals, args)
   groups.mapM fun g => do
@@ -692,7 +692,7 @@ def aggregateChunked (keys : List String) (aggs : List (String × AggCall)) (w :
   let states ← chunks.mapM fun chunk =>
     chunk.foldlM (init := init) fun gs r => do
       if !(← passesWhere r w) then return gs
-      let kvals := keys.map r.get
+      let kvals := keys.map fun k => coerceMissingToNull (r.get k)
       let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
       Group.insertRow exactSumOps kinds gs (kvals, args)
   let merged := match states with
@@ -1126,6 +1126,30 @@ theorem having_pushdown_sum_error_unsound :
       whereTruth, Cond.toForm, Form.fold, constVal, Form.eval, evalCond, evalExpr, Row.get,
       compareRel, eqv, Value.isAbsent, gkey, Truth.passes, finishAggRows, filterHaving,
       applyOffsetLimit, Bind.bind, Except.bind, Pure.pure, Except.pure, Except.map]
+  rw [h1, h2] at h
+  cases h
+
+/-- **PartiQL §8 (`IS NULL` / `IS NOT NULL`):** `IS NULL` evaluates to `true` for both `NULL` and
+`MISSING`, and `IS NOT NULL` evaluates to `false` for both. -/
+theorem evalCond_isNull_absent (r : Row) (e : Expr) (neg : Bool) {v : Value}
+    (he : evalExpr r e = .ok v) (habs : v.isAbsent = true) :
+    evalCond r (.isNull e neg) = .ok (some (!neg)) := by
+  simp [evalCond, he, habs]
+
+/-- **Counterexample: pushing `HAVING k IS MISSING` below `GROUP BY` is unsound under PartiQL
+§11.1.1.** Because `GROUP BY` coerces `MISSING` group keys to `NULL` before `HAVING`, on a row
+with missing `k`, `SELECT k, COUNT(*) AS c FROM it GROUP BY k HAVING k IS MISSING` produces `[]`,
+whereas pushing `k IS MISSING` into `WHERE` retains the row before grouping and produces
+`[[.null, .int 1]]`. -/
+theorem having_pushdown_isMissing_unsound :
+    let pred : Cond := .isMissing (.col "k") false
+    let qHaving : Query := .agg ["k"] [("c", .countStar)] none [] none none (some pred) []
+    let qWhere  : Query := .agg ["k"] [("c", .countStar)] (some pred) [] none none none []
+    let rows : List Row := [[]]
+    (runQuery rows qHaving).map Result.rows ≠ (runQuery rows qWhere).map Result.rows := by
+  intro pred qHaving qWhere rows h
+  have h1 : (runQuery rows qHaving).map Result.rows = .ok [] := rfl
+  have h2 : (runQuery rows qWhere).map Result.rows = .ok [[.null, .int 1]] := rfl
   rw [h1, h2] at h
   cases h
 

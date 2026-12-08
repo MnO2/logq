@@ -307,8 +307,9 @@ fn distinct_shards(directory: &std::path::Path, bad: bool) -> Vec<std::path::Pat
 }
 
 /// The first occurrences of (g, x) among the rows of `distinct_shards` that pass `keep`.
-/// Under unified numeric equality, `("b", 1)` matches earlier `("b", 1.0)` and `("a", 0)` /
-/// `("a", 0.0)` match earlier `("a", -0.0)`, preserving first-occurrence representatives.
+/// Under unified numeric equality and PartiQL §11.1.1, `("b", 1)` matches earlier `("b", 1.0)`,
+/// `("a", 0)` / `("a", 0.0)` match earlier `("a", -0.0)`, and `NULL` / `MISSING` unify while
+/// preserving first-occurrence representatives.
 fn distinct_shard_answer() -> Vec<(Value, Value)> {
     let object = |name: &str, value: Value| {
         let mut map = linked_hash_map::LinkedHashMap::new();
@@ -322,14 +323,11 @@ fn distinct_shard_answer() -> Vec<(Value, Value)> {
         (string("b"), float(1.0)),
         (string("a"), string("1")),
         (Value::Null, Value::Int(1)),
-        (Value::Missing, Value::Int(1)),
         (string("c"), Value::Array(vec![Value::Int(1)])),
         (string("c"), object("k", Value::Int(1))),
         (string("z"), Value::Int(9)),
         (string("a"), float(-0.0)),
         (Value::Null, Value::Null),
-        (Value::Null, Value::Missing),
-        (Value::Missing, Value::Missing),
     ]
 }
 
@@ -1088,9 +1086,9 @@ fn test_is_null() {
     // IS NULL on non-null => false
     let f = Formula::IsNull(Box::new(Expression::Constant(Value::Int(1))));
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(false)));
-    // IS NULL on Missing => false
+    // IS NULL on Missing => true (PartiQL §8: NULL and MISSING behave identically for IS NULL)
     let f = Formula::IsNull(Box::new(Expression::Constant(Value::Missing)));
-    assert_eq!(f.evaluate(&vars, &registry), Ok(Some(false)));
+    assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
 }
 
 #[test]
@@ -1103,9 +1101,9 @@ fn test_is_not_null() {
     // IS NOT NULL on non-null => true
     let f = Formula::IsNotNull(Box::new(Expression::Constant(Value::Int(1))));
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
-    // IS NOT NULL on Missing => true
+    // IS NOT NULL on Missing => false (PartiQL §8)
     let f = Formula::IsNotNull(Box::new(Expression::Constant(Value::Missing)));
-    assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
+    assert_eq!(f.evaluate(&vars, &registry), Ok(Some(false)));
 }
 
 #[test]

@@ -291,7 +291,7 @@ When `--max-memory` is at least `128 KiB`, worker parallelism scales to fit the 
 - **`HashJoin` (`INNER`/`LEFT`/`RIGHT`, with or without `LIMIT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
 - **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order, `EXCEPT`/`INTERSECT` deduplication, and `ALL` multiset counts
 
-Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and unspillable operators (grouped `percentile_disc`, `approx_count_distinct`, `approx_percentile`, `GROUP AS`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
+Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and unspillable operators (`approx_count_distinct`, `approx_percentile`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
 
 ## Other Commands
 
@@ -317,12 +317,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **351 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` / `RIGHT JOIN` shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **354 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `ColumnScope` / `RIGHT JOIN` shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
 The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table (including `ILIKE`, unary `-`, `%`, `NULLS FIRST`/`NULLS LAST`, `ORDER BY` expressions/aliases & 1-based ordinals, `FROM it [AS] t` aliases, compound aggregates with `HAVING` aliases, and `SELECT VALUE ... ORDER BY`), `HAVING`, `SELECT * [FROM it [AS] t]` (mixed clean/dirty JSONL, byte-exact against the row oracle), fixed-format file/stdin/shards parity, 2- and 3-table chained join (including bare-column `RIGHT JOIN`), CTE, subquery, and heterogeneous-column set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (351 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (354 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

@@ -1,10 +1,10 @@
 //! The key encoding of GROUP BY, DISTINCT, the hash join and the set operations.
 //!
-//! Two cells or values get the same encoding exactly when they are equal as `Value`s, as the
-//! row pipeline compares them: NULL and MISSING stay apart, an integral float and the equal
-//! integer share a key, -0.0 equals 0.0, every NaN is one value, and a string's key is its
-//! (lossy) UTF-8 text. A key of exact kinds (`value_is_exact`) can be decoded and compared
-//! without materializing it (`decode_value`, `compare_encoded_value`).
+//! Two cells or values get the same encoding under PartiQL §11.1.1 grouping/set equality
+//! (`Logq.gkey` in `lean/Logq/Value.lean`): NULL and MISSING share canonical tag `4`, an
+//! integral float and the equal integer share a key, -0.0 equals 0.0, every NaN is one value,
+//! and a string's key is its (lossy) UTF-8 text. A key of exact kinds (`value_is_exact`) can
+//! be decoded and compared without materializing it (`decode_value`, `compare_encoded_value`).
 
 use crate::common::types::Value;
 use crate::execution::batch::{BatchToRowAdapter, TypedColumn};
@@ -44,16 +44,35 @@ pub(crate) fn encode_valid_utf8(bytes: &[u8], out: &mut Vec<u8>) {
     encode_bytes(bytes, out);
 }
 
-/// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings exactly when the
-/// extracted `Value`s are equal. Inlined into both per-row loops, as it was into GROUP BY's alone.
+/// Coerce `Value::Missing` to `Value::Null` (PartiQL §11.1.1 for `GROUP BY` keys).
+#[inline]
+pub(crate) fn coerce_missing_to_null(value: Value) -> Value {
+    match value {
+        Value::Missing => Value::Null,
+        other => other,
+    }
+}
+
+/// Encode a named `Record` (column names and canonical values in order) into `out` for
+/// row-pipeline `DISTINCT`, `INTERSECT`, and `EXCEPT`, matching `BatchDistinctOperator`,
+/// `BatchSetFilterOperator`, and Lean's `SetOp.namedRowKey`.
+pub(crate) fn encode_named_record_key(record: &crate::execution::stream::Record, out: &mut Vec<u8>) {
+    out.clear();
+    let vars = record.to_variables();
+    out.extend_from_slice(&(vars.len() as u64).to_le_bytes());
+    for (name, value) in vars.iter() {
+        encode_bytes(name.as_bytes(), out);
+        encode_value(value, out);
+    }
+}
+
+/// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings under
+/// PartiQL §11.1.1 (`Logq.gkey`: NULL and MISSING unify to tag `4`). Inlined into both
+/// per-row loops, as it was into GROUP BY's alone.
 #[inline]
 pub(crate) fn encode_column(column: &TypedColumn, row: usize, out: &mut Vec<u8>) {
     let (null, missing) = column.masks();
-    if !missing.is_set(row) {
-        out.push(8);
-        return;
-    }
-    if !null.is_set(row) {
+    if !missing.is_set(row) || !null.is_set(row) {
         out.push(4);
         return;
     }
@@ -99,7 +118,7 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
             out.push(*value as u8);
         }
         Value::String(value) => encode_valid_utf8(value.as_bytes(), out),
-        Value::Null => out.push(4),
+        Value::Null | Value::Missing => out.push(4),
         Value::DateTime(value) => {
             out.push(5);
             out.extend_from_slice(&value.timestamp().to_le_bytes());
@@ -116,7 +135,6 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
             encode_bytes(value.hostname.as_bytes(), out);
             out.extend_from_slice(&value.port.to_le_bytes());
         }
-        Value::Missing => out.push(8),
         // LinkedHashMap equality includes insertion order, as does this key.
         Value::Object(values) => {
             out.push(9);
@@ -136,23 +154,31 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn cell_is_exact(column: &TypedColumn, row: usize) -> bool {
+/// Whether `decode_value` reproduces this cell's desired output `Value` without storing
+/// `exact_keys`. When `coerce_missing_to_null` is `true` (`GROUP BY`), tag `4` decodes to
+/// `Value::Null` for both `Null` and `Missing`. When `false` (parallel `DISTINCT`), `Missing`
+/// is not exact so first-occurrence `Value::Missing` is preserved via `exact_keys`.
+pub(crate) fn cell_is_exact(column: &TypedColumn, row: usize, coerce_missing_to_null: bool) -> bool {
     let (null, missing) = column.masks();
-    if !missing.is_set(row) || !null.is_set(row) {
+    if !missing.is_set(row) {
+        return coerce_missing_to_null;
+    }
+    if !null.is_set(row) {
         return true;
     }
     match column {
         TypedColumn::Float64 { data, .. } => float_is_exact(data[row]),
-        TypedColumn::Mixed { data, .. } => value_is_exact(&data[row]),
+        TypedColumn::Mixed { data, .. } => value_is_exact(&data[row], coerce_missing_to_null),
         // A string column's key holds the same lossy UTF-8 conversion that its values show,
         // and a date-time column holds UTC instants.
         _ => true,
     }
 }
 
-pub(crate) fn value_is_exact(value: &Value) -> bool {
+pub(crate) fn value_is_exact(value: &Value, coerce_missing_to_null: bool) -> bool {
     match value {
-        Value::Int(_) | Value::Boolean(_) | Value::String(_) | Value::Null | Value::Missing => true,
+        Value::Int(_) | Value::Boolean(_) | Value::String(_) | Value::Null => true,
+        Value::Missing => coerce_missing_to_null,
         Value::Float(value) => float_is_exact(value.0),
         Value::DateTime(value) => {
             value.offset().local_minus_utc() == 0
@@ -193,7 +219,6 @@ pub(crate) fn decode_value(bytes: &mut &[u8]) -> Option<Value> {
             let nanos = u32::from_le_bytes(take(bytes)?);
             Value::DateTime(chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset())
         }
-        8 => Value::Missing,
         _ => return None,
     })
 }
@@ -218,7 +243,7 @@ pub(crate) fn skip_encoded_value(bytes: &mut &[u8]) -> Option<()> {
             *bytes = rest;
             Some(())
         }
-        4 | 8 => Some(()),
+        4 => Some(()),
         5 => {
             take::<12>(bytes)?;
             Some(())
@@ -297,7 +322,6 @@ pub(crate) fn compare_encoded_value(
             let dt = chrono::DateTime::from_timestamp(seconds, nanos)?.fixed_offset();
             compare_values_ordered(&Value::DateTime(dt), other, ordering)
         }
-        8 => compare_values_ordered(&Value::Missing, other, ordering),
         _ => return None,
     })
 }

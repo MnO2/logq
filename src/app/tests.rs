@@ -1484,9 +1484,15 @@ fn test_integration_null_missing_propagation() {
     let data_source = common::types::DataSource::File(file_path, file_format, table_name);
     let data_sources: common::types::DataSourceRegistry = vec![("it".to_string(), data_source)].into_iter().collect();
 
-    // IS NULL
+    // IS NULL matches both NULL and MISSING (PartiQL §8)
     let rows = run_to_vec(r#"select a from it where b is null"#, data_sources.clone(), 1).unwrap();
-    assert_eq!(rows, vec![vec![("a".to_string(), Value::Int(1))]]);
+    assert_eq!(
+        rows,
+        vec![
+            vec![("a".to_string(), Value::Int(1))],
+            vec![("a".to_string(), Value::Int(3))],
+        ]
+    );
 
     // IS NOT MISSING
     let rows = run_to_vec(r#"select a, b from it where b is not missing"#, data_sources.clone(), 1).unwrap();
@@ -2976,4 +2982,334 @@ fn star_zero_dom_clean_and_dirty_lines_match_row_oracle_byte_for_byte() {
             );
         }
     }
+}
+
+#[test]
+fn test_p0_deeply_nested_coalesce_nullif_between_executes_linearly() {
+    // 25 levels of nested COALESCE would expand to 3^25 AST nodes under duplicating desugaring.
+    let mut expr = "a".to_string();
+    for _ in 0..25 {
+        expr = format!("COALESCE({expr}, 7)");
+    }
+    let query = format!("SELECT {expr} AS v FROM it");
+    let rows = run_format_query_to_vec("jsonl", &[r#"{"a": null}"#, r#"{"a": 42}"#], &query).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("v".to_string(), Value::Int(7))],
+            vec![("v".to_string(), Value::Int(42))],
+        ]
+    );
+
+    // 25 levels of nested NULLIF.
+    let mut nexpr = "a".to_string();
+    for _ in 0..25 {
+        nexpr = format!("NULLIF({nexpr}, 99)");
+    }
+    let nquery = format!("SELECT {nexpr} AS v FROM it");
+    let rows = run_format_query_to_vec("jsonl", &[r#"{"a": 99}"#, r#"{"a": 5}"#], &nquery).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("v".to_string(), Value::Null)],
+            vec![("v".to_string(), Value::Int(5))],
+        ]
+    );
+}
+
+#[test]
+fn test_p0_grace_hash_join_boolean_column_spill() {
+    let dir = tempdir().unwrap();
+    let left_path = dir.path().join("bool_l.jsonl");
+    let right_path = dir.path().join("bool_r.jsonl");
+    // 40_000 rows on each side forces Grace hash spill of dense 1-col Boolean batches
+    // under 2 MiB budget, while keeping total join matches small (80_000) for fast execution.
+    let mut left_content = String::new();
+    let mut right_content = String::new();
+    for _ in 0..40_000 {
+        left_content.push_str("{\"b\":true}\n");
+        right_content.push_str("{\"b\":false}\n");
+    }
+    left_content.push_str("{\"b\":false}\n");
+    right_content.push_str("{\"b\":true}\n");
+    std::fs::write(&left_path, &left_content).unwrap();
+    std::fs::write(&right_path, &right_content).unwrap();
+
+    let mut data_sources = common::types::DataSourceRegistry::new();
+    data_sources.insert(
+        "l".to_string(),
+        common::types::DataSource::File(left_path, "jsonl".to_string(), "l".to_string()),
+    );
+    data_sources.insert(
+        "r".to_string(),
+        common::types::DataSource::File(right_path, "jsonl".to_string(), "r".to_string()),
+    );
+
+    let query = "SELECT count(*) AS c FROM l JOIN r ON l.b = r.b";
+    let registry = Arc::new(functions::register_all().unwrap());
+    let parsed = parse_query_input(query).unwrap();
+    let logical = plan_query(query, parsed, data_sources, registry.clone()).unwrap();
+    let (physical, vars) = logical.physical();
+    let stream = physical
+        .get_output_with_memory_limit(vars, registry, 1, Some(2 * 1024 * 1024))
+        .unwrap();
+    let mut out = Vec::new();
+    write_json_stream_threaded(&mut out, stream, true, query, 1).unwrap();
+    let json = String::from_utf8(out).unwrap();
+    // 40_000 * 1 (true) + 1 * 40_000 (false) = 80_000
+    assert_eq!(json.trim(), r#"[{"c":80000}]"#);
+}
+
+#[test]
+fn test_p0_unnest_empty_array_does_not_truncate_remaining_rows() {
+    let rows = run_format_query_to_vec(
+        "jsonl",
+        &[
+            r#"{"id": 1, "arr": []}"#,
+            r#"{"id": 2, "arr": [10, 20]}"#,
+            r#"{"id": 3, "arr": []}"#,
+            r#"{"id": 4, "arr": [30]}"#,
+        ],
+        "SELECT x FROM it.arr AS x",
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![("x".to_string(), Value::Int(10))],
+            vec![("x".to_string(), Value::Int(20))],
+            vec![("x".to_string(), Value::Int(30))],
+        ]
+    );
+
+    // Leading empty array followed by a non-array binding in the same ProjectionStream must
+    // yield 0 rows for that record and continue to subsequent records, and close() must close child.
+    use execution::stream::{ProjectionStream, Record, RecordStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct MockStream {
+        rows: std::vec::IntoIter<Record>,
+        closed: Arc<AtomicBool>,
+    }
+    impl RecordStream for MockStream {
+        fn next(&mut self) -> execution::types::StreamResult<Option<Record>> {
+            Ok(self.rows.next())
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+    let closed = Arc::new(AtomicBool::new(false));
+    let r1 = Record::new(
+        &["arr".to_string(), "other".to_string()],
+        vec![Value::Array(vec![]), Value::Int(99)],
+    );
+    let r2 = Record::new(
+        &["arr".to_string(), "other".to_string()],
+        vec![Value::Array(vec![Value::Int(1), Value::Int(2)]), Value::Int(42)],
+    );
+    let bindings = vec![
+        common::types::Binding {
+            path_expr: syntax::ast::PathExpr::new(vec![syntax::ast::PathSegment::AttrName("arr".into())]),
+            name: "x".into(),
+            idx_name: None,
+            preserve_source: false,
+        },
+        common::types::Binding {
+            path_expr: syntax::ast::PathExpr::new(vec![syntax::ast::PathSegment::AttrName("other".into())]),
+            name: "y".into(),
+            idx_name: None,
+            preserve_source: false,
+        },
+    ];
+    let mut proj = ProjectionStream::new(
+        Box::new(MockStream {
+            rows: vec![r1, r2].into_iter(),
+            closed: closed.clone(),
+        }),
+        bindings,
+    );
+    let mut out = Vec::new();
+    while let Some(rec) = proj.next().unwrap() {
+        out.push((
+            rec.to_variables().get("x").cloned().unwrap(),
+            rec.to_variables().get("y").cloned().unwrap(),
+        ));
+    }
+    assert_eq!(
+        out,
+        vec![(Value::Int(1), Value::Int(42)), (Value::Int(2), Value::Int(42))]
+    );
+    proj.close();
+    assert!(closed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn test_p0_cte_internal_alias_does_not_leak_to_outer_query() {
+    let rows = run_format_query_to_vec(
+        "jsonl",
+        &[r#"{"a": 1, "x": {"a": 999}}"#],
+        "WITH c AS (SELECT * FROM it AS x) SELECT x.a FROM c",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec![("a".to_string(), Value::Int(999))]]);
+
+    let rows_with_where = run_format_query_to_vec(
+        "jsonl",
+        &[r#"{"a": 1, "x": {"a": 999}}"#],
+        "WITH c AS (SELECT * FROM it AS x) SELECT x.a FROM c WHERE x.a = 999",
+    )
+    .unwrap();
+    assert_eq!(rows_with_where, vec![vec![("a".to_string(), Value::Int(999))]]);
+}
+
+#[test]
+fn test_p0_csv_header_select_star_over_fixed_format_cte() {
+    let elb_line = r#"2019-06-07T18:45:33.559871Z my-elb 192.168.1.1:12345 10.0.0.1:80 0.001 0.002 0.003 200 200 100 250 "GET http://example.com:80/ HTTP/1.1" "curl/7.64" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2"#;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("elb.log");
+    std::fs::write(&path, format!("{elb_line}\n{elb_line}\n")).unwrap();
+
+    // Test both non-empty (row path via CROSS JOIN / single row) and LIMIT 0 with --header.
+    for (query, expected) in [
+        (
+            "WITH sub AS (SELECT elb_status_code AS code FROM it) SELECT * FROM sub LIMIT 1",
+            "code\n200\n",
+        ),
+        (
+            "WITH sub AS (SELECT elb_status_code AS code FROM it) SELECT * FROM sub LIMIT 0",
+            "code\n",
+        ),
+        (
+            "WITH sub AS (SELECT sent_bytes AS code FROM it) SELECT * FROM sub ORDER BY code + 1 LIMIT 1",
+            "code\n250\n",
+        ),
+    ] {
+        let sources: common::types::DataSourceRegistry = [(
+            "it".to_string(),
+            common::types::DataSource::File(path.clone(), "elb".to_string(), "it".to_string()),
+        )]
+        .into_iter()
+        .collect();
+
+        // Check `static_plan_columns`, full output stream, AND row-stream CSV writer (matching stdin + LIMIT).
+        let registry = Arc::new(functions::register_all().unwrap());
+        let parsed = parse_query_input(query).unwrap();
+        let logical = plan_query(query, parsed, sources, registry.clone()).unwrap();
+        let (physical, vars) = logical.physical();
+        let cols = static_plan_columns(&physical);
+        assert_eq!(
+            cols,
+            Some(vec!["code".to_string()]),
+            "static_plan_columns query: {query}"
+        );
+
+        let output_stream = physical
+            .get_output_with_memory_limit(vars.clone(), registry.clone(), 1, None)
+            .unwrap();
+        let mut out = Vec::new();
+        write_csv_stream(&mut out, output_stream, query, 1, true, cols.as_deref(), None).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected, "full path query: {query}");
+
+        let row_stream = physical.get_with_memory_limit(vars, registry, 1, None).unwrap();
+        let mut row_out = Vec::new();
+        write_csv_stream(
+            &mut row_out,
+            execution::types::ExecutionStream::Rows(row_stream),
+            query,
+            1,
+            true,
+            cols.as_deref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(row_out).unwrap(), expected, "row path query: {query}");
+    }
+}
+
+#[test]
+fn test_row_grace_hash_join_emits_earlier_matches_of_failing_left_row() {
+    // Regression for `stream/join.rs` draining cutoff (`seq > *err_seq`, matching batch Grace join):
+    // when left row `seq = 0` matches right row 0 (residual passes) and fails residual on right
+    // row 1 (`Type Mismatch`), the earlier valid match `(seq = 0, match_idx = 0)` must be emitted
+    // before the residual error is surfaced.
+    let dir = tempdir().unwrap();
+    let left_path = dir.path().join("a.jsonl");
+    let right_path = dir.path().join("b.jsonl");
+    std::fs::write(&left_path, "{\"k\":1,\"x\":10}\n").unwrap();
+    let mut right_content = String::new();
+    right_content.push_str("{\"k\":1,\"y\":5,\"pad\":\"ok\"}\n");
+    right_content.push_str("{\"k\":1,\"y\":\"bad\",\"pad\":\"err\"}\n");
+    let pad = "p".repeat(512);
+    for i in 0..700 {
+        right_content.push_str(&format!("{{\"k\":{},\"y\":1,\"pad\":\"{pad}\"}}\n", i + 10));
+    }
+    std::fs::write(&right_path, &right_content).unwrap();
+
+    let mut sources = common::types::DataSourceRegistry::new();
+    sources.insert(
+        "a".to_string(),
+        common::types::DataSource::File(left_path, "jsonl".to_string(), "a".to_string()),
+    );
+    sources.insert(
+        "b".to_string(),
+        common::types::DataSource::File(right_path, "jsonl".to_string(), "b".to_string()),
+    );
+
+    // `SELECT *` over a join forces the row `HashJoinStream` pipeline; 256 KiB budget forces Grace spill.
+    let query = "SELECT * FROM a JOIN b ON a.k = b.k AND a.x > b.y";
+    let registry = Arc::new(functions::register_all().unwrap());
+    let parsed = parse_query_input(query).unwrap();
+    let logical = plan_query(query, parsed, sources.clone(), registry.clone()).unwrap();
+    let (physical, vars) = logical.physical();
+    assert!(matches!(
+        physical.execution_pipeline_with_variables_and_memory(&vars, Some(256 * 1024)),
+        execution::types::ExecutionPipeline::Row(_)
+    ));
+    let mut stream = physical
+        .get_with_memory_limit(vars, registry.clone(), 1, Some(256 * 1024))
+        .unwrap();
+    let first = stream
+        .next()
+        .expect("earlier match of failing left row must not be dropped")
+        .expect("expected first matching row");
+    assert_eq!(first.to_variables().get("x"), Some(&Value::Int(10)));
+    assert_eq!(first.to_variables().get("y"), Some(&Value::Int(5)));
+    let second = stream.next();
+    assert!(
+        second.is_err(),
+        "expected residual Type Mismatch after emitting earlier match, got {second:?}"
+    );
+
+    // With `LIMIT 1`, the query succeeds without surfacing the later match's error.
+    let limit_query = "SELECT * FROM a JOIN b ON a.k = b.k AND a.x > b.y LIMIT 1";
+    let parsed = parse_query_input(limit_query).unwrap();
+    let logical = plan_query(limit_query, parsed, sources, registry.clone()).unwrap();
+    let (physical, vars) = logical.physical();
+    let stream = physical
+        .get_output_with_memory_limit(vars, registry, 1, Some(256 * 1024))
+        .unwrap();
+    let mut out = Vec::new();
+    write_json_stream_threaded(&mut out, stream, true, limit_query, 1).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim(),
+        r#"[{"x":10,"k":1,"y":5,"pad":"ok"}]"#
+    );
+}
+
+#[test]
+fn test_func_call_allows_whitespace_before_parens() {
+    let rows = run_format_query_to_vec(
+        "jsonl",
+        &[r#"{"a": 1.26}"#, r#"{"a": 1.26}"#, r#"{"a": 2.74}"#],
+        "SELECT count (*) AS n, count (distinct a) AS d, round (avg (a), 2) AS m FROM it",
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            ("n".to_string(), Value::Int(3)),
+            ("d".to_string(), Value::Int(2)),
+            ("m".to_string(), Value::Float(ordered_float::OrderedFloat(1.75))),
+        ]]
+    );
 }

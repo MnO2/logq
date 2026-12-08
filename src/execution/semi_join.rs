@@ -273,7 +273,7 @@ fn static_output_arity(node: &Node) -> Option<usize> {
         Node::Map(named_list, _) => {
             if named_list
                 .iter()
-                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)))
+                .any(|n| matches!(n, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
             {
                 None
             } else {

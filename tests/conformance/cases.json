@@ -15,6 +15,7 @@
     {"name":"distinct","source":"eval/query/select/select-distinct.ion","query":"select distinct category from it order by category asc","expected":[{"category":"alpha"},{"category":"beta"}]},
     {"name":"order_desc","source":"eval/query/order-by.ion","query":"select uid from it order by uid desc","expected":[{"uid":4},{"uid":3},{"uid":2},{"uid":1}]},
     {"name":"limit","source":"eval/query/limitoffset.ion","query":"select uid from it order by uid asc limit 2","expected":[{"uid":1},{"uid":2}]},
+    {"name":"limit_offset","source":"eval/query/limitoffset.ion","query":"select uid from it order by uid asc limit 2 offset 1","expected":[{"uid":2},{"uid":3}]},
 
     {"name":"equal","source":"eval/primitives/operators/comparison.ion","query":"select uid from it where uid = 2","expected":[{"uid":2}]},
     {"name":"not_equal","source":"eval/primitives/operators/comparison.ion","query":"select uid from it where uid != 2 order by uid asc","expected":[{"uid":1},{"uid":3},{"uid":4}]},
@@ -28,8 +29,8 @@
     {"name":"not_in","source":"eval/primitives/operators/in-operator.ion","query":"select uid from it where uid not in (1, 3)","expected":[{"uid":2},{"uid":4}]},
     {"name":"like","source":"eval/primitives/operators/like.ion","query":"select uid from it where person like \"A%\" order by uid asc","expected":[{"uid":1}]},
     {"name":"not_like","source":"eval/primitives/operators/like.ion","query":"select uid from it where person not like \"%o%\" order by uid asc","expected":[{"uid":1},{"uid":4}]},
-    {"name":"is_null","source":"eval/primitives/operators/is-operators.ion","query":"select uid from it where optional is null","expected":[{"uid":1}]},
-    {"name":"is_not_null","source":"eval/primitives/operators/is-operators.ion","query":"select uid from it where optional is not null","expected":[{"uid":2},{"uid":3},{"uid":4}]},
+    {"name":"is_null","source":"eval/primitives/operators/is-operators.ion","query":"select uid from it where optional is null","expected":[{"uid":1},{"uid":3}]},
+    {"name":"is_not_null","source":"eval/primitives/operators/is-operators.ion","query":"select uid from it where optional is not null","expected":[{"uid":2},{"uid":4}]},
     {"name":"is_missing","source":"eval/primitives/operators/is-operators.ion","query":"select uid from it where optional is missing","expected":[{"uid":3}]},
     {"name":"is_not_missing","source":"eval/primitives/operators/is-operators.ion","query":"select uid from it where optional is not missing","expected":[{"uid":1},{"uid":2},{"uid":4}]},
     {"name":"logical_and","source":"eval/primitives/logical.ion","query":"select uid from it where active and uid < 3 order by uid asc","expected":[{"uid":1}]},
@@ -67,6 +68,9 @@
     {"name":"distinct_boolean","source":"eval/query/select/select-distinct.ion","query":"select distinct active from it order by active asc","expected":[{"active":false},{"active":true}]},
     {"name":"boolean_equal","source":"eval/primitives/bool.ion","query":"select uid from it where active = true order by uid asc","expected":[{"uid":1},{"uid":3}]},
     {"name":"string_equal","source":"eval/primitives/string.ion","query":"select uid from it where category = \"alpha\" order by uid asc","expected":[{"uid":1},{"uid":3}]},
-    {"name":"literal_projection","source":"eval/primitives/basic.ion","query":"select 1 as result from it limit 1","expected":[{"result":1}]}
+    {"name":"literal_projection","source":"eval/primitives/basic.ion","query":"select 1 as result from it limit 1","expected":[{"result":1}]},
+    {"name":"group_by_null_missing","source":"eval/query/group-by/group-by.ion","query":"select optional, count(*) as n from it group by optional order by optional asc","expected":[{"optional":"x","n":1},{"optional":"y","n":1},{"optional":null,"n":2}]},
+    {"name":"distinct_null_missing","source":"eval/query/select/select-distinct.ion","query":"select distinct optional from it order by optional asc","expected":[{"optional":"x"},{"optional":"y"},{"optional":null}]},
+    {"name":"qualified_star","source":"eval/query/select/projection.ion","query":"select x.* from it as x where x.uid = 2","expected":[{"uid":2,"person":"Bob","category":"beta","score":20.0,"active":false,"optional":"x"}]}
   ]
 }

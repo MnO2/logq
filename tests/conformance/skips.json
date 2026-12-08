@@ -10,7 +10,6 @@
     {"upstream_path":"eval/query/undefined-variable-behavior.ion","reason":"The upstream coercion/error evaluation-mode matrix has no logq equivalent."},
     {"upstream_path":"fail/static-analysis/**","reason":"logq does not implement the upstream schema-based static-analysis layer."},
     {"upstream_path":"eval/primitives/date-time.ion","reason":"PartiQL DATE/TIME literal constructors differ from logq's parsed log timestamps."},
-    {"upstream_path":"eval/query/limitoffset.ion#offset","reason":"LIMIT is covered, but OFFSET is not currently implemented."},
     {"upstream_path":"eval/query/select/projection.ion#nested-from-values","reason":"Nested collection iteration in FROM requires the upstream in-memory environment model."},
     {"upstream_path":"eval-equiv/**","reason":"Equivalence fixtures use Ion bags and global environments; equivalent log-backed cases should be added separately."}
   ]

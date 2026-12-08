@@ -278,8 +278,25 @@ fn test_distinct_all_duplicates_skips_batch() {
     assert!(op.next_batch().unwrap().is_none());
 }
 
-/// The reference DISTINCT: first occurrences under `Value` equality (`Eq`/`Hash`) of the
-/// rows that `BatchToRowAdapter` extracts, which the row pipeline compares.
+/// Recursively normalize `Value::Missing` to `Value::Null` for canonical PartiQL §11.1.1
+/// DISTINCT/set-operation equality while preserving the original first-occurrence row values.
+fn normalize_absent(value: &Value) -> Value {
+    match value {
+        Value::Missing => Value::Null,
+        Value::Array(items) => Value::Array(items.iter().map(normalize_absent).collect()),
+        Value::Object(map) => {
+            let mut out = linked_hash_map::LinkedHashMap::with_capacity(map.len());
+            for (k, v) in map.iter() {
+                out.insert(k.clone(), normalize_absent(v));
+            }
+            Value::Object(Box::new(out))
+        }
+        other => other.clone(),
+    }
+}
+
+/// The reference DISTINCT: first occurrences under PartiQL §11.1.1 grouping/set equality
+/// (`NULL` and `MISSING` unify while preserving the first occurrence's value verbatim).
 fn reference_distinct(batches: &[ColumnBatch]) -> Vec<Vec<Value>> {
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
@@ -290,7 +307,8 @@ fn reference_distinct(batches: &[ColumnBatch]) -> Vec<Vec<Value>> {
                 .iter()
                 .map(|column| BatchToRowAdapter::extract_value(column, row))
                 .collect();
-            if seen.insert(values.clone()) {
+            let key: Vec<Value> = values.iter().map(normalize_absent).collect();
+            if seen.insert(key) {
                 rows.push(values);
             }
         }
@@ -527,11 +545,12 @@ fn typed_batches() -> Vec<ColumnBatch> {
 fn distinct_keys_agree_with_value_equality_across_column_representations() {
     let expected = reference_distinct(&typed_batches());
     assert_eq!(distinct_rows(typed_batches()), expected);
-    // Under unified numeric equality, Float(1.0) merges with Int(1) when paired with "a",
-    // -0.0 equals 0.0, all NaNs collapse to one value, and the epoch at +02:00 equals UTC.
-    // Kept apart: NULL and MISSING, a string and the value it spells, and instants
-    // that differ by one nanosecond. Invalid UTF-8 equals its lossy decoding.
-    assert_eq!(expected.len(), 26);
+    // Under PartiQL §11.1.1 & unified numeric equality, NULL and MISSING unify (keeping first
+    // occurrence), Float(1.0) merges with Int(1) when paired with "a", -0.0 equals 0.0, all
+    // NaNs collapse to one value, and the epoch at +02:00 equals UTC.
+    // Kept apart: a string and the value it spells, and instants that differ by one nanosecond.
+    // Invalid UTF-8 equals its lossy decoding.
+    assert_eq!(expected.len(), 24);
 }
 
 fn value_pool() -> Vec<Value> {

@@ -36,6 +36,7 @@ against `input.jsonl` and checks its complete expected answer. Regenerate with
 | distinct | `select distinct category from it order by category asc` |
 | order_desc | `select uid from it order by uid desc` |
 | limit | `select uid from it order by uid asc limit 2` |
+| limit_offset | `select uid from it order by uid asc limit 2 offset 1` |
 | equal | `select uid from it where uid = 2` |
 | not_equal | `select uid from it where uid != 2 order by uid asc` |
 | greater | `select uid from it where uid > 2 order by uid asc` |
@@ -85,3 +86,6 @@ against `input.jsonl` and checks its complete expected answer. Regenerate with
 | boolean_equal | `select uid from it where active = true order by uid asc` |
 | string_equal | `select uid from it where category = "alpha" order by uid asc` |
 | literal_projection | `select 1 as result from it limit 1` |
+| group_by_null_missing | `select optional, count(*) as n from it group by optional order by optional asc` |
+| distinct_null_missing | `select distinct optional from it order by optional asc` |
+| qualified_star | `select x.* from it as x where x.uid = 2` |

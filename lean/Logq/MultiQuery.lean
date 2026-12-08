@@ -163,7 +163,7 @@ def aggJoinList (probeKey : Row → List Value) (merge : Row → Row → Row) (n
     if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
   let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
     if !(← passesWhere r w) then return (gs, false)
-    let kvals := keys.map r.get
+    let kvals := keys.map fun k => coerceMissingToNull (r.get k)
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
     let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
     return (gs', false)
@@ -290,7 +290,7 @@ def aggFoldChunks (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (
     if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
   let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
     if !(← passesWhere r w) then return (gs, false)
-    let kvals := keys.map r.get
+    let kvals := keys.map fun k => coerceMissingToNull (r.get k)
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
     let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
     return (gs', false)
@@ -489,7 +489,7 @@ def aggJoinChunked (probeKey : Row → List Value) (merge : Row → Row → Row)
     if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
   let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
     if !(← passesWhere r w) then return (gs, false)
-    let kvals := keys.map r.get
+    let kvals := keys.map fun k => coerceMissingToNull (r.get k)
     let args ← aggs.mapM fun (_, a) => evalExpr r a.arg
     let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
     return (gs', false)

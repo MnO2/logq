@@ -412,8 +412,9 @@ fn within_group_clause(i: &str) -> IResult<&str, ast::WithinGroupClause, nom::er
 }
 
 fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    let (rest, (func_name, (distinct_opt, select_expr_list_opt, _), within_group_opt)) = tuple((
+    let (rest, (func_name, _, (distinct_opt, select_expr_list_opt, _), within_group_opt)) = tuple((
         identifier,
+        ws0,
         delimited(
             tag("("),
             tuple((

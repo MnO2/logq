@@ -5,9 +5,9 @@
 //! * `intersect_batch_chunks` / `except_batch_chunks`: streaming `left` in arbitrary batches
 //!   against the materialized `right` multiplicity bag equals row-by-row execution.
 //!
-//! Row equality matches `Record::to_tuples()` (`group_key::encode_column` per column plus
-//! column-name identity via a per-batch schema id): NULL and MISSING stay distinct,
-//! `Int(1) == Float(1.0)`, `-0.0 == 0.0`, and every NaN equals every NaN.
+//! Row equality matches `group_key::encode_column` per column plus column-name identity via a
+//! per-batch schema id (`SetOp.namedRowKey` in `lean/Logq/SetOp.lean`): NULL and MISSING unify
+//! under PartiQL §11.1.1, `Int(1) == Float(1.0)`, `-0.0 == 0.0`, and every NaN equals every NaN.
 
 use crate::common::types::Value;
 use crate::execution::batch::{BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch};

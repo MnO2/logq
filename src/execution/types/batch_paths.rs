@@ -70,7 +70,7 @@ impl Node {
             .enumerate()
             .map(|(index, projection)| match projection {
                 Named::Expression(_, alias) => Some(alias.clone().unwrap_or_else(|| format!("_{index}"))),
-                Named::Star | Named::StarExcept(_) => None,
+                Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
             })
             .collect();
         // Equal-looking occurrences can call volatile functions. Each aggregate

@@ -918,7 +918,7 @@ impl RecordStream for HashJoinStream {
             if let Some(RowGraceJoinState::Draining { merge, deferred_error }) = self.spilled.as_mut() {
                 match merge.next()? {
                     Some((seq, _match_idx, record)) => {
-                        if deferred_error.as_ref().is_some_and(|(err_seq, _)| *err_seq <= seq) {
+                        if deferred_error.as_ref().is_some_and(|(err_seq, _)| seq > *err_seq) {
                             let (_, err) = deferred_error.take().unwrap();
                             return Err(err);
                         }

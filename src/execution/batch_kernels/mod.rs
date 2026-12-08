@@ -229,7 +229,8 @@ impl BoundExpression {
                 branches.iter().all(|branch| branch.value.has_kernel_shape())
                     && otherwise.as_ref().is_none_or(|value| value.has_kernel_shape())
             }
-            Self::Coalesce(_) | Self::NullIf(_, _) => false,
+            Self::Coalesce(exprs) => exprs.iter().all(Self::has_kernel_shape),
+            Self::NullIf(_, _) => false,
         }
     }
 
@@ -418,6 +419,46 @@ impl BoundExpression {
                         None => Operand::Scalar(Value::Null),
                     };
                     pieces.push((rest, value));
+                }
+                merge_branches(pieces, len)
+            }
+            Self::Coalesce(exprs) => {
+                if exprs.is_empty() {
+                    return Some(Operand::Scalar(Value::Null));
+                }
+                let mut remaining = rows_before(active, frontier.limit());
+                let mut pieces = Vec::new();
+                let last_idx = exprs.len() - 1;
+                for (idx, expr) in exprs.iter_mut().enumerate() {
+                    if !remaining.any() {
+                        break;
+                    }
+                    let operand = expr.evaluate_column(input, &remaining, frontier)?;
+                    let alive = rows_before(&remaining, frontier.limit());
+                    if !alive.any() {
+                        break;
+                    }
+                    if idx == last_idx {
+                        pieces.push((alive, operand));
+                        break;
+                    }
+                    let present = match &operand {
+                        Operand::Scalar(Value::Null | Value::Missing) => Bitmap::all_unset(len),
+                        Operand::Scalar(_) => alive.clone(),
+                        Operand::Column(column) => {
+                            if matches!(column.as_ref(), TypedColumn::Mixed { .. }) {
+                                return None;
+                            }
+                            let (null, missing) = validity(column);
+                            let mut p = null.and(missing);
+                            p.and_inplace(&alive);
+                            p
+                        }
+                    };
+                    remaining = alive.and(&present.not(len));
+                    if present.any() {
+                        pieces.push((present, operand));
+                    }
                 }
                 merge_branches(pieces, len)
             }

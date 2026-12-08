@@ -67,7 +67,7 @@ fn split_outer_key(key: &[u8], outer_keys: usize) -> Option<(&[u8], bool)> {
     for _ in 0..outer_keys {
         skip_any_encoded_value(&mut rest)?;
     }
-    let present = !matches!(rest.first()?, 4 | 8);
+    let present = *rest.first()? != 4;
     Some((&key[..key.len() - rest.len()], present))
 }
 

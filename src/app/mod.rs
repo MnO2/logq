@@ -855,37 +855,54 @@ fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// Writes the result as CSV: rows through one `csv` writer, batches formatted natively
-/// (`batch_output`) with the same cell text and quoting.
+/// Statically known output column names of a physical plan node, when independent of row
+/// contents (e.g. explicit `Map`/`GroupBy` projections or `SELECT *` over a fixed schema).
 fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
     use execution::types::{Named, Node};
     match node {
+        Node::DataSource(ds, bindings) => {
+            // Non-preserving bindings (UNNEST) or `AT idx` alter the emitted column set.
+            if bindings.iter().any(|b| !b.preserve_source || b.idx_name.is_some()) {
+                return None;
+            }
+            let format = match ds {
+                common::types::DataSource::File(_, format, _) | common::types::DataSource::Stdin(format, _) => {
+                    format.as_str()
+                }
+                common::types::DataSource::Files(paths, format, _) if !paths.is_empty() => format.as_str(),
+                _ => return None,
+            };
+            if execution::datasource::is_dynamic_format(format) {
+                return None;
+            }
+            let schema = execution::log_schema::LogSchema::from_format(format);
+            Some(
+                (0..schema.field_count())
+                    .map(|idx| schema.field_name(idx).to_string())
+                    .collect(),
+            )
+        }
         Node::Map(named_list, source) => {
+            if named_list.iter().any(|n| matches!(n, Named::QualifiedStar(_))) {
+                return None;
+            }
             let has_star = named_list
                 .iter()
                 .any(|n| matches!(n, Named::Star | Named::StarExcept(_)));
             if has_star {
-                let format = source.find_datasource_format()?;
-                if execution::datasource::is_dynamic_format(&format) {
-                    return None;
-                }
-                let schema = execution::log_schema::LogSchema::from_format(&format);
+                let source_cols = static_plan_columns(source)?;
                 let mut cols = Vec::new();
                 for (i, n) in named_list.iter().enumerate() {
                     match n {
-                        Named::Star => {
-                            for idx in 0..schema.field_count() {
-                                cols.push(schema.field_name(idx).to_string());
-                            }
-                        }
+                        Named::Star => cols.extend(source_cols.iter().cloned()),
                         Named::StarExcept(excluded) => {
-                            for idx in 0..schema.field_count() {
-                                let name = schema.field_name(idx);
+                            for name in &source_cols {
                                 if !excluded.iter().any(|ex| ex == name) {
-                                    cols.push(name.to_string());
+                                    cols.push(name.clone());
                                 }
                             }
                         }
+                        Named::QualifiedStar(_) => unreachable!(),
                         Named::Expression(_, Some(name)) => cols.push(name.clone()),
                         Named::Expression(_, None) => cols.push(format!("_{i}")),
                     }
@@ -899,13 +916,20 @@ fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
                     .map(|(i, n)| match n {
                         Named::Expression(_, Some(name)) => name.clone(),
                         Named::Expression(_, None) => format!("_{i}"),
-                        Named::Star | Named::StarExcept(_) => unreachable!(),
+                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
                     })
                     .collect(),
             ))
         }
         Node::GroupBy(fields, aggs, _) => {
-            let mut cols: Vec<String> = fields.iter().map(|p| p.unwrap_last()).collect();
+            let mut cols: Vec<String> = fields
+                .iter()
+                .enumerate()
+                .map(|(pos, p)| match p.path_segments.last() {
+                    Some(syntax::ast::PathSegment::AttrName(name)) => name.clone(),
+                    _ => format!("_{}", pos + 1),
+                })
+                .collect();
             for (i, agg) in aggs.iter().enumerate() {
                 cols.push(
                     agg.name_opt
@@ -920,9 +944,14 @@ fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
         | Node::Offset(_, child)
         | Node::OrderBy(_, _, child)
         | Node::Distinct(child)
-        | Node::Union(child, _)
+        | Node::Alias(_, true, child)
         | Node::Intersect(child, _, _)
         | Node::Except(child, _, _) => static_plan_columns(child),
+        Node::Union(left, right) => {
+            let l = static_plan_columns(left)?;
+            let r = static_plan_columns(right)?;
+            (l == r).then_some(l)
+        }
         _ => None,
     }
 }

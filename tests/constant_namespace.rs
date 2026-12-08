@@ -55,9 +55,10 @@ fn constants_and_source_fields_use_separate_namespaces() {
 
 #[test]
 fn constants_remain_distinct_in_branches_aggregates_and_joins() {
+    // PartiQL §8: IS NULL is true for both NULL and MISSING (rows 2 and 3).
     assert_query(
         "select case when const_000000000 is null then 1 else (const_000000000 + 2) end as v from it",
-        json!([{"v":9},{"v":1},{"v":null}]),
+        json!([{"v":9},{"v":1},{"v":1}]),
     );
     assert_query("select sum(const_000000000 + 1) as s from it", json!([{"s":8}]));
     assert_query(

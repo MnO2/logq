@@ -108,7 +108,9 @@ impl BoundExpression {
                         Named::Expression(expression, _) => {
                             Self::bind_scoped(expression, schema, scopes, scope, registry)
                         }
-                        Named::Star | Named::StarExcept(_) => unreachable!("planner checks function arguments"),
+                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => {
+                            unreachable!("planner checks function arguments")
+                        }
                     })
                     .collect(),
                 values: Vec::with_capacity(arguments.len()),
@@ -500,7 +502,9 @@ impl BoundFormula {
             Self::Predicate(relation, left, right) => {
                 Ok(relation.compare_ref(&left.evaluate(batch, row)?, &right.evaluate(batch, row)?)?)
             }
-            Self::IsNull(value, negated) => Ok(Some((value.evaluate(batch, row)? == Value::Null) != *negated)),
+            Self::IsNull(value, negated) => Ok(Some(
+                matches!(value.evaluate(batch, row)?, Value::Null | Value::Missing) != *negated,
+            )),
             Self::IsMissing(value, negated) => Ok(Some((value.evaluate(batch, row)? == Value::Missing) != *negated)),
             Self::Expression(value) => Ok(match value.evaluate(batch, row)? {
                 Value::Boolean(value) => Some(value),

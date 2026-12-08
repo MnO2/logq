@@ -44,7 +44,10 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
             "GROUP BY position requires an explicit SELECT list".into(),
         ));
     };
-    if select_exprs.iter().any(|e| matches!(e, ast::SelectExpression::Star)) {
+    if select_exprs
+        .iter()
+        .any(|e| matches!(e, ast::SelectExpression::Star) || super::qualified_star_prefix(e).is_some())
+    {
         return Err(ParseError::InvalidArguments(
             "GROUP BY position cannot be used with SELECT *".into(),
         ));
@@ -224,7 +227,7 @@ fn bind_aggregate_projection(
         types::Aggregate::Sum(named) => {
             let nnn = named.clone();
             match &named {
-                types::Named::Star | types::Named::StarExcept(_) => {
+                types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
                     return Err(ParseError::InvalidArguments("sum".to_string()));
                 }
                 types::Named::Expression(expr, opt_name) => match expr {
@@ -285,7 +288,16 @@ pub(super) fn bind_select_clause(
                     bind_aggregate_projection(named_aggregate, offset, aggregate_inputs, state)?;
                     state.select_output_names.push(out_name);
                 } else {
-                    let named = *parse_expression_ctx(plan_ctx, select_expr)?;
+                    let named = if let Some(prefix) = super::qualified_star_prefix(select_expr) {
+                        if let ast::SelectExpression::Expression(expr, _) = select_expr {
+                            if let ast::Expression::Column(full_path) = &**expr {
+                                super::binder::check_not_correlated(plan_ctx, full_path)?;
+                            }
+                        }
+                        types::Named::QualifiedStar(prefix)
+                    } else {
+                        *parse_expression_ctx(plan_ctx, select_expr)?
+                    };
                     if let Some(group_by) = group_by_opt {
                         if let Some(group_as_clause) = &group_by.group_as_clause {
                             if check_contains_group_as_var(std::slice::from_ref(&named), group_as_clause) {
@@ -429,6 +441,7 @@ fn is_match_group_by_fields(variables: &[ast::PathExpr], named_list: &[types::Na
                     }
                 }
             }
+            types::Named::QualifiedStar(_) => return false,
             types::Named::Star | types::Named::StarExcept(_) => {
                 if file_format == "elb" {
                     for field_name in execution::datasource::ClassicLoadBalancerLogField::field_names().iter() {

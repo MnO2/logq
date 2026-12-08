@@ -17,7 +17,8 @@ use crate::execution::batch::{
     BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnScope, ColumnType, TypedColumn, resolve_column_path,
 };
 use crate::execution::group_key::{
-    cell_is_exact, compare_encoded_value, decode_value, encode_column, encode_value, skip_encoded_value, value_is_exact,
+    cell_is_exact, coerce_missing_to_null, compare_encoded_value, decode_value, encode_column, encode_value,
+    skip_encoded_value, value_is_exact,
 };
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, choose_hash_partitions, spill_row_threshold};
@@ -70,6 +71,10 @@ pub(crate) struct BatchGroupByOperator {
     memory: MemoryTracker,
     output_memory: MemoryReservation,
     spilled: Option<SpilledGroupOutputStream>,
+    /// When `false` (`GROUP BY`, PartiQL §11.1.1), `MISSING` group keys are coerced to `NULL`.
+    /// When `true` (parallel `DISTINCT`), `NULL` and `MISSING` share canonical key tag `4`
+    /// while preserving first-occurrence `Value::Missing` via `exact_keys`.
+    preserve_missing_keys: bool,
 }
 
 impl BatchGroupByOperator {
@@ -95,12 +100,18 @@ impl BatchGroupByOperator {
             memory: MemoryTracker::default(),
             output_memory: MemoryReservation::default(),
             spilled: None,
+            preserve_missing_keys: false,
         }
     }
 
     pub(crate) fn with_memory_tracker(mut self, memory: MemoryTracker) -> Self {
         self.output_memory = MemoryReservation::new(memory.clone());
         self.memory = memory;
+        self
+    }
+
+    pub(crate) fn with_preserve_missing_keys(mut self, preserve: bool) -> Self {
+        self.preserve_missing_keys = preserve;
         self
     }
 
@@ -266,13 +277,21 @@ impl BatchGroupByOperator {
                             sp.flush_state(&mut state)?;
                         }
                     }
+                    let coerce_missing = !self.preserve_missing_keys;
                     let make_exact = || {
-                        let exact = keys
-                            .iter()
-                            .all(|source| key_is_exact(source, &batch, row, &row_vars, &self.variables));
+                        let exact = keys.iter().all(|source| {
+                            key_is_exact(source, &batch, row, &row_vars, &self.variables, coerce_missing)
+                        });
                         (!exact).then(|| {
                             keys.iter()
-                                .map(|source| key_value(source, &batch, row, &row_vars, &self.variables))
+                                .map(|source| {
+                                    let val = key_value(source, &batch, row, &row_vars, &self.variables);
+                                    if coerce_missing {
+                                        coerce_missing_to_null(val)
+                                    } else {
+                                        val
+                                    }
+                                })
                                 .collect()
                         })
                     };
@@ -675,7 +694,7 @@ fn accumulate_ungrouped(
                     let count = active.count_ones();
                     if count > 0 {
                         if sum_state.is_int_compatible() {
-                            let batch_sum = crate::simd::kernels::sum_i64_selected(data, &active);
+                            let batch_sum = crate::simd::kernels::sum_i64_selected(&data[..batch.len], &active);
                             sum_state.add_int_i128(batch_sum)?;
                         } else if count == batch.len {
                             for &v in data.iter().take(batch.len) {
@@ -1320,11 +1339,12 @@ fn key_is_exact(
     row: usize,
     variables: &Variables,
     scope: &Variables,
+    coerce_missing_to_null: bool,
 ) -> bool {
     match source {
-        KeySource::Column(index) => cell_is_exact(&batch.columns[*index], row),
-        KeySource::Value(value) => value_is_exact(value),
-        KeySource::Path(_) => value_is_exact(&key_value(source, batch, row, variables, scope)),
+        KeySource::Column(index) => cell_is_exact(&batch.columns[*index], row, coerce_missing_to_null),
+        KeySource::Value(value) => value_is_exact(value, coerce_missing_to_null),
+        KeySource::Path(_) => value_is_exact(&key_value(source, batch, row, variables, scope), coerce_missing_to_null),
     }
 }
 

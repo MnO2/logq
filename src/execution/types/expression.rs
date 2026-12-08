@@ -139,7 +139,7 @@ impl Expression {
                             let value = expr.expression_value_in_env(env, registry)?;
                             values.push(value);
                         }
-                        Named::Star | Named::StarExcept(_) => {
+                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => {
                             return Err(ExpressionError::InvalidStar);
                         }
                     }
@@ -317,6 +317,7 @@ pub enum Named {
     Expression(Expression, Option<VariableName>),
     Star,
     StarExcept(Vec<VariableName>),
+    QualifiedStar(PathExpr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,11 +544,11 @@ impl Formula {
             Formula::Constant(value) => Ok(Some(*value)),
             Formula::IsNull(expr) => {
                 let val = expr.expression_value_in_env(env, registry)?;
-                Ok(Some(val == Value::Null))
+                Ok(Some(matches!(val, Value::Null | Value::Missing)))
             }
             Formula::IsNotNull(expr) => {
                 let val = expr.expression_value_in_env(env, registry)?;
-                Ok(Some(val != Value::Null))
+                Ok(Some(!matches!(val, Value::Null | Value::Missing)))
             }
             Formula::IsMissing(expr) => {
                 let val = expr.expression_value_in_env(env, registry)?;
@@ -1011,7 +1012,7 @@ impl Named {
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
             Named::Expression(e, _) => e.has_subquery_formula(),
-            Named::Star | Named::StarExcept(_) => false,
+            Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => false,
         }
     }
 
@@ -1029,6 +1030,7 @@ impl Named {
             )),
             Named::Star => Ok(Named::Star),
             Named::StarExcept(excluded) => Ok(Named::StarExcept(excluded.clone())),
+            Named::QualifiedStar(path) => Ok(Named::QualifiedStar(path.clone())),
         }
     }
 }

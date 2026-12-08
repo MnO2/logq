@@ -1,7 +1,7 @@
 //! Row-oriented set operations (`UNION`, `INTERSECT`, `EXCEPT`) and `DISTINCT`.
 
 use super::{Record, RecordStream};
-use crate::common::types::{Value, VariableName};
+use crate::execution::group_key::encode_named_record_key;
 use crate::execution::types::StreamResult;
 
 type RowRightStreamFactory = Box<dyn FnOnce() -> StreamResult<Box<dyn RecordStream>>>;
@@ -57,19 +57,20 @@ impl RecordStream for UnionStream {
     }
 }
 
-pub(crate) type SetOpRightBag = std::collections::HashMap<Vec<(VariableName, Value)>, usize>;
+pub(crate) type SetOpRightBag = hashbrown::HashMap<Vec<u8>, usize>;
 
 pub(crate) fn build_setop_right_set(
     mut right: Box<dyn RecordStream>,
     memory: &crate::execution::memory::MemoryTracker,
 ) -> StreamResult<SetOpRightBag> {
-    let mut right_set = std::collections::HashMap::new();
+    let mut right_set: SetOpRightBag = hashbrown::HashMap::new();
+    let mut key_buf = Vec::new();
     while let Some(record) = right.next()? {
-        let key = record.to_tuples();
-        if !right_set.contains_key(&key) {
+        encode_named_record_key(&record, &mut key_buf);
+        if !right_set.contains_key(&key_buf) {
             memory.add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
         }
-        *right_set.entry(key).or_insert(0) += 1;
+        *right_set.entry_ref(&key_buf).or_insert(0) += 1;
     }
     right.close();
     Ok(right_set)
@@ -79,11 +80,17 @@ pub(crate) struct IntersectStream {
     left: Box<dyn RecordStream>,
     right_set: SetOpRightBag,
     all: bool,
+    key_buf: Vec<u8>,
 }
 
 impl IntersectStream {
     pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: SetOpRightBag, all: bool) -> Self {
-        IntersectStream { left, right_set, all }
+        IntersectStream {
+            left,
+            right_set,
+            all,
+            key_buf: Vec::new(),
+        }
     }
 }
 
@@ -94,13 +101,13 @@ impl RecordStream for IntersectStream {
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.left.next()? {
-            let key = record.to_tuples();
-            if let Some(count) = self.right_set.get_mut(&key) {
+            encode_named_record_key(&record, &mut self.key_buf);
+            if let Some(count) = self.right_set.get_mut(&self.key_buf) {
                 if *count > 0 {
                     if self.all {
                         *count -= 1;
                     } else {
-                        self.right_set.remove(&key);
+                        self.right_set.remove(&self.key_buf);
                     }
                     return Ok(Some(record));
                 }
@@ -118,11 +125,17 @@ pub(crate) struct ExceptStream {
     left: Box<dyn RecordStream>,
     right_set: SetOpRightBag,
     all: bool,
+    key_buf: Vec<u8>,
 }
 
 impl ExceptStream {
     pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: SetOpRightBag, all: bool) -> Self {
-        ExceptStream { left, right_set, all }
+        ExceptStream {
+            left,
+            right_set,
+            all,
+            key_buf: Vec::new(),
+        }
     }
 }
 
@@ -133,16 +146,16 @@ impl RecordStream for ExceptStream {
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.left.next()? {
-            let key = record.to_tuples();
+            encode_named_record_key(&record, &mut self.key_buf);
             if self.all {
-                if let Some(count) = self.right_set.get_mut(&key) {
+                if let Some(count) = self.right_set.get_mut(&self.key_buf) {
                     if *count > 0 {
                         *count -= 1;
                         continue;
                     }
                 }
                 return Ok(Some(record));
-            } else if !self.right_set.contains_key(&key) {
+            } else if !self.right_set.contains_key(&self.key_buf) {
                 return Ok(Some(record));
             }
         }
@@ -156,7 +169,8 @@ impl RecordStream for ExceptStream {
 
 pub(crate) struct DistinctStream {
     source: Box<dyn RecordStream>,
-    seen: std::collections::HashSet<Vec<(VariableName, Value)>>,
+    seen: hashbrown::HashMap<Vec<u8>, ()>,
+    key_buf: Vec<u8>,
     memory: crate::execution::memory::MemoryTracker,
 }
 
@@ -172,7 +186,8 @@ impl DistinctStream {
     ) -> Self {
         DistinctStream {
             source,
-            seen: std::collections::HashSet::new(),
+            seen: hashbrown::HashMap::new(),
+            key_buf: Vec::new(),
             memory,
         }
     }
@@ -185,8 +200,9 @@ impl RecordStream for DistinctStream {
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.source.next()? {
-            let key = record.to_tuples();
-            if self.seen.insert(key) {
+            encode_named_record_key(&record, &mut self.key_buf);
+            if !self.seen.contains_key(&self.key_buf) {
+                self.seen.insert(self.key_buf.clone(), ());
                 self.memory
                     .add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
                 return Ok(Some(record));

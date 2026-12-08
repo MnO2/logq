@@ -609,7 +609,7 @@ theorem insertDistinctVal_mergeDistinctVals (a b : List (GKey × Value)) (kv : G
 
 /-- Whether a canonical key is that of NULL or MISSING. -/
 def Value.GKey.isAbsent : GKey → Bool
-  | .null | .missing => true
+  | .null => true
   | _ => false
 
 theorem Value.GKey.isAbsent_gkey (v : Value) : (gkey v).isAbsent = v.isAbsent := by

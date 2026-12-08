@@ -73,7 +73,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Truth`](../lean/Logq/Truth.lean) | `Option<bool>` truth values, AND/OR/NOT | `Formula::evaluate_impl` (`src/execution/types/expression.rs`) |
 | [`Formula`](../lean/Logq/Formula.lean) | Predicate trees with abstract leaves; row evaluation with errors; the row filter; constant folding; bitmap evaluation | `Formula::evaluate_impl`, `BoundFormula::evaluate`, `FilterStream`, `Formula::fold_constants`, `evaluate_truth` (`src/execution/batch_predicate.rs`) |
 | [`Value`](../lean/Logq/Value.lean) | Int (i64), Float (f64 bits), Bool, String, NULL, MISSING; unified numeric equality; exact comparison; ORDER BY order; arithmetic; O(1) Rust helpers | `Value` (`src/common/types.rs`), `cmp_i64_f64`, `f64_to_exact_i64`, `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
-| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, exact `COUNT`/`SUM`/`AVG(DISTINCT)`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types/accumulator.rs`, `src/execution/batch_groupby.rs`) |
+| [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, exact `COUNT`/`SUM`/`AVG(DISTINCT)`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types/accumulator/`, `src/execution/batch_groupby/`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, fused lazy top-N, partitioned external hash-spill grouping (including recursive skew repartitioning & first-occurrence order restoration), and verified `HAVING` group-key pushdown for total aggregates | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `GroupSpillPartitions`, `SpilledGroupOutputStream`, `MorselAggregateStream`, `push_having_below_groupby` |
 | [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order, and partitioned external hash-spill DISTINCT | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); left-side bucketed build (`INNER` and `LEFT`) and the swapped join as a permutation (with order and `FIRST` counterexamples); batch semi-join / anti-join (`IN`/`NOT IN (SELECT …)`) with NULL/MISSING counterexample and `EXISTS` `LIMIT 1`; external Grace Hash Join spill with `(left_seq, match_idx)` order & earliest-error restoration; `ColumnScope` scoped column resolution and pipelined 3-table chained hash joins | `HashJoinTable`, `BatchHashJoinOperator`, `GraceHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `resolve_column_path` (`src/execution/batch.rs`), `SemiJoinSet` (`src/execution/semi_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
@@ -83,7 +83,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
-| [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, checked `Int64` arithmetic, `DictUtf8` dictionary pushdown, columnar `CAST`, and order-independent disjoint branch merging | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic`, `map_string_unary`, `cast_column`, `merge_branch_pieces` (`src/execution/batch_kernels.rs`), the kernel pass of `BatchExpressionOperator` |
+| [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, checked `Int64` arithmetic, `DictUtf8` dictionary pushdown, columnar `CAST`, and order-independent disjoint branch merging | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic`, `map_string_unary`, `cast_column`, `merge_branch_pieces` (`src/execution/batch_kernels/`), the kernel pass of `BatchExpressionOperator` |
 | [`Split`](../lean/Logq/Split.lean) | Newline-aligned parallel file range partitioning (`alignedRange`, `nextLineStart`, exact byte concatenation and line-boundary preservation) | `aligned_range`, `FileRangeReader` (`src/execution/pipeline/source.rs`) |
 | [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`), including `HAVING` + hidden aggregates (with rewrite soundness and pushdown counterexamples), `SELECT *`, `OFFSET`, no-aggregate `GROUP BY`, `COUNT`/`SUM`/`AVG(DISTINCT)`, and nested JSON projection pruning equivalence | the planner, `having.rs`, `field_analysis.rs`, `json_reader.rs`, and single-table operators |
 | [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (2-table and 3-table chained `INNER`/`LEFT`/`RIGHT` joins, set operations, `WITH` CTEs, `[NOT] IN (SELECT …)`, `[NOT] EXISTS (SELECT …)`, sequential and chunked `runMultiQueryChunked`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator`, `SemiJoinSet`, `Node::Alias` |
@@ -98,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 351 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 354 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -369,20 +369,26 @@ found so far (the frontier).
   external hash-partitioned `DISTINCT` spill — partitioning already-emitted seen keys and
   remaining rows by hash, deduplicating each partition independently, and k-way merging
   survivors by sequence number — returns exact sequential `dedup` (`BatchDistinctOperator`).
-* `gkey_eq_iff`: two values fall into the same group exactly when Rust's unified `Value`
-  equality says they are equal (`OrderedFloat<f64>` for floats, and `Int64(n) == Float64(n as f64)`
+* `gkey_eq_iff` & `Value.gkey_coerceMissingToNull`: two values fall into the same group/set-op
+  equivalence class exactly when canonical PartiQL §11.1.1 equality (`eqv` / `gkey`) says they
+  are equal (`NULL` and `MISSING` unify to `GKey.null`, `GROUP BY` coerces `MISSING` group keys
+  to `NULL` before grouping, `OrderedFloat<f64>` for floats, and `Int64(n) == Float64(n as f64)`
   with `Int64(0) == Float64(0.0) == Float64(-0.0)`).
 * `groupAcc_filter_keyPred` (with `Acc.step_total`, `Group.stepAll_total`, `Group.insertRow_total`,
   `Group.insertRow_filter_keyPred_false`, `Group.insertRow_filter_keyPred_true`): when grouping
   has explicit non-empty keys and every aggregate is total (`COUNT(*)`, `COUNT`, `MIN`, `MAX`,
   `FIRST`, `LAST`, `COUNT(DISTINCT)`), filtering groups after `GROUP BY` by a group-key predicate
+  that factors through `GKey` (i.e. does not distinguish `MISSING` from `NULL`)
   returns the exact same groups, representatives, accumulators, and first-occurrence order as
   filtering input rows before `GROUP BY` (`push_having_below_groupby`).
-* `having_hiddenAgg_rewrite`, `having_pushdown_ungrouped_unsound`, `having_pushdown_sum_error_unsound`:
+* `evalCond_isNull_absent`, `having_hiddenAgg_rewrite`, `having_pushdown_ungrouped_unsound`,
+  `having_pushdown_sum_error_unsound`, `having_pushdown_isMissing_unsound`:
+  PartiQL §8 `IS [NOT] NULL` treats `NULL` and `MISSING` identically (`evalCond_isNull_absent`);
   evaluating `HAVING` over visible + hidden aggregates and stripping trailing hidden columns
   (`src/logical/having.rs`) matches direct `(visible, hidden)` evaluation with exact first-group
   error precedence; counterexamples prove `HAVING` pushdown is unsound for ungrouped aggregates
-  (`keys = []`) and for fallible aggregates (`SUM`).
+  (`keys = []`), for fallible aggregates (`SUM`), and for predicates distinguishing `MISSING`
+  from `NULL` (`HAVING k IS MISSING`, since `GROUP BY` coerces `MISSING` keys to `NULL` first).
 
 ### Joins and set operations
 
@@ -496,14 +502,14 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 351 headline theorems depends on anything other than Lean's three standard
+build if any of the 354 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
 ```text
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- three-valued logic
 info: Logq/Audit.lean: 14 theorems checked: standard axioms only    -- predicate evaluation, safe reordering & regex prefilter pushdown
-info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, unary neg, % modulo, NULLS FIRST/LAST & O(1) helpers
+info: Logq/Audit.lean: 31 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, MISSING→NULL coercion, unary neg, % modulo, NULLS FIRST/LAST & O(1) helpers
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- aggregation, exact i128 & Kulisch ExactSum, DISTINCT aggregates & family-partitioned MIN/MAX
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel grouping & verified HAVING group-key pushdown
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
@@ -516,7 +522,7 @@ info: Logq/Audit.lean:  1 theorems checked: standard axioms only    -- PERCENTIL
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- set ops, EXCEPT deduplication, hash-spill INTERSECT/EXCEPT, UNION ALL LIMIT pushdown & outer ORDER BY/precedence
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- partitioned parallel merging, fused top-N & hash-spill GROUP BY
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
-info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- interpreter (LIMIT/OFFSET), ORDER BY input keys, HAVING rewrite & nested JSON pruning
+info: Logq/Audit.lean: 18 theorems checked: standard axioms only    -- interpreter (LIMIT/OFFSET, PartiQL §8 IS NULL), ORDER BY input keys, HAVING rewrite/pushdown counterexamples & nested JSON pruning
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
 info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- sorting, top-N, hash-partitioned & per-worker top-N
 info: Logq/Audit.lean: 14 theorems checked: standard axioms only    -- external merge sort & mid-stream ColumnTopN spill
@@ -983,7 +989,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `rewrite_count_distinct` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup` |
 | `PartialAggregateState::finish_distinct_counts`, `MorselAggregateStream::with_distinct_counts` | `countDistinct_eq_sum_partition_counts`, `countDistinct_eq_count_of_dedup` |
 | `DistinctKeySet::parallel_count_union`, `DistinctNumState::parallel_sum_int_only`, `PartialAggregateState::merge_states_parallel_distinct` | `countDistinct_partitioned_merge`, `sumDistinct_intOnly_partitioned_merge` |
-| `select_discrete_percentile` (`types/accumulator.rs`) | `Sort.stableSort_get_eq_ranked`, `Sort.map_fst_eq_stableSort` |
+| `select_discrete_percentile` (`types/accumulator/mod.rs`) | `Sort.stableSort_get_eq_ranked`, `Sort.map_fst_eq_stableSort` |
 | `HashJoinTable::build_int64_index`, `build_utf8_index`, `build_generic_index` | `Join.prepend_chains` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort`, `BatchOffsetOperator`, `OffsetStream` | `Sort.compareRecords`, `Sort.topN`, `Sort.topN_offset_eq`, `Sort.prefixSort`, `prefixKey64_exact_interior`, `scanRows_offset_prefix` |

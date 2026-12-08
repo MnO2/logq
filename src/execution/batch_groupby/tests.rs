@@ -600,7 +600,11 @@ fn test_batch_groupby_canonical_keys_match_value_equality() {
             let mut b = Vec::new();
             encode_value(left, &mut a);
             encode_value(right, &mut b);
-            assert_eq!(a == b, left == right, "{left:?} / {right:?}");
+            assert_eq!(
+                a == b,
+                coerce_missing_to_null(left.clone()) == coerce_missing_to_null(right.clone()),
+                "{left:?} / {right:?}"
+            );
         }
     }
 }
@@ -777,8 +781,11 @@ fn test_batch_groupby_decoding_reproduces_exactly_the_exact_keys() {
         Value::DateTime(chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:59.999999999Z").unwrap()),
         Value::DateTime(leap),
     ]);
-    // One multi-column key holding every exact value decodes back to the same values.
-    let (exact, inexact): (Vec<_>, Vec<_>) = values.into_iter().partition(value_is_exact);
+    // One multi-column key holding every exact value (preserving Missing via exact_keys)
+    // decodes back to the same values.
+    let (exact, inexact): (Vec<_>, Vec<_>) = values.into_iter().partition(|v| value_is_exact(v, false));
+    assert!(value_is_exact(&Value::Missing, true));
+    assert!(!value_is_exact(&Value::Missing, false));
     let mut bytes = Vec::new();
     for value in &exact {
         encode_value(value, &mut bytes);
@@ -955,7 +962,7 @@ fn test_batch_groupby_high_cardinality_partial_merge_matches_value_keys() {
             })
             .collect();
         for value in &values {
-            *expected.entry(value.clone()).or_default() += 1;
+            *expected.entry(coerce_missing_to_null(value.clone())).or_default() += 1;
         }
         let child = batches(values.chunks(1024).map(|values| mixed(values.to_vec())).collect());
         let partial = operator(child, true, &["star"])
@@ -1112,12 +1119,29 @@ fn keyed_operator(rows: &[(Value, Value)], with_aggregates: bool) -> BatchGroupB
     )
 }
 
+fn normalize_absent(value: &Value) -> Value {
+    match value {
+        Value::Missing => Value::Null,
+        Value::Array(items) => Value::Array(items.iter().map(normalize_absent).collect()),
+        Value::Object(map) => {
+            let mut out = linked_hash_map::LinkedHashMap::with_capacity(map.len());
+            for (k, v) in map.iter() {
+                out.insert(k.clone(), normalize_absent(v));
+            }
+            Value::Object(Box::new(out))
+        }
+        other => other.clone(),
+    }
+}
+
 /// Sequential grouping written independently of the operator: groups in order of first
-/// occurrence under `Value` equality, each showing its first row's key value, with COUNT(v),
-/// COUNT(*), exact SUM(v), and exact AVG(v).
+/// occurrence under PartiQL §11.1.1 grouping equality (coercing top-level `MISSING` keys to
+/// `NULL`), each showing its first row's key value, with COUNT(v), COUNT(*), exact SUM(v),
+/// and exact AVG(v).
 fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec<Vec<Value>> {
     use crate::execution::types::SumState;
     struct Group {
+        norm_key: Value,
         key: Value,
         count: i64,
         rows: i64,
@@ -1126,11 +1150,14 @@ fn first_occurrence_model(rows: &[(Value, Value)], with_aggregates: bool) -> Vec
     }
     let mut groups: Vec<Group> = Vec::new();
     for (key, value) in rows {
-        let index = match groups.iter().position(|group| &group.key == key) {
+        let coerced = coerce_missing_to_null(key.clone());
+        let norm = normalize_absent(&coerced);
+        let index = match groups.iter().position(|group| group.norm_key == norm) {
             Some(index) => index,
             None => {
                 groups.push(Group {
-                    key: key.clone(),
+                    norm_key: norm,
+                    key: coerced,
                     count: 0,
                     rows: 0,
                     sum: SumState::Empty,
@@ -2120,7 +2147,7 @@ fn test_groupby_outputs_typed_columns_and_promotes_mixed_cleanly() {
     );
     assert_eq!(BatchToRowAdapter::extract_value(&utf8_out.columns[1], 0), Value::Int(2));
 
-    // 3. Int64 key with NULL and MISSING stays TypedColumn::Int64 and preserves NULL vs MISSING bitmaps.
+    // 3. Int64 key with NULL and MISSING stays TypedColumn::Int64 and unifies NULL + MISSING into NULL (PartiQL §11.1.1).
     let mut null = Bitmap::all_set(4);
     null.unset(1);
     let mut missing = Bitmap::all_set(4);
@@ -2151,16 +2178,12 @@ fn test_groupby_outputs_typed_columns_and_promotes_mixed_cleanly() {
     .consume_partial()
     .unwrap();
     let (null_out, _) = null_state.finish().unwrap();
+    assert_eq!(null_out.len, 2);
     assert!(matches!(null_out.columns[0], TypedColumn::Int64 { .. }));
     assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[0], 0), Value::Int(7));
     assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[0], 1), Value::Null);
-    assert_eq!(
-        BatchToRowAdapter::extract_value(&null_out.columns[0], 2),
-        Value::Missing
-    );
     assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 0), Value::Int(2));
-    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 1), Value::Int(1));
-    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 2), Value::Int(1));
+    assert_eq!(BatchToRowAdapter::extract_value(&null_out.columns[1], 1), Value::Int(2));
 
     // 4. Int64 batch followed by Float64 batch with `1.0` merging into `1` and `2.5`/`-0.0` promoting to Mixed!
     let b1 = ColumnBatch {

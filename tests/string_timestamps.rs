@@ -274,10 +274,10 @@ fn time_buckets_of_utc_timestamp_text_answer_alike_on_every_pipeline() {
                 continue;
             }
             if format == "jsonl" {
-                // NULL and MISSING timestamps bucket to NULL and MISSING: two more groups
-                // (MISSING prints as null too), which sort last.
-                let absent: Vec<Value> = actual.split_off(actual.len() - 2);
-                assert_eq!(absent, vec![json!({"t": null, "n": 120}), json!({"t": null, "n": 120})]);
+                // PartiQL §11.1.1: NULL (120 rows) and MISSING (120 rows) unify into a single
+                // NULL group of 240 rows, which sorts last.
+                let absent: Vec<Value> = actual.split_off(actual.len() - 1);
+                assert_eq!(absent, vec![json!({"t": null, "n": 240})]);
             }
             assert_eq!(actual, expected, "{format}: {sql}");
         }

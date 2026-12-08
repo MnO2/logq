@@ -257,6 +257,7 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
 fn format_named(named: &Named, vars: &Variables) -> String {
     match named {
         Named::Star => "*".to_string(),
+        Named::QualifiedStar(path) => format!("{}.*", format_path(path)),
         Named::StarExcept(excluded) => format!(
             "* EXCEPT ({})",
             excluded

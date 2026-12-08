@@ -462,7 +462,7 @@ fn collect_named_fields(named: &Named, out: &mut impl FieldCollector) {
         Named::Expression(expr, _) => {
             collect_expr_fields(expr, out);
         }
-        Named::Star | Named::StarExcept(_) => {
+        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => {
             out.all();
         }
     }
@@ -476,7 +476,7 @@ fn has_closed_projection(node: &Node) -> bool {
         Node::Map(named_list, source) => {
             !named_list
                 .iter()
-                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)))
+                .any(|n| matches!(n, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
                 || has_closed_projection(source)
         }
         Node::GroupBy(..) => true,

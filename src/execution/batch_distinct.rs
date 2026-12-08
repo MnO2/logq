@@ -2,12 +2,12 @@
 //! reserving memory for the seen-key set.
 //!
 //! A row's key is the key encoding of its columns (`encode_column` in `group_key.rs`): two
-//! rows get the same key exactly when their values are equal as `Value`s (`Eq`/`Hash`, as the
-//! row pipeline compares them), whatever the column representation. NULL and MISSING stay
-//! apart, an integer and the equal float are one value (the first occurrence is kept), -0.0
-//! equals 0.0, every NaN is one value, datetimes compare as instants with their nanoseconds,
+//! rows get the same key under PartiQL §11.1.1 grouping/set equality (`Logq.gkey`), whatever
+//! the column representation. NULL and MISSING unify to tag `4` (keeping the first occurrence's
+//! value verbatim), an integer and the equal float are one value (the first occurrence is kept),
+//! -0.0 equals 0.0, every NaN is one value, datetimes compare as instants with their nanoseconds,
 //! and objects keep their field order. The worker-local DISTINCT of `MorselAggregateStream` groups by the same
-//! encoding, so one-thread and parallel runs agree on duplicates.
+//! encoding (with `preserve_missing_keys: true`), so one-thread and parallel runs agree on duplicates.
 //!
 //! The key is encoded from the borrowed column values into a reused buffer; only a row not seen
 //! before allocates, to store its key.

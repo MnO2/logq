@@ -32,7 +32,7 @@ impl MapStream {
             .enumerate()
             .map(|(idx, named)| match named {
                 Named::Expression(_, name_opt) => Some(name_opt.clone().unwrap_or_else(|| format!("_{}", idx))),
-                Named::Star | Named::StarExcept(_) => None,
+                Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
             })
             .collect();
         // Pre-compute: can we use the move-based fast path?
@@ -130,6 +130,7 @@ impl RecordStream for MapStream {
             let env = EvalEnv::new(record_vars, record.scopes(), scope);
 
             let mut out = Variables::with_capacity(self.named_list.len());
+            let mut synthetic_star_idx = 0usize;
             for (idx, named) in self.named_list.iter().enumerate() {
                 match named {
                     Named::Expression(expr, _) => {
@@ -146,6 +147,35 @@ impl RecordStream for MapStream {
                         for (k, v) in record.to_variables().iter() {
                             if !excluded.iter().any(|name| name == k) {
                                 out.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    Named::QualifiedStar(prefix) => {
+                        let target = if let [PathSegment::AttrName(alias)] = prefix.path_segments.as_slice() {
+                            if let Some(scoped_val) = record.scopes().and_then(|s| s.get(alias.as_str())) {
+                                scoped_val.clone()
+                            } else {
+                                common::types::get_value_by_path_expr_env(
+                                    prefix,
+                                    0,
+                                    record_vars,
+                                    record.scopes(),
+                                    scope,
+                                )
+                            }
+                        } else {
+                            common::types::get_value_by_path_expr_env(prefix, 0, record_vars, record.scopes(), scope)
+                        };
+                        match target {
+                            Value::Object(fields) => {
+                                for (k, v) in fields.iter() {
+                                    out.insert(k.clone(), v.clone());
+                                }
+                            }
+                            Value::Null | Value::Missing => {}
+                            other => {
+                                synthetic_star_idx += 1;
+                                out.insert(format!("_{synthetic_star_idx}"), other);
                             }
                         }
                     }
@@ -357,15 +387,19 @@ impl RecordStream for ProjectionStream {
                     let binding_names: Vec<VariableName> = self.bindings.iter().map(|b| b.name.clone()).collect();
                     let projected_record = record.project(&binding_names);
 
-                    let mut produced_records: Vec<Record> = vec![];
-                    let mut results: Vec<Vec<Value>> = vec![];
-                    let mut keys: Vec<String> = vec![];
-
                     let key_value_pairs: Vec<(String, Value)> = projected_record
                         .to_variables()
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
+
+                    if key_value_pairs.is_empty() {
+                        continue;
+                    }
+
+                    let mut produced_records: Vec<Record> = vec![];
+                    let mut results: Vec<Vec<Value>> = vec![vec![]];
+                    let mut keys: Vec<String> = vec![];
 
                     for (k, v) in key_value_pairs.iter() {
                         keys.push(k.clone());
@@ -382,47 +416,28 @@ impl RecordStream for ProjectionStream {
 
                         match v {
                             Value::Array(a) => {
-                                let mut new_results = vec![];
+                                let mut new_results = Vec::with_capacity(results.len().saturating_mul(a.len()));
                                 for (i, e) in a.iter().enumerate() {
-                                    let mut replica = results.clone();
-                                    if replica.is_empty() {
-                                        let mut v = vec![e.clone()];
+                                    for row in results.iter() {
+                                        let mut extended = row.clone();
+                                        extended.push(e.clone());
 
                                         if push_idx {
-                                            v.push(Value::Int(i as i64))
+                                            extended.push(Value::Int(i as i64));
                                         }
 
-                                        replica.push(v);
-                                    } else {
-                                        for row in replica.iter_mut() {
-                                            row.push(e.clone());
-
-                                            if push_idx {
-                                                row.push(Value::Int(i as i64));
-                                            }
-                                        }
+                                        new_results.push(extended);
                                     }
-
-                                    new_results.extend(replica);
                                 }
 
                                 results = new_results;
                             }
                             _ => {
-                                if results.is_empty() {
-                                    let mut x = vec![v.clone()];
+                                for row in results.iter_mut() {
+                                    row.push(v.clone());
+
                                     if push_idx {
-                                        x.push(Value::Missing);
-                                    }
-
-                                    results.push(x);
-                                } else {
-                                    for row in results.iter_mut() {
-                                        row.push(v.clone());
-
-                                        if push_idx {
-                                            row.push(Value::Missing);
-                                        }
+                                        row.push(Value::Missing);
                                     }
                                 }
                             }
@@ -435,7 +450,7 @@ impl RecordStream for ProjectionStream {
                     }
 
                     if produced_records.is_empty() {
-                        return Ok(None);
+                        continue;
                     } else {
                         let r: Record = produced_records[0].clone();
                         self.produced_records = Some(produced_records);
@@ -461,5 +476,7 @@ impl RecordStream for ProjectionStream {
         }
     }
 
-    fn close(&self) {}
+    fn close(&self) {
+        self.source.close();
+    }
 }

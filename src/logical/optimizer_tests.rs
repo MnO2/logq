@@ -551,3 +551,112 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
         other => panic!("expected Limit(0), got {other:?}"),
     }
 }
+
+#[test]
+fn test_eliminate_redundant_star_maps_preserves_scope_boundary() {
+    // 1. Unaliased DataSource (empty bindings) under Map([Star]) -> stripped under outer Map.
+    let unscoped_ds = Box::new(Node::DataSource(
+        crate::common::types::DataSource::File(std::path::PathBuf::from("t.jsonl"), "jsonl".into(), "t".into()),
+        vec![],
+    ));
+    let plan = Node::Map(
+        vec![Named::Expression(*var("a"), None)],
+        Box::new(Node::Map(vec![Named::Star], unscoped_ds)),
+    );
+    match eliminate_redundant_star_maps(plan, false) {
+        Node::Map(_, child) => assert!(
+            matches!(*child, Node::DataSource(..)),
+            "expected inner Map([Star]) over unscoped DataSource to be stripped, got {child:?}"
+        ),
+        other => panic!("expected outer Map, got {other:?}"),
+    }
+
+    // 2. Aliased DataSource (non-empty bindings, e.g. `WITH c AS (SELECT * FROM t AS x) SELECT x.a FROM c`)
+    // MUST preserve inner Map([Star]) so alias `x` does not leak out of the CTE.
+    let scoped_plan = Node::Map(
+        vec![Named::Expression(*var("x"), None)],
+        Box::new(Node::Map(vec![Named::Star], aliased_source("x"))),
+    );
+    match eliminate_redundant_star_maps(scoped_plan, false) {
+        Node::Map(_, child) => assert!(
+            matches!(*child, Node::Map(ref items, _) if items.len() == 1 && matches!(items[0], Named::Star)),
+            "expected inner Map([Star]) over aliased DataSource to be preserved, got {child:?}"
+        ),
+        other => panic!("expected outer Map, got {other:?}"),
+    }
+
+    // 3. Stacked Map([Star]) over an already scope-stripping Map([Star]) collapses to one Map([Star]).
+    let double_star = Node::Map(
+        vec![Named::Expression(*var("x"), None)],
+        Box::new(Node::Map(
+            vec![Named::Star],
+            Box::new(Node::Map(vec![Named::Star], aliased_source("x"))),
+        )),
+    );
+    match eliminate_redundant_star_maps(double_star, false) {
+        Node::Map(_, child) => match *child {
+            Node::Map(items, inner) => {
+                assert_eq!(items.len(), 1);
+                assert!(matches!(items[0], Named::Star));
+                assert!(matches!(*inner, Node::DataSource(..)));
+            }
+            other => panic!("expected single preserved Map([Star]), got {other:?}"),
+        },
+        other => panic!("expected outer Map, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_push_having_below_groupby_does_not_push_is_missing() {
+    use crate::logical::types::{Aggregate, LogicPrefixOp, NamedAggregate};
+    let make_gb = |having: Formula| {
+        let ds = Box::new(Node::DataSource(
+            crate::common::types::DataSource::File(std::path::PathBuf::from("t.jsonl"), "jsonl".into(), "t".into()),
+            vec![],
+        ));
+        let gb = Node::GroupBy(
+            vec![PathExpr::new(vec![PathSegment::AttrName("k".into())])],
+            vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("n".into()))],
+            ds,
+        );
+        Node::Filter(Box::new(having), Box::new(gb))
+    };
+
+    // PartiQL §11.1.1: GROUP BY coerces MISSING group keys to NULL before HAVING, so
+    // IS MISSING / IS NOT MISSING (or boolean combinations containing them) MUST stay above GroupBy.
+    for blocked in [
+        Formula::IsMissing(var("k")),
+        Formula::IsNotMissing(var("k")),
+        Formula::PrefixOperator(LogicPrefixOp::Not, Box::new(Formula::IsMissing(var("k")))),
+        Formula::InfixOperator(
+            LogicInfixOp::Or,
+            Box::new(Formula::IsMissing(var("k"))),
+            Box::new(Formula::IsNull(var("k"))),
+        ),
+    ] {
+        let out = push_having_below_groupby(make_gb(blocked));
+        match out {
+            Node::Filter(_, child) => {
+                assert!(
+                    matches!(*child, Node::GroupBy(_, _, ref src) if matches!(src.as_ref(), Node::DataSource(..))),
+                    "IS [NOT] MISSING predicate must not be pushed below GroupBy: {child:?}"
+                );
+            }
+            other => panic!("expected HAVING Filter to remain above GroupBy, got {other:?}"),
+        }
+    }
+
+    // IS NULL and IS NOT NULL treat NULL and MISSING identically (PartiQL §8), so pushing is sound.
+    for allowed in [Formula::IsNull(var("k")), Formula::IsNotNull(var("k"))] {
+        let out = push_having_below_groupby(make_gb(allowed));
+        match out {
+            Node::GroupBy(_, _, child) => {
+                assert!(
+                    matches!(*child, Node::Filter(..)),
+                    "IS [NOT] NULL group-key predicate should push below GroupBy, got {child:?}"
+                );
+            }
+            other => panic!("expected HAVING Filter to push below GroupBy, got {other:?}"),
+        }
+    }
+}

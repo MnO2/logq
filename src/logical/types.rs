@@ -229,6 +229,9 @@ pub(crate) enum Named {
     Expression(Expression, Option<VariableName>),
     Star,
     StarExcept(Vec<VariableName>),
+    /// Qualified wildcard projection (`SELECT x.*` / `SELECT nested.*`, PartiQL §6.3.2):
+    /// expands the object/table-scope value reached by `PathExpr` into output attributes.
+    QualifiedStar(ast::PathExpr),
 }
 
 impl Named {
@@ -244,6 +247,10 @@ impl Named {
             Named::Star => (Box::new(execution::Named::Star), common::empty_variables()),
             Named::StarExcept(excluded) => (
                 Box::new(execution::Named::StarExcept(excluded.clone())),
+                common::empty_variables(),
+            ),
+            Named::QualifiedStar(path) => (
+                Box::new(execution::Named::QualifiedStar(path.clone())),
                 common::empty_variables(),
             ),
         }

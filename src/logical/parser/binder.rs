@@ -293,9 +293,12 @@ pub(super) fn align_setop_right_columns(
         match node {
             types::Node::Map(mut named_list, child)
                 if named_list.len() == target_names.len()
-                    && !named_list
-                        .iter()
-                        .any(|n| matches!(n, types::Named::Star | types::Named::StarExcept(_))) =>
+                    && !named_list.iter().any(|n| {
+                        matches!(
+                            n,
+                            types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_)
+                        )
+                    }) =>
             {
                 for (named, &target) in named_list.iter_mut().zip(target_names.iter()) {
                     if let types::Named::Expression(_, name_opt) = named {

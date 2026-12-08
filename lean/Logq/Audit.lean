@@ -56,6 +56,7 @@ assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.fil
 
 -- Values: exact Int64/Float64 comparison, unified numeric equality, ORDER BY order, O(1) Rust helpers.
 assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNumKey_lt_trans
+  Value.gkey_coerceMissingToNull
   eqv_iff_sortCmp_eq compareRel_lt_trans compareRel_eq_sortCmp compareOld_not_transitive
   compareRel_absent compareRel_eq_ok f64TruncToCheckedI64_inI64 f64ToExactI64_iff cmpI64F64_eq
   arith_missing arith_int_add arith_div_zero arith_div_overflow
@@ -147,10 +148,11 @@ assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f
 
 -- The reference interpreter, ORDER BY input keys, HAVING hidden-aggregate rewrite, pushdown counterexamples,
 -- and nested JSON pruning.
-assert_standard_axioms evalCond_eq_eval constVal_sound whereTruth_of_ok scanRows_prefix
-  scanRows_offset_prefix runQuery_limit_zero
+assert_standard_axioms evalCond_eq_eval evalCond_isNull_absent constVal_sound whereTruth_of_ok
+  scanRows_prefix scanRows_offset_prefix runQuery_limit_zero
   runQuery_orderInput
   having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound having_pushdown_sum_error_unsound
+  having_pushdown_isMissing_unsound
   pruneJson_all_id pruneJson_lookup_eq decodePruned_isSome_iff decodePruned_lookup_eq
   streamFlat_eq_rawLookupPath decodeFlatLeaf_eq_decodeFull
 

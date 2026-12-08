@@ -530,7 +530,7 @@ impl Node {
         // columnar parse + BatchToRowAdapter is pure overhead.
         if named_list
             .iter()
-            .any(|n| matches!(n, Named::Star | Named::StarExcept(_)))
+            .any(|n| matches!(n, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
             && matches!(source, Node::DataSource(..))
         {
             return None;

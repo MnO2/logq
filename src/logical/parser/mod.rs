@@ -215,6 +215,34 @@ fn parse_query_top_with_ctes(
     }
 }
 
+/// If `select_expr` is an unaliased qualified star (`SELECT x.*` or `SELECT a.b.*`), return
+/// the prefix path before `.*`. Aliased forms (`SELECT nested.* AS values`) keep PartiQL
+/// path-wildcard array semantics and return `None`.
+pub(super) fn qualified_star_prefix(select_expr: &ast::SelectExpression) -> Option<ast::PathExpr> {
+    let ast::SelectExpression::Expression(expr, None) = select_expr else {
+        return None;
+    };
+    let ast::Expression::Column(path) = &**expr else {
+        return None;
+    };
+    if path.path_segments.len() >= 2 && matches!(path.path_segments.last(), Some(ast::PathSegment::WildcardAttr)) {
+        Some(ast::PathExpr::new(
+            path.path_segments[..path.path_segments.len() - 1].to_vec(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn select_has_qualified_star(select_clause: &ast::SelectClause) -> bool {
+    match select_clause {
+        ast::SelectClause::SelectExpressions(expressions) => {
+            expressions.iter().any(|e| qualified_star_prefix(e).is_some())
+        }
+        ast::SelectClause::ValueConstructor(_) => false,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn parse_query(
     query: ast::SelectStatement,
@@ -256,7 +284,8 @@ fn parse_query_with_ctes(
         enclosing_aliases: &scope.enclosing_aliases,
     };
 
-    let mut root = build_from_node(&plan_ctx, &query.from_clause, false)?;
+    let include_table_scopes = select_has_qualified_star(&query.select_clause);
+    let mut root = build_from_node(&plan_ctx, &query.from_clause, include_table_scopes)?;
     let mut state = SelectPlanState {
         named_aggregates: Vec::new(),
         named_list: Vec::new(),
@@ -271,14 +300,14 @@ fn parse_query_with_ctes(
 
     root = apply_where_clause(&plan_ctx, root, &query.from_clause, query.where_expr_opt)?;
 
-    // ORDER BY keys resolve against the columns of a SELECT list without `*` (`order_by.rs`),
+    // ORDER BY keys resolve against the columns of a SELECT list without `*` or `x.*` (`order_by.rs`),
     // including `SELECT VALUE ...` constructors.
     let select_columns = match &query.select_clause {
         ast::SelectClause::SelectExpressions(expressions) => {
             !expressions.is_empty()
-                && !expressions
-                    .iter()
-                    .any(|expression| matches!(expression, ast::SelectExpression::Star))
+                && !expressions.iter().any(|expression| {
+                    matches!(expression, ast::SelectExpression::Star) || qualified_star_prefix(expression).is_some()
+                })
         }
         ast::SelectClause::ValueConstructor(_) => true,
     };

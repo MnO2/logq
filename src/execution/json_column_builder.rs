@@ -34,6 +34,11 @@ impl JsonColumnBuilder {
         }
     }
 
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     pub(crate) fn begin_row(&mut self) {
         debug_assert!(self.len < BATCH_SIZE);
         self.len += 1;

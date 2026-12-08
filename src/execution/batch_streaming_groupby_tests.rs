@@ -70,9 +70,10 @@ fn streaming_invalid_interval_is_lazy_for_empty_null_and_missing_input() {
     let mut empty = make_operator(vec![], "invalid");
     assert!(empty.next_batch().unwrap().is_none());
     for value in [Value::Null, Value::Missing] {
-        let mut op = make_operator(vec![value.clone()], "invalid");
+        let mut op = make_operator(vec![value], "invalid");
         let batch = op.next_batch().unwrap().unwrap();
-        assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[0], 0), value);
+        // PartiQL §11.1.1: GROUP BY coerces MISSING group keys to NULL.
+        assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[0], 0), Value::Null);
     }
     let mut wrong_type = make_operator(vec![Value::Int(1)], "invalid");
     assert!(matches!(
@@ -744,8 +745,8 @@ fn time_bucket_groups_repeated_null_and_unsorted_keys_once() {
         actual,
         std::collections::HashMap::from([
             (t1, Value::Int(2)),
-            (Value::Null, Value::Int(2)),
-            (Value::Missing, Value::Int(1)),
+            // PartiQL §11.1.1: NULL (2 rows) and MISSING (1 row) unify into NULL (3 rows).
+            (Value::Null, Value::Int(3)),
             (t0, Value::Int(2))
         ])
     );
