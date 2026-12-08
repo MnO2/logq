@@ -1858,4 +1858,31 @@ fn test_deeply_nested_expressions_hit_depth_limit_instead_of_stack_overflow() {
         Err(nom::Err::Failure(e)) => assert_eq!(e.code, nom::error::ErrorKind::TooLarge),
         other => panic!("expected TooLarge depth limit error for deep setop parens, got {other:?}"),
     }
+
+    let deep_derived = format!(
+        "{}SELECT 1 FROM it{}",
+        "SELECT * FROM (".repeat(200),
+        ") AS s".repeat(200)
+    );
+    match query(&deep_derived) {
+        Err(nom::Err::Failure(e)) => assert_eq!(e.code, nom::error::ErrorKind::TooLarge),
+        other => panic!("expected TooLarge depth limit error for deep derived tables, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_derived_table_in_from_and_join() {
+    for sql in [
+        "SELECT * FROM (SELECT a FROM it) AS sub",
+        "SELECT * FROM (SELECT a FROM it) sub",
+        "SELECT * FROM(SELECT a FROM it)",
+        "SELECT * FROM a JOIN(SELECT b FROM t) b ON(a.id = b.b)",
+        "SELECT * FROM (SELECT a FROM t1 UNION ALL SELECT a FROM t2 ORDER BY a LIMIT 5) AS u",
+        "SELECT * FROM (SELECT a FROM t1) AS l, (SELECT b FROM t2) AS r",
+    ] {
+        assert_full_parse(query(sql), sql);
+    }
+
+    // Semicolon inside a derived table is rejected.
+    assert!(query("SELECT * FROM (SELECT a FROM it;) AS sub").is_err());
 }

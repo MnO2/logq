@@ -811,7 +811,7 @@ fn date_functions_return_values_or_errors_on_extreme_arguments() {
         limit + 1,
         i64::MAX,
     ];
-    let units = ["second", "minute", "hour", "day", "week"];
+    let units = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
     let intervals = ["1s", "15s", "1m", "5m", "1h", "2h", "1d", "2d", "7d", "4294967295d"];
     let unary = [
         "year",
@@ -839,7 +839,21 @@ fn date_functions_return_values_or_errors_on_extreme_arguments() {
         for name in unary {
             call(name, vec![timestamp.clone()]);
         }
-        for unit in ["year", "month", "day", "hour", "minute", "second"] {
+        for unit in [
+            "year",
+            "quarter",
+            "month",
+            "week",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "millisecond",
+            "dow",
+            "isodow",
+            "doy",
+            "epoch",
+        ] {
             call("date_part", vec![Value::String(unit.into()), timestamp.clone()]);
         }
         for interval in intervals {
@@ -872,5 +886,194 @@ fn date_functions_return_values_or_errors_on_extreme_arguments() {
         "{} calls panicked:\n{}",
         panicked.len(),
         panicked.join("\n")
+    );
+}
+
+#[test]
+fn test_date_trunc_week_month_quarter_year() {
+    let r = make_registry();
+    // 2024-05-15 is a Wednesday in Q2 (leap year) with a non-UTC offset.
+    let dt = make_datetime("2024-05-15T14:35:22.789+05:30");
+    assert_eq!(
+        r.call("date_trunc", &[Value::String("week".into()), dt.clone()]),
+        Ok(make_datetime("2024-05-13T00:00:00+05:30")),
+        "week truncates to Monday 00:00:00 in local offset"
+    );
+    assert_eq!(
+        r.call("date_trunc", &[Value::String("month".into()), dt.clone()]),
+        Ok(make_datetime("2024-05-01T00:00:00+05:30"))
+    );
+    assert_eq!(
+        r.call("date_trunc", &[Value::String("quarter".into()), dt.clone()]),
+        Ok(make_datetime("2024-04-01T00:00:00+05:30"))
+    );
+    assert_eq!(
+        r.call("date_trunc", &[Value::String("year".into()), dt]),
+        Ok(make_datetime("2024-01-01T00:00:00+05:30"))
+    );
+
+    // Sunday belongs to the ISO week starting 6 days earlier (Monday).
+    let sunday = make_datetime("2024-01-07T23:59:59Z");
+    assert_eq!(
+        r.call("date_trunc", &[Value::String("week".into()), sunday]),
+        Ok(make_datetime("2024-01-01T00:00:00Z"))
+    );
+    // Monday is unchanged in date (time zeroed).
+    let monday = make_datetime("2024-01-01T12:00:00Z");
+    assert_eq!(
+        r.call("date_trunc", &[Value::String("week".into()), monday]),
+        Ok(make_datetime("2024-01-01T00:00:00Z"))
+    );
+    // Quarter boundaries across Q1..Q4 including leap year Feb 29 / Mar 31.
+    for (input, expected) in [
+        ("2024-03-31T23:59:59Z", "2024-01-01T00:00:00Z"),
+        ("2024-06-30T10:00:00Z", "2024-04-01T00:00:00Z"),
+        ("2024-09-15T10:00:00Z", "2024-07-01T00:00:00Z"),
+        ("2024-12-31T23:59:59Z", "2024-10-01T00:00:00Z"),
+    ] {
+        assert_eq!(
+            r.call("date_trunc", &[Value::String("quarter".into()), make_datetime(input)]),
+            Ok(make_datetime(expected)),
+            "quarter({input})"
+        );
+    }
+    // Truncating before chrono's first instant returns NumericOverflow cleanly.
+    let early = first_instant(3_600);
+    for unit in ["week", "month", "quarter", "year"] {
+        assert_eq!(
+            r.call("date_trunc", &[Value::String(unit.into()), Value::DateTime(early)]),
+            Err(ExpressionError::NumericOverflow),
+            "date_trunc({unit}, early)"
+        );
+    }
+}
+
+#[test]
+fn test_date_part_extended_units() {
+    let r = make_registry();
+    // 2024-05-15 is Wednesday: dow=3 (Sun=0), isodow=3 (Mon=1), doy=136 (leap year), week=20, quarter=2.
+    let dt = make_datetime("2024-05-15T14:35:22.250+02:00");
+    let expected_epoch = chrono::DateTime::parse_from_rfc3339("2024-05-15T14:35:22.250+02:00")
+        .unwrap()
+        .timestamp() as f64
+        + 0.25;
+    for (unit, expected) in [
+        ("millisecond", 250.0),
+        ("milliseconds", 250.0),
+        ("week", 20.0),
+        ("weeks", 20.0),
+        ("quarter", 2.0),
+        ("quarters", 2.0),
+        ("dow", 3.0),
+        ("dayofweek", 3.0),
+        ("isodow", 3.0),
+        ("day_of_week", 3.0),
+        ("doy", 136.0),
+        ("dayofyear", 136.0),
+        ("day_of_year", 136.0),
+        ("epoch", expected_epoch),
+    ] {
+        assert_eq!(
+            r.call("date_part", &[Value::String(unit.into()), dt.clone()]),
+            Ok(Value::Float(OrderedFloat::from(expected))),
+            "date_part({unit})"
+        );
+    }
+
+    // Sunday distinguishes dow (0) from isodow (7).
+    let sunday = make_datetime("2024-05-19T00:00:00Z");
+    assert_eq!(
+        r.call("date_part", &[Value::String("dow".into()), sunday.clone()]),
+        Ok(Value::Float(OrderedFloat::from(0.0)))
+    );
+    assert_eq!(
+        r.call("date_part", &[Value::String("isodow".into()), sunday]),
+        Ok(Value::Float(OrderedFloat::from(7.0)))
+    );
+
+    // Pre-1970 subsecond timestamp epoch and millisecond.
+    let pre_epoch = make_datetime("1969-12-31T23:59:59.250Z");
+    assert_eq!(
+        r.call("date_part", &[Value::String("millisecond".into()), pre_epoch.clone()]),
+        Ok(Value::Float(OrderedFloat::from(250.0)))
+    );
+    assert_eq!(
+        r.call("date_part", &[Value::String("epoch".into()), pre_epoch]),
+        Ok(Value::Float(OrderedFloat::from(-0.75)))
+    );
+}
+
+#[test]
+fn test_date_add_and_diff_extended_units() {
+    let r = make_registry();
+    let jan31 = make_datetime("2024-01-31T12:34:56.789+05:30");
+    assert_eq!(
+        r.call(
+            "date_add",
+            &[Value::String("week".into()), Value::Int(2), jan31.clone()]
+        ),
+        Ok(make_datetime("2024-02-14T12:34:56.789+05:30"))
+    );
+    assert_eq!(
+        r.call(
+            "date_add",
+            &[Value::String("month".into()), Value::Int(1), jan31.clone()]
+        ),
+        Ok(make_datetime("2024-02-29T12:34:56.789+05:30")),
+        "Jan 31 + 1 month in leap year clamps to Feb 29"
+    );
+    assert_eq!(
+        r.call(
+            "date_add",
+            &[Value::String("quarter".into()), Value::Int(1), jan31.clone()]
+        ),
+        Ok(make_datetime("2024-04-30T12:34:56.789+05:30")),
+        "Jan 31 + 1 quarter clamps to Apr 30"
+    );
+    assert_eq!(
+        r.call(
+            "date_add",
+            &[
+                Value::String("year".into()),
+                Value::Int(1),
+                make_datetime("2024-02-29T08:00:00Z")
+            ]
+        ),
+        Ok(make_datetime("2025-02-28T08:00:00Z")),
+        "Feb 29 + 1 year clamps to Feb 28"
+    );
+    assert_eq!(
+        r.call(
+            "date_add",
+            &[
+                Value::String("month".into()),
+                Value::Int(-1),
+                make_datetime("2024-03-31T08:00:00Z")
+            ]
+        ),
+        Ok(make_datetime("2024-02-29T08:00:00Z"))
+    );
+    // Overflow checks return NumericOverflow cleanly.
+    for unit in ["week", "month", "quarter", "year"] {
+        assert_eq!(
+            r.call(
+                "date_add",
+                &[Value::String(unit.into()), Value::Int(i64::MAX), jan31.clone()]
+            ),
+            Err(ExpressionError::NumericOverflow),
+            "date_add({unit}, i64::MAX)"
+        );
+    }
+
+    // date_diff('week', ...) measures elapsed whole 7-day weeks.
+    let s = make_datetime("2024-01-01T00:00:00Z");
+    let e = make_datetime("2024-01-21T23:59:59Z");
+    assert_eq!(
+        r.call("date_diff", &[Value::String("week".into()), s.clone(), e.clone()]),
+        Ok(Value::Int(2))
+    );
+    assert_eq!(
+        r.call("date_diff", &[Value::String("week".into()), e, s]),
+        Ok(Value::Int(-2))
     );
 }

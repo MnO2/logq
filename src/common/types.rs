@@ -344,29 +344,53 @@ pub enum ParseDatePartError {
     UnknownDatePartUnit,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum DatePartUnit {
+    Millisecond,
     Second,
     Minute,
     Hour,
     Day,
+    Week,
     Month,
+    Quarter,
     Year,
+    Dow,
+    IsoDow,
+    Doy,
+    Epoch,
 }
 
 pub(crate) fn parse_date_part_unit(s: &str) -> ParseDatePartResult<DatePartUnit> {
-    if s.eq_ignore_ascii_case("second") {
+    if s.eq_ignore_ascii_case("millisecond") || s.eq_ignore_ascii_case("milliseconds") {
+        Ok(DatePartUnit::Millisecond)
+    } else if s.eq_ignore_ascii_case("second") || s.eq_ignore_ascii_case("seconds") {
         Ok(DatePartUnit::Second)
-    } else if s.eq_ignore_ascii_case("minute") {
+    } else if s.eq_ignore_ascii_case("minute") || s.eq_ignore_ascii_case("minutes") {
         Ok(DatePartUnit::Minute)
-    } else if s.eq_ignore_ascii_case("hour") {
+    } else if s.eq_ignore_ascii_case("hour") || s.eq_ignore_ascii_case("hours") {
         Ok(DatePartUnit::Hour)
-    } else if s.eq_ignore_ascii_case("day") {
+    } else if s.eq_ignore_ascii_case("day") || s.eq_ignore_ascii_case("days") {
         Ok(DatePartUnit::Day)
-    } else if s.eq_ignore_ascii_case("month") {
+    } else if s.eq_ignore_ascii_case("week") || s.eq_ignore_ascii_case("weeks") {
+        Ok(DatePartUnit::Week)
+    } else if s.eq_ignore_ascii_case("month") || s.eq_ignore_ascii_case("months") {
         Ok(DatePartUnit::Month)
-    } else if s.eq_ignore_ascii_case("year") {
+    } else if s.eq_ignore_ascii_case("quarter") || s.eq_ignore_ascii_case("quarters") {
+        Ok(DatePartUnit::Quarter)
+    } else if s.eq_ignore_ascii_case("year") || s.eq_ignore_ascii_case("years") {
         Ok(DatePartUnit::Year)
+    } else if s.eq_ignore_ascii_case("dow") || s.eq_ignore_ascii_case("dayofweek") {
+        Ok(DatePartUnit::Dow)
+    } else if s.eq_ignore_ascii_case("isodow") || s.eq_ignore_ascii_case("day_of_week") {
+        Ok(DatePartUnit::IsoDow)
+    } else if s.eq_ignore_ascii_case("doy")
+        || s.eq_ignore_ascii_case("dayofyear")
+        || s.eq_ignore_ascii_case("day_of_year")
+    {
+        Ok(DatePartUnit::Doy)
+    } else if s.eq_ignore_ascii_case("epoch") {
+        Ok(DatePartUnit::Epoch)
     } else {
         Err(ParseDatePartError::UnknownDatePartUnit)
     }

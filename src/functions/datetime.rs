@@ -434,14 +434,24 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     let dt = extract_timestamp(&args[1])?;
                     let date_part_unit = common::types::parse_date_part_unit(date_part_unit_str)?;
 
-                    match date_part_unit {
-                        common::types::DatePartUnit::Second => Ok(Value::Float(OrderedFloat::from(dt.second() as f64))),
-                        common::types::DatePartUnit::Minute => Ok(Value::Float(OrderedFloat::from(dt.minute() as f64))),
-                        common::types::DatePartUnit::Hour => Ok(Value::Float(OrderedFloat::from(dt.hour() as f64))),
-                        common::types::DatePartUnit::Day => Ok(Value::Float(OrderedFloat::from(dt.day() as f64))),
-                        common::types::DatePartUnit::Month => Ok(Value::Float(OrderedFloat::from(dt.month() as f64))),
-                        common::types::DatePartUnit::Year => Ok(Value::Float(OrderedFloat::from(dt.year() as f64))),
-                    }
+                    let part = match date_part_unit {
+                        common::types::DatePartUnit::Millisecond => dt.timestamp_subsec_millis() as f64,
+                        common::types::DatePartUnit::Second => dt.second() as f64,
+                        common::types::DatePartUnit::Minute => dt.minute() as f64,
+                        common::types::DatePartUnit::Hour => dt.hour() as f64,
+                        common::types::DatePartUnit::Day => dt.day() as f64,
+                        common::types::DatePartUnit::Week => dt.iso_week().week() as f64,
+                        common::types::DatePartUnit::Month => dt.month() as f64,
+                        common::types::DatePartUnit::Quarter => ((dt.month() - 1) / 3 + 1) as f64,
+                        common::types::DatePartUnit::Year => dt.year() as f64,
+                        common::types::DatePartUnit::Dow => dt.weekday().num_days_from_sunday() as f64,
+                        common::types::DatePartUnit::IsoDow => (dt.weekday().num_days_from_monday() + 1) as f64,
+                        common::types::DatePartUnit::Doy => dt.ordinal() as f64,
+                        common::types::DatePartUnit::Epoch => {
+                            dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1_000_000_000.0
+                        }
+                    };
+                    Ok(Value::Float(OrderedFloat::from(part)))
                 }
                 _ => Err(ExpressionError::InvalidArguments),
             }),
@@ -575,29 +585,47 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(unit), Value::Int(amount)) => {
                 let dt = extract_timestamp(&args[2])?;
-                let duration = if unit.eq_ignore_ascii_case("second") {
-                    TimeDelta::try_seconds(*amount)
-                } else if unit.eq_ignore_ascii_case("minute") {
-                    TimeDelta::try_minutes(*amount)
-                } else if unit.eq_ignore_ascii_case("hour") {
-                    TimeDelta::try_hours(*amount)
-                } else if unit.eq_ignore_ascii_case("day") {
-                    TimeDelta::try_days(*amount)
-                } else {
-                    return Err(ExpressionError::InvalidArguments);
+                let add_months = |months: i64| -> Option<chrono::DateTime<chrono::FixedOffset>> {
+                    let cur_months = i64::from(dt.year()) * 12 + i64::from(dt.month() - 1);
+                    let total_months = cur_months.checked_add(months)?;
+                    let new_year = i32::try_from(total_months.div_euclid(12)).ok()?;
+                    let new_month = (total_months.rem_euclid(12) + 1) as u32;
+                    let new_day = dt.day().min(days_in_month(new_year, new_month));
+                    let day_delta = days_from_civil(new_year, new_month, new_day)
+                        - days_from_civil(dt.year(), dt.month(), dt.day());
+                    TimeDelta::try_days(day_delta).and_then(|delta| dt.checked_add_signed(delta))
                 };
                 // An amount outside `TimeDelta` (±i64::MAX milliseconds) or a result outside
                 // chrono's years -262143 to 262142 overflows, as checked Int64 arithmetic does.
-                duration
-                    .and_then(|duration| dt.checked_add_signed(duration))
-                    .map(Value::DateTime)
-                    .ok_or(ExpressionError::NumericOverflow)
+                let shifted = if unit.eq_ignore_ascii_case("second") {
+                    TimeDelta::try_seconds(*amount).and_then(|d| dt.checked_add_signed(d))
+                } else if unit.eq_ignore_ascii_case("minute") {
+                    TimeDelta::try_minutes(*amount).and_then(|d| dt.checked_add_signed(d))
+                } else if unit.eq_ignore_ascii_case("hour") {
+                    TimeDelta::try_hours(*amount).and_then(|d| dt.checked_add_signed(d))
+                } else if unit.eq_ignore_ascii_case("day") {
+                    TimeDelta::try_days(*amount).and_then(|d| dt.checked_add_signed(d))
+                } else if unit.eq_ignore_ascii_case("week") {
+                    amount
+                        .checked_mul(7)
+                        .and_then(TimeDelta::try_days)
+                        .and_then(|d| dt.checked_add_signed(d))
+                } else if unit.eq_ignore_ascii_case("month") {
+                    add_months(*amount)
+                } else if unit.eq_ignore_ascii_case("quarter") {
+                    amount.checked_mul(3).and_then(add_months)
+                } else if unit.eq_ignore_ascii_case("year") {
+                    amount.checked_mul(12).and_then(add_months)
+                } else {
+                    return Err(ExpressionError::InvalidArguments);
+                };
+                shifted.map(Value::DateTime).ok_or(ExpressionError::NumericOverflow)
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
 
-    // date_diff: date_diff(unit, start, end) -> Int
+    // date_diff: date_diff(unit, start, end) -> Int (elapsed whole units, truncated toward zero)
     registry.register(FunctionDef {
         name: "date_diff".to_string(),
         arity: Arity::Exact(3),
@@ -615,6 +643,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     diff.num_hours()
                 } else if unit.eq_ignore_ascii_case("day") {
                     diff.num_days()
+                } else if unit.eq_ignore_ascii_case("week") {
+                    diff.num_weeks()
                 } else {
                     return Err(ExpressionError::InvalidArguments);
                 };
@@ -632,6 +662,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| match &args[0] {
             Value::String(unit) => {
                 let dt = extract_timestamp(&args[1])?;
+                let truncate_day = || {
+                    dt.with_nanosecond(0)
+                        .and_then(|d| d.with_second(0))
+                        .and_then(|d| d.with_minute(0))
+                        .and_then(|d| d.with_hour(0))
+                };
+                let truncate_days_back =
+                    |days_back: i64| truncate_day().and_then(|d| d.checked_sub_signed(TimeDelta::days(days_back)));
                 let truncated = if unit.eq_ignore_ascii_case("second") {
                     dt.with_nanosecond(0)
                 } else if unit.eq_ignore_ascii_case("minute") {
@@ -641,10 +679,20 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                         .and_then(|d| d.with_second(0))
                         .and_then(|d| d.with_minute(0))
                 } else if unit.eq_ignore_ascii_case("day") {
-                    dt.with_nanosecond(0)
-                        .and_then(|d| d.with_second(0))
-                        .and_then(|d| d.with_minute(0))
-                        .and_then(|d| d.with_hour(0))
+                    truncate_day()
+                } else if unit.eq_ignore_ascii_case("week") {
+                    // ISO week starts on Monday 00:00:00 in the timestamp's local offset.
+                    truncate_days_back(i64::from(dt.weekday().num_days_from_monday()))
+                } else if unit.eq_ignore_ascii_case("month") {
+                    truncate_days_back(i64::from(dt.day() - 1))
+                } else if unit.eq_ignore_ascii_case("quarter") {
+                    let q_start_month = ((dt.month() - 1) / 3) * 3 + 1;
+                    let days_back =
+                        days_from_civil(dt.year(), dt.month(), dt.day()) - days_from_civil(dt.year(), q_start_month, 1);
+                    truncate_days_back(days_back)
+                } else if unit.eq_ignore_ascii_case("year") {
+                    let days_back = days_from_civil(dt.year(), dt.month(), dt.day()) - days_from_civil(dt.year(), 1, 1);
+                    truncate_days_back(days_back)
                 } else {
                     return Err(ExpressionError::InvalidArguments);
                 };

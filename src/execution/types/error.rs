@@ -101,8 +101,6 @@ pub enum ExpressionError {
     UnknownFunction,
     #[error("Invalid Star")]
     InvalidStar,
-    #[error("Missing Else")]
-    MissingElse,
     #[error("Type Mismatch")]
     TypeMismatch,
     #[error("{0}")]
@@ -111,8 +109,6 @@ pub enum ExpressionError {
     TimeIntervalNotSupported,
     #[error("Zero TimeInterval")]
     TimeIntervalZero,
-    #[error("DatePartUnit Not Supported Yet")]
-    DatePartUnitNotSupported,
     #[error("{0}")]
     ParseDatePart(#[from] common::types::ParseDatePartError),
     /// A scalar subquery produced a second row (SQL requires at most one).

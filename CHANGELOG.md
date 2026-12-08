@@ -11,6 +11,16 @@
 - **Qualified star projection (`SELECT x.*`, PartiQL Spec §6.3.2)**:
   - Unaliased `SELECT x.*`, `SELECT t.*`, `SELECT a.*, b.w`, `SELECT nested.*`, and `SELECT t.nested.*` now expand the table alias's or nested object's attributes into the output tuple (and wrap non-object scalars into synthetic `_1`, `_2`, ... columns) instead of returning `{"_0": [...]}`. Aliased forms (`SELECT nested.* AS values`) preserve PartiQL path-wildcard array semantics.
 
+### Added
+
+- **Derived tables (`FROM (SELECT ...)` / `JOIN (SELECT ...)`)**:
+  - Added full parser, AST desugaring, non-LATERAL correlation validation, and logical planning support for subqueries in `FROM` and `JOIN` clauses (optional `[AS] alias`, nested derived tables, `UNION`/`ORDER BY`/`LIMIT`, CTE references, `SELECT sub.*`, and weighted parse-depth guarding against stack overflow).
+- **Extended datetime units across scalar functions and vectorized batch kernels**:
+  - `date_trunc`: added `week` (ISO Monday 00:00:00), `month`, `quarter`, and `year` (local-offset preserving and overflow-safe at chrono boundaries).
+  - `date_part`: added `millisecond`, `week`, `quarter`, `dow`/`dayofweek` (0=Sun..6=Sat), `isodow`/`day_of_week` (1=Mon..7=Sun), `doy`/`dayofyear`/`day_of_year` (1..366), and `epoch` across scalar evaluation and `TypedColumn::{DateTime, Utf8, DictUtf8}` batch kernels.
+  - `date_add`: added `week`, `month`, `quarter`, and `year` (with end-of-month clamping and checked overflow).
+  - `date_diff`: added `week`, and documented elapsed-whole-unit semantics (vs DuckDB's calendar-boundary count) plus the `256 KiB` recommended `--max-memory` floor for mixed-type JSON inputs.
+
 ### Fixed
 
 - **Parser & AST lowering**:
@@ -27,6 +37,7 @@
 - **Formal verification, CI, packaging & docs**:
   - Updated the Lean 4 model and proofs to **354 audited theorems** (`Value.gkey_coerceMissingToNull`, `evalCond_isNull_absent`, `having_pushdown_isMissing_unsound`) and synced PartiQL conformance cases.
   - Fixed `.github/workflows/CI.yml` clippy to pass `--all-features`, `.gitignore` to whitelist `data/*.log`, `Cargo.toml` crate packaging excludes, and stale documentation references (`README.md`, `docs/architecture.md`, `docs/verification.md`).
+  - Removed verified dead code (`ExpressionError::{MissingElse, DatePartUnitNotSupported}`, unused `execution_pipeline`/`execution_pipeline_with_variables` and `run_to_records` wrappers, and 5 unreferenced SIMD kernels in `src/simd/kernels.rs`) and unreferenced legacy files (`tests/*.txt`, `scripts/elb_log_generator.rb`).
 
 ## 0.4.0 - 2026-12-07
 

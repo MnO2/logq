@@ -89,3 +89,4 @@ against `input.jsonl` and checks its complete expected answer. Regenerate with
 | group_by_null_missing | `select optional, count(*) as n from it group by optional order by optional asc` |
 | distinct_null_missing | `select distinct optional from it order by optional asc` |
 | qualified_star | `select x.* from it as x where x.uid = 2` |
+| derived_table_from | `select sub.category, sub.n from (select category, count(*) as n from it group by category) as sub where sub.n > 1 order by sub.category asc` |

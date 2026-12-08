@@ -54,18 +54,24 @@ pub(crate) fn take_last_limit_kind() -> Option<ParseLimitKind> {
     LAST_LIMIT_KIND.with(|kind| kind.replace(None))
 }
 
-struct DepthGuard;
+struct DepthGuard {
+    weight: usize,
+}
 
 impl DepthGuard {
     fn enter(input: &str) -> Result<Self, nom::Err<nom::error::Error<&str>>> {
+        Self::enter_weight(input, 1)
+    }
+
+    fn enter_weight(input: &str, weight: usize) -> Result<Self, nom::Err<nom::error::Error<&str>>> {
         PARSE_DEPTH.with(|depth| {
             let current = depth.get();
-            if current >= MAX_PARSE_DEPTH {
+            if current.saturating_add(weight) > MAX_PARSE_DEPTH {
                 LAST_LIMIT_KIND.with(|k| k.set(Some(ParseLimitKind::NestingDepth)));
                 Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)))
             } else {
-                depth.set(current + 1);
-                Ok(Self)
+                depth.set(current + weight);
+                Ok(Self { weight })
             }
         })
     }
@@ -73,7 +79,7 @@ impl DepthGuard {
 
 impl Drop for DepthGuard {
     fn drop(&mut self) {
-        PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(self.weight)));
     }
 }
 
@@ -668,30 +674,50 @@ fn non_keyword_table_alias(input: &str) -> IResult<&str, &str, nom::error::Error
     }
 }
 
+fn table_reference_alias(i: &str) -> IResult<&str, Option<&str>, nom::error::Error<&str>> {
+    opt(alt((
+        preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier),
+        preceded(ws1, non_keyword_table_alias),
+    )))(i)
+}
+
+fn derived_table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Error<&str>> {
+    let (i, _) = char('(')(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, sub) = query_inner(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, _) = char(')')(i)?;
+    let (i, as_clause) = table_reference_alias(i)?;
+    Ok((i, ast::TableReference::new_subquery(sub, as_clause.map(str::to_string))))
+}
+
 fn table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Error<&str>> {
-    map(
-        tuple((
-            path_expr,
-            opt(alt((
-                preceded(tuple((ws0, tag_no_case("as"), ws1)), identifier),
-                preceded(ws1, non_keyword_table_alias),
-            ))),
-            opt(preceded(tuple((ws0, tag_no_case("at"), ws1)), identifier)),
-        )),
-        |(path_expr, as_clause, at_clause)| {
-            ast::TableReference::new(
+    alt((
+        derived_table_reference,
+        map(
+            tuple((
                 path_expr,
-                as_clause.map(|s| s.to_string()),
-                at_clause.map(|s| s.to_string()),
-            )
-        },
-    )(i)
+                table_reference_alias,
+                opt(preceded(tuple((ws0, tag_no_case("at"), ws1)), identifier)),
+            )),
+            |(path_expr, as_clause, at_clause)| {
+                ast::TableReference::new(
+                    path_expr,
+                    as_clause.map(|s| s.to_string()),
+                    at_clause.map(|s| s.to_string()),
+                )
+            },
+        ),
+    ))(i)
 }
 
 fn table_reference_separator(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
     alt((
         map(preceded(ws0, char(',')), |_| ()),
-        map(tuple((ws1, tag_no_case("cross"), ws1, tag_no_case("join"))), |_| ()),
+        map(
+            tuple((ws1, tag_no_case("cross"), ws1, tag_no_case("join"), keyword_boundary)),
+            |_| (),
+        ),
     ))(i)
 }
 
@@ -719,11 +745,13 @@ fn left_join_clause(
     // Optional "OUTER" keyword
     let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Left, right_ref, Some(on_condition))))
@@ -738,11 +766,13 @@ fn inner_join_clause(
     // Optional "INNER" keyword
     let (i, _) = opt(terminated(tag_no_case("inner"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Inner, right_ref, Some(on_condition))))
@@ -758,11 +788,13 @@ fn right_join_clause(
     // Optional "OUTER" keyword
     let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Right, right_ref, Some(on_condition))))
@@ -777,11 +809,13 @@ fn full_join_clause(
     let (i, _) = ws1(i)?;
     let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
     let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, on_condition) = expression(i)?;
 
     Ok((i, (JoinType::Full, right_ref, Some(on_condition))))
@@ -889,7 +923,8 @@ fn order_by_clause(i: &str) -> IResult<&str, ast::OrderByExpression, nom::error:
 fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("from")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (mut i, mut result) = table_reference_list(i)?;
 
     // Parse zero or more JOIN clauses (LEFT, RIGHT, INNER, CROSS, `,`, or bare JOIN) chained after the base
@@ -1405,6 +1440,10 @@ fn select_clause_expression_list(i: &str) -> IResult<&str, ast::SelectClause, no
 }
 
 fn select_core(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
+    // Full SELECT recursion goes through query_inner -> set_op -> select_core -> from_clause ->
+    // derived_table_reference (each carrying larger debug frames than bare expression parens).
+    // Charge 3 depth units so nested SELECTs hit TooLarge well before any thread stack limit.
+    let _depth = DepthGuard::enter_weight(i, 3)?;
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("select")(i)?;
     let (i, _) = ws1(i)?;
@@ -1415,13 +1454,11 @@ fn select_core(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error
     })(i)?;
     let distinct = distinct.unwrap_or(false);
 
-    let (i, (select_clause, from_cl, where_expr, group_by_expr, having_expr)) = tuple((
-        alt((value_constructor, select_clause_expression_list)),
-        from_clause,
-        opt(where_expression),
-        opt(group_by_expression),
-        opt(having_expression),
-    ))(i)?;
+    let (i, select_clause) = alt((value_constructor, select_clause_expression_list))(i)?;
+    let (i, from_cl) = from_clause(i)?;
+    let (i, where_expr) = opt(where_expression)(i)?;
+    let (i, group_by_expr) = opt(group_by_expression)(i)?;
+    let (i, having_expr) = opt(having_expression)(i)?;
 
     Ok((
         i,

@@ -37,13 +37,18 @@ impl QueryScope {
         having_referenced: impl IntoIterator<Item = String>,
     ) -> Self {
         let table_refs = query.from_clause.collect_table_references();
-        let uses_cte_source = table_refs.iter().any(|table_ref| {
-            matches!(
-                table_ref.path_expr.path_segments.first(),
+        let uses_cte_source = table_refs.iter().any(|table_ref| match &table_ref.source {
+            ast::TableSource::Subquery(_) => true,
+            ast::TableSource::Path(path_expr) => matches!(
+                path_expr.path_segments.first(),
                 Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
-            )
+            ),
         });
-        let local_aliases: HashSet<String> = table_refs.into_iter().map(get_alias_for_ref).collect();
+        let local_aliases: HashSet<String> = table_refs
+            .into_iter()
+            .map(get_alias_for_ref)
+            .filter(|alias| !alias.is_empty())
+            .collect();
         let query_aliases = collect_query_aliases(query, having_referenced);
         let referenced_input_columns = collect_referenced_input_columns(query, &local_aliases);
         let forbidden_outer_aliases: HashSet<String> = outer_aliases
@@ -110,6 +115,7 @@ pub(super) fn derive_plan_ctx<'a>(base: &PlanCtx<'a>, parsing: &'a common::Parsi
         parsing,
         ctes: base.ctes,
         uses_cte_source: base.uses_cte_source,
+        outer_aliases: base.outer_aliases,
         forbidden_outer_aliases: base.forbidden_outer_aliases,
         enclosing_aliases: base.enclosing_aliases,
     }

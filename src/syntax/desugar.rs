@@ -78,9 +78,16 @@ fn desugar_order_by(order_by: OrderByExpression) -> OrderByExpression {
     )
 }
 
+fn desugar_table_ref(mut table_ref: TableReference) -> TableReference {
+    if let TableSource::Subquery(sub) = table_ref.source {
+        table_ref.source = TableSource::Subquery(Box::new(desugar_query(*sub)));
+    }
+    table_ref
+}
+
 fn desugar_from_clause(from: FromClause) -> FromClause {
     match from {
-        FromClause::Tables(_) => from,
+        FromClause::Tables(refs) => FromClause::Tables(refs.into_iter().map(desugar_table_ref).collect()),
         FromClause::Join {
             left,
             right,
@@ -88,7 +95,7 @@ fn desugar_from_clause(from: FromClause) -> FromClause {
             condition,
         } => FromClause::Join {
             left: Box::new(desugar_from_clause(*left)),
-            right,
+            right: desugar_table_ref(right),
             join_type,
             condition: condition.map(desugar_expr),
         },

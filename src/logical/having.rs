@@ -74,7 +74,9 @@ pub(super) fn reserved_names(query: &ast::SelectStatement) -> HashSet<String> {
         }
     }
     for reference in query.from_clause.collect_table_references() {
-        reserve_path(&reference.path_expr, &mut reserved);
+        if let ast::TableSource::Path(ref path_expr) = reference.source {
+            reserve_path(path_expr, &mut reserved);
+        }
         for alias in [&reference.as_clause, &reference.at_clause].into_iter().flatten() {
             reserved.insert(alias.clone());
         }
@@ -416,7 +418,12 @@ pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> Parse
         .from_clause
         .collect_table_references()
         .into_iter()
-        .map(|tr| tr.as_clause.clone().unwrap_or_else(|| tr.path_expr.unwrap_last()))
+        .filter_map(|tr| {
+            tr.as_clause.clone().or_else(|| match &tr.source {
+                ast::TableSource::Path(path_expr) => Some(path_expr.unwrap_last()),
+                ast::TableSource::Subquery(_) => None,
+            })
+        })
         .collect();
     let group_as = query
         .group_by_exprs_opt
@@ -761,7 +768,9 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
         }
     }
     for reference in query.from_clause.collect_table_references() {
-        reserve_path(&reference.path_expr, &mut reserved);
+        if let ast::TableSource::Path(ref path_expr) = reference.source {
+            reserve_path(path_expr, &mut reserved);
+        }
         for alias in [&reference.as_clause, &reference.at_clause].into_iter().flatten() {
             reserved.insert(alias.clone());
         }

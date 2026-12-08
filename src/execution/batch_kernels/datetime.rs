@@ -66,32 +66,85 @@ pub(super) fn date_part_column(
     };
     let extract_part = |p: ParsedRfc3339| -> f64 {
         match unit {
+            DatePartUnit::Millisecond => (p.nanos / 1_000_000) as f64,
             DatePartUnit::Second => p.second as f64,
             DatePartUnit::Minute => p.minute as f64,
             DatePartUnit::Hour => p.hour as f64,
             DatePartUnit::Day => p.day as f64,
+            DatePartUnit::Week => chrono::NaiveDate::from_ymd_opt(p.year, p.month, p.day)
+                .expect("validated date")
+                .iso_week()
+                .week() as f64,
             DatePartUnit::Month => p.month as f64,
+            DatePartUnit::Quarter => ((p.month - 1) / 3 + 1) as f64,
             DatePartUnit::Year => p.year as f64,
+            DatePartUnit::Dow => chrono::NaiveDate::from_ymd_opt(p.year, p.month, p.day)
+                .expect("validated date")
+                .weekday()
+                .num_days_from_sunday() as f64,
+            DatePartUnit::IsoDow => {
+                (chrono::NaiveDate::from_ymd_opt(p.year, p.month, p.day)
+                    .expect("validated date")
+                    .weekday()
+                    .num_days_from_monday()
+                    + 1) as f64
+            }
+            DatePartUnit::Doy => chrono::NaiveDate::from_ymd_opt(p.year, p.month, p.day)
+                .expect("validated date")
+                .ordinal() as f64,
+            DatePartUnit::Epoch => {
+                (p.utc_secs() - i64::from(p.offset_secs)) as f64 + f64::from(p.nanos) / 1_000_000_000.0
+            }
         }
     };
     let mut out = vec![0.0f64; len];
     match column {
         TypedColumn::DateTime { data, .. } => {
             for row in set_rows(&rows) {
-                let secs = data[row].div_euclid(1_000_000);
+                let micros = data[row];
+                let secs = micros.div_euclid(1_000_000);
+                let subsec_micros = micros.rem_euclid(1_000_000) as u32;
                 out[row] = match unit {
+                    DatePartUnit::Millisecond => (subsec_micros / 1_000) as f64,
                     DatePartUnit::Second => secs.rem_euclid(60) as f64,
                     DatePartUnit::Minute => (secs.rem_euclid(3600) / 60) as f64,
                     DatePartUnit::Hour => (secs.rem_euclid(86400) / 3600) as f64,
                     DatePartUnit::Day => chrono::DateTime::from_timestamp(secs, 0)
                         .expect("valid timestamp")
                         .day() as f64,
+                    DatePartUnit::Week => chrono::DateTime::from_timestamp(secs, 0)
+                        .expect("valid timestamp")
+                        .iso_week()
+                        .week() as f64,
                     DatePartUnit::Month => chrono::DateTime::from_timestamp(secs, 0)
                         .expect("valid timestamp")
                         .month() as f64,
+                    DatePartUnit::Quarter => {
+                        ((chrono::DateTime::from_timestamp(secs, 0)
+                            .expect("valid timestamp")
+                            .month()
+                            - 1)
+                            / 3
+                            + 1) as f64
+                    }
                     DatePartUnit::Year => chrono::DateTime::from_timestamp(secs, 0)
                         .expect("valid timestamp")
                         .year() as f64,
+                    DatePartUnit::Dow => chrono::DateTime::from_timestamp(secs, 0)
+                        .expect("valid timestamp")
+                        .weekday()
+                        .num_days_from_sunday() as f64,
+                    DatePartUnit::IsoDow => {
+                        (chrono::DateTime::from_timestamp(secs, 0)
+                            .expect("valid timestamp")
+                            .weekday()
+                            .num_days_from_monday()
+                            + 1) as f64
+                    }
+                    DatePartUnit::Doy => chrono::DateTime::from_timestamp(secs, 0)
+                        .expect("valid timestamp")
+                        .ordinal() as f64,
+                    DatePartUnit::Epoch => secs as f64 + f64::from(subsec_micros * 1_000) / 1_000_000_000.0,
                 };
             }
         }

@@ -1299,28 +1299,6 @@ pub(crate) fn run_to_vec(
 }
 
 #[cfg(feature = "bench-internals")]
-pub fn run_to_records(
-    query_str: &str,
-    data_sources: common::types::DataSourceRegistry,
-    threads: usize,
-) -> AppResult<Vec<Vec<(String, common::types::Value)>>> {
-    let q = parse_query_input(query_str)?;
-
-    let registry = Arc::new(functions::register_all()?);
-    let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let (physical_plan, variables) = node.physical();
-
-    let mut stream = physical_plan.get(variables, registry, threads)?;
-    let mut results = Vec::new();
-
-    while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
-        results.push(record.to_tuples());
-    }
-
-    Ok(results)
-}
-
-#[cfg(feature = "bench-internals")]
 pub fn run_to_records_with_registry(
     query_str: &str,
     data_sources: common::types::DataSourceRegistry,

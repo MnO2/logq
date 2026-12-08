@@ -21,10 +21,6 @@ struct StarPlan<'a> {
 }
 
 impl Node {
-    pub fn execution_pipeline(&self) -> ExecutionPipeline {
-        self.execution_pipeline_with_variables(&Variables::new())
-    }
-
     /// `SELECT * FROM <JSONL files> [WHERE p] [ORDER BY k, …] [LIMIT n] [OFFSET m]`, where the
     /// sort keys are fields of the records. A LIMIT without ORDER BY is excluded (it must stay
     /// demand-driven on the row reader), and so is LIMIT 0, which reads nothing.
@@ -175,10 +171,6 @@ impl Node {
             None => stream,
         };
         Some(Ok(ExecutionStream::StarLines(stream)))
-    }
-
-    pub fn execution_pipeline_with_variables(&self, variables: &Variables) -> ExecutionPipeline {
-        self.execution_pipeline_with_variables_and_memory(variables, None)
     }
 
     pub fn execution_pipeline_with_variables_and_memory(

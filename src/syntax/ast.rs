@@ -167,8 +167,14 @@ impl PathExpr {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) enum TableSource {
+    Path(PathExpr),
+    Subquery(Box<Query>),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct TableReference {
-    pub(crate) path_expr: PathExpr,
+    pub(crate) source: TableSource,
     pub(crate) as_clause: Option<String>,
     pub(crate) at_clause: Option<String>,
 }
@@ -176,9 +182,17 @@ pub(crate) struct TableReference {
 impl TableReference {
     pub fn new(path_expr: PathExpr, as_clause: Option<String>, at_clause: Option<String>) -> Self {
         TableReference {
-            path_expr,
+            source: TableSource::Path(path_expr),
             as_clause,
             at_clause,
+        }
+    }
+
+    pub(crate) fn new_subquery(query: Query, as_clause: Option<String>) -> Self {
+        TableReference {
+            source: TableSource::Subquery(Box::new(query)),
+            as_clause,
+            at_clause: None,
         }
     }
 }

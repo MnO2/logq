@@ -224,7 +224,8 @@ from requests req
 left join routes as rt
   on req.route_id = rt.id and req.status >= rt.min_status
 
--- Scalar, IN, and EXISTS subqueries (non-correlated)
+-- Derived tables in FROM / JOIN, plus scalar, IN, and EXISTS subqueries (non-correlated)
+select sub.service, sub.n from (select service, count(*) as n from it group by service) as sub where sub.n > 10
 select * from it where sent_bytes > (select avg(sent_bytes) from it)
 select * from it where route_id not in (select id from ignored_routes)
 
@@ -257,9 +258,9 @@ select time_bucket('5m', ts) as bucket, count(*) as n from it group by bucket   
 select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 ```
 
-`CAST` targets are `int`/`integer`, `float`, `varchar`/`string`, `boolean`/`bool`, and `timestamp` (alias `datetime`). The date and time functions and `CAST(x AS TIMESTAMP)` read ISO 8601 / RFC 3339 text: `YYYY-MM-DD`, optionally followed by `T` (or `t`, or a space) and `hh:mm:ss` with an optional `.` fraction, then an optional offset `Z`, `+hh:mm`, `+hhmm` or `+hh` (or `-`), possibly after a space, so logq's own output (`2026-07-11 00:05:00 +00:00`) reads back. Without an offset a timestamp is UTC; a date alone is its midnight. Leap seconds (`23:59:60`) and a comma before the fraction are rejected, as in DuckDB. Text that is not a timestamp is an error in row order (`Type Mismatch` for a cast, `Invalid Arguments` for a function); `try_cast` gives `NULL` instead. Timestamps keep their offset: grouping compares instants and `time_bucket` works on the timestamp's own clock, while DuckDB's `::timestamp` drops the offset, so the two agree whenever a column uses one offset throughout.
+`CAST` targets are `int`/`integer`, `float`, `varchar`/`string`, `boolean`/`bool`, and `timestamp` (alias `datetime`). The date and time functions and `CAST(x AS TIMESTAMP)` read ISO 8601 / RFC 3339 text: `YYYY-MM-DD`, optionally followed by `T` (or `t`, or a space) and `hh:mm:ss` with an optional `.` fraction, then an optional offset `Z`, `+hh:mm`, `+hhmm` or `+hh` (or `-`), possibly after a space, so logq's own output (`2026-07-11 00:05:00 +00:00`) reads back. Without an offset a timestamp is UTC; a date alone is its midnight. Leap seconds (`23:59:60`) and a comma before the fraction are rejected, as in DuckDB. Text that is not a timestamp is an error in row order (`Type Mismatch` for a cast, `Invalid Arguments` for a function); `try_cast` gives `NULL` instead. Timestamps keep their offset: grouping compares instants and `time_bucket`, `date_trunc`, and `date_part` work on the timestamp's own clock, while DuckDB's `::timestamp` drops the offset, so the two agree whenever a column uses one offset throughout. `date_trunc` and `date_add` accept `second`, `minute`, `hour`, `day`, `week` (ISO Monday), `month`, `quarter`, and `year`; `date_part` also accepts `millisecond`, `dow` (0=Sunday..6=Saturday), `isodow`/`day_of_week` (1=Monday..7=Sunday), `doy`/`day_of_year` (1..366), and `epoch`. `date_diff` accepts `second`, `minute`, `hour`, `day`, and `week` and measures **elapsed whole units** truncated toward zero (unlike DuckDB's calendar-boundary count).
 
-**Scalar functions:** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_path_segments`, `url_path_bucket`, `time_bucket`, `date_part`, `host_name`, `host_port`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`.
+**Scalar functions:** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_path_segments`, `url_path_bucket`, `time_bucket`, `date_part`, `date_trunc`, `date_add`, `date_diff`, `from_unixtime`, `to_unixtime`, `now`, `host_name`, `host_port`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`.
 
 **Aggregate functions:** `count(*)` / `count([distinct] expr)`, `sum([distinct] expr)`, `avg([distinct] expr)`, `min(expr)`, `max(expr)`, `first(expr)`, `last(expr)`, `percentile_disc(p) within group (order by expr)`, `approx_percentile(p) within group (order by expr)`, `approx_count_distinct(expr)`.
 
@@ -283,7 +284,7 @@ logq query 'select request_id, count(*) from it group by request_id' \
   --table it:jsonl=large.jsonl --max-memory 128MiB --output ndjson
 ```
 
-When `--max-memory` is at least `128 KiB`, worker parallelism scales to fit the budget (with backpressure on streaming queues) and all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
+When `--max-memory` is at least `128 KiB` (use at least `256 KiB` for mixed-type JSON inputs whose heterogeneous columns require larger per-batch buffers), worker parallelism scales to fit the budget (with backpressure on streaming queues) and all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
 
 - **`ORDER BY` (full sort and `ORDER BY ... LIMIT`)** — external k-way merge sort (`sort_spill.rs`, including mid-stream `ColumnTopN` spill)
 - **`GROUP BY` and ungrouped `DISTINCT`/`PERCENTILE_DISC`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration (`ungrouped_spill.rs` for ungrouped `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC`)

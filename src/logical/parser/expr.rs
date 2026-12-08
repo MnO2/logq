@@ -22,6 +22,7 @@ fn empty_plan_ctx<'a>(
         parsing: ctx,
         ctes,
         uses_cte_source: false,
+        outer_aliases: aliases,
         forbidden_outer_aliases: aliases,
         enclosing_aliases: aliases,
     }

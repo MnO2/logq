@@ -13,7 +13,10 @@ fn check_env_ref(
     ctes: &HashMap<String, types::Node>,
     table_reference: &TableReference,
 ) -> ParseResult<()> {
-    let path_expr = &table_reference.path_expr;
+    let ast::TableSource::Path(path_expr) = &table_reference.source else {
+        // Derived table subqueries validate their own FROM clauses when lowered.
+        return Ok(());
+    };
     if path_expr.path_segments.is_empty() {
         return Err(ParseError::FromClausePathInvalidTableReference);
     }
@@ -57,25 +60,18 @@ pub(super) fn check_env(
 fn to_bindings_for_ref(
     data_sources: &common::DataSourceRegistry,
     table_reference: &TableReference,
+    path_expr: &PathExpr,
     include_base_name: bool,
 ) -> Vec<common::Binding> {
-    let path_expr = match &table_reference.path_expr.path_segments[0] {
+    let path_expr = match &path_expr.path_segments[0] {
         PathSegment::AttrName(s) => {
             if data_sources.contains_key(s) {
-                PathExpr::new(
-                    table_reference
-                        .path_expr
-                        .path_segments
-                        .iter()
-                        .skip(1)
-                        .cloned()
-                        .collect(),
-                )
+                PathExpr::new(path_expr.path_segments.iter().skip(1).cloned().collect())
             } else {
-                table_reference.path_expr.clone()
+                path_expr.clone()
             }
         }
-        _ => table_reference.path_expr.clone(),
+        _ => path_expr.clone(),
     };
 
     let name = table_reference
@@ -97,9 +93,9 @@ fn to_bindings_for_ref(
 
 fn lookup_data_source(
     data_sources: &common::DataSourceRegistry,
-    table_ref: &TableReference,
+    path_expr: &PathExpr,
 ) -> ParseResult<common::DataSource> {
-    match &table_ref.path_expr.path_segments[0] {
+    match &path_expr.path_segments[0] {
         PathSegment::AttrName(name) => data_sources.get(name).cloned().ok_or_else(|| {
             let mut available: Vec<_> = data_sources.keys().cloned().collect();
             available.sort();
@@ -109,27 +105,33 @@ fn lookup_data_source(
     }
 }
 
-fn extract_base_name(table_ref: &TableReference) -> ParseResult<String> {
-    match &table_ref.path_expr.path_segments[0] {
-        PathSegment::AttrName(s) => Ok(s.clone()),
-        _ => Err(ParseError::FromClausePathInvalidTableReference),
+fn extract_base_name(table_ref: &TableReference) -> ParseResult<Option<String>> {
+    match &table_ref.source {
+        ast::TableSource::Subquery(_) => Ok(None),
+        ast::TableSource::Path(path_expr) => match &path_expr.path_segments[0] {
+            PathSegment::AttrName(s) => Ok(Some(s.clone())),
+            _ => Err(ParseError::FromClausePathInvalidTableReference),
+        },
     }
 }
 
 /// Collect table aliases (or base names) from a FromClause subtree.
 fn collect_aliases_from_clause(from_clause: &ast::FromClause) -> HashSet<String> {
     let refs = from_clause.collect_table_references();
-    refs.into_iter().map(get_alias_for_ref).collect()
+    refs.into_iter()
+        .map(get_alias_for_ref)
+        .filter(|alias| !alias.is_empty())
+        .collect()
 }
 
 pub(super) fn get_alias_for_ref(table_ref: &ast::TableReference) -> String {
-    table_ref
-        .as_clause
-        .clone()
-        .unwrap_or_else(|| match &table_ref.path_expr.path_segments[0] {
+    table_ref.as_clause.clone().unwrap_or_else(|| match &table_ref.source {
+        ast::TableSource::Path(path_expr) => match &path_expr.path_segments[0] {
             ast::PathSegment::AttrName(s) => s.clone(),
             _ => String::new(),
-        })
+        },
+        ast::TableSource::Subquery(_) => String::new(),
+    })
 }
 
 /// Extract equi-join predicates from an AST expression.
@@ -332,21 +334,49 @@ fn build_table_ref_node(
     table_ref: &TableReference,
     include_table_scopes: bool,
 ) -> ParseResult<types::Node> {
-    if let PathSegment::AttrName(name) = &table_ref.path_expr.path_segments[0] {
-        if let Some(cte_node) = ctx.ctes.get(name) {
-            if table_ref.path_expr.path_segments.len() > 1 {
+    match &table_ref.source {
+        ast::TableSource::Subquery(sub_query) => {
+            if table_ref.at_clause.is_some() {
                 return Err(ParseError::FromClausePathInvalidTableReference);
             }
-            if include_table_scopes || table_ref.as_clause.is_some() {
-                let alias = get_alias_for_ref(table_ref);
-                return Ok(types::Node::Alias(alias, true, Box::new(cte_node.clone())));
+            // Non-LATERAL derived tables cannot reference enclosing queries' tables or sibling
+            // FROM aliases, while their own alias is outside the subquery's scope.
+            let mut sub_outer_aliases = ctx.enclosing_aliases.clone();
+            if let Some(ref own_alias) = table_ref.as_clause {
+                if !ctx.outer_aliases.contains(own_alias) {
+                    sub_outer_aliases.remove(own_alias);
+                }
             }
-            return Ok(cte_node.clone());
+            let sub_node = super::parse_query_top_with_ctes(
+                *sub_query.clone(),
+                ctx.parsing.data_sources.clone(),
+                ctx.parsing.registry.clone(),
+                ctx.ctes,
+                &sub_outer_aliases,
+            )?;
+            if let Some(ref alias) = table_ref.as_clause {
+                return Ok(types::Node::Alias(alias.clone(), true, Box::new(sub_node)));
+            }
+            Ok(sub_node)
+        }
+        ast::TableSource::Path(path_expr) => {
+            if let PathSegment::AttrName(name) = &path_expr.path_segments[0] {
+                if let Some(cte_node) = ctx.ctes.get(name) {
+                    if path_expr.path_segments.len() > 1 {
+                        return Err(ParseError::FromClausePathInvalidTableReference);
+                    }
+                    if include_table_scopes || table_ref.as_clause.is_some() {
+                        let alias = get_alias_for_ref(table_ref);
+                        return Ok(types::Node::Alias(alias, true, Box::new(cte_node.clone())));
+                    }
+                    return Ok(cte_node.clone());
+                }
+            }
+            let ds = lookup_data_source(&ctx.parsing.data_sources, path_expr)?;
+            let bindings = to_bindings_for_ref(&ctx.parsing.data_sources, table_ref, path_expr, include_table_scopes);
+            Ok(types::Node::DataSource(ds, bindings))
         }
     }
-    let ds = lookup_data_source(&ctx.parsing.data_sources, table_ref)?;
-    let bindings = to_bindings_for_ref(&ctx.parsing.data_sources, table_ref, include_table_scopes);
-    Ok(types::Node::DataSource(ds, bindings))
 }
 
 pub(super) fn build_from_node(
@@ -456,7 +486,7 @@ pub(super) fn primary_file_format(
     data_sources: &common::DataSourceRegistry,
     ctes: &HashMap<String, types::Node>,
 ) -> ParseResult<String> {
-    fn leftmost_name(fc: &FromClause) -> ParseResult<String> {
+    fn leftmost_name(fc: &FromClause) -> ParseResult<Option<String>> {
         match fc {
             FromClause::Tables(refs) => {
                 let first = refs.first().ok_or(ParseError::FromClausePathInvalidTableReference)?;
@@ -465,7 +495,9 @@ pub(super) fn primary_file_format(
             FromClause::Join { left, .. } => leftmost_name(left),
         }
     }
-    let primary_table_name = leftmost_name(from_clause)?;
+    let Some(primary_table_name) = leftmost_name(from_clause)? else {
+        return Ok("jsonl".to_string());
+    };
     if ctes.contains_key(&primary_table_name) {
         Ok("jsonl".to_string())
     } else {

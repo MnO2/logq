@@ -6604,3 +6604,223 @@ fn partiql_null_missing_semantics_and_qualified_star_across_pipelines() {
         "expected correlated outer_t.* to be rejected"
     );
 }
+
+/// Derived tables (`FROM (SELECT ...) [AS] alias`) across row (stdin), batch (1t), and
+/// parallel (4t) pipelines: single derived table, unaliased derived table, nested derived
+/// tables, JOIN of derived tables, UNION/ORDER/LIMIT inside derived table, CTE + derived
+/// table, qualified star `SELECT sub.*`, BETWEEN desugaring inside derived table, and
+/// rejection of correlated sibling/outer references & double-stdin reads.
+#[test]
+fn derived_tables_in_from_clause_across_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = concat!(
+        "{\"id\":1,\"g\":\"a\",\"v\":10}\n",
+        "{\"id\":2,\"g\":\"a\",\"v\":20}\n",
+        "{\"id\":3,\"g\":\"b\",\"v\":5}\n",
+        "{\"id\":4,\"g\":\"b\",\"v\":30}\n",
+    );
+
+    // 1. Basic derived table with and without AS alias, and unaliased.
+    assert_all(
+        input,
+        "select sub.g, sub.total from (select g, sum(v) as total from it group by g) as sub order by sub.g",
+        r#"[{"g":"a","total":30},{"g":"b","total":35}]"#,
+    );
+    assert_all(
+        input,
+        "select g, total from (select g, sum(v) as total from it group by g) s where total > 30",
+        r#"[{"g":"b","total":35}]"#,
+    );
+    assert_all(
+        input,
+        "select id, v from (select id, v from it where v between 10 and 25) order by id",
+        r#"[{"id":1,"v":10},{"id":2,"v":20}]"#,
+    );
+
+    // 2. Qualified star (`sub.*`) and nested derived tables + CTE reference inside derived table.
+    assert_all(
+        input,
+        "select sub.* from (select id, v * 2 as doubled from it where id <= 2) as sub order by sub.id",
+        r#"[{"id":1,"doubled":20},{"id":2,"doubled":40}]"#,
+    );
+    assert_all(
+        input,
+        "select outer_s.id, outer_s.v2 from (select inner_s.id, inner_s.v + 1 as v2 from (select id, v from it where v >= 20) inner_s) outer_s order by outer_s.id",
+        r#"[{"id":2,"v2":21},{"id":4,"v2":31}]"#,
+    );
+    assert_all(
+        input,
+        "with base as (select id, g, v from it where v >= 10) select d.g, count(*) as n from (select g from base) d group by d.g order by d.g",
+        r#"[{"g":"a","n":2},{"g":"b","n":1}]"#,
+    );
+
+    // 3. Derived table containing UNION / ORDER BY / LIMIT, and JOIN between two derived tables.
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, input).unwrap();
+    std::fs::write(
+        &b_path,
+        "{\"g\":\"a\",\"label\":\"alpha\"}\n{\"g\":\"b\",\"label\":\"beta\"}\n",
+    )
+    .unwrap();
+    let a_spec = format!("a:jsonl={}", a_path.display());
+    let b_spec = format!("b:jsonl={}", b_path.display());
+
+    for threads in ["1", "4"] {
+        for (sql, expected) in [
+            (
+                "select x.g, y.label, x.total from (select g, sum(v) as total from a group by g) x join (select g, label from b) y on x.g = y.g order by x.g",
+                serde_json::json!([
+                    {"g": "a", "label": "alpha", "total": 30},
+                    {"g": "b", "label": "beta", "total": 35},
+                ]),
+            ),
+            (
+                "select u.id from (select id from a where id = 1 union all select id from a where id = 4 order by id desc limit 2) u order by u.id",
+                serde_json::json!([{"id": 1}, {"id": 4}]),
+            ),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--table",
+                    &a_spec,
+                    "--table",
+                    &b_spec,
+                    sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "derived table `{sql}` threads={threads} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed, expected, "derived table `{sql}` threads={threads}");
+        }
+    }
+
+    // 4. Correlated sibling reference inside a non-LATERAL derived table is rejected.
+    let corr_sibling = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &a_spec,
+            "--table",
+            &b_spec,
+            "select a.id from a join (select g from b where b.g = a.g) sub on a.g = sub.g",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !corr_sibling.status.success(),
+        "expected correlated sibling reference in FROM subquery to be rejected"
+    );
+
+    // 5. Reading stdin twice via derived table join is rejected.
+    let double_stdin = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "it:jsonl=stdin",
+            "select x.id from (select id from it) x join (select id from it) y on x.id = y.id",
+        ])
+        .stdin(Stdio::from(std::fs::File::open(&a_path).unwrap()))
+        .output()
+        .unwrap();
+    assert!(
+        !double_stdin.status.success(),
+        "expected double stdin read across derived tables to be rejected"
+    );
+}
+
+#[test]
+fn extended_datetime_units_match_across_row_batch_and_parallel_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ts.jsonl");
+    // Mix distinct timestamps and repeated timestamps (exercising both Utf8 and DictUtf8),
+    // UTC + non-UTC offsets, pre-1970 subsecond timestamp, leap year, and Sunday/Wednesday.
+    let mut rows = String::new();
+    let samples = [
+        "2024-05-15T14:35:22.250Z",
+        "2024-05-19T00:00:00.500Z",
+        "2024-01-31T12:34:56.789+05:30",
+        "1969-12-31T23:59:59.250Z",
+    ];
+    for i in 0..40 {
+        let ts = samples[i % samples.len()];
+        rows.push_str(&format!("{{\"id\":{i},\"ts\":\"{ts}\"}}\n"));
+    }
+    std::fs::write(&path, &rows).unwrap();
+    let spec = format!("it:jsonl={}", path.display());
+
+    // Cover TypedColumn::Utf8/DictUtf8 (`ts`) and TypedColumn::DateTime (`cast(ts as timestamp)` on UTC rows).
+    let queries = [
+        "select id, \
+         date_part('week', ts) as wk, \
+         date_part('quarter', ts) as q, \
+         date_part('dow', ts) as dow, \
+         date_part('isodow', ts) as isodow, \
+         date_part('doy', ts) as doy, \
+         date_part('millisecond', ts) as ms, \
+         date_part('epoch', ts) as ep, \
+         date_trunc('week', ts) as tw, \
+         date_trunc('month', ts) as tm, \
+         date_trunc('quarter', ts) as tq, \
+         date_trunc('year', ts) as ty, \
+         date_add('week', 1, ts) as aw, \
+         date_add('month', 1, ts) as am, \
+         date_add('year', 1, ts) as ay, \
+         date_diff('week', date_trunc('year', ts), ts) as dw \
+         from it order by id asc",
+        // Exercise TypedColumn::DateTime path (UTC-only timestamps cast to DateTime).
+        "select id, \
+         date_part('week', cast(ts as timestamp)) as wk, \
+         date_part('quarter', cast(ts as timestamp)) as q, \
+         date_part('dow', cast(ts as timestamp)) as dow, \
+         date_part('isodow', cast(ts as timestamp)) as isodow, \
+         date_part('doy', cast(ts as timestamp)) as doy, \
+         date_part('millisecond', cast(ts as timestamp)) as ms, \
+         date_part('epoch', cast(ts as timestamp)) as ep \
+         from it where id != 2 and id != 6 and id != 10 and id != 14 and id != 18 \
+         and id != 22 and id != 26 and id != 30 and id != 34 and id != 38 \
+         order by id asc",
+    ];
+
+    for sql in queries {
+        let stdin_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--table", "it:jsonl=stdin", sql])
+            .stdin(Stdio::from(std::fs::File::open(&path).unwrap()))
+            .output()
+            .unwrap();
+        assert!(
+            stdin_out.status.success(),
+            "stdin query failed: {}",
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        let expected: serde_json::Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+
+        for threads in ["1", "4"] {
+            let batch_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "json", "--threads", threads, "--table", &spec, sql])
+                .output()
+                .unwrap();
+            assert!(
+                batch_out.status.success(),
+                "batch threads={threads} failed: {}",
+                String::from_utf8_lossy(&batch_out.stderr)
+            );
+            let actual: serde_json::Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+            assert_eq!(actual, expected, "parity mismatch for threads={threads}, sql={sql}");
+        }
+    }
+}

@@ -603,7 +603,7 @@ also preserve LIMIT behavior, earlier input errors, and ordered aggregate semant
 `--max-memory` applies a shared soft estimate to retained execution state in both
 pipelines. Operators reserve estimated bytes for owned keys, values, records,
 hash structures, candidate rows, and materialized batches. When `--max-memory` is at least
-128 KiB, `ORDER BY`, `GROUP BY`, `DISTINCT`, `HashJoin`, and `INTERSECT`/`EXCEPT` spill to
+128 KiB (256 KiB recommended minimum for mixed-type JSON inputs), `ORDER BY`, `GROUP BY`, `DISTINCT`, `HashJoin`, and `INTERSECT`/`EXCEPT` spill to
 LZ4-compressed temporary files (above); smaller budgets or unspillable operators return
 `MemoryBudgetExceeded`.
 
@@ -659,9 +659,11 @@ See [the numeric migration specification](proposals/numeric-migration.md) for th
 implemented contract.
 
 NULL means an unknown value; MISSING means an absent field. Both participate in
-three-valued arithmetic/comparison logic, and `IS NULL`/`IS MISSING` distinguish
-them. Boolean logic includes rules such as `NULL AND FALSE = FALSE` and
-`NULL OR TRUE = TRUE`.
+three-valued arithmetic/comparison logic. Per PartiQL §8 and §11.1.1, `IS MISSING` matches
+only `MISSING`, `IS NULL` matches both `NULL` and `MISSING`, and `GROUP BY`, `DISTINCT`,
+and set operations unify `NULL` and `MISSING` into one key (`GROUP BY` emits `NULL`;
+`DISTINCT` and set operations preserve the first-seen representation). Boolean logic
+includes rules such as `NULL AND FALSE = FALSE` and `NULL OR TRUE = TRUE`.
 
 Typed columns represent Int64, Float64, Boolean, UTF-8, dictionary UTF-8,
 DateTime, or Mixed values. Their `missing` bitmap marks field presence, and their
@@ -701,8 +703,9 @@ fields of other lengths (one-digit months, days and hours; three- or five-digit 
 missing seconds field, `24:00`, an empty fraction, offsets of 24 hours or more or with 60
 minutes, `UTC`, and leading or trailing spaces. Over 33,874 generated and mutated spellings both
 read the same local clock wherever both accept the text. `n days` buckets other than 1, 2, 3 and 6 days start on
-different days (logq counts them from 0000-12-31, a Sunday; DuckDB from Monday 2000-01-03), and
-`date_part` returns a float where DuckDB returns an integer.
+different days (logq counts them from 0000-12-31, a Sunday; DuckDB from Monday 2000-01-03),
+`date_diff` measures elapsed whole units truncated toward zero where DuckDB counts calendar
+boundaries crossed, and `date_part` returns a float where DuckDB returns an integer.
 
 ## Log Format Readers
 

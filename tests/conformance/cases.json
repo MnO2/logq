@@ -71,6 +71,7 @@
     {"name":"literal_projection","source":"eval/primitives/basic.ion","query":"select 1 as result from it limit 1","expected":[{"result":1}]},
     {"name":"group_by_null_missing","source":"eval/query/group-by/group-by.ion","query":"select optional, count(*) as n from it group by optional order by optional asc","expected":[{"optional":"x","n":1},{"optional":"y","n":1},{"optional":null,"n":2}]},
     {"name":"distinct_null_missing","source":"eval/query/select/select-distinct.ion","query":"select distinct optional from it order by optional asc","expected":[{"optional":"x"},{"optional":"y"},{"optional":null}]},
-    {"name":"qualified_star","source":"eval/query/select/projection.ion","query":"select x.* from it as x where x.uid = 2","expected":[{"uid":2,"person":"Bob","category":"beta","score":20.0,"active":false,"optional":"x"}]}
+    {"name":"qualified_star","source":"eval/query/select/projection.ion","query":"select x.* from it as x where x.uid = 2","expected":[{"uid":2,"person":"Bob","category":"beta","score":20.0,"active":false,"optional":"x"}]},
+    {"name":"derived_table_from","source":"eval/query/from/from-clause.ion","query":"select sub.category, sub.n from (select category, count(*) as n from it group by category) as sub where sub.n > 1 order by sub.category asc","expected":[{"category":"alpha","n":2},{"category":"beta","n":2}]}
   ]
 }

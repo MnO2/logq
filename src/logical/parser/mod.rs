@@ -39,6 +39,8 @@ struct PlanCtx<'a> {
     parsing: &'a common::ParsingContext,
     ctes: &'a HashMap<String, types::Node>,
     uses_cte_source: bool,
+    /// Enclosing queries' `FROM` aliases strictly outside the current `SELECT` block.
+    outer_aliases: &'a HashSet<String>,
     /// Enclosing query `FROM` aliases not bound in this subquery's own `FROM` clause.
     forbidden_outer_aliases: &'a HashSet<String>,
     /// All `FROM` aliases visible in this query (enclosing union local), passed to nested subqueries.
@@ -98,7 +100,7 @@ pub(crate) fn parse_query_top(
     }
 }
 
-fn parse_query_top_with_ctes(
+pub(super) fn parse_query_top_with_ctes(
     q: ast::Query,
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
@@ -190,6 +192,7 @@ fn parse_query_top_with_ctes(
                 parsing: &parsing_context,
                 ctes: outer_ctes,
                 uses_cte_source: scope.uses_cte_source,
+                outer_aliases,
                 forbidden_outer_aliases: &scope.forbidden_outer_aliases,
                 enclosing_aliases: &scope.enclosing_aliases,
             };
@@ -280,6 +283,7 @@ fn parse_query_with_ctes(
         parsing: &parsing_context,
         ctes,
         uses_cte_source: scope.uses_cte_source,
+        outer_aliases,
         forbidden_outer_aliases: &scope.forbidden_outer_aliases,
         enclosing_aliases: &scope.enclosing_aliases,
     };
