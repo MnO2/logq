@@ -17,12 +17,13 @@ use crate::execution::batch::{
     TypedColumn, resolve_column_path_detail,
 };
 use crate::execution::field_analysis::ScopedProjections;
+use crate::execution::grace_join::{GraceBackend, GraceDrain, GraceErrorState, execute_grace_partitions};
 use crate::execution::group_key::{encode_column, encode_value as encode_key_value};
 use crate::execution::memory::{MemoryTracker, estimate_value};
-use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::sort_spill::{SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment,
-    choose_hash_partitions, decode_batch, encode_batch_rows, partition_hash, spill_io_error, spill_output_batch_bytes,
+    PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment, choose_hash_partitions, decode_batch,
+    encode_batch_rows, partition_hash, spill_io_error, spill_output_batch_bytes,
 };
 use crate::execution::types::{Formula, LogicalJoinType, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -245,8 +246,7 @@ struct GracePending {
 }
 
 struct GraceDraining {
-    merge: Option<RunMerge<(u64, u32, Vec<Value>)>>,
-    earliest_error: Option<(u64, StreamError)>,
+    drain: GraceDrain<Vec<Value>>,
     max_batch_bytes: usize,
 }
 
@@ -358,23 +358,21 @@ impl GraceHashJoinOperator {
         let mut absent_rows: Vec<usize> = Vec::new();
         let mut key_buf = Vec::new();
         let mut left_seq: u64 = 0;
-        let mut earliest_error: Option<(u64, StreamError)> = None;
+        let mut error_state = GraceErrorState::new();
 
         loop {
             let mut batch = match left.next_batch() {
                 Ok(Some(batch)) => batch,
                 Ok(None) => break,
-                Err(StreamError::MemoryBudgetExceeded) => {
-                    left.close();
-                    return Err(StreamError::MemoryBudgetExceeded);
-                }
                 Err(err) => {
                     // Preserve pipelined semantics (`chainedJoin_eq_materialized_of_ok` /
-                    // `graceHashJoin_eq_joinSpec`): left rows `0..left_seq` already arrived
-                    // before this upstream failure, so finish probing and draining them first.
-                    // Any residual error on `seq < left_seq` or downstream error / `LIMIT`
-                    // stop on `0..left_seq` then takes precedence over `err`.
-                    earliest_error = Some((left_seq, err));
+                    // `graceHashJoin_eq_joinSpec`): `MemoryBudgetExceeded` fails immediately,
+                    // while upstream row/I/O errors defer behind `0..left_seq` so earlier rows,
+                    // earlier residual errors, or downstream `LIMIT` take precedence.
+                    if let Err(fatal) = error_state.record_upstream_left_error(left_seq, err) {
+                        left.close();
+                        return Err(fatal);
+                    }
                     break;
                 }
             };
@@ -448,259 +446,217 @@ impl GraceHashJoinOperator {
             tracker: tracker.clone(),
         };
 
-        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
-
-        // 1. Emit absent-key unmatched LEFT JOIN lane (cannot fail residual).
-        if let Some(aseg) = absent_seg {
-            let empty_table = HashJoinTable::empty_with_metadata(
-                cfg.right_names.clone(),
-                cfg.right_scopes.clone(),
-                cfg.first_row_present.clone(),
-                cfg.saw_any_row,
-            );
-            probe_partition_into_run(empty_table, aseg, &cfg, &mut runs, &mut earliest_error)?;
-        }
-
-        // 2. Process each hash partition pair independently; drop segments immediately after each.
-        for (right_seg, left_seg) in spilled_right.segments.into_iter().zip(left_segs) {
-            let Some(left_seg) = left_seg else {
-                // No left rows in this partition -> drop `right_seg` immediately!
-                continue;
-            };
-            process_grace_partition(right_seg, left_seg, 0, 0, &cfg, &mut runs, &mut earliest_error)?;
-        }
-
-        let max_batch_bytes = spill_output_batch_bytes(tracker.limit());
-        let merge = if runs.is_empty() {
-            None
-        } else {
-            Some(runs.into_merge(
-                &tracker,
-                Box::new(|a: &(u64, u32, Vec<Value>), b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))),
-            )?)
-        };
+        let drain = execute_grace_partitions(&cfg, spilled_right.segments, left_segs, absent_seg, error_state)?;
         Ok(GraceDraining {
-            merge,
-            earliest_error,
-            max_batch_bytes,
+            drain,
+            max_batch_bytes: spill_output_batch_bytes(tracker.limit()),
         })
     }
 }
 
-fn process_grace_partition(
-    right_seg: Option<SpillSegment>,
-    left_seg: SpillSegment,
-    seed: u64,
-    depth: usize,
-    cfg: &GraceProbeConfig,
-    runs: &mut SpilledRuns,
-    earliest_error: &mut Option<(u64, StreamError)>,
-) -> StreamResult<()> {
-    let Some(rseg) = right_seg else {
-        if matches!(cfg.join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
-            let empty_table = HashJoinTable::empty_with_metadata(
-                cfg.right_names.clone(),
-                cfg.right_scopes.clone(),
-                cfg.first_row_present.clone(),
-                cfg.saw_any_row,
-            );
-            probe_partition_into_run(empty_table, left_seg, cfg, runs, earliest_error)?;
-        }
-        return Ok(());
-    };
+impl GraceBackend for GraceProbeConfig {
+    type OutputItem = Vec<Value>;
+    type PartitionTable = Arc<HashJoinTable>;
 
-    let right_stream = Box::new(SpillBatchStream::open(
-        rseg.clone(),
-        cfg.right_names.clone(),
-        cfg.right_scopes.clone(),
-    ));
-    match HashJoinTable::build_partition_in(
-        right_stream,
-        &cfg.right_key_fields,
-        cfg.first_row_present.clone(),
-        cfg.saw_any_row,
-        cfg.tracker.clone(),
-    ) {
-        Ok(table) => {
-            // Reclaim right partition disk space immediately before probing.
-            drop(rseg);
-            probe_partition_into_run(table, left_seg, cfg, runs, earliest_error)
+    fn tracker(&self) -> &MemoryTracker {
+        &self.tracker
+    }
+
+    fn is_outer(&self) -> bool {
+        matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right)
+    }
+
+    fn try_load_right_partition(&self, right_seg: &SpillSegment) -> StreamResult<Option<Self::PartitionTable>> {
+        let right_stream = Box::new(SpillBatchStream::open(
+            right_seg.clone(),
+            self.right_names.clone(),
+            self.right_scopes.clone(),
+        ));
+        match HashJoinTable::build_partition_in(
+            right_stream,
+            &self.right_key_fields,
+            self.first_row_present.clone(),
+            self.saw_any_row,
+            self.tracker.clone(),
+        ) {
+            Ok(table) => Ok(Some(table)),
+            Err(StreamError::MemoryBudgetExceeded) => Ok(None),
+            Err(err) => Err(err),
         }
-        Err(StreamError::MemoryBudgetExceeded) if depth < MAX_SPILL_RECURSION_DEPTH => {
-            let next_seed = seed + 1;
-            let (sub_parts, sub_flush) = choose_hash_partitions(cfg.tracker.limit());
-            let mut sub_r_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
-            let mut sub_l_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
-            let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
-            let mut key_buf = Vec::new();
-            let mut non_empty_r_parts = 0usize;
-            {
-                let mut r_reader = SpillBlockReader::open(rseg);
-                let mut part_seen = vec![false; sub_parts];
-                while !r_reader.is_exhausted() {
-                    let batch = decode_batch(&mut r_reader, cfg.right_names.clone()).map_err(spill_io_error)?;
-                    let scatter_keys = JoinScatterKeys {
-                        key_fields: &cfg.right_key_fields,
-                        resolved_keys: &cfg.resolved_right_keys,
-                        seed: next_seed,
-                    };
-                    scatter_right_batch(
-                        &batch,
-                        0,
-                        &scatter_keys,
-                        &mut sub_r_writer,
-                        &mut part_rows,
-                        &mut key_buf,
-                    )?;
-                    for (p, rows) in part_rows.iter().enumerate() {
-                        if !rows.is_empty() && !part_seen[p] {
-                            part_seen[p] = true;
-                            non_empty_r_parts += 1;
-                        }
-                    }
+    }
+
+    fn repartition_right(
+        &self,
+        right_seg: SpillSegment,
+        sub_parts: usize,
+        sub_flush: usize,
+        next_seed: u64,
+    ) -> StreamResult<(Vec<Option<SpillSegment>>, usize)> {
+        let mut sub_r_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
+        let mut key_buf = Vec::new();
+        let mut part_seen = vec![false; sub_parts];
+        let mut non_empty_r_parts = 0usize;
+        let mut r_reader = SpillBlockReader::open(right_seg);
+        let scatter_keys = JoinScatterKeys {
+            key_fields: &self.right_key_fields,
+            resolved_keys: &self.resolved_right_keys,
+            seed: next_seed,
+        };
+        while !r_reader.is_exhausted() {
+            let batch = decode_batch(&mut r_reader, self.right_names.clone()).map_err(spill_io_error)?;
+            scatter_right_batch(
+                &batch,
+                0,
+                &scatter_keys,
+                &mut sub_r_writer,
+                &mut part_rows,
+                &mut key_buf,
+            )?;
+            for (p, rows) in part_rows.iter().enumerate() {
+                if !rows.is_empty() && !part_seen[p] {
+                    part_seen[p] = true;
+                    non_empty_r_parts += 1;
                 }
             }
-            // If every key in this right partition collided into 1 sub-partition (extreme single-key
-            // skew), further hashing cannot shrink it.
-            if non_empty_r_parts <= 1 {
-                return Err(StreamError::MemoryBudgetExceeded);
+        }
+        Ok((sub_r_writer.finish()?, non_empty_r_parts))
+    }
+
+    fn repartition_left(
+        &self,
+        left_seg: SpillSegment,
+        sub_parts: usize,
+        sub_flush: usize,
+        next_seed: u64,
+    ) -> StreamResult<Vec<Option<SpillSegment>>> {
+        let mut sub_l_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
+        let mut key_buf = Vec::new();
+        let mut l_reader = SpillBlockReader::open(left_seg);
+        while !l_reader.is_exhausted() {
+            let batch = decode_batch(&mut l_reader, self.left_names_with_seq.clone()).map_err(spill_io_error)?;
+            for p in &mut part_rows {
+                p.clear();
             }
-            {
-                let mut l_reader = SpillBlockReader::open(left_seg);
-                while !l_reader.is_exhausted() {
-                    let batch = decode_batch(&mut l_reader, cfg.left_names_with_seq.clone()).map_err(spill_io_error)?;
-                    for p in &mut part_rows {
-                        p.clear();
-                    }
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                if encode_batch_join_key(
+                    &batch,
+                    row,
+                    &self.left_key_fields,
+                    &self.resolved_left_keys,
+                    &mut key_buf,
+                ) {
+                    let p = (partition_hash(&key_buf, next_seed) as usize) % sub_parts;
+                    part_rows[p].push(row);
+                }
+            }
+            for (p, rows) in part_rows.iter().enumerate() {
+                if !rows.is_empty() {
+                    encode_batch_rows(&batch, Some(rows), sub_l_writer.buf(p));
+                    sub_l_writer.maybe_flush(p)?;
+                }
+            }
+        }
+        sub_l_writer.finish()
+    }
+
+    fn probe_partition(
+        &self,
+        table: Option<Self::PartitionTable>,
+        left_seg: SpillSegment,
+        runs: &mut SpilledRuns,
+        error_state: &mut GraceErrorState,
+    ) -> StreamResult<()> {
+        let table = table.unwrap_or_else(|| {
+            HashJoinTable::empty_with_metadata(
+                self.right_names.clone(),
+                self.right_scopes.clone(),
+                self.first_row_present.clone(),
+                self.saw_any_row,
+            )
+        });
+        let (_, flush_bytes) = choose_hash_partitions(self.tracker.limit());
+        let left_stream = Box::new(SpillBatchStream::open(
+            left_seg,
+            self.left_names_with_seq.clone(),
+            self.left_scopes_with_seq.clone(),
+        ));
+        let mut probe_op = BatchHashJoinOperator::new(
+            left_stream,
+            table,
+            JoinProbeSpec {
+                left_key_fields: self.left_key_fields.clone(),
+                residual: self.residual.clone(),
+                join_type: self.join_type,
+                projections: self.projections.as_ref(),
+                variables: self.variables.clone(),
+                registry: self.registry.clone(),
+            },
+        )
+        .with_grace_seq_col(self.left_num_cols);
+
+        let seq_col = self.left_num_cols;
+        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut prev_seq: Option<u64> = None;
+        let mut match_idx: u32 = 0;
+
+        loop {
+            match probe_op.next_batch() {
+                Ok(Some(batch)) => {
+                    let total_cols = batch.columns.len();
+                    let out_cols = total_cols.saturating_sub(1);
+                    let TypedColumn::Int64 { data: seq_data, .. } = &batch.columns[seq_col] else {
+                        unreachable!("grace sequence column is always Int64");
+                    };
+                    let mut cutoff_hit = false;
                     for row in 0..batch.len {
                         if !batch.selection.is_active(row, batch.len) {
                             continue;
                         }
-                        if encode_batch_join_key(
-                            &batch,
-                            row,
-                            &cfg.left_key_fields,
-                            &cfg.resolved_left_keys,
-                            &mut key_buf,
-                        ) {
-                            let p = (partition_hash(&key_buf, next_seed) as usize) % sub_parts;
-                            part_rows[p].push(row);
-                        }
-                    }
-                    for (p, rows) in part_rows.iter().enumerate() {
-                        if !rows.is_empty() {
-                            encode_batch_rows(&batch, Some(rows), sub_l_writer.buf(p));
-                            sub_l_writer.maybe_flush(p)?;
-                        }
-                    }
-                }
-            }
-
-            let sub_r_segs = sub_r_writer.finish()?;
-            let sub_l_segs = sub_l_writer.finish()?;
-            for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
-                if let Some(sl) = sl {
-                    process_grace_partition(sr, sl, next_seed, depth + 1, cfg, runs, earliest_error)?;
-                }
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn probe_partition_into_run(
-    table: Arc<HashJoinTable>,
-    left_seg: SpillSegment,
-    cfg: &GraceProbeConfig,
-    runs: &mut SpilledRuns,
-    earliest_error: &mut Option<(u64, StreamError)>,
-) -> StreamResult<()> {
-    let (_, flush_bytes) = choose_hash_partitions(cfg.tracker.limit());
-    let left_stream = Box::new(SpillBatchStream::open(
-        left_seg,
-        cfg.left_names_with_seq.clone(),
-        cfg.left_scopes_with_seq.clone(),
-    ));
-    let mut probe_op = BatchHashJoinOperator::new(
-        left_stream,
-        table,
-        JoinProbeSpec {
-            left_key_fields: cfg.left_key_fields.clone(),
-            residual: cfg.residual.clone(),
-            join_type: cfg.join_type,
-            projections: cfg.projections.as_ref(),
-            variables: cfg.variables.clone(),
-            registry: cfg.registry.clone(),
-        },
-    )
-    .with_grace_seq_col(cfg.left_num_cols);
-
-    let seq_col = cfg.left_num_cols;
-    let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
-    let mut prev_seq: Option<u64> = None;
-    let mut match_idx: u32 = 0;
-
-    loop {
-        match probe_op.next_batch() {
-            Ok(Some(batch)) => {
-                let total_cols = batch.columns.len();
-                let out_cols = total_cols.saturating_sub(1);
-                let TypedColumn::Int64 { data: seq_data, .. } = &batch.columns[seq_col] else {
-                    unreachable!("grace sequence column is always Int64");
-                };
-                let mut cutoff_hit = false;
-                for row in 0..batch.len {
-                    if !batch.selection.is_active(row, batch.len) {
-                        continue;
-                    }
-                    let seq = seq_data[row] as u64;
-                    if let Some((err_seq, _)) = earliest_error {
-                        if seq > *err_seq {
+                        let seq = seq_data[row] as u64;
+                        if error_state.exceeds_cutoff(seq) {
                             cutoff_hit = true;
                             break;
                         }
-                    }
-                    if prev_seq == Some(seq) {
-                        match_idx = match_idx.saturating_add(1);
-                    } else {
-                        debug_assert!(prev_seq.is_none_or(|p| p < seq));
-                        prev_seq = Some(seq);
-                        match_idx = 0;
-                    }
-                    let mut values = Vec::with_capacity(out_cols);
-                    for c in 0..total_cols {
-                        if c == seq_col {
-                            continue;
+                        if prev_seq == Some(seq) {
+                            match_idx = match_idx.saturating_add(1);
+                        } else {
+                            debug_assert!(prev_seq.is_none_or(|p| p < seq));
+                            prev_seq = Some(seq);
+                            match_idx = 0;
                         }
-                        values.push(BatchToRowAdapter::extract_value(&batch.columns[c], row));
+                        let mut values = Vec::with_capacity(out_cols);
+                        for c in 0..total_cols {
+                            if c == seq_col {
+                                continue;
+                            }
+                            values.push(BatchToRowAdapter::extract_value(&batch.columns[c], row));
+                        }
+                        (seq, match_idx, values).encode(run_writer.buf());
+                        run_writer.maybe_flush()?;
                     }
-                    (seq, match_idx, values).encode(run_writer.buf());
-                    run_writer.maybe_flush()?;
+                    if cutoff_hit {
+                        break;
+                    }
                 }
-                if cutoff_hit {
+                Ok(None) => break,
+                Err(err) => {
+                    let fail_seq = probe_op.last_failed_left_seq().unwrap_or(0);
+                    error_state.record(fail_seq, err);
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(err) => {
-                let fail_seq = probe_op.last_failed_left_seq().unwrap_or(0);
-                let is_earlier = match earliest_error {
-                    None => true,
-                    Some((cur_seq, _)) => fail_seq < *cur_seq,
-                };
-                if is_earlier {
-                    *earliest_error = Some((fail_seq, err));
-                }
-                break;
-            }
         }
+        probe_op.close();
+        if let Some(seg) = run_writer.finish()? {
+            runs.push_segment(seg);
+        }
+        Ok(())
     }
-    probe_op.close();
-    if let Some(seg) = run_writer.finish()? {
-        runs.push_segment(seg);
-    }
-    Ok(())
 }
 
 impl BatchStream for GraceHashJoinOperator {
@@ -718,59 +674,37 @@ impl BatchStream for GraceHashJoinOperator {
             return Ok(None);
         };
 
-        let num_cols = self.schema.names.len();
-        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
-        let mut row_count = 0usize;
-        let mut batch_bytes = 0usize;
-        let mut reached_end = false;
-
-        if let Some(merge) = draining.merge.as_mut() {
-            while row_count < SPILL_OUTPUT_BATCH_ROWS && (row_count == 0 || batch_bytes < draining.max_batch_bytes) {
-                match merge.next()? {
-                    Some((seq, _, row)) => {
-                        if let Some((fail_seq, _)) = &draining.earliest_error {
-                            if seq > *fail_seq {
-                                reached_end = true;
-                                break;
-                            }
-                        }
-                        for val in &row {
-                            batch_bytes =
-                                batch_bytes.saturating_add(std::mem::size_of::<Value>() + estimate_value(val));
-                        }
-                        for (col, val) in cols.iter_mut().zip(row) {
-                            col.push(val);
-                        }
-                        row_count += 1;
-                    }
-                    None => {
-                        reached_end = true;
-                        break;
-                    }
-                }
+        let chunk = match draining
+            .drain
+            .next_chunk(SPILL_OUTPUT_BATCH_ROWS, draining.max_batch_bytes, |row| {
+                row.iter().fold(0usize, |acc, val| {
+                    acc.saturating_add(std::mem::size_of::<Value>() + estimate_value(val))
+                })
+            }) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => {
+                self.state = GraceState::Done;
+                return Ok(None);
             }
-        } else {
-            reached_end = true;
-        }
+            Err(err) => {
+                self.state = GraceState::Done;
+                return Err(err);
+            }
+        };
 
-        if reached_end {
-            draining.merge = None;
+        let row_count = chunk.len();
+        let num_cols = self.schema.names.len();
+        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::with_capacity(row_count)).collect();
+        for row in chunk {
+            for (col, val) in cols.iter_mut().zip(row) {
+                col.push(val);
+            }
         }
-
-        if row_count > 0 {
-            return Ok(Some(ColumnBatch::from_mixed_columns(
-                cols,
-                self.schema.names.clone(),
-                row_count,
-            )));
-        }
-
-        if let Some((_, err)) = draining.earliest_error.take() {
-            self.state = GraceState::Done;
-            return Err(err);
-        }
-        self.state = GraceState::Done;
-        Ok(None)
+        Ok(Some(ColumnBatch::from_mixed_columns(
+            cols,
+            self.schema.names.clone(),
+            row_count,
+        )))
     }
 
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {

@@ -6,18 +6,19 @@ use super::*;
 use crate::common;
 use crate::common::types::Value;
 use ordered_float::OrderedFloat;
-use pdatastructs::hyperloglog::HyperLogLog;
 use tdigest::TDigest;
 
 mod distinct;
 mod distinct_num;
 mod exact_sum;
 mod extremum;
+mod hll;
 
 pub(crate) use distinct::*;
 pub(crate) use distinct_num::*;
 pub(crate) use exact_sum::*;
 pub(crate) use extremum::*;
+pub(crate) use hll::*;
 /// How a given aggregate extracts its input value from each row.
 #[derive(Debug, Clone)]
 pub(crate) enum ExtractionStrategy {
@@ -59,7 +60,6 @@ pub(crate) enum AccumulatorKind {
 
 /// Derives `Debug` and `Clone` only.
 /// Does NOT derive `PartialEq` or `Eq` because:
-///   - `HyperLogLog` (pdatastructs) does not implement `PartialEq`
 ///   - `TDigest` does not soundly implement `Eq` (NaN in f64 centroids)
 #[derive(Debug, Clone)]
 pub(crate) enum AccumulatorState {
@@ -80,7 +80,7 @@ pub(crate) enum AccumulatorState {
     AvgDistinct(Box<DistinctNumState>),
     /// Boxed with incremental payload byte tracking so memory accounting is O(1) per row.
     GroupAs(Box<GroupAsState>),
-    ApproxCountDistinct(HyperLogLog<Value>),
+    ApproxCountDistinct(HllState),
     /// Boxed to keep `AccumulatorState` compact (40 bytes) with O(1) incremental byte tracking.
     PercentileDisc(Box<PercentileDiscState>),
     /// Boxed: kept inline, the t-digest would more than double the size of every
@@ -206,10 +206,7 @@ impl ApproxPercentileState {
 impl AccumulatorState {
     /// Whether this accumulator kind supports lossless partitioned hash spill to disk.
     pub(crate) fn supports_spill(kind: &AccumulatorKind) -> bool {
-        !matches!(
-            kind,
-            AccumulatorKind::ApproxCountDistinct | AccumulatorKind::ApproxPercentile { .. }
-        )
+        !matches!(kind, AccumulatorKind::ApproxPercentile { .. })
     }
 
     /// Losslessly serialize a partial accumulator state into a compressed spill partition.
@@ -289,7 +286,11 @@ impl AccumulatorState {
                     encode_value(v, out);
                 }
             }
-            AccumulatorState::ApproxCountDistinct(_) | AccumulatorState::ApproxPercentile(_) => {
+            AccumulatorState::ApproxCountDistinct(hll) => {
+                out.push(13);
+                hll.encode_spill(out);
+            }
+            AccumulatorState::ApproxPercentile(_) => {
                 unreachable!("caller checked AccumulatorState::supports_spill")
             }
         }
@@ -358,6 +359,7 @@ impl AccumulatorState {
                 }
                 Ok(AccumulatorState::PercentileDisc(Box::new(state)))
             }
+            13 => Ok(AccumulatorState::ApproxCountDistinct(HllState::decode_spill(reader)?)),
             _ => Err(corrupt("AccumulatorState tag")),
         }
     }
@@ -380,7 +382,7 @@ impl AccumulatorState {
             AccumulatorKind::SumDistinct => AccumulatorState::SumDistinct(Box::new(DistinctNumState::new())),
             AccumulatorKind::AvgDistinct => AccumulatorState::AvgDistinct(Box::new(DistinctNumState::new())),
             AccumulatorKind::GroupAs => AccumulatorState::GroupAs(Box::new(GroupAsState::new())),
-            AccumulatorKind::ApproxCountDistinct => AccumulatorState::ApproxCountDistinct(HyperLogLog::new(8)),
+            AccumulatorKind::ApproxCountDistinct => AccumulatorState::ApproxCountDistinct(HllState::new()),
             AccumulatorKind::PercentileDisc { percentile, ordering } => {
                 AccumulatorState::PercentileDisc(Box::new(PercentileDiscState::new(*percentile, *ordering)))
             }

@@ -1,0 +1,264 @@
+//! Shared Grace Hash Join engine (`Join.graceHashJoin_eq_joinSpec` in `lean/Logq/Join.lean`).
+//!
+//! Both the columnar batch Grace join (`batch_hash_join::grace_spill::GraceHashJoinOperator`)
+//! and the row-oriented Grace join (`stream::join::HashJoinStream`) share this single
+//! partition-recursion, single-key skew detection, earliest-error cutoff (`seq > err_seq`),
+//! and `(left_seq, match_idx)` ordered draining state machine.
+
+use crate::execution::memory::MemoryTracker;
+use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
+use crate::execution::spill::{MAX_SPILL_RECURSION_DEPTH, SpillSegment, choose_hash_partitions};
+use crate::execution::types::{StreamError, StreamResult};
+
+/// Tracks the globally earliest failing left sequence number across all Grace partitions
+/// so both probing and draining apply one identical cutoff rule (`seq > err_seq`).
+pub(crate) struct GraceErrorState {
+    earliest: Option<(u64, StreamError)>,
+}
+
+impl GraceErrorState {
+    pub(crate) fn new() -> Self {
+        Self { earliest: None }
+    }
+
+    /// Record an error observed on `fail_seq`, retaining the strictly earliest failing `left_seq`.
+    pub(crate) fn record(&mut self, fail_seq: u64, err: StreamError) {
+        if self.earliest.as_ref().is_none_or(|(prev, _)| fail_seq < *prev) {
+            self.earliest = Some((fail_seq, err));
+        }
+    }
+
+    /// Record an error from reading the upstream left input after `left_seq` rows arrived.
+    /// `MemoryBudgetExceeded` fails immediately; row/I/O errors defer behind `0..left_seq`
+    /// so earlier rows (and any earlier residual error or `LIMIT` stop) preserve pipelined order.
+    pub(crate) fn record_upstream_left_error(&mut self, left_seq: u64, err: StreamError) -> StreamResult<()> {
+        if matches!(err, StreamError::MemoryBudgetExceeded) {
+            return Err(err);
+        }
+        self.record(left_seq, err);
+        Ok(())
+    }
+
+    /// Whether `seq` lies strictly after the earliest known failing left row.
+    ///
+    /// Matches at `seq == err_seq` that succeeded *before* the failing match on the same left row
+    /// are kept (`!exceeds_cutoff(err_seq)`); everything at `seq > err_seq` is truncated.
+    #[inline]
+    pub(crate) fn exceeds_cutoff(&self, seq: u64) -> bool {
+        self.earliest.as_ref().is_some_and(|(err_seq, _)| seq > *err_seq)
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<StreamError> {
+        self.earliest.take().map(|(_, err)| err)
+    }
+}
+
+/// Format-specific build/probe/repartition hooks plugged into the shared Grace Hash Join driver.
+pub(crate) trait GraceBackend {
+    /// Output payload carried alongside `(left_seq, match_idx)` inside [`SpilledRuns`].
+    type OutputItem: Send + 'static;
+    /// In-memory build-side table loaded for one hash partition.
+    type PartitionTable;
+
+    fn tracker(&self) -> &MemoryTracker;
+    fn is_outer(&self) -> bool;
+
+    /// Attempt to load `right_seg` into memory under `self.tracker()`.
+    /// Returns `Ok(Some(table))` if it fits, or `Ok(None)` when the partition exceeds the
+    /// memory budget and must be recursively repartitioned.
+    fn try_load_right_partition(&self, right_seg: &SpillSegment) -> StreamResult<Option<Self::PartitionTable>>;
+
+    /// Repartition `right_seg` into `sub_parts` sub-partitions using `next_seed`.
+    /// Returns `(segments, non_empty_partition_count)` so the driver detects single-key skew.
+    fn repartition_right(
+        &self,
+        right_seg: SpillSegment,
+        sub_parts: usize,
+        sub_flush: usize,
+        next_seed: u64,
+    ) -> StreamResult<(Vec<Option<SpillSegment>>, usize)>;
+
+    /// Repartition `left_seg` into `sub_parts` sub-partitions using `next_seed`.
+    fn repartition_left(
+        &self,
+        left_seg: SpillSegment,
+        sub_parts: usize,
+        sub_flush: usize,
+        next_seed: u64,
+    ) -> StreamResult<Vec<Option<SpillSegment>>>;
+
+    /// Probe `left_seg` against `table` (or `None` when the matching right partition is empty
+    /// on an outer join), writing `(left_seq, match_idx, OutputItem)` rows in ascending order
+    /// into `runs` and recording any failing `left_seq` into `error_state`.
+    fn probe_partition(
+        &self,
+        table: Option<Self::PartitionTable>,
+        left_seg: SpillSegment,
+        runs: &mut SpilledRuns,
+        error_state: &mut GraceErrorState,
+    ) -> StreamResult<()>;
+}
+
+/// Ordered `(left_seq, match_idx)` drain over merged Grace partition output runs, applying
+/// [`GraceErrorState::exceeds_cutoff`] and clean exhaustion on error or EOF.
+pub(crate) struct GraceDrain<T: Send + 'static> {
+    merge: Option<RunMerge<(u64, u32, T)>>,
+    error_state: GraceErrorState,
+}
+
+impl<T: Send + 'static> GraceDrain<T>
+where
+    (u64, u32, T): SpillRow,
+{
+    pub(crate) fn from_runs(
+        runs: SpilledRuns,
+        tracker: &MemoryTracker,
+        error_state: GraceErrorState,
+    ) -> StreamResult<Self> {
+        let merge = if runs.is_empty() {
+            None
+        } else {
+            Some(runs.into_merge(
+                tracker,
+                Box::new(|a: &(u64, u32, T), b: &(u64, u32, T)| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))),
+            )?)
+        };
+        Ok(Self { merge, error_state })
+    }
+
+    /// Yield the next single item in `(left_seq, match_idx)` order (row pipeline).
+    pub(crate) fn next_item(&mut self) -> StreamResult<Option<T>> {
+        if let Some(merge) = self.merge.as_mut() {
+            match merge.next()? {
+                Some((seq, _match_idx, item)) => {
+                    if !self.error_state.exceeds_cutoff(seq) {
+                        return Ok(Some(item));
+                    }
+                    self.merge = None;
+                }
+                None => {
+                    self.merge = None;
+                }
+            }
+        }
+        if let Some(err) = self.error_state.take_error() {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    /// Drain up to `max_rows` / `max_bytes` items in `(left_seq, match_idx)` order (batch pipeline).
+    /// Any cutoff error is deferred until the next call if earlier rows were already collected,
+    /// so earlier rows (and downstream `LIMIT`) are preserved before surfacing the error.
+    pub(crate) fn next_chunk<F>(
+        &mut self,
+        max_rows: usize,
+        max_bytes: usize,
+        mut item_bytes: F,
+    ) -> StreamResult<Option<Vec<T>>>
+    where
+        F: FnMut(&T) -> usize,
+    {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        if let Some(merge) = self.merge.as_mut() {
+            while out.len() < max_rows && (out.is_empty() || bytes < max_bytes) {
+                match merge.next()? {
+                    Some((seq, _match_idx, item)) => {
+                        if self.error_state.exceeds_cutoff(seq) {
+                            self.merge = None;
+                            break;
+                        }
+                        bytes = bytes.saturating_add(item_bytes(&item));
+                        out.push(item);
+                    }
+                    None => {
+                        self.merge = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(Some(out));
+        }
+        if let Some(err) = self.error_state.take_error() {
+            return Err(err);
+        }
+        Ok(None)
+    }
+}
+
+/// Probe all Grace hash partitions (plus optional outer-join absent-key lane), recursively
+/// repartitioning any build partition that exceeds the memory budget, and return a unified
+/// [`GraceDrain`] over the resulting sorted runs.
+pub(crate) fn execute_grace_partitions<B: GraceBackend>(
+    backend: &B,
+    right_segs: Vec<Option<SpillSegment>>,
+    left_segs: Vec<Option<SpillSegment>>,
+    absent_left_seg: Option<SpillSegment>,
+    mut error_state: GraceErrorState,
+) -> StreamResult<GraceDrain<B::OutputItem>>
+where
+    (u64, u32, B::OutputItem): SpillRow,
+{
+    let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+
+    // 1. Emit absent-key unmatched outer-join lane (cannot match or fail residual).
+    if let Some(aseg) = absent_left_seg {
+        backend.probe_partition(None, aseg, &mut runs, &mut error_state)?;
+    }
+
+    // 2. Process each hash partition pair independently; drop unused segments immediately.
+    for (right_seg, left_seg) in right_segs.into_iter().zip(left_segs) {
+        let Some(left_seg) = left_seg else {
+            continue;
+        };
+        process_grace_partition(backend, right_seg, left_seg, 0, 0, &mut runs, &mut error_state)?;
+    }
+
+    GraceDrain::from_runs(runs, backend.tracker(), error_state)
+}
+
+fn process_grace_partition<B: GraceBackend>(
+    backend: &B,
+    right_seg: Option<SpillSegment>,
+    left_seg: SpillSegment,
+    seed: u64,
+    depth: usize,
+    runs: &mut SpilledRuns,
+    error_state: &mut GraceErrorState,
+) -> StreamResult<()> {
+    let Some(rseg) = right_seg else {
+        if backend.is_outer() {
+            backend.probe_partition(None, left_seg, runs, error_state)?;
+        }
+        return Ok(());
+    };
+
+    if let Some(table) = backend.try_load_right_partition(&rseg)? {
+        // Reclaim right partition disk space immediately before probing.
+        drop(rseg);
+        return backend.probe_partition(Some(table), left_seg, runs, error_state);
+    }
+
+    if depth >= MAX_SPILL_RECURSION_DEPTH {
+        return Err(StreamError::MemoryBudgetExceeded);
+    }
+
+    let next_seed = seed + 1;
+    let (sub_parts, sub_flush) = choose_hash_partitions(backend.tracker().limit());
+    let (sub_r_segs, non_empty_r_parts) = backend.repartition_right(rseg, sub_parts, sub_flush, next_seed)?;
+    // If every key in this right partition landed in a single sub-partition (extreme single-key
+    // skew), further hashing cannot shrink it.
+    if non_empty_r_parts <= 1 {
+        return Err(StreamError::MemoryBudgetExceeded);
+    }
+    let sub_l_segs = backend.repartition_left(left_seg, sub_parts, sub_flush, next_seed)?;
+    for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
+        if let Some(sl) = sl {
+            process_grace_partition(backend, sr, sl, next_seed, depth + 1, runs, error_state)?;
+        }
+    }
+    Ok(())
+}

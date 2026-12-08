@@ -6824,3 +6824,312 @@ fn extended_datetime_units_match_across_row_batch_and_parallel_pipelines() {
         }
     }
 }
+
+#[test]
+fn row_grace_hash_join_spill_parity_across_inner_left_right_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.jsonl");
+    let right_path = dir.path().join("right.jsonl");
+
+    // Mix matching keys, duplicate keys, cross-type numeric keys (1 vs 1.0, 0 vs -0.0),
+    // unmatched non-null keys, and NULL/MISSING keys.
+    let mut left_rows = String::new();
+    left_rows.push_str("{\"lid\":0,\"k\":1,\"lv\":10}\n");
+    left_rows.push_str("{\"lid\":1,\"k\":null,\"lv\":11}\n");
+    left_rows.push_str("{\"lid\":2,\"lv\":12}\n"); // MISSING k
+    left_rows.push_str("{\"lid\":3,\"k\":-0.0,\"lv\":13}\n");
+    left_rows.push_str("{\"lid\":4,\"k\":999,\"lv\":14}\n"); // unmatched non-null k
+    for i in 5..35 {
+        left_rows.push_str(&format!("{{\"lid\":{i},\"k\":{},\"lv\":{}}}\n", i % 12, i * 2));
+    }
+    std::fs::write(&left_path, &left_rows).unwrap();
+
+    // Pad right rows so 256 KiB --max-memory genuinely spills without env hooks too.
+    let pad = "r".repeat(1200);
+    let mut right_rows = String::new();
+    right_rows.push_str(&format!("{{\"rid\":0,\"k\":1.0,\"rv\":5,\"pad\":\"{pad}\"}}\n"));
+    right_rows.push_str(&format!("{{\"rid\":1,\"k\":1,\"rv\":15,\"pad\":\"{pad}\"}}\n"));
+    right_rows.push_str(&format!("{{\"rid\":2,\"k\":0,\"rv\":3,\"pad\":\"{pad}\"}}\n"));
+    right_rows.push_str(&format!("{{\"rid\":3,\"k\":null,\"rv\":9,\"pad\":\"{pad}\"}}\n"));
+    right_rows.push_str(&format!("{{\"rid\":4,\"rv\":9,\"pad\":\"{pad}\"}}\n"));
+    for i in 5..260 {
+        right_rows.push_str(&format!(
+            "{{\"rid\":{i},\"k\":{},\"rv\":{},\"pad\":\"{pad}\"}}\n",
+            i % 25,
+            i % 30
+        ));
+    }
+    std::fs::write(&right_path, &right_rows).unwrap();
+
+    let left_spec = format!("a:jsonl={}", left_path.display());
+    let right_spec = format!("b:jsonl={}", right_path.display());
+
+    // `SELECT *` over joins runs on the row `HashJoinStream` pipeline.
+    for sql in [
+        "select * from a join b on a.k = b.k",
+        "select * from a left join b on a.k = b.k",
+        "select * from a right join b on a.k = b.k",
+        "select * from a left join b on a.k = b.k and a.lv >= b.rv",
+        "select * from a join b on a.k = b.k limit 15",
+    ] {
+        let explain = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["explain", "--table", &left_spec, "--table", &right_spec, sql])
+            .output()
+            .unwrap();
+        assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+        let explain_text = String::from_utf8_lossy(&explain.stdout);
+        assert!(
+            explain_text.contains("Execution pipeline: row"),
+            "expected row HashJoinStream pipeline for `{sql}`:\n{explain_text}"
+        );
+
+        let baseline = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--table",
+                &left_spec,
+                "--table",
+                &right_spec,
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            baseline.status.success(),
+            "baseline failed for `{sql}`: {}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+
+        let forced = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .env("LOGQ_SPILL_JOIN_ROWS", "3")
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--table",
+                &left_spec,
+                "--table",
+                &right_spec,
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            forced.status.success(),
+            "forced row Grace spill failed for `{sql}`: {}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+        assert_eq!(
+            forced.stdout, baseline.stdout,
+            "forced row Grace spill diverged from baseline for `{sql}`"
+        );
+
+        let budgeted = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--max-memory",
+                "256KiB",
+                "--table",
+                &left_spec,
+                "--table",
+                &right_spec,
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            budgeted.status.success(),
+            "budgeted row Grace spill failed for `{sql}`: {}",
+            String::from_utf8_lossy(&budgeted.stderr)
+        );
+        assert_eq!(
+            budgeted.stdout, baseline.stdout,
+            "budgeted row Grace spill diverged from baseline for `{sql}`"
+        );
+    }
+
+    // Also verify stdin left input with spilled right file matches file-based baseline.
+    let sql = "select * from a left join b on a.k = b.k and a.lv >= b.rv";
+    let baseline = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--table",
+            &left_spec,
+            "--table",
+            &right_spec,
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(baseline.status.success());
+
+    let stdin_spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("LOGQ_SPILL_JOIN_ROWS", "3")
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            "a:jsonl=stdin",
+            "--table",
+            &right_spec,
+            sql,
+        ])
+        .stdin(Stdio::from(std::fs::File::open(&left_path).unwrap()))
+        .output()
+        .unwrap();
+    assert!(
+        stdin_spilled.status.success(),
+        "stdin row Grace spill failed: {}",
+        String::from_utf8_lossy(&stdin_spilled.stderr)
+    );
+    assert_eq!(stdin_spilled.stdout, baseline.stdout);
+}
+
+#[test]
+fn approx_count_distinct_spills_losslessly_across_high_cardinality_groups_and_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. High-cardinality grouped query (30,000 groups, 45,000 rows) runs cleanly even at 256 KiB
+    //    and 1 MiB --max-memory on both 1 and 4 threads, matching the unbudgeted answer byte-for-byte.
+    let big_path = dir.path().join("hll_30k.jsonl");
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&big_path).unwrap());
+        for i in 0..45_000u32 {
+            let g = i % 30_000;
+            let v = i.wrapping_mul(2654435761u32) % 97;
+            writeln!(f, "{{\"g\":{g},\"v\":{v}}}").unwrap();
+        }
+        f.flush().unwrap();
+    }
+    let big_spec = format!("it:jsonl={}", big_path.display());
+    let big_sql = "select g, approx_count_distinct(v) as d from it group by g order by g asc";
+
+    let unbudgeted = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "csv",
+            "--threads",
+            "1",
+            "--table",
+            &big_spec,
+            big_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unbudgeted.status.success(),
+        "unbudgeted 30k approx_count_distinct failed: {}",
+        String::from_utf8_lossy(&unbudgeted.stderr)
+    );
+    assert_eq!(unbudgeted.stdout.iter().filter(|&&b| b == b'\n').count(), 30_000);
+
+    for (threads, budget) in [("1", "256KiB"), ("4", "256KiB"), ("4", "1MiB"), ("4", "16MiB")] {
+        let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "csv",
+                "--threads",
+                threads,
+                "--max-memory",
+                budget,
+                "--table",
+                &big_spec,
+                big_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            spilled.status.success(),
+            "approx_count_distinct spill failed (threads={threads}, budget={budget}): {}",
+            String::from_utf8_lossy(&spilled.stderr)
+        );
+        assert_eq!(
+            spilled.stdout, unbudgeted.stdout,
+            "approx_count_distinct spill diverged (threads={threads}, budget={budget})"
+        );
+    }
+
+    // 2. Small mixed-type + NULL/MISSING + Int/Float canonical equality + ungrouped spill parity
+    //    across stdin (row), batch 1t, parallel 4t, and forced spill (LOGQ_SPILL_GROUP_ROWS=3).
+    let small_path = dir.path().join("hll_small.jsonl");
+    let small_rows = "\
+{\"g\":\"a\",\"v\":1,\"u\":\"u1\"}\n\
+{\"g\":\"a\",\"v\":1.0,\"u\":\"u2\"}\n\
+{\"g\":\"a\",\"v\":null,\"u\":\"u3\"}\n\
+{\"g\":\"a\",\"u\":\"u4\"}\n\
+{\"g\":\"a\",\"v\":2,\"u\":\"u5\"}\n\
+{\"g\":\"b\",\"v\":0,\"u\":\"u6\"}\n\
+{\"g\":\"b\",\"v\":-0.0,\"u\":\"u7\"}\n\
+{\"g\":\"b\",\"v\":\"x\",\"u\":\"u8\"}\n\
+{\"g\":\"c\",\"v\":null,\"u\":\"u9\"}\n\
+{\"g\":\"d\",\"v\":10,\"u\":\"u10\"}\n\
+{\"g\":\"e\",\"v\":20,\"u\":\"u11\"}\n\
+{\"g\":\"f\",\"v\":30,\"u\":\"u12\"}\n";
+    std::fs::write(&small_path, small_rows).unwrap();
+    let small_spec = format!("it:jsonl={}", small_path.display());
+
+    for sql in [
+        "select g, approx_count_distinct(v) as d from it group by g order by g asc",
+        "select count(distinct u) as exact_u, approx_count_distinct(v) as approx_v from it",
+    ] {
+        let row_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--table", "it:jsonl=stdin", sql])
+            .stdin(Stdio::from(std::fs::File::open(&small_path).unwrap()))
+            .output()
+            .unwrap();
+        assert!(row_out.status.success(), "{}", String::from_utf8_lossy(&row_out.stderr));
+
+        for (threads, force_spill) in [("1", false), ("4", false), ("1", true), ("4", true)] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            if force_spill {
+                cmd.env("LOGQ_SPILL_GROUP_ROWS", "3");
+            }
+            let out = cmd
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    threads,
+                    "--max-memory",
+                    "256KiB",
+                    "--table",
+                    &small_spec,
+                    sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "sql=`{sql}` threads={threads} spill={force_spill} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.stdout, row_out.stdout,
+                "sql=`{sql}` threads={threads} spill={force_spill} diverged from row stdin"
+            );
+        }
+    }
+}

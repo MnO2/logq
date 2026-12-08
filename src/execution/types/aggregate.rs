@@ -5,7 +5,6 @@ use super::*;
 use crate::common::types::{Tuple, Value};
 use hashbrown::HashMap;
 use ordered_float::OrderedFloat;
-use pdatastructs::hyperloglog::HyperLogLog;
 use std::result;
 use tdigest::TDigest;
 
@@ -577,25 +576,10 @@ impl LastAggregate {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApproxCountDistinctAggregate {
-    pub(crate) counts: HashMap<Option<Tuple>, HyperLogLog<Value>>,
+    pub(crate) counts: HashMap<Option<Tuple>, HllState>,
 }
-
-impl PartialEq for ApproxCountDistinctAggregate {
-    fn eq(&self, other: &Self) -> bool {
-        if self.counts.len() != other.counts.len() {
-            return false;
-        }
-        self.counts.keys().all(|k| other.counts.contains_key(k))
-            && self
-                .counts
-                .iter()
-                .all(|(k, v)| other.counts.get(k).is_some_and(|ov| v.count() == ov.count()))
-    }
-}
-
-impl Eq for ApproxCountDistinctAggregate {}
 
 impl ApproxCountDistinctAggregate {
     pub(crate) fn new() -> Self {
@@ -612,7 +596,7 @@ impl ApproxCountDistinctAggregate {
         if let Some(hll) = self.counts.get_mut(key) {
             hll.add(value);
         } else {
-            let mut hll = HyperLogLog::new(8);
+            let mut hll = HllState::new();
             hll.add(value);
             self.counts.insert(key.clone(), hll);
         }

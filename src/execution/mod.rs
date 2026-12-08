@@ -23,6 +23,7 @@ pub mod datasource;
 pub(crate) mod expression_probe;
 pub mod field_analysis;
 pub mod field_parser;
+pub(crate) mod grace_join;
 pub(crate) mod group_key;
 pub(crate) mod join_build;
 pub(crate) mod json_batch_scan;

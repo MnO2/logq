@@ -1748,6 +1748,7 @@ fn accumulator_spill_codec_round_trips_every_exact_variant() {
             percentile: OrderedFloat(0.5),
             ordering: Ordering::Desc,
         }),
+        AccumulatorState::new(&AccumulatorKind::ApproxCountDistinct),
     ];
     accs[0].accumulate(&Value::Int(1)).unwrap();
     accs[0].accumulate(&Value::Null).unwrap();
@@ -1781,6 +1782,10 @@ fn accumulator_spill_codec_round_trips_every_exact_variant() {
     accs[12].accumulate(&Value::Int(10)).unwrap();
     accs[12].accumulate(&Value::Int(30)).unwrap();
     accs[12].accumulate(&Value::Int(20)).unwrap();
+    accs[13].accumulate(&Value::Int(1)).unwrap();
+    accs[13].accumulate(&Value::Float(OrderedFloat(1.0))).unwrap();
+    accs[13].accumulate(&Value::String("alpha".into())).unwrap();
+    accs[13].accumulate(&Value::Null).unwrap();
 
     let mut writer = SpillBlockWriter::create(4096).unwrap();
     for acc in &accs {

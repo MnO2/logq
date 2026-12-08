@@ -287,12 +287,12 @@ logq query 'select request_id, count(*) from it group by request_id' \
 When `--max-memory` is at least `128 KiB` (use at least `256 KiB` for mixed-type JSON inputs whose heterogeneous columns require larger per-batch buffers), worker parallelism scales to fit the budget (with backpressure on streaming queues) and all five stateful batch operators spill automatically to LZ4-compressed anonymous temporary files in `TMPDIR` (reclaimed immediately as passes/partitions complete) while preserving exact sequential output order and error semantics:
 
 - **`ORDER BY` (full sort and `ORDER BY ... LIMIT`)** — external k-way merge sort (`sort_spill.rs`, including mid-stream `ColumnTopN` spill)
-- **`GROUP BY` and ungrouped `DISTINCT`/`PERCENTILE_DISC`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration (`ungrouped_spill.rs` for ungrouped `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC`)
+- **`GROUP BY` and ungrouped `DISTINCT`/`PERCENTILE_DISC`** — hash-partitioned spill with recursive skew repartitioning and `first_seq` order restoration (`ungrouped_spill.rs` for ungrouped `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC`), including lossless HyperLogLog register spill for `approx_count_distinct`
 - **`DISTINCT`** — hash-partitioned spill restoring exact first-occurrence order
-- **`HashJoin` (`INNER`/`LEFT`/`RIGHT`, with or without `LIMIT`)** — Grace Hash Join preserving `(left_seq, match_idx)` order and earliest residual error
+- **`HashJoin` (`INNER`/`LEFT`/`RIGHT`, with or without `LIMIT`)** — unified Grace Hash Join (`grace_join.rs`) for both batch and row pipelines, preserving `(left_seq, match_idx)` order and earliest residual error
 - **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order, `EXCEPT`/`INTERSECT` deduplication, and `ALL` multiset counts
 
-Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and unspillable operators (`approx_count_distinct`, `approx_percentile`, and non-equi/row joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
+Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and unspillable operators (`approx_percentile` and non-equi joins) stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
 
 ## Other Commands
 

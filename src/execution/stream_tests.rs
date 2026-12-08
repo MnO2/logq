@@ -654,3 +654,122 @@ fn test_hash_join_string_keys() {
     assert_eq!(results[0].get_field_value("v"), Some(&Value::Int(1)));
     assert_eq!(results[0].get_field_value("w"), Some(&Value::Int(10)));
 }
+
+struct FallibleRecordStream {
+    items: std::collections::VecDeque<StreamResult<Record>>,
+}
+
+impl RecordStream for FallibleRecordStream {
+    fn next(&mut self) -> StreamResult<Option<Record>> {
+        match self.items.pop_front() {
+            Some(item) => item.map(Some),
+            None => Ok(None),
+        }
+    }
+    fn close(&self) {}
+}
+
+#[test]
+fn test_row_grace_hash_join_skew_upstream_errors_and_post_error_exhaustion() {
+    use crate::execution::types::{Expression, Formula, Relation, StreamError};
+
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let pad = "p".repeat(1200);
+
+    // 1. Single-key skew: every right row has k=1 and exceeds 128 KiB budget -> fails cleanly with
+    //    MemoryBudgetExceeded without hanging or thrashing repartitioning.
+    let skew_left = vec![record_from_pairs(vec![("k", Value::Int(1)), ("lid", Value::Int(0))])];
+    let skew_right: Vec<Record> = (0..180)
+        .map(|i| {
+            record_from_pairs(vec![
+                ("k", Value::Int(1)),
+                ("rid", Value::Int(i)),
+                ("pad", Value::String(pad.clone().into())),
+            ])
+        })
+        .collect();
+    let mut skew_join = HashJoinStream::new(
+        in_memory_stream(skew_left),
+        in_memory_stream(skew_right),
+        RowHashJoinSpec {
+            left_key_fields: vec![path("k")],
+            right_key_fields: vec![path("k")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
+        128 * 1024,
+        registry.clone(),
+    );
+    assert!(matches!(skew_join.next(), Err(StreamError::MemoryBudgetExceeded)));
+
+    // 2. Upstream left MemoryBudgetExceeded fails immediately (not deferred behind earlier rows).
+    let right_multi: Vec<Record> = (0..180)
+        .map(|i| {
+            record_from_pairs(vec![
+                ("k", Value::Int(i)),
+                ("y", Value::Int(5)),
+                ("pad", Value::String(pad.clone().into())),
+            ])
+        })
+        .collect();
+    let mut mem_err_left = std::collections::VecDeque::new();
+    mem_err_left.push_back(Ok(record_from_pairs(vec![("k", Value::Int(0)), ("x", Value::Int(10))])));
+    mem_err_left.push_back(Err(StreamError::MemoryBudgetExceeded));
+    let mut mem_join = HashJoinStream::new(
+        Box::new(FallibleRecordStream { items: mem_err_left }),
+        in_memory_stream(right_multi.clone()),
+        RowHashJoinSpec {
+            left_key_fields: vec![path("k")],
+            right_key_fields: vec![path("k")],
+            residual: None,
+            join_type: types::LogicalJoinType::Inner,
+        },
+        128 * 1024,
+        registry.clone(),
+    );
+    assert!(matches!(mem_join.next(), Err(StreamError::MemoryBudgetExceeded)));
+
+    // 3. Cross-partition residual error precedence + clean exhaustion after error:
+    //    left seq 0 (k=1) succeeds; seq 1 (k=2) fails residual (`x > y` with string x);
+    //    seq 2 (k=3) would succeed; upstream fails at seq 3 with General error.
+    //    Expected: emit seq 0, then return residual error (seq 1 < seq 3), then Ok(None) forever.
+    let residual = Formula::Predicate(
+        Relation::MoreThan,
+        Box::new(Expression::Variable(path("x"))),
+        Box::new(Expression::Variable(path("y"))),
+    );
+    let mut err_left = std::collections::VecDeque::new();
+    err_left.push_back(Ok(record_from_pairs(vec![("k", Value::Int(1)), ("x", Value::Int(10))])));
+    err_left.push_back(Ok(record_from_pairs(vec![
+        ("k", Value::Int(2)),
+        ("x", Value::String("bad".into())),
+    ])));
+    err_left.push_back(Ok(record_from_pairs(vec![("k", Value::Int(3)), ("x", Value::Int(20))])));
+    err_left.push_back(Err(StreamError::General("late upstream error".to_string())));
+
+    let mut join = HashJoinStream::new(
+        Box::new(FallibleRecordStream { items: err_left }),
+        in_memory_stream(right_multi),
+        RowHashJoinSpec {
+            left_key_fields: vec![path("k")],
+            right_key_fields: vec![path("k")],
+            residual: Some(residual),
+            join_type: types::LogicalJoinType::Left,
+        },
+        128 * 1024,
+        registry,
+    );
+    let first = join.next().unwrap().expect("seq 0 should emit before seq 1 error");
+    assert_eq!(first.get_field_value("k"), Some(&Value::Int(1)));
+    let err = join
+        .next()
+        .expect_err("seq 1 residual error should precede seq 3 upstream error");
+    assert!(
+        matches!(err, StreamError::Evaluate(_)),
+        "expected residual Evaluate error, got {err:?}"
+    );
+    assert!(
+        join.next().unwrap().is_none(),
+        "subsequent next() after draining error must return Ok(None) cleanly"
+    );
+}

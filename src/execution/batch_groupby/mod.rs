@@ -1460,7 +1460,7 @@ pub(crate) fn estimate_accumulator(accumulator: &AccumulatorState) -> usize {
         AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state) => state.estimated_payload_bytes(),
         AccumulatorState::GroupAs(state) => state.estimated_payload_bytes(),
         AccumulatorState::PercentileDisc(state) => state.estimated_payload_bytes(),
-        AccumulatorState::ApproxCountDistinct(_) => 512,
+        AccumulatorState::ApproxCountDistinct(hll) => hll.estimated_payload_bytes(),
         AccumulatorState::ApproxPercentile(state) => state.estimated_payload_bytes(),
         _ => 0,
     };

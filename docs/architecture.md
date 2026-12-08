@@ -462,9 +462,10 @@ an outer `BatchGroupByOperator`, as before.
 `PERCENTILE_DISC` aggregates in the workers too: a state holds its chunk's values in input
 order, and the states concatenate in task order into the sequential list. The rank is then
 selected in linear time under (value, input position), which returns the element the stable
-sort put there (`stableSort_get_eq_ranked`). `APPROX_COUNT_DISTINCT` aggregates in the workers
-as well: its HyperLogLog sketches hash with a fixed key and merge register by register, which
-gives the registers of one sketch over every value.
+sort put there (`stableSort_get_eq_ranked`). `APPROX_COUNT_DISTINCT` aggregates in the workers and spills to disk as well: its 256-register
+HyperLogLog sketch (`HllState`, `execution/types/accumulator/hll.rs`) hashes canonical `Value`s
+with a fixed key, serializes its registers losslessly into LZ4-compressed spill partitions, and
+merges register by register, giving bit-identical estimates across threads and `--max-memory` spill.
 
 Eligible COUNT/SUM/AVG/MIN/MAX/FIRST/LAST plans accumulate groups locally in workers and merge
 partial states in task order (integer-only `SUM` uses checked 2-limb `i128` accumulation with checked `Int64` finalization; `MIN`/`MAX` use family-partitioned `ExtremumState`). A state keeps its groups flat, in first-occurrence
@@ -544,15 +545,15 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   threshold, seen keys and remaining rows are hash-partitioned into `P` LZ4-compressed buckets,
   deduplicated independently per bucket (with recursive skew repartitioning), and k-way merged
   by input sequence number (`spillDistinct_eq_dedup`).
-- **External Grace Hash Join (`batch_hash_join/grace_spill.rs`, `stream/join.rs`)**: when a
-  right-side `HashJoinTable` (or row-pipeline `HashJoinStream`, e.g. `SELECT * FROM a JOIN b`)
-  outgrows `--max-memory`, both build and probe inputs are hash-partitioned into `P`
-  LZ4-compressed segments (preserving exact `TypedColumn` layout or `Record` scopes, with a
-  dedicated absent-key lane for `NULL`/`MISSING` left keys on outer joins), probed per
-  partition (recursively repartitioning buckets skewed across distinct keys; a single join key
-  whose matching build-side rows alone exceed `--max-memory` cannot be split further by hashing
-  and returns `MemoryBudgetExceeded`), and k-way merged by `(left_seq, match_idx)` so output
-  order and globally earliest residual error match in-memory execution
+- **External Grace Hash Join (`grace_join.rs`, `batch_hash_join/grace_spill.rs`, `stream/join.rs`)**:
+  when a right-side `HashJoinTable` (or row-pipeline `HashJoinStream`, e.g. `SELECT * FROM a JOIN b`)
+  outgrows `--max-memory`, both pipelines run through the shared `GraceBackend` / `GraceDrain` /
+  `GraceErrorState` driver in `grace_join.rs`: both build and probe inputs are hash-partitioned
+  into `P` LZ4-compressed segments (preserving exact `TypedColumn` layout or `Record` scopes, with
+  a dedicated absent-key lane for `NULL`/`MISSING` left keys on outer joins), probed per partition
+  (recursively repartitioning buckets skewed across distinct keys and failing fast on single-key
+  skew), and k-way merged by `(left_seq, match_idx)` using one shared `seq > err_seq` cutoff rule
+  so output order and globally earliest residual error match in-memory execution
   (`graceHashJoin_eq_joinSpec`).
 - **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
   `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
@@ -562,8 +563,8 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
 
 Streaming queries that fit within a tight budget still run below `MIN_HASH_SPILL_BUDGET`
 (128 KiB), whereas stateful hash-spill operators that exceed a budget below 128 KiB, single
-oversized join keys, unspillable sketch/capture aggregates, or non-spillable operators return
-`MemoryBudgetExceeded`. Spilled output streams cap emitted batches adaptively via
+oversized join keys, unspillable t-digest (`approx_percentile`) aggregates, or non-equi joins
+return `MemoryBudgetExceeded`. Spilled output streams cap emitted batches adaptively via
 `spill_output_batch_bytes(budget)` so downstream operators (such as `ORDER BY ... LIMIT k`)
 stay comfortably inside the shared budget.
 

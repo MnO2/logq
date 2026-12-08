@@ -20,6 +20,9 @@
   - `date_part`: added `millisecond`, `week`, `quarter`, `dow`/`dayofweek` (0=Sun..6=Sat), `isodow`/`day_of_week` (1=Mon..7=Sun), `doy`/`dayofyear`/`day_of_year` (1..366), and `epoch` across scalar evaluation and `TypedColumn::{DateTime, Utf8, DictUtf8}` batch kernels.
   - `date_add`: added `week`, `month`, `quarter`, and `year` (with end-of-month clamping and checked overflow).
   - `date_diff`: added `week`, and documented elapsed-whole-unit semantics (vs DuckDB's calendar-boundary count) plus the `256 KiB` recommended `--max-memory` floor for mixed-type JSON inputs.
+- **Spillable `approx_count_distinct` (`HllState`) & unified Grace Hash Join**:
+  - Replaced opaque `pdatastructs::hyperloglog::HyperLogLog` with a self-contained 256-register `HllState` (`src/execution/types/accumulator/hll.rs`) using deterministic `DefaultHasher` over canonical `Value` hashes (dropping the `pdatastructs` dependency and halving per-group memory estimate to 256 bytes), enabling lossless LZ4-compressed `GROUP BY` and parallel spill for `approx_count_distinct` with bit-identical estimates across thread counts and `--max-memory` budgets (even 30,000+ groups at `256 KiB`).
+  - Unified batch (`batch_hash_join/grace_spill.rs`) and row (`stream/join.rs`) Grace Hash Join behind one shared `GraceBackend` / `GraceDrain` / `GraceErrorState` engine (`src/execution/grace_join.rs`), guaranteeing identical `seq > err_seq` error cutoff, immediate `MemoryBudgetExceeded` propagation on upstream left errors, single-key skew fast-fail, immediate right-segment disk reclamation, bounded O(flush) run streaming, and clean post-error exhaustion, backed by comprehensive row Grace join spill tests.
 
 ### Fixed
 
