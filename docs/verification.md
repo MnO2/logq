@@ -98,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 354 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 355 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -456,11 +456,15 @@ found so far (the frontier).
   match order, and globally earliest failing `left_seq` residual error across all partitions.
 * `Join.scopedJoin_preserves_left_alias`, `Join.scopedJoin_bare_right_shadows`,
   `Join.scopedJoin_qualifiedOnly_never_shadows_bare`, `Join.scopedRightJoin_bare_eq`,
-  `Join.scopedRightJoin_qualified_eq`, `Join.gatherBarePreferLeft_eq_merge`: appending right-side
+  `Join.scopedRightJoin_qualified_eq`, `Join.gatherBarePreferLeft_eq_merge`,
+  `Join.gatherBareLeftJoin_eq_merge`: appending right-side
   columns with distinct aliases (or `bareOnly` LEFT JOIN padding) never shadows an earlier
   table's qualified alias (`a.col`), bare right-side columns shadow earlier bare columns
   (`rposition`), and `qualifiedOnly` columns never shadow earlier bare columns (`ColumnScope` /
-  `resolve_column_path`). For swapped `RIGHT JOIN` (`a RIGHT JOIN b` executed as `b LEFT JOIN a`),
+  `resolve_column_path`). For unmatched `LEFT JOIN` rows, bare columns preserve non-`MISSING`
+  left values rather than letting right-side `NULL` padding overwrite them
+  (`gatherBareLeftJoin_eq_merge` / `Record::merge_unmatched` / `gather_bare_with_fallback`).
+  For swapped `RIGHT JOIN` (`a RIGHT JOIN b` executed as `b LEFT JOIN a`),
   bare columns resolve with original-right-wins precedence (`gather_bare_prefer_left`) while
   qualified `a.*`/`b.*` keep exact matched-or-`MISSING` scope semantics.
 * `Join.chainedHashJoin_eq_chainedJoinSpec`, `Join.chainedHashJoin_chunks`,
@@ -502,7 +506,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 354 headline theorems depends on anything other than Lean's three standard
+build if any of the 355 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -515,7 +519,7 @@ info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel 
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
-info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, RIGHT JOIN shadowing & 3-table chained joins
+info: Logq/Audit.lean: 18 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT JOIN shadowing & 3-table chained joins
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- scalar subqueries
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- COUNT(DISTINCT) rewrite & parallel partitioned distinct merge
 info: Logq/Audit.lean:  1 theorems checked: standard axioms only    -- PERCENTILE_DISC selection rank
@@ -650,6 +654,20 @@ The task-order merge of parallel DISTINCT is checked the same way: merging each 
 into the next one's instead, which puts later first occurrences first, gives 271 divergences
 with 200 tables, all of them DISTINCT queries on the parallel pipeline (GROUP BY without
 ORDER BY is compared as a multiset).
+
+### External SQL oracle differential fuzzing (`scripts/duckdb_diff_fuzz.py`)
+
+Because the Lean reference interpreter encodes logq's own specified semantics, SQL conformance bugs
+shared by both the engine and the Lean model require an independent external oracle.
+[`scripts/duckdb_diff_fuzz.py`](../scripts/duckdb_diff_fuzz.py) generates randomized multi-table
+JSONL schemas and SQL queries — covering single-table scans, unaliased/aliased table qualifiers,
+three-valued logic, `GROUP BY` (reordered output columns, duplicate group-key aliases, omitted
+group keys, self-shadowing aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`,
+`HAVING`), 2-table/3-table/self `INNER`/`LEFT`/`RIGHT` joins, CTEs, derived tables, `IN`/`NOT IN`/
+`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus PartiQL-specific
+4-pipeline parity shapes (`x.*`, `DISTINCT *`, `LEFT JOIN *`, `IS MISSING`, `approx_*`), and
+verifies exact column order, column names, and values across `logq`'s `batch1`, `batch4`, `spill`,
+and `row` pipelines against DuckDB CLI (`TZ=UTC`).
 
 ## 6. Defects found and fixed
 

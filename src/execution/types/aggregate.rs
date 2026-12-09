@@ -578,12 +578,16 @@ impl LastAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApproxCountDistinctAggregate {
+    #[cfg(test)]
     pub(crate) counts: HashMap<Option<Tuple>, HllState>,
 }
 
 impl ApproxCountDistinctAggregate {
     pub(crate) fn new() -> Self {
-        ApproxCountDistinctAggregate { counts: HashMap::new() }
+        ApproxCountDistinctAggregate {
+            #[cfg(test)]
+            counts: HashMap::new(),
+        }
     }
 
     #[cfg(test)]

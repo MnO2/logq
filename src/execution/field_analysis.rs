@@ -479,12 +479,7 @@ fn collect_named_fields(named: &Named, out: &mut impl FieldCollector) {
 /// only to `node`'s output columns rather than raw leaf columns.
 fn has_closed_projection(node: &Node) -> bool {
     match node {
-        Node::Map(named_list, source) => {
-            !named_list
-                .iter()
-                .any(|n| matches!(n, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
-                || has_closed_projection(source)
-        }
+        Node::Map(named_list, source) => !named_list.iter().any(Named::is_wildcard) || has_closed_projection(source),
         Node::GroupBy(..) => true,
         Node::Filter(source, _)
         | Node::Limit(_, source)

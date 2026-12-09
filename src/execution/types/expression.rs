@@ -320,6 +320,14 @@ pub enum Named {
     QualifiedStar(PathExpr),
 }
 
+impl Named {
+    /// Whether this projection item expands dynamically (`*`, `* EXCEPT (...)`, or `x.*`).
+    #[inline]
+    pub(crate) fn is_wildcard(&self) -> bool {
+        matches!(self, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(private_interfaces)]
 pub enum Formula {

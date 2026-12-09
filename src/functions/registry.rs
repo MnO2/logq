@@ -428,4 +428,31 @@ mod tests {
         });
         assert!(result.is_err());
     }
+
+    #[test]
+    fn all_registered_functions_are_documented() {
+        const INTERNAL_OPERATORS: &[&str] = &[
+            "plus",
+            "minus",
+            "times",
+            "divide",
+            "modulo",
+            "negate",
+            "unaryplus",
+            "concat",
+        ];
+        let registry = crate::functions::register_all().expect("register_all");
+        let docs = include_str!("../../docs/functions.md").to_ascii_lowercase();
+        let mut missing: Vec<String> = registry
+            .function_names()
+            .filter(|name| !INTERNAL_OPERATORS.contains(name))
+            .filter(|name| !docs.contains(&format!("`{name}(")))
+            .map(ToOwned::to_owned)
+            .collect();
+        missing.sort();
+        assert!(
+            missing.is_empty(),
+            "registered scalar functions missing from docs/functions.md: {missing:?}"
+        );
+    }
 }

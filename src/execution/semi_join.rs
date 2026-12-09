@@ -271,10 +271,7 @@ impl SemiJoinBuilder {
 fn static_output_arity(node: &Node) -> Option<usize> {
     match node {
         Node::Map(named_list, _) => {
-            if named_list
-                .iter()
-                .any(|n| matches!(n, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
-            {
+            if named_list.iter().any(Named::is_wildcard) {
                 None
             } else {
                 Some(named_list.len())

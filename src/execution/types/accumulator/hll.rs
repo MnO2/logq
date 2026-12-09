@@ -1,7 +1,7 @@
 //! Fixed-size HyperLogLog sketch (`p = 8`, `m = 256` registers) for `APPROX_COUNT_DISTINCT`.
 //!
-//! Uses Rust's deterministic fixed-key `DefaultHasher` (SipHash-1-3 with key `(0, 0)`) over
-//! `Value`'s canonical `Hash` implementation, so:
+//! Uses Rust's fixed-key `DefaultHasher` (SipHash-1-3 with key `(0, 0)` within a given binary
+//! and Rust std version) over `Value`'s canonical `Hash` implementation, so:
 //! - Equivalent numeric values (`Int(1)` and `Float(1.0)`, `0` and `-0.0`) map to the same hash.
 //! - Register-wise `max` merges are commutative, associative, and idempotent across parallel
 //!   workers and spilled hash partitions, producing bit-for-bit identical estimates regardless

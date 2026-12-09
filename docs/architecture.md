@@ -531,30 +531,36 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   covering `SELECT * ... ORDER BY <expr> LIMIT`) spill the same way.
 - **External `GROUP BY` & Ungrouped Aggregates (`batch_groupby/{spill,ungrouped_spill}.rs`, `MorselAggregateStream`)**: when retained groups
   exceed the budget (or a per-worker soft flush threshold), partial states (including lossless
-  encoded states for all 13 exact SQL/PartiQL accumulators) are hash-partitioned into `P`
+  encoded states for all exact SQL/PartiQL accumulators, 256-register HyperLogLog `approx_count_distinct`,
+  and T-Digest centroids for `approx_percentile`) are hash-partitioned into `P`
   LZ4-compressed partitions multiplexed into one shared anonymous `SpillFile` per worker
   (`PartitionedSpillWriter` with multi-extent `SpillSegment`s read via positional `pread`),
-  merged in parallel across budget-bounded workers (falling back to serial full-budget merge
-  and recursive skew repartitioning up to depth 4 under fresh seeds), and k-way merged by
+  merged in parallel across budget-bounded workers (falling back to serial full-budget merge,
+  one-pass heavy-key isolation via `UngroupedSpill` for single oversized groups of
+  `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC`, and recursive skew repartitioning up to depth 4
+  under fresh seeds), and k-way merged by
   `first_seq` to restore exact first-occurrence group order (`spillGroupBy_eq_groupAcc`).
   Ungrouped `COUNT(DISTINCT)`, `SUM(DISTINCT)`, `AVG(DISTINCT)`, and `PERCENTILE_DISC` also
   spill externally (`ungrouped_spill.rs`).
   `MemoryTracker` is lock-free (`AtomicUsize`) with per-reservation chunked local headroom
   (`MemoryReservation::add_buffered` / `flush_headroom`) to avoid cross-core contention.
-- **External `DISTINCT` (`batch_distinct.rs`)**: when the seen-key set reaches the spill
-  threshold, seen keys and remaining rows are hash-partitioned into `P` LZ4-compressed buckets,
+- **External `DISTINCT` (`batch_distinct.rs`, `stream/setop.rs`)**: when the seen-key set reaches the spill
+  threshold on either the batch pipeline (`BatchDistinctOperator`) or the row pipeline
+  (`DistinctStream`, covering `SELECT DISTINCT *` and `stdin`), seen keys and remaining rows are
+  hash-partitioned into `P` LZ4-compressed buckets inside one shared `SpillFile`,
   deduplicated independently per bucket (with recursive skew repartitioning), and k-way merged
   by input sequence number (`spillDistinct_eq_dedup`).
 - **External Grace Hash Join (`grace_join.rs`, `batch_hash_join/grace_spill.rs`, `stream/join.rs`)**:
   when a right-side `HashJoinTable` (or row-pipeline `HashJoinStream`, e.g. `SELECT * FROM a JOIN b`)
   outgrows `--max-memory`, both pipelines run through the shared `GraceBackend` / `GraceDrain` /
   `GraceErrorState` driver in `grace_join.rs`: both build and probe inputs are hash-partitioned
-  into `P` LZ4-compressed segments (preserving exact `TypedColumn` layout or `Record` scopes, with
-  a dedicated absent-key lane for `NULL`/`MISSING` left keys on outer joins), probed per partition
-  (recursively repartitioning buckets skewed across distinct keys and failing fast on single-key
-  skew), and k-way merged by `(left_seq, match_idx)` using one shared `seq > err_seq` cutoff rule
-  so output order and globally earliest residual error match in-memory execution
-  (`graceHashJoin_eq_joinSpec`).
+  into `P` LZ4-compressed segments multiplexed onto shared `SpillFile`s (bounding file descriptors
+  well under macOS's default `ulimit -n 256`, preserving exact `TypedColumn` layout or `Record`
+  scopes, with a dedicated absent-key lane for `NULL`/`MISSING` left keys on outer joins), probed
+  per partition (recursively repartitioning buckets skewed across distinct keys and failing fast
+  only when all right rows share one identical join key), and k-way merged by `(left_seq, match_idx)`
+  using one shared `seq > err_seq` cutoff rule so output order and globally earliest residual error
+  match in-memory execution (`graceHashJoin_eq_joinSpec`).
 - **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
   `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
   per partition with exact multiset/distinct semantics (`EXCEPT` without `ALL` deduplicates
@@ -563,7 +569,7 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
 
 Streaming queries that fit within a tight budget still run below `MIN_HASH_SPILL_BUDGET`
 (128 KiB), whereas stateful hash-spill operators that exceed a budget below 128 KiB, single
-oversized join keys, unspillable t-digest (`approx_percentile`) aggregates, or non-equi joins
+oversized join keys, or non-equi joins
 return `MemoryBudgetExceeded`. Spilled output streams cap emitted batches adaptively via
 `spill_output_batch_bytes(budget)` so downstream operators (such as `ORDER BY ... LIMIT k`)
 stay comfortably inside the shared budget.
@@ -706,7 +712,9 @@ minutes, `UTC`, and leading or trailing spaces. Over 33,874 generated and mutate
 read the same local clock wherever both accept the text. `n days` buckets other than 1, 2, 3 and 6 days start on
 different days (logq counts them from 0000-12-31, a Sunday; DuckDB from Monday 2000-01-03),
 `date_diff` measures elapsed whole units truncated toward zero where DuckDB counts calendar
-boundaries crossed, and `date_part` returns a float where DuckDB returns an integer.
+boundaries crossed, `date_part` returns a float (`millisecond` in `0..999`, matching `millisecond()`)
+where DuckDB returns an integer (`millisecond` in `0..59999`), and `date_part`, `date_trunc`,
+`date_add`, and `date_diff` accept both singular and plural unit names consistently.
 
 ## Log Format Readers
 
@@ -772,6 +780,7 @@ unclosed JSON array. Consumers must check completion status.
 - Grouping and set results have no promised order without `ORDER BY`.
 - Non-equality joins can require nested loops; stateful operators can exceed
   available RAM unless a suitable soft budget stops them first.
-- Parallelism is selective, and `explain` is a plan description rather than a
-  runtime profiler. See [the benchmark harness](../scripts/bench_e2e/README.md)
-  for measured thread, memory, parsing, and aggregation controls.
+- Parallelism is selective; use `explain` to inspect planned pipelines and
+  `explain --analyze` to measure runtime operator row counts and timings. See
+  [the benchmark harness](../scripts/bench_e2e/README.md) for measured thread,
+  memory, parsing, and aggregation controls.

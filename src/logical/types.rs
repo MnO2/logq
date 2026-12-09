@@ -235,6 +235,12 @@ pub(crate) enum Named {
 }
 
 impl Named {
+    /// Whether this projection item expands dynamically (`*`, `* EXCEPT (...)`, or `x.*`).
+    #[inline]
+    pub(crate) fn is_wildcard(&self) -> bool {
+        matches!(self, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_))
+    }
+
     pub(crate) fn physical(&self) -> (Box<execution::Named>, common::Variables) {
         match self {
             Named::Expression(expr, name) => {

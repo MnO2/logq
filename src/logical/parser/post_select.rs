@@ -43,13 +43,9 @@ pub(super) struct PostSelectClauses<'a> {
 /// `semi_join::static_output_arity` computes it for the physical plan.
 pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     match node {
-        types::Node::Map(named_list, _) => (!named_list.iter().any(|named| {
-            matches!(
-                named,
-                types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_)
-            )
-        }))
-        .then_some(named_list.len()),
+        types::Node::Map(named_list, _) => {
+            (!named_list.iter().any(types::Named::is_wildcard)).then_some(named_list.len())
+        }
         types::Node::GroupBy(keys, aggregates, _) => Some(keys.len() + aggregates.len()),
         types::Node::Filter(_, child)
         | types::Node::Limit(_, child)
@@ -74,14 +70,7 @@ pub(super) enum NodeOutputColumns {
 pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
     match node {
         types::Node::Map(named_list, _) => {
-            if named_list.is_empty()
-                || named_list.iter().any(|n| {
-                    matches!(
-                        n,
-                        types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_)
-                    )
-                })
-            {
+            if named_list.is_empty() || named_list.iter().any(types::Named::is_wildcard) {
                 return NodeOutputColumns::Dynamic;
             }
             NodeOutputColumns::Uniform(

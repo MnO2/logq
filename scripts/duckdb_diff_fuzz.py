@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""Differential fuzzer comparing logq (across 4 execution pipelines) against DuckDB.
+
+Generates randomized SQL queries covering single-table scans, table-qualified
+references, expressions, three-valued NULL logic, GROUP BY (reordered columns,
+multi-aliased keys, omitted keys, self-shadowing aliases, HAVING, DISTINCT
+aggregates, PERCENTILE_DISC, compound aggregates), INNER/LEFT/RIGHT/3-table
+joins, CTEs (WITH), derived tables, IN/NOT IN/EXISTS/scalar subqueries, set
+operations (UNION/INTERSECT/EXCEPT), datetime/string functions, and ORDER BY /
+LIMIT / OFFSET.
+
+Each DuckDB-comparable query is checked against DuckDB CLI (`-json`) AND across
+4 logq pipelines:
+  1. batch1: `--threads 1`
+  2. batch4: `--threads 4`
+  3. spill:  `--threads 2 --max-memory 256KiB` with low spill thresholds
+  4. row:    `LOGQ_STDIN_ROW_READER=1` (via stdin for single-table queries)
+
+Additionally generates PartiQL-specific queries (`x.*`, `IS MISSING`, `GROUP AS`,
+`SELECT DISTINCT *`, unmatched `LEFT JOIN SELECT *`) and checks 4-pipeline parity
+within logq.
+
+Requires stdlib Python 3.10+ plus `logq` and `duckdb` CLI binaries.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class FuzzCase:
+    idx: int
+    family: str
+    logq_sql: str
+    duckdb_sql: str | None  # None => logq 4-pipeline parity only
+    tables: tuple[str, ...]
+    ordered: bool  # True if row order is deterministic (total ORDER BY)
+    check_col_names: bool = True
+    check_col_order: bool = True
+    allow_approx: bool = False
+
+
+def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
+    """Generate deterministic multi-table JSONL datasets with rich edge cases."""
+    rng = random.Random(seed)
+    paths: dict[str, Path] = {}
+
+    # Primary table `t`: 48 rows with ints, floats, strings, bools, timestamps, NULLs, duplicates
+    t_rows = []
+    keys = ["a", "b", "c", "d", "A", None]
+    tags = ["alpha", "beta", "gamma", "Alpha", "a_b", "x%y", "", None]
+    ts_pool = [
+        "2024-01-15T08:15:30Z",
+        "2024-02-29T14:45:00Z",
+        "2024-05-19T23:59:59Z",
+        "2024-07-04T00:00:00Z",
+        "2024-12-31T12:30:45Z",
+        None,
+    ]
+    for i in range(1, 49):
+        k = keys[rng.randrange(len(keys))]
+        g = rng.choice([1, 2, 3, 4, None])
+        x = rng.choice([-10, -3, 0, 1, 2, 5, 7, 10, 15, None])
+        f = rng.choice([-2.5, 0.0, 1.5, 2.0, 3.25, 10.0, None])
+        s = tags[rng.randrange(len(tags))]
+        b = rng.choice([True, False, None])
+        ts = ts_pool[rng.randrange(len(ts_pool))]
+        t_rows.append({"id": i, "k": k, "g": g, "x": x, "f": f, "s": s, "b": b, "ts": ts})
+    t_path = tmpdir / "t.jsonl"
+    t_path.write_text("\n".join(json.dumps(r) for r in t_rows) + "\n", encoding="utf-8")
+    paths["t"] = t_path
+
+    # Secondary table `u`: 28 rows (overlapping & non-overlapping ids/k, duplicates, NULL join keys)
+    u_rows = []
+    for i in range(1, 29):
+        uid = rng.choice([1, 2, 3, 5, 8, 12, 15, 20, 30, 60, 70, None])
+        k = rng.choice(["a", "b", "c", "e", None])
+        v = rng.choice([-5, 0, 10, 20, 30, 50, None])
+        label = rng.choice(["u1", "u2", "u3", None])
+        u_rows.append({"uid": i, "id": uid, "k": k, "v": v, "label": label})
+    u_path = tmpdir / "u.jsonl"
+    u_path.write_text("\n".join(json.dumps(r) for r in u_rows) + "\n", encoding="utf-8")
+    paths["u"] = u_path
+
+    # Third table `w`: 20 rows (for 3-table joins & set operations)
+    w_rows = []
+    for i in range(1, 21):
+        wid = rng.choice([1, 2, 5, 8, 12, 20, 99, None])
+        k = rng.choice(["a", "b", "d", "z", None])
+        score = rng.choice([1, 2, 3, 100, None])
+        w_rows.append({"wid": i, "id": wid, "k": k, "score": score})
+    w_path = tmpdir / "w.jsonl"
+    w_path.write_text("\n".join(json.dumps(r) for r in w_rows) + "\n", encoding="utf-8")
+    paths["w"] = w_path
+
+    # Nested/schemaless table `n`: for logq-only PartiQL 4-pipeline parity checks
+    n_rows = []
+    for i in range(1, 41):
+        kind = i % 4
+        if kind == 0:
+            row: dict[str, Any] = {"id": i, "s": i * 3, "nested": {"a": i, "b": f"v{i % 5}"}}
+        elif kind == 1:
+            row = {"id": i, "s": 100 - i, "nested": i * 10}  # scalar nested for `_N` collision tests
+        elif kind == 2:
+            row = {"id": i, "s": i % 7, "nested": None}
+        else:
+            row = {"id": i, "s": i % 11}  # `nested` is MISSING
+        n_rows.append(row)
+    n_path = tmpdir / "n.jsonl"
+    n_path.write_text("\n".join(json.dumps(r) for r in n_rows) + "\n", encoding="utf-8")
+    paths["n"] = n_path
+
+    return paths
+
+
+def init_duckdb(duckdb_bin: str, db_path: Path, datasets: dict[str, Path]) -> None:
+    """Create a read-only DuckDB database holding `t`, `u`, `w` with matching types."""
+    ddl = f"""
+    CREATE TABLE t AS
+      SELECT CAST(id AS BIGINT) AS id,
+             CAST(k AS VARCHAR) AS k,
+             CAST(g AS BIGINT) AS g,
+             CAST(x AS BIGINT) AS x,
+             CAST(f AS DOUBLE) AS f,
+             CAST(s AS VARCHAR) AS s,
+             CAST(b AS BOOLEAN) AS b,
+             CAST(ts AS TIMESTAMPTZ) AS ts
+      FROM read_json_auto('{datasets["t"].as_posix()}');
+    CREATE TABLE u AS
+      SELECT CAST(uid AS BIGINT) AS uid,
+             CAST(id AS BIGINT) AS id,
+             CAST(k AS VARCHAR) AS k,
+             CAST(v AS BIGINT) AS v,
+             CAST(label AS VARCHAR) AS label
+      FROM read_json_auto('{datasets["u"].as_posix()}');
+    CREATE TABLE w AS
+      SELECT CAST(wid AS BIGINT) AS wid,
+             CAST(id AS BIGINT) AS id,
+             CAST(k AS VARCHAR) AS k,
+             CAST(score AS BIGINT) AS score
+      FROM read_json_auto('{datasets["w"].as_posix()}');
+    """
+    duck_env = os.environ.copy()
+    duck_env["TZ"] = "UTC"
+    proc = subprocess.run(
+        [duckdb_bin, str(db_path), "-c", ddl],
+        capture_output=True,
+        text=True,
+        env=duck_env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to initialize DuckDB: {proc.stderr}")
+
+
+def duck_order(terms: list[tuple[str, str]]) -> tuple[str, str]:
+    """Build (logq ORDER BY clause, DuckDB ORDER BY clause matching logq's NULLS order).
+
+    In logq (like PostgreSQL), NULL/MISSING sorts LAST on ASC and FIRST on DESC.
+    DuckDB defaults to NULLS LAST for both, so emit explicit NULLS LAST / NULLS FIRST.
+    """
+    logq_parts = [f"{expr} {direction}" for expr, direction in terms]
+    duck_parts = [
+        f"{expr} {direction} {'NULLS LAST' if direction.upper() == 'ASC' else 'NULLS FIRST'}"
+        for expr, direction in terms
+    ]
+    return "ORDER BY " + ", ".join(logq_parts), "ORDER BY " + ", ".join(duck_parts)
+
+
+def rand_predicate(rng: random.Random, prefix: str = "") -> str:
+    p = f"{prefix}." if prefix else ""
+    kind = rng.randrange(11)
+    if kind == 0:
+        op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+        return f"{p}x {op} {rng.choice([-5, 0, 2, 5, 10])}"
+    if kind == 1:
+        return f"{p}k IS NULL" if rng.random() < 0.5 else f"{p}k IS NOT NULL"
+    if kind == 2:
+        return f"{p}x IS NULL" if rng.random() < 0.5 else f"{p}x IS NOT NULL"
+    if kind == 3:
+        lo, hi = sorted([rng.choice([-5, 0, 2, 5]), rng.choice([2, 5, 10, 15])])
+        neg = "NOT " if rng.random() < 0.35 else ""
+        return f"{p}x {neg}BETWEEN {lo} AND {hi}"
+    if kind == 4:
+        vals = rng.sample([-3, 0, 1, 2, 5, 10], rng.randint(1, 3))
+        if rng.random() < 0.25:
+            vals_str = ", ".join([str(v) for v in vals] + ["NULL"])
+        else:
+            vals_str = ", ".join(str(v) for v in vals)
+        neg = "NOT " if rng.random() < 0.4 else ""
+        return f"{p}x {neg}IN ({vals_str})"
+    if kind == 5:
+        pat = rng.choice(["'a%'", "'%a'", "'%b%'", "'____'", "'A%'"])
+        op = rng.choice(["LIKE", "NOT LIKE", "ILIKE"])
+        return f"{p}s {op} {pat}"
+    if kind == 6:
+        val = rng.choice(["'a'", "'b'", "'c'", "'A'"])
+        op = rng.choice(["=", "!="])
+        return f"{p}k {op} {val}"
+    if kind == 7:
+        return f"{p}b = true" if rng.random() < 0.5 else f"{p}b = false"
+    if kind == 8:
+        op = rng.choice(["<", ">=", "="])
+        return f"{p}f {op} {rng.choice([0.0, 1.5, 2.0, 5.0])}"
+    if kind == 9:
+        return f"COALESCE({p}x, 0) > {rng.choice([-2, 0, 3])}"
+    kv = rng.choice(["'a'", "'b'"])
+    return f"({p}g = {rng.choice([1, 2, 3])} OR {p}k = {kv})"
+
+
+def rand_where(rng: random.Random, prefix: str = "") -> str:
+    n = rng.choice([0, 1, 1, 2])
+    if n == 0:
+        return ""
+    if n == 1:
+        pred = rand_predicate(rng, prefix)
+        if rng.random() < 0.25:
+            pred = f"NOT ({pred})"
+        return f"WHERE {pred}"
+    comb = rng.choice(["AND", "OR"])
+    return f"WHERE ({rand_predicate(rng, prefix)}) {comb} ({rand_predicate(rng, prefix)})"
+
+
+def gen_single_table(idx: int, rng: random.Random) -> FuzzCase:
+    alias_mode = rng.choice(["none", "table_qual", "as_alias", "bare_alias"])
+    if alias_mode == "none":
+        from_sql = "FROM t"
+        p = ""
+    elif alias_mode == "table_qual":
+        from_sql = "FROM t"
+        p = "t"
+    elif alias_mode == "as_alias":
+        from_sql = "FROM t AS q"
+        p = "q"
+    else:
+        from_sql = "FROM t q"
+        p = "q"
+
+    dot = f"{p}." if p else ""
+    distinct = "DISTINCT " if rng.random() < 0.25 else ""
+    exprs = [
+        f"{dot}id AS id",
+        f"{dot}k AS k",
+        f"{dot}x + 1 AS x1",
+        f"COALESCE({dot}x, -99) AS cx",
+        f"NULLIF({dot}g, 2) AS ng",
+        f"CASE WHEN {dot}x > 2 THEN 'hi' WHEN {dot}x IS NULL THEN 'unk' ELSE 'lo' END AS bucket",
+        f"UPPER({dot}s) AS us",
+        f"CHAR_LENGTH({dot}s) AS slen",
+    ]
+    if distinct:
+        # Omit `id` for DISTINCT so deduplication actually triggers!
+        chosen = rng.sample(exprs[1:], rng.randint(2, 4))
+    else:
+        chosen = [exprs[0]] + rng.sample(exprs[1:], rng.randint(1, 3))
+
+    where_sql = rand_where(rng, p)
+    ordered = False
+    limit_sql = ""
+    if rng.random() < 0.7:
+        if distinct:
+            # Order by all projected aliases for total order
+            aliases = [c.split(" AS ")[1] for c in chosen]
+            terms = [(a, rng.choice(["ASC", "DESC"])) for a in aliases]
+            ordered = True
+        else:
+            first_term = rng.choice([
+                (f"{dot}x", rng.choice(["ASC", "DESC"])),
+                (f"{dot}k", rng.choice(["ASC", "DESC"])),
+                ("1", rng.choice(["ASC", "DESC"])),
+                (f"COALESCE({dot}x, 0) + {dot}id", rng.choice(["ASC", "DESC"])),
+            ])
+            terms = [first_term, (f"{dot}id", "ASC")]
+            ordered = True
+        lq_ord, dk_ord = duck_order(terms)
+        if rng.random() < 0.45:
+            lim = rng.choice([0, 1, 5, 12, 30])
+            off = rng.choice([0, 0, 2, 5])
+            limit_sql = f"LIMIT {lim}" + (f" OFFSET {off}" if off else "")
+    else:
+        lq_ord = dk_ord = ""
+
+    lq = f"SELECT {distinct}{', '.join(chosen)} {from_sql} {where_sql} {lq_ord} {limit_sql}".strip()
+    dk = f"SELECT {distinct}{', '.join(chosen)} {from_sql} {where_sql} {dk_ord} {limit_sql}".strip()
+    return FuzzCase(idx, "single_table", lq, dk, ("t",), ordered)
+
+
+def gen_groupby(idx: int, rng: random.Random) -> FuzzCase:
+    variant = rng.choice([
+        "reordered",
+        "multi_alias_key",
+        "omitted_key",
+        "self_shadow",
+        "compound_agg",
+        "distinct_aggs",
+        "percentile_disc",
+        "having_mix",
+        "expr_groupby",
+        "ungrouped",
+    ])
+    where_sql = rand_where(rng)
+
+    if variant == "ungrouped":
+        aggs = rng.sample([
+            "COUNT(*) AS c",
+            "COUNT(x) AS cx",
+            "SUM(x) AS sx",
+            "AVG(x) AS ax",
+            "MIN(x) AS mnx",
+            "MAX(s) AS mxs",
+            "COUNT(DISTINCT x) AS cdx",
+            "SUM(DISTINCT x) AS sdx",
+            "AVG(DISTINCT x) AS adx",
+            "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x ASC) AS p50",
+            "PERCENTILE_DISC(0.75) WITHIN GROUP (ORDER BY x DESC) AS p75d",
+            "SUM(x) + COUNT(*) AS sc",
+        ], rng.randint(2, 5))
+        sql = f"SELECT {', '.join(aggs)} FROM t {where_sql}".strip()
+        return FuzzCase(idx, "groupby_ungrouped", sql, sql, ("t",), True)
+
+    key_choices = rng.choice([["k"], ["g"], ["k", "g"], ["b"]])
+    gb_cols = ", ".join(key_choices)
+    agg_pool = [
+        "COUNT(*) AS c",
+        "COUNT(x) AS cx",
+        "SUM(x) AS sx",
+        "AVG(x) AS ax",
+        "MIN(x) AS mnx",
+        "MAX(x) AS mxx",
+        "COUNT(DISTINCT x) AS cdx",
+        "SUM(DISTINCT x) AS sdx",
+        "AVG(DISTINCT x) AS adx",
+    ]
+    aggs = rng.sample(agg_pool, rng.randint(1, 3))
+
+    having_sql = ""
+    if rng.random() < 0.45:
+        having_sql = rng.choice([
+            "HAVING COUNT(*) >= 2",
+            "HAVING SUM(x) > 0",
+            "HAVING COUNT(DISTINCT x) >= 1",
+        ])
+
+    if variant == "reordered":
+        # Aggregates BEFORE group keys or keys in reverse order (#3!)
+        sel = aggs + list(reversed(key_choices))
+        lq_ord, dk_ord = duck_order([(k, "ASC") for k in key_choices])
+        lq = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {gb_cols} {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {gb_cols} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_reordered", lq, dk, ("t",), True)
+
+    if variant == "multi_alias_key":
+        # Same group key given two aliases (#4!)
+        k0 = key_choices[0]
+        sel = [f"{k0} AS k0", f"{k0} AS k1"] + aggs
+        if rng.random() < 0.4:
+            sel = aggs[:1] + [f"{k0} AS k0", f"{k0} AS k1"]
+        lq_ord, dk_ord = duck_order([("k0", "ASC")])
+        lq = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {k0} {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {k0} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_multi_alias", lq, dk, ("t",), True)
+
+    if variant == "omitted_key":
+        # Omitted group key + ORDER BY group key
+        k0 = key_choices[0]
+        lq_ord, dk_ord = duck_order([(k0, "ASC")])
+        lq = f"SELECT {', '.join(aggs)} FROM t {where_sql} GROUP BY {k0} {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(aggs)} FROM t {where_sql} GROUP BY {k0} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_omitted_key", lq, dk, ("t",), True)
+
+    if variant == "self_shadow":
+        # Self-shadowing alias in GROUP BY (P2-h!)
+        sel = ["g + 1 AS g", "COUNT(*) AS c", "SUM(x) AS sx"]
+        lq_ord, dk_ord = duck_order([("g", "ASC")])
+        lq = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY g {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY g {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_self_shadow", lq, dk, ("t",), True)
+
+    if variant == "compound_agg":
+        k0 = key_choices[0]
+        sel = [
+            f"{k0} AS grp",
+            "COUNT(*) * 2 AS c2",
+            "ROUND(AVG(x), 2) AS ravg",
+            "COALESCE(SUM(x), 0) + COUNT(*) AS adj",
+        ]
+        lq_ord, dk_ord = duck_order([("grp", "ASC")])
+        lq = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {k0} {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {k0} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_compound", lq, dk, ("t",), True)
+
+    if variant == "distinct_aggs":
+        sel = key_choices + [
+            "COUNT(DISTINCT x) AS cdx",
+            "SUM(DISTINCT x) AS sdx",
+            "AVG(DISTINCT x) AS adx",
+            "SUM(x) AS sx",
+        ]
+        lq_ord, dk_ord = duck_order([(k, "ASC") for k in key_choices])
+        lq = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {gb_cols} {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {gb_cols} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_distinct_aggs", lq, dk, ("t",), True)
+
+    if variant == "percentile_disc":
+        k0 = key_choices[0]
+        p = rng.choice(["0.0", "0.25", "0.5", "0.75", "1.0"])
+        d = rng.choice(["ASC", "DESC"])
+        sel = [
+            f"{k0} AS k0",
+            f"PERCENTILE_DISC({p}) WITHIN GROUP (ORDER BY x {d}) AS pd",
+            "COUNT(*) AS c",
+        ]
+        lq_ord, dk_ord = duck_order([("k0", "ASC")])
+        lq = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {k0} {having_sql} {lq_ord}"
+        dk = f"SELECT {', '.join(sel)} FROM t {where_sql} GROUP BY {k0} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_percentile_disc", lq, dk, ("t",), True)
+
+    if variant == "expr_groupby":
+        expr_key = rng.choice([
+            ("COALESCE(k, 'none')", "ck"),
+            ("UPPER(k)", "uk"),
+            ("g + 10", "g10"),
+        ])
+        e_sql, alias = expr_key
+        use_ordinal = rng.random() < 0.4
+        gb_ref = "1" if use_ordinal else rng.choice([e_sql, alias])
+        lq_ord, dk_ord = duck_order([(alias, "ASC")])
+        lq = f"SELECT {e_sql} AS {alias}, COUNT(*) AS c, SUM(x) AS sx FROM t {where_sql} GROUP BY {gb_ref} {having_sql} {lq_ord}"
+        dk = f"SELECT {e_sql} AS {alias}, COUNT(*) AS c, SUM(x) AS sx FROM t {where_sql} GROUP BY {gb_ref} {having_sql} {dk_ord}"
+        return FuzzCase(idx, "groupby_expr", lq, dk, ("t",), True)
+
+    # having_mix: renamed group key + HAVING on raw key name or hidden aggregate + ORDER BY hidden agg
+    k0 = key_choices[0]
+    hav = rng.choice([
+        f"HAVING {k0} IS NOT NULL AND COUNT(*) >= 2",
+        "HAVING SUM(x) > 0",
+        "HAVING COUNT(*) > 1",
+    ])
+    lq_ord, dk_ord = duck_order([("COUNT(*)", "DESC"), ("kk", "ASC")])
+    lq = f"SELECT {k0} AS kk, SUM(x) AS sx FROM t {where_sql} GROUP BY {k0} {hav} {lq_ord}"
+    dk = f"SELECT {k0} AS kk, SUM(x) AS sx FROM t {where_sql} GROUP BY {k0} {hav} {dk_ord}"
+    return FuzzCase(idx, "groupby_having_order", lq, dk, ("t",), True)
+
+
+def gen_join(idx: int, rng: random.Random) -> FuzzCase:
+    roll = rng.random()
+    if roll < 0.25:
+        # 3-table chained join (including RIGHT JOIN in stage 1 or stage 2!)
+        jt1 = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+        jt2 = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+        on1 = rng.choice(["t.id = u.id", "t.k = u.k"])
+        on2 = rng.choice(["t.id = w.id", "u.k = w.k"])
+        sel = "t.id AS tid, u.uid AS uid, w.wid AS wid, t.k AS tk, u.v AS uv, w.score AS ws"
+        lq_ord, dk_ord = duck_order([("tid", "ASC"), ("uid", "ASC"), ("wid", "ASC")])
+        lim = "LIMIT 25" if rng.random() < 0.4 else ""
+        lq = f"SELECT {sel} FROM t {jt1} u ON {on1} {jt2} w ON {on2} {lq_ord} {lim}".strip()
+        dk = f"SELECT {sel} FROM t {jt1} u ON {on1} {jt2} w ON {on2} {dk_ord} {lim}".strip()
+        return FuzzCase(idx, "join_3table", lq, dk, ("t", "u", "w"), True)
+    if roll < 0.40:
+        # Self-join with explicit aliases
+        jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+        on_sql = rng.choice(["a.id = b.id", "a.g = b.g AND a.id < b.id"])
+        sel = "a.id AS aid, b.id AS bid, a.k AS ak, b.x AS bx"
+        lq_ord, dk_ord = duck_order([("aid", "ASC"), ("bid", "ASC")])
+        lim = "LIMIT 25" if rng.random() < 0.4 else ""
+        lq = f"SELECT {sel} FROM t AS a {jt} t AS b ON {on_sql} {lq_ord} {lim}".strip()
+        dk = f"SELECT {sel} FROM t AS a {jt} t AS b ON {on_sql} {dk_ord} {lim}".strip()
+        return FuzzCase(idx, "join_self", lq, dk, ("t",), True)
+
+    jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+    equi = rng.choice(["t.id = u.id", "t.k = u.k", "t.id = u.id AND t.k = u.k"])
+    residual = ""
+    if rng.random() < 0.35:
+        residual = rng.choice([" AND t.x > 0", " AND u.v >= 10", " AND (t.x IS NULL OR u.v > 5)"])
+    on_sql = equi + residual
+    where_sql = ""
+    if rng.random() < 0.35:
+        where_sql = rng.choice([
+            "WHERE t.id <= 25",
+            "WHERE u.v IS NULL",
+            "WHERE t.k IS NOT NULL",
+            "WHERE COALESCE(t.x, 0) + COALESCE(u.v, 0) > 5",
+        ])
+
+    if rng.random() < 0.35:
+        # Join + GROUP BY
+        sel = "t.k AS tk, COUNT(*) AS c, SUM(u.v) AS sv, COUNT(u.uid) AS cu"
+        lq_ord, dk_ord = duck_order([("tk", "ASC")])
+        lq = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} GROUP BY t.k {lq_ord}".strip()
+        dk = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} GROUP BY t.k {dk_ord}".strip()
+        return FuzzCase(idx, "join_groupby", lq, dk, ("t", "u"), True)
+
+    sel = "t.id AS tid, u.uid AS uid, t.k AS tk, u.k AS uk, t.x AS tx, u.v AS uv"
+    lq_ord, dk_ord = duck_order([("tid", "ASC"), ("uid", "ASC")])
+    lim = f"LIMIT {rng.choice([0, 5, 20])}" if rng.random() < 0.35 else ""
+    lq = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} {lq_ord} {lim}".strip()
+    dk = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} {dk_ord} {lim}".strip()
+    return FuzzCase(idx, "join_2table", lq, dk, ("t", "u"), True)
+
+
+def gen_derived_and_cte(idx: int, rng: random.Random) -> FuzzCase:
+    kind = rng.choice(["derived_alias", "derived_qual", "cte_chain", "cte_join", "derived_star_where"])
+    where_sql = rand_where(rng)
+    if kind == "derived_alias":
+        lq_ord, dk_ord = duck_order([("id", "ASC")])
+        lq = f"SELECT id, x2 FROM (SELECT id, x * 2 AS x2, k FROM t {where_sql}) s WHERE x2 IS NOT NULL OR k = 'a' {lq_ord}"
+        dk = f"SELECT id, x2 FROM (SELECT id, x * 2 AS x2, k FROM t {where_sql}) s WHERE x2 IS NOT NULL OR k = 'a' {dk_ord}"
+        return FuzzCase(idx, "derived_alias", lq, dk, ("t",), True)
+    if kind == "derived_qual":
+        lq_ord, dk_ord = duck_order([("id", "ASC")])
+        lq = f"SELECT s.id AS id, s.k AS k, s.c AS c FROM (SELECT id, k, COALESCE(x, 0) AS c FROM t {where_sql}) AS s WHERE s.c >= 0 {lq_ord}"
+        dk = f"SELECT s.id AS id, s.k AS k, s.c AS c FROM (SELECT id, k, COALESCE(x, 0) AS c FROM t {where_sql}) AS s WHERE s.c >= 0 {dk_ord}"
+        return FuzzCase(idx, "derived_qual", lq, dk, ("t",), True)
+    if kind == "derived_star_where":
+        lq_ord, dk_ord = duck_order([("id", "ASC")])
+        lq = f"SELECT * FROM (SELECT id, k, x FROM t {where_sql}) s WHERE s.id <= 30 {lq_ord}"
+        dk = f"SELECT * FROM (SELECT id, k, x FROM t {where_sql}) s WHERE s.id <= 30 {dk_ord}"
+        return FuzzCase(idx, "derived_star_where", lq, dk, ("t",), True)
+    if kind == "cte_chain":
+        lq_ord, dk_ord = duck_order([("k", "ASC")])
+        lq = (
+            f"WITH c1 AS (SELECT id, k, x FROM t {where_sql}), "
+            f"c2 AS (SELECT k, COUNT(*) AS n, SUM(x) AS sx FROM c1 GROUP BY k) "
+            f"SELECT c2.k AS k, c2.n AS n, c2.sx AS sx FROM c2 WHERE c2.n >= 1 {lq_ord}"
+        )
+        dk = (
+            f"WITH c1 AS (SELECT id, k, x FROM t {where_sql}), "
+            f"c2 AS (SELECT k, COUNT(*) AS n, SUM(x) AS sx FROM c1 GROUP BY k) "
+            f"SELECT c2.k AS k, c2.n AS n, c2.sx AS sx FROM c2 WHERE c2.n >= 1 {dk_ord}"
+        )
+        return FuzzCase(idx, "cte_chain", lq, dk, ("t",), True)
+    lq_ord, dk_ord = duck_order([("tid", "ASC"), ("uid", "ASC")])
+    lq = (
+        f"WITH ct AS (SELECT id, k, x FROM t {where_sql}), "
+        f"cu AS (SELECT uid, id, v FROM u WHERE v IS NOT NULL) "
+        f"SELECT ct.id AS tid, cu.uid AS uid, ct.x AS tx, cu.v AS uv "
+        f"FROM ct LEFT JOIN cu ON ct.id = cu.id {lq_ord}"
+    )
+    dk = (
+        f"WITH ct AS (SELECT id, k, x FROM t {where_sql}), "
+        f"cu AS (SELECT uid, id, v FROM u WHERE v IS NOT NULL) "
+        f"SELECT ct.id AS tid, cu.uid AS uid, ct.x AS tx, cu.v AS uv "
+        f"FROM ct LEFT JOIN cu ON ct.id = cu.id {dk_ord}"
+    )
+    return FuzzCase(idx, "cte_join", lq, dk, ("t", "u"), True)
+
+
+def gen_subquery(idx: int, rng: random.Random) -> FuzzCase:
+    kind = rng.choice(["in_qual", "not_in_null", "exists", "scalar_where", "scalar_select", "with_in_subquery"])
+    lq_ord, dk_ord = duck_order([("id", "ASC")])
+    if kind == "in_qual":
+        # Exact Bug #1 pattern: table-qualified outer & inner columns in IN subquery!
+        u_filter = rng.choice(["", "WHERE u.v > 10", "WHERE u.id IS NOT NULL"])
+        lq = f"SELECT t.id AS id, t.k AS k FROM t WHERE t.id IN (SELECT u.id FROM u {u_filter}) {lq_ord}"
+        dk = f"SELECT t.id AS id, t.k AS k FROM t WHERE t.id IN (SELECT u.id FROM u {u_filter}) {dk_ord}"
+        return FuzzCase(idx, "subquery_in_qual", lq, dk, ("t", "u"), True)
+    if kind == "not_in_null":
+        u_filter = rng.choice(["WHERE u.id IS NOT NULL AND u.v > 10", ""])
+        lq = f"SELECT t.id AS id FROM t WHERE t.id NOT IN (SELECT u.id FROM u {u_filter}) {lq_ord}"
+        dk = f"SELECT t.id AS id FROM t WHERE t.id NOT IN (SELECT u.id FROM u {u_filter}) {dk_ord}"
+        return FuzzCase(idx, "subquery_not_in", lq, dk, ("t", "u"), True)
+    if kind == "exists":
+        neg = "NOT " if rng.random() < 0.5 else ""
+        u_filter = rng.choice(["WHERE u.v > 20", "WHERE u.v > 9999", ""])
+        lq = f"SELECT t.id AS id, t.x AS x FROM t WHERE {neg}EXISTS (SELECT u.uid FROM u {u_filter}) AND t.id <= 15 {lq_ord}"
+        dk = f"SELECT t.id AS id, t.x AS x FROM t WHERE {neg}EXISTS (SELECT u.uid FROM u {u_filter}) AND t.id <= 15 {dk_ord}"
+        return FuzzCase(idx, "subquery_exists", lq, dk, ("t", "u"), True)
+    if kind == "scalar_where":
+        agg = rng.choice(["MAX(u.v)", "MIN(u.v)", "COUNT(*)"])
+        lq = f"SELECT t.id AS id, t.x AS x FROM t WHERE t.x <= (SELECT {agg} FROM u WHERE u.v IS NOT NULL) {lq_ord}"
+        dk = f"SELECT t.id AS id, t.x AS x FROM t WHERE t.x <= (SELECT {agg} FROM u WHERE u.v IS NOT NULL) {dk_ord}"
+        return FuzzCase(idx, "subquery_scalar_where", lq, dk, ("t", "u"), True)
+    if kind == "scalar_select":
+        lq = f"SELECT t.id AS id, (SELECT COUNT(*) FROM u WHERE u.v > 10) AS ucnt FROM t WHERE t.id <= 10 {lq_ord}"
+        dk = f"SELECT t.id AS id, (SELECT COUNT(*) FROM u WHERE u.v > 10) AS ucnt FROM t WHERE t.id <= 10 {dk_ord}"
+        return FuzzCase(idx, "subquery_scalar_select", lq, dk, ("t", "u"), True)
+    lq = f"SELECT t.id AS id FROM t WHERE t.k IN (WITH uk AS (SELECT u.k FROM u WHERE u.v > 0) SELECT uk.k FROM uk) {lq_ord}"
+    dk = f"SELECT t.id AS id FROM t WHERE t.k IN (WITH uk AS (SELECT u.k FROM u WHERE u.v > 0) SELECT uk.k FROM uk) {dk_ord}"
+    return FuzzCase(idx, "subquery_with", lq, dk, ("t", "u"), True)
+
+
+def gen_setop(idx: int, rng: random.Random) -> FuzzCase:
+    op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"])
+    diff_names = rng.random() < 0.5
+    if diff_names:
+        left = "SELECT t.k AS a, t.g AS b FROM t WHERE t.id <= 30"
+        right = "SELECT u.k AS c, u.id AS d FROM u WHERE u.uid <= 20"
+    else:
+        left = "SELECT t.k AS a, t.id AS b FROM t WHERE t.id <= 30"
+        right = "SELECT u.k AS a, u.id AS b FROM u WHERE u.uid <= 20"
+    lq_ord, dk_ord = duck_order([("a", "ASC"), ("b", "ASC")])
+    lim = f"LIMIT {rng.choice([0, 5, 15])}" if rng.random() < 0.4 else ""
+    lq = f"({left} {op} {right}) {lq_ord} {lim}".strip()
+    dk = f"({left} {op} {right}) {dk_ord} {lim}".strip()
+    return FuzzCase(idx, "setop", lq, dk, ("t", "u"), True)
+
+
+def gen_datetime_and_strings(idx: int, rng: random.Random) -> FuzzCase:
+    lq_ord, dk_ord = duck_order([("id", "ASC")])
+    if rng.random() < 0.6:
+        unit = rng.choice([
+            "second", "seconds", "minute", "minutes", "hour", "hours",
+            "day", "days", "week", "weeks", "month", "months",
+            "quarter", "quarters", "year", "years",
+        ])
+        fn = rng.choice(["date_part", "date_trunc", "date_add", "date_diff"])
+        if fn == "date_part":
+            lq = f"SELECT id, DATE_PART('{unit}', ts) AS p FROM t WHERE ts IS NOT NULL {lq_ord}"
+            dk = f"SELECT id, CAST(DATE_PART('{unit}', ts) AS DOUBLE) AS p FROM t WHERE ts IS NOT NULL {dk_ord}"
+        elif fn == "date_trunc":
+            # Compare epoch seconds of truncated timestamp to avoid RFC3339 string format diffs
+            lq = f"SELECT id, TO_UNIXTIME(DATE_TRUNC('{unit}', ts)) AS ep FROM t WHERE ts IS NOT NULL {lq_ord}"
+            dk = f"SELECT id, CAST(EPOCH(DATE_TRUNC('{unit}', ts)) AS BIGINT) AS ep FROM t WHERE ts IS NOT NULL {dk_ord}"
+        elif fn == "date_add":
+            amt = rng.choice([-2, 0, 1, 3])
+            lq = f"SELECT id, TO_UNIXTIME(DATE_ADD('{unit}', {amt}, ts)) AS ep FROM t WHERE ts IS NOT NULL {lq_ord}"
+            dk = (
+                f"SELECT id, CAST(EPOCH(ts + INTERVAL ({amt}) {unit.upper()}) AS BIGINT) AS ep "
+                f"FROM t WHERE ts IS NOT NULL {dk_ord}"
+            )
+        else:
+            diff_unit = rng.choice(["second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks"])
+            # DuckDB `date_diff` counts unit boundaries crossed; elapsed whole units match `TRUNC(EPOCH(end-start)/unit_secs)`.
+            secs_map = {"second": 1, "seconds": 1, "minute": 60, "minutes": 60, "hour": 3600, "hours": 3600, "day": 86400, "days": 86400, "week": 604800, "weeks": 604800}
+            div = secs_map[diff_unit]
+            lq = f"SELECT id, DATE_DIFF('{diff_unit}', '2024-03-01T00:00:00Z', ts) AS d FROM t WHERE ts IS NOT NULL {lq_ord}"
+            dk = f"SELECT id, CAST(TRUNC(EPOCH(ts - TIMESTAMPTZ '2024-03-01 00:00:00+00') / {div}) AS BIGINT) AS d FROM t WHERE ts IS NOT NULL {dk_ord}"
+        return FuzzCase(idx, f"datetime_{fn}", lq, dk, ("t",), True)
+
+    sel = [
+        "id",
+        "UPPER(s) AS u",
+        "LOWER(s) AS l",
+        "TRIM(s) AS tr",
+        "REPLACE(s, 'a', 'X') AS rep",
+        "SUBSTRING(s, 1, 3) AS sub",
+        "CHAR_LENGTH(s) AS len",
+    ]
+    lq = f"SELECT {', '.join(sel)} FROM t {lq_ord}"
+    dk = f"SELECT {', '.join(sel)} FROM t {dk_ord}"
+    return FuzzCase(idx, "strings", lq, dk, ("t",), True)
+
+
+def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
+    """PartiQL-specific queries verified across all 4 logq pipelines (not DuckDB)."""
+    kind = rng.choice([
+        "qstar_order_limit",
+        "qstar_collision",
+        "distinct_star",
+        "left_join_star",
+        "missing_check",
+        "approx_aggs",
+        "millisecond_part",
+    ])
+    if kind == "qstar_order_limit":
+        direction = rng.choice(["ASC", "DESC"])
+        lim = rng.choice([1, 5, 15])
+        sql = f"SELECT nested.* FROM n ORDER BY s {direction}, id ASC LIMIT {lim}"
+        return FuzzCase(idx, "partiql_qstar_order", sql, None, ("n",), True)
+    if kind == "qstar_collision":
+        sql = "SELECT nested.*, 5, 9 FROM n ORDER BY id ASC LIMIT 20"
+        return FuzzCase(idx, "partiql_qstar_collision", sql, None, ("n",), True)
+    if kind == "distinct_star":
+        sql = "SELECT DISTINCT * FROM t ORDER BY id ASC"
+        return FuzzCase(idx, "partiql_distinct_star", sql, None, ("t",), True)
+    if kind == "left_join_star":
+        sql = "SELECT * FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id ASC, u.uid ASC LIMIT 30"
+        return FuzzCase(idx, "partiql_left_join_star", sql, None, ("t", "u"), True)
+    if kind == "missing_check":
+        sql = "SELECT id, nested IS MISSING AS m, nested IS NULL AS nu FROM n ORDER BY id ASC"
+        return FuzzCase(idx, "partiql_missing", sql, None, ("n",), True)
+    if kind == "approx_aggs":
+        sql = "SELECT k, APPROX_COUNT_DISTINCT(x) AS acd, APPROX_PERCENTILE(0.5) WITHIN GROUP (ORDER BY x) AS ap FROM t GROUP BY k ORDER BY k ASC"
+        return FuzzCase(idx, "partiql_approx", sql, None, ("t",), True, allow_approx=True)
+    sql = "SELECT id, DATE_PART('millisecond', ts) AS ms FROM t WHERE ts IS NOT NULL ORDER BY id ASC"
+    return FuzzCase(idx, "partiql_millisecond", sql, None, ("t",), True)
+
+
+def generate_cases(n: int, seed: int) -> list[FuzzCase]:
+    rng = random.Random(seed)
+    generators = [
+        (gen_single_table, 22),
+        (gen_groupby, 24),
+        (gen_join, 16),
+        (gen_derived_and_cte, 12),
+        (gen_subquery, 10),
+        (gen_setop, 6),
+        (gen_datetime_and_strings, 6),
+        (gen_logq_partiql_parity, 4),
+    ]
+    funcs = [f for f, _ in generators]
+    weights = [w for _, w in generators]
+    return [rng.choices(funcs, weights=weights, k=1)[0](i, rng) for i in range(n)]
+
+
+def run_duckdb(duckdb_bin: str, db_path: Path, sql: str) -> tuple[bool, list[dict[str, Any]] | str]:
+    duck_env = os.environ.copy()
+    duck_env["TZ"] = "UTC"
+    proc = subprocess.run(
+        [duckdb_bin, str(db_path), "-readonly", "-json", "-c", sql],
+        capture_output=True,
+        text=True,
+        env=duck_env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr.strip()
+    out = proc.stdout.strip()
+    if not out:
+        return True, []
+    return True, json.loads(out)
+
+
+def run_logq(
+    logq_bin: str,
+    datasets: dict[str, Path],
+    case: FuzzCase,
+    pipeline: str,
+) -> tuple[bool, list[dict[str, Any]] | str]:
+    env = os.environ.copy()
+    args = [logq_bin, "query", "--output", "json"]
+    stdin_bytes: bytes | None = None
+
+    if pipeline == "batch1":
+        args += ["--threads", "1"]
+    elif pipeline == "batch4":
+        args += ["--threads", "4"]
+    elif pipeline == "spill":
+        args += ["--threads", "2", "--max-memory", "256KiB"]
+        env["LOGQ_SPILL_GROUP_ROWS"] = "4"
+        env["LOGQ_SPILL_JOIN_ROWS"] = "4"
+        env["LOGQ_SPILL_DISTINCT_ROWS"] = "4"
+        env["LOGQ_SPILL_SETOP_ROWS"] = "4"
+        env["LOGQ_SORT_RUN_ROWS"] = "4"
+        env["LOGQ_SORT_FAN_IN"] = "2"
+    elif pipeline == "row":
+        args += ["--threads", "1"]
+        env["LOGQ_STDIN_ROW_READER"] = "1"
+    else:
+        raise ValueError(f"unknown pipeline {pipeline}")
+
+    use_stdin_for_first = (
+        pipeline == "row"
+        and len(case.tables) == 1
+        and "JOIN " not in case.logq_sql.upper()
+        and "WITH " not in case.logq_sql.upper()
+        and "UNION" not in case.logq_sql.upper()
+        and "INTERSECT" not in case.logq_sql.upper()
+        and "EXCEPT" not in case.logq_sql.upper()
+        and "(SELECT " not in case.logq_sql.upper()
+    )
+    for idx_t, name in enumerate(case.tables):
+        if use_stdin_for_first and idx_t == 0:
+            args += ["--table", f"{name}:jsonl=stdin"]
+            stdin_bytes = datasets[name].read_bytes()
+        else:
+            args += ["--table", f"{name}:jsonl={datasets[name]}"]
+    args.append(case.logq_sql)
+
+    proc = subprocess.run(
+        args,
+        input=stdin_bytes,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr.decode("utf-8", errors="replace").strip()
+    raw = proc.stdout.decode("utf-8").strip()
+    if not raw:
+        return True, []
+    return True, json.loads(raw)
+
+
+def norm_val(v: Any) -> Any:
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        if isinstance(v, float) and math.isnan(v):
+            return "NaN"
+        if isinstance(v, float) and v.is_integer() and abs(v) < 2**53:
+            return int(v)
+        return float(v)
+    return v
+
+
+def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool = False) -> bool:
+    # DuckDB `-json` serializes HUGEINT (e.g. SUM(BIGINT)) as a decimal string.
+    if allow_hugeint_str and isinstance(a, str) and isinstance(b, int) and not isinstance(b, bool):
+        try:
+            if int(a) == b:
+                return True
+        except ValueError:
+            pass
+    na, nb = norm_val(a), norm_val(b)
+    if type(na) is bool or type(nb) is bool:
+        return type(na) is type(nb) and na == nb
+    if isinstance(na, (int, float)) and isinstance(nb, (int, float)):
+        tol = 1e-2 if approx else 1e-9
+        return math.isclose(float(na), float(nb), rel_tol=tol, abs_tol=tol)
+    return na == nb
+
+
+def row_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    def key_item(v: Any) -> tuple[int, Any]:
+        nv = norm_val(v)
+        if nv is None:
+            return (0, 0)
+        if isinstance(nv, bool):
+            return (1, int(nv))
+        if isinstance(nv, (int, float)):
+            return (2, float(nv))
+        if isinstance(nv, str):
+            return (3, nv)
+        return (4, json.dumps(nv, sort_keys=True))
+
+    return tuple((k, key_item(v)) for k, v in row.items())
+
+
+def compare_results(
+    expected: list[dict[str, Any]],
+    actual: list[dict[str, Any]],
+    case: FuzzCase,
+    from_duckdb: bool = False,
+) -> str | None:
+    if len(expected) != len(actual):
+        return f"row count mismatch: expected {len(expected)}, got {len(actual)}"
+    exp_rows = expected if case.ordered else sorted(expected, key=row_sort_key)
+    act_rows = actual if case.ordered else sorted(actual, key=row_sort_key)
+    for row_i, (er, ar) in enumerate(zip(exp_rows, act_rows)):
+        ek, ak = list(er.keys()), list(ar.keys())
+        if case.check_col_names and case.check_col_order and ek != ak:
+            return f"row {row_i} column order/names mismatch: expected {ek}, got {ak}"
+        if case.check_col_names and set(ek) != set(ak):
+            return f"row {row_i} column names mismatch: expected {ek}, got {ak}"
+        for k in ek:
+            if not values_equal(er[k], ar[k], approx=case.allow_approx, allow_hugeint_str=from_duckdb):
+                return f"row {row_i} col `{k}` mismatch: expected {er[k]!r}, got {ar[k]!r}\n  exp={er}\n  act={ar}"
+    return None
+
+
+def check_case(
+    case: FuzzCase,
+    logq_bin: str,
+    duckdb_bin: str | None,
+    db_path: Path | None,
+    datasets: dict[str, Path],
+    pipelines: tuple[str, ...],
+) -> tuple[int, str | None]:
+    oracle_name: str
+    oracle_rows: list[dict[str, Any]]
+    if case.duckdb_sql is not None and duckdb_bin is not None and db_path is not None:
+        ok, res = run_duckdb(duckdb_bin, db_path, case.duckdb_sql)
+        if not ok:
+            return case.idx, f"[case {case.idx} {case.family}] DuckDB oracle failed: {res}\n  sql: {case.duckdb_sql}"
+        assert isinstance(res, list)
+        oracle_name = "duckdb"
+        oracle_rows = res
+        target_pipelines = pipelines
+    else:
+        ok, res = run_logq(logq_bin, datasets, case, pipelines[0])
+        if not ok:
+            return case.idx, f"[case {case.idx} {case.family}] logq ({pipelines[0]}) failed: {res}\n  sql: {case.logq_sql}"
+        assert isinstance(res, list)
+        oracle_name = f"logq/{pipelines[0]}"
+        oracle_rows = res
+        target_pipelines = pipelines[1:]
+
+    for pipe in target_pipelines:
+        ok, res = run_logq(logq_bin, datasets, case, pipe)
+        if not ok:
+            return case.idx, (
+                f"[case {case.idx} {case.family}] logq ({pipe}) error vs {oracle_name}: {res}\n"
+                f"  logq_sql:   {case.logq_sql}\n"
+                f"  duckdb_sql: {case.duckdb_sql}"
+            )
+        assert isinstance(res, list)
+        diff = compare_results(oracle_rows, res, case, from_duckdb=(oracle_name == "duckdb"))
+        if diff is not None:
+            return case.idx, (
+                f"[case {case.idx} {case.family}] logq ({pipe}) diverged from {oracle_name}: {diff}\n"
+                f"  logq_sql:   {case.logq_sql}\n"
+                f"  duckdb_sql: {case.duckdb_sql}"
+            )
+    return case.idx, None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="DuckDB differential fuzzer for logq")
+    parser.add_argument("--queries", type=int, default=500, help="Number of randomized queries to run")
+    parser.add_argument("--seed", type=int, default=42, help="PRNG seed")
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel worker count")
+    parser.add_argument("--max-failures", type=int, default=10, help="Stop reporting after N failures")
+    parser.add_argument("--logq", type=str, default=None, help="Path to logq binary")
+    parser.add_argument("--duckdb", type=str, default=None, help="Path to duckdb CLI binary")
+    parser.add_argument(
+        "--pipelines",
+        type=str,
+        default="batch1,batch4,spill,row",
+        help="Comma-separated logq pipelines (batch1,batch4,spill,row)",
+    )
+    args = parser.parse_args()
+
+    logq_bin = args.logq
+    if logq_bin is None:
+        release = ROOT / "target" / "release" / "logq"
+        debug = ROOT / "target" / "debug" / "logq"
+        logq_bin = str(release if release.exists() else debug)
+    if not Path(logq_bin).exists():
+        print(f"error: logq binary not found at {logq_bin} (run `cargo build --release`)", file=sys.stderr)
+        return 2
+
+    duckdb_bin = args.duckdb or shutil.which("duckdb") or ("/opt/homebrew/bin/duckdb" if Path("/opt/homebrew/bin/duckdb").exists() else None)
+    if duckdb_bin is None:
+        print("error: duckdb CLI not found on PATH or /opt/homebrew/bin/duckdb", file=sys.stderr)
+        return 2
+
+    pipelines = tuple(p.strip() for p in args.pipelines.split(",") if p.strip())
+    t0 = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="logq_duckdb_fuzz_") as tmp:
+        tmpdir = Path(tmp)
+        datasets = make_datasets(tmpdir, args.seed)
+        db_path = tmpdir / "oracle.duckdb"
+        init_duckdb(duckdb_bin, db_path, datasets)
+        cases = generate_cases(args.queries, args.seed)
+
+        failures: list[str] = []
+        family_counts: dict[str, int] = {}
+        for c in cases:
+            family_counts[c.family] = family_counts.get(c.family, 0) + 1
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [
+                pool.submit(check_case, case, logq_bin, duckdb_bin, db_path, datasets, pipelines)
+                for case in cases
+            ]
+            for fut in as_completed(futs):
+                _, err = fut.result()
+                if err is not None:
+                    failures.append(err)
+                    if len(failures) <= args.max_failures:
+                        print(err, file=sys.stderr)
+
+    elapsed = time.monotonic() - t0
+    print(
+        f"duckdb_diff_fuzz: {args.queries} queries x {len(pipelines)} pipelines "
+        f"(seed={args.seed}, {elapsed:.1f}s) -> {args.queries - len(failures)} passed, {len(failures)} failed"
+    )
+    if failures:
+        if len(failures) > args.max_failures:
+            print(f"... and {len(failures) - args.max_failures} more failures", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

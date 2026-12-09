@@ -1073,7 +1073,50 @@ fn test_date_add_and_diff_extended_units() {
         Ok(Value::Int(2))
     );
     assert_eq!(
-        r.call("date_diff", &[Value::String("week".into()), e, s]),
+        r.call("date_diff", &[Value::String("week".into()), e.clone(), s.clone()]),
         Ok(Value::Int(-2))
     );
+
+    // P2-d: Plural unit names work consistently across date_add, date_diff, and date_trunc
+    // (matching date_part).
+    for (singular, plural) in [
+        ("second", "seconds"),
+        ("minute", "minutes"),
+        ("hour", "hours"),
+        ("day", "days"),
+        ("week", "weeks"),
+        ("month", "months"),
+        ("quarter", "quarters"),
+        ("year", "years"),
+    ] {
+        assert_eq!(
+            r.call(
+                "date_add",
+                &[Value::String(plural.into()), Value::Int(2), jan31.clone()]
+            ),
+            r.call(
+                "date_add",
+                &[Value::String(singular.into()), Value::Int(2), jan31.clone()]
+            ),
+            "date_add plural `{plural}` must match `{singular}`"
+        );
+        assert_eq!(
+            r.call("date_trunc", &[Value::String(plural.into()), jan31.clone()]),
+            r.call("date_trunc", &[Value::String(singular.into()), jan31.clone()]),
+            "date_trunc plural `{plural}` must match `{singular}`"
+        );
+    }
+    for (singular, plural) in [
+        ("second", "seconds"),
+        ("minute", "minutes"),
+        ("hour", "hours"),
+        ("day", "days"),
+        ("week", "weeks"),
+    ] {
+        assert_eq!(
+            r.call("date_diff", &[Value::String(plural.into()), s.clone(), e.clone()]),
+            r.call("date_diff", &[Value::String(singular.into()), s.clone(), e.clone()]),
+            "date_diff plural `{plural}` must match `{singular}`"
+        );
+    }
 }

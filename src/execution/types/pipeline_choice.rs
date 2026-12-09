@@ -308,11 +308,7 @@ impl Node {
                         reason: "unsupported projection expression (subquery or wildcard scope)".to_string(),
                     });
                 }
-                if named_list
-                    .iter()
-                    .any(|named| matches!(named, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
-                    && matches!(source.as_ref(), Node::DataSource(..))
-                {
+                if named_list.iter().any(Named::is_wildcard) && matches!(source.as_ref(), Node::DataSource(..)) {
                     return Err(BatchFallback {
                         node: "Map",
                         reason: "bare SELECT * avoids a column-to-row round trip".to_string(),

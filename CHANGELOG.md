@@ -21,15 +21,31 @@
   - `date_add`: added `week`, `month`, `quarter`, and `year` (with end-of-month clamping and checked overflow).
   - `date_diff`: added `week`, and documented elapsed-whole-unit semantics (vs DuckDB's calendar-boundary count) plus the `256 KiB` recommended `--max-memory` floor for mixed-type JSON inputs.
 - **Spillable `approx_count_distinct` (`HllState`) & unified Grace Hash Join**:
-  - Replaced opaque `pdatastructs::hyperloglog::HyperLogLog` with a self-contained 256-register `HllState` (`src/execution/types/accumulator/hll.rs`) using deterministic `DefaultHasher` over canonical `Value` hashes (dropping the `pdatastructs` dependency and halving per-group memory estimate to 256 bytes), enabling lossless LZ4-compressed `GROUP BY` and parallel spill for `approx_count_distinct` with bit-identical estimates across thread counts and `--max-memory` budgets (even 30,000+ groups at `256 KiB`).
-  - Unified batch (`batch_hash_join/grace_spill.rs`) and row (`stream/join.rs`) Grace Hash Join behind one shared `GraceBackend` / `GraceDrain` / `GraceErrorState` engine (`src/execution/grace_join.rs`), guaranteeing identical `seq > err_seq` error cutoff, immediate `MemoryBudgetExceeded` propagation on upstream left errors, single-key skew fast-fail, immediate right-segment disk reclamation, bounded O(flush) run streaming, and clean post-error exhaustion, backed by comprehensive row Grace join spill tests.
+  - Replaced opaque `pdatastructs::hyperloglog::HyperLogLog` with a self-contained 256-register `HllState` (`src/execution/types/accumulator/hll.rs`) using a fixed-key `DefaultHasher` (deterministic within a given binary / Rust std version) over canonical `Value` hashes (dropping the `pdatastructs` dependency and halving per-group memory estimate to 256 bytes), enabling lossless LZ4-compressed `GROUP BY` and parallel spill for `approx_count_distinct` with bit-identical estimates across thread counts and `--max-memory` budgets (even 30,000+ groups at `256 KiB`).
+  - Enabled `tdigest` `use_serde` serialization (`ApproxPercentileState::{flush_buffer, merge_from, encode_spill, decode_spill}` with exact IEEE-754 centroid serialization and in-place buffer compression under tight budgets), making `approx_percentile` spillable across parallel and low-memory `GROUP BY` workloads while keeping `size_of::<AccumulatorState>() <= 40`.
+  - Unified batch (`batch_hash_join/grace_spill.rs`) and row (`stream/join.rs`) Grace Hash Join behind one shared `GraceBackend` / `GraceDrain` / `GraceErrorState` engine (`src/execution/grace_join.rs`), guaranteeing identical `seq > err_seq` error cutoff, immediate `MemoryBudgetExceeded` propagation on upstream left errors, accurate single-key skew fast-fail (only when all right rows truly share one key), bounded file descriptors via shared multiplexed `SpillFile`s (safe under macOS's default `ulimit -n 256`), immediate right-segment disk reclamation, bounded O(flush) run streaming, and clean post-error exhaustion, backed by comprehensive row Grace join spill tests.
+- **DuckDB differential fuzzer & complete function reference**:
+  - Committed [`scripts/duckdb_diff_fuzz.py`](scripts/duckdb_diff_fuzz.py) to run randomized SQL differential testing against DuckDB CLI across `batch1`, `batch4`, `spill`, and `row` pipelines (plus PartiQL 4-pipeline parity shapes).
+  - Added [`docs/functions.md`](docs/functions.md) documenting all 136 built-in scalar functions, 13 aggregate functions, and special SQL expressions, enforced by a registry drift-guard unit test (`all_registered_functions_are_documented`).
+  - Unified datetime unit parsing (`DatePartUnit`) so `date_part`, `date_trunc`, `date_add`, and `date_diff` all accept singular and plural unit names consistently across scalar and batch kernel paths.
 
 ### Fixed
 
+- **SQL conformance, scoping & query planning**:
+  - Fixed unaliased table-name qualifiers (`SELECT u.id FROM u`, `WHERE t.id IN (SELECT u.id FROM u)`) returning `NULL` / empty results unless a wildcard appeared in `SELECT` (`single_table_scope_needed`).
+  - Fixed unmatched `LEFT JOIN` rows overwriting preserved left-table columns with right-table `NULL` padding in `SELECT *` and bare-column projections (`Record::merge_unmatched`, `gather_bare_with_fallback`, proved in `Join.gatherBareLeftJoin_eq_merge`).
+  - Fixed grouped query `SELECT` column ordering (`SELECT count(*) AS c, k ... GROUP BY k`), duplicate group-key aliases (`SELECT k AS k0, k AS k1 ... GROUP BY k`), omitted group keys, and `HAVING` over renamed raw group keys via unified post-`GroupBy` projection (`matches_natural_groupby` / `order_hidden_keys`).
+  - Fixed `GROUP BY k` self-shadowing alias precedence (`SELECT k + 1 AS k ... GROUP BY k` now binds `k` to the input column, matching SQL/DuckDB).
+  - Fixed `SELECT nested.* ... ORDER BY ...` ignoring `ORDER BY` (and `LIMIT`), and fixed `SELECT x.*, 5` synthetic `_N` column-name collisions when `x` is a scalar.
+  - Fixed `WITH`-wrapped derived tables and subqueries bypassing non-LATERAL correlation checks.
+  - Enabled the fast batch pipeline for aliased derived tables (`FROM (SELECT ...) s`, ~30× faster than row fallback) and corrected `EXPLAIN` fallback reason diagnostics.
 - **Parser & AST lowering**:
   - Removed exponential AST duplication in `COALESCE`, `NULLIF`, and non-leaf `BETWEEN` (`src/syntax/desugar.rs`), and added a vectorized `BoundExpression::Coalesce` kernel preserving exact row-major error precedence.
   - Allowed optional whitespace before `(` in function calls (`round (x, 2)`, `count (*)`).
 - **Execution safety, spill & concurrency**:
+  - Fixed row-mode Grace Hash Join false-positive `"single-key skew"` errors when two distinct keys collide in one sub-partition (`grace_join.rs`), and fixed per-partition tempfile FD exhaustion under macOS `ulimit -n 256` across both batch and row Grace Hash Join by multiplexing partitions onto shared `SpillFile`s.
+  - Added LZ4-compressed partitioned hash spill to row-mode `DistinctStream` (`src/execution/stream/setop.rs`), so `SELECT DISTINCT *` spills cleanly under `--max-memory` while preserving exact first-occurrence order, demand-driven `LIMIT`, and error precedence.
+  - Fixed single-group and skewed-group overflow in `GROUP BY` for `COUNT/SUM/AVG(DISTINCT)` and `PERCENTILE_DISC` (`batch_groupby/{mod,spill,ungrouped_spill}.rs`), peeling dominant heavy keys in one linear pass and finalizing externally via `UngroupedSpill` without exhausting hash recursion depth.
   - Fixed parallel JSON batch scan cancellation rollback (`rollback_to`) and defense-in-depth `&data[..len]` / `&codes[..len]` SIMD slicing in `batch_predicate.rs` and `batch_groupby/mod.rs` to prevent worker out-of-bounds panics when another worker fails first.
   - Fixed `spill.rs` `decode_batch` plausibility validation for sub-byte-per-row batches (1-col `Boolean`, all-NULL `Mixed`, 0-col) and rejected zero-byte frames in `refill()`.
   - Fixed `ProjectionStream::next` premature EOF on empty unnested arrays and added proper `close()` propagation.
@@ -38,9 +54,9 @@
   - Fixed `MorselAggregateStream` spawn-error cleanup to drop `chunked_rx` before joining the feeder thread, preventing deadlock.
   - Aligned row Grace Hash Join error cutoff (`seq > *err_seq`) with `BatchHashJoinOperator` so earlier matches of a failing probe row are emitted consistently.
 - **Formal verification, CI, packaging & docs**:
-  - Updated the Lean 4 model and proofs to **354 audited theorems** (`Value.gkey_coerceMissingToNull`, `evalCond_isNull_absent`, `having_pushdown_isMissing_unsound`) and synced PartiQL conformance cases.
-  - Fixed `.github/workflows/CI.yml` clippy to pass `--all-features`, `.gitignore` to whitelist `data/*.log`, `Cargo.toml` crate packaging excludes, and stale documentation references (`README.md`, `docs/architecture.md`, `docs/verification.md`).
-  - Removed verified dead code (`ExpressionError::{MissingElse, DatePartUnitNotSupported}`, unused `execution_pipeline`/`execution_pipeline_with_variables` and `run_to_records` wrappers, and 5 unreferenced SIMD kernels in `src/simd/kernels.rs`) and unreferenced legacy files (`tests/*.txt`, `scripts/elb_log_generator.rb`).
+  - Updated the Lean 4 model and proofs to **355 audited theorems** (`Value.gkey_coerceMissingToNull`, `evalCond_isNull_absent`, `having_pushdown_isMissing_unsound`, `Join.gatherBareLeftJoin_eq_merge`) and synced PartiQL conformance cases.
+  - Fixed `.github/workflows/CI.yml` clippy to pass `--all-features`, `.gitignore` to whitelist `data/*.log`, `Cargo.toml` crate packaging excludes, `scripts/bench_e2e` behavior outside a git checkout, and stale documentation references (`README.md`, `docs/architecture.md`, `docs/verification.md`, `CLAUDE.md`).
+  - Removed verified dead code (`ExpressionError::{MissingElse, DatePartUnitNotSupported}`, unused `execution_pipeline`/`execution_pipeline_with_variables` and `run_to_records` wrappers, unused `SpilledRuns` allocation in `grace_join.rs`, deep AST clone in `from.rs`, `""` sentinel in `get_alias_for_ref`, `#[cfg(test)]`-gated `ApproxCountDistinctAggregate.counts`, deduplicated `repartition_left` and `Named::is_wildcard()`, and 5 unreferenced SIMD kernels in `src/simd/kernels.rs`) and unreferenced legacy files (`tests/*.txt`, `scripts/elb_log_generator.rb`).
 
 ## 0.4.0 - 2026-12-07
 

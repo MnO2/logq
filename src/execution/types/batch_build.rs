@@ -528,11 +528,7 @@ impl Node {
         }
         // SELECT * over a bare DataSource gains nothing from batch —
         // columnar parse + BatchToRowAdapter is pure overhead.
-        if named_list
-            .iter()
-            .any(|n| matches!(n, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_)))
-            && matches!(source, Node::DataSource(..))
-        {
+        if named_list.iter().any(Named::is_wildcard) && matches!(source, Node::DataSource(..)) {
             return None;
         }
         if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(self, row_limit, ctx) {

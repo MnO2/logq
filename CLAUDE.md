@@ -11,7 +11,7 @@ logq is a Rust CLI tool implementing a PartiQL subset for JSONL, CSV, TSV, ELB, 
 - **Common Types** (`src/common/`): `Value` enum, path evaluation, data sources
 - **Functions** (`src/functions/`): Scalar registry and bound function handles
 - **Typed Kernels** (`src/simd/`): Bitmaps, selection vectors, padded columns, numeric kernels
-- **Lean Model** (`lean/`): 354 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
+- **Lean Model** (`lean/`): 355 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
 
 See `docs/architecture.md` for pipeline selection, source ownership, numeric representation, and memory/spill behavior.
 
@@ -33,6 +33,7 @@ Core CI surface:
 - `cargo test --all-features`
 - `python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'` (when benchmark scripts change)
 - `./scripts/verify.sh` (`lake build` + `cargo test --all-features` with `LOGQ_REQUIRE_LEAN_MODEL=1`)
+- `python3 scripts/duckdb_diff_fuzz.py --queries 1500 --seed 42` (DuckDB SQL oracle + 4-pipeline differential fuzzing, when `duckdb` CLI is installed)
 
 Feature-gated probes and Criterion benchmarks require `--features bench-internals`.
 When changing semantics covered by `lean/` (see `docs/verification.md`), update the Lean model, prove equivalence with standard axioms only, add an audit check in `lean/Logq/Audit.lean`, and add regression coverage in `tests/verified_semantics.rs`.
@@ -44,7 +45,7 @@ When changing semantics covered by `lean/` (see `docs/verification.md`), update 
 - Required-field pruning reduces retained values while still validating ignored JSON/CSV/regex fields in consumed lines.
 - `LIMIT` and `OFFSET` must remain demand-driven where later input or expression errors would otherwise become observable.
 - Input files must not change during a query. Plain files are read through per-worker windows (`FileRangeReader`), never memory-mapped. Parallel queues and cancellation must remain bounded and must not hide earlier errors.
-- `--max-memory` estimates retained execution state (not process RSS or output buffers) through one shared query tracker. At budgets `>= 128 KiB`, `ORDER BY` / Top-N (batch and row), `GROUP BY`, `DISTINCT`, `HashJoin` (batch and row), and `INTERSECT`/`EXCEPT` spill to LZ4-compressed anonymous temporary files and must match in-memory results and error ordering identically.
+- `--max-memory` estimates retained execution state (not process RSS or output buffers) through one shared query tracker. At budgets `>= 128 KiB` (recommended `>= 256 KiB` for mixed-type JSON inputs), `ORDER BY` / Top-N (batch and row), `GROUP BY` (including single-group unbounded aggregates, `approx_count_distinct`, and `approx_percentile`), `DISTINCT` (batch and row), `HashJoin` (batch and row), and `INTERSECT`/`EXCEPT` spill to LZ4-compressed anonymous temporary files and must match in-memory results and error ordering identically.
 - Batch output (`src/app/batch_output.rs`) must write the exact bytes of the row writers, in batch order, including every batch returned before a stream error.
 - `SELECT *` over JSONL files runs on the batch pipeline with late materialization (`star_scan.rs`); a `LIMIT` without `ORDER BY` stays on the row reader so later lines remain unread.
 - Keep `size_of::<AccumulatorState>() <= 40`.

@@ -190,6 +190,14 @@ def command_output(arguments: list[str]) -> str:
     return completed.stdout.strip()
 
 
+def optional_command_output(arguments: list[str], default: str = "") -> str:
+    try:
+        completed = subprocess.run(arguments, cwd=ROOT, capture_output=True, text=True, check=False)
+    except OSError:
+        return default
+    return completed.stdout.strip() if completed.returncode == 0 else default
+
+
 def version(binary: str, tool: str) -> str:
     arguments = [binary, "--version"]
     if tool == "clickhouse" and Path(binary).name != "clickhouse-local":
@@ -348,8 +356,8 @@ def main() -> None:
         "dataset_sha256": sha256(data),
         "dataset_rows": expected["full_count"][0][0],
         "query_sha256": sha256(args.results_dir / "queries.json"),
-        "git_commit": command_output(["git", "rev-parse", "HEAD"]),
-        "git_status": command_output(["git", "status", "--short"]),
+        "git_commit": optional_command_output(["git", "rev-parse", "HEAD"], "unknown"),
+        "git_status": optional_command_output(["git", "status", "--short"], ""),
         "build_command": build_command,
         "rustc": command_output(["rustc", "--version"]),
         "rustflags_environment": os.environ.get("RUSTFLAGS", ""),

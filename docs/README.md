@@ -7,6 +7,7 @@ Start with the [README](../README.md) for installation, quick start, SQL referen
 | Document | Contents |
 | --- | --- |
 | [architecture.md](architecture.md) | Parsing, planning, pipeline selection (row and batch), parallel morsel execution, LZ4 external spill, memory budget, data model, and output. |
+| [functions.md](functions.md) | Complete reference of all 136 built-in scalar functions, 13 aggregate functions, and special SQL expressions. |
 | [verification.md](verification.md) | The Lean 4 formal model: audited theorems, differential testing against the Rust engine, defects found, and verified invariants. |
 | [benchmarks.md](benchmarks.md) | End-to-end benchmark methodology, Dec 2026 comparisons against DuckDB 2.0.1, and historical baselines. |
 
