@@ -539,6 +539,12 @@ fn extract_pipeline(
                 residual,
                 join_type,
             } => {
+                // FULL OUTER JOIN tracks matched build rows across the whole probe stream and
+                // emits unmatched right rows after EOF; its left and right subtrees still run
+                // in parallel inside `build_hash_join_batch`.
+                if *join_type == crate::execution::types::LogicalJoinType::Full {
+                    return None;
+                }
                 if equi_keys.is_empty() || scoped_projections.is_none() {
                     return None;
                 }

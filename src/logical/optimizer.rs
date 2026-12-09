@@ -263,7 +263,7 @@ pub(crate) fn push_filters_below_joins(node: Node) -> Node {
                     let conjuncts = extract_conjuncts(*formula);
                     let all_pure = conjuncts.iter().all(is_error_free_formula);
 
-                    if !distinct_aliases || !residual_pure || !all_pure {
+                    if !distinct_aliases || !residual_pure || !all_pure || join_type == LogicalJoinType::Full {
                         let rebuilt = rebuild_conjunction(conjuncts);
                         return Node::Filter(
                             Box::new(rebuilt),
@@ -425,7 +425,7 @@ fn count_distinct_column(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> Op
 fn node_may_carry_scopes(node: &Node) -> bool {
     match node {
         Node::DataSource(_, bindings) => !bindings.is_empty(),
-        Node::Alias(..) | Node::CrossJoin(..) | Node::LeftJoin(..) | Node::HashJoin { .. } => true,
+        Node::Alias(..) | Node::CrossJoin(..) | Node::LeftJoin(..) | Node::FullJoin(..) | Node::HashJoin { .. } => true,
         Node::Map(..) | Node::GroupBy(..) => false,
         Node::Filter(_, child)
         | Node::Limit(_, child)

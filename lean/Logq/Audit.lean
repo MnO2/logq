@@ -107,7 +107,9 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
   Join.scopedJoin_preserves_left_alias Join.scopedJoin_bare_right_shadows
   Join.scopedJoin_qualifiedOnly_never_shadows_bare Join.scopedRightJoin_bare_eq
   Join.scopedRightJoin_qualified_eq Join.gatherBarePreferLeft_eq_merge
-  Join.gatherBareLeftJoin_eq_merge
+  Join.gatherBareLeftJoin_eq_merge Join.gatherBareFullUnmatchedLeft_eq_merge
+  Join.fullHashJoin_eq_fullJoinSpec Join.join_push_left_filter_full_unsound
+  Join.join_push_right_filter_full_unsound
   Join.chainedHashJoin_eq_chainedJoinSpec
   Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok Join.prepend_chains
 

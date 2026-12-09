@@ -39,6 +39,9 @@ use std::sync::Arc;
 /// arrival sequence number through [`BatchHashJoinOperator`]. A leading NUL cannot collide
 /// with any user column name.
 pub(super) const GRACE_SEQ_COLUMN: &str = "\u{0}grace-seq";
+/// Hidden column appended to spilled right partition batches for `FULL OUTER JOIN` to carry each
+/// right row's global arrival sequence number across partitions and recursive repartitioning.
+pub(super) const GRACE_RIGHT_SEQ_COLUMN: &str = "\u{0}grace-right-seq";
 const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
 
 /// Result of building the right side of a hash join: either an in-memory [`HashJoinTable`]
@@ -55,6 +58,10 @@ pub(crate) struct SpilledRightJoinTable {
     pub(super) first_row_present: Vec<bool>,
     pub(super) saw_any_row: bool,
     pub(super) segments: Vec<Option<SpillSegment>>,
+    /// Dedicated spill segment holding right rows with `NULL`/`MISSING` join keys (`FULL OUTER JOIN`).
+    pub(super) absent_segment: Option<SpillSegment>,
+    /// True when spilled right batches include a trailing `GRACE_RIGHT_SEQ_COLUMN` (`FULL OUTER JOIN`).
+    pub(super) has_right_seq: bool,
     pub(super) right_key_fields: Vec<PathExpr>,
     pub(super) tracker: MemoryTracker,
 }
@@ -96,38 +103,65 @@ pub(super) struct JoinScatterKeys<'a> {
     pub(super) seed: u64,
 }
 
-/// Flush accumulated `BuildColumn` rows `0..num_rows` into `writers` partitioned by `keys.seed`.
-pub(super) fn flush_build_columns_to_partitions(
+/// Flush accumulated `BuildColumn` rows `0..num_rows` into `writers` partitioned by `keys.seed`,
+/// optionally appending a trailing `GRACE_RIGHT_SEQ_COLUMN` and routing absent-key rows to
+/// `absent_writer` for `FULL OUTER JOIN`.
+pub(super) fn flush_build_columns_to_partitions_with_seq(
     columns: &[BuildColumn],
     names: &[String],
     num_rows: usize,
     keys: &JoinScatterKeys<'_>,
     writers: &mut PartitionedSpillWriter,
+    mut absent_writer: Option<&mut SpillBlockWriter>,
+    mut right_seq: Option<&mut i64>,
 ) -> StreamResult<()> {
     let num_parts = writers.num_parts();
     let mut key_buf = Vec::new();
     let mut part_rows: Vec<Vec<usize>> = (0..num_parts).map(|_| Vec::new()).collect();
+    let mut absent_rows: Vec<usize> = Vec::new();
     let mut offset = 0usize;
     while offset < num_rows {
         let end = (offset + BATCH_SIZE).min(num_rows);
         let indices: Vec<u32> = (offset as u32..end as u32).collect();
-        let chunk_cols: Vec<TypedColumn> = columns
+        let n = indices.len();
+        let mut chunk_cols: Vec<TypedColumn> = columns
             .iter()
             .map(|c| c.gather(&indices, UnmatchedFill::Missing))
             .collect();
+        let mut chunk_names = names.to_vec();
+        if let Some(seq_counter) = right_seq.as_deref_mut() {
+            let start = *seq_counter;
+            let seq_vec: Vec<i64> = (start..start + n as i64).collect();
+            *seq_counter += n as i64;
+            chunk_cols.push(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(seq_vec),
+                null: Bitmap::all_set(n),
+                missing: Bitmap::all_set(n),
+            });
+            chunk_names.push(GRACE_RIGHT_SEQ_COLUMN.to_string());
+        }
         let chunk = ColumnBatch {
             columns: chunk_cols,
-            names: names.to_vec(),
+            names: chunk_names,
             selection: SelectionVector::All,
-            len: indices.len(),
+            len: n,
         };
         for p in &mut part_rows {
             p.clear();
         }
+        absent_rows.clear();
         for r in 0..chunk.len {
             if encode_batch_join_key(&chunk, r, keys.key_fields, keys.resolved_keys, &mut key_buf) {
                 let p = (partition_hash(&key_buf, keys.seed) as usize) % num_parts;
                 part_rows[p].push(r);
+            } else if absent_writer.is_some() {
+                absent_rows.push(r);
+            }
+        }
+        if let Some(aw) = absent_writer.as_deref_mut() {
+            if !absent_rows.is_empty() {
+                encode_batch_rows(&chunk, Some(&absent_rows), aw.buf());
+                aw.maybe_flush()?;
             }
         }
         for (p, rows) in part_rows.iter().enumerate() {
@@ -173,6 +207,69 @@ fn scatter_batch_with_hook(
         }
     }
     Ok(())
+}
+
+/// Scatter active rows from `batch` (starting at `start_row`) into `writers`, optionally appending
+/// `GRACE_RIGHT_SEQ_COLUMN` and routing absent-key rows into `absent_writer` (`FULL OUTER JOIN`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scatter_right_batch_with_seq(
+    batch: &mut ColumnBatch,
+    start_row: usize,
+    keys: &JoinScatterKeys<'_>,
+    writers: &mut PartitionedSpillWriter,
+    absent_writer: Option<&mut SpillBlockWriter>,
+    right_seq: Option<&mut i64>,
+    part_rows: &mut [Vec<usize>],
+    key_buf: &mut Vec<u8>,
+) -> StreamResult<()> {
+    let Some(seq_counter) = right_seq else {
+        return scatter_batch_with_hook(batch, start_row, keys, writers, part_rows, key_buf, |_| {});
+    };
+    let num_parts = writers.num_parts();
+    for p in part_rows.iter_mut() {
+        p.clear();
+    }
+    let mut absent_rows: Vec<usize> = Vec::new();
+    let mut seq_vec = vec![0i64; batch.len];
+    for (row, seq_slot) in seq_vec.iter_mut().enumerate().take(batch.len).skip(start_row) {
+        if !batch.selection.is_active(row, batch.len) {
+            continue;
+        }
+        *seq_slot = *seq_counter;
+        *seq_counter += 1;
+        if encode_batch_join_key(batch, row, keys.key_fields, keys.resolved_keys, key_buf) {
+            let p = (partition_hash(key_buf, keys.seed) as usize) % num_parts;
+            part_rows[p].push(row);
+        } else if absent_writer.is_some() {
+            absent_rows.push(row);
+        }
+    }
+    let n = batch.len;
+    batch.columns.push(TypedColumn::Int64 {
+        data: PaddedVec::from_vec(seq_vec),
+        null: Bitmap::all_set(n),
+        missing: Bitmap::all_set(n),
+    });
+    batch.names.push(GRACE_RIGHT_SEQ_COLUMN.to_string());
+
+    let res = (|| -> StreamResult<()> {
+        if let Some(aw) = absent_writer {
+            if !absent_rows.is_empty() {
+                encode_batch_rows(batch, Some(&absent_rows), aw.buf());
+                aw.maybe_flush()?;
+            }
+        }
+        for (p, rows) in part_rows.iter().enumerate() {
+            if !rows.is_empty() {
+                encode_batch_rows(batch, Some(rows), writers.buf(p));
+                writers.maybe_flush(p)?;
+            }
+        }
+        Ok(())
+    })();
+    batch.columns.pop();
+    batch.names.pop();
+    res
 }
 
 /// Scatter active non-absent-key rows from `batch` (starting at `start_row`) into `writers`.
@@ -226,17 +323,25 @@ impl BatchStream for SpillBatchStream {
 }
 
 struct GraceProbeConfig {
+    left_orig_names: Vec<String>,
+    left_orig_scopes: Vec<ColumnScope>,
     left_names_with_seq: Vec<String>,
     left_scopes_with_seq: Vec<ColumnScope>,
     left_num_cols: usize,
+    left_saw_any_row: bool,
+    left_first_row_present: Vec<bool>,
     left_key_fields: Vec<PathExpr>,
     resolved_left_keys: Vec<Option<ResolvedColumn>>,
     right_names: Vec<String>,
     right_scopes: Vec<ColumnScope>,
+    right_names_with_seq: Vec<String>,
+    right_scopes_with_seq: Vec<ColumnScope>,
     right_key_fields: Vec<PathExpr>,
     resolved_right_keys: Vec<Option<ResolvedColumn>>,
     first_row_present: Vec<bool>,
+    first_row_present_with_seq: Vec<bool>,
     saw_any_row: bool,
+    has_right_seq: bool,
     residual: Option<Formula>,
     join_type: LogicalJoinType,
     projections: Option<ScopedProjections>,
@@ -357,15 +462,30 @@ impl GraceHashJoinOperator {
             .map(|p| resolve_column_path_detail(&spilled_right.names, &spilled_right.scopes, p))
             .collect();
 
-        let mut left_names_with_seq = left_orig_names;
+        let mut left_names_with_seq = left_orig_names.clone();
         left_names_with_seq.push(GRACE_SEQ_COLUMN.to_string());
-        let mut left_scopes_with_seq = left_orig_scopes;
+        let mut left_scopes_with_seq = left_orig_scopes.clone();
         left_scopes_with_seq.push(ColumnScope::QualifiedOnly {
             alias: "\u{0}".to_string(),
         });
 
+        let mut right_names_with_seq = spilled_right.names.clone();
+        let mut right_scopes_with_seq = spilled_right.scopes.clone();
+        let mut first_row_present_with_seq = spilled_right.first_row_present.clone();
+        if spilled_right.has_right_seq {
+            right_names_with_seq.push(GRACE_RIGHT_SEQ_COLUMN.to_string());
+            right_scopes_with_seq.push(ColumnScope::QualifiedOnly {
+                alias: "\u{0}".to_string(),
+            });
+            first_row_present_with_seq.push(false);
+        }
+
+        let is_left_outer = matches!(
+            join_type,
+            LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+        );
         let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut absent_writer = if matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
+        let mut absent_writer = if is_left_outer {
             Some(SpillBlockWriter::create(flush_bytes)?)
         } else {
             None
@@ -375,6 +495,8 @@ impl GraceHashJoinOperator {
         let mut absent_rows: Vec<usize> = Vec::new();
         let mut key_buf = Vec::new();
         let mut left_seq: u64 = 0;
+        let mut left_saw_any_row = false;
+        let mut left_first_row_present = vec![false; left_num_cols];
         let mut error_state = GraceErrorState::new();
 
         loop {
@@ -402,6 +524,12 @@ impl GraceHashJoinOperator {
             for (row, seq_slot) in seq_vec.iter_mut().enumerate().take(batch.len) {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
+                }
+                if !left_saw_any_row {
+                    left_saw_any_row = true;
+                    for (c, col) in batch.columns[..left_num_cols].iter().enumerate() {
+                        left_first_row_present[c] = !is_column_missing(col, row);
+                    }
                 }
                 *seq_slot = left_seq as i64;
                 left_seq += 1;
@@ -444,17 +572,25 @@ impl GraceHashJoinOperator {
         let left_segs = left_writer.finish()?;
 
         let cfg = GraceProbeConfig {
+            left_orig_names,
+            left_orig_scopes,
             left_names_with_seq,
             left_scopes_with_seq,
             left_num_cols,
+            left_saw_any_row,
+            left_first_row_present,
             left_key_fields,
             resolved_left_keys,
             right_names: spilled_right.names,
             right_scopes: spilled_right.scopes,
+            right_names_with_seq,
+            right_scopes_with_seq,
             right_key_fields: spilled_right.right_key_fields,
             resolved_right_keys,
             first_row_present: spilled_right.first_row_present,
+            first_row_present_with_seq,
             saw_any_row: spilled_right.saw_any_row,
+            has_right_seq: spilled_right.has_right_seq,
             residual,
             join_type,
             projections,
@@ -463,7 +599,14 @@ impl GraceHashJoinOperator {
             tracker: tracker.clone(),
         };
 
-        let drain = execute_grace_partitions(&cfg, spilled_right.segments, left_segs, absent_seg, error_state)?;
+        let drain = execute_grace_partitions(
+            &cfg,
+            spilled_right.segments,
+            left_segs,
+            absent_seg,
+            spilled_right.absent_segment,
+            error_state,
+        )?;
         Ok(GraceDraining {
             drain,
             max_batch_bytes: spill_output_batch_bytes(tracker.limit()),
@@ -480,19 +623,26 @@ impl GraceBackend for GraceProbeConfig {
     }
 
     fn is_outer(&self) -> bool {
-        matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right)
+        matches!(
+            self.join_type,
+            LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+        )
+    }
+
+    fn is_right_outer(&self) -> bool {
+        self.join_type == LogicalJoinType::Full
     }
 
     fn try_load_right_partition(&self, right_seg: &SpillSegment) -> StreamResult<Option<Self::PartitionTable>> {
         let right_stream = Box::new(SpillBatchStream::open(
             right_seg.clone(),
-            self.right_names.clone(),
-            self.right_scopes.clone(),
+            self.right_names_with_seq.clone(),
+            self.right_scopes_with_seq.clone(),
         ));
         match HashJoinTable::build_partition_in(
             right_stream,
             &self.right_key_fields,
-            self.first_row_present.clone(),
+            self.first_row_present_with_seq.clone(),
             self.saw_any_row,
             self.tracker.clone(),
         ) {
@@ -523,7 +673,7 @@ impl GraceBackend for GraceProbeConfig {
             seed: next_seed,
         };
         while !r_reader.is_exhausted() {
-            let batch = decode_batch(&mut r_reader, self.right_names.clone()).map_err(spill_io_error)?;
+            let batch = decode_batch(&mut r_reader, self.right_names_with_seq.clone()).map_err(spill_io_error)?;
             scatter_batch_with_hook(
                 &batch,
                 0,
@@ -594,9 +744,9 @@ impl GraceBackend for GraceProbeConfig {
     ) -> StreamResult<()> {
         let table = table.unwrap_or_else(|| {
             HashJoinTable::empty_with_metadata(
-                self.right_names.clone(),
-                self.right_scopes.clone(),
-                self.first_row_present.clone(),
+                self.right_names_with_seq.clone(),
+                self.right_scopes_with_seq.clone(),
+                self.first_row_present_with_seq.clone(),
                 self.saw_any_row,
             )
         });
@@ -618,9 +768,11 @@ impl GraceBackend for GraceProbeConfig {
                 registry: self.registry.clone(),
             },
         )
-        .with_grace_seq_col(self.left_num_cols);
+        .with_grace_seq_col(self.left_num_cols)
+        .with_global_left_metadata(self.left_saw_any_row, self.left_first_row_present.clone());
 
-        let seq_col = self.left_num_cols;
+        let left_seq_col = probe_op.grace_left_seq_out_col();
+        let right_seq_col = probe_op.grace_right_seq_out_col();
         let mut run_writer = runs.begin_run_with_flush(flush_bytes)?;
         let mut prev_seq: Option<u64> = None;
         let mut match_idx: u32 = 0;
@@ -629,35 +781,50 @@ impl GraceBackend for GraceProbeConfig {
             match probe_op.next_batch() {
                 Ok(Some(batch)) => {
                     let total_cols = batch.columns.len();
-                    let out_cols = total_cols.saturating_sub(1);
-                    let TypedColumn::Int64 { data: seq_data, .. } = &batch.columns[seq_col] else {
-                        unreachable!("grace sequence column is always Int64");
-                    };
+                    let hidden_count = 1 + usize::from(right_seq_col.is_some());
+                    let out_cols = total_cols.saturating_sub(hidden_count);
                     let mut cutoff_hit = false;
                     for row in 0..batch.len {
                         if !batch.selection.is_active(row, batch.len) {
                             continue;
                         }
-                        let seq = seq_data[row] as u64;
-                        if error_state.exceeds_cutoff(seq) {
-                            cutoff_hit = true;
-                            break;
-                        }
-                        if prev_seq == Some(seq) {
-                            match_idx = match_idx.saturating_add(1);
+                        let (seq, row_match_idx) = if !is_column_missing(&batch.columns[left_seq_col], row) {
+                            let TypedColumn::Int64 { data: seq_data, .. } = &batch.columns[left_seq_col] else {
+                                unreachable!("grace sequence column is always Int64");
+                            };
+                            let seq = seq_data[row] as u64;
+                            if error_state.exceeds_cutoff(seq) {
+                                cutoff_hit = true;
+                                break;
+                            }
+                            if prev_seq == Some(seq) {
+                                match_idx = match_idx.saturating_add(1);
+                            } else {
+                                debug_assert!(prev_seq.is_none_or(|p| p < seq));
+                                prev_seq = Some(seq);
+                                match_idx = 0;
+                            }
+                            (seq, match_idx)
                         } else {
-                            debug_assert!(prev_seq.is_none_or(|p| p < seq));
-                            prev_seq = Some(seq);
-                            match_idx = 0;
-                        }
+                            // Unmatched right row emitted by `FULL OUTER JOIN` after left EOF.
+                            if error_state.exceeds_cutoff(u64::MAX) {
+                                cutoff_hit = true;
+                                break;
+                            }
+                            let rcol = right_seq_col.expect("GRACE_RIGHT_SEQ_COLUMN present for FULL OUTER JOIN");
+                            let TypedColumn::Int64 { data: rseq_data, .. } = &batch.columns[rcol] else {
+                                unreachable!("grace right sequence column is always Int64");
+                            };
+                            (u64::MAX, rseq_data[row] as u32)
+                        };
                         let mut values = Vec::with_capacity(out_cols);
                         for c in 0..total_cols {
-                            if c == seq_col {
+                            if c == left_seq_col || right_seq_col == Some(c) {
                                 continue;
                             }
                             values.push(BatchToRowAdapter::extract_value(&batch.columns[c], row));
                         }
-                        (seq, match_idx, values).encode(run_writer.row());
+                        (seq, row_match_idx, values).encode(run_writer.row());
                         run_writer.end_row()?;
                     }
                     if cutoff_hit {
@@ -673,6 +840,89 @@ impl GraceBackend for GraceProbeConfig {
             }
         }
         probe_op.close();
+        run_writer.finish()?;
+        Ok(())
+    }
+
+    fn emit_unmatched_right_segment(
+        &self,
+        right_seg: SpillSegment,
+        runs: &mut SpilledRuns,
+        error_state: &mut GraceErrorState,
+    ) -> StreamResult<()> {
+        if !self.has_right_seq || error_state.exceeds_cutoff(u64::MAX) {
+            return Ok(());
+        }
+        let left_schema = BatchSchema {
+            types: vec![ColumnType::Mixed; self.left_orig_names.len()],
+            names: self.left_orig_names.clone(),
+        };
+        let meta_table = HashJoinTable::empty_with_metadata(
+            self.right_names.clone(),
+            self.right_scopes.clone(),
+            self.first_row_present.clone(),
+            self.saw_any_row,
+        );
+        let plan = meta_table.output_plan(
+            &left_schema,
+            &self.left_orig_scopes,
+            self.join_type,
+            self.projections.as_ref(),
+        );
+        let left_values: Vec<Value> = plan
+            .left_specs
+            .iter()
+            .map(|lspec| {
+                if lspec.null_when_unmatched
+                    && self.left_saw_any_row
+                    && self
+                        .left_first_row_present
+                        .get(lspec.left_col)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    Value::Null
+                } else {
+                    Value::Missing
+                }
+            })
+            .collect();
+
+        let (_, flush_bytes) = choose_hash_partitions(self.tracker.limit());
+        let mut run_writer = runs.begin_run_with_flush(flush_bytes)?;
+        let right_seq_col = self.right_names.len();
+        let mut reader = SpillBlockReader::open(right_seg);
+        while !reader.is_exhausted() {
+            let batch = decode_batch(&mut reader, self.right_names_with_seq.clone()).map_err(spill_io_error)?;
+            let TypedColumn::Int64 { data: rseq_data, .. } = &batch.columns[right_seq_col] else {
+                unreachable!("grace right sequence column is always Int64");
+            };
+            for row in 0..batch.len {
+                if !batch.selection.is_active(row, batch.len) {
+                    continue;
+                }
+                let mut values = Vec::with_capacity(plan.schema.names.len());
+                values.extend(left_values.iter().cloned());
+                for rspec in &plan.right_specs {
+                    let rv = BatchToRowAdapter::extract_value(&batch.columns[rspec.right_col], row);
+                    let val = if let Some(left_fb_idx) = rspec.left_bare_fallback {
+                        if matches!(rv, Value::Missing)
+                            && self.left_saw_any_row
+                            && self.left_first_row_present.get(left_fb_idx).copied().unwrap_or(false)
+                        {
+                            Value::Null
+                        } else {
+                            rv
+                        }
+                    } else {
+                        rv
+                    };
+                    values.push(val);
+                }
+                (u64::MAX, rseq_data[row] as u32, values).encode(run_writer.row());
+                run_writer.end_row()?;
+            }
+        }
         run_writer.finish()?;
         Ok(())
     }

@@ -544,7 +544,7 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
         }
-        Node::LeftJoin(left, right, condition) => {
+        Node::LeftJoin(left, right, condition) | Node::FullJoin(left, right, condition) => {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
             collect_formula_fields(condition, out);
@@ -919,15 +919,22 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
             } => {
                 use crate::execution::types::LogicalJoinType;
                 // Both `Left` and swapped `Right` keep the preserved probe side in `left`
-                // and the nullable build side in `right`.
-                let left_null = nullable;
-                let right_null = nullable || matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right);
+                // and the nullable build side in `right`; `Full` makes both sides nullable.
+                let left_null = nullable || *join_type == LogicalJoinType::Full;
+                let right_null = nullable
+                    || matches!(
+                        join_type,
+                        LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+                    );
                 collect_aliases(left, left_null, out, nullable_aliases, has_datasource_leaf)
                     && collect_aliases(right, right_null, out, nullable_aliases, has_datasource_leaf)
             }
-            Node::CrossJoin(..) | Node::LeftJoin(..) | Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
-                false
-            }
+            Node::CrossJoin(..)
+            | Node::LeftJoin(..)
+            | Node::FullJoin(..)
+            | Node::Union(..)
+            | Node::Intersect(..)
+            | Node::Except(..) => false,
         }
     }
 

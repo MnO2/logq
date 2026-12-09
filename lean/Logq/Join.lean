@@ -2072,6 +2072,192 @@ theorem gatherBareLeftJoin_eq_merge (aVal bVal : Value) (matched unmatchedNull :
   cases matched <;> cases aVal <;> cases bVal <;>
     simp [gatherBareLeftJoin, mergeBareValue, mergeBareUnmatched]
 
+/-- Model of `BuildColumn::gather_bare_unmatched_left`
+(`src/execution/batch_hash_join/build_column.rs`): on unmatched right rows of a `FULL OUTER JOIN`,
+right's non-`MISSING` value wins, falling back to `NULL` only when right is `MISSING` and left's
+row 0 had the column (`null_left.merge(right_rec)`). -/
+def gatherBareFullUnmatchedLeft (bVal : Value) (leftUnmatchedNull : Bool) : Value :=
+  if bVal == .missing && leftUnmatchedNull then .null else bVal
+
+/-- **`gather_bare_unmatched_left` matches row-mode `null_left.merge(right_rec)` on unmatched
+right rows of `FULL OUTER JOIN`.** -/
+theorem gatherBareFullUnmatchedLeft_eq_merge (bVal : Value) (leftUnmatchedNull : Bool) :
+    gatherBareFullUnmatchedLeft bVal leftUnmatchedNull =
+      mergeBareValue (if leftUnmatchedNull then .null else .missing) bVal := by
+  cases leftUnmatchedNull <;> cases bVal <;>
+    simp [gatherBareFullUnmatchedLeft, mergeBareValue]
+
+/-! ## FULL OUTER JOIN: nested-loop specification, hash join equivalence, and filter pushdown counterexamples -/
+
+section FullOuter
+
+variable {α β γ ε : Type}
+
+/-- Attach 0-based original build-side indices to every right row. -/
+def indexRightFrom (n : Nat) : List β → List (Nat × β)
+  | [] => []
+  | r :: rs => (n, r) :: indexRightFrom (n + 1) rs
+
+/-- Evaluate `residual` over indexed equi-key candidates for one left row, collecting emitted
+joined rows together with the right-side indices that passed `residual`. -/
+def fullProbeCandidates (merge : α → β → γ) (residual : α → β → Except ε Truth)
+    (l : α) : List (Nat × β) → Except ε (List γ × List Nat)
+  | [] => .ok ([], [])
+  | (idx, r) :: cs => do
+    let t ← residual l r
+    let (restRows, restIds) ← fullProbeCandidates merge residual l cs
+    if Truth.passes t then
+      .ok (merge l r :: restRows, idx :: restIds)
+    else
+      .ok (restRows, restIds)
+
+/-- Emit matched rows for `l`, or `[nullPadLeft l]` if no candidate passed `residual`. -/
+def fullFinishRow (merge : α → β → γ) (nullPadLeft : α → γ)
+    (residual : α → β → Except ε Truth) (l : α) (cs : List (Nat × β)) :
+    Except ε (List γ × List Nat) := do
+  let (rows, ids) ← fullProbeCandidates merge residual l cs
+  if rows.isEmpty then .ok ([nullPadLeft l], [])
+  else .ok (rows, ids)
+
+/-- Run a per-left-row step across `left`, concatenating emitted rows and matched right indices
+in left order and propagating the first error immediately. -/
+def fullJoinPass (step : α → Except ε (List γ × List Nat)) :
+    List α → Except ε (List γ × List Nat)
+  | [] => .ok ([], [])
+  | l :: ls => do
+    let (rows, ids) ← step l
+    let (restRows, restIds) ← fullJoinPass step ls
+    .ok (rows ++ restRows, ids ++ restIds)
+
+/-- Emit unmatched right rows in original arrival order (`!matched.contains idx`). -/
+def emitUnmatchedRight (nullPadRight : β → γ) (matched : List Nat) (indexed : List (Nat × β)) :
+    List γ :=
+  (indexed.filter fun ir => !matched.contains ir.1).map fun ir => nullPadRight ir.2
+
+/-- Reference nested-loop `FULL OUTER JOIN`: probe every left row against all indexed right rows
+matching on equi-keys, emit unmatched left rows with `nullPadLeft`, and after the left pass
+succeeds emit every right row whose index never matched (including rows with absent keys) in
+original right arrival order with `nullPadRight`. -/
+def fullJoinSpec (leftKey : α → List Value) (rightKey : β → List Value)
+    (merge : α → β → γ) (nullPadLeft : α → γ) (nullPadRight : β → γ)
+    (residual : α → β → Except ε Truth) (left : List α) (right : List β) :
+    Except ε (List γ) := do
+  let indexed := indexRightFrom 0 right
+  let step (l : α) :=
+    let cs := indexed.filter fun ir => keysMatch (leftKey l) (rightKey ir.2)
+    fullFinishRow merge nullPadLeft residual l cs
+  let (leftOut, matched) ← fullJoinPass step left
+  .ok (leftOut ++ emitUnmatchedRight nullPadRight matched indexed)
+
+/-- Hash-join `FULL OUTER JOIN`: build `HashTable (Nat × β)` over non-absent indexed right rows,
+probe `left` row by row (tracking matched right indices), then emit every unmatched right row in
+original arrival order (matching `HashJoinStream` and `BatchHashJoinOperator` for
+`LogicalJoinType::Full`). -/
+def fullHashJoin (leftKey : α → List Value) (rightKey : β → List Value)
+    (merge : α → β → γ) (nullPadLeft : α → γ) (nullPadRight : β → γ)
+    (residual : α → β → Except ε Truth) (left : List α) (right : List β) :
+    Except ε (List γ) := do
+  let indexed := indexRightFrom 0 right
+  let tbl := buildTable (fun ir : Nat × β => rightKey ir.2) indexed
+  let step (l : α) :=
+    let lv := leftKey l
+    if hasAbsent lv then .ok ([nullPadLeft l], [])
+    else fullFinishRow merge nullPadLeft residual l (lookupTable (joinKey lv) tbl)
+  let (leftOut, matched) ← fullJoinPass step left
+  .ok (leftOut ++ emitUnmatchedRight nullPadRight matched indexed)
+
+/-- **Hash `FULL OUTER JOIN` equals nested-loop `FULL OUTER JOIN`.** For every residual predicate
+and every input (including NULL/MISSING keys on either side, duplicates, and errors),
+`fullHashJoin` yields the exact same rows, order, and first error as `fullJoinSpec`. -/
+theorem fullHashJoin_eq_fullJoinSpec (leftKey : α → List Value) (rightKey : β → List Value)
+    (merge : α → β → γ) (nullPadLeft : α → γ) (nullPadRight : β → γ)
+    (residual : α → β → Except ε Truth) (left : List α) (right : List β) :
+    fullHashJoin leftKey rightKey merge nullPadLeft nullPadRight residual left right =
+      fullJoinSpec leftKey rightKey merge nullPadLeft nullPadRight residual left right := by
+  unfold fullHashJoin fullJoinSpec
+  dsimp only
+  have hstep :
+      (fun l =>
+        if hasAbsent (leftKey l) then .ok ([nullPadLeft l], [])
+        else fullFinishRow merge nullPadLeft residual l
+          (lookupTable (joinKey (leftKey l)) (buildTable (fun ir : Nat × β => rightKey ir.2) (indexRightFrom 0 right)))) =
+      (fun l =>
+        fullFinishRow merge nullPadLeft residual l
+          ((indexRightFrom 0 right).filter fun ir => keysMatch (leftKey l) (rightKey ir.2))) := by
+    funext l
+    by_cases ha : hasAbsent (leftKey l) = true
+    · have hnil : (indexRightFrom 0 right).filter (fun ir => keysMatch (leftKey l) (rightKey ir.2)) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro ir _
+        simp [keysMatch, ha]
+      simp [ha, hnil, fullFinishRow, fullProbeCandidates, Bind.bind, Except.bind]
+    · have ha' : hasAbsent (leftKey l) = false := by cases h : hasAbsent (leftKey l) <;> simp_all
+      simp only [ha', Bool.false_eq_true, ite_false]
+      rw [lookupTable_buildTable]
+      congr 1
+      apply List.filter_congr
+      intro ir _
+      simp only [keysMatch, ha', Bool.not_false, Bool.true_and]
+      by_cases hr : hasAbsent (rightKey ir.2) = true
+      · simp [hr]
+      · have hr' : hasAbsent (rightKey ir.2) = false := by cases h : hasAbsent (rightKey ir.2) <;> simp_all
+        simp only [hr', Bool.not_false, Bool.true_and]
+        by_cases h : joinKey (leftKey l) = joinKey (rightKey ir.2)
+        · simp [h]
+        · have h1 : (joinKey (leftKey l) == joinKey (rightKey ir.2)) = false := by simpa using h
+          have h2 : (joinKey (rightKey ir.2) == joinKey (leftKey l)) = false := by
+            simpa using (Ne.symm h)
+          rw [h1, h2]
+  rw [hstep]
+
+/-- **Counterexample: pushing a left-only filter below `FULL OUTER JOIN` is unsound.**
+With `left = [1]`, `right = [1]` matching on `k = 1`, `WHERE left_k > 1` after the join produces
+`[]`, whereas pushing `left_k > 1` below the join empties `left` and emits the right row unmatched
+`(none, some 1)`. `push_filters_below_joins` therefore never pushes left-only predicates below
+`FULL OUTER JOIN`. -/
+theorem join_push_left_filter_full_unsound :
+    let lk : Int → List Value := fun x => [Value.int x]
+    let rk : Int → List Value := fun x => [Value.int x]
+    let merge : Int → Int → Option Int × Option Int := fun l r => (some l, some r)
+    let padL : Int → Option Int × Option Int := fun l => (some l, none)
+    let padR : Int → Option Int × Option Int := fun r => (none, some r)
+    let res : Int → Int → Except Unit Truth := fun _ _ => .ok (some true)
+    let left : List Int := [1]
+    let right : List Int := [1]
+    let predL : Int → Bool := fun x => x > 1
+    let predOut : Option Int × Option Int → Bool := fun p => match p.1 with | some x => x > 1 | none => false
+    fullJoinSpec lk rk merge padL padR res (left.filter predL) right = .ok [(none, some 1)] ∧
+      (fullJoinSpec lk rk merge padL padR res left right).map (List.filter predOut) = .ok [] := by
+  constructor <;>
+    simp [fullJoinSpec, indexRightFrom, fullJoinPass, fullFinishRow, fullProbeCandidates,
+      emitUnmatchedRight, keysMatch, hasAbsent, joinKey, isAbsent, Truth.passes, List.filter,
+      Bind.bind, Except.bind, Except.map]
+
+/-- **Counterexample: pushing a right-only filter below `FULL OUTER JOIN` is unsound.**
+With `left = [1]`, `right = [1]` matching on `k = 1`, `WHERE right_k > 1` after the join produces
+`[]`, whereas pushing `right_k > 1` below the join empties `right` and emits the left row unmatched
+`(some 1, none)`. `push_filters_below_joins` therefore never pushes right-only predicates below
+`FULL OUTER JOIN`. -/
+theorem join_push_right_filter_full_unsound :
+    let lk : Int → List Value := fun x => [Value.int x]
+    let rk : Int → List Value := fun x => [Value.int x]
+    let merge : Int → Int → Option Int × Option Int := fun l r => (some l, some r)
+    let padL : Int → Option Int × Option Int := fun l => (some l, none)
+    let padR : Int → Option Int × Option Int := fun r => (none, some r)
+    let res : Int → Int → Except Unit Truth := fun _ _ => .ok (some true)
+    let left : List Int := [1]
+    let right : List Int := [1]
+    let predR : Int → Bool := fun x => x > 1
+    let predOut : Option Int × Option Int → Bool := fun p => match p.2 with | some x => x > 1 | none => false
+    fullJoinSpec lk rk merge padL padR res left (right.filter predR) = .ok [(some 1, none)] ∧
+      (fullJoinSpec lk rk merge padL padR res left right).map (List.filter predOut) = .ok [] := by
+  constructor <;>
+    simp [fullJoinSpec, indexRightFrom, fullJoinPass, fullFinishRow, fullProbeCandidates,
+      emitUnmatchedRight, keysMatch, hasAbsent, joinKey, isAbsent, Truth.passes, List.filter,
+      Bind.bind, Except.bind, Except.map]
+
+end FullOuter
+
 section Chained3
 
 variable {α β γ δ ω ε : Type}

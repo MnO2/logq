@@ -13,6 +13,7 @@ pub enum LogicalJoinType {
     Inner,
     Left,
     Right,
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub enum Node {
     Distinct(Box<Node>),
     CrossJoin(Box<Node>, Box<Node>),
     LeftJoin(Box<Node>, Box<Node>, Box<Formula>),
+    FullJoin(Box<Node>, Box<Node>, Box<Formula>),
     HashJoin {
         left: Box<Node>,
         right: Box<Node>,

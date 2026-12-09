@@ -35,6 +35,7 @@ inductive JoinKind where
   | inner
   | left
   | right
+  | full
   deriving DecidableEq, Repr, Inhabited
 
 /-- Set operation variants modelled by the multi-table interpreter. -/
@@ -174,6 +175,118 @@ def aggJoinList (probeKey : Row → List Value) (merge : Row → Row → Row) (n
     let vals ← g.accs.mapM finalize
     return g.rep ++ vals
 
+/-- Stream `FULL OUTER JOIN` rows demand-driven through `step`: probes `leftRows` against
+indexed `rightRows`, tracking matched right indices, and emits unmatched right rows (including
+absent-key right rows) in original arrival order only if the left pass completed without stopping. -/
+def foldFullJoin {σ : Type} (leftKey : Row → List Value) (rightKey : Row → List Value)
+    (merge : Row → Row → Row) (nullPadLeft : Row → Row) (nullPadRight : Row → Row)
+    (resFn : Row → Row → Except EvalError Truth)
+    (step : σ → Row → Except EvalError (σ × Bool)) (init : σ)
+    (leftRows rightRows : List Row) : Except EvalError σ :=
+  let indexed := Join.indexRightFrom 0 rightRows
+  let table := Join.buildTable (fun ir : Nat × Row => rightKey ir.2) indexed
+  let rec probeCandidates (l : Row) (st : σ) (matched : Bool) (ids : List Nat) :
+      List (Nat × Row) → Except EvalError (σ × Bool × List Nat)
+    | [] =>
+      if !matched then do
+        let (st', stop) ← step st (nullPadLeft l)
+        return (st', stop, ids)
+      else
+        .ok (st, false, ids)
+    | (idx, r) :: cs => do
+      let t ← resFn l r
+      if Truth.passes t then
+        let (st', stop) ← step st (merge l r)
+        let ids' := idx :: ids
+        if stop then .ok (st', true, ids')
+        else probeCandidates l st' true ids' cs
+      else
+        probeCandidates l st matched ids cs
+  let rec goLeft (st : σ) (ids : List Nat) : List Row → Except EvalError (σ × Bool × List Nat)
+    | [] => .ok (st, false, ids)
+    | l :: ls => do
+      let k := leftKey l
+      let cands := if Join.hasAbsent k then [] else Join.lookupTable (Join.joinKey k) table
+      let (st', stop, ids') ← probeCandidates l st false ids cands
+      if stop then .ok (st', true, ids') else goLeft st' ids' ls
+  let rec goRight (st : σ) (ids : List Nat) : List (Nat × Row) → Except EvalError σ
+    | [] => .ok st
+    | (idx, r) :: rs =>
+      if ids.contains idx then goRight st ids rs
+      else do
+        let (st', stop) ← step st (nullPadRight r)
+        if stop then .ok st' else goRight st' ids rs
+  do
+    let (st, stop, ids) ← goLeft init [] leftRows
+    if stop then return st else goRight st ids indexed
+
+/-- Execute a `FULL OUTER JOIN` body demand-driven over `leftRows` and `rightRows`. -/
+def runFullJoinBody (leftKey : Row → List Value) (rightKey : Row → List Value)
+    (merge : Row → Row → Row) (nullPadLeft : Row → Row) (nullPadRight : Row → Row)
+    (resFn : Row → Row → Except EvalError Truth) (leftRows rightRows : List Row)
+    (body : Query) : Except EvalError Result :=
+  let scanFull (distinct : Bool) (proj : List (String × Expr)) (w : Option Cond) (lim : Option Nat) :
+      Except EvalError (List (List Value)) :=
+    if lim == some 0 then .ok []
+    else
+      let step : (List (List Value) × List (List GKey) × Option Nat) → Row →
+          Except EvalError ((List (List Value) × List (List GKey) × Option Nat) × Bool)
+        | (acc, seen, some 0), _ => .ok ((acc, seen, some 0), true)
+        | (acc, seen, rem), r => do
+          if !(← passesWhere r w) then return ((acc, seen, rem), false)
+          let vs ← project r proj
+          let rk := rowKey vs
+          if distinct && seen.contains rk then
+            return ((acc, seen, rem), false)
+          else
+            let seen' := if distinct then seen ++ [rk] else seen
+            let rem' := rem.map (· - 1)
+            return ((acc ++ [vs], seen', rem'), rem' == some 0)
+      do
+        let st ← foldFullJoin leftKey rightKey merge nullPadLeft nullPadRight resFn step ([], [], lim) leftRows rightRows
+        return st.1
+  match body with
+  | .scan distinct proj w order lim off => do
+    let cols := proj.map Prod.fst
+    if order.isEmpty then
+      let budget := lim.map (fun k => off.getD 0 + k)
+      let out ← scanFull distinct proj w budget
+      return ⟨cols, applyOffsetLimit off lim out⟩
+    else if distinct then
+      let out ← scanFull true proj w none
+      return ⟨cols, applyOffsetLimit off lim (orderDistinct proj order out)⟩
+    else
+      let out ← scanFull false (proj ++ orderHidden order) w none
+      return ⟨cols, applyOffsetLimit off lim (orderScan proj order out)⟩
+  | .star cols w order lim off => do
+    let proj := cols.map fun c => (c, Expr.col c)
+    if order.isEmpty then
+      let budget := lim.map (fun k => off.getD 0 + k)
+      let out ← scanFull false proj w budget
+      return ⟨cols, applyOffsetLimit off lim out⟩
+    else
+      let out ← scanFull false proj w none
+      let out := orderRows cols order out
+      return ⟨cols, applyOffsetLimit off lim out⟩
+  | .agg keys aggs w order lim off hav hid postProj => do
+    let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
+    let allAggs := aggs ++ hid
+    let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
+    let kinds := allAggs.map (·.2.kind)
+    let init : List (Group ExactSum) :=
+      if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
+    let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
+      if !(← passesWhere r w) then return (gs, false)
+      let kvals := keys.map fun k => coerceMissingToNull (r.get k)
+      let args ← allAggs.mapM fun (_, a) => evalExpr r a.arg
+      let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
+      return (gs', false)
+    let groups ← foldFullJoin leftKey rightKey merge nullPadLeft nullPadRight resFn step init leftRows rightRows
+    let out ← groups.mapM fun g => do
+      let vals ← g.accs.mapM finalize
+      return g.rep ++ vals
+    finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
+
 /-- Execute a `JOIN` query using `Logq.Join.buildTable` and `Logq.Join.probeRow` / `hashJoin`.
 `RIGHT JOIN` is lowered by swapping probe and build sides as a `LEFT JOIN`, matching
 `src/logical/parser.rs`. Unmatched rows omit the unmatched side's prefixed attributes so
@@ -184,6 +297,22 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
     Except EvalError Result :=
   if body.limit == some 0 then
     .ok ⟨joinBodyColumns body, []⟩
+  else if kind == .full then
+    let leftRows := env.get leftTbl
+    let rightRows := env.get rightTbl
+    let leftKey : Row → List Value := fun l => equiKeys.map fun (lk, _) => l.get lk
+    let rightKey : Row → List Value := fun r => equiKeys.map fun (_, rk) => r.get rk
+    let merge : Row → Row → Row := fun l r =>
+      prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l
+    let nullPadLeft : Row → Row := fun l =>
+      prefixRow leftTbl l ++ bareEntries l ++ firstRowNullBare rightRows
+    let nullPadRight : Row → Row := fun r =>
+      prefixRow rightTbl r ++ bareEntries r ++ firstRowNullBare leftRows
+    let resFn : Row → Row → Except EvalError Truth := fun l r =>
+      match residual with
+      | none => .ok (some true)
+      | some c => whereTruth (merge l r) c
+    runFullJoinBody leftKey rightKey merge nullPadLeft nullPadRight resFn leftRows rightRows body
   else
     let leftRows := env.get leftTbl
     let rightRows := env.get rightTbl
@@ -207,7 +336,7 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
           fun r => equiKeys.map fun (_, rk) => r.get rk,
           fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
           fun l => prefixRow leftTbl l ++ bareEntries l )
-      | .left =>
+      | .left | .full =>
         ( Join.JoinType.left,
           leftRows,
           rightRows,
@@ -339,7 +468,7 @@ def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
           fun r => keys1.map fun (_, rk) => r.get rk,
           fun l r => prefixRow t1 l ++ prefixRow t2 r,
           fun l => prefixRow t1 l )
-      | .left =>
+      | .left | .full =>
         ( Join.JoinType.left,
           rows1,
           match chunksOpt with | some ce => ce.get t1 | none => [rows1],
@@ -384,11 +513,198 @@ def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
         let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
         let out ← aggFoldChunks foldOne keys allAggs w probeOuterChunks
         finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
-    match kind2 with
-    | .right => do
+    let runStage2Full (feedStage1 : ∀ {σ : Type}, (σ → Row → Except EvalError (σ × Bool)) → σ → Except EvalError σ) :
+        Except EvalError Result :=
+      let probeKey2 : Row → List Value := fun ab => keys2.map fun (lk, _) => ab.get lk
+      let buildKey2 : Row → List Value := fun c => keys2.map fun (_, rk) => c.get rk
+      let merge2 : Row → Row → Row := fun ab c => ab ++ prefixRow t3 c
+      let nullPadLeft2 : Row → Row := fun ab => ab
+      let nullPadRight2 : Row → Row := fun c => prefixRow t3 c
+      let resFn2 : Row → Row → Except EvalError Truth := fun ab c =>
+        match res2 with
+        | none => .ok (some true)
+        | some cond => whereTruth (merge2 ab c) cond
+      let indexed3 := Join.indexRightFrom 0 rows3
+      let table2 := Join.buildTable (fun ir : Nat × Row => buildKey2 ir.2) indexed3
+      let rec probe3 (ab : Row) {σ : Type} (step : σ → Row → Except EvalError (σ × Bool))
+          (st : σ) (matched : Bool) (ids : List Nat) :
+          List (Nat × Row) → Except EvalError (σ × Bool × List Nat)
+        | [] =>
+          if !matched then do
+            let (st', stop) ← step st (nullPadLeft2 ab)
+            return (st', stop, ids)
+          else .ok (st, false, ids)
+        | (idx, c) :: cs => do
+          let t ← resFn2 ab c
+          if Truth.passes t then
+            let (st', stop) ← step st (merge2 ab c)
+            let ids' := idx :: ids
+            if stop then .ok (st', true, ids')
+            else probe3 ab step st' true ids' cs
+          else probe3 ab step st matched ids cs
+      let rec goRight3 {σ : Type} (step : σ → Row → Except EvalError (σ × Bool))
+          (st : σ) (ids : List Nat) : List (Nat × Row) → Except EvalError σ
+        | [] => .ok st
+        | (idx, c) :: rs =>
+          if ids.contains idx then goRight3 step st ids rs
+          else do
+            let (st', stop) ← step st (nullPadRight2 c)
+            if stop then .ok st' else goRight3 step st' ids rs
+      let runWith {σ : Type} (step : σ → Row → Except EvalError (σ × Bool)) (init : σ) :
+          Except EvalError σ := do
+        let (st, stop, ids) ← feedStage1 (fun (st, _, ids) ab => do
+          let k := probeKey2 ab
+          let cands := if Join.hasAbsent k then [] else Join.lookupTable (Join.joinKey k) table2
+          let (st', stop, ids') ← probe3 ab step st false ids cands
+          return ((st', stop, ids'), stop)) (init, false, [])
+        if stop then return st else goRight3 step st ids indexed3
+      let scanPipe (distinct : Bool) (proj : List (String × Expr)) (w : Option Cond) (lim : Option Nat) :
+          Except EvalError (List (List Value)) :=
+        if lim == some 0 then .ok []
+        else
+          let step : (List (List Value) × List (List GKey) × Option Nat) → Row →
+              Except EvalError ((List (List Value) × List (List GKey) × Option Nat) × Bool)
+            | (acc, seen, some 0), _ => .ok ((acc, seen, some 0), true)
+            | (acc, seen, rem), r => do
+              if !(← passesWhere r w) then return ((acc, seen, rem), false)
+              let vs ← project r proj
+              let rk := rowKey vs
+              if distinct && seen.contains rk then
+                return ((acc, seen, rem), false)
+              else
+                let seen' := if distinct then seen ++ [rk] else seen
+                let rem' := rem.map (· - 1)
+                return ((acc ++ [vs], seen', rem'), rem' == some 0)
+          do
+            let st ← runWith step ([], [], lim)
+            return st.1
+      match body with
+      | .scan distinct proj w order lim off => do
+        let cols := proj.map Prod.fst
+        if order.isEmpty then
+          let budget := lim.map (fun k => off.getD 0 + k)
+          let out ← scanPipe distinct proj w budget
+          return ⟨cols, applyOffsetLimit off lim out⟩
+        else if distinct then
+          let out ← scanPipe true proj w none
+          return ⟨cols, applyOffsetLimit off lim (orderDistinct proj order out)⟩
+        else
+          let out ← scanPipe false (proj ++ orderHidden order) w none
+          return ⟨cols, applyOffsetLimit off lim (orderScan proj order out)⟩
+      | .star cols w order lim off => do
+        let proj := cols.map fun c => (c, Expr.col c)
+        if order.isEmpty then
+          let budget := lim.map (fun k => off.getD 0 + k)
+          let out ← scanPipe false proj w budget
+          return ⟨cols, applyOffsetLimit off lim out⟩
+        else
+          let out ← scanPipe false proj w none
+          let out := orderRows cols order out
+          return ⟨cols, applyOffsetLimit off lim out⟩
+      | .agg keys aggs w order lim off hav hid postProj => do
+        let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
+        let allAggs := aggs ++ hid
+        let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
+        let kinds := allAggs.map (·.2.kind)
+        let init : List (Group ExactSum) :=
+          if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
+        let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
+          if !(← passesWhere r w) then return (gs, false)
+          let kvals := keys.map fun k => coerceMissingToNull (r.get k)
+          let args ← allAggs.mapM fun (_, a) => evalExpr r a.arg
+          let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
+          return (gs', false)
+        let groups ← runWith step init
+        let out ← groups.mapM fun g => do
+          let vals ← g.accs.mapM finalize
+          return g.rep ++ vals
+        finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
+    let runStage1FullStage2InnerLeft (jt2 : Join.JoinType) : Except EvalError Result :=
+      let nullPadRight1 : Row → Row := fun r => prefixRow t2 r
+      let probeKey2 : Row → List Value := fun ab => keys2.map fun (lk, _) => ab.get lk
+      let buildKey2 : Row → List Value := fun c => keys2.map fun (_, rk) => c.get rk
+      let merge2 : Row → Row → Row := fun ab c => ab ++ prefixRow t3 c
+      let nullPad2 : Row → Row := fun ab => ab
+      let resFn2 : Row → Row → Except EvalError Truth := fun ab c =>
+        match res2 with
+        | none => .ok (some true)
+        | some cond => whereTruth (merge2 ab c) cond
+      let table2 := Join.buildTable buildKey2 rows3
+      let runWith {σ : Type} (step : σ → Row → Except EvalError (σ × Bool)) (init : σ) :
+          Except EvalError σ :=
+        foldFullJoin probeKey1 buildKey1 merge1 nullPad1 nullPadRight1 resFn1
+          (fun st ab => foldJoinRow probeKey2 merge2 nullPad2 resFn2 jt2 table2 step st ab)
+          init probe1 build1
+      let scanPipe (distinct : Bool) (proj : List (String × Expr)) (w : Option Cond) (lim : Option Nat) :
+          Except EvalError (List (List Value)) :=
+        if lim == some 0 then .ok []
+        else
+          let step : (List (List Value) × List (List GKey) × Option Nat) → Row →
+              Except EvalError ((List (List Value) × List (List GKey) × Option Nat) × Bool)
+            | (acc, seen, some 0), _ => .ok ((acc, seen, some 0), true)
+            | (acc, seen, rem), r => do
+              if !(← passesWhere r w) then return ((acc, seen, rem), false)
+              let vs ← project r proj
+              let rk := rowKey vs
+              if distinct && seen.contains rk then
+                return ((acc, seen, rem), false)
+              else
+                let seen' := if distinct then seen ++ [rk] else seen
+                let rem' := rem.map (· - 1)
+                return ((acc ++ [vs], seen', rem'), rem' == some 0)
+          do
+            let st ← runWith step ([], [], lim)
+            return st.1
+      match body with
+      | .scan distinct proj w order lim off => do
+        let cols := proj.map Prod.fst
+        if order.isEmpty then
+          let budget := lim.map (fun k => off.getD 0 + k)
+          let out ← scanPipe distinct proj w budget
+          return ⟨cols, applyOffsetLimit off lim out⟩
+        else if distinct then
+          let out ← scanPipe true proj w none
+          return ⟨cols, applyOffsetLimit off lim (orderDistinct proj order out)⟩
+        else
+          let out ← scanPipe false (proj ++ orderHidden order) w none
+          return ⟨cols, applyOffsetLimit off lim (orderScan proj order out)⟩
+      | .star cols w order lim off => do
+        let proj := cols.map fun c => (c, Expr.col c)
+        if order.isEmpty then
+          let budget := lim.map (fun k => off.getD 0 + k)
+          let out ← scanPipe false proj w budget
+          return ⟨cols, applyOffsetLimit off lim out⟩
+        else
+          let out ← scanPipe false proj w none
+          let out := orderRows cols order out
+          return ⟨cols, applyOffsetLimit off lim out⟩
+      | .agg keys aggs w order lim off hav hid postProj => do
+        let visibleCols := keys.map lastSegment ++ aggs.map Prod.fst
+        let allAggs := aggs ++ hid
+        let allCols := keys.map lastSegment ++ allAggs.map Prod.fst
+        let kinds := allAggs.map (·.2.kind)
+        let init : List (Group ExactSum) :=
+          if keys.isEmpty then [⟨[], [], kinds.map (Acc.init exactSumOps)⟩] else []
+        let step (gs : List (Group ExactSum)) (r : Row) : Except EvalError (List (Group ExactSum) × Bool) := do
+          if !(← passesWhere r w) then return (gs, false)
+          let kvals := keys.map fun k => coerceMissingToNull (r.get k)
+          let args ← allAggs.mapM fun (_, a) => evalExpr r a.arg
+          let gs' ← Group.insertRow exactSumOps kinds gs (kvals, args)
+          return (gs', false)
+        let groups ← runWith step init
+        let out ← groups.mapM fun g => do
+          let vals ← g.accs.mapM finalize
+          return g.rep ++ vals
+        finishAggRows allCols visibleCols postProj hav hid.isEmpty order lim off out
+    match kind1, kind2 with
+    | _, .right => do
       -- `((t1 <kind1> t2) RIGHT JOIN t3)` lowers to `t3 LEFT JOIN (t1 <kind1> t2)`:
       -- stage 1 is materialized as the build table for stage 2, then `t3` probes it.
-      let abRows ← Join.hashJoin probeKey1 buildKey1 merge1 nullPad1 resFn1 jt1 probe1 build1
+      let abRows ←
+        if kind1 == .full then
+          Join.fullHashJoin probeKey1 buildKey1 merge1 nullPad1 (fun r => prefixRow t2 r) resFn1 probe1 build1
+        else
+          Join.hashJoin probeKey1 buildKey1 merge1 nullPad1 resFn1 jt1 probe1 build1
       let probeKey2 : Row → List Value := fun c => keys2.map fun (_, rk) => c.get rk
       let buildKey2 : Row → List Value := fun ab => keys2.map fun (lk, _) => ab.get lk
       let merge2 : Row → Row → Row := fun c ab => prefixRow t3 c ++ ab
@@ -401,7 +717,24 @@ def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
       let probe3Chunks := match chunksOpt with | some ce => ce.get t3 | none => [rows3]
       finish rows3 probe3Chunks fun step st c =>
         foldJoinRow probeKey2 merge2 nullPad2 resFn2 .left table2 step st c
-    | .inner | .left =>
+    | .full, .full =>
+      runStage2Full fun step init =>
+        foldFullJoin probeKey1 buildKey1 merge1 nullPad1 (fun r => prefixRow t2 r) resFn1 step init probe1 build1
+    | _, .full =>
+      let table1 := Join.buildTable buildKey1 build1
+      runStage2Full fun step init =>
+        let rec go {σ : Type} (step : σ → Row → Except EvalError (σ × Bool)) (st : σ) :
+            List Row → Except EvalError σ
+          | [] => .ok st
+          | p1 :: ps => do
+            let (st', stop) ← foldJoinRow probeKey1 merge1 nullPad1 resFn1 jt1 table1 step st p1
+            if stop then .ok st' else go step st' ps
+        go step init probe1
+    | .full, .inner =>
+      runStage1FullStage2InnerLeft .inner
+    | .full, .left =>
+      runStage1FullStage2InnerLeft .left
+    | _, .inner | _, .left =>
       let jt2 := if kind2 == .left then Join.JoinType.left else Join.JoinType.inner
       let table1 := Join.buildTable buildKey1 build1
       let probeKey2 : Row → List Value := fun ab => keys2.map fun (lk, _) => ab.get lk
@@ -598,6 +931,8 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
   | .join kind leftTbl rightTbl equiKeys residual body =>
     if body.limit == some 0 then
       .ok ⟨joinBodyColumns body, []⟩
+    else if kind == .full then
+      runJoin env kind leftTbl rightTbl equiKeys residual body
     else match body with
     | .scan .. | .star .. => runJoin env kind leftTbl rightTbl equiKeys residual body
     | .agg keys aggs w order lim off hav hid postProj =>
@@ -621,7 +956,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
             fun r => equiKeys.map fun (_, rk) => r.get rk,
             fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
             fun l => prefixRow leftTbl l ++ bareEntries l )
-        | .left =>
+        | .left | .full =>
           ( Join.JoinType.left,
             chunks.get leftTbl,
             env.get rightTbl,

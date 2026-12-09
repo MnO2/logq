@@ -462,9 +462,9 @@ def gen_groupby(idx: int, rng: random.Random) -> FuzzCase:
 def gen_join(idx: int, rng: random.Random) -> FuzzCase:
     roll = rng.random()
     if roll < 0.25:
-        # 3-table chained join (including RIGHT JOIN in stage 1 or stage 2!)
-        jt1 = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
-        jt2 = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+        # 3-table chained join (including RIGHT JOIN and FULL OUTER JOIN in stage 1 or stage 2!)
+        jt1 = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"])
+        jt2 = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"])
         on1 = rng.choice(["t.id = u.id", "t.k = u.k"])
         on2 = rng.choice(["t.id = w.id", "u.k = w.k"])
         sel = "t.id AS tid, u.uid AS uid, w.wid AS wid, t.k AS tk, u.v AS uv, w.score AS ws"
@@ -475,7 +475,7 @@ def gen_join(idx: int, rng: random.Random) -> FuzzCase:
         return FuzzCase(idx, "join_3table", lq, dk, ("t", "u", "w"), True)
     if roll < 0.40:
         # Self-join with explicit aliases
-        jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+        jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"])
         on_sql = rng.choice(["a.id = b.id", "a.g = b.g AND a.id < b.id"])
         sel = "a.id AS aid, b.id AS bid, a.k AS ak, b.x AS bx"
         lq_ord, dk_ord = duck_order([("aid", "ASC"), ("bid", "ASC")])
@@ -484,7 +484,7 @@ def gen_join(idx: int, rng: random.Random) -> FuzzCase:
         dk = f"SELECT {sel} FROM t AS a {jt} t AS b ON {on_sql} {dk_ord} {lim}".strip()
         return FuzzCase(idx, "join_self", lq, dk, ("t",), True)
 
-    jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"])
+    jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN", "FULL JOIN"])
     equi = rng.choice(["t.id = u.id", "t.k = u.k", "t.id = u.id AND t.k = u.k"])
     residual = ""
     if rng.random() < 0.35:
@@ -494,6 +494,7 @@ def gen_join(idx: int, rng: random.Random) -> FuzzCase:
     if rng.random() < 0.35:
         where_sql = rng.choice([
             "WHERE t.id <= 25",
+            "WHERE t.id IS NULL",
             "WHERE u.v IS NULL",
             "WHERE t.k IS NOT NULL",
             "WHERE COALESCE(t.x, 0) + COALESCE(u.v, 0) > 5",
@@ -501,10 +502,10 @@ def gen_join(idx: int, rng: random.Random) -> FuzzCase:
 
     if rng.random() < 0.35:
         # Join + GROUP BY
-        sel = "t.k AS tk, COUNT(*) AS c, SUM(u.v) AS sv, COUNT(u.uid) AS cu"
-        lq_ord, dk_ord = duck_order([("tk", "ASC")])
-        lq = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} GROUP BY t.k {lq_ord}".strip()
-        dk = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} GROUP BY t.k {dk_ord}".strip()
+        sel = "COALESCE(t.k, u.k) AS gk, COUNT(*) AS c, SUM(u.v) AS sv, COUNT(u.uid) AS cu"
+        lq_ord, dk_ord = duck_order([("gk", "ASC")])
+        lq = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} GROUP BY COALESCE(t.k, u.k) {lq_ord}".strip()
+        dk = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} GROUP BY COALESCE(t.k, u.k) {dk_ord}".strip()
         return FuzzCase(idx, "join_groupby", lq, dk, ("t", "u"), True)
 
     sel = "t.id AS tid, u.uid AS uid, t.k AS tk, u.k AS uk, t.x AS tx, u.v AS uv"
@@ -665,6 +666,7 @@ def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
         "qstar_collision",
         "distinct_star",
         "left_join_star",
+        "full_join_star",
         "missing_check",
         "approx_aggs",
         "millisecond_part",
@@ -683,6 +685,9 @@ def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
     if kind == "left_join_star":
         sql = "SELECT * FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id ASC, u.uid ASC LIMIT 30"
         return FuzzCase(idx, "partiql_left_join_star", sql, None, ("t", "u"), True)
+    if kind == "full_join_star":
+        sql = "SELECT * FROM t FULL OUTER JOIN u ON t.id = u.id ORDER BY t.id ASC, u.uid ASC LIMIT 30"
+        return FuzzCase(idx, "partiql_full_join_star", sql, None, ("t", "u"), True)
     if kind == "missing_check":
         sql = "SELECT id, nested IS MISSING AS m, nested IS NULL AS nu FROM n ORDER BY id ASC"
         return FuzzCase(idx, "partiql_missing", sql, None, ("n",), True)

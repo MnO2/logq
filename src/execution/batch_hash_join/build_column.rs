@@ -1025,4 +1025,33 @@ impl BuildColumn {
             missing: out_missing,
         }
     }
+
+    /// Bare right-column gather for unmatched right rows of a `FULL OUTER JOIN`:
+    /// right's non-`MISSING` value wins, falling back to `NULL` when right is `MISSING`
+    /// and left's row 0 had the column (`null_left.merge(right_rec)`).
+    pub(super) fn gather_bare_unmatched_left(&self, right_indices: &[u32], left_unmatched_null: bool) -> TypedColumn {
+        let n = right_indices.len();
+        let mut out = Vec::with_capacity(n);
+        let mut out_null = Bitmap::all_set(n);
+        let mut out_missing = Bitmap::all_set(n);
+        for (dst, &r) in right_indices.iter().enumerate() {
+            let rv = self.extract_value(r as usize);
+            let val = if matches!(rv, Value::Missing) && left_unmatched_null {
+                Value::Null
+            } else {
+                rv
+            };
+            match &val {
+                Value::Null => out_null.unset(dst),
+                Value::Missing => out_missing.unset(dst),
+                _ => {}
+            }
+            out.push(val);
+        }
+        TypedColumn::Mixed {
+            data: out,
+            null: out_null,
+            missing: out_missing,
+        }
+    }
 }

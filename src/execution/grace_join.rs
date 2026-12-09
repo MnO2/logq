@@ -73,6 +73,11 @@ pub(crate) trait GraceBackend {
     fn tracker(&self) -> &MemoryTracker;
     fn is_outer(&self) -> bool;
 
+    /// Whether unmatched right-side rows must also be emitted (`FULL OUTER JOIN`).
+    fn is_right_outer(&self) -> bool {
+        false
+    }
+
     /// Attempt to load `right_seg` into memory under `self.tracker()`.
     /// Returns `Ok(Some(table))` if it fits, or `Ok(None)` when the partition exceeds the
     /// memory budget and must be recursively repartitioned.
@@ -106,6 +111,17 @@ pub(crate) trait GraceBackend {
         runs: &mut SpilledRuns,
         error_state: &mut GraceErrorState,
     ) -> StreamResult<()>;
+
+    /// Stream every row in an unmatched right partition (or absent-key right lane) directly into
+    /// `runs` with key `(u64::MAX, right_seq)` for `FULL OUTER JOIN` in O(1) memory.
+    fn emit_unmatched_right_segment(
+        &self,
+        _right_seg: SpillSegment,
+        _runs: &mut SpilledRuns,
+        _error_state: &mut GraceErrorState,
+    ) -> StreamResult<()> {
+        Ok(())
+    }
 }
 
 /// Ordered `(left_seq, match_idx)` drain over merged Grace partition output runs, applying
@@ -198,7 +214,7 @@ where
     }
 }
 
-/// Probe all Grace hash partitions (plus optional outer-join absent-key lane), recursively
+/// Probe all Grace hash partitions (plus optional outer-join absent-key lanes), recursively
 /// repartitioning any build partition that exceeds the memory budget, and return a unified
 /// [`GraceDrain`] over the resulting sorted runs.
 pub(crate) fn execute_grace_partitions<B: GraceBackend>(
@@ -206,6 +222,7 @@ pub(crate) fn execute_grace_partitions<B: GraceBackend>(
     right_segs: Vec<Option<SpillSegment>>,
     left_segs: Vec<Option<SpillSegment>>,
     absent_left_seg: Option<SpillSegment>,
+    absent_right_seg: Option<SpillSegment>,
     mut error_state: GraceErrorState,
 ) -> StreamResult<GraceDrain<B::OutputItem>>
 where
@@ -213,17 +230,29 @@ where
 {
     let mut runs = SpilledRuns::create(SpillHook::from_env())?;
 
-    // 1. Emit absent-key unmatched outer-join lane (cannot match or fail residual).
+    // 1. Emit absent-key unmatched outer-join left lane (cannot match or fail residual).
     if let Some(aseg) = absent_left_seg {
         backend.probe_partition(None, aseg, &mut runs, &mut error_state)?;
     }
 
     // 2. Process each hash partition pair independently; drop unused segments immediately.
     for (right_seg, left_seg) in right_segs.into_iter().zip(left_segs) {
-        let Some(left_seg) = left_seg else {
-            continue;
-        };
-        process_grace_partition(backend, right_seg, left_seg, 0, 0, &mut runs, &mut error_state)?;
+        match (right_seg, left_seg) {
+            (rseg, Some(lseg)) => {
+                process_grace_partition(backend, rseg, lseg, 0, 0, &mut runs, &mut error_state)?;
+            }
+            (Some(rseg), None) if backend.is_right_outer() => {
+                backend.emit_unmatched_right_segment(rseg, &mut runs, &mut error_state)?;
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Emit absent-key unmatched right lane for FULL OUTER JOIN (cannot match any left row).
+    if let Some(r_absent) = absent_right_seg {
+        if backend.is_right_outer() {
+            backend.emit_unmatched_right_segment(r_absent, &mut runs, &mut error_state)?;
+        }
     }
 
     GraceDrain::from_runs(runs, backend.tracker(), error_state)
@@ -279,8 +308,14 @@ fn process_grace_partition<B: GraceBackend>(
     };
     let sub_l_segs = backend.repartition_left(left_seg, sub_parts, sub_flush, split_seed)?;
     for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
-        if let Some(sl) = sl {
-            process_grace_partition(backend, sr, sl, split_seed, next_depth, runs, error_state)?;
+        match (sr, sl) {
+            (sr, Some(sl)) => {
+                process_grace_partition(backend, sr, sl, split_seed, next_depth, runs, error_state)?;
+            }
+            (Some(sr), None) if backend.is_right_outer() => {
+                backend.emit_unmatched_right_segment(sr, runs, error_state)?;
+            }
+            _ => {}
         }
     }
     Ok(())

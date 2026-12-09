@@ -311,10 +311,7 @@ pub(super) fn build_from_node(
             let right_node = build_table_ref_node(ctx, right, true)?;
             match join_type {
                 JoinType::Cross => Ok(types::Node::CrossJoin(Box::new(left_node), Box::new(right_node))),
-                JoinType::Full => Err(ParseError::UnsupportedJoinType(
-                    "FULL OUTER JOIN is not supported".to_string(),
-                )),
-                JoinType::Left | JoinType::Inner | JoinType::Right => {
+                JoinType::Left | JoinType::Inner | JoinType::Right | JoinType::Full => {
                     let on_expr = condition.as_ref().expect("JOIN requires ON condition");
                     let (equi_keys, residual) = match right_alias.as_deref() {
                         Some(ra) => extract_equi_predicates_from_ast(on_expr, &left_aliases, ra),
@@ -325,13 +322,19 @@ pub(super) fn build_from_node(
                         JoinType::Inner => types::LogicalJoinType::Inner,
                         JoinType::Left => types::LogicalJoinType::Left,
                         JoinType::Right => types::LogicalJoinType::Right,
-                        JoinType::Full | JoinType::Cross => unreachable!(),
+                        JoinType::Full => types::LogicalJoinType::Full,
+                        JoinType::Cross => unreachable!(),
                     };
 
                     if equi_keys.is_empty() {
                         let formula = parse_logic_ctx(ctx, on_expr)?;
                         match logical_join_type {
                             types::LogicalJoinType::Left => Ok(types::Node::LeftJoin(
+                                Box::new(left_node),
+                                Box::new(right_node),
+                                formula,
+                            )),
+                            types::LogicalJoinType::Full => Ok(types::Node::FullJoin(
                                 Box::new(left_node),
                                 Box::new(right_node),
                                 formula,

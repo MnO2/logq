@@ -435,7 +435,7 @@ impl Node {
                     source.get_with_context(variables, registry, threads, memory.clone(), required_roots, scoped)?;
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(record_stream, memory)))
             }
-            Node::CrossJoin(..) | Node::LeftJoin(..) | Node::HashJoin { .. } => {
+            Node::CrossJoin(..) | Node::LeftJoin(..) | Node::FullJoin(..) | Node::HashJoin { .. } => {
                 self.build_join_rows(variables, registry, threads, memory, required_roots, scoped)
             }
             Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
@@ -489,7 +489,8 @@ impl Node {
                     .with_left_aliases(left_aliases),
                 ))
             }
-            Node::LeftJoin(left, right, condition) => {
+            Node::LeftJoin(left, right, condition) | Node::FullJoin(left, right, condition) => {
+                let is_full = matches!(self, Node::FullJoin(..));
                 let mut left_aliases = Vec::new();
                 collect_table_aliases(left, &mut left_aliases);
                 let mut right_aliases = Vec::new();
@@ -502,7 +503,17 @@ impl Node {
                     required_roots,
                     scoped,
                 )?;
-                Ok(Box::new(
+                let stream = if is_full {
+                    LeftJoinStream::new_full_with_memory_tracker(
+                        left_stream,
+                        *right.clone(),
+                        variables,
+                        *condition.clone(),
+                        registry,
+                        threads,
+                        memory,
+                    )
+                } else {
                     LeftJoinStream::new_with_memory_tracker(
                         left_stream,
                         *right.clone(),
@@ -512,8 +523,9 @@ impl Node {
                         threads,
                         memory,
                     )
-                    .with_left_aliases(left_aliases)
-                    .with_right_aliases(right_aliases),
+                };
+                Ok(Box::new(
+                    stream.with_left_aliases(left_aliases).with_right_aliases(right_aliases),
                 ))
             }
             Node::HashJoin {
@@ -755,6 +767,7 @@ fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
         | Node::Distinct(child) => collect_table_aliases(child, out),
         Node::CrossJoin(left, right)
         | Node::LeftJoin(left, right, _)
+        | Node::FullJoin(left, right, _)
         | Node::HashJoin { left, right, .. }
         | Node::Union(left, right)
         | Node::Intersect(left, right, _)

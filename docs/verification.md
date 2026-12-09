@@ -98,7 +98,7 @@ correctly rounded operations Rust uses; the theorems never depend on the values 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 355 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 359 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -457,13 +457,21 @@ found so far (the frontier).
 * `Join.scopedJoin_preserves_left_alias`, `Join.scopedJoin_bare_right_shadows`,
   `Join.scopedJoin_qualifiedOnly_never_shadows_bare`, `Join.scopedRightJoin_bare_eq`,
   `Join.scopedRightJoin_qualified_eq`, `Join.gatherBarePreferLeft_eq_merge`,
-  `Join.gatherBareLeftJoin_eq_merge`: appending right-side
-  columns with distinct aliases (or `bareOnly` LEFT JOIN padding) never shadows an earlier
+  `Join.gatherBareLeftJoin_eq_merge`, `Join.gatherBareFullUnmatchedLeft_eq_merge`,
+  `Join.fullHashJoin_eq_fullJoinSpec`, `Join.join_push_left_filter_full_unsound`,
+  `Join.join_push_right_filter_full_unsound`: appending right-side
+  columns with distinct aliases (or `bareOnly` outer-join padding) never shadows an earlier
   table's qualified alias (`a.col`), bare right-side columns shadow earlier bare columns
   (`rposition`), and `qualifiedOnly` columns never shadow earlier bare columns (`ColumnScope` /
-  `resolve_column_path`). For unmatched `LEFT JOIN` rows, bare columns preserve non-`MISSING`
+  `resolve_column_path`). For unmatched `LEFT`/`FULL` join rows, bare columns preserve non-`MISSING`
   left values rather than letting right-side `NULL` padding overwrite them
-  (`gatherBareLeftJoin_eq_merge` / `Record::merge_unmatched` / `gather_bare_with_fallback`).
+  (`gatherBareLeftJoin_eq_merge` / `Record::merge_unmatched` / `gather_bare_with_fallback`), and
+  for unmatched `FULL OUTER JOIN` right rows, bare columns preserve non-`MISSING` right values
+  with row-0 left `NULL` fallback (`gatherBareFullUnmatchedLeft_eq_merge` / `gather_bare_unmatched_left`).
+  Hash `FULL OUTER JOIN` equals the nested-loop specification including absent keys and errors
+  (`fullHashJoin_eq_fullJoinSpec`), while counterexamples prove pushing either a left-only or
+  right-only `WHERE` filter below `FULL OUTER JOIN` is unsound (`join_push_left_filter_full_unsound`,
+  `join_push_right_filter_full_unsound`).
   For swapped `RIGHT JOIN` (`a RIGHT JOIN b` executed as `b LEFT JOIN a`),
   bare columns resolve with original-right-wins precedence (`gather_bare_prefer_left`) while
   qualified `a.*`/`b.*` keep exact matched-or-`MISSING` scope semantics.
@@ -506,7 +514,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 355 headline theorems depends on anything other than Lean's three standard
+build if any of the 359 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -519,7 +527,7 @@ info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel 
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
 info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
-info: Logq/Audit.lean: 18 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT JOIN shadowing & 3-table chained joins
+info: Logq/Audit.lean: 22 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT/FULL JOIN, FULL OUTER JOIN & 3-table chained joins
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- scalar subqueries
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- COUNT(DISTINCT) rewrite & parallel partitioned distinct merge
 info: Logq/Audit.lean:  1 theorems checked: standard axioms only    -- PERCENTILE_DISC selection rank

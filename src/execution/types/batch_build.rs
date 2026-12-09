@@ -834,11 +834,12 @@ impl Node {
         );
         let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
         let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-        let built = match crate::execution::batch_hash_join::HashJoinTable::build_or_spill_with_threads(
+        let built = match crate::execution::batch_hash_join::HashJoinTable::build_or_spill_with_options(
             right_stream,
             &right_keys,
             memory.clone(),
             join_side_options.threads,
+            join_type == LogicalJoinType::Full,
         ) {
             Ok(t) => t,
             Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),

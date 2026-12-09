@@ -367,6 +367,10 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
             format!("LeftJoin(ON {})", format_formula(cond, vars)),
             vec![l.as_ref(), r.as_ref()],
         ),
+        Node::FullJoin(l, r, cond) => (
+            format!("FullJoin(ON {})", format_formula(cond, vars)),
+            vec![l.as_ref(), r.as_ref()],
+        ),
         Node::HashJoin {
             left,
             right,
@@ -378,6 +382,7 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
                 LogicalJoinType::Inner => "INNER",
                 LogicalJoinType::Left => "LEFT",
                 LogicalJoinType::Right => "RIGHT",
+                LogicalJoinType::Full => "FULL",
             };
             let keys: Vec<String> = equi_keys
                 .iter()

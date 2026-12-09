@@ -5450,14 +5450,12 @@ fn round3_batch1_high_priority_regressions() {
         ])
     );
 
-    // --- 3. FULL JOIN and reserved SQL keywords not swallowed as implicit table aliases ---
+    // --- 3. Reserved SQL keywords not swallowed as implicit table aliases ---
     let a_path = dir.path().join("a.jsonl");
     let b_path = dir.path().join("b.jsonl");
     std::fs::write(&a_path, "{\"id\":1,\"v\":\"a1\"}\n{\"id\":2,\"v\":\"a2\"}\n").unwrap();
     std::fs::write(&b_path, "{\"id\":2,\"w\":\"b2\"}\n{\"id\":3,\"w\":\"b3\"}\n").unwrap();
     for bad_sql in [
-        "select * from a full join b on a.id = b.id",
-        "select * from a full outer join b on a.id = b.id",
         "select * from a natural join b",
         "select * from a join b using (id)",
         "select * from a window w as ()",
@@ -8043,4 +8041,390 @@ fn spill_row_distinct_single_group_unbounded_and_approx_percentile() {
         "expected approx median ~6000, got {ap50}"
     );
     assert_eq!(ap_big_json[0]["c"], serde_json::json!(12_000));
+}
+
+/// `FULL [OUTER] JOIN` (equi-join, residual `ON`, non-equi nested loop, 3-table chained joins,
+/// `NULL`/`MISSING` keys on both sides, bare/qualified colliding columns, empty inputs,
+/// `WHERE` filter non-pushdown per `join_push_left_filter_full_unsound` /
+/// `join_push_right_filter_full_unsound`, residual error cutoff, and Grace Hash Join spill on
+/// both batch and row pipelines).
+#[test]
+fn full_outer_join_semantics_spill_and_pipelines() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    let c_path = dir.path().join("c.jsonl");
+    let empty_path = dir.path().join("empty.jsonl");
+
+    // Table a: unmatched left (k=1), matched (k=2 twice), NULL key, MISSING key, sparse row.
+    std::fs::write(
+        &a_path,
+        concat!(
+            "{\"k\":1,\"x\":10,\"s\":\"a1\"}\n",
+            "{\"k\":2,\"x\":20,\"s\":\"a2a\"}\n",
+            "{\"k\":2,\"x\":25,\"s\":\"a2b\"}\n",
+            "{\"k\":null,\"x\":99,\"s\":\"anull\"}\n",
+            "{\"x\":88,\"s\":\"amiss\"}\n",
+        ),
+    )
+    .unwrap();
+    // Table b: matched (k=2), unmatched right (k=3), NULL key, MISSING key, unmatched right (k=4).
+    std::fs::write(
+        &b_path,
+        concat!(
+            "{\"k\":2,\"y\":200,\"s\":\"b2\"}\n",
+            "{\"k\":3,\"y\":300,\"s\":\"b3\"}\n",
+            "{\"k\":null,\"y\":900,\"s\":\"bnull\"}\n",
+            "{\"y\":800,\"s\":\"bmiss\"}\n",
+            "{\"k\":4,\"y\":400,\"s\":\"b4\"}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &c_path,
+        concat!(
+            "{\"k\":2,\"z\":2000}\n",
+            "{\"k\":4,\"z\":4000}\n",
+            "{\"k\":5,\"z\":5000}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(&empty_path, "").unwrap();
+
+    let run_all = |sql: &str, tables: &[(&str, &std::path::Path)]| -> serde_json::Value {
+        let mut baseline: Option<serde_json::Value> = None;
+        // 1: batch (t=1), 2: batch parallel (t=4), 3: batch Grace spill, 4: row (stdin), 5: row Grace spill
+        for mode in ["batch1", "batch4", "batch_spill", "row", "row_spill"] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args(["query", "--output", "json"]);
+            if mode == "batch4" {
+                cmd.args(["--threads", "4"]);
+            } else {
+                cmd.args(["--threads", "1"]);
+            }
+            if mode == "batch_spill" || mode == "row_spill" {
+                cmd.args(["--max-memory", "256KiB"]);
+                cmd.env("LOGQ_SPILL_JOIN_ROWS", "2");
+            }
+            for (idx, (name, path)) in tables.iter().enumerate() {
+                if (mode == "row" || mode == "row_spill") && idx == 0 {
+                    cmd.args(["--table", &format!("{name}:jsonl=stdin")]);
+                    cmd.env("LOGQ_STDIN_ROW_READER", "1");
+                    cmd.stdin(Stdio::from(std::fs::File::open(path).unwrap()));
+                } else {
+                    cmd.args(["--table", &format!("{name}:jsonl={}", path.display())]);
+                }
+            }
+            cmd.arg(sql);
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed for `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            match &baseline {
+                None => baseline = Some(val),
+                Some(exp) => assert_eq!(&val, exp, "mode={mode} diverged from batch1 for `{sql}`"),
+            }
+        }
+        baseline.unwrap()
+    };
+
+    // 1. Basic FULL OUTER JOIN & FULL JOIN (exact arrival order: left rows first, then unmatched right rows).
+    let basic = run_all(
+        "select a.k as ak, a.x as ax, b.k as bk, b.y as by_val from a full outer join b on a.k = b.k",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        basic,
+        serde_json::json!([
+            {"ak": 1, "ax": 10, "bk": null, "by_val": null},
+            {"ak": 2, "ax": 20, "bk": 2, "by_val": 200},
+            {"ak": 2, "ax": 25, "bk": 2, "by_val": 200},
+            {"ak": null, "ax": 99, "bk": null, "by_val": null},
+            {"ak": null, "ax": 88, "bk": null, "by_val": null},
+            {"ak": null, "ax": null, "bk": 3, "by_val": 300},
+            {"ak": null, "ax": null, "bk": null, "by_val": 900},
+            {"ak": null, "ax": null, "bk": null, "by_val": 800},
+            {"ak": null, "ax": null, "bk": 4, "by_val": 400},
+        ])
+    );
+    let short_syntax = run_all(
+        "select a.k as ak, a.x as ax, b.k as bk, b.y as by_val from a full join b on a.k = b.k",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(short_syntax, basic);
+
+    // 2. Residual ON predicate: if equi-key matches (k=2) but residual fails for ALL left rows,
+    //    both the left rows AND the right row (k=2) must appear unmatched!
+    let res_unmatched = run_all(
+        "select a.k as ak, a.x as ax, b.k as bk, b.y as by_val from a full outer join b on a.k = b.k and a.x > 100",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        res_unmatched,
+        serde_json::json!([
+            {"ak": 1, "ax": 10, "bk": null, "by_val": null},
+            {"ak": 2, "ax": 20, "bk": null, "by_val": null},
+            {"ak": 2, "ax": 25, "bk": null, "by_val": null},
+            {"ak": null, "ax": 99, "bk": null, "by_val": null},
+            {"ak": null, "ax": 88, "bk": null, "by_val": null},
+            {"ak": null, "ax": null, "bk": 2, "by_val": 200},
+            {"ak": null, "ax": null, "bk": 3, "by_val": 300},
+            {"ak": null, "ax": null, "bk": null, "by_val": 900},
+            {"ak": null, "ax": null, "bk": null, "by_val": 800},
+            {"ak": null, "ax": null, "bk": 4, "by_val": 400},
+        ])
+    );
+
+    // 3. Bare colliding columns & SELECT *: unmatched left preserves left's `k`/`s`; unmatched right
+    //    preserves right's `k`/`s` (`gatherBareLeftJoin_eq_merge` & `gatherBareFullUnmatchedLeft_eq_merge`).
+    let bare = run_all(
+        "select k, s, x, y from a full outer join b on a.k = b.k",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        bare,
+        serde_json::json!([
+            {"k": 1, "s": "a1", "x": 10, "y": null},
+            {"k": 2, "s": "b2", "x": 20, "y": 200},
+            {"k": 2, "s": "b2", "x": 25, "y": 200},
+            {"k": null, "s": "anull", "x": 99, "y": null},
+            {"k": null, "s": "amiss", "x": 88, "y": null},
+            {"k": 3, "s": "b3", "x": null, "y": 300},
+            {"k": null, "s": "bnull", "x": null, "y": 900},
+            {"k": null, "s": "bmiss", "x": null, "y": 800},
+            {"k": 4, "s": "b4", "x": null, "y": 400},
+        ])
+    );
+    let _star = run_all(
+        "select * from a full outer join b on a.k = b.k",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+
+    // 4. Filter pushdown soundness (`join_push_left_filter_full_unsound` & `join_push_right_filter_full_unsound`):
+    //    filtering a matched key after FULL OUTER JOIN must NOT invent an unmatched row on the other side!
+    let filter_left = run_all(
+        "select a.k as ak, b.k as bk from a full outer join b on a.k = b.k where a.x > 22",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        filter_left,
+        serde_json::json!([
+            {"ak": 2, "bk": 2},
+            {"ak": null, "bk": null},
+            {"ak": null, "bk": null},
+        ])
+    );
+    let filter_right = run_all(
+        "select a.k as ak, b.k as bk from a full outer join b on a.k = b.k where b.y > 250",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        filter_right,
+        serde_json::json!([
+            {"ak": null, "bk": 3},
+            {"ak": null, "bk": null},
+            {"ak": null, "bk": null},
+            {"ak": null, "bk": 4},
+        ])
+    );
+    // Anti-join / unmatched-only queries via IS NULL.
+    let only_right_unmatched = run_all(
+        "select b.k as bk, b.y as by_val from a full outer join b on a.k = b.k where a.x is null",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        only_right_unmatched,
+        serde_json::json!([
+            {"bk": 3, "by_val": 300},
+            {"bk": null, "by_val": 900},
+            {"bk": null, "by_val": 800},
+            {"bk": 4, "by_val": 400},
+        ])
+    );
+
+    // 5. Empty left and empty right tables (including spilled right with empty left!).
+    let empty_left = run_all(
+        "select a.k as ak, b.k as bk, b.y as by_val from a full outer join b on a.k = b.k",
+        &[("a", &empty_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        empty_left,
+        serde_json::json!([
+            {"ak": null, "bk": 2, "by_val": 200},
+            {"ak": null, "bk": 3, "by_val": 300},
+            {"ak": null, "bk": null, "by_val": 900},
+            {"ak": null, "bk": null, "by_val": 800},
+            {"ak": null, "bk": 4, "by_val": 400},
+        ])
+    );
+    let empty_right = run_all(
+        "select a.k as ak, a.x as ax, b.k as bk from a full outer join b on a.k = b.k",
+        &[("a", &a_path), ("b", &empty_path)],
+    );
+    assert_eq!(
+        empty_right,
+        serde_json::json!([
+            {"ak": 1, "ax": 10, "bk": null},
+            {"ak": 2, "ax": 20, "bk": null},
+            {"ak": 2, "ax": 25, "bk": null},
+            {"ak": null, "ax": 99, "bk": null},
+            {"ak": null, "ax": 88, "bk": null},
+        ])
+    );
+
+    // 6. 3-table chained joins combining FULL OUTER JOIN with LEFT JOIN and another FULL OUTER JOIN.
+    let chain_fl = run_all(
+        "select a.k as ak, b.k as bk, c.k as ck, c.z as cz from a full outer join b on a.k = b.k left join c on b.k = c.k order by ak asc, bk asc, ck asc",
+        &[("a", &a_path), ("b", &b_path), ("c", &c_path)],
+    );
+    assert_eq!(chain_fl.as_array().unwrap().len(), 9);
+    let chain_ff = run_all(
+        "select a.k as ak, b.k as bk, c.k as ck from a full outer join b on a.k = b.k full outer join c on b.k = c.k order by ak asc, bk asc, ck asc",
+        &[("a", &a_path), ("b", &b_path), ("c", &c_path)],
+    );
+    // 9 rows from (a full b) + 1 unmatched row from c (k=5) = 10 rows.
+    assert_eq!(chain_ff.as_array().unwrap().len(), 10);
+
+    // 7. GROUP BY + COALESCE over FULL OUTER JOIN.
+    let agg = run_all(
+        "select coalesce(a.k, b.k) as ck, count(*) as cnt, sum(a.x) as sx, sum(b.y) as sy from a full outer join b on a.k = b.k group by coalesce(a.k, b.k) order by ck asc",
+        &[("a", &a_path), ("b", &b_path)],
+    );
+    assert_eq!(
+        agg,
+        serde_json::json!([
+            {"ck": 1, "cnt": 1, "sx": 10, "sy": null},
+            {"ck": 2, "cnt": 2, "sx": 45, "sy": 400},
+            {"ck": 3, "cnt": 1, "sx": null, "sy": 300},
+            {"ck": 4, "cnt": 1, "sx": null, "sy": 400},
+            {"ck": null, "cnt": 4, "sx": 187, "sy": 1700},
+        ])
+    );
+
+    // 8. Non-equi FULL OUTER JOIN (`Node::FullJoin` -> `FullJoinStream`).
+    let ne_a = dir.path().join("ne_a.jsonl");
+    let ne_b = dir.path().join("ne_b.jsonl");
+    std::fs::write(&ne_a, "{\"k\":1,\"x\":10}\n{\"k\":2,\"x\":30}\n").unwrap();
+    std::fs::write(&ne_b, "{\"k\":10,\"y\":5}\n{\"k\":20,\"y\":20}\n").unwrap();
+    let ne_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("a:jsonl={}", ne_a.display()),
+            "--table",
+            &format!("b:jsonl={}", ne_b.display()),
+            "select a.k as ak, b.k as bk from a full outer join b on a.x < b.y",
+        ])
+        .output()
+        .unwrap();
+    assert!(ne_out.status.success(), "{}", String::from_utf8_lossy(&ne_out.stderr));
+    let ne_json: serde_json::Value = serde_json::from_slice(&ne_out.stdout).unwrap();
+    // a.x=10 matches b.y=20; a.x=30 matches nothing; b.y=5 matches nothing!
+    assert_eq!(
+        ne_json,
+        serde_json::json!([
+            {"ak": 1, "bk": 20},
+            {"ak": 2, "bk": null},
+            {"ak": null, "bk": 10},
+        ])
+    );
+
+    // 9. Residual runtime error: error must surface immediately without leaking unmatched right rows.
+    for spill in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "query",
+            "--output",
+            "ndjson",
+            "--table",
+            &format!("a:jsonl={}", a_path.display()),
+            "--table",
+            &format!("b:jsonl={}", b_path.display()),
+            "select a.k as ak, b.k as bk from a full outer join b on a.k = b.k and cast(a.s as int) > 0",
+        ]);
+        if spill {
+            cmd.args(["--max-memory", "256KiB"]);
+            cmd.env("LOGQ_SPILL_JOIN_ROWS", "2");
+        }
+        let err_out = cmd.output().unwrap();
+        assert!(!err_out.status.success(), "expected cast error (spill={spill})");
+        let stdout = String::from_utf8_lossy(&err_out.stdout);
+        assert!(
+            !stdout.contains("\"bk\":3") && !stdout.contains("\"bk\":4"),
+            "unmatched right row leaked past residual error (spill={spill}): {stdout}"
+        );
+    }
+
+    // 10. Large-scale Grace Hash Join spill (2,000 rows per side under 256KiB with unmatched left,
+    //     unmatched right, NULL keys, and empty partitions) must match in-memory output identically.
+    let big_a = dir.path().join("big_a.jsonl");
+    let big_b = dir.path().join("big_b.jsonl");
+    let mut sa = String::with_capacity(128_000);
+    let mut sb = String::with_capacity(128_000);
+    for i in 0..2_000i64 {
+        if i % 17 == 0 {
+            writeln!(sa, "{{\"k\":null,\"av\":{i}}}").unwrap();
+        } else {
+            writeln!(sa, "{{\"k\":{},\"av\":{i}}}", i * 2).unwrap();
+        }
+        if i % 19 == 0 {
+            writeln!(sb, "{{\"k\":null,\"bv\":{i}}}").unwrap();
+        } else {
+            // Overlap on multiples of 4 (even keys), disjoint odd keys on right!
+            writeln!(
+                sb,
+                "{{\"k\":{},\"bv\":{i}}}",
+                if i % 2 == 0 { i * 2 } else { i * 2 + 1 }
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(&big_a, &sa).unwrap();
+    std::fs::write(&big_b, &sb).unwrap();
+    let big_sql = "select count(*) as total, count(a.av) as ca, count(b.bv) as cb, sum(a.av) as sa, sum(b.bv) as sb from a full outer join b on a.k = b.k";
+    let mem_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("a:jsonl={}", big_a.display()),
+            "--table",
+            &format!("b:jsonl={}", big_b.display()),
+            big_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(mem_out.status.success(), "{}", String::from_utf8_lossy(&mem_out.stderr));
+    let spill_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &format!("a:jsonl={}", big_a.display()),
+            "--table",
+            &format!("b:jsonl={}", big_b.display()),
+            big_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spill_out.status.success(),
+        "big FULL OUTER JOIN under 256KiB failed: {}",
+        String::from_utf8_lossy(&spill_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&spill_out.stdout),
+        String::from_utf8_lossy(&mem_out.stdout)
+    );
 }

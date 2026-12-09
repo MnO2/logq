@@ -8,11 +8,12 @@ use crate::syntax::ast;
 use crate::syntax::ast::PathExpr;
 use ordered_float::OrderedFloat;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogicalJoinType {
     Inner,
     Left,
     Right,
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub(crate) enum Node {
     Distinct(Box<Node>),
     CrossJoin(Box<Node>, Box<Node>),
     LeftJoin(Box<Node>, Box<Node>, Box<Formula>), // left, right, ON condition
+    FullJoin(Box<Node>, Box<Node>, Box<Formula>), // left, right, ON condition (non-equi)
     HashJoin {
         left: Box<Node>,
         right: Box<Node>,
@@ -56,6 +58,7 @@ impl Node {
             Node::Distinct(source) => Node::Distinct(Box::new(f(*source))),
             Node::CrossJoin(left, right) => Node::CrossJoin(Box::new(f(*left)), Box::new(f(*right))),
             Node::LeftJoin(left, right, cond) => Node::LeftJoin(Box::new(f(*left)), Box::new(f(*right)), cond),
+            Node::FullJoin(left, right, cond) => Node::FullJoin(Box::new(f(*left)), Box::new(f(*right)), cond),
             Node::HashJoin {
                 left,
                 right,
@@ -162,6 +165,15 @@ impl Node {
                 let node = execution::Node::LeftJoin(left_child, right_child, physical_condition);
                 (Box::new(node), return_variables)
             }
+            Node::FullJoin(left, right, condition) => {
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
+                let (physical_condition, condition_variables) = condition.physical();
+                let return_variables =
+                    common::merge(&left_variables, &common::merge(&right_variables, &condition_variables));
+                let node = execution::Node::FullJoin(left_child, right_child, physical_condition);
+                (Box::new(node), return_variables)
+            }
             Node::HashJoin {
                 left,
                 right,
@@ -184,6 +196,7 @@ impl Node {
                     LogicalJoinType::Inner => execution::LogicalJoinType::Inner,
                     LogicalJoinType::Left => execution::LogicalJoinType::Left,
                     LogicalJoinType::Right => execution::LogicalJoinType::Right,
+                    LogicalJoinType::Full => execution::LogicalJoinType::Full,
                 };
                 let node = execution::Node::HashJoin {
                     left: left_child,

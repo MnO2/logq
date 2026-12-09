@@ -4,14 +4,14 @@
 logq is a Rust CLI tool implementing a PartiQL subset for JSONL, CSV, TSV, ELB, ALB, S3, Squid, CLF, combined, and custom regex logs. It supports gzip and zstd compression, sharded tables, morsel-driven multi-core batch execution, and universal LZ4-compressed external spilling under `--max-memory`. Rust 1.85 is the MSRV.
 
 ## Architecture
-- **App / CLI** (`src/main.rs`, `src/app/`): CLI commands (`query`, `explain`, `schema`), parse → plan → execute orchestration, batch-native NDJSON/JSON/CSV output
+- **App / CLI** (`src/main.rs`, `src/app/`): CLI commands (`query`, `explain`, `schema`), parse → plan → execute orchestration (`mod.rs`), diagnostics (`diagnostics.rs`), JSON/CSV writers (`output.rs`), batch-native parallel output (`batch_output.rs`)
 - **Parser** (`src/syntax/`): nom-based parser producing AST nodes and desugaring (`BETWEEN`, `COALESCE`, `NULLIF`)
 - **Logical Planner & Optimizer** (`src/logical/`): AST → logical plan tree, `HAVING` binding, verified optimizer passes (`optimizer.rs`), physical plan conversion
 - **Physical Executor** (`src/execution/`): Pull execution through `RecordStream` and typed `BatchStream` operators, unified morsel-parallel pipeline (`pipeline/`), columnar formats (`json_batch_scan.rs`, `csv_batch_scan.rs`, `regex_batch_scan.rs`, `batch_scan.rs`), modular `batch_groupby/` & `batch_hash_join/`, and LZ4 external spill (`spill.rs`, `sort_spill.rs`)
 - **Common Types** (`src/common/`): `Value` enum, path evaluation, data sources
 - **Functions** (`src/functions/`): Scalar registry and bound function handles
 - **Typed Kernels** (`src/simd/`): Bitmaps, selection vectors, padded columns, numeric kernels
-- **Lean Model** (`lean/`): 355 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
+- **Lean Model** (`lean/`): 359 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
 
 See `docs/architecture.md` for pipeline selection, source ownership, numeric representation, and memory/spill behavior.
 

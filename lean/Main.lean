@@ -298,6 +298,7 @@ def parseJoinKind : String → Except String JoinKind
   | "inner" => .ok .inner
   | "left" => .ok .left
   | "right" => .ok .right
+  | "full" => .ok .full
   | s => .error s!"unknown join kind '{s}'"
 
 def parseSetOpKind : String → Except String SetOpKind

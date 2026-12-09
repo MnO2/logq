@@ -343,6 +343,54 @@ impl TypedColumn {
             }
         }
     }
+
+    /// Build a typed column of `len` absent entries: `NULL` when `is_null` is true, or `MISSING`
+    /// when `is_null` is false.
+    pub(crate) fn all_absent(col_type: &ColumnType, len: usize, is_null: bool) -> TypedColumn {
+        let null = if is_null {
+            Bitmap::all_unset(len)
+        } else {
+            Bitmap::all_set(len)
+        };
+        let missing = if is_null {
+            Bitmap::all_set(len)
+        } else {
+            Bitmap::all_unset(len)
+        };
+        match col_type {
+            ColumnType::Int64 => TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![0; len]),
+                null,
+                missing,
+            },
+            ColumnType::Float64 => TypedColumn::Float64 {
+                data: PaddedVec::from_vec(vec![0.0; len]),
+                null,
+                missing,
+            },
+            ColumnType::Boolean => TypedColumn::Boolean {
+                data: Bitmap::all_unset(len),
+                null,
+                missing,
+            },
+            ColumnType::Utf8 => TypedColumn::Utf8 {
+                data: PaddedVec::from_vec(Vec::new()),
+                offsets: PaddedVec::from_vec(vec![0; len + 1]),
+                null,
+                missing,
+            },
+            ColumnType::DateTime => TypedColumn::DateTime {
+                data: PaddedVec::from_vec(vec![0; len]),
+                null,
+                missing,
+            },
+            ColumnType::Mixed => TypedColumn::Mixed {
+                data: vec![if is_null { Value::Null } else { Value::Missing }; len],
+                null,
+                missing,
+            },
+        }
+    }
 }
 
 /// A batch of up to BATCH_SIZE rows in columnar layout.

@@ -94,7 +94,7 @@ impl Node {
             Node::CrossJoin(l, r) | Node::Union(l, r) | Node::Intersect(l, r, _) | Node::Except(l, r, _) => {
                 l.stdin_reads() + r.stdin_reads()
             }
-            Node::LeftJoin(l, r, on) => l.stdin_reads() + r.stdin_reads() + formula(on),
+            Node::LeftJoin(l, r, on) | Node::FullJoin(l, r, on) => l.stdin_reads() + r.stdin_reads() + formula(on),
             Node::HashJoin {
                 left, right, residual, ..
             } => left.stdin_reads() + right.stdin_reads() + residual.as_deref().map_or(0, formula),
@@ -261,6 +261,11 @@ impl Node {
                 Box::new(r.with_stdin_rewritten_to_file(path)),
             ),
             Node::LeftJoin(l, r, on) => Node::LeftJoin(
+                Box::new(l.with_stdin_rewritten_to_file(path)),
+                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(rewrite_formula(on, path)),
+            ),
+            Node::FullJoin(l, r, on) => Node::FullJoin(
                 Box::new(l.with_stdin_rewritten_to_file(path)),
                 Box::new(r.with_stdin_rewritten_to_file(path)),
                 Box::new(rewrite_formula(on, path)),

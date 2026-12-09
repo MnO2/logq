@@ -21,11 +21,11 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | Location | Responsibility |
 | --- | --- |
 | `src/main.rs` | clap commands, table specifications, thread and memory options |
-| `src/app/` | Parse/plan orchestration (`mod.rs`), diagnostics, library entry points, batch-native output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
+| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
 | `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
-| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), the batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum}.rs`) |
+| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
@@ -215,8 +215,8 @@ pipeline via `BatchHashJoinOperator` (`src/execution/batch_hash_join/probe.rs`) 
 the join has at least one equality key, a batch-supported residual predicate, and
 per-alias scoped projections on its inputs. `BatchStream::scopes()` carries table-alias
 visibility (`ColumnScope::Both`, `QualifiedOnly`, `BareOnly`) without altering
-`ColumnBatch` or `BatchSchema` for single-table queries, preserving exact `LEFT JOIN`
-qualified (`MISSING`) versus bare (`NULL`/left-fallback) semantics. Set operations
+`ColumnBatch` or `BatchSchema` for single-table queries, preserving exact `LEFT`, `RIGHT`,
+and `FULL OUTER` join qualified (`MISSING`) versus bare (`NULL`/fallback) semantics. Set operations
 (`UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`) also execute in the batch pipeline
 via `BatchUnionOperator`, `BatchSetFilterOperator`, and multi-schema `BatchDistinctOperator`,
 opening right-hand inputs lazily on `UNION ALL` and computing independent per-branch
@@ -556,11 +556,13 @@ per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
   `GraceErrorState` driver in `grace_join.rs`: both build and probe inputs are hash-partitioned
   into `P` LZ4-compressed segments multiplexed onto shared `SpillFile`s (bounding file descriptors
   well under macOS's default `ulimit -n 256`, preserving exact `TypedColumn` layout or `Record`
-  scopes, with a dedicated absent-key lane for `NULL`/`MISSING` left keys on outer joins), probed
-  per partition (recursively repartitioning buckets skewed across distinct keys and failing fast
-  only when all right rows share one identical join key), and k-way merged by `(left_seq, match_idx)`
-  using one shared `seq > err_seq` cutoff rule so output order and globally earliest residual error
-  match in-memory execution (`graceHashJoin_eq_joinSpec`).
+  scopes, with dedicated absent-key lanes for `NULL`/`MISSING` keys on outer joins and global
+  `right_seq` tracking for `FULL OUTER JOIN`), probed per partition (recursively repartitioning
+  buckets skewed across distinct keys and failing fast only when all right rows share one
+  identical join key), and k-way merged by `(left_seq, match_idx)` (with unmatched `FULL OUTER`
+  right rows ordered after all left rows by `(u64::MAX, right_seq)`) using one shared
+  `seq > err_seq` cutoff rule so output order and globally earliest residual error match
+  in-memory execution (`graceHashJoin_eq_joinSpec`, `fullHashJoin_eq_fullJoinSpec`).
 - **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
   `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
   per partition with exact multiset/distinct semantics (`EXCEPT` without `ALL` deduplicates

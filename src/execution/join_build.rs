@@ -102,7 +102,11 @@ pub(crate) fn planned_build(left: &Node, right: &Node, join_type: LogicalJoinTyp
 }
 
 /// The build side for a join of `join_type` over inputs of `sizes` bytes (left, right).
-fn choose(hook: Option<Hook>, _join_type: LogicalJoinType, sizes: Option<(u64, u64)>) -> BuildSide {
+fn choose(hook: Option<Hook>, join_type: LogicalJoinType, sizes: Option<(u64, u64)>) -> BuildSide {
+    // FULL OUTER JOIN must retain unmatched right rows, so it always builds on the right input.
+    if join_type == LogicalJoinType::Full {
+        return BuildSide::Right;
+    }
     // INNER, LEFT, and swapped RIGHT equi-joins all keep the probe side in `left` and the
     // build side in `right`, so all three support left-side bucketed build
     // (`bucketJoin_eq_joinSpec` in `lean/Logq/Join.lean`).
@@ -160,6 +164,7 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
             | Node::Alias(_, _, source) => walk(source, batch, lines),
             Node::CrossJoin(left, right)
             | Node::LeftJoin(left, right, _)
+            | Node::FullJoin(left, right, _)
             | Node::Union(left, right)
             | Node::Intersect(left, right, _)
             | Node::Except(left, right, _) => {

@@ -4,8 +4,8 @@
 use super::*;
 use crate::common::types::Variables;
 use crate::execution::batch::{
-    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, DeferredError, ResolvedColumn, TypedColumn,
-    resolve_column_path_detail,
+    BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnScope, ColumnType, DeferredError, ResolvedColumn,
+    TypedColumn, resolve_column_path_detail,
 };
 use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order_scoped;
 use crate::execution::field_analysis::ScopedProjections;
@@ -15,6 +15,16 @@ use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::PathExpr;
 use std::collections::VecDeque;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) struct LeftOutputCol {
+    pub(super) left_col: usize,
+    pub(super) col_type: ColumnType,
+    /// If true (`BareOnly` slot), unmatched right rows fill with `NULL` when
+    /// `left_first_row_present[left_col]` is true (else `MISSING`).
+    /// If false (`QualifiedOnly` slot), unmatched right rows always fill with `MISSING`.
+    pub(super) null_when_unmatched: bool,
+}
 
 #[derive(Clone)]
 pub(super) struct RightOutputCol {
@@ -32,14 +42,16 @@ pub(super) struct RightOutputCol {
 pub(crate) struct JoinOutputPlan {
     pub(crate) schema: BatchSchema,
     pub(crate) scopes: Vec<ColumnScope>,
+    pub(super) left_specs: Vec<LeftOutputCol>,
     pub(super) right_specs: Vec<RightOutputCol>,
     pub(super) residual_names: Vec<String>,
     pub(super) residual_scopes: Vec<ColumnScope>,
     pub(super) residual_right_specs: Vec<RightOutputCol>,
 }
 
-/// Vectorized probe operator for `INNER` and `LEFT` hash joins over an immutable
-/// `Arc<HashJoinTable>`. Safe to instantiate independently in every morsel worker thread.
+/// Vectorized probe operator for `INNER`, `LEFT`, `RIGHT`, and `FULL OUTER` hash joins over an
+/// immutable `Arc<HashJoinTable>`. Safe to instantiate independently in every morsel worker thread
+/// for `INNER`, `LEFT`, and `RIGHT`.
 pub(crate) struct BatchHashJoinOperator {
     left: Box<dyn BatchStream>,
     table: Arc<HashJoinTable>,
@@ -59,6 +71,15 @@ pub(crate) struct BatchHashJoinOperator {
     /// Rows of `left` read before the batch being probed ([`JoinHashIndex::ByProbeRow`]).
     probe_base: usize,
     failed: DeferredError,
+    /// Per-right-row matched flags for `FULL OUTER JOIN` (`table.rows` long when `Full`).
+    right_matched: Vec<bool>,
+    right_unmatched_cursor: usize,
+    left_exhausted: bool,
+    left_saw_any_row: bool,
+    left_first_row_present: Vec<bool>,
+    /// When true (Grace Hash Join partition probe), `left_saw_any_row` and
+    /// `left_first_row_present` reflect the global left input rather than the local partition.
+    left_meta_fixed: bool,
     /// Optional hidden column index carrying global `left_seq` during Grace Hash Join probing.
     grace_seq_col: Option<usize>,
     /// Global `left_seq` of the probe row whose residual predicate failed (Grace Hash Join).
@@ -94,6 +115,16 @@ impl BatchHashJoinOperator {
             .collect();
         let plan = table.output_plan(&left_schema, &left_scopes, join_type, projections);
         let residual = residual.map(|f| f.fold_constants());
+        let right_matched = if join_type == LogicalJoinType::Full {
+            vec![false; table.rows]
+        } else {
+            Vec::new()
+        };
+        let left_first_row_present = if join_type == LogicalJoinType::Full {
+            vec![false; left_schema.names.len()]
+        } else {
+            Vec::new()
+        };
         Self {
             left,
             table,
@@ -110,6 +141,12 @@ impl BatchHashJoinOperator {
             key_buf: Vec::new(),
             probe_base: 0,
             failed: DeferredError::default(),
+            right_matched,
+            right_unmatched_cursor: 0,
+            left_exhausted: false,
+            left_saw_any_row: false,
+            left_first_row_present,
+            left_meta_fixed: false,
             grace_seq_col: None,
             last_failed_left_seq: None,
         }
@@ -119,6 +156,49 @@ impl BatchHashJoinOperator {
     pub(super) fn with_grace_seq_col(mut self, col_idx: usize) -> Self {
         self.grace_seq_col = Some(col_idx);
         self
+    }
+
+    /// Supply global left-side row-0 metadata for Grace Hash Join `FULL OUTER JOIN` partitions.
+    pub(super) fn with_global_left_metadata(mut self, saw_any_row: bool, first_row_present: Vec<bool>) -> Self {
+        self.left_saw_any_row = saw_any_row;
+        self.left_first_row_present = first_row_present;
+        self.left_meta_fixed = true;
+        self
+    }
+
+    /// Output column index holding `GRACE_SEQ_COLUMN` in batches yielded by this operator.
+    pub(super) fn grace_left_seq_out_col(&self) -> usize {
+        let raw_idx = self.grace_seq_col.expect("grace_seq_col configured");
+        if self.plan.left_specs.is_empty() {
+            raw_idx
+        } else {
+            self.plan
+                .left_specs
+                .iter()
+                .rposition(|s| s.left_col == raw_idx)
+                .expect("GRACE_SEQ_COLUMN present in left_specs")
+        }
+    }
+
+    /// Output column index holding `GRACE_RIGHT_SEQ_COLUMN` when present (`FULL OUTER JOIN` spill).
+    pub(super) fn grace_right_seq_out_col(&self) -> Option<usize> {
+        self.plan
+            .schema
+            .names
+            .iter()
+            .rposition(|n| n == super::grace_spill::GRACE_RIGHT_SEQ_COLUMN)
+    }
+
+    #[inline]
+    fn record_first_left_row(&mut self, batch: &ColumnBatch, row: usize) {
+        if !self.left_meta_fixed && !self.left_saw_any_row && self.join_type == LogicalJoinType::Full {
+            self.left_saw_any_row = true;
+            for (c, col) in batch.columns.iter().enumerate() {
+                if c < self.left_first_row_present.len() {
+                    self.left_first_row_present[c] = !is_column_missing(col, row);
+                }
+            }
+        }
     }
 
     /// Global `left_seq` of the probe row that triggered a residual error, if recorded.
@@ -186,7 +266,11 @@ impl BatchHashJoinOperator {
             .iter()
             .any(|spec| spec.left_bare_fallback.is_some());
 
-        if is_identity_left && can_move_left && !needs_left_after {
+        if !self.plan.left_specs.is_empty() {
+            for lspec in &self.plan.left_specs {
+                out_cols.push(left_batch.columns[lspec.left_col].gather(left_slice));
+            }
+        } else if is_identity_left && can_move_left && !needs_left_after {
             out_cols.extend(std::mem::take(&mut left_batch.columns));
         } else if is_identity_left && !needs_left_after {
             out_cols.extend(left_batch.columns.iter().cloned());
@@ -225,6 +309,59 @@ impl BatchHashJoinOperator {
             names: self.plan.schema.names.clone(),
             selection: SelectionVector::All,
             len: left_slice.len(),
+        }
+    }
+
+    /// Materialize one batch of unmatched right rows for `FULL OUTER JOIN`:
+    /// left columns are filled with `MISSING` (qualified) or `NULL` (bare present in left row 0),
+    /// and right columns are gathered from `self.table` with left row-0 `NULL` fallback on bare
+    /// colliding columns.
+    fn materialize_unmatched_right(&self, right_slice: &[u32]) -> ColumnBatch {
+        let n = right_slice.len();
+        let mut out_cols = Vec::with_capacity(self.plan.schema.names.len());
+        for lspec in &self.plan.left_specs {
+            let is_null = lspec.null_when_unmatched
+                && self.left_saw_any_row
+                && self
+                    .left_first_row_present
+                    .get(lspec.left_col)
+                    .copied()
+                    .unwrap_or(false);
+            out_cols.push(TypedColumn::all_absent(&lspec.col_type, n, is_null));
+        }
+        for rspec in &self.plan.right_specs {
+            let build_col = &self.table.columns[rspec.right_col];
+            let col = if let Some(left_fb_idx) = rspec.left_bare_fallback {
+                let left_unmatched_null =
+                    self.left_saw_any_row && self.left_first_row_present.get(left_fb_idx).copied().unwrap_or(false);
+                build_col.gather_bare_unmatched_left(right_slice, left_unmatched_null)
+            } else {
+                build_col.gather(right_slice, UnmatchedFill::Missing)
+            };
+            out_cols.push(col);
+        }
+        ColumnBatch {
+            columns: out_cols,
+            names: self.plan.schema.names.clone(),
+            selection: SelectionVector::All,
+            len: n,
+        }
+    }
+
+    /// Drain the next chunk of unmatched right rows for `FULL OUTER JOIN` after `left` reaches EOF.
+    fn next_unmatched_right_batch(&mut self) -> Option<ColumnBatch> {
+        let mut unmatched = Vec::new();
+        while self.right_unmatched_cursor < self.table.rows && unmatched.len() < BATCH_SIZE {
+            let idx = self.right_unmatched_cursor;
+            self.right_unmatched_cursor += 1;
+            if !self.right_matched[idx] {
+                unmatched.push(idx as u32);
+            }
+        }
+        if unmatched.is_empty() {
+            None
+        } else {
+            Some(self.materialize_unmatched_right(&unmatched))
         }
     }
 
@@ -267,8 +404,12 @@ impl BatchHashJoinOperator {
         left_indices.clear();
         right_indices.clear();
 
-        let is_left_join = matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right);
-        let mut is_identity = matches!(left_batch.selection, SelectionVector::All);
+        let is_left_join = matches!(
+            self.join_type,
+            LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+        );
+        let is_full = self.join_type == LogicalJoinType::Full;
+        let mut is_identity = matches!(left_batch.selection, SelectionVector::All) && !is_full;
 
         // Tight specialized loop for DenseInt64 + All-selected Int64 probe column (e.g. s_join_100mb).
         let fast_dense_int64 =
@@ -281,6 +422,14 @@ impl BatchHashJoinOperator {
                         let min_k = *min_key;
                         let heads_len = heads.len() as u64;
                         let all_present = left_batch.columns[col_idx].all_present(left_batch.len);
+                        if left_batch.len > 0 && !self.left_meta_fixed && !self.left_saw_any_row && is_full {
+                            self.left_saw_any_row = true;
+                            for (c, col) in left_batch.columns.iter().enumerate() {
+                                if c < self.left_first_row_present.len() {
+                                    self.left_first_row_present[c] = !is_column_missing(col, 0);
+                                }
+                            }
+                        }
                         for row in 0..left_batch.len {
                             let valid = all_present || (missing.is_set(row) && null.is_set(row));
                             let mut cur = if valid {
@@ -308,6 +457,9 @@ impl BatchHashJoinOperator {
                             } else {
                                 let mut count = 0usize;
                                 while cur != NO_ROW {
+                                    if is_full {
+                                        self.right_matched[cur as usize] = true;
+                                    }
                                     left_indices.push(row as u32);
                                     right_indices.push(cur);
                                     count += 1;
@@ -334,6 +486,8 @@ impl BatchHashJoinOperator {
                 if !left_batch.selection.is_active(row, left_batch.len) {
                     continue;
                 }
+                self.record_first_left_row(&left_batch, row);
+                let before = right_indices.len();
                 let matched = self.probe_row(&left_batch, row, &mut left_indices, &mut right_indices);
                 if matched == 0 {
                     if is_left_join {
@@ -342,8 +496,15 @@ impl BatchHashJoinOperator {
                     } else {
                         is_identity = false;
                     }
-                } else if matched != 1 {
-                    is_identity = false;
+                } else {
+                    if is_full {
+                        for &r in &right_indices[before..] {
+                            self.right_matched[r as usize] = true;
+                        }
+                    }
+                    if matched != 1 {
+                        is_identity = false;
+                    }
                 }
             }
         }
@@ -379,7 +540,11 @@ impl BatchHashJoinOperator {
     /// order and LEFT JOIN unmatched fallback when all candidates fail the residual.
     fn probe_batch_with_residual(&mut self, mut left_batch: ColumnBatch) -> StreamResult<Option<ColumnBatch>> {
         let residual = self.residual.clone().expect("residual present");
-        let is_left_join = matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right);
+        let is_left_join = matches!(
+            self.join_type,
+            LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+        );
+        let is_full = self.join_type == LogicalJoinType::Full;
 
         // Track candidate pairs and per-probe-row spans `(left_row, start_cand, end_cand)`.
         let mut cand_left: Vec<u32> = Vec::with_capacity(BATCH_SIZE);
@@ -390,6 +555,7 @@ impl BatchHashJoinOperator {
             if !left_batch.selection.is_active(row, left_batch.len) {
                 continue;
             }
+            self.record_first_left_row(&left_batch, row);
             let start = cand_left.len();
             self.probe_row(&left_batch, row, &mut cand_left, &mut cand_right);
             let end = cand_left.len();
@@ -451,8 +617,12 @@ impl BatchHashJoinOperator {
                             let mut any_passed = false;
                             for global_c in s..e {
                                 if passed.is_set(global_c - cand_start) {
+                                    let right_idx = cand_right[global_c];
+                                    if is_full {
+                                        self.right_matched[right_idx as usize] = true;
+                                    }
                                     final_left.push(cand_left[global_c]);
-                                    final_right.push(cand_right[global_c]);
+                                    final_right.push(right_idx);
                                     any_passed = true;
                                 }
                             }
@@ -556,6 +726,10 @@ impl BatchStream for BatchHashJoinOperator {
         }
         self.failed.raise()?;
 
+        if self.left_exhausted {
+            return Ok(self.next_unmatched_right_batch());
+        }
+
         while let Some(left_batch) = self.left.next_batch()? {
             let rows = left_batch.len;
             let produced = if self.residual.is_some() {
@@ -567,6 +741,10 @@ impl BatchStream for BatchHashJoinOperator {
             if let Some(batch) = produced {
                 return Ok(Some(batch));
             }
+        }
+        self.left_exhausted = true;
+        if self.join_type == LogicalJoinType::Full {
+            return Ok(self.next_unmatched_right_batch());
         }
         Ok(None)
     }

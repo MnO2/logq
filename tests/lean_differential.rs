@@ -2439,12 +2439,13 @@ impl Gen<'_> {
         }
     }
 
-    /// Generate a random JOIN query (`INNER`, `LEFT`, or `RIGHT`), either scan or GROUP BY.
+    /// Generate a random JOIN query (`INNER`, `LEFT`, `RIGHT`, or `FULL OUTER`), either scan or GROUP BY.
     fn join_query(&mut self, kind: &'static str) -> Query {
         let (sql_kind, model_kind) = match kind {
             "inner" => ("inner join", "inner"),
             "left" => ("left join", "left"),
             "right" => ("right join", "right"),
+            "full" => ("full outer join", "full"),
             _ => unreachable!(),
         };
         let equi_keys: Vec<(&'static str, &'static str)> = match self.rng.below(3) {
@@ -3282,6 +3283,7 @@ impl Gen<'_> {
             "inner" => "inner join",
             "left" => "left join",
             "right" => "right join",
+            "full" => "full outer join",
             _ => unreachable!(),
         };
         let keys1: Vec<(&'static str, &'static str)> = if self.rng.chance(70) {
@@ -3604,7 +3606,7 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
         let mut qs = Vec::with_capacity(24);
-        for kind in ["inner", "inner", "left", "left", "right", "right"] {
+        for kind in ["inner", "inner", "left", "left", "right", "right", "full", "full"] {
             qs.push(generator.join_query(kind));
         }
         qs.push(generator.right_join_bare_query());
@@ -3616,6 +3618,9 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
             ("left", "left"),
             ("right", "inner"),
             ("left", "right"),
+            ("full", "left"),
+            ("left", "full"),
+            ("full", "full"),
         ] {
             qs.push(generator.join3_query(k1, k2));
         }

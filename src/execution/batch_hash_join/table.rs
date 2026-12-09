@@ -10,7 +10,7 @@ use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
 use crate::execution::spill::{
-    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, choose_hash_partitions, spill_row_threshold,
+    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockWriter, choose_hash_partitions, spill_row_threshold,
 };
 use crate::execution::types::{LogicalJoinType, StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -267,20 +267,35 @@ impl HashJoinTable {
     /// Build the right side of a hash join either in-memory (`JoinBuildResult::InMemory`) or,
     /// when `--max-memory` (`>= MIN_HASH_SPILL_BUDGET`) fills or `LOGQ_SPILL_JOIN_ROWS` fires,
     /// hash-partitioned into LZ4-compressed columnar spill files (`JoinBuildResult::Spilled`).
+    #[allow(dead_code)]
     pub(crate) fn build_or_spill_with_threads(
+        right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        memory: MemoryTracker,
+        threads: usize,
+    ) -> StreamResult<JoinBuildResult> {
+        Self::build_or_spill_with_options(right, right_key_fields, memory, threads, false)
+    }
+
+    /// Build or spill the right side of a hash join; when `retain_absent_keys` is true
+    /// (`FULL OUTER JOIN`), rows with `NULL`/`MISSING` join keys are kept in storage (and routed
+    /// to `absent_segment` with global `right_seq` when spilling) so they are emitted unmatched.
+    pub(crate) fn build_or_spill_with_options(
         mut right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         memory: MemoryTracker,
         threads: usize,
+        retain_absent_keys: bool,
     ) -> StreamResult<JoinBuildResult> {
         let spill_hook = spill_row_threshold("LOGQ_SPILL_JOIN_ROWS");
         let can_spill = spill_hook.is_some() || memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
         let tracker = Self::build_tracker(memory.clone());
         if !can_spill {
-            return Ok(JoinBuildResult::InMemory(Self::build_in_with_threads(
+            return Ok(JoinBuildResult::InMemory(Self::build_in_with_unmatched_with_threads(
                 right,
                 right_key_fields,
                 tracker,
+                retain_absent_keys,
                 threads,
             )?));
         }
@@ -292,19 +307,38 @@ impl HashJoinTable {
         let mut reservation = MemoryReservation::new(tracker.clone());
 
         let spill_all_and_drain = |mut acc: BuildAccumulator,
-                                   current: Option<(&ColumnBatch, usize)>,
+                                   current: Option<(&mut ColumnBatch, usize)>,
                                    right: &mut Box<dyn BatchStream>,
                                    reservation: &mut MemoryReservation|
          -> StreamResult<SpilledRightJoinTable> {
             let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
             let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+            let mut absent_writer = if retain_absent_keys {
+                Some(SpillBlockWriter::create(flush_bytes)?)
+            } else {
+                None
+            };
+            let mut right_seq: i64 = 0;
             let scatter_keys = JoinScatterKeys {
                 key_fields: right_key_fields,
                 resolved_keys: &keys.resolved,
                 seed: 0,
             };
-            if acc.num_indexed > 0 {
-                flush_build_columns_to_partitions(&acc.columns, &names, acc.num_indexed, &scatter_keys, &mut writers)?;
+            let stored_rows = if retain_absent_keys {
+                acc.num_stored
+            } else {
+                acc.num_indexed
+            };
+            if stored_rows > 0 {
+                flush_build_columns_to_partitions_with_seq(
+                    &acc.columns,
+                    &names,
+                    stored_rows,
+                    &scatter_keys,
+                    &mut writers,
+                    absent_writer.as_mut(),
+                    retain_absent_keys.then_some(&mut right_seq),
+                )?;
             }
             acc.columns.clear();
             reservation.resize(0)?;
@@ -312,16 +346,18 @@ impl HashJoinTable {
             let mut part_rows: Vec<Vec<usize>> = (0..num_parts).map(|_| Vec::new()).collect();
             let mut key_buf = Vec::new();
             if let Some((batch, start_row)) = current {
-                scatter_right_batch(
+                scatter_right_batch_with_seq(
                     batch,
                     start_row,
                     &scatter_keys,
                     &mut writers,
+                    absent_writer.as_mut(),
+                    retain_absent_keys.then_some(&mut right_seq),
                     &mut part_rows,
                     &mut key_buf,
                 )?;
             }
-            while let Some(batch) = right.next_batch()? {
+            while let Some(mut batch) = right.next_batch()? {
                 if !acc.saw_any_row {
                     for row in 0..batch.len {
                         if batch.selection.is_active(row, batch.len) {
@@ -330,9 +366,22 @@ impl HashJoinTable {
                         }
                     }
                 }
-                scatter_right_batch(&batch, 0, &scatter_keys, &mut writers, &mut part_rows, &mut key_buf)?;
+                scatter_right_batch_with_seq(
+                    &mut batch,
+                    0,
+                    &scatter_keys,
+                    &mut writers,
+                    absent_writer.as_mut(),
+                    retain_absent_keys.then_some(&mut right_seq),
+                    &mut part_rows,
+                    &mut key_buf,
+                )?;
             }
             right.close();
+            let absent_segment = match absent_writer {
+                Some(aw) => aw.finish()?,
+                None => None,
+            };
             let segments = writers.finish()?;
             Ok(SpilledRightJoinTable {
                 names: names.clone(),
@@ -340,36 +389,49 @@ impl HashJoinTable {
                 first_row_present: acc.first_row_present,
                 saw_any_row: acc.saw_any_row,
                 segments,
+                absent_segment,
+                has_right_seq: retain_absent_keys,
                 right_key_fields: right_key_fields.to_vec(),
                 tracker: tracker.clone(),
             })
         };
 
         let soft_limit = memory.limit().map(|b| b / 3);
-        while let Some(batch) = right.next_batch()? {
+        while let Some(mut batch) = right.next_batch()? {
             for row in 0..batch.len {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
                 }
                 acc.record_first_row(&batch, row, names.len());
-                if keys.key_is_absent(&batch, row, right_key_fields) {
+                let key_absent = keys.key_is_absent(&batch, row, right_key_fields);
+                if key_absent && !retain_absent_keys {
                     continue;
                 }
-                if spill_hook.is_some_and(|n| acc.num_indexed >= n) {
-                    let spilled = spill_all_and_drain(acc, Some((&batch, row)), &mut right, &mut reservation)?;
+                let prev_count = if retain_absent_keys {
+                    acc.num_stored
+                } else {
+                    acc.num_indexed
+                };
+                if spill_hook.is_some_and(|n| prev_count >= n) {
+                    let spilled = spill_all_and_drain(acc, Some((&mut batch, row)), &mut right, &mut reservation)?;
                     return Ok(JoinBuildResult::Spilled(spilled));
                 }
 
-                let row_bytes = acc.append_row(&batch, row, &keys, right_key_fields, false, false);
+                let row_bytes = acc.append_row(&batch, row, &keys, right_key_fields, retain_absent_keys, key_absent);
                 let add_res = reservation.add(row_bytes);
+                let new_count = if retain_absent_keys {
+                    acc.num_stored
+                } else {
+                    acc.num_indexed
+                };
                 let over_soft = soft_limit.is_some_and(|s| reservation.bytes() >= s);
-                if matches!(add_res, Err(StreamError::MemoryBudgetExceeded)) || (over_soft && acc.num_indexed > 1) {
-                    if matches!(add_res, Err(StreamError::MemoryBudgetExceeded)) && acc.num_indexed <= 1 {
+                if matches!(add_res, Err(StreamError::MemoryBudgetExceeded)) || (over_soft && new_count > 1) {
+                    if matches!(add_res, Err(StreamError::MemoryBudgetExceeded)) && new_count <= 1 {
                         right.close();
                         return Err(StreamError::MemoryBudgetExceeded);
                     }
                     // Current row was already appended into `acc.columns`, so continue from `row + 1`.
-                    let spilled = spill_all_and_drain(acc, Some((&batch, row + 1)), &mut right, &mut reservation)?;
+                    let spilled = spill_all_and_drain(acc, Some((&mut batch, row + 1)), &mut right, &mut reservation)?;
                     return Ok(JoinBuildResult::Spilled(spilled));
                 }
                 add_res?;
@@ -377,19 +439,42 @@ impl HashJoinTable {
         }
         right.close();
 
-        let index = match acc.build_index(keys.direct_single_key, false, threads, &mut reservation) {
+        let total_rows = if retain_absent_keys {
+            acc.num_stored
+        } else {
+            acc.num_indexed
+        };
+        let index = match acc.build_index(keys.direct_single_key, retain_absent_keys, threads, &mut reservation) {
             Ok(idx) => idx,
-            Err(StreamError::MemoryBudgetExceeded) if acc.num_indexed > 1 => {
+            Err(StreamError::MemoryBudgetExceeded) if total_rows > 1 => {
                 let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
                 let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+                let mut absent_writer = if retain_absent_keys {
+                    Some(SpillBlockWriter::create(flush_bytes)?)
+                } else {
+                    None
+                };
+                let mut right_seq: i64 = 0;
                 let scatter_keys = JoinScatterKeys {
                     key_fields: right_key_fields,
                     resolved_keys: &keys.resolved,
                     seed: 0,
                 };
-                flush_build_columns_to_partitions(&acc.columns, &names, acc.num_indexed, &scatter_keys, &mut writers)?;
+                flush_build_columns_to_partitions_with_seq(
+                    &acc.columns,
+                    &names,
+                    total_rows,
+                    &scatter_keys,
+                    &mut writers,
+                    absent_writer.as_mut(),
+                    retain_absent_keys.then_some(&mut right_seq),
+                )?;
                 drop(acc.columns);
                 reservation.resize(0)?;
+                let absent_segment = match absent_writer {
+                    Some(aw) => aw.finish()?,
+                    None => None,
+                };
                 let segments = writers.finish()?;
                 return Ok(JoinBuildResult::Spilled(SpilledRightJoinTable {
                     names,
@@ -397,6 +482,8 @@ impl HashJoinTable {
                     first_row_present: acc.first_row_present,
                     saw_any_row: acc.saw_any_row,
                     segments,
+                    absent_segment,
+                    has_right_seq: retain_absent_keys,
                     right_key_fields: right_key_fields.to_vec(),
                     tracker,
                 }));
@@ -410,7 +497,7 @@ impl HashJoinTable {
             scopes,
             first_row_present: acc.first_row_present,
             saw_any_row: acc.saw_any_row,
-            rows: acc.num_indexed,
+            rows: total_rows,
             index,
             _memory: reservation,
         })))
@@ -645,10 +732,77 @@ impl HashJoinTable {
         join_type: LogicalJoinType,
         projections: Option<&ScopedProjections>,
     ) -> JoinOutputPlan {
-        let mut names = left_schema.names.clone();
-        let mut types = left_schema.types.clone();
-        let mut scopes = left_scopes.to_vec();
+        let mut names = Vec::new();
+        let mut types = Vec::new();
+        let mut scopes = Vec::new();
+        let mut left_specs = Vec::new();
         let mut right_specs = Vec::new();
+
+        if join_type == LogicalJoinType::Full {
+            // For FULL OUTER JOIN, left columns may also be unmatched (emitting `MISSING` for
+            // qualified `alias.col` and `NULL` for bare `col` present in left row 0).
+            for (l, lname) in left_schema.names.iter().enumerate() {
+                let ltype = left_schema.types[l].clone();
+                let lscope = left_scopes.get(l).cloned().unwrap_or(ColumnScope::BareOnly);
+                match lscope {
+                    ColumnScope::Both {
+                        alias,
+                        preserve_bare: true,
+                    } => {
+                        let want_qual = projections.is_none_or(|p| p.is_qualified(&alias, lname));
+                        let want_bare = projections.is_none_or(|p| p.is_bare(lname));
+                        if want_qual || !want_bare {
+                            names.push(lname.clone());
+                            types.push(ltype.clone());
+                            scopes.push(ColumnScope::QualifiedOnly { alias });
+                            left_specs.push(LeftOutputCol {
+                                left_col: l,
+                                col_type: ltype.clone(),
+                                null_when_unmatched: false,
+                            });
+                        }
+                        if want_bare {
+                            names.push(lname.clone());
+                            types.push(ltype.clone());
+                            scopes.push(ColumnScope::BareOnly);
+                            left_specs.push(LeftOutputCol {
+                                left_col: l,
+                                col_type: ltype,
+                                null_when_unmatched: true,
+                            });
+                        }
+                    }
+                    ColumnScope::Both {
+                        alias,
+                        preserve_bare: false,
+                    }
+                    | ColumnScope::QualifiedOnly { alias } => {
+                        names.push(lname.clone());
+                        types.push(ltype.clone());
+                        scopes.push(ColumnScope::QualifiedOnly { alias });
+                        left_specs.push(LeftOutputCol {
+                            left_col: l,
+                            col_type: ltype,
+                            null_when_unmatched: false,
+                        });
+                    }
+                    ColumnScope::BareOnly => {
+                        names.push(lname.clone());
+                        types.push(ltype.clone());
+                        scopes.push(ColumnScope::BareOnly);
+                        left_specs.push(LeftOutputCol {
+                            left_col: l,
+                            col_type: ltype,
+                            null_when_unmatched: true,
+                        });
+                    }
+                }
+            }
+        } else {
+            names = left_schema.names.clone();
+            types = left_schema.types.clone();
+            scopes = left_scopes.to_vec();
+        }
 
         let prefer_left_bare = join_type == LogicalJoinType::Right;
 
@@ -716,7 +870,7 @@ impl HashJoinTable {
                         });
                     }
                 }
-                LogicalJoinType::Left | LogicalJoinType::Right => {
+                LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full => {
                     if !self.saw_any_row {
                         // Empty right table: no bare override; qualified references resolve to MISSING.
                         if let Some(ColumnScope::Both { alias, .. } | ColumnScope::QualifiedOnly { alias }) = rscope {
@@ -845,6 +999,7 @@ impl HashJoinTable {
         JoinOutputPlan {
             schema: BatchSchema { names, types },
             scopes,
+            left_specs,
             right_specs,
             residual_names,
             residual_scopes,

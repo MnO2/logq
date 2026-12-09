@@ -333,6 +333,10 @@ impl Node {
                 node: "LeftJoin",
                 reason: "join execution is row-based".to_string(),
             }),
+            Node::FullJoin(..) => Err(BatchFallback {
+                node: "FullJoin",
+                reason: "non-equi FULL OUTER JOIN execution is row-based".to_string(),
+            }),
             Node::HashJoin {
                 left,
                 right,
