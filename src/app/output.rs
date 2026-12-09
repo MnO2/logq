@@ -1,0 +1,456 @@
+//! Result output formatting: `OutputMode`, JSON/NDJSON serialization, CSV writing with dynamic
+//! `--header` union support, and static plan column derivation.
+
+use super::AppResult;
+use super::batch_output;
+use super::diagnostics::render_runtime_error;
+use crate::common;
+use crate::execution;
+use crate::syntax;
+use csv::Writer;
+use std::io::Write;
+use std::result;
+use std::str::FromStr;
+
+pub enum OutputMode {
+    Table,
+    Csv,
+    Json,
+    Ndjson,
+}
+
+impl FromStr for OutputMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        match s {
+            "table" => Ok(OutputMode::Table),
+            "csv" => Ok(OutputMode::Csv),
+            "json" => Ok(OutputMode::Json),
+            "ndjson" => Ok(OutputMode::Ndjson),
+            _ => Err("unknown output mode".to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn value_to_json(value: common::types::Value) -> serde_json::Value {
+    use common::types::Value;
+    match value {
+        Value::Boolean(value) => value.into(),
+        Value::DateTime(value) => value.to_string().into(),
+        Value::Float(value) => serde_json::Number::from_f64(value.into_inner())
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::Host(value) => value.to_string().into(),
+        Value::HttpRequest(value) => value.to_string().into(),
+        Value::Int(value) => value.into(),
+        Value::Null | Value::Missing => serde_json::Value::Null,
+        Value::String(value) => value.to_string().into(),
+        Value::Object(value) => serde_json::Value::Object(
+            value
+                .into_iter()
+                .map(|(key, value)| (key, value_to_json(value)))
+                .collect(),
+        ),
+        Value::Array(value) => serde_json::Value::Array(value.into_iter().map(value_to_json).collect()),
+    }
+}
+
+/// Serialize borrowed execution values without rebuilding a JSON object tree.
+/// Float conversion deliberately retains the existing public decimal spelling.
+pub(crate) struct JsonValue<'a>(pub(crate) &'a common::types::Value);
+
+impl serde::Serialize for JsonValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use common::types::Value;
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Boolean(value) => serializer.serialize_bool(*value),
+            Value::Int(value) => serializer.serialize_i64(*value),
+            Value::Float(value) => {
+                let f = value.into_inner();
+                if f.is_finite() {
+                    serializer.serialize_f64(f)
+                } else {
+                    serializer.serialize_none()
+                }
+            }
+            Value::Null | Value::Missing => serializer.serialize_none(),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::DateTime(value) => serializer.collect_str(value),
+            Value::Host(value) => serializer.collect_str(value),
+            Value::HttpRequest(value) => serializer.collect_str(value),
+            Value::Object(values) => {
+                let mut map = serializer.serialize_map(Some(values.len()))?;
+                for (key, value) in values.iter() {
+                    map.serialize_entry(key, &JsonValue(value))?;
+                }
+                map.end()
+            }
+            Value::Array(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(&JsonValue(value))?;
+                }
+                sequence.end()
+            }
+        }
+    }
+}
+
+struct JsonRecord<'a>(&'a execution::stream::Record);
+
+impl serde::Serialize for JsonRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let values = self.0.to_variables();
+        let mut map = serializer.serialize_map(Some(values.len()))?;
+        for (key, value) in values {
+            map.serialize_entry(key, &JsonValue(value))?;
+        }
+        map.end()
+    }
+}
+
+pub(crate) fn write_json_record<W: Write>(writer: W, record: &execution::stream::Record) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &JsonRecord(record))
+}
+
+struct JsonColumnValue<'a>(execution::batch::ColumnValueRef<'a>);
+
+impl serde::Serialize for JsonColumnValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use execution::batch::ColumnValueRef;
+        match &self.0 {
+            ColumnValueRef::Owned(value) => JsonValue(value).serialize(serializer),
+            ColumnValueRef::Borrowed(value) => JsonValue(value).serialize(serializer),
+            ColumnValueRef::Utf8(value) => serializer.serialize_str(value),
+        }
+    }
+}
+
+/// LinkedHashMap insertion moves an overwritten alias to the end. Keep only
+/// each name's last column, in last-occurrence order, once for the whole batch.
+pub(super) fn json_output_columns(batch: &execution::batch::ColumnBatch) -> Vec<usize> {
+    let mut seen = hashbrown::HashSet::with_capacity(batch.columns.len());
+    let mut columns: Vec<_> = (0..batch.columns.len())
+        .rev()
+        .filter(|&index| seen.insert(batch.names[index].as_str()))
+        .collect();
+    columns.reverse();
+    columns
+}
+
+pub(super) struct JsonBatchRecord<'a> {
+    pub(super) batch: &'a execution::batch::ColumnBatch,
+    pub(super) row: usize,
+    pub(super) columns: &'a [usize],
+}
+
+impl serde::Serialize for JsonBatchRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.columns.len()))?;
+        for &index in self.columns {
+            let value = JsonColumnValue(self.batch.columns[index].value_ref(self.row));
+            map.serialize_entry(&self.batch.names[index], &value)?;
+        }
+        map.end()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn write_json_batch_record<W: Write>(
+    writer: W,
+    batch: &execution::batch::ColumnBatch,
+    row: usize,
+    columns: &[usize],
+) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, &JsonBatchRecord { batch, row, columns })
+}
+
+#[cfg(test)]
+pub(super) fn write_json_stream<W: Write>(
+    writer: W,
+    stream: execution::types::ExecutionStream,
+    array: bool,
+    query: &str,
+) -> AppResult<()> {
+    write_json_stream_threaded(writer, stream, array, query, 1)
+}
+
+/// Writes the result as NDJSON or as one JSON array. Batches are formatted natively, on up to
+/// `threads` threads once the result is large (`batch_output`).
+pub(super) fn write_json_stream_threaded<W: Write>(
+    mut writer: W,
+    stream: execution::types::ExecutionStream,
+    array: bool,
+    query: &str,
+    threads: usize,
+) -> AppResult<()> {
+    match stream {
+        execution::types::ExecutionStream::Rows(mut rows) => {
+            let mut first = true;
+            while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                if array {
+                    writer.write_all(if first { b"[" } else { b"," })?;
+                }
+                write_json_record(&mut writer, &record)?;
+                if !array {
+                    writer.write_all(b"\n")?;
+                }
+                first = false;
+            }
+            if array {
+                writer.write_all(if first { b"[]\n" } else { b"]\n" })?;
+            }
+        }
+        execution::types::ExecutionStream::Batches(batches) => {
+            let format = if array {
+                batch_output::BatchFormat::JsonArray
+            } else {
+                batch_output::BatchFormat::Ndjson
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
+        }
+        execution::types::ExecutionStream::StarLines(batches) => {
+            let format = if array {
+                batch_output::BatchFormat::StarJsonArray
+            } else {
+                batch_output::BatchFormat::StarNdjson
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+/// Deduplicate column names in last-occurrence order, matching `LinkedHashMap::insert` and
+/// [`json_output_columns`].
+fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
+    let mut seen = hashbrown::HashSet::with_capacity(cols.len());
+    let mut kept: Vec<String> = cols.into_iter().rev().filter(|c| seen.insert(c.clone())).collect();
+    kept.reverse();
+    kept
+}
+
+/// Statically known output column names of a physical plan node, when independent of row
+/// contents (e.g. explicit `Map`/`GroupBy` projections or `SELECT *` over a fixed schema).
+pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
+    use execution::types::{Named, Node};
+    match node {
+        Node::DataSource(ds, bindings) => {
+            // Non-preserving bindings (UNNEST) or `AT idx` alter the emitted column set.
+            if bindings.iter().any(|b| !b.preserve_source || b.idx_name.is_some()) {
+                return None;
+            }
+            let format = match ds {
+                common::types::DataSource::File(_, format, _) | common::types::DataSource::Stdin(format, _) => {
+                    format.as_str()
+                }
+                common::types::DataSource::Files(paths, format, _) if !paths.is_empty() => format.as_str(),
+                _ => return None,
+            };
+            if execution::datasource::is_dynamic_format(format) {
+                return None;
+            }
+            let schema = execution::log_schema::LogSchema::from_format(format);
+            Some(
+                (0..schema.field_count())
+                    .map(|idx| schema.field_name(idx).to_string())
+                    .collect(),
+            )
+        }
+        Node::Map(named_list, source) => {
+            if named_list.iter().any(|n| matches!(n, Named::QualifiedStar(_))) {
+                return None;
+            }
+            let has_star = named_list
+                .iter()
+                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)));
+            if has_star {
+                let source_cols = static_plan_columns(source)?;
+                let mut cols = Vec::new();
+                for (i, n) in named_list.iter().enumerate() {
+                    match n {
+                        Named::Star => cols.extend(source_cols.iter().cloned()),
+                        Named::StarExcept(excluded) => {
+                            for name in &source_cols {
+                                if !excluded.iter().any(|ex| ex == name) {
+                                    cols.push(name.clone());
+                                }
+                            }
+                        }
+                        Named::QualifiedStar(_) => unreachable!(),
+                        Named::Expression(_, Some(name)) => cols.push(name.clone()),
+                        Named::Expression(_, None) => cols.push(format!("_{i}")),
+                    }
+                }
+                return Some(dedup_last_occurrence(cols));
+            }
+            Some(dedup_last_occurrence(
+                named_list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| match n {
+                        Named::Expression(_, Some(name)) => name.clone(),
+                        Named::Expression(_, None) => format!("_{i}"),
+                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
+                    })
+                    .collect(),
+            ))
+        }
+        Node::GroupBy(fields, aggs, _) => {
+            let mut cols: Vec<String> = fields
+                .iter()
+                .enumerate()
+                .map(|(pos, p)| match p.path_segments.last() {
+                    Some(syntax::ast::PathSegment::AttrName(name)) => name.clone(),
+                    _ => format!("_{}", pos + 1),
+                })
+                .collect();
+            for (i, agg) in aggs.iter().enumerate() {
+                cols.push(
+                    agg.name_opt
+                        .clone()
+                        .unwrap_or_else(|| format!("_{}", fields.len() + i + 1)),
+                );
+            }
+            Some(dedup_last_occurrence(cols))
+        }
+        Node::Filter(child, _)
+        | Node::Limit(_, child)
+        | Node::Offset(_, child)
+        | Node::OrderBy(_, _, child)
+        | Node::Distinct(child)
+        | Node::Alias(_, true, child)
+        | Node::Intersect(child, _, _)
+        | Node::Except(child, _, _) => static_plan_columns(child),
+        Node::Union(left, right) => {
+            let l = static_plan_columns(left)?;
+            let r = static_plan_columns(right)?;
+            (l == r).then_some(l)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn write_csv_stream<W: Write>(
+    writer: W,
+    stream: execution::types::ExecutionStream,
+    query: &str,
+    threads: usize,
+    include_header: bool,
+    static_columns: Option<&[String]>,
+    max_memory: Option<usize>,
+) -> AppResult<()> {
+    match stream {
+        execution::types::ExecutionStream::Batches(batches) => {
+            let mut writer = std::io::BufWriter::new(writer);
+            let format = if include_header {
+                batch_output::BatchFormat::CsvWithHeader
+            } else {
+                batch_output::BatchFormat::Csv
+            };
+            batch_output::write_batches(&mut writer, batches, format, threads, query)?;
+            writer.flush()?;
+        }
+        // Records, also those of a `SELECT *`: with `--header` and dynamic schema (`static_columns`
+        // is `None`), collect the full union of columns in first-seen order (spilling buffered rows
+        // to disk when needed) so fields introduced after row 0 are never silently dropped.
+        rows => {
+            let mut rows = rows.into_rows();
+            let mut writer = Writer::from_writer(writer);
+            if include_header && static_columns.is_none() {
+                use execution::memory::estimate_record;
+                use execution::sort_spill::SpillRow;
+                use execution::spill::{SpillBlockReader, SpillBlockWriter, spill_io_error};
+                use execution::stream::Record;
+
+                let mem_cap = max_memory.map(|b| (b / 2).max(64 * 1024)).unwrap_or(16 * 1024 * 1024);
+                let mut columns: Vec<String> = Vec::new();
+                let mut seen: hashbrown::HashSet<String> = hashbrown::HashSet::new();
+                let mut buffered: Vec<Record> = Vec::new();
+                let mut buffered_bytes = 0usize;
+                let mut spilled: Option<SpillBlockWriter> = None;
+
+                while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                    for key in record.to_variables().keys() {
+                        if seen.insert(key.clone()) {
+                            columns.push(key.clone());
+                        }
+                    }
+                    let rec_bytes = estimate_record(&record);
+                    if let Some(sp) = spilled.as_mut() {
+                        record.encode(sp.buf());
+                        sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
+                    } else if buffered_bytes.saturating_add(rec_bytes) > mem_cap && !buffered.is_empty() {
+                        let mut sp =
+                            SpillBlockWriter::create(64 * 1024).map_err(|error| render_runtime_error(query, error))?;
+                        for prev in buffered.drain(..) {
+                            prev.encode(sp.buf());
+                            sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
+                        }
+                        buffered_bytes = 0;
+                        record.encode(sp.buf());
+                        sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
+                        spilled = Some(sp);
+                    } else {
+                        buffered_bytes = buffered_bytes.saturating_add(rec_bytes);
+                        buffered.push(record);
+                    }
+                }
+                if !columns.is_empty() {
+                    writer.write_record(&columns)?;
+                    if let Some(sp) = spilled {
+                        if let Some(seg) = sp.finish().map_err(|error| render_runtime_error(query, error))? {
+                            let mut reader = SpillBlockReader::open(seg);
+                            while !reader.is_exhausted() {
+                                let record = Record::decode(&mut reader)
+                                    .map_err(spill_io_error)
+                                    .map_err(|error| render_runtime_error(query, error))?;
+                                writer.write_record(record.to_csv_record_for_columns(&columns))?;
+                            }
+                        }
+                    } else {
+                        for record in buffered {
+                            writer.write_record(record.to_csv_record_for_columns(&columns))?;
+                        }
+                    }
+                }
+                writer.flush()?;
+                return Ok(());
+            }
+
+            let mut header_columns: Option<&[String]> = None;
+            let mut wrote_header = false;
+            while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
+                if include_header && !wrote_header {
+                    if let Some(cols) = static_columns {
+                        if !cols.is_empty() {
+                            writer.write_record(cols)?;
+                            header_columns = Some(cols);
+                        }
+                    }
+                    wrote_header = true;
+                }
+                if let Some(cols) = header_columns {
+                    writer.write_record(record.to_csv_record_for_columns(cols))?;
+                } else {
+                    writer.write_record(record.to_csv_record())?;
+                }
+            }
+            if include_header && !wrote_header {
+                if let Some(cols) = static_columns {
+                    if !cols.is_empty() {
+                        writer.write_record(cols)?;
+                    }
+                }
+            }
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
