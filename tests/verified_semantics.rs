@@ -7689,3 +7689,215 @@ fn table_qualifier_left_join_groupby_projection_and_derived_alias_regressions() 
         );
     }
 }
+
+#[test]
+fn spill_row_distinct_single_group_unbounded_and_approx_percentile() {
+    use std::fmt::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- #10: Row `DistinctStream` (`SELECT DISTINCT *`) must spill cleanly under tight memory ---
+    // Include duplicates both early and late (spanning the pre-spill / post-spill boundary)
+    // to verify exact first-occurrence order and cross-boundary deduplication.
+    let distinct_path = dir.path().join("distinct_30k.jsonl");
+    let mut distinct_data = String::with_capacity(2_400_000);
+    for i in 0..30_000usize {
+        let key = if i >= 25_000 { i - 25_000 } else { i };
+        writeln!(
+            distinct_data,
+            "{{\"id\":{key},\"tag\":\"row-{key:05}-payload-0123456789abcdef\"}}"
+        )
+        .unwrap();
+    }
+    std::fs::write(&distinct_path, &distinct_data).unwrap();
+    let distinct_spec = format!("it:jsonl={}", distinct_path.display());
+
+    let baseline_distinct = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--table",
+            &distinct_spec,
+            "select distinct * from it",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        baseline_distinct.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline_distinct.stderr)
+    );
+    assert_eq!(
+        baseline_distinct.stdout.iter().filter(|&&b| b == b'\n').count(),
+        25_000,
+        "expected 25,000 unique rows"
+    );
+
+    for budget in ["2MiB", "256KiB"] {
+        let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--max-memory",
+                budget,
+                "--table",
+                &distinct_spec,
+                "select distinct * from it",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            spilled.status.success(),
+            "#10 SELECT DISTINCT * failed under --max-memory {budget}: {}",
+            String::from_utf8_lossy(&spilled.stderr)
+        );
+        assert_eq!(
+            spilled.stdout, baseline_distinct.stdout,
+            "#10 SELECT DISTINCT * under --max-memory {budget} diverged from unbudgeted output"
+        );
+    }
+
+    // --- #11: Single large group & skewed groups with SUM/AVG/COUNT(DISTINCT) & PERCENTILE_DISC ---
+    let single_group_path = dir.path().join("single_group.jsonl");
+    let skewed_group_path = dir.path().join("skewed_group.jsonl");
+    let mut single_data = String::with_capacity(400_000);
+    let mut skewed_data = String::with_capacity(500_000);
+    for i in 0..10_000i64 {
+        let x = i % 7_500; // duplicates + 7,500 distinct values
+        let y = (i % 13) - 6;
+        writeln!(single_data, "{{\"k\":\"hot\",\"x\":{x},\"y\":{y}}}").unwrap();
+        writeln!(skewed_data, "{{\"k\":\"hot\",\"x\":{x},\"y\":{y}}}").unwrap();
+    }
+    for g in 0..100i64 {
+        for j in 0..5i64 {
+            let x = g * 10 + (j % 3);
+            writeln!(skewed_data, "{{\"k\":\"g{g:03}\",\"x\":{x},\"y\":{j}}}").unwrap();
+        }
+    }
+    std::fs::write(&single_group_path, &single_data).unwrap();
+    std::fs::write(&skewed_group_path, &skewed_data).unwrap();
+    let single_spec = format!("it:jsonl={}", single_group_path.display());
+    let skewed_spec = format!("it:jsonl={}", skewed_group_path.display());
+
+    let unbounded_queries = [
+        "select k, sum(distinct x) as sd, avg(distinct x) as ad, count(distinct x) as cd, sum(y) as sy from it group by k order by k asc",
+        "select k, percentile_disc(0.5) within group (order by x) as p50, percentile_disc(0.9) within group (order by x desc) as p90d, count(*) as c from it group by k order by k asc",
+    ];
+    for (label, spec) in [("single-group", &single_spec), ("skewed-group", &skewed_spec)] {
+        for sql in unbounded_queries {
+            let base = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--output", "json", "--threads", "1", "--table", spec, sql])
+                .output()
+                .unwrap();
+            assert!(
+                base.status.success(),
+                "{label} baseline failed: {}",
+                String::from_utf8_lossy(&base.stderr)
+            );
+            for threads in ["1", "4"] {
+                let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+                    .args([
+                        "query",
+                        "--output",
+                        "json",
+                        "--threads",
+                        threads,
+                        "--max-memory",
+                        "256KiB",
+                        "--table",
+                        spec,
+                        sql,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    spilled.status.success(),
+                    "#11 {label} threads={threads} failed under 256KiB for `{sql}`: {}",
+                    String::from_utf8_lossy(&spilled.stderr)
+                );
+                assert_eq!(
+                    spilled.stdout, base.stdout,
+                    "#11 {label} threads={threads} under 256KiB diverged for `{sql}`"
+                );
+            }
+        }
+    }
+
+    // --- `approx_percentile` spill (high-cardinality groups + single large group under 256KiB) ---
+    let ap_many_path = dir.path().join("ap_many.jsonl");
+    let mut ap_many = String::with_capacity(600_000);
+    for g in 0..5_000i64 {
+        for j in 0..3i64 {
+            let x = g * 10 + j * 3;
+            writeln!(ap_many, "{{\"k\":\"grp-{g:04}\",\"x\":{x}}}").unwrap();
+        }
+    }
+    std::fs::write(&ap_many_path, &ap_many).unwrap();
+    let ap_many_spec = format!("it:jsonl={}", ap_many_path.display());
+
+    let ap_sql = "select k, approx_percentile(0.5) within group (order by x) as ap50, approx_percentile(0.95) within group (order by x desc) as ap95d, count(*) as c from it group by k order by k asc";
+    let ap_base = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &ap_many_spec, ap_sql])
+        .output()
+        .unwrap();
+    assert!(ap_base.status.success(), "{}", String::from_utf8_lossy(&ap_base.stderr));
+
+    let ap_spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &ap_many_spec,
+            ap_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ap_spilled.status.success(),
+        "approx_percentile spill failed under 256KiB: {}",
+        String::from_utf8_lossy(&ap_spilled.stderr)
+    );
+    assert_eq!(
+        ap_spilled.stdout, ap_base.stdout,
+        "approx_percentile spill output diverged for 5,000 small groups"
+    );
+
+    // Single large group (12,000 rows) with approx_percentile under 256KiB (exercises TDigest
+    // buffer compression + centroid serialization across spill chunks).
+    let ap_big_path = dir.path().join("ap_big.jsonl");
+    let mut ap_big = String::with_capacity(400_000);
+    for i in 1..=12_000i64 {
+        writeln!(ap_big, "{{\"k\":\"big\",\"x\":{i}}}").unwrap();
+    }
+    std::fs::write(&ap_big_path, &ap_big).unwrap();
+    let ap_big_spec = format!("it:jsonl={}", ap_big_path.display());
+    let ap_big_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &ap_big_spec,
+            "select k, approx_percentile(0.5) within group (order by x) as ap50, count(*) as c from it group by k",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ap_big_out.status.success(),
+        "approx_percentile single-group under 256KiB failed: {}",
+        String::from_utf8_lossy(&ap_big_out.stderr)
+    );
+    let ap_big_json: serde_json::Value = serde_json::from_slice(&ap_big_out.stdout).unwrap();
+    let ap50 = ap_big_json[0]["ap50"].as_f64().unwrap();
+    assert!(
+        (ap50 - 6000.0).abs() < 200.0,
+        "expected approx median ~6000, got {ap50}"
+    );
+    assert_eq!(ap_big_json[0]["c"], serde_json::json!(12_000));
+}

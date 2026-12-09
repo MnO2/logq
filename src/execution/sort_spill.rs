@@ -160,6 +160,21 @@ impl SpillRow for Record {
     }
 }
 
+/// Sequence-tagged row-pipeline record used by spilled `DistinctStream` to restore exact
+/// first-occurrence arrival order across hash partitions.
+impl SpillRow for (u64, Record) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        self.1.encode(out);
+    }
+
+    fn decode(reader: &mut RunReader) -> io::Result<Self> {
+        let seq = u64::from_le_bytes(reader.fixed()?);
+        let record = Record::decode(reader)?;
+        Ok((seq, record))
+    }
+}
+
 /// Probe-sequence + build-match-ordinal tagged row-pipeline record used by spilled
 /// `HashJoinStream` to restore exact join emission order across Grace partitions.
 impl SpillRow for (u64, u32, Record) {

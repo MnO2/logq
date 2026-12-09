@@ -155,7 +155,11 @@ fn encode_spilled_group_record(
 
 enum PartitionMergeOutcome {
     Done(Option<SpillSegment>),
-    NeedRepartition(usize),
+    /// One group's spillable unbounded accumulators (`COUNT/SUM/AVG(DISTINCT)`,
+    /// `PERCENTILE_DISC`) grew large enough to dominate the partition budget; peel that key
+    /// off in a single linear pass and finalize it externally via `UngroupedSpill`.
+    IsolateHeavyKey(Vec<u8>),
+    NeedRepartition,
 }
 
 type PartitionSegments = Vec<(SpillSegment, u64)>;
@@ -205,8 +209,9 @@ fn try_merge_partition_in_memory(
     };
     let mut first_seqs: Vec<u64> = Vec::new();
     if part_state.reservation.is_enabled() && part_state.reservation.add(part_state.base_bytes()).is_err() {
-        return Ok(PartitionMergeOutcome::NeedRepartition(0));
+        return Ok(PartitionMergeOutcome::NeedRepartition);
     }
+    let heavy_threshold = tracker.limit().map(|b| (b / 4).max(16 * 1024));
 
     for (seg, seq_base) in segments {
         let mut reader = SpillBlockReader::open(seg.clone());
@@ -230,7 +235,14 @@ fn try_merge_partition_in_memory(
                         let before = if charge_enabled { estimate_accumulator(left) } else { 0 };
                         merge_accumulator(left, right)?;
                         if charge_enabled && update_charge(&mut part_state.reservation, left, before).is_err() {
-                            return Ok(PartitionMergeOutcome::NeedRepartition(part_state.len()));
+                            let group_accs = &part_state.accumulators[idx * stride..(idx + 1) * stride];
+                            let group_bytes: usize = group_accs.iter().map(estimate_accumulator).sum();
+                            if super::ungrouped_spill::UngroupedSpill::applicable_accumulators(group_accs)
+                                && heavy_threshold.is_some_and(|t| group_bytes >= t)
+                            {
+                                return Ok(PartitionMergeOutcome::IsolateHeavyKey(key_bytes));
+                            }
+                            return Ok(PartitionMergeOutcome::NeedRepartition);
                         }
                     }
                 }
@@ -244,8 +256,14 @@ fn try_merge_partition_in_memory(
                             estimate_group(key_bytes.len(), &part_state.accumulators[first..], exact.as_deref())
                                 .saturating_add(size_of::<u64>());
                         if part_state.reservation.add_buffered(charge).is_err() {
+                            let is_heavy = super::ungrouped_spill::UngroupedSpill::applicable_accumulators(
+                                &part_state.accumulators[first..],
+                            ) && heavy_threshold.is_some_and(|t| charge >= t);
                             part_state.accumulators.truncate(first);
-                            return Ok(PartitionMergeOutcome::NeedRepartition(part_state.len()));
+                            if is_heavy {
+                                return Ok(PartitionMergeOutcome::IsolateHeavyKey(key_bytes));
+                            }
+                            return Ok(PartitionMergeOutcome::NeedRepartition);
                         }
                     }
                     entry.insert(GroupSlot::new(hash, index));
@@ -316,6 +334,73 @@ fn try_merge_partition_in_memory(
     Ok(PartitionMergeOutcome::Done(sink.file.finish_segment(run_start)))
 }
 
+/// Externally finalize a single oversized spilled group (`segments` all share one distinct
+/// `key_bytes`) by streaming its unbounded accumulators (`COUNT/SUM/AVG(DISTINCT)`,
+/// `PERCENTILE_DISC`) through [`super::ungrouped_spill::UngroupedSpill`] while merging `O(1)`
+/// sibling accumulators in ascending `global_seq` order.
+fn finalize_single_spilled_group(
+    segments: &[(SpillSegment, u64)],
+    schema: &GroupMergeSchema<'_>,
+    tracker: &MemoryTracker,
+    sink: &mut RunSink,
+) -> StreamResult<Option<SpillSegment>> {
+    use super::ungrouped_spill::UngroupedSpill;
+    let key_columns = schema.key_columns;
+    let stride = schema.stride;
+
+    let mut first_seq: Option<u64> = None;
+    let mut group_key_bytes: Option<Vec<u8>> = None;
+    let mut group_exact: Option<Box<[Value]>> = None;
+    let mut base_accs: Vec<AccumulatorState> = Vec::new();
+    let mut spill_mgr: Option<UngroupedSpill> = None;
+
+    for (seg, seq_base) in segments {
+        let mut reader = SpillBlockReader::open(seg.clone());
+        while !reader.is_exhausted() {
+            let (local_seq, key_bytes, exact, accs) =
+                decode_spilled_group_record(&mut reader, stride).map_err(spill_io_error)?;
+            let global_seq = seq_base.saturating_add(local_seq);
+            if first_seq.is_none() {
+                first_seq = Some(global_seq);
+                group_key_bytes = Some(key_bytes);
+                group_exact = exact;
+                base_accs = accs;
+                spill_mgr = Some(UngroupedSpill::from_accumulators(&mut base_accs, tracker.clone())?);
+            } else {
+                let mgr = spill_mgr.as_mut().expect("initialized on first record");
+                for (slot, (base_acc, chunk_acc)) in base_accs.iter_mut().zip(accs).enumerate() {
+                    if mgr.is_spilled_slot(slot) {
+                        mgr.push_accumulator(slot, chunk_acc)?;
+                    } else {
+                        merge_accumulator(base_acc, chunk_acc)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let (Some(seq), Some(key_bytes), Some(mgr)) = (first_seq, group_key_bytes, spill_mgr) else {
+        return Ok(None);
+    };
+    let agg_values = mgr.finish_values(&mut base_accs)?;
+    let mut key_buf: Vec<Vec<Value>> = (0..key_columns).map(|_| Vec::with_capacity(1)).collect();
+    push_key(&mut key_buf, &key_bytes, group_exact)?;
+    let mut row = Vec::with_capacity(key_columns + stride);
+    for col in &mut key_buf {
+        row.push(col.pop().unwrap_or(Value::Missing));
+    }
+    row.extend(agg_values);
+
+    let run_start = sink.file.len();
+    sink.raw_buf.clear();
+    (seq, row).encode(&mut sink.raw_buf);
+    sink.file
+        .append_frame(&sink.raw_buf, &mut sink.comp_buf)
+        .map_err(spill_io_error)?;
+    sink.raw_buf.clear();
+    Ok(sink.file.finish_segment(run_start))
+}
+
 fn merge_spilled_group_partition(
     segments: PartitionSegments,
     schema: &GroupMergeSchema<'_>,
@@ -326,7 +411,7 @@ fn merge_spilled_group_partition(
     sink: &mut RunSink,
 ) -> StreamResult<()> {
     let stride = schema.stride;
-    let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
+    let (sub_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
     match try_merge_partition_in_memory(&segments, schema, tracker, sink, flush_bytes)? {
         PartitionMergeOutcome::Done(maybe_run) => {
             if let Some(run_seg) = maybe_run {
@@ -334,26 +419,99 @@ fn merge_spilled_group_partition(
             }
             Ok(())
         }
-        PartitionMergeOutcome::NeedRepartition(groups_loaded) => {
-            if depth >= MAX_SPILL_RECURSION_DEPTH || groups_loaded <= 1 {
-                return Err(StreamError::MemoryBudgetExceeded);
-            }
-            let next_seed = seed + 1;
-            let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
-            let mut sub_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        PartitionMergeOutcome::IsolateHeavyKey(heavy_key) => {
+            // Peel off `heavy_key` into partition 0 and all remaining keys into partition 1
+            // in one linear pass, finalize `heavy_key` externally via `UngroupedSpill`, then
+            // continue merging the remaining keys without consuming hash recursion depth.
+            let mut split_writer = PartitionedSpillWriter::create(2, flush_bytes)?;
             for (seg, seq_base) in segments {
                 let mut reader = SpillBlockReader::open(seg);
                 while !reader.is_exhausted() {
                     let (local_seq, key_bytes, exact, accs) =
                         decode_spilled_group_record(&mut reader, stride).map_err(spill_io_error)?;
                     let global_seq = seq_base.saturating_add(local_seq);
-                    let q = (partition_hash(&key_bytes, next_seed) as usize) % sub_parts;
-                    encode_spilled_group_record(global_seq, &key_bytes, exact.as_deref(), &accs, sub_writer.buf(q));
-                    sub_writer.maybe_flush(q)?;
+                    let target = usize::from(key_bytes != heavy_key);
+                    encode_spilled_group_record(
+                        global_seq,
+                        &key_bytes,
+                        exact.as_deref(),
+                        &accs,
+                        split_writer.buf(target),
+                    );
+                    split_writer.maybe_flush(target)?;
                 }
             }
-            for sub_seg in sub_writer.finish()?.into_iter().flatten() {
-                merge_spilled_group_partition(vec![(sub_seg, 0)], schema, next_seed, depth + 1, runs, tracker, sink)?;
+            let mut split_segs = split_writer.finish()?;
+            let rest_seg = split_segs.pop().flatten();
+            let heavy_seg = split_segs.pop().flatten();
+            if let Some(hseg) = heavy_seg {
+                if let Some(run_seg) = finalize_single_spilled_group(&[(hseg, 0)], schema, tracker, sink)? {
+                    runs.push_segment(run_seg);
+                }
+            }
+            if let Some(rseg) = rest_seg {
+                merge_spilled_group_partition(vec![(rseg, 0)], schema, seed, depth, runs, tracker, sink)?;
+            }
+            Ok(())
+        }
+        PartitionMergeOutcome::NeedRepartition => {
+            let mut try_seed = seed + 1;
+            let mut try_depth = depth + 1;
+            let sub_segs = loop {
+                let mut sub_writer = PartitionedSpillWriter::create(sub_parts, flush_bytes)?;
+                let mut part_seen = vec![false; sub_parts];
+                let mut non_empty_parts = 0usize;
+                let mut first_key: Option<Vec<u8>> = None;
+                let mut has_multiple_keys = false;
+                let mut can_spill_single: Option<bool> = None;
+                for (seg, seq_base) in &segments {
+                    let mut reader = SpillBlockReader::open(seg.clone());
+                    while !reader.is_exhausted() {
+                        let (local_seq, key_bytes, exact, accs) =
+                            decode_spilled_group_record(&mut reader, stride).map_err(spill_io_error)?;
+                        if can_spill_single.is_none() {
+                            can_spill_single =
+                                Some(super::ungrouped_spill::UngroupedSpill::applicable_accumulators(&accs));
+                        }
+                        if !has_multiple_keys {
+                            match &first_key {
+                                None => first_key = Some(key_bytes.clone()),
+                                Some(first) if first != &key_bytes => has_multiple_keys = true,
+                                Some(_) => {}
+                            }
+                        }
+                        let global_seq = seq_base.saturating_add(local_seq);
+                        let q = (partition_hash(&key_bytes, try_seed) as usize) % sub_parts;
+                        if !part_seen[q] {
+                            part_seen[q] = true;
+                            non_empty_parts += 1;
+                        }
+                        encode_spilled_group_record(global_seq, &key_bytes, exact.as_deref(), &accs, sub_writer.buf(q));
+                        sub_writer.maybe_flush(q)?;
+                    }
+                }
+                if !has_multiple_keys {
+                    drop(sub_writer);
+                    if can_spill_single == Some(true) {
+                        if let Some(run_seg) = finalize_single_spilled_group(&segments, schema, tracker, sink)? {
+                            runs.push_segment(run_seg);
+                        }
+                        return Ok(());
+                    }
+                    return Err(StreamError::MemoryBudgetExceeded);
+                }
+                if try_depth > MAX_SPILL_RECURSION_DEPTH {
+                    return Err(StreamError::MemoryBudgetExceeded);
+                }
+                if non_empty_parts > 1 {
+                    break sub_writer.finish()?;
+                }
+                try_seed += 1;
+                try_depth += 1;
+            };
+            drop(segments);
+            for sub_seg in sub_segs.into_iter().flatten() {
+                merge_spilled_group_partition(vec![(sub_seg, 0)], schema, try_seed, try_depth, runs, tracker, sink)?;
             }
             Ok(())
         }
@@ -475,7 +633,9 @@ impl SpilledGroupOutputStream {
                                 Ok(PartitionMergeOutcome::Done(maybe_run)) => {
                                     *slots[idx].lock().unwrap() = Some(ParallelSlot::Done(maybe_run));
                                 }
-                                Ok(PartitionMergeOutcome::NeedRepartition(_)) => {
+                                Ok(
+                                    PartitionMergeOutcome::NeedRepartition | PartitionMergeOutcome::IsolateHeavyKey(_),
+                                ) => {
                                     *slots[idx].lock().unwrap() = Some(ParallelSlot::RetrySerial(segs));
                                 }
                                 Err(e) => {

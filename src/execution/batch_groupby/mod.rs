@@ -200,6 +200,7 @@ impl BatchGroupByOperator {
             && !self.group_keys.is_empty()
             && defs.iter().all(|def| AccumulatorState::supports_spill(&def.kind))
             && spill_budget_ok;
+        let can_spill_single_group = can_spill && ungrouped_spill::UngroupedSpill::applicable(&defs);
         let can_spill_ungrouped = spill_cfg.is_some()
             && self.group_keys.is_empty()
             && ungrouped_spill::UngroupedSpill::applicable(&defs)
@@ -350,9 +351,11 @@ impl BatchGroupByOperator {
                             accumulator.accumulate(&Value::Object(Box::new(row_vars.clone())))?
                         }
                     }
-                    match update_charge(&mut state.reservation, accumulator, previous) {
+                    match update_charge_or_compress_ap(&mut state.reservation, accumulator, previous) {
                         Ok(()) => {}
-                        Err(StreamError::MemoryBudgetExceeded) if can_spill && group_count > 1 => {
+                        Err(StreamError::MemoryBudgetExceeded)
+                            if can_spill && (group_count > 1 || can_spill_single_group) =>
+                        {
                             need_post_row_flush = true;
                         }
                         Err(StreamError::MemoryBudgetExceeded) if can_spill_ungrouped && ungrouped_spill.is_none() => {
@@ -377,7 +380,7 @@ impl BatchGroupByOperator {
                 }
                 if need_post_row_flush
                     || (can_spill
-                        && state.len() > 1
+                        && (state.len() > 1 || (can_spill_single_group && state.len() >= 1))
                         && soft_flush_bytes.is_some_and(|limit| state.reservation.bytes() >= limit))
                 {
                     let (num_parts, flush_bytes) = spill_cfg.unwrap();
@@ -935,10 +938,32 @@ fn accumulate_ungrouped(
                 InputSource::Value(value) => state.accumulate(value)?,
                 _ => unreachable!(),
             }
-            update_charge(reservation, state, before)?;
+            update_charge_or_compress_ap(reservation, state, before)?;
         }
     }
     Ok(())
+}
+
+/// Update `reservation` for `accumulator`, compressing an oversized `ApproxPercentile`
+/// buffer into its bounded TDigest in-place before reporting `MemoryBudgetExceeded`.
+fn update_charge_or_compress_ap(
+    reservation: &mut MemoryReservation,
+    accumulator: &mut AccumulatorState,
+    previous: usize,
+) -> StreamResult<()> {
+    match update_charge(reservation, accumulator, previous) {
+        Ok(()) => Ok(()),
+        Err(StreamError::MemoryBudgetExceeded) => {
+            if let AccumulatorState::ApproxPercentile(ap) = accumulator {
+                if !ap.buffer.is_empty() {
+                    ap.flush_buffer()?;
+                    return update_charge(reservation, accumulator, previous);
+                }
+            }
+            Err(StreamError::MemoryBudgetExceeded)
+        }
+        Err(err) => Err(err),
+    }
 }
 #[inline]
 fn accumulate_column_present(state: &mut AccumulatorState, column: &TypedColumn, row: usize) -> StreamResult<()> {

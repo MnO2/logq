@@ -60,8 +60,8 @@ pub(super) struct UngroupedSpill {
 }
 
 impl UngroupedSpill {
-    /// Whether an ungrouped query with `defs` has at least one spillable unbounded accumulator
-    /// and no non-spillable unbounded accumulator (`GroupAs`).
+    /// Whether a single-group or ungrouped query with `defs` has at least one spillable unbounded
+    /// accumulator and no non-spillable unbounded accumulator (`GroupAs`).
     pub(super) fn applicable(defs: &[AggregateDef]) -> bool {
         let has_unbounded = defs.iter().any(|d| {
             matches!(
@@ -73,6 +73,22 @@ impl UngroupedSpill {
             )
         });
         let has_group_as = defs.iter().any(|d| matches!(d.kind, AccumulatorKind::GroupAs));
+        has_unbounded && !has_group_as
+    }
+
+    /// Runtime equivalent of [`Self::applicable`] over decoded [`AccumulatorState`] slices,
+    /// used when a single spilled group overflows memory during partition merging.
+    pub(super) fn applicable_accumulators(accs: &[AccumulatorState]) -> bool {
+        let has_unbounded = accs.iter().any(|a| {
+            matches!(
+                a,
+                AccumulatorState::CountDistinct(_)
+                    | AccumulatorState::SumDistinct(_)
+                    | AccumulatorState::AvgDistinct(_)
+                    | AccumulatorState::PercentileDisc(_)
+            )
+        });
+        let has_group_as = accs.iter().any(|a| matches!(a, AccumulatorState::GroupAs(_)));
         has_unbounded && !has_group_as
     }
 
@@ -241,8 +257,72 @@ impl UngroupedSpill {
         }
     }
 
-    /// Finalize every column into the single output row (`ColumnBatch` of length 1).
-    pub(super) fn finish(self, accumulators: &mut [AccumulatorState], names: Vec<String>) -> StreamResult<ColumnBatch> {
+    /// Append all items from a spilled partial accumulator chunk into the corresponding spilled
+    /// slot (used to finalize a single oversized group externally across multiple spill chunks).
+    pub(super) fn push_accumulator(&mut self, slot: usize, acc: AccumulatorState) -> StreamResult<()> {
+        match (&mut self.slots[slot], acc) {
+            (SlotSpill::CountDistinct { writer, .. }, AccumulatorState::CountDistinct(set)) => {
+                let num_parts = writer.num_parts();
+                let mut spill_err: Option<StreamError> = None;
+                set.for_each_canonical_bytes(|key| {
+                    if spill_err.is_some() {
+                        return;
+                    }
+                    let p = (partition_hash(key, 0) as usize) % num_parts;
+                    put_bytes(writer.buf(p), key);
+                    if let Err(err) = writer.maybe_flush(p) {
+                        spill_err = Some(err);
+                    }
+                });
+                if let Some(err) = spill_err {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            (
+                SlotSpill::NumDistinct {
+                    writer,
+                    key_buf,
+                    next_seq,
+                    ..
+                },
+                AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state),
+            ) => {
+                let num_parts = writer.num_parts();
+                let mut spill_err: Option<StreamError> = None;
+                state.for_each_value(|val| {
+                    if spill_err.is_some() {
+                        return;
+                    }
+                    key_buf.clear();
+                    encode_group_key_value(&val, key_buf);
+                    let p = (partition_hash(key_buf, 0) as usize) % num_parts;
+                    let buf = writer.buf(p);
+                    buf.extend_from_slice(&next_seq.to_le_bytes());
+                    put_bytes(buf, key_buf);
+                    spill_encode_value(&val, buf);
+                    *next_seq += 1;
+                    if let Err(err) = writer.maybe_flush(p) {
+                        spill_err = Some(err);
+                    }
+                });
+                if let Some(err) = spill_err {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            (SlotSpill::Percentile { .. }, AccumulatorState::PercentileDisc(state)) => {
+                for val in state.values {
+                    self.push_value(slot, &val)?;
+                }
+                Ok(())
+            }
+            _ => unreachable!("caller checks is_spilled_slot and matching accumulator kind"),
+        }
+    }
+
+    /// Finalize every slot into its single output [`Value`].
+    pub(super) fn finish_values(self, accumulators: &mut [AccumulatorState]) -> StreamResult<Vec<Value>> {
         let mut row_values = Vec::with_capacity(accumulators.len());
         let tracker = self.memory;
 
@@ -297,7 +377,12 @@ impl UngroupedSpill {
             };
             row_values.push(val);
         }
+        Ok(row_values)
+    }
 
+    /// Finalize every column into the single output row (`ColumnBatch` of length 1).
+    pub(super) fn finish(self, accumulators: &mut [AccumulatorState], names: Vec<String>) -> StreamResult<ColumnBatch> {
+        let row_values = self.finish_values(accumulators)?;
         let columns = row_values
             .into_iter()
             .map(|v| crate::execution::json_batch_scan::typed_column(vec![v]))
