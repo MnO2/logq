@@ -164,6 +164,10 @@ pub fn explain_with_options(
     for line in execution::join_build::explain_lines(&physical_plan, batch) {
         println!("{line}");
     }
+    let stdin_reads = physical_plan.stdin_reads();
+    if stdin_reads > 1 {
+        println!("Stdin spool: temporary file (read {stdin_reads} times)");
+    }
     println!("Requested threads: {threads} (0 = auto)");
     println!("Resolved thread limit: {}", execution::types::resolve_threads(threads));
     if let Some(limit) = max_memory {

@@ -2475,7 +2475,7 @@ fn test_multi_table_backward_compat() {
 }
 
 #[test]
-fn test_multi_table_stdin_in_join_right_side_error() {
+fn test_multi_table_stdin_join_and_multi_read_plan_counting() {
     let dir = tempdir().unwrap();
 
     let file_path_a = dir.path().join("a.jsonl");
@@ -2494,17 +2494,32 @@ fn test_multi_table_stdin_in_join_right_side_error() {
         common::types::DataSource::Stdin("jsonl".to_string(), "b".to_string()),
     );
 
-    // "b" is stdin and used as the right side of a join — should produce an error
-    let result = run(
-        r#"SELECT a.x, b.y FROM a CROSS JOIN b"#,
+    let registry = Arc::new(functions::register_all().unwrap());
+
+    // Single stdin read on the right side of a join plans cleanly (no temp spool required).
+    let q1 = super::parse_query_input("SELECT a.x, b.y FROM a CROSS JOIN b").unwrap();
+    let (plan1, _) = super::plan_query(
+        "SELECT a.x, b.y FROM a CROSS JOIN b",
+        q1,
+        data_sources.clone(),
+        registry.clone(),
+    )
+    .unwrap()
+    .physical();
+    assert_eq!(plan1.stdin_reads(), 1);
+
+    // Multi-read stdin (set operations, repeated CTEs, self-joins, subqueries) plans cleanly and
+    // reports > 1 stdin reads so execution spools stdin to a temporary file once.
+    let q2 = super::parse_query_input("WITH c AS (SELECT y FROM b) SELECT y FROM c UNION ALL SELECT y FROM c").unwrap();
+    let (plan2, _) = super::plan_query(
+        "WITH c AS (SELECT y FROM b) SELECT y FROM c UNION ALL SELECT y FROM c",
+        q2,
         data_sources,
-        OutputMode::Csv,
-        1,
-    );
-    assert!(
-        result.is_err(),
-        "Expected error when stdin is on the right side of a join"
-    );
+        registry,
+    )
+    .unwrap()
+    .physical();
+    assert_eq!(plan2.stdin_reads(), 2);
 
     dir.close().unwrap();
 }

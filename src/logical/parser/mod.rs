@@ -17,7 +17,7 @@ use self::binder::{QueryScope, align_setop_right_columns, derive_plan_ctx, parsi
 use self::expr::{parse_aggregate, parse_condition, parse_logic, parse_logic_expression, parse_value_expression};
 use self::expr::{parse_logic_ctx, parse_value_expression_ctx};
 use self::from::{
-    build_from_node, check_env, extract_equi_predicates_from_ast, get_alias_for_ref, primary_file_format, stdin_reads,
+    build_from_node, check_env, extract_equi_predicates_from_ast, get_alias_for_ref, primary_file_format,
 };
 use self::group_by::{
     SelectPlanState, apply_group_by_and_having, bind_select_clause, expand_group_by_ordinals, resolve_group_by_keys,
@@ -93,12 +93,7 @@ pub(crate) fn parse_query_top(
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let node = parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases)?;
-    // A second read of stdin would see it already consumed and answer from no rows.
-    match stdin_reads(&node) {
-        reads if reads > 1 => Err(ParseError::StdinReadMoreThanOnce(reads)),
-        _ => Ok(node),
-    }
+    parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases)
 }
 
 pub(super) fn parse_query_top_with_ctes(

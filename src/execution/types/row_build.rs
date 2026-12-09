@@ -255,6 +255,19 @@ impl Node {
                 ))));
             }
         }
+        if self.stdin_reads() > 1 {
+            let spool = Arc::new(stdin_spool::spool_stdin_to_tempfile()?);
+            let spooled = self.with_stdin_rewritten_to_file(spool.path());
+            let stream = spooled.get_execution_stream_with_context(
+                variables,
+                registry,
+                threads,
+                memory,
+                required_roots,
+                parent_scoped,
+            )?;
+            return Ok(stream.with_stdin_spool(spool));
+        }
         if self.has_subquery_formula() {
             let materialized = self.materialize_subqueries(&variables, &registry, threads, &memory)?;
             let mat_roots = materialized.required_json_projection(&variables);

@@ -2644,32 +2644,152 @@ fn scalar_subqueries_reject_several_rows_or_columns() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[]");
 }
 
-/// Standard input can be read only once. A query that reads it twice — a subquery over the
-/// outer stdin table, a set operation, a CTE used twice — used to see an empty second read
-/// and answer wrongly (`union all` returned 3 rows for 6). It is now rejected while planning,
-/// as a join over stdin on its right side already was. Reading stdin once, anywhere, is fine.
+/// Standard input read more than once (set operations, repeated CTEs, self-joins, subqueries) is
+/// automatically spooled once to a temporary file (`logq-stdin-*`) so every reader sees the full
+/// stream identically to a regular file, including gzip-compressed stdin and multi-threaded runs.
+/// `explain` never blocks on stdin, `LIMIT 0` reads nothing, and single-read stdin (including the
+/// right side of a join) streams directly without spooling.
 #[test]
-fn stdin_read_more_than_once_is_rejected() {
+fn stdin_read_more_than_once_spools_to_temp_file() {
     for sql in [
-        "select v from it where v in (select v from it)",
-        "select v from it where exists (select v from it)",
+        "select v from it where v in (select v from it) order by v",
+        "select v from it where exists (select v from it) order by v",
         "select v from it where v >= (select max(v) from it)",
         "select v from it union all select v from it",
+        "select v from it union select v from it order by v",
+        "select v from it intersect select v from it order by v",
+        "select v from it except select v from it",
         "with c as (select v from it) select v from c union all select v from c",
+        "with c as (select v from it) select a.v as av, b.v as bv from c a join c b on a.v = b.v order by av",
+        "select a.v as av, b.v as bv from it a join it b on a.v = b.v order by av",
+        "select a.v as av, b.v as bv from it a cross join it b order by av, bv",
+        "select v from it union all select v from it limit 0",
     ] {
-        let output = query_tables(&[("it", SCALAR_ROWS, true)], sql, 1, "query");
-        assert!(!output.status.success(), "`{sql}` read stdin twice without an error");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("Stdin can only be read once"), "`{sql}`: {stderr}");
+        let expected = query_tables(&[("it", SCALAR_ROWS, false)], sql, 1, "query");
+        assert!(
+            expected.status.success(),
+            "file baseline failed for `{sql}`: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        for threads in [1, 4] {
+            let actual = query_tables(&[("it", SCALAR_ROWS, true)], sql, threads, "query");
+            assert!(
+                actual.status.success(),
+                "stdin threads={threads} failed for `{sql}`: {}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&actual.stdout),
+                String::from_utf8_lossy(&expected.stdout),
+                "stdin vs file mismatch (threads={threads}) for `{sql}`"
+            );
+        }
     }
-    let output = query_tables(
-        &[("f", SCALAR_ROWS, false), ("it", SCALAR_ROWS, true)],
+
+    // Stdin on the right side of equi-join and CROSS JOIN (single read).
+    for sql in [
+        "select f.v as fv, it.v as iv from f join it on f.v = it.v order by fv",
+        "select f.v as fv, it.v as iv from f cross join it order by fv, iv",
         "select v from f where v >= (select max(v) from it)",
+    ] {
+        let expected = query_tables(
+            &[("f", SCALAR_ROWS, false), ("it", SCALAR_ROWS, false)],
+            sql,
+            1,
+            "query",
+        );
+        let actual = query_tables(&[("f", SCALAR_ROWS, false), ("it", SCALAR_ROWS, true)], sql, 1, "query");
+        assert!(
+            actual.status.success(),
+            "`{sql}`: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stdout),
+            String::from_utf8_lossy(&expected.stdout),
+            "right-side stdin mismatch for `{sql}`"
+        );
+    }
+
+    // `explain` reports spooling without reading stdin.
+    let explain_out = query_tables(
+        &[("it", "", true)],
+        "select v from it union all select v from it",
         1,
-        "query",
+        "explain",
     );
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), r#"[{"v":3}]"#);
+    assert!(
+        explain_out.status.success(),
+        "explain failed: {}",
+        String::from_utf8_lossy(&explain_out.stderr)
+    );
+    let explain_stdout = String::from_utf8_lossy(&explain_out.stdout);
+    assert!(
+        explain_stdout.contains("Stdin spool: temporary file (read 2 times)"),
+        "explain output:\n{explain_stdout}"
+    );
+
+    // `explain --analyze` runs multi-read stdin via the spooled file and reports exact row count.
+    let analyze_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--analyze",
+            "select v from it union all select v from it",
+            "--table",
+            "it:jsonl=stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(SCALAR_ROWS.as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        })
+        .unwrap();
+    assert!(
+        analyze_out.status.success(),
+        "explain --analyze failed: {}",
+        String::from_utf8_lossy(&analyze_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&analyze_out.stdout).contains("Rows: 6"),
+        "explain --analyze output:\n{}",
+        String::from_utf8_lossy(&analyze_out.stdout)
+    );
+
+    // Gzip-compressed stdin read twice via UNION ALL decompresses transparently on every open.
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(SCALAR_ROWS.as_bytes()).unwrap();
+    let gz_bytes = encoder.finish().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "select v from it union all select v from it",
+            "--table",
+            "it:jsonl=stdin",
+            "--output",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&gz_bytes).unwrap();
+    let gz_out = child.wait_with_output().unwrap();
+    assert!(
+        gz_out.status.success(),
+        "gzip multi-read stdin failed: {}",
+        String::from_utf8_lossy(&gz_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&gz_out.stdout).trim(),
+        r#"[{"v":1},{"v":2},{"v":3},{"v":1},{"v":2},{"v":3}]"#
+    );
 }
 
 /// `countDistinct_eq_count_of_dedup`: `COUNT(DISTINCT x)` is planned as `GROUP BY keys, x`
@@ -6724,7 +6844,25 @@ fn derived_tables_in_from_clause_across_pipelines() {
         "expected correlated sibling reference in FROM subquery to be rejected"
     );
 
-    // 5. Reading stdin twice via derived table join is rejected.
+    // 5. Reading stdin twice via derived table join spools stdin once and matches file execution.
+    let double_stdin_sql =
+        "select x.id from (select id from it) x join (select id from it) y on x.id = y.id order by x.id";
+    let double_file = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:jsonl={}", a_path.display()),
+            double_stdin_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        double_file.status.success(),
+        "file baseline failed: {}",
+        String::from_utf8_lossy(&double_file.stderr)
+    );
     let double_stdin = Command::new(env!("CARGO_BIN_EXE_logq"))
         .args([
             "query",
@@ -6732,14 +6870,19 @@ fn derived_tables_in_from_clause_across_pipelines() {
             "json",
             "--table",
             "it:jsonl=stdin",
-            "select x.id from (select id from it) x join (select id from it) y on x.id = y.id",
+            double_stdin_sql,
         ])
         .stdin(Stdio::from(std::fs::File::open(&a_path).unwrap()))
         .output()
         .unwrap();
     assert!(
-        !double_stdin.status.success(),
-        "expected double stdin read across derived tables to be rejected"
+        double_stdin.status.success(),
+        "double stdin read across derived tables failed: {}",
+        String::from_utf8_lossy(&double_stdin.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&double_stdin.stdout),
+        String::from_utf8_lossy(&double_file.stdout)
     );
 }
 

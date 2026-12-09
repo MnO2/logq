@@ -21,6 +21,7 @@ mod expression;
 mod node;
 mod pipeline_choice;
 mod row_build;
+mod stdin_spool;
 
 pub(crate) use accumulator::*;
 pub use aggregate::*;

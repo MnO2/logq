@@ -223,117 +223,6 @@ fn rebuild_and_tree(conjuncts: Vec<ast::Expression>) -> Option<ast::Expression> 
     }
 }
 
-/// How many times the plan reads standard input: every stdin scan, including those of
-/// subqueries, set-operation branches and each use of a CTE.
-pub(super) fn stdin_reads(node: &types::Node) -> usize {
-    fn named(named: &types::Named) -> usize {
-        match named {
-            types::Named::Expression(e, _) => expression(e),
-            types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => 0,
-        }
-    }
-    fn expression(e: &types::Expression) -> usize {
-        match e {
-            types::Expression::Constant(_) | types::Expression::Variable(_) => 0,
-            types::Expression::Logic(f) => formula(f),
-            types::Expression::Function(_, args) => args.iter().map(named).sum(),
-            types::Expression::Branch(branches, otherwise) => {
-                branches.iter().map(|(f, e)| formula(f) + expression(e)).sum::<usize>()
-                    + otherwise.as_deref().map_or(0, expression)
-            }
-            types::Expression::Cast(inner, _) => expression(inner),
-            types::Expression::Subquery(node) => stdin_reads(node),
-            types::Expression::Coalesce(exprs) => exprs.iter().map(expression).sum(),
-            types::Expression::NullIf(l, r) => expression(l) + expression(r),
-        }
-    }
-    fn formula(f: &types::Formula) -> usize {
-        match f {
-            types::Formula::InfixOperator(_, l, r) => formula(l) + formula(r),
-            types::Formula::PrefixOperator(_, inner) => formula(inner),
-            types::Formula::Constant(_) => 0,
-            types::Formula::Predicate(_, l, r)
-            | types::Formula::Like(l, r)
-            | types::Formula::NotLike(l, r)
-            | types::Formula::ILike(l, r)
-            | types::Formula::NotILike(l, r) => expression(l) + expression(r),
-            types::Formula::IsNull(e)
-            | types::Formula::IsNotNull(e)
-            | types::Formula::IsMissing(e)
-            | types::Formula::IsNotMissing(e)
-            | types::Formula::ExpressionPredicate(e) => expression(e),
-            types::Formula::In(e, list) | types::Formula::NotIn(e, list) => {
-                expression(e) + list.iter().map(expression).sum::<usize>()
-            }
-            types::Formula::InSubquery(e, node) | types::Formula::NotInSubquery(e, node) => {
-                expression(e) + stdin_reads(node)
-            }
-            types::Formula::Exists(node) => stdin_reads(node),
-            types::Formula::Between { expr, lower, upper, .. } => {
-                expression(expr) + expression(lower) + expression(upper)
-            }
-        }
-    }
-    fn aggregate(a: &types::NamedAggregate) -> usize {
-        match &a.aggregate {
-            types::Aggregate::Avg(n)
-            | types::Aggregate::Count(n)
-            | types::Aggregate::First(n)
-            | types::Aggregate::Last(n)
-            | types::Aggregate::Max(n)
-            | types::Aggregate::Min(n)
-            | types::Aggregate::Sum(n)
-            | types::Aggregate::CountDistinct(n)
-            | types::Aggregate::SumDistinct(n)
-            | types::Aggregate::AvgDistinct(n)
-            | types::Aggregate::ApproxCountDistinct(n)
-            | types::Aggregate::GroupAs(n) => named(n),
-            types::Aggregate::PercentileDisc(..) | types::Aggregate::ApproxPercentile(..) => 0,
-        }
-    }
-    match node {
-        types::Node::DataSource(ds, _) => usize::from(matches!(ds, common::DataSource::Stdin(..))),
-        types::Node::Filter(f, child) => formula(f) + stdin_reads(child),
-        types::Node::Map(list, child) => list.iter().map(named).sum::<usize>() + stdin_reads(child),
-        types::Node::GroupBy(_, aggregates, child) => {
-            aggregates.iter().map(aggregate).sum::<usize>() + stdin_reads(child)
-        }
-        types::Node::Limit(_, child)
-        | types::Node::Offset(_, child)
-        | types::Node::OrderBy(_, _, child)
-        | types::Node::Distinct(child)
-        | types::Node::Alias(_, _, child) => stdin_reads(child),
-        types::Node::CrossJoin(l, r)
-        | types::Node::Union(l, r)
-        | types::Node::Intersect(l, r, _)
-        | types::Node::Except(l, r, _) => stdin_reads(l) + stdin_reads(r),
-        types::Node::LeftJoin(l, r, on) => stdin_reads(l) + stdin_reads(r) + formula(on),
-        types::Node::HashJoin {
-            left, right, residual, ..
-        } => stdin_reads(left) + stdin_reads(right) + residual.as_deref().map_or(0, formula),
-    }
-}
-
-fn node_reads_stdin(node: &types::Node) -> bool {
-    match node {
-        types::Node::DataSource(ds, _) => matches!(ds, common::DataSource::Stdin(..)),
-        types::Node::Filter(_, child)
-        | types::Node::Map(_, child)
-        | types::Node::GroupBy(_, _, child)
-        | types::Node::Limit(_, child)
-        | types::Node::Offset(_, child)
-        | types::Node::OrderBy(_, _, child)
-        | types::Node::Distinct(child)
-        | types::Node::Alias(_, _, child) => node_reads_stdin(child),
-        types::Node::CrossJoin(l, r)
-        | types::Node::LeftJoin(l, r, _)
-        | types::Node::HashJoin { left: l, right: r, .. }
-        | types::Node::Union(l, r)
-        | types::Node::Intersect(l, r, _)
-        | types::Node::Except(l, r, _) => node_reads_stdin(l) || node_reads_stdin(r),
-    }
-}
-
 fn build_table_ref_node(
     ctx: &PlanCtx<'_>,
     table_ref: TableReference,
@@ -405,9 +294,6 @@ pub(super) fn build_from_node(
                 let mut node = build_table_ref_node(ctx, ref0, true)?;
                 for table_ref in iter {
                     let right = build_table_ref_node(ctx, table_ref, true)?;
-                    if node_reads_stdin(&right) {
-                        return Err(ParseError::StdinInJoinRightSide);
-                    }
                     node = types::Node::CrossJoin(Box::new(node), Box::new(right));
                 }
                 Ok(node)
@@ -423,9 +309,6 @@ pub(super) fn build_from_node(
             let right_alias = get_alias_for_ref(&right);
             let left_node = build_from_node(ctx, *left, true)?;
             let right_node = build_table_ref_node(ctx, right, true)?;
-            if node_reads_stdin(&right_node) {
-                return Err(ParseError::StdinInJoinRightSide);
-            }
             match join_type {
                 JoinType::Cross => Ok(types::Node::CrossJoin(Box::new(left_node), Box::new(right_node))),
                 JoinType::Full => Err(ParseError::UnsupportedJoinType(

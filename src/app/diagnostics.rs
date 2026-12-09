@@ -312,7 +312,7 @@ pub(super) fn render_planning_error(
             "invalid FROM clause",
             Some("check the table name and alias".to_string()),
         ),
-        ParseError::StdinInJoinRightSide | ParseError::UnsupportedJoinType(_) => (
+        ParseError::UnsupportedJoinType(_) => (
             find_identifier(query, "join"),
             "invalid JOIN",
             Some("check the join type and input tables".to_string()),
@@ -341,11 +341,6 @@ pub(super) fn render_planning_error(
             find_identifier(query, "order"),
             "ORDER BY outside the query output",
             Some("order by an output column name shared across branches, or alias branches to match".to_string()),
-        ),
-        ParseError::StdinReadMoreThanOnce(_) => (
-            0,
-            "stdin read more than once",
-            Some("save the input to a file and query the file, or read stdin in one place only".to_string()),
         ),
         ParseError::CorrelatedSubquery(_) => (
             subquery_offset(query),

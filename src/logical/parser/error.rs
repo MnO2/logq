@@ -26,18 +26,12 @@ pub enum ParseError {
     UnknownTable(String, String),
     #[error("unknown column `{0}`. Available columns: {1}")]
     UnknownColumn(String, String),
-    #[error("Stdin cannot be used as the right side of a join (it can only be read once)")]
-    StdinInJoinRightSide,
     #[error("SELECT * with GROUP BY is not supported for jsonl or multi-table queries (no fixed schema to expand)")]
     StarGroupByUnsupported,
     #[error("{0}")]
     UnsupportedJoinType(String),
     #[error("scalar subquery must return exactly one column, but its SELECT list has {0}")]
     ScalarSubqueryColumns(usize),
-    #[error(
-        "Stdin can only be read once, but this query reads it {0} times (a subquery, a set operation or a repeated CTE reads it again)"
-    )]
-    StdinReadMoreThanOnce(usize),
     #[error("ORDER BY `{0}` must name a column of the SELECT DISTINCT list")]
     OrderByNotInDistinct(String),
     #[error("ORDER BY `{0}` must name an output column or a GROUP BY key of the aggregate query")]
