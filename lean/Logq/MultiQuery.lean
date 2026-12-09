@@ -214,7 +214,7 @@ def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
           fun l => equiKeys.map fun (lk, _) => l.get lk,
           fun r => equiKeys.map fun (_, rk) => r.get rk,
           fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
-          fun l => prefixRow leftTbl l ++ firstRowNullBare rightRows ++ bareEntries l )
+          fun l => prefixRow leftTbl l ++ bareEntries l ++ firstRowNullBare rightRows )
     let resFn : Row → Row → Except EvalError Truth := fun l r =>
       match residual with
       | none => .ok (some true)
@@ -628,7 +628,7 @@ def runMultiQueryChunked (env : TableEnv) (chunks : ChunkEnv) : MultiQuery → E
             fun l => equiKeys.map fun (lk, _) => l.get lk,
             fun r => equiKeys.map fun (_, rk) => r.get rk,
             fun l r => prefixRow leftTbl l ++ prefixRow rightTbl r ++ bareEntries r ++ bareEntries l,
-            fun l => prefixRow leftTbl l ++ firstRowNullBare (env.get rightTbl) ++ bareEntries l )
+            fun l => prefixRow leftTbl l ++ bareEntries l ++ firstRowNullBare (env.get rightTbl) )
       let resFn : Row → Row → Except EvalError Truth := fun l r =>
         match residual with
         | none => .ok (some true)

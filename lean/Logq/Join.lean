@@ -2047,6 +2047,31 @@ theorem gatherBarePreferLeft_eq_merge (bVal aVal : Value) (matched unmatchedNull
       mergeBareValue (if matched then aVal else if unmatchedNull then .null else .missing) bVal := by
   cases matched <;> cases bVal <;> simp [gatherBarePreferLeft, mergeBareValue]
 
+/-- Row-mode unmatched outer-join merge (`a.merge_unmatched(null_b)`): preserves `a`'s own
+non-`MISSING` field value and only falls back to `null_b`'s synthetic `NULL` when `a` lacks the
+field. -/
+def mergeBareUnmatched (aVal nullBVal : Value) : Value :=
+  if aVal != .missing then aVal else nullBVal
+
+/-- Model of `HashJoinTable::gather_bare_with_fallback`
+(`src/execution/batch_hash_join/build_column.rs`): on matched rows right shadows left (falling
+back to left when right is `MISSING`), while on unmatched `LEFT JOIN` rows left's non-`MISSING`
+value is preserved and only absent left fields receive right's row-0 `NULL` padding. -/
+def gatherBareLeftJoin (aVal : Value) (matched : Bool) (bVal : Value) (unmatchedNull : Bool) : Value :=
+  if !matched then
+    if aVal != .missing then aVal
+    else if unmatchedNull then .null else .missing
+  else if bVal == .missing then aVal else bVal
+
+/-- **`gather_bare_with_fallback` matches row-mode `a.merge(b)` on matched rows and
+`a.merge_unmatched(null_b)` on unmatched `LEFT JOIN` rows.** -/
+theorem gatherBareLeftJoin_eq_merge (aVal bVal : Value) (matched unmatchedNull : Bool) :
+    gatherBareLeftJoin aVal matched bVal unmatchedNull =
+      if matched then mergeBareValue aVal bVal
+      else mergeBareUnmatched aVal (if unmatchedNull then .null else .missing) := by
+  cases matched <;> cases aVal <;> cases bVal <;>
+    simp [gatherBareLeftJoin, mergeBareValue, mergeBareUnmatched]
+
 section Chained3
 
 variable {α β γ δ ω ε : Type}

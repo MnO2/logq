@@ -376,7 +376,7 @@ impl Node {
                 if !scoped.is_some_and(|sp| sp.by_alias.contains_key(alias)) {
                     return Err(BatchFallback {
                         node: "Alias",
-                        reason: "aliased CTE requires explicit column projection".to_string(),
+                        reason: "aliased CTE or subquery requires explicit column projection".to_string(),
                     });
                 }
                 let child_proj = child.required_json_projection(variables);

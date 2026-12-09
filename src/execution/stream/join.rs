@@ -317,11 +317,11 @@ impl RecordStream for LeftJoinStream {
             }
 
             // If we just finished scanning right for a left row and found no match,
-            // emit left row with NULL padding for right columns
+            // emit left row with NULL padding for right-only columns (preserving left's own values)
             if self.current_left.is_some() && !self.matched {
                 let left = self.current_left.take().unwrap();
                 let null_right = self.null_padded_right_record();
-                let merged = left.merge(&null_right);
+                let merged = left.merge_unmatched(&null_right);
                 // Now fall through to get next left row on next call
                 // But first return this result
                 return Ok(Some(merged));
@@ -627,6 +627,14 @@ impl HashJoinStream {
         }
     }
 
+    fn merge_unmatched_records(&self, left: &Record, null_right: &Record) -> Record {
+        if self.join_type == LogicalJoinType::Right {
+            null_right.merge(left)
+        } else {
+            left.merge_unmatched(null_right)
+        }
+    }
+
     /// Ensure synthetic unit-test records without `ProjectionStream` bindings still expose
     /// key-path table aliases in `scopes` when evaluating residual predicates.
     fn residual_scopes(&self, merged: &Record, left: &Record, right: &Record) -> Option<Variables> {
@@ -863,7 +871,7 @@ impl GraceBackend for RowGraceBackend<'_> {
             }
             if !matched {
                 if let Some(ref nr) = self.null_right {
-                    let merged = self.stream.merge_records(&left_rec, nr);
+                    let merged = self.stream.merge_unmatched_records(&left_rec, nr);
                     (left_seq, 0u32, merged).encode(run_writer.row());
                     run_writer.end_row()?;
                 }
@@ -938,7 +946,7 @@ impl RecordStream for HashJoinStream {
                 if matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
                     let left = self.current_left.take().unwrap();
                     let null_right = self.null_padded_right_record();
-                    return Ok(Some(self.merge_records(&left, &null_right)));
+                    return Ok(Some(self.merge_unmatched_records(&left, &null_right)));
                 }
                 // INNER JOIN: just move on to next left row
             }
@@ -958,7 +966,7 @@ impl RecordStream for HashJoinStream {
                         // NULL keys never match
                         if matches!(self.join_type, LogicalJoinType::Left | LogicalJoinType::Right) {
                             let null_right = self.null_padded_right_record();
-                            return Ok(Some(self.merge_records(&left_record, &null_right)));
+                            return Ok(Some(self.merge_unmatched_records(&left_record, &null_right)));
                         }
                         // INNER: skip this row entirely
                         continue;

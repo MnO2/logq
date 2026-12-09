@@ -453,6 +453,26 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
                 Node::Map(named, Box::new(child))
             }
         }
+        Node::Alias(alias, true, child) => {
+            let child = eliminate_redundant_star_maps(*child, has_outer_projection);
+            // Collapse `Alias(s, true, DataSource(ds, []))` (e.g. `SELECT s.k FROM (SELECT * FROM it) s`)
+            // directly into a scoped `DataSource` so JSON/CSV column pruning and morsel parallelism apply.
+            if let Node::DataSource(ds, bindings) = child {
+                if bindings.is_empty() {
+                    return Node::DataSource(
+                        ds,
+                        vec![crate::common::types::Binding {
+                            path_expr: PathExpr::new(vec![]),
+                            name: alias,
+                            idx_name: None,
+                            preserve_source: true,
+                        }],
+                    );
+                }
+                return Node::Alias(alias, true, Box::new(Node::DataSource(ds, bindings)));
+            }
+            Node::Alias(alias, true, Box::new(child))
+        }
         Node::GroupBy(keys, aggs, child) => {
             Node::GroupBy(keys, aggs, Box::new(eliminate_redundant_star_maps(*child, true)))
         }

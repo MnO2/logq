@@ -361,11 +361,21 @@ fn test_parse_query_with_group_by() {
             types::Expression::Variable(path_expr_a),
             Some("a".to_string()),
         )),
-        None,
+        Some("__logq_agg_1".to_string()),
     )];
 
     let fields = vec![path_expr_b.clone()];
-    let expected = types::Node::GroupBy(fields, named_aggregates, Box::new(filter));
+    let group_by = types::Node::GroupBy(fields, named_aggregates, Box::new(filter));
+    let expected = types::Node::Map(
+        vec![
+            types::Named::Expression(
+                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("__logq_agg_1".to_string())])),
+                Some("_1".to_string()),
+            ),
+            types::Named::Expression(types::Expression::Variable(path_expr_b), Some("b".to_string())),
+        ],
+        Box::new(group_by),
+    );
 
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let data_sources: common::DataSourceRegistry = vec![(

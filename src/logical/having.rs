@@ -232,6 +232,10 @@ fn check_no_nested_aggregates(expression: &Expression) -> ParseResult<()> {
 struct GroupKeyInfo {
     effective_expr: Expression,
     key_name: String,
+    /// Raw column attribute name when the `GROUP BY` item was an unaliased column reference
+    /// (not substituted from a `SELECT` alias). On the compound-rewrite path, keeping this
+    /// raw name on the inner `GroupBy` lets both `HAVING k ...` and `HAVING k0 ...` resolve.
+    raw_name: Option<String>,
 }
 
 fn match_group_key_exact(expr: &Expression, keys: &[GroupKeyInfo], local_aliases: &HashSet<String>) -> Option<String> {
@@ -396,13 +400,38 @@ impl CompoundBinder<'_> {
     }
 }
 
-/// Detect and rewrite `SELECT` lists containing compound aggregate expressions (e.g.,
-/// `round(avg(lat), 2)`, `sum(err) * 100.0 / count(*)`, `upper(k)`) into an inner `GroupBy`
-/// over bare keys and bare aggregates plus a post-`GroupBy`/`HAVING` `Map`.
+fn expr_references_bare_outside_agg(expr: &Expression, target: &str) -> bool {
+    if aggregate_call_parts(expr).is_some() {
+        return false;
+    }
+    if let Expression::Column(path) = expr {
+        if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(name)] if name == target) {
+            return true;
+        }
+    }
+    let mut found = false;
+    expr.for_each_child(|child| {
+        if !found && expr_references_bare_outside_agg(child, target) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Detect and rewrite grouped/aggregate `SELECT` lists whose output shape does not match the
+/// natural `GroupBy` layout (compound expressions like `round(avg(lat), 2)`, aggregates before
+/// group keys like `SELECT count(*) AS c, k ... GROUP BY k`, repeated group keys like
+/// `SELECT k AS k0, k AS k1 ... GROUP BY k`, omitted group keys, or `HAVING` referencing an
+/// unaliased raw group key renamed in `SELECT`) into an inner `GroupBy` plus a post-`HAVING`
+/// `Map` in exact `SELECT` column order.
 ///
-/// Returns `Ok(None)` when every `SELECT` item is already a bare aggregate, bare group key,
-/// or `GROUP AS` reference, leaving all existing plans unchanged.
-pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> ParseResult<Option<CompoundSelectRewrite>> {
+/// Returns `Ok(None)` when the `SELECT` list already matches the natural `GroupBy` output
+/// (`group_keys[0..K]` in order with matching names, followed only by bare aggregates / `GROUP AS`),
+/// leaving zero-overhead plans unchanged.
+pub(super) fn rewrite_compound_select(
+    query: &mut ast::SelectStatement,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+) -> ParseResult<Option<CompoundSelectRewrite>> {
     let ast::SelectClause::SelectExpressions(ref select_exprs) = query.select_clause else {
         return Ok(None);
     };
@@ -425,6 +454,7 @@ pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> Parse
             })
         })
         .collect();
+    let referenced_input_columns = super::parser::binder::collect_referenced_input_columns(query, &local_aliases);
     let group_as = query
         .group_by_exprs_opt
         .as_ref()
@@ -451,13 +481,29 @@ pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> Parse
             if r.as_clause.is_none() {
                 if let Expression::Column(path) = &effective_expr {
                     if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
-                        if let Some(aliased) = select_alias_to_expr.get(name) {
-                            substituted_alias = Some(name.clone());
-                            effective_expr = aliased.clone();
+                        // Input columns take precedence over self-shadowing SELECT aliases
+                        // (e.g. `SELECT k + 1 AS k ... GROUP BY k` groups by input `k`, matching SQL/DuckDB).
+                        let is_input_col = referenced_input_columns.contains(name)
+                            || fixed_schema.is_some_and(|s| s.field_index(name).is_some());
+                        if !is_input_col {
+                            if let Some(aliased) = select_alias_to_expr.get(name) {
+                                substituted_alias = Some(name.clone());
+                                effective_expr = aliased.clone();
+                            }
                         }
                     }
                 }
             }
+            let raw_name = if r.as_clause.is_none() && substituted_alias.is_none() {
+                match &effective_expr {
+                    Expression::Column(path) if matches!(path.path_segments.last(), Some(PathSegment::AttrName(_))) => {
+                        Some(path.unwrap_last())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let key_name = substituted_alias
                 .or_else(|| r.as_clause.clone())
                 .or_else(|| {
@@ -466,26 +512,59 @@ pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> Parse
                         .find(|(se, _)| *se == &effective_expr)
                         .map(|(_, alias)| (*alias).to_string())
                 })
-                .unwrap_or_else(|| match &effective_expr {
-                    Expression::Column(path) if matches!(path.path_segments.last(), Some(PathSegment::AttrName(_))) => {
-                        path.unwrap_last()
-                    }
-                    _ => format!("_{}", pos + 1),
-                });
+                .or_else(|| raw_name.clone())
+                .unwrap_or_else(|| format!("_{}", pos + 1));
             group_keys.push(GroupKeyInfo {
                 effective_expr,
                 key_name,
+                raw_name,
             });
         }
     }
 
-    let needs_rewrite = select_exprs.iter().any(|se| match se {
-        SelectExpression::Star => false,
-        SelectExpression::Expression(expr, _) => {
-            if aggregate_call_parts(expr).is_some() {
+    let has_star = select_exprs.iter().any(|se| matches!(se, SelectExpression::Star));
+    if has_star {
+        return Ok(None);
+    }
+    let matches_natural_groupby = if select_exprs.len() < group_keys.len() {
+        false
+    } else {
+        let mut seen_natural_keys: HashSet<&str> = HashSet::new();
+        let keys_unique = group_keys.iter().all(|k| seen_natural_keys.insert(k.key_name.as_str()));
+        let having_uses_renamed_raw = query.having_expr_opt.as_ref().is_some_and(|h| {
+            group_keys.iter().any(|k| {
+                k.raw_name
+                    .as_deref()
+                    .is_some_and(|raw| raw != k.key_name && expr_references_bare_outside_agg(&h.expr, raw))
+            })
+        });
+        let prefix_matches = group_keys.iter().zip(select_exprs.iter()).all(|(key, se)| {
+            let SelectExpression::Expression(expr, alias) = se else {
+                return false;
+            };
+            if aggregate_call_parts(expr).is_some() || has_aggregate(expr) {
                 return false;
             }
-            if has_aggregate(expr) {
+            if match_group_key_exact(expr, std::slice::from_ref(key), &local_aliases).is_none() {
+                return false;
+            }
+            let out_name = alias
+                .as_deref()
+                .or_else(|| match expr.as_ref() {
+                    Expression::Column(path) => match path.path_segments.last() {
+                        Some(PathSegment::AttrName(s)) => Some(s.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or(key.key_name.as_str());
+            out_name == key.key_name
+        });
+        let suffix_matches = select_exprs[group_keys.len()..].iter().all(|se| {
+            let SelectExpression::Expression(expr, _) = se else {
+                return false;
+            };
+            if aggregate_call_parts(expr).is_some() {
                 return true;
             }
             if let Some(ga) = group_as {
@@ -494,25 +573,24 @@ pub(super) fn rewrite_compound_select(query: &mut ast::SelectStatement) -> Parse
                     Expression::Column(path)
                         if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(v)] if v == ga)
                 ) {
-                    return false;
+                    return true;
                 }
             }
-            if match_group_key_exact(expr, &group_keys, &local_aliases).is_some() {
-                return false;
-            }
-            // Compound non-aggregate expression alongside GROUP BY or an aggregate
-            // (e.g. `SELECT upper(k), count(*) ... GROUP BY k` or `SELECT 1, count(*) ...`).
-            // Bare non-key columns fall through to the existing `GroupByFieldsMismatch` check.
-            !matches!(expr.as_ref(), Expression::Column(_))
-        }
-    });
+            false
+        });
+        keys_unique && !having_uses_renamed_raw && prefix_matches && suffix_matches
+    };
 
-    if !needs_rewrite {
+    if matches_natural_groupby {
         return Ok(None);
     }
 
-    if select_exprs.iter().any(|se| matches!(se, SelectExpression::Star)) {
-        return Err(ParseError::StarGroupByUnsupported);
+    // Prefer the raw column name on the inner `GroupBy` when unaliased in `GROUP BY` so
+    // `HAVING k ...` resolves directly while `HAVING <alias> ...` substitutes via `post_alias_exprs`.
+    for key in &mut group_keys {
+        if let Some(ref raw) = key.raw_name {
+            key.key_name = raw.clone();
+        }
     }
 
     let mut reserved = reserved_names(query);

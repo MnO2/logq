@@ -222,7 +222,7 @@ pub(super) fn collect_query_aliases(
 /// Collect bare input column names referenced in `JOIN ON`, `WHERE`, or `SELECT` expressions so
 /// dynamic-schema `ORDER BY` expressions can distinguish known input columns from newly
 /// introduced `SELECT` aliases.
-pub(super) fn collect_referenced_input_columns(
+pub(in crate::logical) fn collect_referenced_input_columns(
     query: &ast::SelectStatement,
     local_aliases: &HashSet<String>,
 ) -> HashSet<String> {

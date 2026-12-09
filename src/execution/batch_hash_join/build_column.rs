@@ -941,9 +941,10 @@ impl BuildColumn {
         }
     }
 
-    /// Bare right-column gather with left bare-column fallback whenever right is absent
-    /// (on matched rows where right didn't contain the field, or unmatched LEFT JOIN rows
-    /// where row 0 of right didn't contain the field), matching `Record::merge`.
+    /// Bare right-column gather with left bare-column fallback whenever right is absent:
+    /// on matched rows right shadows left (falling back to left when right is `MISSING`),
+    /// while on unmatched `LEFT JOIN` rows left's own non-`MISSING` value is preserved and
+    /// only absent left fields fall back to right's row-0 `NULL` padding (`Record::merge_unmatched`).
     pub(super) fn gather_bare_with_fallback(
         &self,
         right_indices: &[u32],
@@ -957,10 +958,13 @@ impl BuildColumn {
         let mut out_missing = Bitmap::all_set(n);
         for (dst, (&r, &l)) in right_indices.iter().zip(left_indices.iter()).enumerate() {
             let val = if r == NO_ROW {
-                if unmatched_null {
+                let lv = BatchToRowAdapter::extract_value(left_col, l as usize);
+                if !matches!(lv, Value::Missing) {
+                    lv
+                } else if unmatched_null {
                     Value::Null
                 } else {
-                    BatchToRowAdapter::extract_value(left_col, l as usize)
+                    Value::Missing
                 }
             } else {
                 let rv = self.extract_value(r as usize);

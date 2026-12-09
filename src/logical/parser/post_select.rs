@@ -22,8 +22,12 @@ pub(super) struct PostSelectClauses<'a> {
     /// True for `Query::Ordered` (set operations / parenthesized queries) where `ORDER BY`
     /// evaluates strictly on the child query's output rows rather than raw table inputs.
     pub(super) post_only_scope: bool,
-    /// Hidden aggregate columns kept alive through `HAVING` for `ORDER BY` expressions.
+    /// Hidden aggregate or unselected `GROUP BY` columns kept alive through `HAVING` for
+    /// `ORDER BY` expressions.
     pub(super) order_agg_hidden: Vec<String>,
+    /// Output-column metadata for unselected `GROUP BY` keys carried in `order_agg_hidden`,
+    /// enabling qualified `ORDER BY a.k` resolution without leaking them into visible output.
+    pub(super) order_hidden_keys: Vec<order_by::OutputColumn>,
     /// Output column names in `SELECT` clause order for aggregate queries, so positional
     /// `ORDER BY 1, 2` follows `SELECT` order even when aggregates precede `GROUP BY` keys.
     pub(super) positional_names: Option<Vec<String>>,
@@ -201,6 +205,7 @@ struct OrderByBinder<'a> {
     output_columns: Option<&'a [order_by::OutputColumn]>,
     positional_names: &'a Option<Vec<String>>,
     order_agg_hidden: &'a [String],
+    order_hidden_keys: &'a [order_by::OutputColumn],
     table_aliases: &'a HashSet<String>,
     referenced_input_columns: &'a HashSet<String>,
     fixed_schema: Option<LogSchema>,
@@ -369,7 +374,15 @@ impl<'a> OrderByBinder<'a> {
         };
         match order_by::resolve_with_aliases(columns, &key, self.table_aliases) {
             order_by::OrderKey::Output(path) => Ok(path),
-            order_by::OrderKey::Input if self.aggregate => Err(ParseError::OrderByNotGrouped(order_by::display(&key))),
+            order_by::OrderKey::Input if self.aggregate => {
+                if let order_by::OrderKey::Output(path) =
+                    order_by::resolve_with_aliases(self.order_hidden_keys, &key, self.table_aliases)
+                {
+                    Ok(path)
+                } else {
+                    Err(ParseError::OrderByNotGrouped(order_by::display(&key)))
+                }
+            }
             order_by::OrderKey::Input if self.distinct => {
                 Err(ParseError::OrderByNotInDistinct(order_by::display(&key)))
             }
@@ -412,7 +425,13 @@ impl<'a> OrderByBinder<'a> {
                 Some(columns) => match order_by::resolve_with_aliases(columns, path, self.table_aliases) {
                     order_by::OrderKey::Output(resolved) => Ok(resolved),
                     order_by::OrderKey::Input if self.aggregate => {
-                        Err(ParseError::OrderByNotGrouped(order_by::display(path)))
+                        if let order_by::OrderKey::Output(resolved) =
+                            order_by::resolve_with_aliases(self.order_hidden_keys, path, self.table_aliases)
+                        {
+                            Ok(resolved)
+                        } else {
+                            Err(ParseError::OrderByNotGrouped(order_by::display(path)))
+                        }
                     }
                     order_by::OrderKey::Input if self.distinct => {
                         Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
@@ -661,6 +680,7 @@ pub(super) fn apply_order_offset_limit(
             output_columns,
             positional_names: &clauses.positional_names,
             order_agg_hidden: &clauses.order_agg_hidden,
+            order_hidden_keys: &clauses.order_hidden_keys,
             table_aliases: clauses.table_aliases,
             referenced_input_columns: clauses.referenced_input_columns,
             fixed_schema: fixed_schema_for_ctx(plan_ctx),

@@ -296,6 +296,9 @@ trait FieldCollector {
     fn path(&mut self, path: &PathExpr);
     fn root(&mut self, name: &str);
     fn all(&mut self);
+    fn star(&mut self) {
+        self.all();
+    }
 }
 
 impl FieldCollector for HashSet<String> {
@@ -462,7 +465,10 @@ fn collect_named_fields(named: &Named, out: &mut impl FieldCollector) {
         Named::Expression(expr, _) => {
             collect_expr_fields(expr, out);
         }
-        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => {
+        Named::Star | Named::StarExcept(_) => {
+            out.star();
+        }
+        Named::QualifiedStar(_) => {
             out.all();
         }
     }
@@ -735,6 +741,9 @@ impl ScopedProjections {
 struct ScopedCollector<'a> {
     /// `(alias, preserve_bare)` for every leaf table in the scoped subtree.
     aliases: &'a [(String, bool)],
+    /// `true` when every scoped leaf is a `Node::Alias` (CTE or derived table with its own closed
+    /// projection) rather than a dynamic `DataSource`, so outer `SELECT *` can still run in batch.
+    allow_star: bool,
     projections: ScopedProjections,
     unsupported: bool,
 }
@@ -809,6 +818,12 @@ impl FieldCollector for ScopedCollector<'_> {
     fn all(&mut self) {
         self.unsupported = true;
     }
+
+    fn star(&mut self) {
+        if !self.allow_star {
+            self.unsupported = true;
+        }
+    }
 }
 
 /// Extract per-table projections for a query containing aliased `DataSource`s (such as
@@ -858,12 +873,14 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
     }
 
     // Collect `(alias, preserve_bare)` for all leaf `DataSource`s under the scoped root,
-    // tracking aliases that can be NULL-padded by an enclosing outer join.
+    // tracking aliases that can be NULL-padded by an enclosing outer join and whether any
+    // leaf is a direct `DataSource` (which cannot run `SELECT *` in batch without column pruning).
     fn collect_aliases(
         node: &Node,
         nullable: bool,
         out: &mut Vec<(String, bool)>,
         nullable_aliases: &mut HashSet<String>,
+        has_datasource_leaf: &mut bool,
     ) -> bool {
         match node {
             Node::DataSource(_, bindings) => {
@@ -881,6 +898,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                 if nullable {
                     nullable_aliases.insert(b.name.clone());
                 }
+                *has_datasource_leaf = true;
                 out.push((b.name.clone(), b.preserve_source));
                 true
             }
@@ -900,7 +918,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
             | Node::Limit(_, source)
             | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
-            | Node::Distinct(source) => collect_aliases(source, nullable, out, nullable_aliases),
+            | Node::Distinct(source) => collect_aliases(source, nullable, out, nullable_aliases, has_datasource_leaf),
             Node::HashJoin {
                 left, right, join_type, ..
             } => {
@@ -909,8 +927,8 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                 // and the nullable build side in `right`.
                 let left_null = nullable;
                 let right_null = nullable || matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right);
-                collect_aliases(left, left_null, out, nullable_aliases)
-                    && collect_aliases(right, right_null, out, nullable_aliases)
+                collect_aliases(left, left_null, out, nullable_aliases, has_datasource_leaf)
+                    && collect_aliases(right, right_null, out, nullable_aliases, has_datasource_leaf)
             }
             Node::CrossJoin(..) | Node::LeftJoin(..) | Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
                 false
@@ -921,12 +939,21 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
     let scoped_root = find_scoped_root(node)?;
     let mut aliases = Vec::new();
     let mut nullable_aliases = HashSet::new();
-    if !collect_aliases(scoped_root, false, &mut aliases, &mut nullable_aliases) || aliases.is_empty() {
+    let mut has_datasource_leaf = false;
+    if !collect_aliases(
+        scoped_root,
+        false,
+        &mut aliases,
+        &mut nullable_aliases,
+        &mut has_datasource_leaf,
+    ) || aliases.is_empty()
+    {
         return None;
     }
 
     let mut collector = ScopedCollector {
         aliases: &aliases,
+        allow_star: !has_datasource_leaf && aliases.len() == 1,
         projections: ScopedProjections::default(),
         unsupported: false,
     };

@@ -2,7 +2,7 @@
 //! projection, binds HAVING, and places Filter, Map, GroupBy, Distinct, OrderBy, Limit, joins
 //! and set operations according to query semantics.
 
-mod binder;
+pub(super) mod binder;
 mod error;
 mod expr;
 mod from;
@@ -209,6 +209,7 @@ pub(super) fn parse_query_top_with_ctes(
                     aggregate: false,
                     post_only_scope: true,
                     order_agg_hidden: Vec::new(),
+                    order_hidden_keys: Vec::new(),
                     positional_names: None,
                     table_aliases: &scope.local_aliases,
                     referenced_input_columns: &scope.referenced_input_columns,
@@ -238,13 +239,145 @@ pub(super) fn qualified_star_prefix(select_expr: &ast::SelectExpression) -> Opti
     }
 }
 
-fn select_has_qualified_star(select_clause: &ast::SelectClause) -> bool {
-    match select_clause {
-        ast::SelectClause::SelectExpressions(expressions) => {
-            expressions.iter().any(|e| qualified_star_prefix(e).is_some())
+fn expr_references_single_table_alias(expr: &ast::Expression, alias: &str, has_explicit_alias: bool) -> bool {
+    if let ast::Expression::Column(path) = expr {
+        if let Some(PathSegment::AttrName(first)) = path.path_segments.first() {
+            if first == alias && (path.path_segments.len() >= 2 || has_explicit_alias) {
+                return true;
+            }
         }
-        ast::SelectClause::ValueConstructor(_) => false,
     }
+    let mut found = false;
+    expr.for_each_child(|child| {
+        if !found && expr_references_single_table_alias(child, alias, has_explicit_alias) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether a single-table `SELECT` references its table name or `AS` alias as a qualifier
+/// (`u.id`, `u.*`, `s.k`) or as an explicit whole-row alias (`SELECT x FROM it AS x`).
+/// Multi-table `FROM` clauses always bind table scopes inside `build_from_node`.
+fn single_table_scope_needed(query: &ast::SelectStatement) -> bool {
+    let ast::FromClause::Tables(refs) = &query.from_clause else {
+        return false;
+    };
+    if refs.len() != 1 {
+        return false;
+    }
+    let Some(alias) = get_alias_for_ref(&refs[0]) else {
+        return false;
+    };
+    let has_explicit_alias = refs[0].as_clause.is_some();
+    let in_select = match &query.select_clause {
+        ast::SelectClause::SelectExpressions(exprs) => exprs.iter().any(|se| match se {
+            ast::SelectExpression::Star => false,
+            ast::SelectExpression::Expression(expr, _) => {
+                expr_references_single_table_alias(expr, &alias, has_explicit_alias)
+            }
+        }),
+        ast::SelectClause::ValueConstructor(vc) => match vc {
+            ast::ValueConstructor::Expression(expr) => {
+                expr_references_single_table_alias(expr, &alias, has_explicit_alias)
+            }
+            ast::ValueConstructor::TupleConstructor(tc) => tc
+                .key_values
+                .iter()
+                .any(|(_, expr)| expr_references_single_table_alias(expr, &alias, has_explicit_alias)),
+            ast::ValueConstructor::ArrayConstructor(ac) => ac
+                .values
+                .iter()
+                .any(|expr| expr_references_single_table_alias(expr, &alias, has_explicit_alias)),
+        },
+    };
+    if in_select {
+        return true;
+    }
+    if query
+        .where_expr_opt
+        .as_ref()
+        .is_some_and(|w| expr_references_single_table_alias(&w.expr, &alias, has_explicit_alias))
+    {
+        return true;
+    }
+    if query.group_by_exprs_opt.as_ref().is_some_and(|gb| {
+        gb.exprs
+            .iter()
+            .any(|r| expr_references_single_table_alias(&r.column_expr, &alias, has_explicit_alias))
+    }) {
+        return true;
+    }
+    if query
+        .having_expr_opt
+        .as_ref()
+        .is_some_and(|h| expr_references_single_table_alias(&h.expr, &alias, has_explicit_alias))
+    {
+        return true;
+    }
+    if query.order_by_expr_opt.as_ref().is_some_and(|o| {
+        o.ordering_terms
+            .iter()
+            .any(|t| expr_references_single_table_alias(&t.expr, &alias, has_explicit_alias))
+    }) {
+        return true;
+    }
+    false
+}
+
+fn fixed_schema_for_query(
+    query: &ast::SelectStatement,
+    data_sources: &common::DataSourceRegistry,
+    ctes: &HashMap<String, types::Node>,
+) -> Option<crate::execution::log_schema::LogSchema> {
+    if data_sources.len() != 1 {
+        return None;
+    }
+    let uses_cte_or_sub =
+        query
+            .from_clause
+            .collect_table_references()
+            .iter()
+            .any(|table_ref| match &table_ref.source {
+                ast::TableSource::Subquery(_) => true,
+                ast::TableSource::Path(path_expr) => matches!(
+                    path_expr.path_segments.first(),
+                    Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
+                ),
+            });
+    if uses_cte_or_sub {
+        return None;
+    }
+    let ds = data_sources.values().next()?;
+    let format = match ds {
+        common::DataSource::File(_, format, _)
+        | common::DataSource::Files(_, format, _)
+        | common::DataSource::Stdin(format, _) => format,
+    };
+    if crate::execution::datasource::is_dynamic_format(format) {
+        return None;
+    }
+    Some(crate::execution::log_schema::LogSchema::from_format(format))
+}
+
+fn order_expr_may_reference_key(expr: &ast::Expression, key_name: &str, raw_attr: Option<&str>) -> bool {
+    if let ast::Expression::Column(path) = expr {
+        if path.path_segments.iter().any(|seg| match seg {
+            PathSegment::AttrName(n) | PathSegment::ArrayIndex(n, _) => {
+                n == key_name || raw_attr.is_some_and(|raw| n == raw)
+            }
+            _ => false,
+        }) {
+            return true;
+        }
+    }
+    let mut found = false;
+    expr.for_each_child(|child| {
+        if !found && order_expr_may_reference_key(child, key_name, raw_attr) {
+            found = true;
+        }
+    });
+    found
 }
 
 #[cfg(test)]
@@ -266,7 +399,9 @@ fn parse_query_with_ctes(
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
     expand_group_by_ordinals(&mut query)?;
-    let compound_select = super::having::rewrite_compound_select(&mut query)?;
+    let include_table_scopes = single_table_scope_needed(&query);
+    let fixed_schema = fixed_schema_for_query(&query, &data_sources, ctes);
+    let compound_select = super::having::rewrite_compound_select(&mut query, fixed_schema.as_ref())?;
     let having_rewrite = super::having::rewrite(&mut query)?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
@@ -298,7 +433,6 @@ fn parse_query_with_ctes(
             None
         }
     };
-    let include_table_scopes = select_has_qualified_star(&query.select_clause);
     let mut root = build_from_node(&plan_ctx, query.from_clause, include_table_scopes)?;
     let mut state = SelectPlanState {
         named_aggregates: Vec::new(),
@@ -309,7 +443,13 @@ fn parse_query_with_ctes(
     };
 
     if let Some(group_by) = &query.group_by_exprs_opt {
-        resolve_group_by_keys(&plan_ctx, &query.select_clause, group_by, &mut state)?;
+        resolve_group_by_keys(
+            &plan_ctx,
+            &query.select_clause,
+            group_by,
+            &scope.referenced_input_columns,
+            &mut state,
+        )?;
     }
 
     root = apply_where_clause(&plan_ctx, root, comma_join_aliases, query.where_expr_opt)?;
@@ -336,50 +476,83 @@ fn parse_query_with_ctes(
     )?;
 
     let aggregate = !state.named_aggregates.is_empty() || query.group_by_exprs_opt.is_some();
-    let (output_columns, positional_names, order_agg_hidden) = if let Some(ref compound) = compound_select {
-        let visible_names: HashSet<&str> = compound.items.iter().map(|item| item.name.as_str()).collect();
-        let mut order_agg_hidden = having_rewrite.order_hidden;
-        for name in &having_rewrite.order_referenced {
-            if !visible_names.contains(name.as_str()) && !order_agg_hidden.contains(name) {
-                order_agg_hidden.push(name.clone());
+    let (output_columns, positional_names, order_agg_hidden, order_hidden_keys) =
+        if let Some(ref compound) = compound_select {
+            let visible_names: HashSet<&str> = compound.items.iter().map(|item| item.name.as_str()).collect();
+            let mut order_agg_hidden = having_rewrite.order_hidden;
+            for name in &having_rewrite.order_referenced {
+                if !visible_names.contains(name.as_str()) && !order_agg_hidden.contains(name) {
+                    order_agg_hidden.push(name.clone());
+                }
             }
-        }
-        let cols: Vec<super::order_by::OutputColumn> = compound
-            .items
-            .iter()
-            .map(|item| {
-                if let Some(ref key_name) = item.passthrough_key {
-                    if let Some((_, key_expr)) = state.resolved_group_by.iter().find(|(k, _)| k == key_name) {
-                        return super::order_by::OutputColumn::new(item.name.clone(), key_expr);
+            let mut order_hidden_keys = Vec::new();
+            if !query.distinct {
+                if let Some(ref order_by) = query.order_by_expr_opt {
+                    for (key_name, key_expr) in &state.resolved_group_by {
+                        if visible_names.contains(key_name.as_str()) {
+                            continue;
+                        }
+                        let raw_attr = match key_expr {
+                            types::Expression::Variable(path) => match path.path_segments.last() {
+                                Some(PathSegment::AttrName(s)) => Some(s.as_str()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if order_by
+                            .ordering_terms
+                            .iter()
+                            .any(|t| order_expr_may_reference_key(&t.expr, key_name, raw_attr))
+                        {
+                            if !order_agg_hidden.contains(key_name) {
+                                order_agg_hidden.push(key_name.clone());
+                            }
+                            order_hidden_keys.push(super::order_by::OutputColumn::new(key_name.clone(), key_expr));
+                        }
                     }
                 }
-                super::order_by::OutputColumn {
-                    name: item.name.clone(),
-                    path: None,
-                    expr: None,
-                }
-            })
-            .collect();
-        let pos_names: Vec<String> = compound.items.iter().map(|item| item.name.clone()).collect();
-        (Some(cols), Some(pos_names), order_agg_hidden)
-    } else {
-        let output_columns = build_output_columns(
-            select_columns,
-            aggregate,
-            &state,
-            &having_rewrite.hidden,
-            &having_rewrite.order_hidden,
-        );
-        let positional_names = (select_columns && aggregate).then(|| {
-            state
-                .select_output_names
+            }
+            let cols: Vec<super::order_by::OutputColumn> = compound
+                .items
                 .iter()
-                .filter(|name| !having_rewrite.hidden.contains(name) && !having_rewrite.order_hidden.contains(name))
-                .cloned()
-                .collect()
-        });
-        (output_columns, positional_names, having_rewrite.order_hidden)
-    };
+                .map(|item| {
+                    if let Some(ref key_name) = item.passthrough_key {
+                        if let Some((_, key_expr)) = state.resolved_group_by.iter().find(|(k, _)| k == key_name) {
+                            return super::order_by::OutputColumn::new(item.name.clone(), key_expr);
+                        }
+                    }
+                    super::order_by::OutputColumn {
+                        name: item.name.clone(),
+                        path: None,
+                        expr: None,
+                    }
+                })
+                .collect();
+            let pos_names: Vec<String> = compound.items.iter().map(|item| item.name.clone()).collect();
+            (Some(cols), Some(pos_names), order_agg_hidden, order_hidden_keys)
+        } else {
+            let output_columns = build_output_columns(
+                select_columns,
+                aggregate,
+                &state,
+                &having_rewrite.hidden,
+                &having_rewrite.order_hidden,
+            );
+            let positional_names = (select_columns && aggregate).then(|| {
+                state
+                    .select_output_names
+                    .iter()
+                    .filter(|name| !having_rewrite.hidden.contains(name) && !having_rewrite.order_hidden.contains(name))
+                    .cloned()
+                    .collect()
+            });
+            (
+                output_columns,
+                positional_names,
+                having_rewrite.order_hidden,
+                Vec::new(),
+            )
+        };
 
     let strip_having_hidden: &[String] = if compound_select.is_some() {
         &[]
@@ -432,6 +605,7 @@ fn parse_query_with_ctes(
             aggregate,
             post_only_scope: false,
             order_agg_hidden,
+            order_hidden_keys,
             positional_names,
             table_aliases: &scope.local_aliases,
             referenced_input_columns: &scope.referenced_input_columns,

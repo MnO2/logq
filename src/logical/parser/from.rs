@@ -74,12 +74,17 @@ fn to_bindings_for_ref(
         _ => path_expr.clone(),
     };
 
-    let name = table_reference
-        .as_clause
-        .clone()
-        .or_else(|| include_base_name.then(|| get_alias_for_ref(table_reference)).flatten());
+    let preserve_source = path_expr.path_segments.is_empty();
+    let needs_binding = !preserve_source || table_reference.at_clause.is_some() || include_base_name;
+    let name = needs_binding
+        .then(|| {
+            table_reference
+                .as_clause
+                .clone()
+                .or_else(|| get_alias_for_ref(table_reference))
+        })
+        .flatten();
     if let Some(name) = name {
-        let preserve_source = path_expr.path_segments.is_empty();
         vec![common::Binding {
             path_expr,
             name,
@@ -356,8 +361,10 @@ fn build_table_ref_node(
                 ctx.ctes,
                 &sub_outer_aliases,
             )?;
-            if let Some(alias) = table_ref.as_clause {
-                return Ok(types::Node::Alias(alias, true, Box::new(sub_node)));
+            if include_table_scopes {
+                if let Some(alias) = table_ref.as_clause {
+                    return Ok(types::Node::Alias(alias, true, Box::new(sub_node)));
+                }
             }
             Ok(sub_node)
         }
@@ -367,7 +374,7 @@ fn build_table_ref_node(
                     if path_expr.path_segments.len() > 1 {
                         return Err(ParseError::FromClausePathInvalidTableReference);
                     }
-                    if include_table_scopes || table_ref.as_clause.is_some() {
+                    if include_table_scopes {
                         if let Some(alias) = get_alias_for_ref(&table_ref) {
                             return Ok(types::Node::Alias(alias, true, Box::new(cte_node.clone())));
                         }

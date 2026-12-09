@@ -7426,3 +7426,266 @@ fn grace_hash_join_two_key_collision_and_fd_limit_regressions() {
         }
     }
 }
+
+/// Regression coverage for table-name qualification (#1), unmatched LEFT JOIN column preservation
+/// (#2), grouped SELECT column order (#3), duplicate group-key aliases (#4), GROUP BY input-vs-
+/// alias scoping (P2-h), and aliased derived table batch execution (P2-i).
+#[test]
+fn table_qualifier_left_join_groupby_projection_and_derived_alias_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- #1: Unaliased table name as qualifier (`SELECT u.id FROM u`, `IN (SELECT u.id FROM u)`) ---
+    let t_path = dir.path().join("t.jsonl");
+    let u_path = dir.path().join("u.jsonl");
+    std::fs::write(
+        &t_path,
+        "{\"id\":1,\"v\":10}\n{\"id\":2,\"v\":20}\n{\"id\":3,\"v\":30}\n",
+    )
+    .unwrap();
+    std::fs::write(&u_path, "{\"id\":2,\"v\":200}\n{\"id\":3,\"v\":300}\n").unwrap();
+    let t_spec = format!("t:jsonl={}", t_path.display());
+    let u_spec = format!("u:jsonl={}", u_path.display());
+
+    for (sql, tables, expected) in [
+        (
+            "select u.id from u order by u.id asc",
+            vec![u_spec.as_str()],
+            serde_json::json!([{"id": 2}, {"id": 3}]),
+        ),
+        (
+            "select u.id, u.v from u where u.v > 200 order by u.id",
+            vec![u_spec.as_str()],
+            serde_json::json!([{"id": 3, "v": 300}]),
+        ),
+        (
+            "select t.id from t where t.id in (select u.id from u) order by t.id asc",
+            vec![t_spec.as_str(), u_spec.as_str()],
+            serde_json::json!([{"id": 2}, {"id": 3}]),
+        ),
+        (
+            "with c as (select id, v from u) select c.id from c where c.v >= 200 order by c.id asc",
+            vec![u_spec.as_str()],
+            serde_json::json!([{"id": 2}, {"id": 3}]),
+        ),
+        (
+            "select u.id, count(*) as c from u group by u.id order by u.id asc",
+            vec![u_spec.as_str()],
+            serde_json::json!([{"id": 2, "c": 1}, {"id": 3, "c": 1}]),
+        ),
+    ] {
+        for (threads, use_stdin_first) in [("1", true), ("1", false), ("4", false)] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args(["query", "--output", "json", "--threads", threads]);
+            for (idx, spec) in tables.iter().enumerate() {
+                let arg = if use_stdin_first && idx == 0 {
+                    let name = spec.split(':').next().unwrap();
+                    format!("{name}:jsonl=stdin")
+                } else {
+                    (*spec).to_string()
+                };
+                cmd.args(["--table", &arg]);
+            }
+            cmd.arg(sql);
+            if use_stdin_first {
+                let first_path = tables[0].split('=').nth(1).unwrap();
+                cmd.stdin(Stdio::from(std::fs::File::open(first_path).unwrap()));
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "#1 sql=`{sql}` threads={threads} stdin={use_stdin_first} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                parsed, expected,
+                "#1 sql=`{sql}` threads={threads} stdin={use_stdin_first}"
+            );
+        }
+    }
+
+    // --- #2: Unmatched LEFT JOIN must preserve left columns (never overwrite with right NULLs) ---
+    let lj_a = dir.path().join("lj_a.jsonl");
+    let lj_b = dir.path().join("lj_b.jsonl");
+    std::fs::write(&lj_a, "{\"k\":1,\"v\":10}\n{\"k\":2,\"v\":20}\n").unwrap();
+    std::fs::write(&lj_b, "{\"k\":1,\"v\":100,\"w\":\"ok\"}\n").unwrap();
+    let lj_a_spec = format!("a:jsonl={}", lj_a.display());
+    let lj_b_spec = format!("b:jsonl={}", lj_b.display());
+
+    for (sql, expected) in [
+        (
+            "select * from a left join b on a.k = b.k order by a.k asc",
+            serde_json::json!([
+                {"k": 1, "v": 100, "w": "ok"},
+                {"k": 2, "v": 20, "w": null},
+            ]),
+        ),
+        (
+            "select k, v, w from a left join b on a.k = b.k order by a.k asc",
+            serde_json::json!([
+                {"k": 1, "v": 100, "w": "ok"},
+                {"k": 2, "v": 20, "w": null},
+            ]),
+        ),
+        // Non-equi LeftJoinStream must also preserve unmatched left columns.
+        (
+            "select * from a left join b on a.k = b.k and a.v > 999 order by a.k asc",
+            serde_json::json!([
+                {"k": 1, "v": 10, "w": null},
+                {"k": 2, "v": 20, "w": null},
+            ]),
+        ),
+        (
+            "select * from a left join b on a.k < b.k order by a.k asc",
+            serde_json::json!([
+                {"k": 1, "v": 10, "w": null},
+                {"k": 2, "v": 20, "w": null},
+            ]),
+        ),
+    ] {
+        for (threads, use_stdin, force_spill) in [
+            ("1", true, false),
+            ("1", true, true),
+            ("1", false, false),
+            ("4", false, false),
+            ("1", false, true),
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            if force_spill {
+                cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+            }
+            cmd.args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                threads,
+                "--table",
+                if use_stdin { "a:jsonl=stdin" } else { &lj_a_spec },
+                "--table",
+                &lj_b_spec,
+                sql,
+            ]);
+            if use_stdin {
+                cmd.stdin(Stdio::from(std::fs::File::open(&lj_a).unwrap()));
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "#2 sql=`{sql}` threads={threads} stdin={use_stdin} spill={force_spill} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                parsed, expected,
+                "#2 sql=`{sql}` threads={threads} stdin={use_stdin} spill={force_spill}"
+            );
+        }
+    }
+
+    // --- #3 & #4 & P2-h: GROUP BY column order, duplicate key aliases, omitted keys, input-first ---
+    let gb_path = dir.path().join("gb.jsonl");
+    std::fs::write(
+        &gb_path,
+        concat!(
+            "{\"k\":1,\"k2\":\"a\",\"v\":10}\n",
+            "{\"k\":1,\"k2\":\"a\",\"v\":20}\n",
+            "{\"k\":2,\"k2\":\"b\",\"v\":30}\n",
+        ),
+    )
+    .unwrap();
+    let gb_spec = format!("it:jsonl={}", gb_path.display());
+
+    // Exact CSV column order check (header + positional values).
+    for (sql, expected_csv) in [
+        (
+            "select count(*) as c, k from it group by k order by k asc",
+            "c,k\n2,1\n1,2\n",
+        ),
+        (
+            "select k2, k, count(*) as c from it group by k, k2 order by k asc",
+            "k2,k,c\na,1,2\nb,2,1\n",
+        ),
+        ("select count(*) as c from it group by k order by k asc", "c\n2\n1\n"),
+        (
+            "select k as k0, k as k1, count(*) as c from it group by k order by k0 asc",
+            "k0,k1,c\n1,1,2\n2,2,1\n",
+        ),
+        (
+            "select k as k0, k as k1 from it group by k order by k0 asc",
+            "k0,k1\n1,1\n2,2\n",
+        ),
+        (
+            "select k as k0, k as k1, count(*) as c from it group by k having k = 1",
+            "k0,k1,c\n1,1,2\n",
+        ),
+        (
+            "select k as k0, k as k1, count(*) as c from it group by k having k0 = 2",
+            "k0,k1,c\n2,2,1\n",
+        ),
+        // P2-h: `GROUP BY k` prefers input column `k` over self-shadowing alias `k + 1 AS k`,
+        // while `GROUP BY alias_only` resolves a new alias.
+        (
+            "select k + 1 as k, count(*) as c from it group by k order by k asc",
+            "k,c\n2,2\n3,1\n",
+        ),
+        (
+            "select k + 1 as k_plus, count(*) as c from it group by k_plus order by k_plus asc",
+            "k_plus,c\n2,2\n3,1\n",
+        ),
+    ] {
+        for (threads, use_stdin) in [("1", true), ("1", false), ("4", false)] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args([
+                "query",
+                "--output",
+                "csv",
+                "--header",
+                "--threads",
+                threads,
+                "--table",
+                if use_stdin { "it:jsonl=stdin" } else { &gb_spec },
+                sql,
+            ]);
+            if use_stdin {
+                cmd.stdin(Stdio::from(std::fs::File::open(&gb_path).unwrap()));
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "#3/#4 sql=`{sql}` threads={threads} stdin={use_stdin} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected_csv,
+                "#3/#4 sql=`{sql}` threads={threads} stdin={use_stdin}"
+            );
+        }
+    }
+
+    // --- P2-i: Aliased derived tables `(SELECT ...) s` must stay on the batch pipeline ---
+    for sql in [
+        "select k from (select k, v from it) s",
+        "select * from (select k, v from it) s",
+        "select s.k from (select k, v from it) s",
+        "select * from (select k, v from it) s where s.k > 1",
+        "select k from (select * from it) s",
+        "select s.k from (select * from it) s",
+    ] {
+        let explain = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["explain", "--table", &gb_spec, sql])
+            .output()
+            .unwrap();
+        assert!(
+            explain.status.success(),
+            "explain failed for `{sql}`: {}",
+            String::from_utf8_lossy(&explain.stderr)
+        );
+        let explain_out = String::from_utf8_lossy(&explain.stdout);
+        assert!(
+            explain_out.contains("Execution pipeline: batch"),
+            "P2-i: derived table `{sql}` fell back to row pipeline:\n{explain_out}"
+        );
+    }
+}

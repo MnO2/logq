@@ -115,6 +115,7 @@ pub(super) fn resolve_group_by_keys(
     plan_ctx: &PlanCtx<'_>,
     select_clause: &ast::SelectClause,
     group_by: &ast::GroupByExpression,
+    referenced_input_columns: &HashSet<String>,
     state: &mut SelectPlanState,
 ) -> ParseResult<()> {
     // Collect aliased non-aggregate SELECT expressions so `GROUP BY <select_alias>`
@@ -139,6 +140,7 @@ pub(super) fn resolve_group_by_keys(
             }
         }
     }
+    let fixed_schema = super::binder::fixed_schema_for_ctx(plan_ctx);
 
     for (position, r) in group_by.exprs.iter().enumerate() {
         let mut expr = *parse_value_expression_ctx(plan_ctx, &r.column_expr)?;
@@ -146,9 +148,13 @@ pub(super) fn resolve_group_by_keys(
         if r.as_clause.is_none() {
             if let types::Expression::Variable(path_expr) = &expr {
                 if let [PathSegment::AttrName(name)] = path_expr.path_segments.as_slice() {
-                    if let Some(aliased_expr) = select_alias_to_expr.get(name) {
-                        substituted_alias = Some(name.clone());
-                        expr = aliased_expr.clone();
+                    let is_input_col = referenced_input_columns.contains(name)
+                        || fixed_schema.as_ref().is_some_and(|s| s.field_index(name).is_some());
+                    if !is_input_col {
+                        if let Some(aliased_expr) = select_alias_to_expr.get(name) {
+                            substituted_alias = Some(name.clone());
+                            expr = aliased_expr.clone();
+                        }
                     }
                 }
             }

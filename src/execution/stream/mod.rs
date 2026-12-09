@@ -181,7 +181,26 @@ impl Record {
         for (k, v) in other.variables.iter() {
             variables.insert(k.clone(), v.clone());
         }
-        let scopes = match (&self.scopes, &other.scopes) {
+        let scopes = Self::merge_scopes(&self.scopes, &other.scopes);
+        Record { variables, scopes }
+    }
+
+    /// Merge a preserved outer-join row (`self`) with a NULL-padded unmatched row (`null_other`):
+    /// non-`Missing` fields already present in `self` are preserved instead of overwritten by
+    /// synthetic `NULL` padding, while fields absent from `self` receive `null_other`'s `NULL`s.
+    pub(crate) fn merge_unmatched(&self, null_other: &Record) -> Record {
+        let mut variables = self.variables.clone();
+        for (k, v) in null_other.variables.iter() {
+            if matches!(variables.get(k), None | Some(Value::Missing)) {
+                variables.insert(k.clone(), v.clone());
+            }
+        }
+        let scopes = Self::merge_scopes(&self.scopes, &null_other.scopes);
+        Record { variables, scopes }
+    }
+
+    fn merge_scopes(left: &Option<Box<Variables>>, right: &Option<Box<Variables>>) -> Option<Box<Variables>> {
+        match (left, right) {
             (None, None) => None,
             (Some(s), None) => Some(s.clone()),
             (None, Some(o)) => Some(o.clone()),
@@ -192,8 +211,7 @@ impl Record {
                 }
                 Some(Box::new(merged))
             }
-        };
-        Record { variables, scopes }
+        }
     }
 
     fn value_to_csv_field(val: &Value) -> String {
