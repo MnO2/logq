@@ -23,6 +23,7 @@ pub(super) struct QueryScope {
     pub(super) uses_cte_source: bool,
     pub(super) query_aliases: std::collections::HashSet<String>,
     pub(super) local_aliases: HashSet<String>,
+    pub(super) local_alias_counts: HashMap<String, usize>,
     pub(super) referenced_input_columns: HashSet<String>,
     pub(super) forbidden_outer_aliases: HashSet<String>,
     pub(super) enclosing_aliases: HashSet<String>,
@@ -44,11 +45,14 @@ impl QueryScope {
                 Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
             ),
         });
-        let local_aliases: HashSet<String> = table_refs
-            .into_iter()
-            .map(get_alias_for_ref)
-            .filter(|alias| !alias.is_empty())
-            .collect();
+        let mut local_aliases = HashSet::new();
+        let mut local_alias_counts: HashMap<String, usize> = HashMap::new();
+        for table_ref in table_refs {
+            if let Some(alias) = get_alias_for_ref(table_ref) {
+                *local_alias_counts.entry(alias.clone()).or_default() += 1;
+                local_aliases.insert(alias);
+            }
+        }
         let query_aliases = collect_query_aliases(query, having_referenced);
         let referenced_input_columns = collect_referenced_input_columns(query, &local_aliases);
         let forbidden_outer_aliases: HashSet<String> = outer_aliases
@@ -61,6 +65,7 @@ impl QueryScope {
             uses_cte_source,
             query_aliases,
             local_aliases,
+            local_alias_counts,
             referenced_input_columns,
             forbidden_outer_aliases,
             enclosing_aliases,
@@ -88,6 +93,7 @@ impl QueryScope {
             uses_cte_source: true,
             query_aliases,
             local_aliases: HashSet::new(),
+            local_alias_counts: HashMap::new(),
             referenced_input_columns: HashSet::new(),
             forbidden_outer_aliases,
             enclosing_aliases: outer_aliases.clone(),
@@ -118,6 +124,7 @@ pub(super) fn derive_plan_ctx<'a>(base: &PlanCtx<'a>, parsing: &'a common::Parsi
         outer_aliases: base.outer_aliases,
         forbidden_outer_aliases: base.forbidden_outer_aliases,
         enclosing_aliases: base.enclosing_aliases,
+        local_alias_counts: base.local_alias_counts,
     }
 }
 

@@ -3,7 +3,9 @@
 use super::{Record, RecordStream};
 use crate::common;
 use crate::common::types::{Value, Variables};
-use crate::execution::grace_join::{GraceBackend, GraceDrain, GraceErrorState, execute_grace_partitions};
+use crate::execution::grace_join::{
+    GraceBackend, GraceDrain, GraceErrorState, RightRepartition, execute_grace_partitions,
+};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_record};
 use crate::execution::sort_spill::{SpillRow, SpilledRuns};
 use crate::execution::spill::{
@@ -752,17 +754,26 @@ impl GraceBackend for RowGraceBackend<'_> {
         sub_parts: usize,
         sub_flush: usize,
         next_seed: u64,
-    ) -> StreamResult<(Vec<Option<SpillSegment>>, usize)> {
+    ) -> StreamResult<RightRepartition> {
         let mut sub_right = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
         let mut part_seen = vec![false; sub_parts];
-        let mut non_empty_r_parts = 0usize;
+        let mut non_empty_parts = 0usize;
+        let mut first_key: Option<Vec<u8>> = None;
+        let mut has_multiple_keys = false;
         let mut reader = SpillBlockReader::open(right_seg);
         while !reader.is_exhausted() {
             let (right_seq, key, rec) = decode_right_spill_row(&mut reader).map_err(spill_io_error)?;
+            if !has_multiple_keys {
+                match &first_key {
+                    None => first_key = Some(key.clone()),
+                    Some(first) if first != &key => has_multiple_keys = true,
+                    Some(_) => {}
+                }
+            }
             let p = (partition_hash(&key, next_seed) as usize) % sub_parts;
             if !part_seen[p] {
                 part_seen[p] = true;
-                non_empty_r_parts += 1;
+                non_empty_parts += 1;
             }
             let buf = sub_right.buf(p);
             buf.extend_from_slice(&right_seq.to_le_bytes());
@@ -770,7 +781,11 @@ impl GraceBackend for RowGraceBackend<'_> {
             rec.encode(buf);
             sub_right.maybe_flush(p)?;
         }
-        Ok((sub_right.finish()?, non_empty_r_parts))
+        Ok(RightRepartition {
+            segments: sub_right.finish()?,
+            non_empty_parts,
+            has_multiple_keys,
+        })
     }
 
     fn repartition_left(
@@ -802,7 +817,7 @@ impl GraceBackend for RowGraceBackend<'_> {
         error_state: &mut GraceErrorState,
     ) -> StreamResult<()> {
         let (_, flush_bytes) = choose_hash_partitions(self.stream.memory.limit());
-        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut run_writer = runs.begin_run_with_flush(flush_bytes)?;
         let mut reader = SpillBlockReader::open(left_seg);
         let mut prev_seq: Option<u64> = None;
 
@@ -836,8 +851,8 @@ impl GraceBackend for RowGraceBackend<'_> {
                             }
                         }
                         matched = true;
-                        (left_seq, match_ordinal, merged).encode(run_writer.buf());
-                        run_writer.maybe_flush()?;
+                        (left_seq, match_ordinal, merged).encode(run_writer.row());
+                        run_writer.end_row()?;
                         match_ordinal = match_ordinal.saturating_add(1);
                     }
                 }
@@ -849,14 +864,12 @@ impl GraceBackend for RowGraceBackend<'_> {
             if !matched {
                 if let Some(ref nr) = self.null_right {
                     let merged = self.stream.merge_records(&left_rec, nr);
-                    (left_seq, 0u32, merged).encode(run_writer.buf());
-                    run_writer.maybe_flush()?;
+                    (left_seq, 0u32, merged).encode(run_writer.row());
+                    run_writer.end_row()?;
                 }
             }
         }
-        if let Some(seg) = run_writer.finish()? {
-            runs.push_segment(seg);
-        }
+        run_writer.finish()?;
         Ok(())
     }
 }

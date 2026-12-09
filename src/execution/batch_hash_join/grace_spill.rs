@@ -17,7 +17,9 @@ use crate::execution::batch::{
     TypedColumn, resolve_column_path_detail,
 };
 use crate::execution::field_analysis::ScopedProjections;
-use crate::execution::grace_join::{GraceBackend, GraceDrain, GraceErrorState, execute_grace_partitions};
+use crate::execution::grace_join::{
+    GraceBackend, GraceDrain, GraceErrorState, RightRepartition, execute_grace_partitions,
+};
 use crate::execution::group_key::{encode_column, encode_value as encode_key_value};
 use crate::execution::memory::{MemoryTracker, estimate_value};
 use crate::execution::sort_spill::{SpillRow, SpilledRuns};
@@ -139,14 +141,16 @@ pub(super) fn flush_build_columns_to_partitions(
     Ok(())
 }
 
-/// Scatter active non-absent-key rows from `batch` (starting at `start_row`) into `writers`.
-pub(super) fn scatter_right_batch(
+/// Scatter active non-absent-key rows from `batch` (starting at `start_row`) into `writers`,
+/// invoking `on_key` with each row's encoded canonical key bytes.
+fn scatter_batch_with_hook(
     batch: &ColumnBatch,
     start_row: usize,
     keys: &JoinScatterKeys<'_>,
     writers: &mut PartitionedSpillWriter,
     part_rows: &mut [Vec<usize>],
     key_buf: &mut Vec<u8>,
+    mut on_key: impl FnMut(&[u8]),
 ) -> StreamResult<()> {
     let num_parts = writers.num_parts();
     for p in part_rows.iter_mut() {
@@ -157,6 +161,7 @@ pub(super) fn scatter_right_batch(
             continue;
         }
         if encode_batch_join_key(batch, row, keys.key_fields, keys.resolved_keys, key_buf) {
+            on_key(key_buf);
             let p = (partition_hash(key_buf, keys.seed) as usize) % num_parts;
             part_rows[p].push(row);
         }
@@ -168,6 +173,18 @@ pub(super) fn scatter_right_batch(
         }
     }
     Ok(())
+}
+
+/// Scatter active non-absent-key rows from `batch` (starting at `start_row`) into `writers`.
+pub(super) fn scatter_right_batch(
+    batch: &ColumnBatch,
+    start_row: usize,
+    keys: &JoinScatterKeys<'_>,
+    writers: &mut PartitionedSpillWriter,
+    part_rows: &mut [Vec<usize>],
+    key_buf: &mut Vec<u8>,
+) -> StreamResult<()> {
+    scatter_batch_with_hook(batch, start_row, keys, writers, part_rows, key_buf, |_| {})
 }
 
 /// Streaming reader decoding LZ4-compressed columnar [`ColumnBatch`]es from one [`SpillSegment`].
@@ -491,12 +508,14 @@ impl GraceBackend for GraceProbeConfig {
         sub_parts: usize,
         sub_flush: usize,
         next_seed: u64,
-    ) -> StreamResult<(Vec<Option<SpillSegment>>, usize)> {
+    ) -> StreamResult<RightRepartition> {
         let mut sub_r_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
         let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
         let mut key_buf = Vec::new();
         let mut part_seen = vec![false; sub_parts];
-        let mut non_empty_r_parts = 0usize;
+        let mut non_empty_parts = 0usize;
+        let mut first_key: Option<Vec<u8>> = None;
+        let mut has_multiple_keys = false;
         let mut r_reader = SpillBlockReader::open(right_seg);
         let scatter_keys = JoinScatterKeys {
             key_fields: &self.right_key_fields,
@@ -505,22 +524,35 @@ impl GraceBackend for GraceProbeConfig {
         };
         while !r_reader.is_exhausted() {
             let batch = decode_batch(&mut r_reader, self.right_names.clone()).map_err(spill_io_error)?;
-            scatter_right_batch(
+            scatter_batch_with_hook(
                 &batch,
                 0,
                 &scatter_keys,
                 &mut sub_r_writer,
                 &mut part_rows,
                 &mut key_buf,
+                |key| {
+                    if !has_multiple_keys {
+                        match &first_key {
+                            None => first_key = Some(key.to_vec()),
+                            Some(first) if first.as_slice() != key => has_multiple_keys = true,
+                            Some(_) => {}
+                        }
+                    }
+                },
             )?;
             for (p, rows) in part_rows.iter().enumerate() {
                 if !rows.is_empty() && !part_seen[p] {
                     part_seen[p] = true;
-                    non_empty_r_parts += 1;
+                    non_empty_parts += 1;
                 }
             }
         }
-        Ok((sub_r_writer.finish()?, non_empty_r_parts))
+        Ok(RightRepartition {
+            segments: sub_r_writer.finish()?,
+            non_empty_parts,
+            has_multiple_keys,
+        })
     }
 
     fn repartition_left(
@@ -534,32 +566,21 @@ impl GraceBackend for GraceProbeConfig {
         let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
         let mut key_buf = Vec::new();
         let mut l_reader = SpillBlockReader::open(left_seg);
+        let scatter_keys = JoinScatterKeys {
+            key_fields: &self.left_key_fields,
+            resolved_keys: &self.resolved_left_keys,
+            seed: next_seed,
+        };
         while !l_reader.is_exhausted() {
             let batch = decode_batch(&mut l_reader, self.left_names_with_seq.clone()).map_err(spill_io_error)?;
-            for p in &mut part_rows {
-                p.clear();
-            }
-            for row in 0..batch.len {
-                if !batch.selection.is_active(row, batch.len) {
-                    continue;
-                }
-                if encode_batch_join_key(
-                    &batch,
-                    row,
-                    &self.left_key_fields,
-                    &self.resolved_left_keys,
-                    &mut key_buf,
-                ) {
-                    let p = (partition_hash(&key_buf, next_seed) as usize) % sub_parts;
-                    part_rows[p].push(row);
-                }
-            }
-            for (p, rows) in part_rows.iter().enumerate() {
-                if !rows.is_empty() {
-                    encode_batch_rows(&batch, Some(rows), sub_l_writer.buf(p));
-                    sub_l_writer.maybe_flush(p)?;
-                }
-            }
+            scatter_right_batch(
+                &batch,
+                0,
+                &scatter_keys,
+                &mut sub_l_writer,
+                &mut part_rows,
+                &mut key_buf,
+            )?;
         }
         sub_l_writer.finish()
     }
@@ -600,7 +621,7 @@ impl GraceBackend for GraceProbeConfig {
         .with_grace_seq_col(self.left_num_cols);
 
         let seq_col = self.left_num_cols;
-        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut run_writer = runs.begin_run_with_flush(flush_bytes)?;
         let mut prev_seq: Option<u64> = None;
         let mut match_idx: u32 = 0;
 
@@ -636,8 +657,8 @@ impl GraceBackend for GraceProbeConfig {
                             }
                             values.push(BatchToRowAdapter::extract_value(&batch.columns[c], row));
                         }
-                        (seq, match_idx, values).encode(run_writer.buf());
-                        run_writer.maybe_flush()?;
+                        (seq, match_idx, values).encode(run_writer.row());
+                        run_writer.end_row()?;
                     }
                     if cutoff_hit {
                         break;
@@ -652,9 +673,7 @@ impl GraceBackend for GraceProbeConfig {
             }
         }
         probe_op.close();
-        if let Some(seg) = run_writer.finish()? {
-            runs.push_segment(seg);
-        }
+        run_writer.finish()?;
         Ok(())
     }
 }

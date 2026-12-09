@@ -439,6 +439,14 @@ impl SpillFile {
         self.len
     }
 
+    /// Reclaim trailing bytes written by an aborted run segment.
+    pub(crate) fn truncate(&mut self, len: u64) {
+        if len < self.len {
+            let _ = self.file.set_len(len);
+            self.len = len;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn file(&self) -> Arc<File> {
         Arc::clone(&self.file)

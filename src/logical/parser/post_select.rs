@@ -209,6 +209,9 @@ struct OrderByBinder<'a> {
     post_only_scope: bool,
     post_scope_only: bool,
     is_pure_star: bool,
+    /// True when the top `Map` expands `x.*` without `*`, so unexpanded input columns are
+    /// dropped by `Map` and must be carried into `select_hidden` for `ORDER BY`.
+    has_qualified_star_only: bool,
     /// Input expressions projected as hidden columns inside the SELECT `Map`.
     select_hidden: Vec<(types::Expression, String)>,
     /// Post-output expressions projected as hidden columns in a `Map` above `GroupBy`/`Distinct`/`Map`.
@@ -261,6 +264,84 @@ impl<'a> OrderByBinder<'a> {
         }
     }
 
+    fn project_star_input(&mut self, path: &PathExpr) -> PathExpr {
+        let hidden = push_hidden_expr(
+            &mut self.select_hidden,
+            types::Expression::Variable(path.clone()),
+            &[],
+            self.order_agg_hidden,
+            "\u{0}__logq_order_in_",
+        );
+        let name = hidden.unwrap_last();
+        self.post_aliases.insert(name.clone());
+        if !self.star_excluded.contains(&name) {
+            self.star_excluded.push(name);
+        }
+        hidden
+    }
+
+    fn rewrite_qualified_star_order_expr(
+        &mut self,
+        expr: &ast::Expression,
+        output_first_bare: bool,
+    ) -> ParseResult<ast::Expression> {
+        match expr {
+            ast::Expression::Column(path) => {
+                check_not_correlated(self.plan_ctx, path)?;
+                let is_table_qualified = path.path_segments.len() >= 2
+                    && matches!(
+                        path.path_segments.first(),
+                        Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
+                    );
+                if is_table_qualified {
+                    let hidden = self.project_star_input(path);
+                    return Ok(ast::Expression::Column(hidden));
+                }
+                validate_input_column(self.plan_ctx, path)?;
+                let hidden = self.project_star_input(path);
+                let is_bare = matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
+                if output_first_bare && is_bare {
+                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                        branches: vec![(
+                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(path.clone()))),
+                            ast::Expression::Column(path.clone()),
+                        )],
+                        else_expr: Some(Box::new(ast::Expression::Column(hidden))),
+                    }))
+                } else {
+                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                        branches: vec![(
+                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
+                            ast::Expression::Column(hidden),
+                        )],
+                        else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
+                    }))
+                }
+            }
+            other => other
+                .clone()
+                .try_map_children(|child| self.rewrite_qualified_star_order_expr(&child, false)),
+        }
+    }
+
+    fn push_star_post_expr(&mut self, rewritten: &ast::Expression) -> ParseResult<PathExpr> {
+        let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
+        let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
+        let logical_expr = *parse_value_expression_ctx(&post_ctx, rewritten)?;
+        let path = push_hidden_expr(
+            &mut self.post_hidden,
+            logical_expr,
+            &[],
+            self.order_agg_hidden,
+            "\u{0}__logq_order_post_",
+        );
+        let name = path.unwrap_last();
+        if !self.star_excluded.contains(&name) {
+            self.star_excluded.push(name);
+        }
+        Ok(path)
+    }
+
     fn resolve_column_term(&mut self, key: PathExpr) -> ParseResult<PathExpr> {
         let is_hidden_agg = matches!(
             key.path_segments.as_slice(),
@@ -270,6 +351,19 @@ impl<'a> OrderByBinder<'a> {
             return Ok(key);
         }
         let Some(columns) = self.output_columns else {
+            if self.has_qualified_star_only {
+                check_not_correlated(self.plan_ctx, &key)?;
+                let is_table_qualified = key.path_segments.len() >= 2
+                    && matches!(
+                        key.path_segments.first(),
+                        Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
+                    );
+                if is_table_qualified {
+                    return Ok(self.project_star_input(&key));
+                }
+                let rewritten = self.rewrite_qualified_star_order_expr(&ast::Expression::Column(key), true)?;
+                return self.push_star_post_expr(&rewritten);
+            }
             validate_input_column(self.plan_ctx, &key)?;
             return Ok(key);
         };
@@ -355,6 +449,10 @@ impl<'a> OrderByBinder<'a> {
         // resolve identifiers against FROM input columns first, then fall back to
         // SELECT aliases, rejecting unknown bare columns on fixed schemas.
         let Some(columns) = self.output_columns else {
+            if self.has_qualified_star_only {
+                let rewritten = self.rewrite_qualified_star_order_expr(&expr, false)?;
+                return self.push_star_post_expr(&rewritten);
+            }
             let input_parsing = parsing_with_aliases(self.plan_ctx, std::collections::HashSet::new());
             let input_ctx = derive_plan_ctx(self.plan_ctx, &input_parsing);
             let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
@@ -372,7 +470,10 @@ impl<'a> OrderByBinder<'a> {
                 self.order_agg_hidden,
                 "\u{0}__logq_order_post_",
             );
-            self.star_excluded.push(path.unwrap_last());
+            let name = path.unwrap_last();
+            if !self.star_excluded.contains(&name) {
+                self.star_excluded.push(name);
+            }
             return Ok(path);
         };
 
@@ -547,6 +648,13 @@ pub(super) fn apply_order_offset_limit(
         let post_scope_only = clauses.aggregate || clauses.distinct || clauses.post_only_scope;
         let is_pure_star = !post_scope_only
             && matches!(&root, types::Node::Map(items, _) if items.len() == 1 && matches!(items[0], types::Named::Star));
+        let has_qualified_star_only = !post_scope_only
+            && matches!(
+                &root,
+                types::Node::Map(items, _)
+                    if items.iter().any(|n| matches!(n, types::Named::QualifiedStar(_)))
+                        && !items.iter().any(|n| matches!(n, types::Named::Star))
+            );
 
         let mut binder = OrderByBinder {
             plan_ctx,
@@ -561,6 +669,7 @@ pub(super) fn apply_order_offset_limit(
             post_only_scope: clauses.post_only_scope,
             post_scope_only,
             is_pure_star,
+            has_qualified_star_only,
             select_hidden: Vec::new(),
             post_hidden: Vec::new(),
             post_aliases,

@@ -316,7 +316,7 @@ fn flush_percentile_run(buf: &mut Vec<(u64, Value)>, ordering: Ordering, runs: &
         return Ok(());
     }
     buf.sort_by(|a, b| value_cmp(&a.1, &b.1, &ordering).then(a.0.cmp(&b.0)));
-    let mut writer = runs.begin_run();
+    let mut writer = runs.begin_run()?;
     for item in buf.drain(..) {
         item.encode(writer.row());
         writer.end_row()?;

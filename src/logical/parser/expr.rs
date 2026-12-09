@@ -17,6 +17,7 @@ fn empty_plan_ctx<'a>(
     ctx: &'a common::ParsingContext,
     ctes: &'a HashMap<String, types::Node>,
     aliases: &'a HashSet<String>,
+    alias_counts: &'a HashMap<String, usize>,
 ) -> PlanCtx<'a> {
     PlanCtx {
         parsing: ctx,
@@ -25,6 +26,7 @@ fn empty_plan_ctx<'a>(
         outer_aliases: aliases,
         forbidden_outer_aliases: aliases,
         enclosing_aliases: aliases,
+        local_alias_counts: alias_counts,
     }
 }
 
@@ -32,7 +34,8 @@ fn empty_plan_ctx<'a>(
 pub(super) fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases);
+    let empty_counts = HashMap::new();
+    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases, &empty_counts);
     parse_logic_ctx(&pctx, expr)
 }
 
@@ -43,7 +46,8 @@ pub(super) fn parse_logic_expression(
 ) -> ParseResult<Box<types::Expression>> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases);
+    let empty_counts = HashMap::new();
+    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases, &empty_counts);
     parse_logic_expression_ctx(&pctx, expr)
 }
 
@@ -54,7 +58,8 @@ pub(super) fn parse_value_expression(
 ) -> ParseResult<Box<types::Expression>> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases);
+    let empty_counts = HashMap::new();
+    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases, &empty_counts);
     parse_value_expression_ctx(&pctx, value_expr)
 }
 
@@ -65,7 +70,8 @@ pub(super) fn parse_condition(
 ) -> ParseResult<Box<types::Formula>> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases);
+    let empty_counts = HashMap::new();
+    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases, &empty_counts);
     parse_condition_ctx(&pctx, condition)
 }
 
@@ -76,7 +82,8 @@ pub(super) fn parse_aggregate(
 ) -> ParseResult<types::NamedAggregate> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases);
+    let empty_counts = HashMap::new();
+    let pctx = empty_plan_ctx(ctx, &empty_ctes, &empty_aliases, &empty_counts);
     parse_aggregate_ctx(&pctx, select_expr)
 }
 

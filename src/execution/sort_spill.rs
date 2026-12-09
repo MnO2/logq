@@ -196,9 +196,10 @@ impl SpillHook {
     }
 }
 
-/// The active spill file and the LZ4-compressed sorted runs written so far, in input order.
+/// The active spill file (lazily opened on first [`Self::begin_run`]) and the LZ4-compressed
+/// sorted runs written so far, in input order.
 pub(crate) struct SpilledRuns {
-    file: SpillFile,
+    file: Option<SpillFile>,
     runs: Vec<SpillSegment>,
     fan_in_limit: Option<usize>,
 }
@@ -206,7 +207,7 @@ pub(crate) struct SpilledRuns {
 impl SpilledRuns {
     pub(crate) fn create(hook: SpillHook) -> StreamResult<Self> {
         Ok(Self {
-            file: SpillFile::create()?,
+            file: None,
             runs: Vec::new(),
             fan_in_limit: hook.fan_in,
         })
@@ -231,16 +232,27 @@ impl SpilledRuns {
         self.runs
     }
 
-    /// Starts the next run; rows must be written in sorted order.
-    pub(crate) fn begin_run(&mut self) -> RunWriter<'_> {
-        let start = self.file.len();
-        RunWriter {
+    /// Starts the next run using the default frame buffer size; rows must be written in sorted order.
+    pub(crate) fn begin_run(&mut self) -> StreamResult<RunWriter<'_>> {
+        self.begin_run_with_flush(DEFAULT_BUFFER_BYTES)
+    }
+
+    /// Starts the next run with an explicit frame flush threshold, multiplexing all runs into
+    /// one shared temporary file so callers never hold one file descriptor per partition.
+    pub(crate) fn begin_run_with_flush(&mut self, flush_bytes: usize) -> StreamResult<RunWriter<'_>> {
+        let file = match self.file.as_mut() {
+            Some(file) => file,
+            None => self.file.insert(SpillFile::create()?),
+        };
+        let start = file.len();
+        Ok(RunWriter {
             start,
             runs: self,
             buffer: Vec::new(),
             comp_scratch: Vec::new(),
-            flush_bytes: DEFAULT_BUFFER_BYTES,
-        }
+            flush_bytes: flush_bytes.max(MIN_BUFFER_BYTES),
+            finished: false,
+        })
     }
 
     /// Merges all runs. Frame buffers are charged to the query budget; `MemoryBudgetExceeded`
@@ -290,7 +302,7 @@ impl SpilledRuns {
                     next_runs.push(seg);
                 }
             }
-            self.file = next_file;
+            self.file = Some(next_file);
             self.runs = next_runs;
             // `old_runs` drops here, releasing the previous pass's temp file back to the OS.
         }
@@ -324,6 +336,17 @@ pub(crate) struct RunWriter<'a> {
     buffer: Vec<u8>,
     comp_scratch: Vec<u8>,
     flush_bytes: usize,
+    finished: bool,
+}
+
+impl Drop for RunWriter<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(file) = self.runs.file.as_mut() {
+                file.truncate(self.start);
+            }
+        }
+    }
 }
 
 impl RunWriter<'_> {
@@ -342,6 +365,8 @@ impl RunWriter<'_> {
         if !self.buffer.is_empty() {
             self.runs
                 .file
+                .as_mut()
+                .expect("begin_run initializes file")
                 .append_frame(&self.buffer, &mut self.comp_scratch)
                 .map_err(io_error)?;
             self.buffer.clear();
@@ -349,10 +374,18 @@ impl RunWriter<'_> {
         Ok(())
     }
 
-    /// Records the run. A writer dropped before this leaves bytes no run refers to.
+    /// Records the run. Dropping the writer without calling `finish` truncates any flushed bytes
+    /// written for this run back to `self.start`.
     pub(crate) fn finish(mut self) -> StreamResult<()> {
         self.flush()?;
-        if let Some(seg) = self.runs.file.finish_segment(self.start) {
+        self.finished = true;
+        if let Some(seg) = self
+            .runs
+            .file
+            .as_ref()
+            .expect("begin_run initializes file")
+            .finish_segment(self.start)
+        {
             self.runs.runs.push(seg);
         }
         Ok(())
@@ -488,7 +521,7 @@ pub(crate) fn sort_records(
             Some(runs) => runs,
             None => runs.insert(SpilledRuns::create(hook)?),
         };
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run()?;
         for record in encoder.sort(records, keys, orderings) {
             record.encode(writer.row());
             writer.end_row()?;
@@ -625,7 +658,7 @@ pub(crate) fn top_n_records(
     let hook = SpillHook::from_env();
     let mut runs = SpilledRuns::create(hook)?;
     if !held.is_empty() {
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run()?;
         for record in held {
             record.encode(writer.row());
             writer.end_row()?;
@@ -642,7 +675,7 @@ pub(crate) fn top_n_records(
         if records.is_empty() {
             return Ok(());
         }
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run()?;
         for record in encoder.sort(records, keys, orderings) {
             record.encode(writer.row());
             writer.end_row()?;
@@ -817,7 +850,7 @@ mod tests {
     }
 
     fn write_run(runs: &mut SpilledRuns, rows: &[Vec<Value>]) {
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run().unwrap();
         for row in rows {
             row.encode(writer.row());
             writer.end_row().unwrap();
@@ -857,7 +890,7 @@ mod tests {
         fields.insert("雪".to_string(), Value::String("x".into()));
         let record = Record::new_with_variables(fields);
         let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run().unwrap();
         record.encode(writer.row());
         writer.end_row().unwrap();
         writer.finish().unwrap();
@@ -981,7 +1014,7 @@ mod tests {
         for i in 0..5 {
             write_run(&mut runs, &[vec![Value::Int(5 - i)]]);
         }
-        let pass0_weak = std::sync::Arc::downgrade(&runs.file.file());
+        let pass0_weak = std::sync::Arc::downgrade(&runs.file.as_ref().unwrap().file());
         let merge = runs
             .into_merge::<Vec<Value>>(&MemoryTracker::new(None), Box::new(by_first_column))
             .unwrap();

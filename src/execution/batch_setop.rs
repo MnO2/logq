@@ -453,24 +453,23 @@ fn eval_spilled_setop_partition(
     if right_seg.is_none() {
         if matches!(mode, SetFilterMode::Except { .. }) {
             let mut reader = SpillBlockReader::open(left_seg);
-            let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
+            let mut run_writer = runs.begin_run_with_flush(flush_bytes)?;
             while !reader.is_exhausted() {
                 let (seq, left_sid, _, values) = decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
-                (seq, left_sid, values).encode(run_writer.buf());
-                run_writer.maybe_flush()?;
+                (seq, left_sid, values).encode(run_writer.row());
+                run_writer.end_row()?;
             }
-            if let Some(seg) = run_writer.finish()? {
-                runs.push_segment(seg);
-            }
+            run_writer.finish()?;
         }
         return Ok(());
     }
 
     let rseg = right_seg.unwrap();
-    let attempt: StreamResult<Option<(Option<SpillSegment>, usize)>> = (|| {
+    let loaded: Option<HashMap<Vec<u8>, usize>> = {
         let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut part_mem = MemoryReservation::new(tracker.clone());
         let mut r_reader = SpillBlockReader::open(rseg.clone());
+        let mut fit = true;
         while !r_reader.is_exhausted() {
             let key = r_reader.bytes().map_err(spill_io_error)?;
             let count = u64::from_le_bytes(r_reader.fixed().map_err(spill_io_error)?) as usize;
@@ -480,114 +479,111 @@ fn eval_spilled_setop_partition(
                 }
                 EntryRef::Vacant(entry) => {
                     if part_mem.is_enabled() && part_mem.add(KEY_OVERHEAD.saturating_add(key.len())).is_err() {
-                        return Ok(None);
+                        fit = false;
+                        break;
                     }
                     entry.insert(count);
                 }
             }
         }
-
-        let mut l_reader = SpillBlockReader::open(left_seg.clone());
-        let mut run_writer = SpillBlockWriter::create(flush_bytes)?;
-        let mut prev_seq: Option<u64> = None;
-        while !l_reader.is_exhausted() {
-            let (seq, left_sid, key, values) = decode_spilled_setop_left(&mut l_reader).map_err(spill_io_error)?;
-            debug_assert!(prev_seq.is_none_or(|p| p < seq));
-            prev_seq = Some(seq);
-            let keep = match mode {
-                SetFilterMode::Intersect { all } => {
-                    if let Some(c) = counts.get_mut(key.as_slice()) {
-                        if *c > 0 {
-                            if all {
-                                *c -= 1;
+        if fit {
+            let mut l_reader = SpillBlockReader::open(left_seg.clone());
+            let mut run_writer = runs.begin_run_with_flush(flush_bytes)?;
+            let mut prev_seq: Option<u64> = None;
+            while !l_reader.is_exhausted() {
+                let (seq, left_sid, key, values) = decode_spilled_setop_left(&mut l_reader).map_err(spill_io_error)?;
+                debug_assert!(prev_seq.is_none_or(|p| p < seq));
+                prev_seq = Some(seq);
+                let keep = match mode {
+                    SetFilterMode::Intersect { all } => {
+                        if let Some(c) = counts.get_mut(key.as_slice()) {
+                            if *c > 0 {
+                                if all {
+                                    *c -= 1;
+                                } else {
+                                    *c = 0;
+                                }
+                                true
                             } else {
-                                *c = 0;
+                                false
                             }
-                            true
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
-                }
-                SetFilterMode::Except { all } => {
-                    if let Some(c) = counts.get_mut(key.as_slice()) {
-                        if *c > 0 {
-                            if all {
-                                *c -= 1;
+                    SetFilterMode::Except { all } => {
+                        if let Some(c) = counts.get_mut(key.as_slice()) {
+                            if *c > 0 {
+                                if all {
+                                    *c -= 1;
+                                }
+                                false
+                            } else {
+                                true
                             }
-                            false
                         } else {
                             true
                         }
-                    } else {
-                        true
                     }
+                };
+                if keep {
+                    (seq, left_sid, values).encode(run_writer.row());
+                    run_writer.end_row()?;
                 }
-            };
-            if keep {
-                (seq, left_sid, values).encode(run_writer.buf());
-                run_writer.maybe_flush()?;
             }
+            run_writer.finish()?;
+            Some(counts)
+        } else {
+            None
         }
-        Ok(Some((run_writer.finish()?, counts.len())))
-    })();
+    };
 
-    match attempt? {
-        Some((maybe_run, _)) => {
-            if let Some(seg) = maybe_run {
-                runs.push_segment(seg);
-            }
-            Ok(())
-        }
-        None => {
-            if depth >= MAX_SPILL_RECURSION_DEPTH {
-                return Err(StreamError::MemoryBudgetExceeded);
-            }
-            let next_seed = seed + 1;
-            let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
-            let mut sub_r = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
-            let mut sub_l = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
-            {
-                let mut reader = SpillBlockReader::open(rseg);
-                while !reader.is_exhausted() {
-                    let key = reader.bytes().map_err(spill_io_error)?;
-                    let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
-                    let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
-                    let buf = sub_r.buf(q);
-                    put_bytes(buf, &key);
-                    buf.extend_from_slice(&count.to_le_bytes());
-                    sub_r.maybe_flush(q)?;
-                }
-            }
-            {
-                let mut reader = SpillBlockReader::open(left_seg);
-                while !reader.is_exhausted() {
-                    let (seq, left_sid, key, values) =
-                        decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
-                    let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
-                    let buf = sub_l.buf(q);
-                    buf.extend_from_slice(&seq.to_le_bytes());
-                    buf.extend_from_slice(&left_sid.to_le_bytes());
-                    put_bytes(buf, &key);
-                    put_len(buf, values.len());
-                    for val in &values {
-                        encode_value(val, buf);
-                    }
-                    sub_l.maybe_flush(q)?;
-                }
-            }
-            let sub_r_segs = sub_r.finish()?;
-            let sub_l_segs = sub_l.finish()?;
-            for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
-                if let Some(sl) = sl {
-                    eval_spilled_setop_partition(sr, sl, mode, next_seed, depth + 1, runs, tracker)?;
-                }
-            }
-            Ok(())
+    if loaded.is_some() {
+        return Ok(());
+    }
+    if depth >= MAX_SPILL_RECURSION_DEPTH {
+        return Err(StreamError::MemoryBudgetExceeded);
+    }
+    let next_seed = seed + 1;
+    let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
+    let mut sub_r = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+    let mut sub_l = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+    {
+        let mut reader = SpillBlockReader::open(rseg);
+        while !reader.is_exhausted() {
+            let key = reader.bytes().map_err(spill_io_error)?;
+            let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
+            let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
+            let buf = sub_r.buf(q);
+            put_bytes(buf, &key);
+            buf.extend_from_slice(&count.to_le_bytes());
+            sub_r.maybe_flush(q)?;
         }
     }
+    {
+        let mut reader = SpillBlockReader::open(left_seg);
+        while !reader.is_exhausted() {
+            let (seq, left_sid, key, values) = decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
+            let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
+            let buf = sub_l.buf(q);
+            buf.extend_from_slice(&seq.to_le_bytes());
+            buf.extend_from_slice(&left_sid.to_le_bytes());
+            put_bytes(buf, &key);
+            put_len(buf, values.len());
+            for val in &values {
+                encode_value(val, buf);
+            }
+            sub_l.maybe_flush(q)?;
+        }
+    }
+    let sub_r_segs = sub_r.finish()?;
+    let sub_l_segs = sub_l.finish()?;
+    for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
+        if let Some(sl) = sl {
+            eval_spilled_setop_partition(sr, sl, mode, next_seed, depth + 1, runs, tracker)?;
+        }
+    }
+    Ok(())
 }
 
 impl BatchStream for BatchSetFilterOperator {

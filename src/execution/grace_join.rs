@@ -53,6 +53,16 @@ impl GraceErrorState {
     }
 }
 
+/// Outcome of hash-repartitioning an oversized right build partition under a new seed.
+pub(crate) struct RightRepartition {
+    pub(crate) segments: Vec<Option<SpillSegment>>,
+    pub(crate) non_empty_parts: usize,
+    /// `true` when at least two distinct canonical join keys were observed in the partition.
+    /// `false` proves single-key skew: every row shares one identical key so no hash seed
+    /// can ever split the partition.
+    pub(crate) has_multiple_keys: bool,
+}
+
 /// Format-specific build/probe/repartition hooks plugged into the shared Grace Hash Join driver.
 pub(crate) trait GraceBackend {
     /// Output payload carried alongside `(left_seq, match_idx)` inside [`SpilledRuns`].
@@ -69,14 +79,13 @@ pub(crate) trait GraceBackend {
     fn try_load_right_partition(&self, right_seg: &SpillSegment) -> StreamResult<Option<Self::PartitionTable>>;
 
     /// Repartition `right_seg` into `sub_parts` sub-partitions using `next_seed`.
-    /// Returns `(segments, non_empty_partition_count)` so the driver detects single-key skew.
     fn repartition_right(
         &self,
         right_seg: SpillSegment,
         sub_parts: usize,
         sub_flush: usize,
         next_seed: u64,
-    ) -> StreamResult<(Vec<Option<SpillSegment>>, usize)>;
+    ) -> StreamResult<RightRepartition>;
 
     /// Repartition `left_seg` into `sub_parts` sub-partitions using `next_seed`.
     fn repartition_left(
@@ -242,22 +251,36 @@ fn process_grace_partition<B: GraceBackend>(
         return backend.probe_partition(Some(table), left_seg, runs, error_state);
     }
 
-    if depth >= MAX_SPILL_RECURSION_DEPTH {
-        return Err(StreamError::MemoryBudgetExceeded);
-    }
-
-    let next_seed = seed + 1;
-    let (sub_parts, sub_flush) = choose_hash_partitions(backend.tracker().limit());
-    let (sub_r_segs, non_empty_r_parts) = backend.repartition_right(rseg, sub_parts, sub_flush, next_seed)?;
-    // If every key in this right partition landed in a single sub-partition (extreme single-key
-    // skew), further hashing cannot shrink it.
-    if non_empty_r_parts <= 1 {
-        return Err(StreamError::MemoryBudgetExceeded);
-    }
-    let sub_l_segs = backend.repartition_left(left_seg, sub_parts, sub_flush, next_seed)?;
+    let mut cur_rseg = rseg;
+    let mut cur_seed = seed;
+    let mut cur_depth = depth;
+    let (sub_r_segs, sub_parts, sub_flush, split_seed, next_depth) = loop {
+        if cur_depth >= MAX_SPILL_RECURSION_DEPTH {
+            return Err(StreamError::MemoryBudgetExceeded);
+        }
+        let next_seed = cur_seed + 1;
+        let (sub_parts, sub_flush) = choose_hash_partitions(backend.tracker().limit());
+        let rep = backend.repartition_right(cur_rseg, sub_parts, sub_flush, next_seed)?;
+        // Only fail fast when every row shares one identical canonical key (true single-key
+        // skew). If multiple distinct keys happened to collide into one sub-partition under
+        // `next_seed`, advance the seed and retry without wasting a pass over `left_seg`.
+        if !rep.has_multiple_keys {
+            return Err(StreamError::MemoryBudgetExceeded);
+        }
+        if rep.non_empty_parts > 1 {
+            break (rep.segments, sub_parts, sub_flush, next_seed, cur_depth + 1);
+        }
+        let Some(only_seg) = rep.segments.into_iter().flatten().next() else {
+            return Ok(());
+        };
+        cur_rseg = only_seg;
+        cur_seed = next_seed;
+        cur_depth += 1;
+    };
+    let sub_l_segs = backend.repartition_left(left_seg, sub_parts, sub_flush, split_seed)?;
     for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
         if let Some(sl) = sl {
-            process_grace_partition(backend, sr, sl, next_seed, depth + 1, runs, error_state)?;
+            process_grace_partition(backend, sr, sl, split_seed, next_depth, runs, error_state)?;
         }
     }
     Ok(())

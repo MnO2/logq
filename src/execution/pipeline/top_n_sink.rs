@@ -130,7 +130,7 @@ fn spill_worker_heap(
             Some(runs) => runs,
             None => worker_runs.insert(SpilledRuns::create(SpillHook::from_env())?),
         };
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run()?;
         for row in rows {
             row.encode(writer.row());
             writer.end_row()?;
@@ -443,7 +443,7 @@ impl MorselTopNStream {
         }
         for part in parts {
             if !part.is_empty() {
-                let mut writer = combined.begin_run();
+                let mut writer = combined.begin_run()?;
                 for row in part {
                     row.encode(writer.row());
                     writer.end_row()?;

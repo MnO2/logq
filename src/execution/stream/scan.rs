@@ -173,10 +173,18 @@ impl RecordStream for MapStream {
                                 }
                             }
                             Value::Null | Value::Missing => {}
-                            other => {
+                            other => loop {
                                 synthetic_star_idx += 1;
-                                out.insert(format!("_{synthetic_star_idx}"), other);
-                            }
+                                let candidate = format!("_{synthetic_star_idx}");
+                                let collides_static = self
+                                    .column_names
+                                    .iter()
+                                    .any(|name_opt| name_opt.as_deref() == Some(candidate.as_str()));
+                                if !collides_static && !out.contains_key(&candidate) {
+                                    out.insert(candidate, other);
+                                    break;
+                                }
+                            },
                         }
                     }
                 }

@@ -7133,3 +7133,296 @@ fn approx_count_distinct_spills_losslessly_across_high_cardinality_groups_and_pi
         }
     }
 }
+
+/// Regression coverage for qualified-star `ORDER BY` (#5), scalar `x.*` synthetic `_N` collision
+/// (#6), and `WITH`-wrapped / sibling-shadowed correlated subquery bypasses (#7).
+#[test]
+fn qualified_star_order_by_collision_and_with_correlation_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- #5: `SELECT nested.* ... ORDER BY ...` must honor input, output, nested, and expr keys ---
+    let nested_path = dir.path().join("nested.jsonl");
+    std::fs::write(
+        &nested_path,
+        concat!(
+            "{\"s\":1,\"nested\":{\"a\":30,\"b\":\"first\"}}\n",
+            "{\"s\":3,\"nested\":{\"a\":10,\"b\":\"third\"}}\n",
+            "{\"s\":2,\"nested\":{\"a\":20,\"b\":\"second\"}}\n",
+        ),
+    )
+    .unwrap();
+    let nested_spec = format!("it:jsonl={}", nested_path.display());
+
+    for (sql, expected) in [
+        (
+            "select nested.* from it order by s desc",
+            serde_json::json!([
+                {"a": 10, "b": "third"},
+                {"a": 20, "b": "second"},
+                {"a": 30, "b": "first"},
+            ]),
+        ),
+        (
+            "select nested.* from it order by s desc limit 1",
+            serde_json::json!([{"a": 10, "b": "third"}]),
+        ),
+        (
+            "select nested.* from it order by a asc",
+            serde_json::json!([
+                {"a": 10, "b": "third"},
+                {"a": 20, "b": "second"},
+                {"a": 30, "b": "first"},
+            ]),
+        ),
+        (
+            "select nested.* from it order by s + 1 desc limit 1",
+            serde_json::json!([{"a": 10, "b": "third"}]),
+        ),
+        (
+            "select nested.* from it order by nested.a desc limit 1",
+            serde_json::json!([{"a": 30, "b": "first"}]),
+        ),
+        (
+            "select nested.*, 0 - s as s from it order by s asc limit 1",
+            serde_json::json!([{"a": 10, "b": "third", "s": -3}]),
+        ),
+    ] {
+        for use_stdin in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                if use_stdin { "it:jsonl=stdin" } else { &nested_spec },
+                sql,
+            ]);
+            if use_stdin {
+                cmd.stdin(Stdio::from(std::fs::File::open(&nested_path).unwrap()));
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "sql=`{sql}` stdin={use_stdin} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed, expected, "sql=`{sql}` stdin={use_stdin}");
+        }
+    }
+
+    // Join qualified star ordered by an unselected column of the right table.
+    let a_path = dir.path().join("a.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&a_path, "{\"id\":1,\"name\":\"a1\"}\n{\"id\":2,\"name\":\"a2\"}\n").unwrap();
+    std::fs::write(
+        &b_path,
+        "{\"id\":1,\"w\":\"low\",\"score\":10}\n{\"id\":2,\"w\":\"high\",\"score\":99}\n",
+    )
+    .unwrap();
+    let a_spec = format!("a:jsonl={}", a_path.display());
+    let b_spec = format!("b:jsonl={}", b_path.display());
+    let join_order = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &a_spec,
+            "--table",
+            &b_spec,
+            "select a.*, b.w from a join b on a.id = b.id order by b.score desc limit 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        join_order.status.success(),
+        "{}",
+        String::from_utf8_lossy(&join_order.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&join_order.stdout).unwrap();
+    assert_eq!(parsed, serde_json::json!([{"id": 2, "name": "a2", "w": "high"}]));
+
+    // --- #6: `SELECT x.*, 5` must not overwrite scalar `x.*` with positional `_1` ---
+    let collide_path = dir.path().join("collide.jsonl");
+    std::fs::write(
+        &collide_path,
+        concat!("{\"x\":{\"k\":10},\"y\":\"obj_row\"}\n", "{\"x\":42,\"y\":99}\n",),
+    )
+    .unwrap();
+    let collide_spec = format!("it:jsonl={}", collide_path.display());
+    for (sql, check_vals) in [
+        (
+            "select x.*, 5 from it",
+            vec![serde_json::json!(42), serde_json::json!(5)],
+        ),
+        (
+            "select x.*, y.*, 5 from it",
+            vec![serde_json::json!(42), serde_json::json!(99), serde_json::json!(5)],
+        ),
+        (
+            "select x.*, 5 as _1 from it",
+            vec![serde_json::json!(42), serde_json::json!(5)],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--table", &collide_spec, sql])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sql=`{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row1 = parsed.as_array().unwrap()[1].as_object().unwrap();
+        assert_eq!(
+            row1.len(),
+            check_vals.len(),
+            "sql=`{sql}` lost column due to _N collision: {row1:?}"
+        );
+        for v in &check_vals {
+            assert!(
+                row1.values().any(|rv| rv == v),
+                "sql=`{sql}` missing expected value {v} in {row1:?}"
+            );
+        }
+    }
+
+    // --- #7: Correlated references inside `WITH`-wrapped subqueries / derived tables must error ---
+    for correlated_sql in [
+        "select a.id from a where exists (with c as (select b.id from b where b.id = a.id) select c.id from c)",
+        "select a.id from a where a.id in (with c as (select b.id from b where b.id = a.id) select c.id from c)",
+        "select a.id from a join (with c as (select b.id from b where b.id = a.id) select c.id from c) sub on a.id = sub.id",
+        "select a.id from a join (select b.id from b where b.id = a.id) as a on a.id = 1",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &a_spec,
+                "--table",
+                &b_spec,
+                correlated_sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "correlated query `{correlated_sql}` should have failed, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        assert!(
+            stderr.contains("correlat"),
+            "expected correlated subquery error for `{correlated_sql}`, got: {stderr}"
+        );
+    }
+}
+
+/// Regression coverage for Grace Hash Join false-positive single-key skew (#8) and per-partition
+/// tempfile FD exhaustion under tight `ulimit -n` (#9).
+#[test]
+fn grace_hash_join_two_key_collision_and_fd_limit_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // --- #8: Two distinct keys (`k=0` and `k=26`) colliding into one sub-partition on seed=1 ---
+    // Each key fits under the 160 KiB budget on its own (~100 KiB), while together (~200 KiB)
+    // they overflow and force recursive repartitioning; colliding on seed=1 must retry seed=2
+    // instead of falsely failing with single-key skew.
+    let skew_l = dir.path().join("two_key_l.jsonl");
+    let skew_r = dir.path().join("two_key_r.jsonl");
+    let payload = "p".repeat(120);
+    {
+        let mut lf = std::io::BufWriter::new(std::fs::File::create(&skew_l).unwrap());
+        writeln!(lf, "{{\"k\":0,\"lv\":1}}").unwrap();
+        writeln!(lf, "{{\"k\":26,\"lv\":2}}").unwrap();
+        let mut rf = std::io::BufWriter::new(std::fs::File::create(&skew_r).unwrap());
+        for i in 0..260 {
+            let k = if i % 2 == 0 { 0 } else { 26 };
+            writeln!(rf, "{{\"k\":{k},\"i\":{i},\"pad\":\"{payload}\"}}").unwrap();
+        }
+    }
+    let l_spec = format!("a:jsonl={}", skew_l.display());
+    let r_spec = format!("b:jsonl={}", skew_r.display());
+    let two_key_sql = "select a.k as ak, count(*) as c from a join b on a.k = b.k group by a.k order by a.k asc";
+
+    for use_stdin in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.env("LOGQ_SPILL_JOIN_ROWS", "20").args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "160KiB",
+            "--table",
+            if use_stdin { "a:jsonl=stdin" } else { &l_spec },
+            "--table",
+            &r_spec,
+            two_key_sql,
+        ]);
+        if use_stdin {
+            cmd.stdin(Stdio::from(std::fs::File::open(&skew_l).unwrap()));
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "two-key Grace join (stdin={use_stdin}) falsely reported skew: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed, serde_json::json!([{"ak": 0, "c": 130}, {"ak": 26, "c": 130}]));
+    }
+
+    // --- #9: Many-partition Grace join (both batch and row/stdin) must stay well within low FD limits ---
+    let fd_l = dir.path().join("fd_l.jsonl");
+    let fd_r = dir.path().join("fd_r.jsonl");
+    {
+        let mut lf = std::io::BufWriter::new(std::fs::File::create(&fd_l).unwrap());
+        let mut rf = std::io::BufWriter::new(std::fs::File::create(&fd_r).unwrap());
+        for i in 0..6_000 {
+            writeln!(lf, "{{\"k\":{i},\"lv\":{i},\"pad\":\"{payload}\"}}").unwrap();
+            writeln!(rf, "{{\"k\":{i},\"rv\":{i},\"pad\":\"{payload}\"}}").unwrap();
+        }
+    }
+    let bin = env!("CARGO_BIN_EXE_logq");
+    let fd_sql = "select a.k as k, b.rv as rv from a join b on a.k = b.k order by a.k asc";
+
+    // Run under a tight soft FD limit (`ulimit -n 36`) with 32 hash partitions (`16MiB` + hook)
+    // and recursive `256KiB` spills to prove all partition runs share ONE tempfile FD instead of
+    // opening 32+ per-partition tempfiles.
+    #[cfg(unix)]
+    for (budget, force_hook) in [("256KiB", false), ("16MiB", true)] {
+        for use_stdin in [false, true] {
+            let env_prefix = if force_hook { "LOGQ_SPILL_JOIN_ROWS=50 " } else { "" };
+            let cmd_str = if use_stdin {
+                format!(
+                    "ulimit -n 36 && {env_prefix}\"{bin}\" query --output csv --threads 1 --max-memory {budget} --table a:jsonl=stdin --table \"b:jsonl={}\" \"{fd_sql}\" < \"{}\"",
+                    fd_r.display(),
+                    fd_l.display()
+                )
+            } else {
+                format!(
+                    "ulimit -n 36 && {env_prefix}\"{bin}\" query --output csv --threads 1 --max-memory {budget} --table \"a:jsonl={}\" --table \"b:jsonl={}\" \"{fd_sql}\"",
+                    fd_l.display(),
+                    fd_r.display()
+                )
+            };
+            let out = Command::new("/bin/sh").args(["-c", &cmd_str]).output().unwrap();
+            assert!(
+                out.status.success(),
+                "Grace join (budget={budget}, stdin={use_stdin}) exhausted FDs under ulimit -n 36: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines = out.stdout.iter().filter(|&&b| b == b'\n').count();
+            assert_eq!(
+                lines, 6_000,
+                "unexpected output row count (budget={budget}, stdin={use_stdin})"
+            );
+        }
+    }
+}

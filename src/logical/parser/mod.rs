@@ -31,7 +31,7 @@ use crate::common::types as common;
 #[cfg(test)]
 use crate::common::types::ParsingContext;
 use crate::functions::FunctionRegistry;
-use crate::syntax::ast::{self, FromClause, PathExpr, PathSegment};
+use crate::syntax::ast::{self, PathExpr, PathSegment};
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -45,6 +45,9 @@ struct PlanCtx<'a> {
     forbidden_outer_aliases: &'a HashSet<String>,
     /// All `FROM` aliases visible in this query (enclosing union local), passed to nested subqueries.
     enclosing_aliases: &'a HashSet<String>,
+    /// Occurrence counts of each alias in this block's own `FROM` clause, so derived tables
+    /// shadowing a sibling table alias still reject correlated references to that sibling.
+    local_alias_counts: &'a HashMap<String, usize>,
 }
 
 /// Apply `WHERE` before `SELECT` projection (SQL order: `FROM -> WHERE -> SELECT`), rewriting
@@ -52,18 +55,16 @@ struct PlanCtx<'a> {
 fn apply_where_clause(
     plan_ctx: &PlanCtx<'_>,
     mut root: types::Node,
-    from_clause: &FromClause,
+    comma_join_aliases: Option<(String, String)>,
     where_expr_opt: Option<ast::WhereExpression>,
 ) -> ParseResult<types::Node> {
     let Some(where_expr) = where_expr_opt else {
         return Ok(root);
     };
     if let types::Node::CrossJoin(_, _) = &root {
-        let table_refs = from_clause.collect_table_references();
-        if table_refs.len() == 2 {
+        if let Some((left_name, right_alias)) = comma_join_aliases {
             let mut left_alias: HashSet<String> = HashSet::new();
-            left_alias.insert(get_alias_for_ref(table_refs[0]));
-            let right_alias = get_alias_for_ref(table_refs[1]);
+            left_alias.insert(left_name);
 
             let (equi_keys, residual) = extract_equi_predicates_from_ast(&where_expr.expr, &left_alias, &right_alias);
             if !equi_keys.is_empty() {
@@ -111,7 +112,6 @@ pub(super) fn parse_query_top_with_ctes(
         ast::Query::With { ctes, body } => {
             let mut scoped_ctes = outer_ctes.clone();
             let mut local_names = HashSet::new();
-            let empty_aliases = HashSet::new();
             for cte in ctes {
                 if !local_names.insert(cte.name.clone()) {
                     return Err(ParseError::InvalidArguments(format!(
@@ -124,7 +124,7 @@ pub(super) fn parse_query_top_with_ctes(
                     data_sources.clone(),
                     registry.clone(),
                     &scoped_ctes,
-                    &empty_aliases,
+                    outer_aliases,
                 )?;
                 scoped_ctes.insert(cte.name, cte_node);
             }
@@ -195,6 +195,7 @@ pub(super) fn parse_query_top_with_ctes(
                 outer_aliases,
                 forbidden_outer_aliases: &scope.forbidden_outer_aliases,
                 enclosing_aliases: &scope.enclosing_aliases,
+                local_alias_counts: &scope.local_alias_counts,
             };
             root = apply_order_offset_limit(
                 &plan_ctx,
@@ -286,10 +287,19 @@ fn parse_query_with_ctes(
         outer_aliases,
         forbidden_outer_aliases: &scope.forbidden_outer_aliases,
         enclosing_aliases: &scope.enclosing_aliases,
+        local_alias_counts: &scope.local_alias_counts,
     };
 
+    let comma_join_aliases = {
+        let table_refs = query.from_clause.collect_table_references();
+        if table_refs.len() == 2 {
+            get_alias_for_ref(table_refs[0]).zip(get_alias_for_ref(table_refs[1]))
+        } else {
+            None
+        }
+    };
     let include_table_scopes = select_has_qualified_star(&query.select_clause);
-    let mut root = build_from_node(&plan_ctx, &query.from_clause, include_table_scopes)?;
+    let mut root = build_from_node(&plan_ctx, query.from_clause, include_table_scopes)?;
     let mut state = SelectPlanState {
         named_aggregates: Vec::new(),
         named_list: Vec::new(),
@@ -302,7 +312,7 @@ fn parse_query_with_ctes(
         resolve_group_by_keys(&plan_ctx, &query.select_clause, group_by, &mut state)?;
     }
 
-    root = apply_where_clause(&plan_ctx, root, &query.from_clause, query.where_expr_opt)?;
+    root = apply_where_clause(&plan_ctx, root, comma_join_aliases, query.where_expr_opt)?;
 
     // ORDER BY keys resolve against the columns of a SELECT list without `*` or `x.*` (`order_by.rs`),
     // including `SELECT VALUE ...` constructors.

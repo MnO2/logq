@@ -77,7 +77,7 @@ fn to_bindings_for_ref(
     let name = table_reference
         .as_clause
         .clone()
-        .or_else(|| include_base_name.then(|| get_alias_for_ref(table_reference)));
+        .or_else(|| include_base_name.then(|| get_alias_for_ref(table_reference)).flatten());
     if let Some(name) = name {
         let preserve_source = path_expr.path_segments.is_empty();
         vec![common::Binding {
@@ -117,20 +117,20 @@ fn extract_base_name(table_ref: &TableReference) -> ParseResult<Option<String>> 
 
 /// Collect table aliases (or base names) from a FromClause subtree.
 fn collect_aliases_from_clause(from_clause: &ast::FromClause) -> HashSet<String> {
-    let refs = from_clause.collect_table_references();
-    refs.into_iter()
-        .map(get_alias_for_ref)
-        .filter(|alias| !alias.is_empty())
+    from_clause
+        .collect_table_references()
+        .into_iter()
+        .filter_map(get_alias_for_ref)
         .collect()
 }
 
-pub(super) fn get_alias_for_ref(table_ref: &ast::TableReference) -> String {
-    table_ref.as_clause.clone().unwrap_or_else(|| match &table_ref.source {
-        ast::TableSource::Path(path_expr) => match &path_expr.path_segments[0] {
-            ast::PathSegment::AttrName(s) => s.clone(),
-            _ => String::new(),
+pub(super) fn get_alias_for_ref(table_ref: &ast::TableReference) -> Option<String> {
+    table_ref.as_clause.clone().or_else(|| match &table_ref.source {
+        ast::TableSource::Path(path_expr) => match path_expr.path_segments.first() {
+            Some(ast::PathSegment::AttrName(s)) => Some(s.clone()),
+            _ => None,
         },
-        ast::TableSource::Subquery(_) => String::new(),
+        ast::TableSource::Subquery(_) => None,
     })
 }
 
@@ -331,49 +331,52 @@ fn node_reads_stdin(node: &types::Node) -> bool {
 
 fn build_table_ref_node(
     ctx: &PlanCtx<'_>,
-    table_ref: &TableReference,
+    table_ref: TableReference,
     include_table_scopes: bool,
 ) -> ParseResult<types::Node> {
-    match &table_ref.source {
+    match table_ref.source {
         ast::TableSource::Subquery(sub_query) => {
             if table_ref.at_clause.is_some() {
                 return Err(ParseError::FromClausePathInvalidTableReference);
             }
             // Non-LATERAL derived tables cannot reference enclosing queries' tables or sibling
-            // FROM aliases, while their own alias is outside the subquery's scope.
+            // FROM aliases, while their own alias is outside the subquery's scope (unless a
+            // sibling table or enclosing query also binds the same alias).
             let mut sub_outer_aliases = ctx.enclosing_aliases.clone();
             if let Some(ref own_alias) = table_ref.as_clause {
-                if !ctx.outer_aliases.contains(own_alias) {
+                let sibling_shares_alias = ctx.local_alias_counts.get(own_alias).copied().unwrap_or(0) > 1;
+                if !ctx.outer_aliases.contains(own_alias) && !sibling_shares_alias {
                     sub_outer_aliases.remove(own_alias);
                 }
             }
             let sub_node = super::parse_query_top_with_ctes(
-                *sub_query.clone(),
+                *sub_query,
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,
                 &sub_outer_aliases,
             )?;
-            if let Some(ref alias) = table_ref.as_clause {
-                return Ok(types::Node::Alias(alias.clone(), true, Box::new(sub_node)));
+            if let Some(alias) = table_ref.as_clause {
+                return Ok(types::Node::Alias(alias, true, Box::new(sub_node)));
             }
             Ok(sub_node)
         }
-        ast::TableSource::Path(path_expr) => {
+        ast::TableSource::Path(ref path_expr) => {
             if let PathSegment::AttrName(name) = &path_expr.path_segments[0] {
                 if let Some(cte_node) = ctx.ctes.get(name) {
                     if path_expr.path_segments.len() > 1 {
                         return Err(ParseError::FromClausePathInvalidTableReference);
                     }
                     if include_table_scopes || table_ref.as_clause.is_some() {
-                        let alias = get_alias_for_ref(table_ref);
-                        return Ok(types::Node::Alias(alias, true, Box::new(cte_node.clone())));
+                        if let Some(alias) = get_alias_for_ref(&table_ref) {
+                            return Ok(types::Node::Alias(alias, true, Box::new(cte_node.clone())));
+                        }
                     }
                     return Ok(cte_node.clone());
                 }
             }
             let ds = lookup_data_source(&ctx.parsing.data_sources, path_expr)?;
-            let bindings = to_bindings_for_ref(&ctx.parsing.data_sources, table_ref, path_expr, include_table_scopes);
+            let bindings = to_bindings_for_ref(&ctx.parsing.data_sources, &table_ref, path_expr, include_table_scopes);
             Ok(types::Node::DataSource(ds, bindings))
         }
     }
@@ -381,18 +384,19 @@ fn build_table_ref_node(
 
 pub(super) fn build_from_node(
     ctx: &PlanCtx<'_>,
-    from_clause: &FromClause,
+    from_clause: FromClause,
     include_table_scopes: bool,
 ) -> ParseResult<types::Node> {
     match from_clause {
-        FromClause::Tables(table_references) => {
+        FromClause::Tables(mut table_references) => {
             if table_references.len() == 1 {
-                let ref0 = &table_references[0];
+                let ref0 = table_references.pop().unwrap();
                 build_table_ref_node(ctx, ref0, include_table_scopes)
             } else {
-                let ref0 = &table_references[0];
+                let mut iter = table_references.into_iter();
+                let ref0 = iter.next().ok_or(ParseError::FromClausePathInvalidTableReference)?;
                 let mut node = build_table_ref_node(ctx, ref0, true)?;
-                for table_ref in table_references.iter().skip(1) {
+                for table_ref in iter {
                     let right = build_table_ref_node(ctx, table_ref, true)?;
                     if node_reads_stdin(&right) {
                         return Err(ParseError::StdinInJoinRightSide);
@@ -408,7 +412,9 @@ pub(super) fn build_from_node(
             join_type,
             condition,
         } => {
-            let left_node = build_from_node(ctx, left, true)?;
+            let left_aliases = collect_aliases_from_clause(&left);
+            let right_alias = get_alias_for_ref(&right);
+            let left_node = build_from_node(ctx, *left, true)?;
             let right_node = build_table_ref_node(ctx, right, true)?;
             if node_reads_stdin(&right_node) {
                 return Err(ParseError::StdinInJoinRightSide);
@@ -420,10 +426,10 @@ pub(super) fn build_from_node(
                 )),
                 JoinType::Left | JoinType::Inner | JoinType::Right => {
                     let on_expr = condition.as_ref().expect("JOIN requires ON condition");
-                    let left_aliases = collect_aliases_from_clause(left);
-                    let right_alias = get_alias_for_ref(right);
-
-                    let (equi_keys, residual) = extract_equi_predicates_from_ast(on_expr, &left_aliases, &right_alias);
+                    let (equi_keys, residual) = match right_alias.as_deref() {
+                        Some(ra) => extract_equi_predicates_from_ast(on_expr, &left_aliases, ra),
+                        None => (Vec::new(), Some(on_expr.clone())),
+                    };
 
                     let logical_join_type = match join_type {
                         JoinType::Inner => types::LogicalJoinType::Inner,

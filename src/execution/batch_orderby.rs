@@ -311,7 +311,7 @@ impl BatchOrderByOperator {
             Some(runs) => runs,
             None => runs.insert(SpilledRuns::create(hook)?),
         };
-        let mut writer = runs.begin_run();
+        let mut writer = runs.begin_run()?;
         for &position in &order {
             store.encode_row(position, writer.row());
             writer.end_row()?;
@@ -456,7 +456,7 @@ impl BatchOrderByOperator {
                     Some(r) => r,
                     None => runs.insert(SpilledRuns::create(hook)?),
                 };
-                let mut writer = runs_ref.begin_run();
+                let mut writer = runs_ref.begin_run()?;
                 for row in held {
                     row.values.encode(writer.row());
                     writer.end_row()?;
@@ -518,7 +518,7 @@ impl BatchOrderByOperator {
         if let Some(mut runs) = runs {
             let held = top_n.drain_sorted();
             if !held.is_empty() {
-                let mut writer = runs.begin_run();
+                let mut writer = runs.begin_run()?;
                 for row in held {
                     row.values.encode(writer.row());
                     writer.end_row()?;
