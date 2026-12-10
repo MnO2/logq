@@ -442,7 +442,12 @@ mod tests {
             "concat",
         ];
         let registry = crate::functions::register_all().expect("register_all");
-        let docs = include_str!("../../docs/functions.md").to_ascii_lowercase();
+        let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/functions.md");
+        let Ok(raw_docs) = std::fs::read_to_string(&docs_path) else {
+            // Packaged crates exclude `/docs/**`; skip only when running from an unpacked tarball.
+            return;
+        };
+        let docs = raw_docs.to_ascii_lowercase();
         let mut missing: Vec<String> = registry
             .function_names()
             .filter(|name| !INTERNAL_OPERATORS.contains(name))

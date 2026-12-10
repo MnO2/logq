@@ -4,20 +4,21 @@
 Generates randomized SQL queries covering single-table scans, table-qualified
 references, expressions, three-valued NULL logic, GROUP BY (reordered columns,
 multi-aliased keys, omitted keys, self-shadowing aliases, HAVING, DISTINCT
-aggregates, PERCENTILE_DISC, compound aggregates), INNER/LEFT/RIGHT/3-table
+aggregates, PERCENTILE_DISC, compound aggregates), INNER/LEFT/RIGHT/FULL/3-table
 joins, CTEs (WITH), derived tables, IN/NOT IN/EXISTS/scalar subqueries, set
-operations (UNION/INTERSECT/EXCEPT), datetime/string functions, and ORDER BY /
-LIMIT / OFFSET.
+operations (UNION/INTERSECT/EXCEPT), datetime/string functions, TIME_BUCKET,
+CAST(... AS TIMESTAMP), and ORDER BY / LIMIT / OFFSET.
 
-Each DuckDB-comparable query is checked against DuckDB CLI (`-json`) AND across
-4 logq pipelines:
+Each DuckDB-comparable query is checked against DuckDB CLI (`-json`) AND strictly
+across 4 logq pipelines (preserving Int vs Float, -0.0 vs 0.0, and NaN parity):
   1. batch1: `--threads 1`
   2. batch4: `--threads 4`
   3. spill:  `--threads 2 --max-memory 256KiB` with low spill thresholds
-  4. row:    `LOGQ_STDIN_ROW_READER=1` (via stdin for single-table queries)
+  4. row:    `LOGQ_STDIN_ROW_READER=1` (via stdin on table 0 across all families)
 
 Additionally generates PartiQL-specific queries (`x.*`, `IS MISSING`, `GROUP AS`,
-`SELECT DISTINCT *`, unmatched `LEFT JOIN SELECT *`) and checks 4-pipeline parity
+`SELECT DISTINCT *` over duplicate rows, unmatched `LEFT`/`FULL JOIN SELECT *`,
+`TIME_BUCKET`, `CAST(... AS TIMESTAMP)`) and checks strict 4-pipeline parity
 within logq.
 
 Requires stdlib Python 3.10+ plus `logq` and `duckdb` CLI binaries.
@@ -126,6 +127,18 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
     n_path = tmpdir / "n.jsonl"
     n_path.write_text("\n".join(json.dumps(r) for r in n_rows) + "\n", encoding="utf-8")
     paths["n"] = n_path
+
+    # Duplicate-row table `d`: guarantees SELECT DISTINCT * actually deduplicates full rows
+    d_rows = []
+    for _ in range(40):
+        d_rows.append({
+            "k": rng.choice(["a", "b", "c", None]),
+            "g": rng.choice([1, 2, None]),
+            "v": rng.choice([0, 1, 2]),
+        })
+    d_path = tmpdir / "d.jsonl"
+    d_path.write_text("\n".join(json.dumps(r) for r in d_rows) + "\n", encoding="utf-8")
+    paths["d"] = d_path
 
     return paths
 
@@ -670,6 +683,8 @@ def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
         "missing_check",
         "approx_aggs",
         "millisecond_part",
+        "group_as",
+        "time_bucket_and_cast_ts",
     ])
     if kind == "qstar_order_limit":
         direction = rng.choice(["ASC", "DESC"])
@@ -680,8 +695,8 @@ def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
         sql = "SELECT nested.*, 5, 9 FROM n ORDER BY id ASC LIMIT 20"
         return FuzzCase(idx, "partiql_qstar_collision", sql, None, ("n",), True)
     if kind == "distinct_star":
-        sql = "SELECT DISTINCT * FROM t ORDER BY id ASC"
-        return FuzzCase(idx, "partiql_distinct_star", sql, None, ("t",), True)
+        sql = "SELECT DISTINCT * FROM d ORDER BY k ASC, g ASC, v ASC"
+        return FuzzCase(idx, "partiql_distinct_star", sql, None, ("d",), True)
     if kind == "left_join_star":
         sql = "SELECT * FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id ASC, u.uid ASC LIMIT 30"
         return FuzzCase(idx, "partiql_left_join_star", sql, None, ("t", "u"), True)
@@ -694,6 +709,12 @@ def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
     if kind == "approx_aggs":
         sql = "SELECT k, APPROX_COUNT_DISTINCT(x) AS acd, APPROX_PERCENTILE(0.5) WITHIN GROUP (ORDER BY x) AS ap FROM t GROUP BY k ORDER BY k ASC"
         return FuzzCase(idx, "partiql_approx", sql, None, ("t",), True, allow_approx=True)
+    if kind == "group_as":
+        sql = "SELECT k, COUNT(*) AS n, g FROM t GROUP BY k GROUP AS g ORDER BY k ASC"
+        return FuzzCase(idx, "partiql_group_as", sql, None, ("t",), True)
+    if kind == "time_bucket_and_cast_ts":
+        sql = "SELECT TIME_BUCKET('1 day', CAST(ts AS TIMESTAMP)) AS b, COUNT(*) AS n FROM t WHERE ts IS NOT NULL GROUP BY b ORDER BY b ASC"
+        return FuzzCase(idx, "partiql_time_bucket", sql, None, ("t",), True)
     sql = "SELECT id, DATE_PART('millisecond', ts) AS ms FROM t WHERE ts IS NOT NULL ORDER BY id ASC"
     return FuzzCase(idx, "partiql_millisecond", sql, None, ("t",), True)
 
@@ -730,7 +751,10 @@ def run_duckdb(duckdb_bin: str, db_path: Path, sql: str) -> tuple[bool, list[dic
     out = proc.stdout.strip()
     if not out:
         return True, []
-    return True, json.loads(out)
+    try:
+        return True, json.loads(out)
+    except json.JSONDecodeError as exc:
+        return False, f"invalid DuckDB JSON ({exc}): {out[:200]!r}"
 
 
 def run_logq(
@@ -740,6 +764,7 @@ def run_logq(
     pipeline: str,
 ) -> tuple[bool, list[dict[str, Any]] | str]:
     env = os.environ.copy()
+    env.pop("LOGQ_STDIN_ROW_READER", None)
     args = [logq_bin, "query", "--output", "json"]
     stdin_bytes: bytes | None = None
 
@@ -761,16 +786,9 @@ def run_logq(
     else:
         raise ValueError(f"unknown pipeline {pipeline}")
 
-    use_stdin_for_first = (
-        pipeline == "row"
-        and len(case.tables) == 1
-        and "JOIN " not in case.logq_sql.upper()
-        and "WITH " not in case.logq_sql.upper()
-        and "UNION" not in case.logq_sql.upper()
-        and "INTERSECT" not in case.logq_sql.upper()
-        and "EXCEPT" not in case.logq_sql.upper()
-        and "(SELECT " not in case.logq_sql.upper()
-    )
+    # Feed table 0 via stdin whenever running the `row` pipeline (including CTEs, joins,
+    # derived tables, and set operations, via logq's multi-read stdin spool + ForceRowGuard).
+    use_stdin_for_first = pipeline == "row"
     for idx_t, name in enumerate(case.tables):
         if use_stdin_for_first and idx_t == 0:
             args += ["--table", f"{name}:jsonl=stdin"]
@@ -791,7 +809,10 @@ def run_logq(
     raw = proc.stdout.decode("utf-8").strip()
     if not raw:
         return True, []
-    return True, json.loads(raw)
+    try:
+        return True, json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return False, f"invalid logq JSON ({exc}): {raw[:200]!r}"
 
 
 def norm_val(v: Any) -> Any:
@@ -799,11 +820,36 @@ def norm_val(v: Any) -> Any:
         return v
     if isinstance(v, (int, float)):
         if isinstance(v, float) and math.isnan(v):
-            return "NaN"
+            return ("NaN",)
         if isinstance(v, float) and v.is_integer() and abs(v) < 2**53:
             return int(v)
         return float(v)
     return v
+
+
+def strict_values_equal(a: Any, b: Any, approx: bool = False) -> bool:
+    """Strict equality among logq pipelines: preserves Int vs Float, -0.0 vs 0.0, and NaN vs string."""
+    if type(a) is not type(b):
+        return False
+    if a is None or isinstance(a, (bool, int, str)):
+        return a == b
+    if isinstance(a, float):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        if math.isnan(a) or math.isnan(b):
+            return False
+        if approx:
+            return math.isclose(a, b, rel_tol=1e-2, abs_tol=1e-2)
+        if a == 0.0 and b == 0.0:
+            return math.copysign(1.0, a) == math.copysign(1.0, b)
+        return a == b
+    if isinstance(a, list):
+        return len(a) == len(b) and all(strict_values_equal(x, y, approx=approx) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return list(a.keys()) == list(b.keys()) and all(
+            strict_values_equal(a[k], b[k], approx=approx) for k in a
+        )
+    return a == b
 
 
 def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool = False) -> bool:
@@ -823,8 +869,13 @@ def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool =
     return na == nb
 
 
-def row_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+def row_sort_key(row: dict[str, Any], from_duckdb: bool = False) -> tuple[Any, ...]:
     def key_item(v: Any) -> tuple[int, Any]:
+        if from_duckdb and isinstance(v, str):
+            try:
+                return (2, float(int(v)))
+            except ValueError:
+                pass
         nv = norm_val(v)
         if nv is None:
             return (0, 0)
@@ -847,8 +898,8 @@ def compare_results(
 ) -> str | None:
     if len(expected) != len(actual):
         return f"row count mismatch: expected {len(expected)}, got {len(actual)}"
-    exp_rows = expected if case.ordered else sorted(expected, key=row_sort_key)
-    act_rows = actual if case.ordered else sorted(actual, key=row_sort_key)
+    exp_rows = expected if case.ordered else sorted(expected, key=lambda r: row_sort_key(r, from_duckdb=from_duckdb))
+    act_rows = actual if case.ordered else sorted(actual, key=lambda r: row_sort_key(r, from_duckdb=False))
     for row_i, (er, ar) in enumerate(zip(exp_rows, act_rows)):
         ek, ak = list(er.keys()), list(ar.keys())
         if case.check_col_names and case.check_col_order and ek != ak:
@@ -856,7 +907,11 @@ def compare_results(
         if case.check_col_names and set(ek) != set(ak):
             return f"row {row_i} column names mismatch: expected {ek}, got {ak}"
         for k in ek:
-            if not values_equal(er[k], ar[k], approx=case.allow_approx, allow_hugeint_str=from_duckdb):
+            if from_duckdb:
+                eq = values_equal(er[k], ar[k], approx=case.allow_approx, allow_hugeint_str=True)
+            else:
+                eq = strict_values_equal(er[k], ar[k], approx=case.allow_approx)
+            if not eq:
                 return f"row {row_i} col `{k}` mismatch: expected {er[k]!r}, got {ar[k]!r}\n  exp={er}\n  act={ar}"
     return None
 
@@ -869,38 +924,46 @@ def check_case(
     datasets: dict[str, Path],
     pipelines: tuple[str, ...],
 ) -> tuple[int, str | None]:
-    oracle_name: str
-    oracle_rows: list[dict[str, Any]]
+    duck_rows: list[dict[str, Any]] | None = None
     if case.duckdb_sql is not None and duckdb_bin is not None and db_path is not None:
         ok, res = run_duckdb(duckdb_bin, db_path, case.duckdb_sql)
         if not ok:
             return case.idx, f"[case {case.idx} {case.family}] DuckDB oracle failed: {res}\n  sql: {case.duckdb_sql}"
         assert isinstance(res, list)
-        oracle_name = "duckdb"
-        oracle_rows = res
-        target_pipelines = pipelines
-    else:
-        ok, res = run_logq(logq_bin, datasets, case, pipelines[0])
-        if not ok:
-            return case.idx, f"[case {case.idx} {case.family}] logq ({pipelines[0]}) failed: {res}\n  sql: {case.logq_sql}"
-        assert isinstance(res, list)
-        oracle_name = f"logq/{pipelines[0]}"
-        oracle_rows = res
-        target_pipelines = pipelines[1:]
+        duck_rows = res
 
-    for pipe in target_pipelines:
+    ref_pipe = pipelines[0]
+    ok, ref_res = run_logq(logq_bin, datasets, case, ref_pipe)
+    if not ok:
+        return case.idx, (
+            f"[case {case.idx} {case.family}] logq ({ref_pipe}) failed: {ref_res}\n"
+            f"  logq_sql:   {case.logq_sql}\n"
+            f"  duckdb_sql: {case.duckdb_sql}"
+        )
+    assert isinstance(ref_res, list)
+    if duck_rows is not None:
+        diff = compare_results(duck_rows, ref_res, case, from_duckdb=True)
+        if diff is not None:
+            return case.idx, (
+                f"[case {case.idx} {case.family}] logq ({ref_pipe}) diverged from duckdb: {diff}\n"
+                f"  logq_sql:   {case.logq_sql}\n"
+                f"  duckdb_sql: {case.duckdb_sql}"
+            )
+
+    for pipe in pipelines[1:]:
         ok, res = run_logq(logq_bin, datasets, case, pipe)
         if not ok:
             return case.idx, (
-                f"[case {case.idx} {case.family}] logq ({pipe}) error vs {oracle_name}: {res}\n"
+                f"[case {case.idx} {case.family}] logq ({pipe}) error vs logq/{ref_pipe}: {res}\n"
                 f"  logq_sql:   {case.logq_sql}\n"
                 f"  duckdb_sql: {case.duckdb_sql}"
             )
         assert isinstance(res, list)
-        diff = compare_results(oracle_rows, res, case, from_duckdb=(oracle_name == "duckdb"))
+        # Strict logq-to-logq parity (Int vs Float, -0.0 vs 0.0, NaN vs string).
+        diff = compare_results(ref_res, res, case, from_duckdb=False)
         if diff is not None:
             return case.idx, (
-                f"[case {case.idx} {case.family}] logq ({pipe}) diverged from {oracle_name}: {diff}\n"
+                f"[case {case.idx} {case.family}] logq ({pipe}) diverged from logq/{ref_pipe}: {diff}\n"
                 f"  logq_sql:   {case.logq_sql}\n"
                 f"  duckdb_sql: {case.duckdb_sql}"
             )
@@ -965,9 +1028,11 @@ def main() -> int:
                         print(err, file=sys.stderr)
 
     elapsed = time.monotonic() - t0
+    top_families = ", ".join(f"{k}={v}" for k, v in sorted(family_counts.items()))
     print(
         f"duckdb_diff_fuzz: {args.queries} queries x {len(pipelines)} pipelines "
-        f"(seed={args.seed}, {elapsed:.1f}s) -> {args.queries - len(failures)} passed, {len(failures)} failed"
+        f"(seed={args.seed}, {elapsed:.1f}s) -> {args.queries - len(failures)} passed, {len(failures)} failed\n"
+        f"  families: {top_families}"
     )
     if failures:
         if len(failures) > args.max_failures:

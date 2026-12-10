@@ -2141,10 +2141,9 @@ fn model_answers(
     model: &Path,
     path: &Path,
     rows: &[Vec<(&'static str, V)>],
-    cuts: (usize, usize),
     queries: &[Query],
     seed: u64,
-) -> (Vec<Answer>, Vec<Answer>) {
+) -> Vec<Answer> {
     let mut case = String::new();
     for row in rows {
         let fields: Vec<_> = row.iter().map(|(k, v)| format!("({k} {})", v.model())).collect();
@@ -2152,7 +2151,6 @@ fn model_answers(
     }
     for q in queries {
         writeln!(case, "(query {})", q.model).unwrap();
-        writeln!(case, "(query-chunks ({} {}) {})", cuts.0, cuts.1, q.model).unwrap();
     }
     std::fs::File::create(path).unwrap().write_all(case.as_bytes()).unwrap();
     let output = Command::new(model).arg(path).output().unwrap();
@@ -2162,15 +2160,8 @@ fn model_answers(
         String::from_utf8_lossy(&output.stderr)
     );
     let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
-    assert_eq!(answers.len(), queries.len() * 2, "model answered every query");
-    let mut seq = Vec::with_capacity(queries.len());
-    let mut chunked = Vec::with_capacity(queries.len());
-    let mut iter = answers.into_iter();
-    while let (Some(s), Some(c)) = (iter.next(), iter.next()) {
-        seq.push(s);
-        chunked.push(c);
-    }
-    (seq, chunked)
+    assert_eq!(answers.len(), queries.len(), "model answered every query");
+    answers
 }
 
 /// Generate one table and its queries, run everything, and return a description of every
@@ -2221,19 +2212,10 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         generated.extend((0..MODERN_SQL_QUERIES).map(|v| generator.modern_sql_query(v)));
         generated
     };
-    let (seq_answers, chunked_answers) = model_answers(
-        model,
-        &dir.path().join("case.txt"),
-        &table,
-        (cut1, cut2),
-        &generated,
-        seed,
-    );
+    let answers = model_answers(model, &dir.path().join("case.txt"), &table, &generated, seed);
 
     let mut failures = Vec::new();
-    for (index, ((q, seq_answer), chunked_answer)) in
-        generated.iter().zip(&seq_answers).zip(&chunked_answers).enumerate()
-    {
+    for (index, (q, answer)) in generated.iter().zip(&answers).enumerate() {
         let mut pipelines = vec!["row", "batch", "parallel"];
         if index >= queries + DISTINCT_QUERIES && index < queries + DISTINCT_QUERIES + TOPN_QUERIES {
             pipelines.extend(["parallel2", "parallel8"]);
@@ -2244,16 +2226,7 @@ fn scenario(model: &Path, seed: u64, queries: usize) -> Vec<String> {
         if is_exact_hash_spill_query(&q.sql) {
             pipelines.extend(["batch-hspill", "parallel-hspill"]);
         }
-        // `Join.bucketJoin_eq_joinSpec`: the build side of an INNER join is not observable.
-        if q.sql.contains(" inner join ") {
-            pipelines.extend(["batch-left", "parallel-left"]);
-        }
         for pipeline in pipelines {
-            let answer = if pipeline.starts_with("parallel") {
-                chunked_answer
-            } else {
-                seq_answer
-            };
             let actual = run_logq(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
                 (Answer::Error(kind), Err(stderr)) => error_kind(stderr) == Some(kind.as_str()),
@@ -3548,17 +3521,6 @@ fn run_logq_multi(dir: &Path, sql: &str, pipeline: &str) -> Result<Vec<Json>, St
     }
 }
 
-/// The bytes of a table's three shards, which the parallel pipeline reads.
-fn shard_bytes(dir: &Path, table: &str) -> u64 {
-    (0..3)
-        .map(|i| {
-            std::fs::metadata(dir.join(format!("{table}-part-{i}.jsonl")))
-                .unwrap()
-                .len()
-        })
-        .sum()
-}
-
 fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     let mut rng = Rng(seed ^ 0xA5A5_5A5A_1234_5678);
     let dir = tempfile::Builder::new().prefix("logq-diff-multi-").tempdir().unwrap();
@@ -3599,13 +3561,13 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         std::fs::write(dir.path().join(format!("{prefix}.jsonl")), &full).unwrap();
         (cut1, cut2)
     };
-    let cuts_a = write_sharded("a", &table_a, &mut rng);
-    let cuts_b = write_sharded("b", &table_b, &mut rng);
-    let cuts_c = write_sharded("c", &table_c, &mut rng);
+    let _ = write_sharded("a", &table_a, &mut rng);
+    let _ = write_sharded("b", &table_b, &mut rng);
+    let _ = write_sharded("c", &table_c, &mut rng);
 
     let generated: Vec<Query> = {
         let mut generator = Gen { rng: &mut rng };
-        let mut qs = Vec::with_capacity(24);
+        let mut qs = Vec::with_capacity(31);
         for kind in ["inner", "inner", "left", "left", "right", "right", "full", "full"] {
             qs.push(generator.join_query(kind));
         }
@@ -3662,12 +3624,6 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
     }
     for q in &generated {
         writeln!(case, "(query {})", q.model).unwrap();
-        writeln!(
-            case,
-            "(query-multi-chunks ((a {} {}) (b {} {}) (c {} {})) {})",
-            cuts_a.0, cuts_a.1, cuts_b.0, cuts_b.1, cuts_c.0, cuts_c.1, q.model
-        )
-        .unwrap();
     }
     let case_path = dir.path().join("case.txt");
     std::fs::write(&case_path, case.as_bytes()).unwrap();
@@ -3677,22 +3633,11 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
         "model failed on multi-table seed {seed}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let raw_answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
-    assert_eq!(
-        raw_answers.len(),
-        generated.len() * 2,
-        "model answered every multi-table query"
-    );
-    let mut seq_answers = Vec::with_capacity(generated.len());
-    let mut chunked_answers = Vec::with_capacity(generated.len());
-    let mut ans_iter = raw_answers.into_iter();
-    while let (Some(s), Some(c)) = (ans_iter.next(), ans_iter.next()) {
-        seq_answers.push(s);
-        chunked_answers.push(c);
-    }
+    let answers = parse_answers(&String::from_utf8(output.stdout).unwrap());
+    assert_eq!(answers.len(), generated.len(), "model answered every multi-table query");
 
     let mut failures = Vec::new();
-    for ((q, seq_answer), chunked_answer) in generated.iter().zip(&seq_answers).zip(&chunked_answers) {
+    for (q, answer) in generated.iter().zip(&answers) {
         let mut pipelines = vec!["row", "batch", "parallel"];
         if is_full_sort(&q.sql) {
             pipelines.extend(["row-spill", "batch-spill", "parallel-spill"]);
@@ -3710,34 +3655,6 @@ fn multi_table_scenario(model: &Path, seed: u64) -> Vec<String> {
             pipelines.extend(["batch-jspill", "parallel-jspill"]);
         }
         for pipeline in pipelines {
-            // The parallel pipeline aggregates a join shard by shard of its probe table, which
-            // is the model's chunked answer (float sums are added per chunk, then merged). A
-            // join built on its left input or spilled via Grace Hash Join is emitted in the
-            // left table's sequential order and keeps the sums of that order at every thread count.
-            let bytes_a = shard_bytes(dir.path(), "a");
-            let bytes_b = shard_bytes(dir.path(), "b");
-            let auto_left_build = if q.model.starts_with("(join3 ") {
-                let is_right2 = q.sql.contains(" right join c ");
-                let is_right1 = q.sql.contains(" right join b ");
-                if is_right2 {
-                    false
-                } else if is_right1 {
-                    bytes_a > 0 && bytes_b <= bytes_a / 2
-                } else {
-                    bytes_b > 0 && bytes_a <= bytes_b / 2
-                }
-            } else {
-                ((q.sql.contains(" inner join ") || q.sql.contains(" left join "))
-                    && bytes_b > 0
-                    && bytes_a <= bytes_b / 2)
-                    || (q.sql.contains(" right join ") && bytes_a > 0 && bytes_b <= bytes_a / 2)
-            };
-            let seq_join = pipeline.ends_with("-left") || pipeline.ends_with("-jspill") || auto_left_build;
-            let answer = if pipeline.starts_with("parallel") && !seq_join {
-                chunked_answer
-            } else {
-                seq_answer
-            };
             let actual = run_logq_multi(dir.path(), &q.sql, pipeline);
             let agree = match (answer, &actual) {
                 (Answer::Error(kind), Err(stderr)) => error_kind(stderr) == Some(kind.as_str()),
@@ -3808,7 +3725,7 @@ fn logq_agrees_with_the_lean_model_on_joins_and_set_operations() {
     eprintln!(
         "lean multi-table differential: {scenarios} table triples, {} join/join3/setop/CTE/subquery queries, \
          {join_spill_runs} forced-jspill runs (Grace Hash Join + SetOp spill), {} divergences",
-        scenarios * 24,
+        scenarios * 31,
         failures.len()
     );
     assert!(
@@ -4037,14 +3954,7 @@ fn star_scenario(model: &Path, seed: u64) -> Vec<String> {
         qs
     };
 
-    let (seq_answers, _) = model_answers(
-        model,
-        &dir.path().join("case.txt"),
-        &table,
-        (cut1, cut2),
-        &generated,
-        seed,
-    );
+    let seq_answers = model_answers(model, &dir.path().join("case.txt"), &table, &generated, seed);
 
     let mut failures = Vec::new();
     for (q, answer) in generated.iter().zip(&seq_answers) {
@@ -4266,49 +4176,66 @@ fn logq_fixed_format_parity_across_file_stdin_and_shards() {
         );
         let stdin_spec = format!("it:{format}=stdin");
 
-        let run_case = |spec: &str, use_stdin: bool, extra: &[&str], sql: &str| -> (bool, Vec<u8>, String) {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
-            cmd.args(["query", "--output", "ndjson"]);
-            cmd.args(extra);
-            cmd.args(["--table", spec, sql]);
-            if use_stdin {
-                cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-                let mut child = cmd.spawn().unwrap();
-                child.stdin.take().unwrap().write_all(full.as_bytes()).unwrap();
-                let out = child.wait_with_output().unwrap();
-                (
-                    out.status.success(),
-                    out.stdout,
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                )
-            } else {
-                let out = cmd.output().unwrap();
-                (
-                    out.status.success(),
-                    out.stdout,
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                )
-            }
-        };
+        let run_case =
+            |spec: &str, use_stdin: bool, force_row: bool, extra: &[&str], sql: &str| -> (bool, Vec<u8>, String) {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+                cmd.args(["query", "--output", "ndjson"]);
+                cmd.args(extra);
+                cmd.args(["--table", spec, sql]);
+                if force_row {
+                    cmd.env("LOGQ_STDIN_ROW_READER", "1");
+                } else {
+                    cmd.env_remove("LOGQ_STDIN_ROW_READER");
+                }
+                if use_stdin {
+                    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                    let mut child = cmd.spawn().unwrap();
+                    child.stdin.take().unwrap().write_all(full.as_bytes()).unwrap();
+                    let out = child.wait_with_output().unwrap();
+                    (
+                        out.status.success(),
+                        out.stdout,
+                        String::from_utf8_lossy(&out.stderr).into_owned(),
+                    )
+                } else {
+                    let out = cmd.output().unwrap();
+                    (
+                        out.status.success(),
+                        out.stdout,
+                        String::from_utf8_lossy(&out.stderr).into_owned(),
+                    )
+                }
+            };
 
         for sql in &queries {
-            let (ref_ok, ref_out, ref_err) = run_case(&file_spec, false, &["--threads", "1"], sql);
-            let configs: &[(&str, &str, bool, &[&str])] = &[
-                ("file-4t", &file_spec, false, &["--threads", "4"]),
-                ("stdin-1t", &stdin_spec, true, &["--threads", "1"]),
-                ("stdin-4t", &stdin_spec, true, &["--threads", "4"]),
-                ("shards-1t", &shards_spec, false, &["--threads", "1"]),
-                ("shards-4t", &shards_spec, false, &["--threads", "4"]),
+            let (ref_ok, ref_out, ref_err) = run_case(&file_spec, false, false, &["--threads", "1"], sql);
+            let ref_err_prefix = ref_err.lines().next().unwrap_or("").split(':').next().unwrap_or("");
+            let configs: &[(&str, &str, bool, bool, &[&str])] = &[
+                ("file-4t", &file_spec, false, false, &["--threads", "4"]),
+                ("stdin-row", &stdin_spec, true, true, &["--threads", "1"]),
+                ("stdin-1t", &stdin_spec, true, false, &["--threads", "1"]),
+                ("stdin-4t", &stdin_spec, true, false, &["--threads", "4"]),
+                ("shards-1t", &shards_spec, false, false, &["--threads", "1"]),
+                ("shards-4t", &shards_spec, false, false, &["--threads", "4"]),
                 (
                     "shards-1t-256k",
                     &shards_spec,
                     false,
+                    false,
                     &["--threads", "1", "--max-memory", "256KiB"],
                 ),
             ];
-            for &(label, spec, use_stdin, extra) in configs {
-                let (ok, out, err) = run_case(spec, use_stdin, extra, sql);
-                if ok != ref_ok || (ok && out != ref_out) {
+            for &(label, spec, use_stdin, force_row, extra) in configs {
+                let (ok, out, err) = run_case(spec, use_stdin, force_row, extra, sql);
+                let err_prefix = err.lines().next().unwrap_or("").split(':').next().unwrap_or("");
+                let mismatch = if ok != ref_ok {
+                    true
+                } else if ok {
+                    out != ref_out
+                } else {
+                    error_kind(&ref_err) != error_kind(&err) || ref_err_prefix != err_prefix
+                };
+                if mismatch {
                     failures.push(format!(
                         "fixed-format parity diverge ({format}, seed {seed}, {label}):\n  sql: {sql}\n  ref: ok={ref_ok} out={:?} err={ref_err:?}\n  got: ok={ok} out={:?} err={err:?}",
                         String::from_utf8_lossy(&ref_out),

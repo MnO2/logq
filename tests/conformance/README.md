@@ -90,3 +90,15 @@ against `input.jsonl` and checks its complete expected answer. Regenerate with
 | distinct_null_missing | `select distinct optional from it order by optional asc` |
 | qualified_star | `select x.* from it as x where x.uid = 2` |
 | derived_table_from | `select sub.category, sub.n from (select category, count(*) as n from it group by category) as sub where sub.n > 1 order by sub.category asc` |
+| with_cte | `with high as (select uid, category from it where score >= 15.0) select uid, category from high order by uid asc` |
+| self_inner_join | `select a.uid as a_id, b.person as b_person from it as a inner join it as b on a.uid = b.uid where a.uid <= 2 order by a.uid asc` |
+| left_outer_join | `select a.uid, b.person from it as a left join (select uid, person from it where active) as b on a.uid = b.uid order by a.uid asc` |
+| full_outer_join | `select a.uid as l_id, b.uid as r_id from (select uid from it where uid <= 2) as a full outer join (select uid from it where uid >= 2 and uid <= 3) as b on a.uid = b.uid order by l_id asc, r_id asc` |
+| exists_subquery | `select uid from it where exists (select 1 from it where score > 19.0) and uid <= 2 order by uid asc` |
+| in_subquery | `select uid from it where category in (select category from it where uid = 1) order by uid asc` |
+| scalar_subquery | `select uid from it where score > (select avg(score) from it) order by uid asc` |
+| count_distinct | `select count(distinct category) as cats, count(distinct optional) as opts from it` |
+| ilike | `select uid from it where person ilike 'd%' order by uid asc` |
+| order_nulls_first | `select uid, optional from it order by optional asc nulls first, uid asc` |
+| select_value | `select value person from it where uid <= 2 order by uid asc` |
+| group_as | `select category, count(*) as n from it group by category group as g order by category asc` |

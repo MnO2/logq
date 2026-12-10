@@ -1,0 +1,7 @@
+# cargo-deny configuration (advisories check in CI)
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+ignore = []

@@ -71,6 +71,7 @@ fn parser_benchmarks_require_complete_successful_queries() {
 fn query_help_preserves_public_options() {
     let stdout = output(&["query", "--help"]);
     assert!(stdout.contains("--output"));
+    assert!(stdout.contains("--header"));
     assert!(stdout.contains("--table"));
     assert!(stdout.contains("--threads"));
     assert!(stdout.contains("--max-memory"));
@@ -84,6 +85,7 @@ fn explain_help_preserves_table_option() {
     assert!(stdout.contains("--format-file"));
     assert!(stdout.contains("--threads"));
     assert!(stdout.contains("--max-memory"));
+    assert!(stdout.contains("--analyze"));
 }
 
 #[test]

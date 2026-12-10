@@ -104,14 +104,18 @@ fn concatenated_gzip_members_are_read_by_row_batch_and_parallel_pipelines() {
         ("select x from it", "{\"x\":1}\n{\"x\":2}\n{\"x\":3}\n"),
         ("select count(*) as n, sum(x) as s from it", "{\"n\":3,\"s\":6}\n"),
     ] {
-        for threads in [1, 4] {
-            let actual = query(&input, sql, threads, false);
+        for (threads, row) in [(1, true), (1, false), (4, false), (4, true)] {
+            let actual = query(&input, sql, threads, row);
             assert!(
                 actual.status.success(),
-                "{sql}, threads={threads}: {}",
+                "{sql}, threads={threads}, row={row}: {}",
                 String::from_utf8_lossy(&actual.stderr)
             );
-            assert_eq!(actual.stdout, expected.as_bytes(), "{sql}, threads={threads}");
+            assert_eq!(
+                actual.stdout,
+                expected.as_bytes(),
+                "{sql}, threads={threads}, row={row}"
+            );
         }
     }
 }
@@ -125,11 +129,11 @@ fn concatenated_gzip_validates_later_members() {
     for tail in [corrupt, valid[..valid.len() - 3].to_vec(), gzip(b"{bad}\n")] {
         let input = [gzip(b"{\"x\":1}\n"), tail].concat();
         for sql in ["select * from it", "select x from it", "select count(*) as n from it"] {
-            for threads in [1, 4] {
-                let actual = query(&input, sql, threads, false);
+            for (threads, row) in [(1, true), (1, false), (4, false), (4, true)] {
+                let actual = query(&input, sql, threads, row);
                 assert!(
                     !actual.status.success(),
-                    "{sql}, threads={threads}: ignored bad later gzip member"
+                    "{sql}, threads={threads}, row={row}: ignored bad later gzip member"
                 );
             }
         }

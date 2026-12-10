@@ -16,6 +16,8 @@ exclude = [
     "/fuzz/**",
     "/lean/**",
     "/scripts/**",
+    "/tests/**",
+    "/dist-workspace.toml",
     "/.cargo/**",
     "/.github/**",
     "/CLAUDE.md",

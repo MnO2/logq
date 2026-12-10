@@ -44,14 +44,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
 
-  check-all-features:
-    name: Check all features
+  default-features:
+    name: Default features (clippy + test + python)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-features
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'
 
   msrv:
     name: MSRV (Rust 1.85)
@@ -71,6 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-audit --locked
       - run: cargo audit
+      - run: cargo audit -f fuzz/Cargo.lock
 
   cargo-deny:
     name: Cargo deny advisories
@@ -146,4 +151,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-fuzz --locked
-      - run: cargo fuzz run parse_query -- -max_len=512 -max_total_time=60
+      - run: cargo fuzz run parse_query -- -dict=fuzz/parse_query.dict -max_len=512 -max_total_time=40
+      - run: cargo fuzz run json_scan -- -max_len=4096 -max_total_time=30
+      - run: cargo fuzz run canonical_json -- -max_len=4096 -max_total_time=30
