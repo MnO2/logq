@@ -21,7 +21,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | Location | Responsibility |
 | --- | --- |
 | `src/main.rs` | clap commands, table specifications, thread and memory options |
-| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
+| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
 | `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
@@ -768,16 +768,18 @@ JSON DOM or record map. Each reader compares a row's root keys with the previous
 row's keys at the same positions and hashes only the keys that differ; it
 remembers at most 256 positions and keys of at most 64 bytes. Required-field analysis avoids retaining unused roots,
 but discarded values still undergo JSON validation. Selected nested values
-remain dynamic objects/arrays; absent fields become MISSING. Blank lines,
-non-object roots, malformed values, and trailing JSON are errors for consumed
-lines. A prefix LIMIT can stop before later lines are consumed.
+remain dynamic objects/arrays; absent fields become MISSING. Blank/whitespace-only lines
+are skipped and a leading UTF-8 BOM at byte 0 is stripped while preserving physical
+1-based line numbers; non-object roots, mid-file BOMs, malformed values, and trailing
+JSON are errors for consumed lines (or skipped with a stderr summary under `--on-error skip`).
+A prefix LIMIT can stop before later lines are consumed.
 
 ## Output
 
-`app::run_with_memory_limit` consumes the result and formats output:
+`app::run_with_options` consumes the result and formats output:
 
-- **Table:** prettytable-rs, buffers rows until completion.
-- **CSV:** csv writer, streams rows (without a header by default; pass `--header` to emit one).
+- **Table:** Custom aligned ASCII table writer (`src/app/table_output.rs`) with column headers, heterogeneous column-name union, compact JSON for nested values, compact scientific notation for extreme floats, batch/star/row streaming, and `--max-memory`-aware temporary file spill.
+- **CSV:** RFC 4180 CSV writer, streams rows (without a header by default; pass `--header` to emit one), serializing `NULL`/`MISSING` as empty fields, nested objects/arrays as compact JSON strings, and extreme floats in compact scientific notation.
 - **JSON:** writes one array incrementally, deferring `[` until the first row is emitted (so row-0 errors leave stdout clean).
 - **NDJSON:** writes one object per line.
 

@@ -29,8 +29,8 @@ Streaming queries use ~8–9 MiB peak RSS on one thread, and `--max-memory` keep
 | `tsv` | Tab-separated values with header row & dynamic typing |
 | `elb` | AWS Classic Elastic Load Balancer access logs |
 | `alb` | AWS Application Load Balancer access logs |
-| `s3` | AWS S3 access logs |
-| `squid` | Squid proxy native format |
+| `s3` | AWS S3 access logs (typed `time` timestamp and numeric status/bytes/latency fields) |
+| `squid` | Squid proxy native format (typed epoch `timestamp` and numeric `elapsed`/`bytes` fields) |
 | `clf` | Common Log Format (Apache / nginx) |
 | `combined` | Combined Log Format with referer and user-agent fields |
 | `regex` | User-defined named-capture regex from a TOML format file |
@@ -79,6 +79,9 @@ logq query 'select count(*) from it' --table 'it:alb=logs/*'
 logq query 'select * from it limit 5' --table it:jsonl=data.jsonl --output json
 logq query 'select * from it limit 5' --table it:jsonl=data.jsonl --output ndjson
 logq query 'select * from it limit 5' --table it:jsonl=data.jsonl --output csv
+
+# Skip malformed/truncated lines while reporting skipped count on stderr (default: --on-error fail)
+logq query 'select count(*) n from it' --table it:jsonl=live.jsonl --on-error skip
 
 # Join tables across formats by repeating --table
 logq query 'select a.name, b.value from a join b on a.id = b.aid' \
@@ -140,9 +143,9 @@ String literals use single quotes (`'500'`) as in PartiQL; double quotes (`"500"
 ### SELECT, Projection, and CTEs (`WITH`)
 
 ```sql
--- Column selection, aliases, expressions, star, DISTINCT, SELECT VALUE
+-- Column selection, aliases (with or without AS), expressions, star, DISTINCT, SELECT VALUE
 select timestamp, backend_processing_time as bpt from it
-select sent_bytes + received_bytes as total from it
+select sent_bytes + received_bytes total from it
 select * from it limit 10
 select distinct elb_status_code from it
 select value {'status': elb_status_code, 'time': backend_processing_time} from it
@@ -252,6 +255,8 @@ select e.f.g, d[0] from it              -- nested path & array index
 select it['@timestamp'], headers['x-forwarded-for'] from it -- bracketed string keys
 select d[*] from it                     -- array wildcard
 select e.* from it                      -- object wildcard
+select it.id, tag, idx from it, it.tags as tag at idx              -- lateral unnest (inner)
+select it.id, tag from it left join it.tags as tag on true         -- lateral unnest (left)
 select x, count(*) from it group by d[0] as x
 ```
 
@@ -266,7 +271,7 @@ select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 
 `CAST` targets are `int`/`integer`, `float`, `varchar`/`string`, `boolean`/`bool`, and `timestamp` (alias `datetime`). The date and time functions and `CAST(x AS TIMESTAMP)` read ISO 8601 / RFC 3339 text: `YYYY-MM-DD`, optionally followed by `T` (or `t`, or a space) and `hh:mm:ss` with an optional `.` fraction, then an optional offset `Z`, `+hh:mm`, `+hhmm` or `+hh` (or `-`), possibly after a space, so logq's own output (`2026-07-11 00:05:00 +00:00`) reads back. Without an offset a timestamp is UTC; a date alone is its midnight. Leap seconds (`23:59:60`) and a comma before the fraction are rejected, as in DuckDB. Text that is not a timestamp is an error in row order (`Type Mismatch` for a cast, `Invalid Arguments` for a function); `try_cast` gives `NULL` instead. Timestamps keep their offset: grouping compares instants and `time_bucket`, `date_trunc`, and `date_part` work on the timestamp's own clock, while DuckDB's `::timestamp` drops the offset, so the two agree whenever a column uses one offset throughout. `date_trunc`, `date_add`, `date_diff`, and `date_part` accept both singular and plural unit names case-insensitively: `date_trunc` and `date_add` accept `second`, `minute`, `hour`, `day`, `week` (ISO Monday), `month`, `quarter`, and `year`; `date_part` also accepts `millisecond` (`0..999`, matching `millisecond()`), `dow`/`dayofweek` (0=Sunday..6=Saturday), `isodow`/`day_of_week` (1=Monday..7=Sunday), `doy`/`dayofyear`/`day_of_year` (1..366), and `epoch`. `date_diff` accepts `second`, `minute`, `hour`, `day`, and `week` and measures **elapsed whole units** truncated toward zero (unlike DuckDB's calendar-boundary count).
 
-**Scalar functions (139 built-ins):** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_extract_parameter`, `url_path_segments`, `url_path_bucket` (all accepting both `HttpRequest` and plain URL strings), `cidr_match`, `is_private_ip`, `host_name`, `host_port` (accepting `Host` and `'host:port'` strings), `time_bucket`, `date_part`, `date_trunc`, `date_add`, `date_diff`, `from_unixtime`, `to_unixtime`, `now`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`, plus math, bitwise, string, regex, array, map/object, JSON, and formatting functions — see [docs/functions.md](docs/functions.md) for the complete reference.
+**Scalar functions (142 built-ins):** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_extract_parameter`, `url_path_segments`, `url_path_bucket` (all accepting both `HttpRequest` and plain URL strings), `cidr_match`, `is_private_ip`, `host_name`, `host_port` (accepting `Host` and `'host:port'` strings), `time_bucket`, `date_part`, `date_trunc`, `date_add`, `date_diff`, `from_unixtime` (accepting integer or float Unix seconds), `to_unixtime`, `now`, `upper`, `lower`, `char_length`/`length`, `substring`/`substr`, `trim`, `split_part`, `regexp_like`, `array_length`/`cardinality`, `abs`, `round`, `floor`, `ceil`, plus math, bitwise, string, regex, array, map/object, JSON, and formatting functions — see [docs/functions.md](docs/functions.md) for the complete reference.
 
 **Aggregate functions:** `count(*)` / `count([distinct] expr)`, `sum([distinct] expr)`, `avg([distinct] expr)`, `min(expr)`, `max(expr)`, `first(expr)`, `last(expr)`, `percentile_disc(p) within group (order by expr)`, `approx_percentile(p) within group (order by expr)`, `approx_count_distinct(expr)`.
 
@@ -274,12 +279,12 @@ select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 
 Select output mode with `--output`:
 
-- **`table`** (default) — formatted ASCII table (buffers rows until completion)
-- **`csv`** — comma-separated values without header row by default (pass `--header` to emit a column-name header row; streamed)
+- **`table`** (default) — aligned ASCII table with column headers and heterogeneous column union (spills buffered rows to temporary files under `--max-memory`)
+- **`csv`** — RFC 4180 comma-separated values without header row by default (pass `--header` to emit a column-name header row; `NULL`/`MISSING` serialize as empty fields and nested objects/arrays as compact JSON; streamed)
 - **`json`** — JSON array of objects (written incrementally)
 - **`ndjson`** — one JSON object per line (streamed)
 
-JSON and NDJSON encode both `NULL` and explicitly projected `MISSING` as `null`; `SELECT *` omits absent fields. Errors exit nonzero with a diagnostic on stderr. Streaming formats may emit rows before a later input error occurs, so check the exit status before treating output as complete.
+JSON and NDJSON encode both `NULL` and explicitly projected `MISSING` as `null`; `SELECT *` omits absent fields. Errors exit nonzero with a diagnostic on stderr (pass `--on-error skip` to skip malformed input lines and report the skipped count on stderr). Streaming formats may emit rows before a later input error occurs, so check the exit status before treating output as complete.
 
 ## Memory Ceiling and External Spill (`--max-memory`)
 
@@ -298,7 +303,7 @@ When `--max-memory` is at least `128 KiB` (use at least `256 KiB` for mixed-type
 - **`HashJoin` (`INNER`/`LEFT`/`RIGHT`/`FULL OUTER`, with or without `LIMIT`)** — unified Grace Hash Join (`grace_join.rs`) for both batch and row pipelines using single-file multiplexed spill writers, preserving `(left_seq, match_idx)` order, unmatched right-row arrival order, and earliest residual error
 - **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order, `EXCEPT`/`INTERSECT` deduplication, and `ALL` multiset counts
 
-Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and non-equi joins stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large outputs because `table` buffers all rows outside this tracker.
+Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, Top-N projecting nested objects with nested sort paths below `384 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and non-equi joins stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large streaming outputs because `table` must inspect all rows to compute aligned column widths.
 
 ## Other Commands
 
