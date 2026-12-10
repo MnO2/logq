@@ -32,7 +32,7 @@ class ColumnarReuseTest(unittest.TestCase):
     def test_lossy_acceleration_contract_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for invalid in [None, True, "1", 2**31, -(2**31)-1, 1.25]:
+            for invalid in [None, True, "1", 2**63, -(2**63)-1, 1.25]:
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     reuse.inspect_source(self.write_rows(root, [self.row(invalid)]))
             path = root / "source.jsonl"

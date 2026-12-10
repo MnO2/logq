@@ -1087,12 +1087,14 @@ impl RecordStream for BatchToRowAdapter {
 
 /// Converts a [`RecordStream`] into a [`BatchStream`] by buffering up to
 /// [`BATCH_SIZE`] rows and packing them into columnar [`ColumnBatch`]es.
+#[cfg(test)]
 pub struct RowToBatchAdapter {
     source: Box<dyn RecordStream>,
     schema: BatchSchema,
     done: bool,
 }
 
+#[cfg(test)]
 impl RowToBatchAdapter {
     pub fn new(source: Box<dyn RecordStream>, schema: BatchSchema) -> Self {
         RowToBatchAdapter {
@@ -1103,6 +1105,7 @@ impl RowToBatchAdapter {
     }
 }
 
+#[cfg(test)]
 impl BatchStream for RowToBatchAdapter {
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
         vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]

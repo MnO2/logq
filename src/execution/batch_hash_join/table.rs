@@ -79,7 +79,7 @@ impl ResolvedBuildKeys {
     }
 }
 
-/// Shared build-side columnar accumulator used by both [`HashJoinTable::build_or_spill_with_threads`]
+/// Shared build-side columnar accumulator used by both [`HashJoinTable::build_or_spill_with_options`]
 /// and [`HashJoinTable::build_in_with_unmatched_with_threads`].
 struct BuildAccumulator {
     columns: Vec<BuildColumn>,
@@ -262,19 +262,6 @@ impl HashJoinTable {
         table.first_row_present = first_row_present;
         table.saw_any_row = saw_any_row;
         Ok(Arc::new(table))
-    }
-
-    /// Build the right side of a hash join either in-memory (`JoinBuildResult::InMemory`) or,
-    /// when `--max-memory` (`>= MIN_HASH_SPILL_BUDGET`) fills or `LOGQ_SPILL_JOIN_ROWS` fires,
-    /// hash-partitioned into LZ4-compressed columnar spill files (`JoinBuildResult::Spilled`).
-    #[allow(dead_code)]
-    pub(crate) fn build_or_spill_with_threads(
-        right: Box<dyn BatchStream>,
-        right_key_fields: &[PathExpr],
-        memory: MemoryTracker,
-        threads: usize,
-    ) -> StreamResult<JoinBuildResult> {
-        Self::build_or_spill_with_options(right, right_key_fields, memory, threads, false)
     }
 
     /// Build or spill the right side of a hash join; when `retain_absent_keys` is true

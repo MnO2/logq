@@ -141,9 +141,8 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
         Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("coalesce") => {
             desugar_coalesce(name, args)
         }
-        Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("nullif") => {
-            desugar_nullif(name, args)
-        }
+        // `NULLIF(a, b)` intentionally stays as a `FuncCall` so the logical planner lowers it
+        // directly to native `Expression::NullIf` without duplicating `a` into a `CASE` tree.
         Expression::InSubquery(expr, q) => {
             Expression::InSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
         }
@@ -245,16 +244,6 @@ fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
             None,
         ),
     }
-}
-
-/// Preserve `NULLIF(a, b)` with desugared arguments so the logical planner lowers it directly
-/// to native `Expression::NullIf` without duplicating `a` into a `CASE` expression.
-fn desugar_nullif(name: &str, args: &[SelectExpression]) -> Expression {
-    Expression::FuncCall(
-        name.to_string(),
-        args.iter().cloned().map(desugar_select_expr).collect(),
-        None,
-    )
 }
 
 #[cfg(test)]

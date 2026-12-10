@@ -92,7 +92,6 @@ pub(crate) struct CrossJoinStream {
     current_left: Option<Record>,
     right_rows: Option<Vec<Record>>,
     right_index: usize,
-    left_aliases: Vec<String>,
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
@@ -116,17 +115,11 @@ impl CrossJoinStream {
             current_left: None,
             right_rows: None,
             right_index: 0,
-            left_aliases: Vec::new(),
             registry,
             threads,
             memory,
             right_reservation,
         }
-    }
-
-    pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
-        self.left_aliases = left_aliases;
-        self
     }
 
     fn materialize_right(&mut self) -> StreamResult<()> {

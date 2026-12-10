@@ -1,34 +1,67 @@
 #!/bin/bash
-# Verify that critical SIMD kernels produce vector instructions.
+# Verify that critical SIMD kernels produce vector instructions on the host architecture
+# (x86_64 AVX2 or arm64/aarch64 NEON).
 # Run with: bash scripts/check_autovec.sh
-set -e
+set -euo pipefail
 
-echo "Compiling with AVX2 target and assembly output..."
-RUSTFLAGS="--emit=asm -C target-cpu=x86-64-v3" cargo build --release --lib 2>/dev/null
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64|amd64)
+        TARGET_FLAGS="-C target-cpu=x86-64-v3"
+        LABEL="x86_64 AVX2"
+        CMP_PATTERN='vpcmp|vcmp'
+        ARITH_PATTERN='vpmull|vpmadd|vpadd|vpmuludq'
+        BIT_PATTERN='vpand|vpor|vpxor'
+        ;;
+    arm64|aarch64)
+        TARGET_FLAGS="-C target-cpu=native"
+        LABEL="aarch64 NEON"
+        CMP_PATTERN='cm(eq|gt|ge|hi|hs)\.'
+        ARITH_PATTERN='(add|sub|mul|mla)\.(2d|4s|8h|16b)'
+        BIT_PATTERN='(and|orr|eor|bic)\.(8b|16b)'
+        ;;
+    *)
+        echo "ERROR: Unsupported architecture '$ARCH' (expected x86_64 or arm64/aarch64)"
+        exit 1
+        ;;
+esac
 
-ASM_FILE=$(ls target/release/deps/logq-*.s 2>/dev/null | head -1)
+echo "Compiling with $LABEL target and assembly output..."
+RUSTFLAGS="--emit=asm $TARGET_FLAGS" cargo build --release --lib 2>/dev/null
+
+ASM_FILE=$(ls -t target/release/deps/logq-*.s 2>/dev/null | head -1 || true)
 if [ -z "$ASM_FILE" ]; then
-    echo "ERROR: No assembly file found"
+    echo "ERROR: No assembly file found in target/release/deps/"
     exit 1
 fi
 
-echo "Checking for SIMD instructions in $ASM_FILE..."
+echo "Checking for $LABEL vector instructions in $ASM_FILE..."
 
-# Check for AVX2 comparison instructions (from filter kernels)
-VPCMP_COUNT=$(grep -c 'vpcmp\|vcmp' "$ASM_FILE" || true)
-echo "  Vector comparison instructions: $VPCMP_COUNT"
+CMP_COUNT=$(grep -Ec "$CMP_PATTERN" "$ASM_FILE" || true)
+echo "  Vector comparison instructions: $CMP_COUNT"
 
-# Check for AVX2 arithmetic (from hash/sum kernels)
-VARITH_COUNT=$(grep -c 'vpmull\|vpmadd\|vpadd\|vpmuludq' "$ASM_FILE" || true)
-echo "  Vector arithmetic instructions: $VARITH_COUNT"
+ARITH_COUNT=$(grep -Ec "$ARITH_PATTERN" "$ASM_FILE" || true)
+echo "  Vector arithmetic instructions: $ARITH_COUNT"
 
-# Check for AVX2 bitwise ops (from bitmap operations)
-VBIT_COUNT=$(grep -c 'vpand\|vpor\|vpxor' "$ASM_FILE" || true)
-echo "  Vector bitwise instructions: $VBIT_COUNT"
+BIT_COUNT=$(grep -Ec "$BIT_PATTERN" "$ASM_FILE" || true)
+echo "  Vector bitwise instructions: $BIT_COUNT"
 
-if [ "$VPCMP_COUNT" -eq 0 ] && [ "$VARITH_COUNT" -eq 0 ] && [ "$VBIT_COUNT" -eq 0 ]; then
-    echo "WARNING: No vector instructions found. Auto-vectorization may have failed."
+FAILED=0
+if [ "$CMP_COUNT" -eq 0 ]; then
+    echo "ERROR: No vector comparison instructions found."
+    FAILED=1
+fi
+if [ "$ARITH_COUNT" -eq 0 ]; then
+    echo "ERROR: No vector arithmetic instructions found."
+    FAILED=1
+fi
+if [ "$BIT_COUNT" -eq 0 ]; then
+    echo "ERROR: No vector bitwise instructions found."
+    FAILED=1
+fi
+if [ "$FAILED" -ne 0 ]; then
+    echo "Auto-vectorization check failed."
     exit 1
 fi
 
-echo "Auto-vectorization verified."
+echo "Auto-vectorization verified ($LABEL)."

@@ -821,17 +821,6 @@ impl FieldCollector for ScopedCollector<'_> {
 /// `HashJoin` trees). Returns `None` for unaliased single-table queries, `SELECT *`,
 /// whole-alias references, duplicate aliases, subqueries, or unsupported join types.
 pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjections> {
-    fn has_output_projection(node: &Node) -> bool {
-        match node {
-            Node::Map(..) | Node::GroupBy(..) => true,
-            Node::Filter(source, _)
-            | Node::Limit(_, source)
-            | Node::Offset(_, source)
-            | Node::OrderBy(_, _, source)
-            | Node::Distinct(source) => has_output_projection(source),
-            _ => false,
-        }
-    }
     if !has_output_projection(node) {
         return None;
     }

@@ -64,11 +64,11 @@ class ExploreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             explore.validate(io.StringIO('{"id":"b","v":2}\n{"id":"a","v":2}\n'), case, expected)
 
-    def test_numeric_comparison_uses_public_f32_precision_and_rejects_nan(self):
+    def test_numeric_comparison_uses_public_f64_precision_and_rejects_nan(self):
         case = {"columns": [("total", "float")], "ordered": False}
-        expected = explore.digest_rows(case, [(16_777_217.0,)])
-        explore.validate(io.StringIO('{"total":16777216}\n'), case, expected)
-        for text in ['{"total":16777220}\n', '{"total":null}\n', '{"total":NaN}\n']:
+        expected = explore.digest_rows(case, [(9_007_199_254_740_992.0,)])
+        explore.validate(io.StringIO('{"total":9007199254740993}\n'), case, expected)
+        for text in ['{"total":9007199254740994}\n', '{"total":null}\n', '{"total":NaN}\n']:
             with self.assertRaises(ValueError):
                 explore.validate(io.StringIO(text), case, expected)
 

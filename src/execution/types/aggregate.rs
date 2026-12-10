@@ -2,10 +2,14 @@
 //! aggregate state.
 
 use super::*;
-use crate::common::types::{Tuple, Value};
+#[cfg(test)]
+use crate::common::types::Tuple;
+use crate::common::types::Value;
+#[cfg(test)]
 use hashbrown::HashMap;
 use ordered_float::OrderedFloat;
 use std::result;
+#[cfg(test)]
 use tdigest::TDigest;
 
 pub(crate) type AggregateResult<T> = result::Result<T, AggregateError>;
@@ -119,6 +123,7 @@ impl Aggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PercentileDiscAggregate {
+    #[cfg(test)]
     pub(crate) partitions: HashMap<Option<Tuple>, Vec<Value>>,
     pub(crate) percentile: OrderedFloat<f64>,
     pub(crate) ordering: Ordering,
@@ -127,6 +132,7 @@ pub(crate) struct PercentileDiscAggregate {
 impl PercentileDiscAggregate {
     pub(crate) fn new(percentile: OrderedFloat<f64>, ordering: Ordering) -> Self {
         PercentileDiscAggregate {
+            #[cfg(test)]
             partitions: HashMap::new(),
             percentile,
             ordering,
@@ -213,7 +219,9 @@ impl PercentileDiscAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApproxPercentileAggregate {
+    #[cfg(test)]
     pub(crate) partitions: HashMap<Option<Tuple>, TDigest>,
+    #[cfg(test)]
     pub(crate) buffer: HashMap<Option<Tuple>, Vec<Value>>,
     pub(crate) percentile: OrderedFloat<f64>,
     pub(crate) ordering: Ordering,
@@ -222,7 +230,9 @@ pub(crate) struct ApproxPercentileAggregate {
 impl ApproxPercentileAggregate {
     pub(crate) fn new(percentile: OrderedFloat<f64>, ordering: Ordering) -> Self {
         ApproxPercentileAggregate {
+            #[cfg(test)]
             partitions: HashMap::new(),
+            #[cfg(test)]
             buffer: HashMap::new(),
             percentile,
             ordering,
@@ -303,14 +313,18 @@ impl ApproxPercentileAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AvgAggregate {
+    #[cfg(test)]
     pub(crate) sums: HashMap<Option<Tuple>, OrderedFloat<f64>>,
+    #[cfg(test)]
     pub(crate) counts: HashMap<Option<Tuple>, i64>,
 }
 
 impl AvgAggregate {
     pub(crate) fn new() -> Self {
         AvgAggregate {
+            #[cfg(test)]
             sums: HashMap::new(),
+            #[cfg(test)]
             counts: HashMap::new(),
         }
     }
@@ -342,12 +356,16 @@ impl AvgAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SumAggregate {
+    #[cfg(test)]
     pub(crate) sums: HashMap<Option<Tuple>, SumState>,
 }
 
 impl SumAggregate {
     pub(crate) fn new() -> Self {
-        SumAggregate { sums: HashMap::new() }
+        SumAggregate {
+            #[cfg(test)]
+            sums: HashMap::new(),
+        }
     }
 
     #[cfg(test)]
@@ -373,12 +391,16 @@ impl SumAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CountAggregate {
+    #[cfg(test)]
     pub(crate) counts: HashMap<Option<Tuple>, i64>,
 }
 
 impl CountAggregate {
     pub(crate) fn new() -> Self {
-        CountAggregate { counts: HashMap::new() }
+        CountAggregate {
+            #[cfg(test)]
+            counts: HashMap::new(),
+        }
     }
 
     #[cfg(test)]
@@ -408,12 +430,16 @@ impl CountAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupAsAggregate {
+    #[cfg(test)]
     pub(crate) tuples: HashMap<Option<Tuple>, Vec<Value>>,
 }
 
 impl GroupAsAggregate {
     pub(crate) fn new() -> Self {
-        GroupAsAggregate { tuples: HashMap::new() }
+        GroupAsAggregate {
+            #[cfg(test)]
+            tuples: HashMap::new(),
+        }
     }
 
     #[cfg(test)]
@@ -438,12 +464,16 @@ impl GroupAsAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MaxAggregate {
+    #[cfg(test)]
     pub(crate) maxs: HashMap<Option<Tuple>, Value>,
 }
 
 impl MaxAggregate {
     pub(crate) fn new() -> Self {
-        MaxAggregate { maxs: HashMap::new() }
+        MaxAggregate {
+            #[cfg(test)]
+            maxs: HashMap::new(),
+        }
     }
 
     #[cfg(test)]
@@ -481,12 +511,16 @@ impl MaxAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MinAggregate {
+    #[cfg(test)]
     pub(crate) mins: HashMap<Option<Tuple>, Value>,
 }
 
 impl MinAggregate {
     pub(crate) fn new() -> Self {
-        MinAggregate { mins: HashMap::new() }
+        MinAggregate {
+            #[cfg(test)]
+            mins: HashMap::new(),
+        }
     }
 
     #[cfg(test)]
@@ -524,12 +558,16 @@ impl MinAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FirstAggregate {
+    #[cfg(test)]
     pub(crate) firsts: HashMap<Option<Tuple>, Value>,
 }
 
 impl FirstAggregate {
     pub(crate) fn new() -> Self {
-        FirstAggregate { firsts: HashMap::new() }
+        FirstAggregate {
+            #[cfg(test)]
+            firsts: HashMap::new(),
+        }
     }
 
     #[cfg(test)]
@@ -552,12 +590,16 @@ impl FirstAggregate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LastAggregate {
+    #[cfg(test)]
     pub(crate) lasts: HashMap<Option<Tuple>, Value>,
 }
 
 impl LastAggregate {
     pub(crate) fn new() -> Self {
-        LastAggregate { lasts: HashMap::new() }
+        LastAggregate {
+            #[cfg(test)]
+            lasts: HashMap::new(),
+        }
     }
 
     #[cfg(test)]

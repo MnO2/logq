@@ -163,8 +163,8 @@ class Digest:
             elif kind == "float":
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise ValueError("expected finite number")
-                # Oracle sums/means use f64; the public logq result is f32.
-                canonical.append(struct.pack("!f", float(value)).hex())
+                # Oracle sums/means and public logq float output both use IEEE f64.
+                canonical.append(struct.pack("!d", float(value)).hex())
             else:
                 raise ValueError("unknown oracle type")
         encoded = json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode()
@@ -387,7 +387,7 @@ def main(argv=None):
             "timing_output": "temporary file; formatting/writes included, answer validation excluded",
             "rss_note": "separate successful sample; includes file-backed mmap pages, unlike --max-memory",
             "fingerprint_note": "row count plus order-independent SHA-256 sums/squared sums; order hash for ORDER BY; probabilistic digest, not a bytewise proof",
-            "float_policy": "finite numeric output normalized to IEEE f32, matching current public result precision",
+            "float_policy": "finite numeric output normalized to IEEE f64, matching current public result precision",
             "binaries": binaries, "rows": args.rows, "groups": args.groups, "threads": args.threads,
             "thread_policy": "engine limits only; 0=auto; no CPU affinity", "runs": args.runs, "warmup": args.warmup,
             "timeout": args.timeout, "max_memory": args.max_memory, "allow_invalid": args.allow_invalid, "validate_only": args.validate_only,

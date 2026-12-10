@@ -1919,3 +1919,23 @@ fn test_keyword_boundaries_and_comma_join_chain_limit() {
         other => panic!("expected TooLarge for 1000 comma-joins, got {other:?}"),
     }
 }
+
+#[test]
+fn fuzz_crash_regressions_do_not_panic() {
+    // Representative historical fuzz inputs (deeply nested parentheses, out-of-range integer
+    // literals / LIMIT / array indices, NUL bytes and control characters).
+    let deep_parens = format!("select a{}", "(".repeat(2_048));
+    let cases: [&str; 8] = [
+        &deep_parens,
+        "SELECT a, count(b) FROM ta ORDER BY a DESC LIMIT 10188888888888888888888888888888888888888888888888888888880v\0\0\0",
+        "select time_b-cket(\"5 seconds\", timestamp) as t from it limit 16666666666666666666666666666666666666666666666666666666666",
+        "SELECT -6666666666666,666666666666,",
+        "SELECT a, un(b) FROM tEREC LIMIT 055055005505500 10 1J6(\0\0\0\x1e\x1e\x1e\x1eJ\x1e",
+        "select -8888888888=8888<8888>8888m\0ha, uid in (1. )t",
+        "select ax, 6666466666666--6666666666666a",
+        "SELECT VA33333333333333333333333333333333[-333333333333\0\0\0\x11:?}",
+    ];
+    for input in cases {
+        let _ = query(input);
+    }
+}

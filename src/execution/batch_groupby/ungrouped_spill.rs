@@ -5,8 +5,8 @@
 //! When an ungrouped `BatchGroupByOperator` exceeds `--max-memory` (or `LOGQ_SPILL_GROUP_ROWS`),
 //! unbounded accumulators spill their state to disk:
 //! - `COUNT(DISTINCT)`: hash-partitioned deduplication across partitions, summed at finalize.
-//! - `SUM(DISTINCT)` / `AVG(DISTINCT)`: hash-partitioned deduplication preserving exact
-//!   first-occurrence `seq` so mixed/float sums agree bit-for-bit with sequential evaluation.
+//! - `SUM(DISTINCT)` / `AVG(DISTINCT)`: hash-partitioned deduplication folded into exact
+//!   order-independent `SumState` (`ExactSum`) per partition.
 //! - `PERCENTILE_DISC`: bounded sorted runs merged via `k`-way merge to pick the exact rank.
 //!
 //! All other `O(1)` accumulators continue accumulating in place in memory.
@@ -40,7 +40,6 @@ enum SlotSpill {
         is_avg: bool,
         writer: PartitionedSpillWriter,
         key_buf: Vec<u8>,
-        next_seq: u64,
     },
     Percentile {
         percentile: f64,
@@ -134,7 +133,6 @@ impl UngroupedSpill {
                 AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state) => {
                     let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
                     let mut key_buf = Vec::new();
-                    let mut next_seq = 0u64;
                     let mut spill_err: Option<StreamError> = None;
                     state.for_each_value(|val| {
                         if spill_err.is_some() {
@@ -144,10 +142,8 @@ impl UngroupedSpill {
                         encode_group_key_value(&val, &mut key_buf);
                         let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
                         let buf = writer.buf(p);
-                        buf.extend_from_slice(&next_seq.to_le_bytes());
                         put_bytes(buf, &key_buf);
                         spill_encode_value(&val, buf);
-                        next_seq += 1;
                         if let Err(err) = writer.maybe_flush(p) {
                             spill_err = Some(err);
                         }
@@ -160,7 +156,6 @@ impl UngroupedSpill {
                         is_avg,
                         writer,
                         key_buf,
-                        next_seq,
                     });
                 }
                 AccumulatorState::PercentileDisc(state) => {
@@ -216,12 +211,7 @@ impl UngroupedSpill {
                 put_bytes(writer.buf(p), key_buf);
                 writer.maybe_flush(p)
             }
-            SlotSpill::NumDistinct {
-                writer,
-                key_buf,
-                next_seq,
-                ..
-            } => {
+            SlotSpill::NumDistinct { writer, key_buf, .. } => {
                 if !matches!(val, Value::Int(_) | Value::Float(_)) {
                     return Err(StreamError::Aggregate(AggregateError::InvalidType));
                 }
@@ -229,10 +219,8 @@ impl UngroupedSpill {
                 encode_group_key_value(val, key_buf);
                 let p = (partition_hash(key_buf, 0) as usize) % writer.num_parts();
                 let buf = writer.buf(p);
-                buf.extend_from_slice(&next_seq.to_le_bytes());
                 put_bytes(buf, key_buf);
                 spill_encode_value(val, buf);
-                *next_seq += 1;
                 writer.maybe_flush(p)
             }
             SlotSpill::Percentile {
@@ -296,12 +284,7 @@ impl UngroupedSpill {
                 Ok(())
             }
             (
-                SlotSpill::NumDistinct {
-                    writer,
-                    key_buf,
-                    next_seq,
-                    ..
-                },
+                SlotSpill::NumDistinct { writer, key_buf, .. },
                 AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state),
             ) => {
                 let num_parts = writer.num_parts();
@@ -314,10 +297,8 @@ impl UngroupedSpill {
                     encode_group_key_value(&val, key_buf);
                     let p = (partition_hash(key_buf, 0) as usize) % num_parts;
                     let buf = writer.buf(p);
-                    buf.extend_from_slice(&next_seq.to_le_bytes());
                     put_bytes(buf, key_buf);
                     spill_encode_value(&val, buf);
-                    *next_seq += 1;
                     if let Err(err) = writer.maybe_flush(p) {
                         spill_err = Some(err);
                     }
@@ -481,11 +462,10 @@ fn count_distinct_partition(seg: SpillSegment, seed: u64, depth: usize, tracker:
     }
 }
 
-fn decode_num_record(reader: &mut SpillBlockReader) -> std::io::Result<(u64, Vec<u8>, Value)> {
-    let seq = u64::from_le_bytes(reader.fixed()?);
+fn decode_num_record(reader: &mut SpillBlockReader) -> std::io::Result<(Vec<u8>, Value)> {
     let key = reader.bytes()?;
     let val = reader.value()?;
-    Ok((seq, key, val))
+    Ok((key, val))
 }
 
 struct NumDedupAcc<'a> {
@@ -500,7 +480,7 @@ fn dedup_num_partition(seg: SpillSegment, seed: u64, depth: usize, acc: &mut Num
         let mut mem = MemoryReservation::new(acc.tracker.clone());
         let mut reader = SpillBlockReader::open(seg.clone());
         while !reader.is_exhausted() {
-            let (_seq, key, val) = decode_num_record(&mut reader).map_err(spill_io_error)?;
+            let (key, val) = decode_num_record(&mut reader).map_err(spill_io_error)?;
             let EntryRef::Vacant(entry) = seen.entry_ref(key.as_slice()) else {
                 continue;
             };
@@ -535,10 +515,9 @@ fn dedup_num_partition(seg: SpillSegment, seed: u64, depth: usize, acc: &mut Num
                 acc.tracker.limit(),
                 |reader, s, writer, key_tracker| {
                     while !reader.is_exhausted() {
-                        let (seq, key, val) = decode_num_record(reader).map_err(spill_io_error)?;
+                        let (key, val) = decode_num_record(reader).map_err(spill_io_error)?;
                         let p = key_tracker.route(&key, s);
                         let buf = writer.buf(p);
-                        buf.extend_from_slice(&seq.to_le_bytes());
                         put_bytes(buf, &key);
                         spill_encode_value(&val, buf);
                         writer.maybe_flush(p)?;

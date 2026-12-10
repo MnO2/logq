@@ -5,8 +5,6 @@ use std::time::Duration;
 use logq::bench_internals::*;
 use rand::prelude::*;
 
-mod helpers;
-
 /// Generate records with a single Int column for sort benchmarking.
 fn generate_int_records(count: usize) -> Vec<Record> {
     let mut rng = StdRng::seed_from_u64(42);

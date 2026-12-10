@@ -66,7 +66,11 @@ def main() -> None:
     for query in queries:
         digest = hashlib.sha256(query.encode()).hexdigest()[:16]
         (args.output / f"{digest}.sql").write_text(query, encoding="utf-8")
-    print(f"wrote {len(queries)} parser seeds to {args.output.relative_to(ROOT)}")
+    try:
+        display_out = args.output.resolve().relative_to(ROOT)
+    except ValueError:
+        display_out = args.output
+    print(f"wrote {len(queries)} parser seeds to {display_out}")
 
 
 if __name__ == "__main__":

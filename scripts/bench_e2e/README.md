@@ -8,7 +8,7 @@ results are ignored by Git.
 ## Execution and architecture milestones (2026-09-06)
 
 The standard-library-only `execution_milestones.py` compares nested pruning,
-full-result output and Float32 arithmetic against complete independent Python
+full-result output and Float64 arithmetic against complete independent Python
 answer digests. It alternates baseline/candidate order, archives its three Python
 sources and binary/data hashes, and records separate RSS samples. Use immutable
 release binaries and a new results directory for every run:
@@ -168,7 +168,7 @@ measure materially different output and resource behavior.
 Top-10 orders by latency descending and request ID ascending to resolve ties
 deterministically. This adds a secondary key relative to the historical suite;
 recorded query hashes distinguish the workloads. Latency output is compared
-with a `1e-6` relative / `1e-7` absolute tolerance for logq's Float32 values;
+with a `1e-6` relative / `1e-7` absolute tolerance for floating-point values;
 request IDs, counts, and group membership must match exactly.
 
 The harness runs on macOS/Linux with `/bin/sh`; compressed angle-grinder input
@@ -240,9 +240,9 @@ large GROUP BY and ORDER BY outputs are consumed incrementally. Validation check
 exact output fields/types and row counts, order-independent SHA-256 sums and
 squared sums for bags, and an ordered SHA-256 digest for sorting. These are
 bounded-memory probabilistic fingerprints, not bytewise equality proofs. Numeric
-sums and means are normalized to the current public IEEE Float32 precision;
+sums and means are normalized to the current public IEEE Float64 precision;
 NULL/MISSING are tested through explicit presence counts, without treating them
-as numeric zero. Int32/Float32 representational limits remain engine boundaries.
+as numeric zero. Int64/Float64 representational limits remain engine boundaries.
 
 A correctness failure is recorded with no accepted timing samples. Explicit
 `--allow-invalid baseline` keeps historical baseline bugs untimed while allowing
@@ -386,7 +386,7 @@ Defaults are `--rows 50000 --widths 32 2048 --shards 1 8 32 125`. For a smoke
 corpus, use a new data directory with `--rows 1000 --shards 1 8`; repeat the same
 generation parameters when reusing it. Results directories must be new. The
 independent oracle reads actual input and checks every subprocess answer;
-Float32 additions round after each step. Timings include startup, execution,
+Float64 additions round after each step. Timings include startup, execution,
 formatting and temporary-file output, with validation outside the clock.
 Binary order alternates; CPU and separate RSS samples accompany wall time.
 An error stops the matrix, and `metadata.json` must say `complete` before using
@@ -455,14 +455,14 @@ python3 scripts/bench_e2e/columnar_reuse.py \
 
 Start with `--validate-only` on a small corpus and a separate results directory;
 it still prepares and validates both representations. The strict contract
-requires present Int32 `v` and `nested.metrics.v`, and string `payload`. It retains
+requires present Int64 `v` and `nested.metrics.v`, and string `payload`. It retains
 `source_json`, plus `mixed` raw JSON and a presence bit, distinguishing MISSING
 from NULL. Duplicate keys, nonfinite numbers and integers outside
 `[-2^63, 2^64-1]` anywhere in an object are rejected. Raw-token checks expect
 compact Python JSON spelling; other whitespace/number spellings may fail closed.
 Tiny boundary fixtures and full representation/query digests precede query
 timings; each timed answer is checked afterwards. SUM checks retain logq's public
-Float32 precision. Unsupported input does not become an accepted fast result.
+Float64 precision. Unsupported input does not become an accepted fast result.
 
 Prepared directories are never silently rebuilt. Their identity binds source
 path/hash, schema/projection, ClickHouse binary, converter/helper hashes and

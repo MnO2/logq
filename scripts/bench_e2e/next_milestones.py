@@ -111,10 +111,10 @@ def expected(root, case):
                 if case["kind"] == "arithmetic16":
                     total += 16
                 elif case["kind"] == "float16":
-                    # Int + Float first converts the integer to f32, then adds.
-                    value = struct.unpack("!f", struct.pack("!f", float(row["v"])))[0]
+                    # Int + Float first converts the integer to f64, then adds.
+                    value = float(row["v"])
                     for _ in range(16):
-                        value = struct.unpack("!f", struct.pack("!f", value + 0.5))[0]
+                        value = value + 0.5
                     total += value - row["v"]
             elif case["kind"] == "hybrid" or row["v"] >= case["threshold"]:
                 top.append((row["payload"], row["v"] + int(case["kind"] == "hybrid")))

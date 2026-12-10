@@ -24,7 +24,7 @@ EMPTY_EXPECTED = explore.digest_rows(EMPTY, [])
 ROUNDTRIP = {"columns": [("source_json", "str")], "ordered": False}
 SEMANTICS = {"columns": [("source_json", "str"), ("v", "int"), ("nested_v", "int"), ("payload", "str"),
                          ("mixed_present", "int"), ("mixed_raw", "str")], "ordered": False}
-SCHEMA = "source_json String, v Int32, nested_v Int32, payload String, mixed_present UInt8, mixed_raw String"
+SCHEMA = "source_json String, v Int64, nested_v Int64, payload String, mixed_present UInt8, mixed_raw String"
 
 
 def _unique_object(pairs):
@@ -50,7 +50,7 @@ def _check_json_domain(value):
 
 
 def inspect_source(path):
-    """Independent bounded oracle; selected fields deliberately require exact i32."""
+    """Independent bounded oracle; selected fields deliberately require exact i64."""
     count = total = nested_total = present = nulls = 0
     top = []
     maximum = None
@@ -72,8 +72,8 @@ def inspect_source(path):
             nested = row.get("nested")
             metrics = nested.get("metrics") if isinstance(nested, dict) else None
             nv = metrics.get("v") if isinstance(metrics, dict) else None
-            if any(type(value) is not int or not -(2**31) <= value < 2**31 for value in [v, nv]):
-                raise ValueError("accelerated v/nested.metrics.v contract requires present exact i32 integers")
+            if any(type(value) is not int or not -(2**63) <= value < 2**63 for value in [v, nv]):
+                raise ValueError("accelerated v/nested.metrics.v contract requires present exact i64 integers")
             if not isinstance(row.get("payload"), str):
                 raise ValueError("accelerated payload contract requires a present string")
             count += 1
@@ -163,8 +163,8 @@ def session_command(argv, repetitions):
 
 
 def projection():
-    return ("json AS source_json, JSONExtract(json, 'v', 'Int32') AS v, "
-            "JSONExtract(json, 'nested', 'metrics', 'v', 'Int32') AS nested_v, "
+    return ("json AS source_json, JSONExtract(json, 'v', 'Int64') AS v, "
+            "JSONExtract(json, 'nested', 'metrics', 'v', 'Int64') AS nested_v, "
             "JSONExtractString(json, 'payload') AS payload, "
             "toUInt8(JSONHas(json, 'mixed')) AS mixed_present, JSONExtractRaw(json, 'mixed') AS mixed_raw")
 
@@ -174,7 +174,7 @@ def raw_source(path):
 
 
 def native_raw_source(path):
-    schema = "v Int32, payload String, nested Tuple(metrics Tuple(v Int32), unused String)"
+    schema = "v Int64, payload String, nested Tuple(metrics Tuple(v Int64), unused String)"
     return f"(SELECT v, payload, nested.metrics.v AS nested_v FROM file({sql_literal(path)}, 'JSONEachRow', {sql_literal(schema)}))"
 
 
@@ -329,8 +329,8 @@ def main(argv=None):
         "experiment": "explicit-schema ClickHouse JSONEachRow versus standard Parquet versus persisted MergeTree; optional JSONAsString/JSONExtract envelope control is separately labeled; logq raw is a separate engine control, not a native logq cache",
         "cache": "warm: independent source oracle and verification precede timings; physical read bytes/cold cache not measured",
         "query_cache": "ClickHouse use_query_cache=0; each invocation is a fresh local process, not a running server",
-        "prepared_contract": "source_json retains every accepted original JSON object; selected v/nested.metrics.v must be present i32 and payload a string; mixed values retained as raw JSON plus presence bit; duplicate keys, nonfinite numbers, and integers outside [-2^63,2^64-1] anywhere in the object are rejected for this projection contract; mixed raw-token validation expects compact Python JSON spelling, so other whitespace or numeric spellings may fail closed",
-        "numerics": "selected fields restricted to exact public logq i32; SUM oracle normalized to existing f32 output; opaque raw values retain larger integers",
+        "prepared_contract": "source_json retains every accepted original JSON object; selected v/nested.metrics.v must be present i64 and payload a string; mixed values retained as raw JSON plus presence bit; duplicate keys, nonfinite numbers, and integers outside [-2^63,2^64-1] anywhere in the object are rejected for this projection contract; mixed raw-token validation expects compact Python JSON spelling, so other whitespace or numeric spellings may fail closed",
+        "numerics": "selected fields restricted to exact public logq i64; SUM oracle normalized to IEEE f64 output; opaque raw values retain larger integers",
         "timing": "blocking wait with process-group deadline; CLI startup/execution/format/write included; complete answer validation excluded; repetition totals sum actual successful child samples, exclude harness validation/process-launch gaps",
         "preparation_note": "one observed preparation per representation, validated afterwards; reusing a prepared manifest retains its original preparation cost; no durability/fsync claim",
         "memory_note": "RSS is a separate validated sample including mapped pages; prepared storage is sum of logical artifact sizes, not disk blocks",

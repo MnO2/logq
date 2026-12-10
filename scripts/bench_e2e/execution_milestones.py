@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Answer-checked nested projection, batch output and Float32 CLI comparisons."""
+"""Answer-checked nested projection, batch output and Float64 CLI comparisons."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import shutil
-import struct
 import sys
 from pathlib import Path
 
@@ -71,10 +70,6 @@ def definitions(manifest):
     return cases
 
 
-def f32(value):
-    return struct.unpack("!f", struct.pack("!f", value))[0]
-
-
 def expected(root, case):
     digest = explore.Digest(case)
     total = count = 0
@@ -95,20 +90,20 @@ def expected(root, case):
             elif kind == "direct":
                 total += row["v"]
             elif kind == "add":
-                total += f32(f32(row["f"]) + f32(row["g"]))
+                total += float(row["f"]) + float(row["g"])
             elif kind == "multiply":
-                total += f32(f32(row["f"]) * 2.0)
+                total += float(row["f"]) * 2.0
             elif kind in ("add16", "multiply16"):
-                value = f32(row["f"])
+                value = float(row["f"])
                 for _ in range(16):
-                    value = f32(value + f32(row["g"])) if kind == "add16" else f32(value * f32(1.01))
+                    value = (value + float(row["g"])) if kind == "add16" else (value * 1.01)
                 total += value
             else:
                 raise ValueError("unknown case")
     if case["kind"] in ("direct", "nested"):
-        digest.add([count, f32(total)])
+        digest.add([count, float(total)])
     elif case["kind"] in ("add", "multiply", "add16", "multiply16"):
-        digest.add([f32(total)])
+        digest.add([float(total)])
     elif case["kind"] == "small_groups":
         for key, count in groups.items():
             digest.add([key, count])

@@ -202,10 +202,7 @@ pub struct Host {
 
 impl fmt::Display for Host {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-        fmt.write_str(&self.hostname)?;
-        fmt.write_str(":")?;
-        fmt.write_str(&self.port.to_string())?;
-        Ok(())
+        write!(fmt, "{}:{}", self.hostname, self.port)
     }
 }
 

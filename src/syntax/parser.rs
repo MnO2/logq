@@ -324,17 +324,13 @@ fn boolean(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
             map(tag_no_case("true"), |_| ast::Value::Boolean(true)),
             map(tag_no_case("false"), |_| ast::Value::Boolean(false)),
         )),
-        literal_boundary,
+        keyword_boundary,
     )(i)
-}
-
-fn literal_boundary(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
-    not(satisfy(|c| c.is_alphanumeric() || c == '_'))(i)
 }
 
 fn float(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
     map_res(
-        terminated(nom::number::complete::recognize_float, literal_boundary),
+        terminated(nom::number::complete::recognize_float, keyword_boundary),
         |token: &str| {
             // Require decimal point or exponent so out-of-range integer literals never
             // silently fall back to Float64, and reject non-numeric spellings like "inf"/"nan".
@@ -361,7 +357,7 @@ fn integral(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
     map_res(
         terminated(
             recognize(pair(opt(tag("-")), digit1)),
-            pair(not(char('.')), literal_boundary),
+            pair(not(char('.')), keyword_boundary),
         ),
         |integer: &str| integer.parse::<i64>().map(ast::Value::Integral),
     )(i)
@@ -923,8 +919,8 @@ fn nulls_ordering(i: &str) -> IResult<&str, bool, nom::error::Error<&str>> {
     let (i, _) = tag_no_case("nulls")(i)?;
     let (i, _) = ws1(i)?;
     alt((
-        map(terminated(tag_no_case("first"), literal_boundary), |_| true),
-        map(terminated(tag_no_case("last"), literal_boundary), |_| false),
+        map(terminated(tag_no_case("first"), keyword_boundary), |_| true),
+        map(terminated(tag_no_case("last"), keyword_boundary), |_| false),
     ))(i)
 }
 
@@ -934,7 +930,7 @@ fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<
             expression,
             opt(preceded(
                 ws0,
-                terminated(alt((tag_no_case("asc"), tag_no_case("desc"))), literal_boundary),
+                terminated(alt((tag_no_case("asc"), tag_no_case("desc"))), keyword_boundary),
             )),
             opt(nulls_ordering),
         )),
@@ -1065,7 +1061,7 @@ const UNARY_PRECEDENCE: u32 = 8;
 /// The keyword `NOT` as a prefix operator (not the `NOT` of `NOT LIKE`, `NOT IN`, `NOT BETWEEN`
 /// or `IS NOT`, which follow an operand and are parsed as postfix forms).
 fn prefix_not(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
-    map(preceded(ws0, terminated(tag_no_case("not"), literal_boundary)), |_| ())(i)
+    map(preceded(ws0, terminated(tag_no_case("not"), keyword_boundary)), |_| ())(i)
 }
 
 /// Prefix unary `-` or `+`, deferring `-<digits>` / `-.<digits>` to `parse_expression_atom` so

@@ -490,8 +490,6 @@ impl Node {
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
             Node::CrossJoin(left, right) => {
-                let mut left_aliases = Vec::new();
-                collect_table_aliases(left, &mut left_aliases);
                 let left_stream = left.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -500,17 +498,14 @@ impl Node {
                     required_roots,
                     scoped,
                 )?;
-                Ok(Box::new(
-                    CrossJoinStream::new_with_memory_tracker(
-                        left_stream,
-                        *right.clone(),
-                        variables,
-                        registry,
-                        threads,
-                        memory,
-                    )
-                    .with_left_aliases(left_aliases),
-                ))
+                Ok(Box::new(CrossJoinStream::new_with_memory_tracker(
+                    left_stream,
+                    *right.clone(),
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                )))
             }
             Node::RightJoin(left, right, condition) => {
                 let mut orig_left_aliases = Vec::new();
