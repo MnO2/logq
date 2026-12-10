@@ -143,14 +143,17 @@ pub(super) fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> P
     Ok(())
 }
 
-/// Return the static fixed-format schema (`elb`, `alb`, `s3`, `squid`) when the current block
-/// queries a single non-CTE fixed-format data source.
-pub(super) fn fixed_schema_for_ctx(ctx: &PlanCtx<'_>) -> Option<execution::log_schema::LogSchema> {
-    if ctx.uses_cte_source {
+/// Return the static fixed-format schema (`elb`, `alb`, `s3`, `squid`) when `data_sources`
+/// contains a single non-CTE fixed-format data source.
+pub(super) fn fixed_schema_for_sources(
+    data_sources: &common::DataSourceRegistry,
+    uses_cte_source: bool,
+) -> Option<execution::log_schema::LogSchema> {
+    if uses_cte_source {
         return None;
     }
-    let data_source = (ctx.parsing.data_sources.len() == 1)
-        .then(|| ctx.parsing.data_sources.values().next())
+    let data_source = (data_sources.len() == 1)
+        .then(|| data_sources.values().next())
         .flatten()?;
     let format = match data_source {
         common::DataSource::File(_, format, _)
@@ -162,6 +165,12 @@ pub(super) fn fixed_schema_for_ctx(ctx: &PlanCtx<'_>) -> Option<execution::log_s
         return None;
     }
     Some(execution::log_schema::LogSchema::from_format(format))
+}
+
+/// Return the static fixed-format schema (`elb`, `alb`, `s3`, `squid`) when the current block
+/// queries a single non-CTE fixed-format data source.
+pub(super) fn fixed_schema_for_ctx(ctx: &PlanCtx<'_>) -> Option<execution::log_schema::LogSchema> {
+    fixed_schema_for_sources(&ctx.parsing.data_sources, ctx.uses_cte_source)
 }
 
 /// Validate a bare column identifier against a single-table fixed-format schema, skipping
@@ -282,9 +291,8 @@ fn collect_expr_input_columns(expr: &ast::Expression, local_aliases: &HashSet<St
             _ => {}
         },
         other => {
-            let _ = other.clone().map_children(|child| {
-                collect_expr_input_columns(&child, local_aliases, out);
-                child
+            other.for_each_child(|child| {
+                collect_expr_input_columns(child, local_aliases, out);
             });
         }
     }
@@ -358,12 +366,16 @@ pub(super) fn map_order_expr_columns(
     expr: &ast::Expression,
     f: &mut impl FnMut(&PathExpr) -> ParseResult<PathExpr>,
 ) -> ParseResult<ast::Expression> {
-    match expr {
-        ast::Expression::Column(path) => Ok(ast::Expression::Column(f(path)?)),
-        other => other
-            .clone()
-            .try_map_children(|child| map_order_expr_columns(&child, f)),
+    fn walk(
+        expr: ast::Expression,
+        f: &mut impl FnMut(&PathExpr) -> ParseResult<PathExpr>,
+    ) -> ParseResult<ast::Expression> {
+        match expr {
+            ast::Expression::Column(path) => Ok(ast::Expression::Column(f(&path)?)),
+            other => other.try_map_children(|child| walk(child, f)),
+        }
     }
+    walk(expr.clone(), f)
 }
 
 /// Allocate or deduplicate a hidden projection column inside `list` and return its single-segment path.
@@ -448,21 +460,17 @@ pub(super) fn scan_order_expr_needs_post(
             }
             Ok(())
         }
-        other => {
-            let _ = other.clone().try_map_children(|child| {
-                scan_order_expr_needs_post(
-                    &child,
-                    plan_ctx,
-                    fixed_schema,
-                    columns,
-                    table_aliases,
-                    referenced_input_columns,
-                    needs_post,
-                )?;
-                Ok::<_, ParseError>(child)
-            })?;
-            Ok(())
-        }
+        other => other.try_for_each_child(|child| {
+            scan_order_expr_needs_post(
+                child,
+                plan_ctx,
+                fixed_schema,
+                columns,
+                table_aliases,
+                referenced_input_columns,
+                needs_post,
+            )
+        }),
     }
 }
 
@@ -493,7 +501,7 @@ pub(super) fn rewrite_scan_order_expr_for_post(
         hidden
     };
     rewrite_scan_order_expr_for_post_inner(
-        expr,
+        expr.clone(),
         fixed_schema,
         columns,
         table_aliases,
@@ -503,7 +511,7 @@ pub(super) fn rewrite_scan_order_expr_for_post(
 }
 
 fn rewrite_scan_order_expr_for_post_inner(
-    expr: &ast::Expression,
+    expr: ast::Expression,
     fixed_schema: Option<&execution::log_schema::LogSchema>,
     columns: &[order_by::OutputColumn],
     table_aliases: &HashSet<String>,
@@ -516,35 +524,35 @@ fn rewrite_scan_order_expr_for_post_inner(
                 if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
                     if schema.field_index(name).is_some() {
                         if is_direct_passthrough(columns, name) {
-                            return Ok(ast::Expression::Column(path.clone()));
+                            return Ok(ast::Expression::Column(path));
                         }
-                        let hidden = project_input(path);
+                        let hidden = project_input(&path);
                         return Ok(ast::Expression::Column(hidden));
                     }
                     // Validated as a SELECT alias in `scan_order_expr_needs_post`.
-                    return Ok(ast::Expression::Column(path.clone()));
+                    return Ok(ast::Expression::Column(path));
                 }
-                let hidden = project_input(path);
+                let hidden = project_input(&path);
                 return Ok(ast::Expression::Column(hidden));
             }
             match path.path_segments.as_slice() {
                 [PathSegment::AttrName(name)] => {
                     if is_direct_passthrough(columns, name) {
-                        Ok(ast::Expression::Column(path.clone()))
+                        Ok(ast::Expression::Column(path))
                     } else if has_output_alias(columns, name) && !referenced_input_columns.contains(name) {
                         // Input-first, SELECT-alias-second on dynamic schemas: read raw input
                         // when present on the row, otherwise fall back to the computed alias.
-                        let hidden = project_input(path);
+                        let hidden = project_input(&path);
                         Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
                             operand: None,
                             branches: vec![(
                                 ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
                                 ast::Expression::Column(hidden),
                             )],
-                            else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
+                            else_expr: Some(Box::new(ast::Expression::Column(path))),
                         }))
                     } else {
-                        let hidden = project_input(path);
+                        let hidden = project_input(&path);
                         Ok(ast::Expression::Column(hidden))
                     }
                 }
@@ -556,25 +564,25 @@ fn rewrite_scan_order_expr_for_post_inner(
                 {
                     let root_path = PathExpr::new(vec![PathSegment::AttrName(first.clone())]);
                     let hidden_root = project_input(&root_path);
-                    let hidden_full = project_input(path);
+                    let hidden_full = project_input(&path);
                     Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
                         operand: None,
                         branches: vec![(
                             ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden_root))),
                             ast::Expression::Column(hidden_full),
                         )],
-                        else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
+                        else_expr: Some(Box::new(ast::Expression::Column(path))),
                     }))
                 }
                 _ => {
-                    let hidden = project_input(path);
+                    let hidden = project_input(&path);
                     Ok(ast::Expression::Column(hidden))
                 }
             }
         }
-        other => other.clone().try_map_children(|child| {
+        other => other.try_map_children(|child| {
             rewrite_scan_order_expr_for_post_inner(
-                &child,
+                child,
                 fixed_schema,
                 columns,
                 table_aliases,

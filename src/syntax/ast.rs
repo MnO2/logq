@@ -327,6 +327,70 @@ impl Expression {
         }
     }
 
+    /// Fallibly visit every direct child [`Expression`] by shared reference (not descending into subqueries).
+    pub(crate) fn try_for_each_child<E>(&self, mut f: impl FnMut(&Expression) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}
+            Expression::BinaryOperator(_, l, r)
+            | Expression::Like(l, r)
+            | Expression::NotLike(l, r)
+            | Expression::ILike(l, r)
+            | Expression::NotILike(l, r) => {
+                f(l)?;
+                f(r)?;
+            }
+            Expression::UnaryOperator(_, inner)
+            | Expression::IsNull(inner)
+            | Expression::IsNotNull(inner)
+            | Expression::IsMissing(inner)
+            | Expression::IsNotMissing(inner)
+            | Expression::Cast(inner, _)
+            | Expression::InSubquery(inner, _)
+            | Expression::NotInSubquery(inner, _) => f(inner)?,
+            Expression::In(inner, list) | Expression::NotIn(inner, list) => {
+                f(inner)?;
+                for item in list {
+                    f(item)?;
+                }
+            }
+            Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+                f(v)?;
+                f(lo)?;
+                f(hi)?;
+            }
+            Expression::FuncCall(_, args, within) => {
+                for arg in args {
+                    if let SelectExpression::Expression(inner, _) = arg {
+                        f(inner)?;
+                    }
+                }
+                if let Some(within) = within {
+                    f(&within.ordering_term.expr)?;
+                }
+            }
+            Expression::DistinctFuncCall(_, args) => {
+                for arg in args {
+                    if let SelectExpression::Expression(inner, _) = arg {
+                        f(inner)?;
+                    }
+                }
+            }
+            Expression::CaseWhenExpression(cwe) => {
+                if let Some(op) = &cwe.operand {
+                    f(op)?;
+                }
+                for (cond, then_expr) in &cwe.branches {
+                    f(cond)?;
+                    f(then_expr)?;
+                }
+                if let Some(else_expr) = &cwe.else_expr {
+                    f(else_expr)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Fallibly visit every direct child [`Expression`] mutably (not descending into subqueries).
     pub(crate) fn try_for_each_child_mut<E>(
         &mut self,

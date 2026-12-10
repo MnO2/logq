@@ -168,10 +168,7 @@ pub(super) fn parse_query_top_with_ctes(
             let mut local_names = HashSet::new();
             for cte in ctes {
                 if !local_names.insert(cte.name.clone()) {
-                    return Err(ParseError::InvalidArguments(format!(
-                        "duplicate CTE name '{}'",
-                        cte.name
-                    )));
+                    return Err(ParseError::DuplicateCte(cte.name));
                 }
                 let cte_node = parse_query_top_with_ctes(
                     *cte.query,
@@ -181,17 +178,13 @@ pub(super) fn parse_query_top_with_ctes(
                     outer_aliases,
                 )?;
                 if cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
-                    return Err(ParseError::InvalidArguments(
-                        "query plan size limit exceeded (possible exponential CTE expansion)".into(),
-                    ));
+                    return Err(ParseError::PlanSizeLimitExceeded);
                 }
                 scoped_ctes.insert(cte.name, cte_node);
             }
             let body_node = parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes, outer_aliases)?;
             if body_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
-                return Err(ParseError::InvalidArguments(
-                    "query plan size limit exceeded (possible exponential CTE expansion)".into(),
-                ));
+                return Err(ParseError::PlanSizeLimitExceeded);
             }
             Ok(body_node)
         }
@@ -204,7 +197,7 @@ pub(super) fn parse_query_top_with_ctes(
                 (output_columns_of_node(&left_node), output_columns_of_node(&right_node))
             {
                 if lcols.len() != rcols.len() {
-                    return Err(ParseError::InvalidArguments(format!(
+                    return Err(ParseError::InvalidSetOperation(format!(
                         "set operation branches must have the same number of columns (left has {}, right has {})",
                         lcols.len(),
                         rcols.len()
@@ -395,9 +388,6 @@ fn fixed_schema_for_query(
     data_sources: &common::DataSourceRegistry,
     ctes: &HashMap<String, types::Node>,
 ) -> Option<crate::execution::log_schema::LogSchema> {
-    if data_sources.len() != 1 {
-        return None;
-    }
     let uses_cte_or_sub =
         query
             .from_clause
@@ -410,19 +400,7 @@ fn fixed_schema_for_query(
                     Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
                 ),
             });
-    if uses_cte_or_sub {
-        return None;
-    }
-    let ds = data_sources.values().next()?;
-    let format = match ds {
-        common::DataSource::File(_, format, _)
-        | common::DataSource::Files(_, format, _)
-        | common::DataSource::Stdin(format, _) => format,
-    };
-    if crate::execution::datasource::is_dynamic_format(format) {
-        return None;
-    }
-    Some(crate::execution::log_schema::LogSchema::from_format(format))
+    binder::fixed_schema_for_sources(data_sources, uses_cte_or_sub)
 }
 
 fn order_expr_may_reference_key(expr: &ast::Expression, key_name: &str, raw_attr: Option<&str>) -> bool {

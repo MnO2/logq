@@ -10,7 +10,6 @@ use std::time::Instant;
 struct Prepared {
     query: String,
     node: Box<Node>,
-    variables: Variables,
     registry: Arc<FunctionRegistry>,
 }
 
@@ -19,11 +18,10 @@ impl Prepared {
         let syntax = parse_query_input(query)?;
         let registry = Arc::new(crate::functions::register_all()?);
         let logical = plan_query(query, syntax, sources, registry.clone())?;
-        let (node, variables) = logical.physical();
+        let node = logical.physical();
         Ok(Self {
             query: query.to_owned(),
             node,
-            variables,
             registry,
         })
     }
@@ -31,7 +29,7 @@ impl Prepared {
     fn execute(&self, threads: usize, memory: Option<usize>) -> AppResult<Vec<u8>> {
         let mut stream =
             self.node
-                .get_with_memory_limit(self.variables.clone(), self.registry.clone(), threads, memory)?;
+                .get_with_memory_limit(Variables::default(), self.registry.clone(), threads, memory)?;
         // Both modes use the same row serializer. This diagnostic isolates
         // planning reuse, not the CLI's batch sink or process startup.
         let mut output = vec![b'['];

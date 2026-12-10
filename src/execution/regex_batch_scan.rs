@@ -559,6 +559,7 @@ struct LineDecoder {
     prefilter: Option<Arc<RegexPrefilter>>,
     parsed_ints: Vec<Option<i64>>,
     parsed_floats: Vec<Option<f64>>,
+    parsed_datetimes: Vec<Option<chrono::DateTime<chrono::FixedOffset>>>,
     /// The projected fields, one per column.
     fields: Vec<usize>,
     columns: Vec<ColumnBuilder>,
@@ -606,6 +607,7 @@ impl LineDecoder {
             prefilter,
             parsed_ints: vec![None; field_count],
             parsed_floats: vec![None; field_count],
+            parsed_datetimes: vec![None; field_count],
             fields,
             columns: Vec::new(),
             len: 0,
@@ -762,34 +764,33 @@ impl LineDecoder {
                         self.parsed_floats[plan.field] = Some(parsed);
                     }
                 },
-                Conversion::AccessLogTime => {
-                    if let Some(val) = value {
-                        if val != b"-" {
-                            let accepted = is_access_log_time(val)
-                                || capture_text(val).is_some_and(|s| {
-                                    chrono::DateTime::parse_from_str(s, ACCESS_LOG_TIME_FORMAT).is_ok()
-                                });
-                            if !accepted {
-                                return LineOutcome::Error;
-                            }
-                        }
-                    }
-                }
-                Conversion::DateTime(pattern) => {
-                    if let Some(val) = value {
-                        if val != b"-"
-                            && capture_text(val)
-                                .and_then(|s| chrono::DateTime::parse_from_str(s, pattern).ok())
-                                .is_none()
-                        {
+                Conversion::AccessLogTime => match value {
+                    None | Some(b"-") => self.parsed_datetimes[plan.field] = None,
+                    Some(val) => {
+                        let Some(parsed) = parse_access_log_time(val).or_else(|| {
+                            capture_text(val)
+                                .and_then(|s| chrono::DateTime::parse_from_str(s, ACCESS_LOG_TIME_FORMAT).ok())
+                        }) else {
                             return LineOutcome::Error;
-                        }
+                        };
+                        self.parsed_datetimes[plan.field] = Some(parsed);
                     }
-                }
+                },
+                Conversion::DateTime(pattern) => match value {
+                    None | Some(b"-") => self.parsed_datetimes[plan.field] = None,
+                    Some(val) => {
+                        let Some(parsed) =
+                            capture_text(val).and_then(|s| chrono::DateTime::parse_from_str(s, pattern).ok())
+                        else {
+                            return LineOutcome::Error;
+                        };
+                        self.parsed_datetimes[plan.field] = Some(parsed);
+                    }
+                },
             }
         }
 
-        // Phase 2: evaluate pushed prefilter before copying any string captures or building DateTimes.
+        // Phase 2: evaluate pushed prefilter before copying any string captures.
         let prefilter = self.prefilter.as_deref().expect("prefilter present");
         if !prefilter.keep(
             &self.format,
@@ -817,32 +818,10 @@ impl LineDecoder {
                     Some(v) => column.push_float(v),
                     None => column.push_null(),
                 },
-                Conversion::AccessLogTime => {
-                    match self.matcher.span(&self.format, plan.field).map(|(s, e)| &text[s..e]) {
-                        None | Some(b"-") => column.push_null(),
-                        Some(val) => {
-                            let parsed = parse_access_log_time(val)
-                                .or_else(|| {
-                                    chrono::DateTime::parse_from_str(capture_text(val)?, ACCESS_LOG_TIME_FORMAT).ok()
-                                })
-                                .expect("validated in phase 1");
-                            column.push_datetime(parsed);
-                        }
-                    }
-                }
-                Conversion::DateTime(pattern) => {
-                    match self.matcher.span(&self.format, plan.field).map(|(s, e)| &text[s..e]) {
-                        None | Some(b"-") => column.push_null(),
-                        Some(val) => {
-                            let parsed = chrono::DateTime::parse_from_str(
-                                capture_text(val).expect("validated in phase 1"),
-                                pattern,
-                            )
-                            .expect("validated in phase 1");
-                            column.push_datetime(parsed);
-                        }
-                    }
-                }
+                Conversion::AccessLogTime | Conversion::DateTime(_) => match self.parsed_datetimes[plan.field] {
+                    Some(dt) => column.push_datetime(dt),
+                    None => column.push_null(),
+                },
             }
         }
         for plan in &self.text_plans {

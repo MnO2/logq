@@ -27,7 +27,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
     };
     for r in &group_by.exprs {
         if let ast::Expression::Value(ast::Value::Float(f)) = r.column_expr {
-            return Err(ParseError::InvalidArguments(format!(
+            return Err(ParseError::InvalidGroupBy(format!(
                 "GROUP BY position must be an integer, got {f}"
             )));
         }
@@ -40,7 +40,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
         return Ok(());
     }
     let ast::SelectClause::SelectExpressions(select_exprs) = &query.select_clause else {
-        return Err(ParseError::InvalidArguments(
+        return Err(ParseError::InvalidGroupBy(
             "GROUP BY position requires an explicit SELECT list".into(),
         ));
     };
@@ -48,7 +48,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
         .iter()
         .any(|e| matches!(e, ast::SelectExpression::Star) || super::qualified_star_prefix(e).is_some())
     {
-        return Err(ParseError::InvalidArguments(
+        return Err(ParseError::InvalidGroupBy(
             "GROUP BY position cannot be used with SELECT *".into(),
         ));
     }
@@ -56,7 +56,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
     for r in &mut group_by.exprs {
         if let ast::Expression::Value(ast::Value::Integral(pos)) = r.column_expr {
             if pos < 1 || (pos as usize) > count {
-                return Err(ParseError::InvalidArguments(format!(
+                return Err(ParseError::InvalidGroupBy(format!(
                     "GROUP BY position {pos} is out of range (1..={count})"
                 )));
             }
@@ -64,7 +64,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
                 unreachable!("checked no Star above");
             };
             if having::has_aggregate(expr) {
-                return Err(ParseError::InvalidArguments(format!(
+                return Err(ParseError::InvalidGroupBy(format!(
                     "GROUP BY position {pos} cannot reference an aggregate expression"
                 )));
             }
@@ -336,7 +336,7 @@ pub(super) fn bind_select_clause(
         }
         ast::SelectClause::ValueConstructor(vc) => {
             if group_by_opt.is_some() {
-                return Err(ParseError::InvalidArguments(
+                return Err(ParseError::InvalidSelectValue(
                     "GROUP BY is not supported with SELECT VALUE".into(),
                 ));
             }

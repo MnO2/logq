@@ -474,22 +474,17 @@ impl Drop for FormatPool {
 
 fn write_csv_header_line<W: Write>(writer: &mut W, names: &[String]) -> std::io::Result<()> {
     // Match `json_output_columns` / `LinkedHashMap` semantics: keep each name once, at its last position.
-    let mut visible: Vec<&str> = Vec::with_capacity(names.len());
-    for (idx, name) in names.iter().enumerate() {
-        if !names[idx + 1..].iter().any(|later| later == name) {
-            visible.push(name.as_str());
-        }
-    }
-    if visible.is_empty() {
+    let visible_idx = crate::common::last_occurrence_indices(names, String::as_str);
+    if visible_idx.is_empty() {
         return Ok(());
     }
-    let mut line = Vec::with_capacity(visible.len() * 16);
-    let single_col = visible.len() == 1;
-    for (idx, name) in visible.iter().enumerate() {
-        if idx > 0 {
+    let mut line = Vec::with_capacity(visible_idx.len() * 16);
+    let single_col = visible_idx.len() == 1;
+    for (out_idx, col_idx) in visible_idx.into_iter().enumerate() {
+        if out_idx > 0 {
             line.push(b',');
         }
-        write_csv_bytes(name.as_bytes(), single_col, &mut line);
+        write_csv_bytes(names[col_idx].as_bytes(), single_col, &mut line);
     }
     line.push(b'\n');
     writer.write_all(&line)

@@ -253,71 +253,55 @@ pub(super) fn render_planning_error(
                 .map(|candidate| format!("did you mean `{candidate}`?"));
             (find_identifier(query, name), "unknown column", hint)
         }
+        ParseError::InvalidHaving(_) => (
+            find_identifier(query, "having"),
+            "invalid HAVING clause",
+            Some("HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".to_string()),
+        ),
+        ParseError::InvalidPercentile { func, .. } => (
+            find_identifier(query, func),
+            "invalid percentile aggregate",
+            Some("use `percentile_disc(p) WITHIN GROUP (ORDER BY col)`".to_string()),
+        ),
+        ParseError::DuplicateCte(_) => (
+            find_identifier(query, "with"),
+            "duplicate CTE name",
+            Some("each CTE in a WITH clause must have a distinct name".to_string()),
+        ),
+        ParseError::PlanSizeLimitExceeded => (
+            find_identifier(query, "with"),
+            "query plan size limit exceeded",
+            Some("reduce repeated CTE expansion depth".to_string()),
+        ),
+        ParseError::InvalidSelectValue(_) => (
+            find_identifier(query, "value"),
+            "invalid SELECT VALUE clause",
+            Some("check the SELECT VALUE expression and GROUP BY compatibility".to_string()),
+        ),
+        ParseError::InvalidOrderBy(_) => (
+            find_identifier(query, "order"),
+            "invalid ORDER BY clause",
+            Some("check ORDER BY columns, positions, and expressions".to_string()),
+        ),
+        ParseError::InvalidGroupBy(_) => (
+            find_identifier(query, "group"),
+            "invalid GROUP BY clause",
+            Some("check GROUP BY columns, positions, and expressions".to_string()),
+        ),
+        ParseError::InvalidSetOperation(_) => (
+            find_identifier(query, "union")
+                .max(find_identifier(query, "intersect"))
+                .max(find_identifier(query, "except")),
+            "invalid set operation",
+            Some("all branches of a set operation must return the same number of columns".to_string()),
+        ),
         ParseError::InvalidArguments(details) => {
-            let lowered = details.to_ascii_lowercase();
-            if lowered.contains("having") {
-                (
-                    find_identifier(query, "having"),
-                    "invalid HAVING clause",
-                    Some("HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".to_string()),
-                )
-            } else if lowered.contains("percentile_disc") || lowered.contains("approx_percentile") {
-                let name = details.split_whitespace().next().unwrap_or("");
-                (
-                    find_identifier(query, name),
-                    "invalid percentile aggregate",
-                    Some("use `percentile_disc(p) WITHIN GROUP (ORDER BY col)`".to_string()),
-                )
-            } else if lowered.contains("duplicate cte") {
-                (
-                    find_identifier(query, "with"),
-                    "duplicate CTE name",
-                    Some("each CTE in a WITH clause must have a distinct name".to_string()),
-                )
-            } else if lowered.contains("plan size limit") {
-                (
-                    find_identifier(query, "with"),
-                    "query plan size limit exceeded",
-                    Some("reduce repeated CTE expansion depth".to_string()),
-                )
-            } else if lowered.contains("select value") {
-                (
-                    find_identifier(query, "value"),
-                    "invalid SELECT VALUE clause",
-                    Some("check the SELECT VALUE expression and GROUP BY compatibility".to_string()),
-                )
-            } else if lowered.contains("order by") {
-                (
-                    find_identifier(query, "order"),
-                    "invalid ORDER BY clause",
-                    Some("check ORDER BY columns, positions, and expressions".to_string()),
-                )
-            } else if lowered.contains("group by") {
-                (
-                    find_identifier(query, "group"),
-                    "invalid GROUP BY clause",
-                    Some("check GROUP BY columns, positions, and expressions".to_string()),
-                )
-            } else if lowered.contains("set operation")
-                || lowered.contains("union")
-                || lowered.contains("intersect")
-                || lowered.contains("except")
-            {
-                (
-                    find_identifier(query, "union")
-                        .max(find_identifier(query, "intersect"))
-                        .max(find_identifier(query, "except")),
-                    "invalid set operation",
-                    Some("all branches of a set operation must return the same number of columns".to_string()),
-                )
-            } else {
-                let name = details.split_whitespace().next().unwrap_or("");
-                (
-                    find_identifier(query, name),
-                    "invalid function arguments",
-                    Some("check the function's argument count and types".to_string()),
-                )
-            }
+            let name = details.split_whitespace().next().unwrap_or("");
+            (
+                find_identifier(query, name),
+                "invalid function arguments",
+                Some("check the function's argument count and types".to_string()),
+            )
         }
         ParseError::HavingClauseWithoutGroupBy => (
             find_identifier(query, "having"),

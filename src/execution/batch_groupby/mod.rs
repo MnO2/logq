@@ -553,14 +553,8 @@ fn resolve_name<'a>(
     scopes: &[ColumnScope],
     variables: &'a Variables,
 ) -> InputSource<'a> {
-    match batch
-        .names
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|&(idx, candidate)| candidate == name && scopes.get(idx).is_none_or(ColumnScope::allows_bare))
-    {
-        Some((index, _)) => InputSource::Column(index),
+    match crate::execution::batch::resolve_bare_column_index(&batch.names, scopes, name) {
+        Some(index) => InputSource::Column(index),
         None => InputSource::Value(variables.get(name).unwrap_or(&Value::Missing)),
     }
 }

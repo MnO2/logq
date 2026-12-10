@@ -132,16 +132,12 @@ pub(super) fn hidden_name(columns: &[OutputColumn], index: usize) -> String {
 /// The projection that keeps the output columns of a row that also holds hidden sort columns:
 /// each name once, at the position of its last column, as the SELECT list writes it.
 pub(super) fn visible(columns: &[OutputColumn]) -> Vec<Named> {
-    let mut names: Vec<&str> = Vec::new();
-    for column in columns {
-        if let Some(position) = names.iter().position(|name| *name == column.name) {
-            names.remove(position);
-        }
-        names.push(&column.name);
-    }
-    names
+    crate::common::last_occurrence_indices(columns, |c| c.name.as_str())
         .into_iter()
-        .map(|name| Named::Expression(Expression::Variable(output_path(name)), Some(name.to_string())))
+        .map(|idx| {
+            let name = &columns[idx].name;
+            Named::Expression(Expression::Variable(output_path(name)), Some(name.clone()))
+        })
         .collect()
 }
 

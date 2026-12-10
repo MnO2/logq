@@ -150,7 +150,8 @@ pub fn explain_with_options(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry)?;
-    let (physical_plan, variables) = node.physical();
+    let physical_plan = node.physical();
+    let variables = common::types::empty_variables();
 
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
@@ -204,7 +205,8 @@ pub fn explain_analyze(
     let q = parse_query_input(query_str)?;
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let (physical_plan, variables) = node.physical();
+    let physical_plan = node.physical();
+    let variables = common::types::empty_variables();
     let creation_error = |error: execution::types::CreateStreamError| match error {
         execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
         error => AppError::CreateStream(error),
@@ -284,7 +286,8 @@ pub fn run_with_options(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let (physical_plan, variables) = node.physical();
+    let physical_plan = node.physical();
+    let variables = common::types::empty_variables();
 
     // A blocking operator can fail while it consumes its input during construction; render
     // that row error exactly like one raised later by `next()`.
@@ -356,7 +359,8 @@ pub(crate) fn run_to_vec(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let (physical_plan, variables) = node.physical();
+    let physical_plan = node.physical();
+    let variables = common::types::empty_variables();
 
     let mut stream = physical_plan.get(variables, registry, threads)?;
     let mut results = Vec::new();
@@ -378,9 +382,9 @@ pub fn run_to_records_with_registry(
     let q = parse_query_input(query_str)?;
 
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let (physical_plan, variables) = node.physical();
+    let physical_plan = node.physical();
 
-    let mut stream = physical_plan.get(variables, registry, threads)?;
+    let mut stream = physical_plan.get(common::types::empty_variables(), registry, threads)?;
     let mut results = Vec::new();
 
     while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {

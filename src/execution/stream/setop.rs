@@ -5,8 +5,8 @@ use crate::execution::group_key::encode_named_record_key;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillSegment,
-    choose_hash_partitions, corrupt, partition_hash, put_bytes, spill_io_error, spill_row_threshold,
+    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillSegment, choose_hash_partitions, corrupt,
+    partition_hash, put_bytes, repartition_single_segment, spill_io_error, spill_row_threshold,
 };
 use crate::execution::types::{StreamError, StreamResult};
 use hashbrown::HashMap;
@@ -337,85 +337,40 @@ fn dedup_row_distinct_partition(
     runs: &mut SpilledRuns,
     tracker: &MemoryTracker,
 ) -> StreamResult<()> {
-    let (sub_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
+    let (_sub_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
     if try_dedup_row_distinct_partition(&seg, runs, tracker, flush_bytes)? {
         return Ok(());
     }
-    if depth >= MAX_SPILL_RECURSION_DEPTH {
-        return Err(StreamError::MemoryBudgetExceeded);
-    }
-
-    let mut try_seed = seed + 1;
-    let mut try_depth = depth + 1;
-    let sub_segs = loop {
-        let mut sub_writer = PartitionedSpillWriter::create(sub_parts, flush_bytes)?;
-        let mut part_seen = vec![false; sub_parts];
-        let mut non_empty_parts = 0usize;
-        let mut first_key: Option<Vec<u8>> = None;
-        let mut has_multiple_keys = false;
-        let mut reader = SpillBlockReader::open(seg.clone());
-        while !reader.is_exhausted() {
-            let tag = reader.byte().map_err(spill_io_error)?;
-            match tag {
-                ROW_DISTINCT_TAG_EMITTED => {
-                    let key = reader.bytes().map_err(spill_io_error)?;
-                    if !has_multiple_keys {
-                        match &first_key {
-                            None => first_key = Some(key.clone()),
-                            Some(first) if first != &key => has_multiple_keys = true,
-                            Some(_) => {}
-                        }
+    let (sub_segs, try_seed, try_depth) =
+        repartition_single_segment(seg, seed, depth, tracker.limit(), |reader, s, writer, key_tracker| {
+            while !reader.is_exhausted() {
+                let tag = reader.byte().map_err(spill_io_error)?;
+                match tag {
+                    ROW_DISTINCT_TAG_EMITTED => {
+                        let key = reader.bytes().map_err(spill_io_error)?;
+                        let p = key_tracker.route(&key, s);
+                        let buf = writer.buf(p);
+                        buf.push(ROW_DISTINCT_TAG_EMITTED);
+                        put_bytes(buf, &key);
+                        writer.maybe_flush(p)?;
                     }
-                    let p = (partition_hash(&key, try_seed) as usize) % sub_parts;
-                    if !part_seen[p] {
-                        part_seen[p] = true;
-                        non_empty_parts += 1;
+                    ROW_DISTINCT_TAG_CANDIDATE => {
+                        let seq = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
+                        let key = reader.bytes().map_err(spill_io_error)?;
+                        let rec = Record::decode(reader).map_err(spill_io_error)?;
+                        let p = key_tracker.route(&key, s);
+                        let buf = writer.buf(p);
+                        buf.push(ROW_DISTINCT_TAG_CANDIDATE);
+                        buf.extend_from_slice(&seq.to_le_bytes());
+                        put_bytes(buf, &key);
+                        rec.encode(buf);
+                        writer.maybe_flush(p)?;
                     }
-                    let buf = sub_writer.buf(p);
-                    buf.push(ROW_DISTINCT_TAG_EMITTED);
-                    put_bytes(buf, &key);
-                    sub_writer.maybe_flush(p)?;
+                    _ => return Err(spill_io_error(corrupt("row DISTINCT spill tag"))),
                 }
-                ROW_DISTINCT_TAG_CANDIDATE => {
-                    let seq = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
-                    let key = reader.bytes().map_err(spill_io_error)?;
-                    let rec = Record::decode(&mut reader).map_err(spill_io_error)?;
-                    if !has_multiple_keys {
-                        match &first_key {
-                            None => first_key = Some(key.clone()),
-                            Some(first) if first != &key => has_multiple_keys = true,
-                            Some(_) => {}
-                        }
-                    }
-                    let p = (partition_hash(&key, try_seed) as usize) % sub_parts;
-                    if !part_seen[p] {
-                        part_seen[p] = true;
-                        non_empty_parts += 1;
-                    }
-                    let buf = sub_writer.buf(p);
-                    buf.push(ROW_DISTINCT_TAG_CANDIDATE);
-                    buf.extend_from_slice(&seq.to_le_bytes());
-                    put_bytes(buf, &key);
-                    rec.encode(buf);
-                    sub_writer.maybe_flush(p)?;
-                }
-                _ => return Err(spill_io_error(corrupt("row DISTINCT spill tag"))),
             }
-        }
-        if !has_multiple_keys {
-            return Err(StreamError::MemoryBudgetExceeded);
-        }
-        if non_empty_parts > 1 {
-            break sub_writer.finish()?;
-        }
-        if try_depth >= MAX_SPILL_RECURSION_DEPTH {
-            return Err(StreamError::MemoryBudgetExceeded);
-        }
-        try_seed += 1;
-        try_depth += 1;
-    };
-
-    drop(seg);
+            Ok(())
+        })?;
     for sub in sub_segs.into_iter().flatten() {
         dedup_row_distinct_partition(sub, try_seed, try_depth, runs, tracker)?;
     }

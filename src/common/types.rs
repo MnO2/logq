@@ -671,10 +671,6 @@ pub(crate) fn empty_variables() -> Variables {
     Variables::default()
 }
 
-pub(crate) fn merge(left: &Variables, right: &Variables) -> Variables {
-    left.iter().chain(right).map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
     pub(crate) path_expr: ast::PathExpr,

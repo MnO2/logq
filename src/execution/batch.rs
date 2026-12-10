@@ -541,6 +541,22 @@ pub(crate) fn eval_resolved_column(
     }
 }
 
+/// Resolve a bare column name against `names` and optional table `scopes`, returning the
+/// rightmost column whose scope allows bare access (preserving right-side shadowing).
+#[inline]
+pub(crate) fn resolve_bare_column_index(names: &[String], scopes: &[ColumnScope], target: &str) -> Option<usize> {
+    if scopes.is_empty() {
+        names.iter().rposition(|n| n == target)
+    } else {
+        names
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(idx, n)| n == target && scopes.get(idx).is_none_or(ColumnScope::allows_bare))
+            .map(|(idx, _)| idx)
+    }
+}
+
 /// Resolve a `PathExpr` against column `names` and optional table `scopes`.
 pub(crate) fn resolve_column_path_detail(
     names: &[String],
@@ -647,24 +663,18 @@ pub(crate) fn resolve_column_path_detail(
         });
     }
     match first {
-        PathSegment::AttrName(col) => names
-            .iter()
-            .zip(scopes.iter())
-            .rposition(|(n, s)| s.allows_bare() && n == col)
-            .map(|index| ResolvedColumn {
-                index,
-                next_segment: 1,
-                direct_array_index: None,
-            }),
-        PathSegment::ArrayIndex(col, arr_idx) => names
-            .iter()
-            .zip(scopes.iter())
-            .rposition(|(n, s)| s.allows_bare() && n == col)
-            .map(|index| ResolvedColumn {
+        PathSegment::AttrName(col) => resolve_bare_column_index(names, scopes, col).map(|index| ResolvedColumn {
+            index,
+            next_segment: 1,
+            direct_array_index: None,
+        }),
+        PathSegment::ArrayIndex(col, arr_idx) => {
+            resolve_bare_column_index(names, scopes, col).map(|index| ResolvedColumn {
                 index,
                 next_segment: 1,
                 direct_array_index: Some(*arr_idx),
-            }),
+            })
+        }
         _ => None,
     }
 }

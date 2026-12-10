@@ -46,7 +46,24 @@ const POW10: [f64; 23] = [
 ];
 
 /// Largest integer significand representable exactly in IEEE 754 binary64.
-const MAX_EXACT_F64_SIG: u64 = 1u64 << 53;
+pub(crate) const MAX_EXACT_F64_SIG: u64 = 1u64 << 53;
+
+/// Clinger's exact single-rounding decimal-to-binary64 fast path: returns `Some(f64)` when
+/// both `significand <= 2^53` and `|exponent| <= 22` are exact in IEEE 754 binary64.
+#[inline]
+pub(crate) fn clinger_exact_f64(significand: u64, exponent: i32, positive: bool) -> Option<f64> {
+    if significand <= MAX_EXACT_F64_SIG && (-22..=22).contains(&exponent) {
+        let f = significand as f64;
+        let scaled = if exponent >= 0 {
+            f * POW10[exponent as usize]
+        } else {
+            f / POW10[(-exponent) as usize]
+        };
+        Some(if positive { scaled } else { -scaled })
+    } else {
+        None
+    }
+}
 
 /// A validated JSON number under logq's Int64 / Float64 numeric contract.
 enum Number {
@@ -605,14 +622,10 @@ impl<'a, const WINDOW: bool> Scanner<'a, WINDOW> {
         exponent: i32,
         overflowed: bool,
     ) -> Fast<f64> {
-        if !overflowed && significand <= MAX_EXACT_F64_SIG && (-22..=22).contains(&exponent) {
-            let f = significand as f64;
-            let scaled = if exponent >= 0 {
-                f * POW10[exponent as usize]
-            } else {
-                f / POW10[(-exponent) as usize]
-            };
-            return Ok(if positive { scaled } else { -scaled });
+        if !overflowed {
+            if let Some(value) = clinger_exact_f64(significand, exponent, positive) {
+                return Ok(value);
+            }
         }
         self.parse_float_slow(start)
     }

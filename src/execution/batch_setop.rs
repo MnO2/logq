@@ -15,9 +15,9 @@ use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
 use crate::execution::sort_spill::{SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MAX_SPILL_RECURSION_DEPTH, MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter,
-    SpillSegment, choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, spill_io_error,
-    spill_output_batch_bytes, spill_row_threshold,
+    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment,
+    choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, repartition_paired_segments,
+    spill_io_error, spill_output_batch_bytes, spill_row_threshold,
 };
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -541,46 +541,44 @@ fn eval_spilled_setop_partition(
     if loaded.is_some() {
         return Ok(());
     }
-    if depth >= MAX_SPILL_RECURSION_DEPTH {
-        return Err(StreamError::MemoryBudgetExceeded);
-    }
-    let next_seed = seed + 1;
-    let (sub_parts, sub_flush) = choose_hash_partitions(tracker.limit());
-    let mut sub_r = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
-    let mut sub_l = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
-    {
-        let mut reader = SpillBlockReader::open(rseg);
-        while !reader.is_exhausted() {
-            let key = reader.bytes().map_err(spill_io_error)?;
-            let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
-            let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
-            let buf = sub_r.buf(q);
-            put_bytes(buf, &key);
-            buf.extend_from_slice(&count.to_le_bytes());
-            sub_r.maybe_flush(q)?;
-        }
-    }
-    {
-        let mut reader = SpillBlockReader::open(left_seg);
-        while !reader.is_exhausted() {
-            let (seq, left_sid, key, values) = decode_spilled_setop_left(&mut reader).map_err(spill_io_error)?;
-            let q = (partition_hash(&key, next_seed) as usize) % sub_parts;
-            let buf = sub_l.buf(q);
-            buf.extend_from_slice(&seq.to_le_bytes());
-            buf.extend_from_slice(&left_sid.to_le_bytes());
-            put_bytes(buf, &key);
-            put_len(buf, values.len());
-            for val in &values {
-                encode_value(val, buf);
+    let (sub_r_segs, sub_l_segs, next_seed, next_depth) = repartition_paired_segments(
+        Some(rseg),
+        left_seg,
+        seed,
+        depth,
+        tracker.limit(),
+        |reader, s, writer, key_tracker| {
+            while !reader.is_exhausted() {
+                let key = reader.bytes().map_err(spill_io_error)?;
+                let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?);
+                let q = key_tracker.route(&key, s);
+                let buf = writer.buf(q);
+                put_bytes(buf, &key);
+                buf.extend_from_slice(&count.to_le_bytes());
+                writer.maybe_flush(q)?;
             }
-            sub_l.maybe_flush(q)?;
-        }
-    }
-    let sub_r_segs = sub_r.finish()?;
-    let sub_l_segs = sub_l.finish()?;
+            Ok(())
+        },
+        |reader, s, writer, key_tracker| {
+            while !reader.is_exhausted() {
+                let (seq, left_sid, key, values) = decode_spilled_setop_left(reader).map_err(spill_io_error)?;
+                let q = key_tracker.hash_partition(&key, s);
+                let buf = writer.buf(q);
+                buf.extend_from_slice(&seq.to_le_bytes());
+                buf.extend_from_slice(&left_sid.to_le_bytes());
+                put_bytes(buf, &key);
+                put_len(buf, values.len());
+                for val in &values {
+                    encode_value(val, buf);
+                }
+                writer.maybe_flush(q)?;
+            }
+            Ok(())
+        },
+    )?;
     for (sr, sl) in sub_r_segs.into_iter().zip(sub_l_segs) {
         if let Some(sl) = sl {
-            eval_spilled_setop_partition(sr, sl, mode, next_seed, depth + 1, runs, tracker)?;
+            eval_spilled_setop_partition(sr, sl, mode, next_seed, next_depth, runs, tracker)?;
         }
     }
     Ok(())

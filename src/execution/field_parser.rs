@@ -183,11 +183,12 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
             // The row reader parses the raw token, so a quoted timestamp is bad, not
             // unquoted first.
             let mut data = Vec::with_capacity(len);
-            let null_bm = Bitmap::all_set(len);
+            let mut null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
             for row in 0..len {
                 if !selection.is_active(row, len) {
                     data.push(Value::Null);
+                    null_bm.unset(row);
                     continue;
                 }
                 if field_idx < fields[row].as_ref().len() {
@@ -201,10 +202,12 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                         None => {
                             first_bad_row.get_or_insert(row);
                             data.push(Value::Null);
+                            null_bm.unset(row);
                         }
                     }
                 } else {
                     data.push(Value::Null);
+                    null_bm.unset(row);
                 }
             }
             TypedColumn::Mixed {
@@ -215,31 +218,38 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
         }
         DataType::Host => {
             let mut data = Vec::with_capacity(len);
-            let null_bm = Bitmap::all_set(len);
+            let mut null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
             for row in 0..len {
                 if !selection.is_active(row, len) {
                     data.push(Value::Null);
+                    null_bm.unset(row);
                     continue;
                 }
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     match std::str::from_utf8(&lines[row].as_ref()[start..end]).ok() {
-                        Some("-") => data.push(Value::Null),
+                        Some("-") => {
+                            data.push(Value::Null);
+                            null_bm.unset(row);
+                        }
                         Some(s) => match crate::common::types::parse_host(s) {
                             Ok(host) => data.push(Value::Host(Box::new(host))),
                             Err(_) => {
                                 first_bad_row.get_or_insert(row);
                                 data.push(Value::Null);
+                                null_bm.unset(row);
                             }
                         },
                         None => {
                             first_bad_row.get_or_insert(row);
                             data.push(Value::Null);
+                            null_bm.unset(row);
                         }
                     }
                 } else {
                     data.push(Value::Null);
+                    null_bm.unset(row);
                 }
             }
             TypedColumn::Mixed {
@@ -252,11 +262,12 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
             // The row reader trims every leading and trailing quote
             // (`str::trim_matches`), not one symmetric pair.
             let mut data = Vec::with_capacity(len);
-            let null_bm = Bitmap::all_set(len);
+            let mut null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
             for row in 0..len {
                 if !selection.is_active(row, len) {
                     data.push(Value::Null);
+                    null_bm.unset(row);
                     continue;
                 }
                 if field_idx < fields[row].as_ref().len() {
@@ -270,10 +281,12 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                         None => {
                             first_bad_row.get_or_insert(row);
                             data.push(Value::Null);
+                            null_bm.unset(row);
                         }
                     }
                 } else {
                     data.push(Value::Null);
+                    null_bm.unset(row);
                 }
             }
             TypedColumn::Mixed {

@@ -133,13 +133,7 @@ impl serde::Serialize for JsonColumnValue<'_> {
 /// LinkedHashMap insertion moves an overwritten alias to the end. Keep only
 /// each name's last column, in last-occurrence order, once for the whole batch.
 pub(super) fn json_output_columns(batch: &execution::batch::ColumnBatch) -> Vec<usize> {
-    let mut seen = hashbrown::HashSet::with_capacity(batch.columns.len());
-    let mut columns: Vec<_> = (0..batch.columns.len())
-        .rev()
-        .filter(|&index| seen.insert(batch.names[index].as_str()))
-        .collect();
-    columns.reverse();
-    columns
+    crate::common::last_occurrence_indices(&batch.names[..batch.columns.len()], String::as_str)
 }
 
 pub(super) struct JsonBatchRecord<'a> {

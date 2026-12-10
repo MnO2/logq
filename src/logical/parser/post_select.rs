@@ -289,7 +289,7 @@ impl<'a> OrderByBinder<'a> {
     fn resolve_positional_term(&mut self, pos: i64) -> ParseResult<PathExpr> {
         if let Some(names) = self.positional_names {
             if pos < 1 || (pos as usize) > names.len() {
-                return Err(ParseError::InvalidArguments(format!(
+                return Err(ParseError::InvalidOrderBy(format!(
                     "ORDER BY position {pos} is out of range (1..={})",
                     names.len()
                 )));
@@ -299,12 +299,12 @@ impl<'a> OrderByBinder<'a> {
             )]));
         }
         let Some(columns) = self.output_columns.filter(|cols| !cols.is_empty()) else {
-            return Err(ParseError::InvalidArguments(
+            return Err(ParseError::InvalidOrderBy(
                 "ORDER BY position cannot be used with SELECT * or heterogeneous set operations".into(),
             ));
         };
         if pos < 1 || (pos as usize) > columns.len() {
-            return Err(ParseError::InvalidArguments(format!(
+            return Err(ParseError::InvalidOrderBy(format!(
                 "ORDER BY position {pos} is out of range (1..={})",
                 columns.len()
             )));
@@ -688,7 +688,7 @@ impl<'a> OrderByBinder<'a> {
         let sort_path = match expr {
             ast::Expression::Value(ast::Value::Integral(pos)) => self.resolve_positional_term(pos)?,
             ast::Expression::Value(ast::Value::Float(f)) => {
-                return Err(ParseError::InvalidArguments(format!(
+                return Err(ParseError::InvalidOrderBy(format!(
                     "ORDER BY position must be an integer, got {f}"
                 )));
             }

@@ -563,39 +563,44 @@ pub(super) fn parse_aggregate_ctx(
                             ordered_float::OrderedFloat(n as f64)
                         }
                         _ => {
-                            return Err(ParseError::InvalidArguments(format!(
-                                "{func_name} requires a constant percentile between 0 and 1"
-                            )));
+                            return Err(ParseError::InvalidPercentile {
+                                func: func_name.clone(),
+                                details: format!("{func_name} requires a constant percentile between 0 and 1"),
+                            });
                         }
                     };
                     if !percentile.is_finite() || !(0.0..=1.0).contains(&percentile.0) {
-                        return Err(ParseError::InvalidArguments(format!(
-                            "{func_name} requires a constant percentile between 0 and 1"
-                        )));
+                        return Err(ParseError::InvalidPercentile {
+                            func: func_name.clone(),
+                            details: format!("{func_name} requires a constant percentile between 0 and 1"),
+                        });
                     }
                     let ordering = parse_ordering(within_group_clause.ordering_term.ordering)?;
                     let ast::Expression::Column(column) = within_group_clause.ordering_term.expr.clone() else {
-                        return Err(ParseError::InvalidArguments(format!(
-                            "{func_name} WITHIN GROUP (ORDER BY ...) requires a column path"
-                        )));
+                        return Err(ParseError::InvalidPercentile {
+                            func: func_name.clone(),
+                            details: format!("{func_name} WITHIN GROUP (ORDER BY ...) requires a column path"),
+                        });
                     };
                     validate_input_column(ctx, &column)?;
                     match func_name.to_ascii_lowercase().as_str() {
                         "percentile_disc" => types::Aggregate::PercentileDisc(percentile, column, ordering),
                         "approx_percentile" => types::Aggregate::ApproxPercentile(percentile, column, ordering),
                         _ => {
-                            return Err(ParseError::InvalidArguments(format!(
-                                "{func_name} does not accept WITHIN GROUP"
-                            )));
+                            return Err(ParseError::InvalidPercentile {
+                                func: func_name.clone(),
+                                details: format!("{func_name} does not accept WITHIN GROUP"),
+                            });
                         }
                     }
                 } else {
                     if func_name.eq_ignore_ascii_case("percentile_disc")
                         || func_name.eq_ignore_ascii_case("approx_percentile")
                     {
-                        return Err(ParseError::InvalidArguments(format!(
-                            "{func_name} requires WITHIN GROUP (ORDER BY column ASC|DESC)"
-                        )));
+                        return Err(ParseError::InvalidPercentile {
+                            func: func_name.clone(),
+                            details: format!("{func_name} requires WITHIN GROUP (ORDER BY column ASC|DESC)"),
+                        });
                     }
                     from_str(func_name, named)?
                 };

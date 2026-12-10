@@ -21,7 +21,7 @@
 use crate::common::types::Value;
 use crate::execution::batch::{BatchStream, ColumnBatch, ColumnValueRef};
 use crate::execution::json_reader::RecordDecoder;
-use crate::execution::json_tokenizer::find_special;
+use crate::execution::json_tokenizer::{MAX_EXACT_F64_SIG, clinger_exact_f64, find_special};
 use crate::execution::stream::{Record, RecordStream};
 use crate::execution::types::{StreamError, StreamResult};
 use std::io;
@@ -30,13 +30,6 @@ use std::io;
 const MAX_CANONICAL_DEPTH: usize = 32;
 /// Maximum keys per object checked on the stack for duplicate-key detection.
 const MAX_CANONICAL_KEYS: usize = 64;
-
-/// Exact binary64 powers of ten (`1e0..=1e22`) for fast decimal parsing.
-const POW10: [f64; 23] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
-    1e21, 1e22,
-];
-const MAX_EXACT_F64_SIG: u64 = 1u64 << 53;
 
 /// Returns the raw line cell from the last column of a star batch.
 pub(crate) fn line_cell<'a>(batch: &'a ColumnBatch, row: usize) -> StreamResult<ColumnValueRef<'a>> {
@@ -408,14 +401,11 @@ impl<'a> CanonicalChecker<'a> {
         }
 
         let raw = &self.bytes[start..self.pos];
-        let value = if !overflowed_f64 && significand <= MAX_EXACT_F64_SIG && (-22..=22).contains(&exponent) {
-            let f = significand as f64;
-            let scaled = if exponent >= 0 {
-                f * POW10[exponent as usize]
-            } else {
-                f / POW10[(-exponent) as usize]
-            };
-            if positive { scaled } else { -scaled }
+        let value = if let Some(v) = (!overflowed_f64)
+            .then(|| clinger_exact_f64(significand, exponent, positive))
+            .flatten()
+        {
+            v
         } else {
             let Ok(text) = std::str::from_utf8(raw) else {
                 return false;

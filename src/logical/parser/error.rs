@@ -14,6 +14,22 @@ pub enum ParseError {
     GroupByFieldsMismatch,
     #[error("Invalid Arguments: {0}")]
     InvalidArguments(String),
+    #[error("Invalid Arguments: {0}")]
+    InvalidHaving(String),
+    #[error("Invalid Arguments: {details}")]
+    InvalidPercentile { func: String, details: String },
+    #[error("Invalid Arguments: duplicate CTE name '{0}'")]
+    DuplicateCte(String),
+    #[error("Invalid Arguments: query plan size limit exceeded (possible exponential CTE expansion)")]
+    PlanSizeLimitExceeded,
+    #[error("Invalid Arguments: {0}")]
+    InvalidSelectValue(String),
+    #[error("Invalid Arguments: {0}")]
+    InvalidOrderBy(String),
+    #[error("Invalid Arguments: {0}")]
+    InvalidGroupBy(String),
+    #[error("Invalid Arguments: {0}")]
+    InvalidSetOperation(String),
     #[error("Unknown function '{0}'")]
     UnknownFunction(String),
     #[error("Having clause but no Group By clause provided")]

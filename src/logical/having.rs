@@ -345,10 +345,10 @@ impl CompoundBinder<'_> {
         }
     }
 
-    fn rewrite_expr(&mut self, expr: &Expression, top_alias: Option<&str>) -> ParseResult<Expression> {
-        if aggregate_call_parts(expr).is_some() {
-            check_no_nested_aggregates(expr)?;
-            let canonical = canonical_aggregate(expr);
+    fn rewrite_expr(&mut self, expr: Expression, top_alias: Option<&str>) -> ParseResult<Expression> {
+        if aggregate_call_parts(&expr).is_some() {
+            check_no_nested_aggregates(&expr)?;
+            let canonical = canonical_aggregate(&expr);
             let name = if let Some((_, existing)) = self.agg_bindings.iter().find(|(c, _)| c == &canonical) {
                 existing.clone()
             } else {
@@ -356,18 +356,18 @@ impl CompoundBinder<'_> {
                 let name = self.alloc_agg_name(preferred.as_deref());
                 self.agg_bindings.push((canonical, name.clone()));
                 self.inner_select
-                    .push(SelectExpression::Expression(Box::new(expr.clone()), Some(name.clone())));
+                    .push(SelectExpression::Expression(Box::new(expr), Some(name.clone())));
                 name
             };
             return Ok(Expression::Column(PathExpr::new(vec![PathSegment::AttrName(name)])));
         }
 
-        if let Some(key_name) = match_group_key_exact(expr, self.keys, self.local_aliases) {
+        if let Some(key_name) = match_group_key_exact(&expr, self.keys, self.local_aliases) {
             return Ok(Expression::Column(PathExpr::new(vec![PathSegment::AttrName(key_name)])));
         }
 
         if let Some(ga) = self.group_as {
-            if let Expression::Column(path) = expr {
+            if let Expression::Column(ref path) = expr {
                 let matches_ga = matches!(
                     path.path_segments.first(),
                     Some(PathSegment::AttrName(v) | PathSegment::ArrayIndex(v, _)) if v == ga
@@ -382,20 +382,20 @@ impl CompoundBinder<'_> {
                             Some(ga.to_string()),
                         ));
                     }
-                    return Ok(expr.clone());
+                    return Ok(expr);
                 }
             }
         }
 
         match expr {
             Expression::Column(path) => {
-                if let Some(rebuilt) = match_group_key_prefix(path, self.keys, self.local_aliases) {
+                if let Some(rebuilt) = match_group_key_prefix(&path, self.keys, self.local_aliases) {
                     Ok(Expression::Column(rebuilt))
                 } else {
                     Err(ParseError::GroupByFieldsMismatch)
                 }
             }
-            other => other.clone().try_map_children(|child| self.rewrite_expr(&child, None)),
+            other => other.try_map_children(|child| self.rewrite_expr(child, None)),
         }
     }
 }
@@ -757,11 +757,11 @@ pub(super) fn rewrite_compound_select(
     };
 
     let mut items = Vec::with_capacity(orig_select.len());
-    for (pos, se) in orig_select.iter().enumerate() {
+    for (pos, se) in orig_select.into_iter().enumerate() {
         let SelectExpression::Expression(expr, alias_opt) = se else {
             unreachable!("checked no Star above");
         };
-        let passthrough_key = match_group_key_exact(expr, &group_keys, &local_aliases);
+        let passthrough_key = match_group_key_exact(&expr, &group_keys, &local_aliases);
         let final_name = alias_opt
             .clone()
             .or_else(|| passthrough_key.clone())
@@ -772,7 +772,7 @@ pub(super) fn rewrite_compound_select(
                 _ => None,
             })
             .unwrap_or_else(|| format!("_{}", pos + 1));
-        let post_expr = binder.rewrite_expr(expr, alias_opt.as_deref())?;
+        let post_expr = binder.rewrite_expr(*expr, alias_opt.as_deref())?;
         items.push(PostSelectItem {
             expr: post_expr,
             name: final_name,
@@ -844,12 +844,12 @@ pub(super) fn rewrite(
     }
     if !matches!(query.select_clause, ast::SelectClause::SelectExpressions(_)) {
         if order_has_agg {
-            return Err(ParseError::InvalidArguments(
+            return Err(ParseError::InvalidOrderBy(
                 "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
             ));
         }
         if query.having_expr_opt.as_ref().is_some_and(|h| has_aggregate(&h.expr)) {
-            return Err(ParseError::InvalidArguments(
+            return Err(ParseError::InvalidHaving(
                 "HAVING aggregates are not supported with SELECT VALUE".into(),
             ));
         }
@@ -914,7 +914,7 @@ pub(super) fn rewrite(
     if let Some(having) = query.having_expr_opt.as_mut() {
         binder.bind(&mut having.expr, None)?;
         if !binder.hidden.is_empty() && query.group_by_exprs_opt.is_none() && !has_selected_aggregate {
-            return Err(ParseError::InvalidArguments(
+            return Err(ParseError::InvalidHaving(
                 "HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
             ));
         }
@@ -938,7 +938,7 @@ pub(super) fn rewrite(
             }
         }
         if binder.hidden.len() > hidden_before && query.group_by_exprs_opt.is_none() && !has_selected_aggregate {
-            return Err(ParseError::InvalidArguments(
+            return Err(ParseError::InvalidOrderBy(
                 "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
             ));
         }

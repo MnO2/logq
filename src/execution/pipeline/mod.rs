@@ -4,6 +4,7 @@
 //! streaming, worker-local aggregation/distinct, and worker-local bounded top-N pipelines.
 
 pub(crate) mod aggregate_sink;
+mod cardinality_tail;
 pub(crate) mod chunked;
 pub(crate) mod operators;
 pub(crate) mod planner;
