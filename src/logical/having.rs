@@ -428,21 +428,12 @@ fn expr_references_bare_outside_agg(expr: &Expression, target: &str) -> bool {
 /// Returns `Ok(None)` when the `SELECT` list already matches the natural `GroupBy` output
 /// (`group_keys[0..K]` in order with matching names, followed only by bare aggregates / `GROUP AS`),
 /// leaving zero-overhead plans unchanged.
-pub(super) fn rewrite_compound_select(
-    query: &mut ast::SelectStatement,
+/// Resolve `GROUP BY` expressions, canonical output key names, and local `FROM` aliases once,
+/// shared by `rewrite_compound_select` and `having::rewrite`.
+fn resolve_ast_group_keys(
+    query: &ast::SelectStatement,
     fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
-) -> ParseResult<Option<CompoundSelectRewrite>> {
-    let ast::SelectClause::SelectExpressions(ref select_exprs) = query.select_clause else {
-        return Ok(None);
-    };
-    let has_group_by = query.group_by_exprs_opt.is_some();
-    let any_agg = select_exprs
-        .iter()
-        .any(|se| matches!(se, SelectExpression::Expression(e, _) if has_aggregate(e)));
-    if !has_group_by && !any_agg {
-        return Ok(None);
-    }
-
+) -> (Vec<GroupKeyInfo>, HashSet<String>) {
     let local_aliases: HashSet<String> = query
         .from_clause
         .collect_table_references()
@@ -455,20 +446,18 @@ pub(super) fn rewrite_compound_select(
         })
         .collect();
     let referenced_input_columns = super::parser::binder::collect_referenced_input_columns(query, &local_aliases);
-    let group_as = query
-        .group_by_exprs_opt
-        .as_ref()
-        .and_then(|gb| gb.group_as_clause.as_deref());
 
     let mut select_alias_to_expr: HashMap<String, Expression> = HashMap::new();
     let mut select_expr_to_alias: Vec<(&Expression, &str)> = Vec::new();
-    for item in select_exprs {
-        if let SelectExpression::Expression(expr, Some(alias)) = item {
-            if !has_aggregate(expr) {
-                select_alias_to_expr
-                    .entry(alias.clone())
-                    .or_insert_with(|| (**expr).clone());
-                select_expr_to_alias.push((expr.as_ref(), alias.as_str()));
+    if let ast::SelectClause::SelectExpressions(ref select_exprs) = query.select_clause {
+        for item in select_exprs {
+            if let SelectExpression::Expression(expr, Some(alias)) = item {
+                if !has_aggregate(expr) {
+                    select_alias_to_expr
+                        .entry(alias.clone())
+                        .or_insert_with(|| (**expr).clone());
+                    select_expr_to_alias.push((expr.as_ref(), alias.as_str()));
+                }
             }
         }
     }
@@ -521,6 +510,105 @@ pub(super) fn rewrite_compound_select(
             });
         }
     }
+    (group_keys, local_aliases)
+}
+
+/// Rewrite post-`GroupBy` `HAVING` references to table-qualified (`t.k`), nested (`n.x`),
+/// expression (`k + 1`), or renamed `GROUP AS` keys into the output column names emitted by
+/// `GroupBy`, without descending into nested subqueries or aggregate call arguments.
+fn rewrite_having_group_keys(
+    expr: &mut Expression,
+    keys: &[GroupKeyInfo],
+    local_aliases: &HashSet<String>,
+    group_as_var: Option<&str>,
+    group_as_output: Option<&str>,
+    referenced: &mut HashSet<String>,
+) {
+    if aggregate_call_parts(expr).is_some() {
+        return;
+    }
+    if let Some(key_name) = match_group_key_exact(expr, keys, local_aliases) {
+        referenced.insert(key_name.clone());
+        *expr = Expression::Column(PathExpr::new(vec![PathSegment::AttrName(key_name)]));
+        return;
+    }
+    if let Expression::Column(path) = expr {
+        if let (Some(ga), Some(out)) = (group_as_var, group_as_output) {
+            if let Some(first) = path.path_segments.first_mut() {
+                match first {
+                    PathSegment::AttrName(v) if v == ga => {
+                        if out != ga {
+                            *v = out.to_string();
+                        }
+                        referenced.insert(out.to_string());
+                        return;
+                    }
+                    PathSegment::ArrayIndex(v, _) if v == ga => {
+                        if out != ga {
+                            *v = out.to_string();
+                        }
+                        referenced.insert(out.to_string());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(rebuilt) = match_group_key_prefix(path, keys, local_aliases) {
+            if let Some(PathSegment::AttrName(root) | PathSegment::ArrayIndex(root, _)) = rebuilt.path_segments.first()
+            {
+                referenced.insert(root.clone());
+            }
+            *expr = Expression::Column(rebuilt);
+            return;
+        }
+        return;
+    }
+    match expr {
+        Expression::Subquery(_) | Expression::Exists(_) => {}
+        Expression::InSubquery(lhs, _) | Expression::NotInSubquery(lhs, _) => {
+            rewrite_having_group_keys(lhs, keys, local_aliases, group_as_var, group_as_output, referenced);
+        }
+        other => {
+            let taken = std::mem::replace(other, Expression::Value(ast::Value::Null));
+            *other = taken.map_children(|mut child| {
+                rewrite_having_group_keys(
+                    &mut child,
+                    keys,
+                    local_aliases,
+                    group_as_var,
+                    group_as_output,
+                    referenced,
+                );
+                child
+            });
+        }
+    }
+}
+
+pub(super) fn rewrite_compound_select(
+    query: &mut ast::SelectStatement,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+) -> ParseResult<Option<CompoundSelectRewrite>> {
+    let ast::SelectClause::SelectExpressions(ref select_exprs) = query.select_clause else {
+        return Ok(None);
+    };
+    let has_group_by = query.group_by_exprs_opt.is_some();
+    let any_agg = select_exprs
+        .iter()
+        .any(|se| matches!(se, SelectExpression::Expression(e, _) if has_aggregate(e)));
+    if !has_group_by && !any_agg {
+        return Ok(None);
+    }
+
+    let (mut group_keys, local_aliases) = resolve_ast_group_keys(query, fixed_schema);
+    let group_as = query
+        .group_by_exprs_opt
+        .as_ref()
+        .and_then(|gb| gb.group_as_clause.as_deref());
+    let ast::SelectClause::SelectExpressions(ref select_exprs) = query.select_clause else {
+        unreachable!()
+    };
 
     let has_star = select_exprs.iter().any(|se| matches!(se, SelectExpression::Star));
     if has_star {
@@ -743,7 +831,10 @@ fn substitute_having_post_aliases(expr: &Expression, aliases: &HashMap<String, E
     }
 }
 
-pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRewrite> {
+pub(super) fn rewrite(
+    query: &mut ast::SelectStatement,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+) -> ParseResult<HavingRewrite> {
     let order_has_agg = query
         .order_by_expr_opt
         .as_ref()
@@ -751,7 +842,7 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
     if query.having_expr_opt.is_none() && !order_has_agg {
         return Ok(HavingRewrite::default());
     }
-    let ast::SelectClause::SelectExpressions(selected) = &query.select_clause else {
+    if !matches!(query.select_clause, ast::SelectClause::SelectExpressions(_)) {
         if order_has_agg {
             return Err(ParseError::InvalidArguments(
                 "ORDER BY aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
@@ -763,57 +854,30 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
             ));
         }
         return Ok(HavingRewrite::default());
-    };
+    }
+    let (group_keys, local_aliases) = resolve_ast_group_keys(query, fixed_schema);
     let mut reserved = reserved_names(query);
     let mut output_counts: HashMap<String, usize> = HashMap::new();
     let mut bindings = Vec::new();
-    let group_count = query.group_by_exprs_opt.as_ref().map_or(0, |group| group.exprs.len());
+    let group_count = group_keys.len();
     let group_as_var = query
         .group_by_exprs_opt
         .as_ref()
-        .and_then(|group| group.group_as_clause.as_deref());
-    // Mirror `resolve_group_by_keys`: a non-aggregate aliased SELECT expression supplies the
-    // output name for a matching unaliased GROUP BY expression.
-    let mut select_expr_to_alias: Vec<(&Expression, &str)> = Vec::new();
-    for item in selected {
-        if let SelectExpression::Expression(expr, Some(alias)) = item {
-            if aggregate_call_parts(expr).is_none() {
-                select_expr_to_alias.push((expr.as_ref(), alias.as_str()));
-            }
-        }
+        .and_then(|group| group.group_as_clause.clone());
+    for key in &group_keys {
+        reserved.insert(key.key_name.clone());
+        *output_counts.entry(key.key_name.clone()).or_default() += 1;
     }
-    if let Some(group) = &query.group_by_exprs_opt {
-        for (position, reference) in group.exprs.iter().enumerate() {
-            reserve_expression(&reference.column_expr, &mut reserved);
-            let name = reference
-                .as_clause
-                .clone()
-                .or_else(|| {
-                    select_expr_to_alias
-                        .iter()
-                        .find(|(se, _)| *se == &reference.column_expr)
-                        .map(|(_, alias)| (*alias).to_string())
-                })
-                .unwrap_or_else(|| match &reference.column_expr {
-                    Expression::Column(path) if matches!(path.path_segments.last(), Some(PathSegment::AttrName(_))) => {
-                        path.unwrap_last()
-                    }
-                    _ => format!("_{}", position + 1),
-                });
-            reserved.insert(name.clone());
-            *output_counts.entry(name).or_default() += 1;
-        }
-        if let Some(name) = &group.group_as_clause {
-            reserved.insert(name.clone());
-        }
+    if let Some(ref name) = group_as_var {
+        reserved.insert(name.clone());
     }
+    let ast::SelectClause::SelectExpressions(selected) = &query.select_clause else {
+        unreachable!()
+    };
+    let mut group_as_output: Option<String> = None;
     let mut agg_slot_count = 0usize;
     for selected in selected {
         if let SelectExpression::Expression(expression, alias) = selected {
-            reserve_expression(expression, &mut reserved);
-            if let Some(alias) = alias {
-                reserved.insert(alias.clone());
-            }
             if aggregate_call_parts(expression).is_some() {
                 let name = alias
                     .clone()
@@ -821,36 +885,18 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
                 agg_slot_count += 1;
                 *output_counts.entry(name.clone()).or_default() += 1;
                 bindings.push((canonical_aggregate(expression), name));
-            } else if let Some(group_as) = group_as_var {
+            } else if let Some(ref group_as) = group_as_var {
                 if matches!(
                     expression.as_ref(),
                     Expression::Column(path)
                         if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(v)] if v == group_as)
                 ) {
-                    let name = alias.clone().unwrap_or_else(|| group_as.to_string());
+                    let name = alias.clone().unwrap_or_else(|| group_as.clone());
+                    group_as_output.get_or_insert_with(|| name.clone());
                     agg_slot_count += 1;
                     *output_counts.entry(name).or_default() += 1;
                 }
             }
-        }
-    }
-    if let Some(having) = &query.having_expr_opt {
-        reserve_expression(&having.expr, &mut reserved);
-    }
-    if let Some(filter) = &query.where_expr_opt {
-        reserve_expression(&filter.expr, &mut reserved);
-    }
-    if let Some(order) = &query.order_by_expr_opt {
-        for term in &order.ordering_terms {
-            reserve_expression(&term.expr, &mut reserved);
-        }
-    }
-    for reference in query.from_clause.collect_table_references() {
-        if let ast::TableSource::Path(ref path_expr) = reference.source {
-            reserve_path(path_expr, &mut reserved);
-        }
-        for alias in [&reference.as_clause, &reference.at_clause].into_iter().flatten() {
-            reserved.insert(alias.clone());
         }
     }
     // A duplicate output alias may hold a different aggregate or a group key.
@@ -871,6 +917,16 @@ pub(super) fn rewrite(query: &mut ast::SelectStatement) -> ParseResult<HavingRew
             return Err(ParseError::InvalidArguments(
                 "HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".into(),
             ));
+        }
+        if query.group_by_exprs_opt.is_some() {
+            rewrite_having_group_keys(
+                &mut having.expr,
+                &group_keys,
+                &local_aliases,
+                group_as_var.as_deref(),
+                group_as_output.as_deref(),
+                &mut binder.referenced,
+            );
         }
     }
     let mut order_bound = HashSet::new();
@@ -942,7 +998,7 @@ mod tests {
     fn repeated_and_selected_having_aggregates_share_one_state() {
         let mut query =
             select("select k, sum(x) as total from it group by k having SUM(x) > 0 and count(*) > 1 and count(*) < 4");
-        let rewritten = rewrite(&mut query).unwrap();
+        let rewritten = rewrite(&mut query, None).unwrap();
         assert_eq!(rewritten.hidden, ["__logq_having_1"]);
         assert!(rewritten.referenced.contains("total"));
         let ast::SelectClause::SelectExpressions(selected) = query.select_clause else {
@@ -959,7 +1015,7 @@ mod tests {
     fn inner_subquery_aggregates_remain_in_their_own_scope() {
         let mut query = select("select count(*) as n from it having count(*) > (select count(*) from it)");
         let original = query.having_expr_opt.as_ref().unwrap().expr.clone();
-        let rewritten = rewrite(&mut query).unwrap();
+        let rewritten = rewrite(&mut query, None).unwrap();
         assert!(rewritten.hidden.is_empty());
         let Expression::BinaryOperator(_, _, original_right) = original else {
             unreachable!()

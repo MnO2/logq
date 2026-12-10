@@ -188,6 +188,78 @@ pub(super) fn build_output_columns(
     })
 }
 
+/// Classification of dynamic (`output_columns.is_none()`) `SELECT` `Map` shapes for `ORDER BY`
+/// scoping, replacing multiple interacting booleans.
+enum DynamicStarScope {
+    /// Static `output_columns` or non-`Map` input (e.g. heterogeneous set operation).
+    None,
+    /// Single `SELECT *` with no extra projections.
+    PureStar,
+    /// `SELECT *, <extra>` (contains `*` plus additional expressions or `QualifiedStar`).
+    StarWithExtras,
+    /// `SELECT x.* [, <extra>]` without bare `*`: tracks which table aliases were expanded
+    /// plus any explicit `SELECT` expressions so unexpanded table aliases are rejected under
+    /// `DISTINCT` and projected from input before `Map` strips table scopes.
+    QualifiedStarOnly {
+        expanded_aliases: HashSet<String>,
+        explicit_outputs: Vec<order_by::OutputColumn>,
+    },
+}
+
+impl DynamicStarScope {
+    fn from_root(root: &types::Node, table_aliases: &HashSet<String>) -> Self {
+        let map_node = match root {
+            types::Node::Distinct(inner) => inner.as_ref(),
+            other => other,
+        };
+        let types::Node::Map(items, _) = map_node else {
+            return Self::None;
+        };
+        let has_star = items.iter().any(|n| matches!(n, types::Named::Star));
+        let has_qstar = items.iter().any(|n| matches!(n, types::Named::QualifiedStar(_)));
+        if has_star {
+            if items.len() == 1 {
+                Self::PureStar
+            } else {
+                Self::StarWithExtras
+            }
+        } else if has_qstar {
+            let mut expanded_aliases = HashSet::new();
+            let mut explicit_outputs = Vec::new();
+            for (pos, item) in items.iter().enumerate() {
+                match item {
+                    types::Named::QualifiedStar(prefix) => {
+                        if let [PathSegment::AttrName(alias)] = prefix.path_segments.as_slice() {
+                            if table_aliases.contains(alias) {
+                                expanded_aliases.insert(alias.clone());
+                            }
+                        }
+                    }
+                    types::Named::Expression(expr, name_opt) => {
+                        let name = name_opt.clone().unwrap_or_else(|| format!("_{pos}"));
+                        explicit_outputs.push(order_by::OutputColumn::new(name, expr));
+                    }
+                    types::Named::Star | types::Named::StarExcept(_) => {}
+                }
+            }
+            Self::QualifiedStarOnly {
+                expanded_aliases,
+                explicit_outputs,
+            }
+        } else {
+            Self::None
+        }
+    }
+
+    fn is_pure_star(&self) -> bool {
+        matches!(self, Self::PureStar)
+    }
+
+    fn is_qualified_star_only(&self) -> bool {
+        matches!(self, Self::QualifiedStarOnly { .. })
+    }
+}
+
 /// Mutable state used while binding `ORDER BY` terms and injecting hidden sort columns.
 struct OrderByBinder<'a> {
     plan_ctx: &'a PlanCtx<'a>,
@@ -202,10 +274,7 @@ struct OrderByBinder<'a> {
     aggregate: bool,
     post_only_scope: bool,
     post_scope_only: bool,
-    is_pure_star: bool,
-    /// True when the top `Map` expands `x.*` without `*`, so unexpanded input columns are
-    /// dropped by `Map` and must be carried into `select_hidden` for `ORDER BY`.
-    has_qualified_star_only: bool,
+    star_scope: DynamicStarScope,
     /// Input expressions projected as hidden columns inside the SELECT `Map`.
     select_hidden: Vec<(types::Expression, String)>,
     /// Post-output expressions projected as hidden columns in a `Map` above `GroupBy`/`Distinct`/`Map`.
@@ -336,6 +405,38 @@ impl<'a> OrderByBinder<'a> {
         Ok(path)
     }
 
+    fn resolve_distinct_star_path(&self, path: &PathExpr) -> ParseResult<PathExpr> {
+        check_not_correlated(self.plan_ctx, path)?;
+        if path.path_segments.len() >= 2 {
+            if let Some(PathSegment::AttrName(alias)) = path.path_segments.first() {
+                if self.table_aliases.contains(alias) {
+                    return match &self.star_scope {
+                        DynamicStarScope::PureStar | DynamicStarScope::StarWithExtras => {
+                            Ok(PathExpr::new(path.path_segments[1..].to_vec()))
+                        }
+                        DynamicStarScope::QualifiedStarOnly {
+                            expanded_aliases,
+                            explicit_outputs,
+                        } => {
+                            if expanded_aliases.contains(alias) {
+                                Ok(PathExpr::new(path.path_segments[1..].to_vec()))
+                            } else if let order_by::OrderKey::Output(resolved) =
+                                order_by::resolve_with_aliases(explicit_outputs, path, self.table_aliases)
+                            {
+                                Ok(resolved)
+                            } else {
+                                Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
+                            }
+                        }
+                        DynamicStarScope::None => Err(ParseError::OrderByNotInDistinct(order_by::display(path))),
+                    };
+                }
+            }
+        }
+        validate_input_column(self.plan_ctx, path)?;
+        Ok(path.clone())
+    }
+
     fn resolve_column_term(&mut self, key: PathExpr) -> ParseResult<PathExpr> {
         let is_hidden_agg = matches!(
             key.path_segments.as_slice(),
@@ -345,7 +446,10 @@ impl<'a> OrderByBinder<'a> {
             return Ok(key);
         }
         let Some(columns) = self.output_columns else {
-            if self.has_qualified_star_only {
+            if self.distinct {
+                return self.resolve_distinct_star_path(&key);
+            }
+            if self.star_scope.is_qualified_star_only() {
                 check_not_correlated(self.plan_ctx, &key)?;
                 let is_table_qualified = key.path_segments.len() >= 2
                     && matches!(
@@ -431,8 +535,12 @@ impl<'a> OrderByBinder<'a> {
                     }
                 },
                 None => {
-                    check_not_correlated(self.plan_ctx, path)?;
-                    Ok(path.clone())
+                    if self.distinct {
+                        self.resolve_distinct_star_path(path)
+                    } else {
+                        check_not_correlated(self.plan_ctx, path)?;
+                        Ok(path.clone())
+                    }
                 }
             }
         })?;
@@ -457,7 +565,10 @@ impl<'a> OrderByBinder<'a> {
         // resolve identifiers against FROM input columns first, then fall back to
         // SELECT aliases, rejecting unknown bare columns on fixed schemas.
         let Some(columns) = self.output_columns else {
-            if self.has_qualified_star_only {
+            if matches!(
+                self.star_scope,
+                DynamicStarScope::StarWithExtras | DynamicStarScope::QualifiedStarOnly { .. }
+            ) {
                 let rewritten = self.rewrite_qualified_star_order_expr(&expr, false)?;
                 return self.push_star_post_expr(&rewritten);
             }
@@ -466,7 +577,7 @@ impl<'a> OrderByBinder<'a> {
             let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
             // `SELECT * ... ORDER BY <expr>`: NUL-prefixed hidden column name cannot collide
             // with any user JSON field (e.g. `__order_post_0`).
-            let target = if self.is_pure_star {
+            let target = if self.star_scope.is_pure_star() {
                 &mut self.select_hidden
             } else {
                 &mut self.post_hidden
@@ -551,12 +662,13 @@ impl<'a> OrderByBinder<'a> {
             sort_path.path_segments.first(),
             Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
         );
-        let target =
-            if self.is_pure_star || (!self.post_scope_only && self.output_columns.is_none() && is_table_qualified) {
-                &mut self.select_hidden
-            } else {
-                &mut self.post_hidden
-            };
+        let target = if (!self.post_scope_only && self.star_scope.is_pure_star())
+            || (!self.post_scope_only && self.output_columns.is_none() && is_table_qualified)
+        {
+            &mut self.select_hidden
+        } else {
+            &mut self.post_hidden
+        };
         let path = push_hidden_expr(
             target,
             types::Expression::Variable(sort_path),
@@ -654,15 +766,11 @@ pub(super) fn apply_order_offset_limit(
             post_aliases.insert(name.clone());
         }
         let post_scope_only = clauses.aggregate || clauses.distinct || clauses.post_only_scope;
-        let is_pure_star = !post_scope_only
-            && matches!(&root, types::Node::Map(items, _) if items.len() == 1 && matches!(items[0], types::Named::Star));
-        let has_qualified_star_only = !post_scope_only
-            && matches!(
-                &root,
-                types::Node::Map(items, _)
-                    if items.iter().any(|n| matches!(n, types::Named::QualifiedStar(_)))
-                        && !items.iter().any(|n| matches!(n, types::Named::Star))
-            );
+        let star_scope = if output_columns.is_none() && !clauses.aggregate && !clauses.post_only_scope {
+            DynamicStarScope::from_root(&root, clauses.table_aliases)
+        } else {
+            DynamicStarScope::None
+        };
 
         let mut binder = OrderByBinder {
             plan_ctx,
@@ -677,8 +785,7 @@ pub(super) fn apply_order_offset_limit(
             aggregate: clauses.aggregate,
             post_only_scope: clauses.post_only_scope,
             post_scope_only,
-            is_pure_star,
-            has_qualified_star_only,
+            star_scope,
             select_hidden: Vec::new(),
             post_hidden: Vec::new(),
             post_aliases,

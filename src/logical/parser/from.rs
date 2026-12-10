@@ -147,22 +147,61 @@ pub(super) fn get_alias_for_ref(table_ref: &ast::TableReference) -> Option<Strin
 ///
 /// When aliases are absent (bare field names), returns empty equi_keys
 /// and the original expression as residual (falls back to nested-loop).
+/// Whether an AST predicate is statically guaranteed never to raise a runtime evaluation error
+/// (mirroring `optimizer::is_error_free_formula`), so equi-predicates after it can safely be
+/// extracted into `HashJoin.equi_keys` without reordering past a failing left operand.
+fn is_ast_error_free_operand(expr: &ast::Expression) -> bool {
+    matches!(expr, ast::Expression::Value(_) | ast::Expression::Column(_))
+}
+
+fn is_ast_error_free_conjunct(expr: &ast::Expression) -> bool {
+    match expr {
+        ast::Expression::Value(ast::Value::Boolean(_)) => true,
+        ast::Expression::IsNull(e)
+        | ast::Expression::IsNotNull(e)
+        | ast::Expression::IsMissing(e)
+        | ast::Expression::IsNotMissing(e) => is_ast_error_free_operand(e),
+        ast::Expression::BinaryOperator(ast::BinaryOperator::Equal | ast::BinaryOperator::NotEqual, l, r) => {
+            is_ast_error_free_operand(l) && is_ast_error_free_operand(r)
+        }
+        ast::Expression::In(e, list) | ast::Expression::NotIn(e, list) => {
+            is_ast_error_free_operand(e) && list.iter().all(is_ast_error_free_operand)
+        }
+        ast::Expression::UnaryOperator(ast::UnaryOperator::Not, inner) => is_ast_error_free_conjunct(inner),
+        ast::Expression::BinaryOperator(ast::BinaryOperator::And | ast::BinaryOperator::Or, l, r) => {
+            is_ast_error_free_conjunct(l) && is_ast_error_free_conjunct(r)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn extract_equi_predicates_from_ast(
     expr: &ast::Expression,
     left_aliases: &HashSet<String>,
     right_alias: &str,
 ) -> (Vec<(ast::PathExpr, ast::PathExpr)>, Option<ast::Expression>) {
+    // Duplicate alias on both sides (`FROM t AS a JOIN u AS a ON a.id = a.id`) overwrites
+    // scope `a` with the right side under nested-loop evaluation; do not rewrite to HashJoin.
+    if left_aliases.contains(right_alias) {
+        return (Vec::new(), Some(expr.clone()));
+    }
     let conjuncts = flatten_and_conjuncts(expr);
 
     let mut equi_keys = Vec::new();
     let mut residual_conjuncts = Vec::new();
+    let mut seen_fallible = false;
 
     for conjunct in conjuncts {
-        if let Some((left_path, right_path)) = try_extract_equi_pair(conjunct, left_aliases, right_alias) {
-            equi_keys.push((left_path, right_path));
-        } else {
-            residual_conjuncts.push(conjunct.clone());
+        if !seen_fallible {
+            if let Some((left_path, right_path)) = try_extract_equi_pair(conjunct, left_aliases, right_alias) {
+                equi_keys.push((left_path, right_path));
+                continue;
+            }
+            if !is_ast_error_free_conjunct(conjunct) {
+                seen_fallible = true;
+            }
         }
+        residual_conjuncts.push(conjunct.clone());
     }
 
     let residual = rebuild_and_tree(residual_conjuncts);
@@ -211,15 +250,23 @@ fn try_extract_equi_pair(
     None
 }
 
+fn fold_balanced_and(mut conjuncts: Vec<ast::Expression>) -> ast::Expression {
+    let len = conjuncts.len();
+    debug_assert!(len >= 1);
+    if len == 1 {
+        return conjuncts.pop().unwrap();
+    }
+    let right_vec = conjuncts.split_off(len / 2);
+    let left = fold_balanced_and(conjuncts);
+    let right = fold_balanced_and(right_vec);
+    ast::Expression::BinaryOperator(ast::BinaryOperator::And, Box::new(left), Box::new(right))
+}
+
 fn rebuild_and_tree(conjuncts: Vec<ast::Expression>) -> Option<ast::Expression> {
     if conjuncts.is_empty() {
         None
     } else {
-        let mut iter = conjuncts.into_iter();
-        let first = iter.next().unwrap();
-        Some(iter.fold(first, |acc, next| {
-            ast::Expression::BinaryOperator(ast::BinaryOperator::And, Box::new(acc), Box::new(next))
-        }))
+        Some(fold_balanced_and(conjuncts))
     }
 }
 

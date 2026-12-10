@@ -216,6 +216,14 @@ pub(super) fn collect_query_aliases(
             query_aliases.insert(alias.clone());
         }
     }
+    for reference in query.from_clause.collect_table_references() {
+        if let Some(alias) = &reference.as_clause {
+            query_aliases.insert(alias.clone());
+        }
+        if let Some(at_alias) = &reference.at_clause {
+            query_aliases.insert(at_alias.clone());
+        }
+    }
     query_aliases
 }
 

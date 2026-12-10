@@ -632,3 +632,47 @@ fn right_join_bare_column_precedence_and_star_order() {
     let cross_json: serde_json::Value = serde_json::from_slice(&cross_out.stdout).unwrap();
     assert_eq!(cross_json, serde_json::json!([{"id": 1, "y": "one", "tag": "c1"}]));
 }
+
+#[test]
+fn equi_join_extraction_preserves_preceding_fallible_errors_and_fixed_format_aliases() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let elb = dir.path().join("logs.elb");
+    fs::write(&a, "{\"id\":1,\"x\":\"bad\"}\n").unwrap();
+    fs::write(&b, "{\"id\":2,\"y\":10}\n").unwrap();
+    fs::write(
+        &elb,
+        "2015-05-13T23:39:43.945958Z app1 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 200 200 0 29 \"GET http://www.example.com:80/ HTTP/1.1\" \"curl/7.38.0\" - -\n",
+    )
+    .unwrap();
+    let a_arg = format!("a:jsonl={}", a.display());
+    let b_arg = format!("b:jsonl={}", b.display());
+    let elb_arg = format!("logs:elb={}", elb.display());
+
+    // Preceding fallible conjuncts before equi-predicate must not be skipped by HashJoin extraction.
+    for sql in [
+        "select a.id from a, b where cast(a.x as int) = 1 and a.id = b.id",
+        "select a.id from a inner join b on cast(a.x as int) = 1 and a.id = b.id",
+    ] {
+        let out = run_cli(
+            &["query", "--output", "json", "--table", &a_arg, "--table", &b_arg, sql],
+            None,
+        );
+        assert!(
+            !out.status.success(),
+            "`{sql}` should fail with TypeMismatch, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Fixed-format tables allow FROM table aliases and AT index bindings.
+    for sql in ["select e from logs as e", "select timestamp, idx from logs as e at idx"] {
+        let out = run_cli(&["query", "--output", "json", "--table", &elb_arg, sql], None);
+        assert!(
+            out.status.success(),
+            "`{sql}` failed on fixed-format table: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

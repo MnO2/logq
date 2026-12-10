@@ -586,3 +586,105 @@ fn row_sort_over_parallel_child_is_monotonic_across_memory_budgets() {
         );
     }
 }
+
+#[test]
+fn order_by_qualified_expr_and_distinct_star_sort_correctly_and_validate_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let it = dir.path().join("it.jsonl");
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    std::fs::write(&it, "{\"id\":1,\"x\":5}\n{\"id\":2,\"x\":3}\n{\"id\":3,\"x\":7}\n").unwrap();
+    std::fs::write(&a, "{\"id\":1,\"x\":10}\n{\"id\":2,\"x\":20}\n").unwrap();
+    std::fs::write(&b, "{\"id\":1,\"y\":100}\n{\"id\":2,\"y\":50}\n").unwrap();
+    let it_arg = format!("it:jsonl={}", it.display());
+    let a_arg = format!("a:jsonl={}", a.display());
+    let b_arg = format!("b:jsonl={}", b.display());
+
+    // 1. `SELECT *, <extra> ... ORDER BY t.x + 1 DESC`
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &it_arg,
+            "select *, 1 as extra from it as t order by t.x + 1 desc",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<i64> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![3, 1, 2], "SELECT *, extra ORDER BY t.x + 1 DESC: {v}");
+
+    // 2. `SELECT DISTINCT * FROM it AS t ORDER BY t.x DESC`
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &it_arg,
+            "select distinct * from it as t order by t.x desc",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<i64> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![3, 1, 2], "SELECT DISTINCT * ORDER BY t.x DESC: {v}");
+
+    // 3. `SELECT DISTINCT a.* FROM a JOIN b ... ORDER BY a.x DESC` sorts properly
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &a_arg,
+            "--table",
+            &b_arg,
+            "select distinct a.* from a inner join b on a.id = b.id order by a.x desc",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<i64> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![2, 1], "SELECT DISTINCT a.* ORDER BY a.x DESC: {v}");
+
+    // 4. `SELECT DISTINCT a.* FROM a JOIN b ... ORDER BY b.y` must be rejected (not in DISTINCT output)
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &a_arg,
+            "--table",
+            &b_arg,
+            "select distinct a.* from a inner join b on a.id = b.id order by b.y",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "SELECT DISTINCT a.* ORDER BY b.y should fail, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

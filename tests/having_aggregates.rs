@@ -276,3 +276,58 @@ fn aggregates_read_projected_nested_and_array_arguments() {
         json!([{"mean":2.0,"lo":2}]),
     );
 }
+
+#[test]
+fn having_resolves_qualified_nested_expression_and_aliased_group_as_keys() {
+    let input = "{\"id\":1,\"k\":1,\"x\":5,\"n\":{\"x\":1}}\n{\"id\":2,\"k\":2,\"x\":3,\"n\":{\"x\":2}}\n{\"id\":3,\"k\":1,\"x\":7,\"n\":{\"x\":1}}\n";
+    assert_query(
+        input,
+        "select t.k, count(*) as c from it as t group by t.k having t.k = 1",
+        json!([{"k":1,"c":2}]),
+    );
+    assert_query(
+        input,
+        "select t.k as my_k, count(*) as c from it as t group by t.k having t.k = 1",
+        json!([{"my_k":1,"c":2}]),
+    );
+    assert_query(
+        input,
+        "select n.x, count(*) as c from it group by n.x having n.x = 1",
+        json!([{"x":1,"c":2}]),
+    );
+    assert_query(
+        input,
+        "select k + 1 as kp1, count(*) as c from it group by k + 1 having k + 1 > 2",
+        json!([{"kp1":3,"c":1}]),
+    );
+    assert_query(
+        input,
+        "select k, cardinality(items) as cnt from (select k, g as items from it group by k group as g having cardinality(g) > 1) s",
+        json!([{"k":1,"cnt":2}]),
+    );
+}
+
+#[test]
+fn select_star_with_ungrouped_aggregate_and_select_value_group_by_are_rejected() {
+    let input = "{\"k\":1,\"x\":10}\n{\"k\":2,\"x\":20}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("it.jsonl");
+    std::fs::write(&path, input).unwrap();
+    let table = format!("it:jsonl={}", path.display());
+    for sql in [
+        "select *, count(*) from it",
+        "select *, x, count(*) from it",
+        "select value {'foo': 123} from it group by k",
+        "select value x from it group by k",
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "json", "--table", &table, sql])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "`{sql}` should be rejected, but succeeded with: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

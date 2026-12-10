@@ -335,6 +335,11 @@ pub(super) fn bind_select_clause(
             Ok(types::Node::Map(state.named_list.clone(), Box::new(root)))
         }
         ast::SelectClause::ValueConstructor(vc) => {
+            if group_by_opt.is_some() {
+                return Err(ParseError::InvalidArguments(
+                    "GROUP BY is not supported with SELECT VALUE".into(),
+                ));
+            }
             match vc {
                 ast::ValueConstructor::Expression(expr) => {
                     let e = parse_value_expression_ctx(plan_ctx, &expr)?;
@@ -415,6 +420,9 @@ pub(super) fn apply_group_by_and_having(
 
         root = types::Node::GroupBy(fields, state.named_aggregates, Box::new(root));
     } else {
+        if !state.non_aggregates.is_empty() {
+            return Err(ParseError::GroupByFieldsMismatch);
+        }
         root = types::Node::GroupBy(Vec::new(), state.named_aggregates, Box::new(root));
     }
 

@@ -397,7 +397,7 @@ fn parse_query_with_ctes(
     let include_table_scopes = single_table_scope_needed(&query);
     let fixed_schema = fixed_schema_for_query(&query, &data_sources, ctes);
     let compound_select = super::having::rewrite_compound_select(&mut query, fixed_schema.as_ref())?;
-    let having_rewrite = super::having::rewrite(&mut query)?;
+    let having_rewrite = super::having::rewrite(&mut query, fixed_schema.as_ref())?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
     check_env(&data_sources, ctes, &query.from_clause)?;
