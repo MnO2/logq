@@ -398,11 +398,17 @@ fn batch_csv_output_matches_the_row_writer_for_every_column_kind() {
     result.unwrap();
     assert_eq!(String::from_utf8_lossy(&actual), String::from_utf8_lossy(&expected));
     // The first `a` and the first `text` are overwritten by the later columns of that name.
+    let text = String::from_utf8_lossy(&expected);
     assert!(
-        expected.starts_with(b"true,\"same\r\n\",1969-12-31 23:59:59.999999 +00:00,-0,inf,{...},\"h,ost:80\"\n"),
-        "{:?}",
-        String::from_utf8_lossy(&expected)
+        text.starts_with("true,\"same\r\n\",1969-12-31 23:59:59.999999 +00:00,-0,inf,\"{\"\"k\"\":1}\",\"h,ost:80\"\n"),
+        "{text:?}"
     );
+    // NULLs emit empty fields (no `<null>`), extreme floats stay compact (`1e300`, `1e-12`),
+    // and nested arrays serialize as valid JSON (`[7]`).
+    assert!(!text.contains("<null>"), "{text:?}");
+    assert!(!text.contains("{...}"), "{text:?}");
+    assert!(!text.contains("[...]"), "{text:?}");
+    assert!(text.contains(",1e300,1e-12,[7],2.5\n"), "{text:?}");
 }
 
 #[test]

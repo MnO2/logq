@@ -6287,7 +6287,7 @@ fn round3_batch3a_low_priority_regressions() {
         );
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            "a,b,c\n1,2,<null>\n10,20,<null>\n30,<null>,<null>\n<null>,40,99\n"
+            "a,b,c\n1,2,\n10,20,\n30,,\n,40,99\n"
         );
     }
 

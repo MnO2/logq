@@ -198,14 +198,19 @@ impl Record {
         match val {
             Value::String(s) => s.to_string(),
             Value::Int(i) => i.to_string(),
-            Value::Float(f) => f.to_string(),
+            Value::Float(f) => {
+                let mut buf = String::new();
+                crate::app::write_compact_float(f.into_inner(), &mut buf);
+                buf
+            }
             Value::Boolean(b) => b.to_string(),
-            Value::Null | Value::Missing => "<null>".to_string(),
+            Value::Null | Value::Missing => String::new(),
             Value::DateTime(dt) => dt.to_string(),
             Value::HttpRequest(request) => request.to_string(),
             Value::Host(host) => host.to_string(),
-            Value::Object(_) => "{...}".to_string(),
-            Value::Array(_) => "[...]".to_string(),
+            Value::Object(_) | Value::Array(_) => {
+                serde_json::to_string(&crate::app::JsonValue(val)).unwrap_or_default()
+            }
         }
     }
 
@@ -218,7 +223,7 @@ impl Record {
             .iter()
             .map(|col| match self.variables.get(col) {
                 Some(val) => Self::value_to_csv_field(val),
-                None => "<null>".to_string(),
+                None => String::new(),
             })
             .collect()
     }

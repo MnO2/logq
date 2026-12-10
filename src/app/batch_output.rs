@@ -140,14 +140,14 @@ fn write_csv_cell(col: &TypedColumn, row: usize, single_col: bool, scratch: &mut
     match col {
         TypedColumn::Int64 { data, null, missing } => {
             if !missing.is_set(row) || !null.is_set(row) {
-                out.extend_from_slice(b"<null>");
+                write_csv_bytes(b"", single_col, out);
             } else {
                 write_csv_i64(data[row], out);
             }
         }
         TypedColumn::Boolean { data, null, missing } => {
             if !missing.is_set(row) || !null.is_set(row) {
-                out.extend_from_slice(b"<null>");
+                write_csv_bytes(b"", single_col, out);
             } else {
                 out.extend_from_slice(if data.is_set(row) { b"true" } else { b"false" });
             }
@@ -159,7 +159,7 @@ fn write_csv_cell(col: &TypedColumn, row: usize, single_col: bool, scratch: &mut
             missing,
         } => {
             if !missing.is_set(row) || !null.is_set(row) {
-                out.extend_from_slice(b"<null>");
+                write_csv_bytes(b"", single_col, out);
             } else {
                 let raw = &data[offsets[row] as usize..offsets[row + 1] as usize];
                 if raw.is_ascii() || std::str::from_utf8(raw).is_ok() {
@@ -178,7 +178,7 @@ fn write_csv_cell(col: &TypedColumn, row: usize, single_col: bool, scratch: &mut
             missing,
         } => {
             if !missing.is_set(row) || !null.is_set(row) {
-                out.extend_from_slice(b"<null>");
+                write_csv_bytes(b"", single_col, out);
             } else {
                 let code = codes[row] as usize;
                 let raw = &dict_data[dict_offsets[code] as usize..dict_offsets[code + 1] as usize];
@@ -192,10 +192,10 @@ fn write_csv_cell(col: &TypedColumn, row: usize, single_col: bool, scratch: &mut
         }
         TypedColumn::Float64 { data, null, missing } => {
             if !missing.is_set(row) || !null.is_set(row) {
-                out.extend_from_slice(b"<null>");
+                write_csv_bytes(b"", single_col, out);
             } else {
                 scratch.clear();
-                let _ = write!(scratch, "{}", ordered_float::OrderedFloat(data[row]));
+                super::write_compact_float(data[row], scratch);
                 out.extend_from_slice(scratch.as_bytes());
             }
         }
@@ -215,19 +215,32 @@ fn csv_field<'a>(cell: &'a ColumnValueRef<'a>, scratch: &'a mut String) -> &'a [
     };
     scratch.clear();
     // Writing to a String cannot fail.
-    let _ = match value {
+    match value {
         Value::String(text) => return text.as_bytes(),
         Value::Boolean(true) => return b"true",
         Value::Boolean(false) => return b"false",
-        Value::Null | Value::Missing => return b"<null>",
-        Value::Object(_) => return b"{...}",
-        Value::Array(_) => return b"[...]",
-        Value::Int(value) => write!(scratch, "{value}"),
-        Value::Float(value) => write!(scratch, "{value}"),
-        Value::DateTime(value) => write!(scratch, "{value}"),
-        Value::HttpRequest(value) => write!(scratch, "{value}"),
-        Value::Host(value) => write!(scratch, "{value}"),
-    };
+        Value::Null | Value::Missing => return b"",
+        Value::Object(_) | Value::Array(_) => {
+            if let Ok(json) = serde_json::to_string(&super::JsonValue(value)) {
+                scratch.push_str(&json);
+            }
+        }
+        Value::Int(value) => {
+            let _ = write!(scratch, "{value}");
+        }
+        Value::Float(value) => {
+            super::write_compact_float(value.into_inner(), scratch);
+        }
+        Value::DateTime(value) => {
+            let _ = write!(scratch, "{value}");
+        }
+        Value::HttpRequest(value) => {
+            let _ = write!(scratch, "{value}");
+        }
+        Value::Host(value) => {
+            let _ = write!(scratch, "{value}");
+        }
+    }
     scratch.as_bytes()
 }
 

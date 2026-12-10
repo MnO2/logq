@@ -24,7 +24,7 @@ pub use table_output::write_ascii_table;
 
 #[cfg(test)]
 pub(crate) use output::value_to_json;
-pub(crate) use output::{JsonValue, write_json_record};
+pub(crate) use output::{JsonValue, write_compact_float, write_json_record};
 
 use diagnostics::{parse_query_input, render_planning_error, render_runtime_error};
 use output::{JsonBatchRecord, json_output_columns, static_plan_columns, write_csv_stream, write_json_stream_threaded};
