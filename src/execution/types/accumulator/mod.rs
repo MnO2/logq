@@ -5,7 +5,6 @@
 use super::*;
 use crate::common;
 use crate::common::types::Value;
-use ::tdigest::TDigest;
 use ordered_float::OrderedFloat;
 
 mod distinct;
@@ -360,13 +359,7 @@ impl AccumulatorState {
                 AccumulatorState::PercentileDisc(Box::new(PercentileDiscState::new(*percentile, *ordering)))
             }
             AccumulatorKind::ApproxPercentile { percentile, ordering } => {
-                AccumulatorState::ApproxPercentile(Box::new(ApproxPercentileState {
-                    digest: TDigest::new_with_size(100),
-                    buffer: Vec::new(),
-                    buffer_payload_bytes: 0,
-                    percentile: *percentile,
-                    ordering: *ordering,
-                }))
+                AccumulatorState::ApproxPercentile(Box::new(ApproxPercentileState::new(*percentile, *ordering)))
             }
         }
     }
@@ -452,13 +445,7 @@ impl AccumulatorState {
                 state.push(val.clone());
             }
             AccumulatorState::ApproxPercentile(state) => {
-                if !matches!(val, Value::Int(_) | Value::Float(_)) {
-                    return Err(AggregateError::InvalidType);
-                }
-                state.push_buffered(val.clone());
-                if state.buffer.len() >= 10000 {
-                    state.flush_buffer()?;
-                }
+                state.push_value(val)?;
             }
             AccumulatorState::CountStar(_) => {
                 unreachable!("CountStar should use accumulate_row()");
@@ -507,39 +494,7 @@ impl AccumulatorState {
                 }
                 Ok(select_discrete_percentile(values, percentile.into_inner(), ordering))
             }
-            AccumulatorState::ApproxPercentile(state) => {
-                let ApproxPercentileState {
-                    digest,
-                    buffer,
-                    buffer_payload_bytes,
-                    percentile,
-                    ordering,
-                } = state.as_mut();
-                validate_percentile(percentile.into_inner())?;
-                if buffer.is_empty() && digest.count() <= f64::EPSILON {
-                    return Ok(Value::Null);
-                }
-                // Flush remaining buffer
-                if !buffer.is_empty() {
-                    let mut fvec = Vec::new();
-                    for v in buffer.iter() {
-                        match v {
-                            Value::Float(f) => fvec.push(f.into_inner()),
-                            Value::Int(i) => fvec.push(*i as f64),
-                            _ => return Err(AggregateError::InvalidType),
-                        }
-                    }
-                    *digest = digest.merge_unsorted(fvec);
-                    buffer.clear();
-                    *buffer_payload_bytes = 0;
-                }
-                let mut f64_pct = percentile.into_inner();
-                if ordering.is_descending() {
-                    f64_pct = 1.0 - f64_pct;
-                }
-                let result = digest.estimate_quantile(f64_pct);
-                Ok(Value::Float(OrderedFloat(result)))
-            }
+            AccumulatorState::ApproxPercentile(state) => state.finalize(),
         }
     }
 
@@ -687,59 +642,7 @@ impl AccumulatorState {
                 a.extend_cloned(b);
             }
             (AccumulatorState::ApproxPercentile(a), AccumulatorState::ApproxPercentile(b)) => {
-                let ApproxPercentileState {
-                    digest: a_digest,
-                    buffer: a_buf,
-                    buffer_payload_bytes: a_buf_bytes,
-                    ..
-                } = a.as_mut();
-                let ApproxPercentileState {
-                    digest: b_digest,
-                    buffer: b_buf,
-                    ..
-                } = b.as_ref();
-                // Flush a's buffer
-                if !a_buf.is_empty() {
-                    let mut a_values: Vec<f64> = a_buf
-                        .drain(..)
-                        .filter_map(|v| match v {
-                            Value::Float(f) => Some(f.0),
-                            Value::Int(i) => Some(i as f64),
-                            _ => None,
-                        })
-                        .collect();
-                    *a_buf_bytes = 0;
-                    if !a_values.is_empty() {
-                        a_values.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-                        *a_digest = TDigest::merge_digests(vec![
-                            a_digest.clone(),
-                            TDigest::new_with_size(100).merge_sorted(a_values),
-                        ]);
-                    }
-                }
-                // Flush b's buffer and merge
-                let b_flushed = if !b_buf.is_empty() {
-                    let mut b_values: Vec<f64> = b_buf
-                        .iter()
-                        .filter_map(|v| match v {
-                            Value::Float(f) => Some(f.0),
-                            Value::Int(i) => Some(*i as f64),
-                            _ => None,
-                        })
-                        .collect();
-                    if !b_values.is_empty() {
-                        b_values.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-                        TDigest::merge_digests(vec![
-                            b_digest.clone(),
-                            TDigest::new_with_size(100).merge_sorted(b_values),
-                        ])
-                    } else {
-                        b_digest.clone()
-                    }
-                } else {
-                    b_digest.clone()
-                };
-                *a_digest = TDigest::merge_digests(vec![a_digest.clone(), b_flushed]);
+                a.merge_ref(b);
             }
             _ => {
                 panic!("mismatched accumulator types in merge");

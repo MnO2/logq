@@ -1,6 +1,8 @@
 //! Aggregate calls of a plan (`NamedAggregate`, `Aggregate`) and the row pipeline's
 //! aggregate state.
 
+#[cfg(test)]
+use super::accumulator::{DEFAULT_COMPRESSION, FLUSH_THRESHOLD, TDigest};
 use super::*;
 #[cfg(test)]
 use crate::common::types::Tuple;
@@ -9,8 +11,6 @@ use crate::common::types::Value;
 use hashbrown::HashMap;
 use ordered_float::OrderedFloat;
 use std::result;
-#[cfg(test)]
-use tdigest::TDigest;
 
 pub(crate) type AggregateResult<T> = result::Result<T, AggregateError>;
 
@@ -244,31 +244,24 @@ impl ApproxPercentileAggregate {
         let buf = self.buffer.entry(key.clone()).or_default();
         buf.push(value.clone());
 
-        if buf.len() < 10000 {
+        if buf.len() < FLUSH_THRESHOLD {
             Ok(())
         } else {
             let v = self
                 .partitions
                 .entry(key.clone())
-                .or_insert(TDigest::new_with_size(100));
+                .or_insert_with(|| TDigest::new(DEFAULT_COMPRESSION));
 
-            let mut fvec = Vec::new();
+            let mut fvec = Vec::with_capacity(buf.len());
             for val in buf.iter() {
                 match val {
-                    Value::Float(f) => {
-                        fvec.push(f.into_inner());
-                    }
-                    Value::Int(i) => {
-                        fvec.push(*i as f64);
-                    }
-                    _ => {
-                        return Err(AggregateError::InvalidType);
-                    }
+                    Value::Float(f) => fvec.push(f.into_inner()),
+                    Value::Int(i) => fvec.push(*i as f64),
+                    _ => return Err(AggregateError::InvalidType),
                 }
             }
 
-            let new_digest = v.merge_unsorted(fvec);
-            self.partitions.insert(key.clone(), new_digest);
+            v.merge_unsorted(&mut fvec);
             buf.clear();
 
             Ok(())
@@ -278,31 +271,22 @@ impl ApproxPercentileAggregate {
     #[cfg(test)]
     pub(crate) fn get_aggregated(&mut self, key: &Option<Tuple>) -> AggregateResult<Value> {
         let buf = self.buffer.entry(key.clone()).or_default();
-        let t = if !buf.is_empty() {
-            let v = self
-                .partitions
-                .entry(key.clone())
-                .or_insert(TDigest::new_with_size(100));
-
-            let mut fvec = Vec::new();
+        let mut t = self
+            .partitions
+            .entry(key.clone())
+            .or_insert_with(|| TDigest::new(DEFAULT_COMPRESSION))
+            .clone();
+        if !buf.is_empty() {
+            let mut fvec = Vec::with_capacity(buf.len());
             for val in buf.iter() {
                 match val {
-                    Value::Float(f) => {
-                        fvec.push(f.into_inner());
-                    }
-                    Value::Int(i) => {
-                        fvec.push(*i as f64);
-                    }
-                    _ => {
-                        return Err(AggregateError::InvalidType);
-                    }
+                    Value::Float(f) => fvec.push(f.into_inner()),
+                    Value::Int(i) => fvec.push(*i as f64),
+                    _ => return Err(AggregateError::InvalidType),
                 }
             }
-
-            v.merge_unsorted(fvec)
-        } else {
-            self.partitions.get(key).unwrap().clone()
-        };
+            t.merge_unsorted(&mut fvec);
+        }
 
         let f64_percentile: f64 = self.percentile.into();
         let f64_ans = t.estimate_quantile(f64_percentile);

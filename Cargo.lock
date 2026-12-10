@@ -738,7 +738,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "nom",
- "ordered-float 5.3.0",
+ "ordered-float",
  "proptest",
  "rand 0.8.7",
  "rayon",
@@ -746,7 +746,6 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
- "tdigest",
  "tempfile",
  "thiserror",
  "toml",
@@ -830,16 +829,6 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
-
-[[package]]
-name = "ordered-float"
-version = "2.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
-dependencies = [
- "num-traits",
- "serde",
-]
 
 [[package]]
 name = "ordered-float"
@@ -1248,16 +1237,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "tdigest"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c45d225a08ebccf0e0c7d46db4066ea8ab05b29d3750ecc1a04f1675978bf3c8"
-dependencies = [
- "ordered-float 2.10.1",
- "serde",
 ]
 
 [[package]]

@@ -351,7 +351,7 @@ impl BatchGroupByOperator {
                             accumulator.accumulate(&Value::Object(Box::new(row_vars.clone())))?
                         }
                     }
-                    match update_charge_or_compress_ap(&mut state.reservation, accumulator, previous) {
+                    match update_charge(&mut state.reservation, accumulator, previous) {
                         Ok(()) => {}
                         Err(StreamError::MemoryBudgetExceeded)
                             if can_spill && (group_count > 1 || can_spill_single_group) =>
@@ -943,33 +943,12 @@ fn accumulate_ungrouped(
                 InputSource::Value(value) => state.accumulate(value)?,
                 _ => unreachable!(),
             }
-            update_charge_or_compress_ap(reservation, state, before)?;
+            update_charge(reservation, state, before)?;
         }
     }
     Ok(())
 }
 
-/// Update `reservation` for `accumulator`, compressing an oversized `ApproxPercentile`
-/// buffer into its bounded TDigest in-place before reporting `MemoryBudgetExceeded`.
-fn update_charge_or_compress_ap(
-    reservation: &mut MemoryReservation,
-    accumulator: &mut AccumulatorState,
-    previous: usize,
-) -> StreamResult<()> {
-    match update_charge(reservation, accumulator, previous) {
-        Ok(()) => Ok(()),
-        Err(StreamError::MemoryBudgetExceeded) => {
-            if let AccumulatorState::ApproxPercentile(ap) = accumulator {
-                if !ap.buffer.is_empty() {
-                    ap.flush_buffer()?;
-                    return update_charge(reservation, accumulator, previous);
-                }
-            }
-            Err(StreamError::MemoryBudgetExceeded)
-        }
-        Err(err) => Err(err),
-    }
-}
 #[inline]
 fn accumulate_column_present(state: &mut AccumulatorState, column: &TypedColumn, row: usize) -> StreamResult<()> {
     use crate::execution::types::AggregateError;
@@ -996,6 +975,8 @@ fn accumulate_column_present(state: &mut AccumulatorState, column: &TypedColumn,
         (AccumulatorState::Max(ext), TypedColumn::Int64 { data, .. }) => ext.accumulate_i64(data[row], true),
         (AccumulatorState::Min(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], false),
         (AccumulatorState::Max(ext), TypedColumn::Float64 { data, .. }) => ext.accumulate_f64(data[row], true),
+        (AccumulatorState::ApproxPercentile(ap), TypedColumn::Int64 { data, .. }) => ap.push_f64(data[row] as f64),
+        (AccumulatorState::ApproxPercentile(ap), TypedColumn::Float64 { data, .. }) => ap.push_f64(data[row]),
         (AccumulatorState::CountDistinct(set), TypedColumn::Int64 { data, .. }) => set.insert_i64(data[row]),
         (AccumulatorState::CountDistinct(set), TypedColumn::Float64 { data, .. }) => set.insert_f64(data[row]),
         (AccumulatorState::CountDistinct(set), TypedColumn::Utf8 { data, offsets, .. }) => {

@@ -93,3 +93,119 @@ fn approximate_percentile_respects_descending_order() {
         json!({"p":10.0})
     );
 }
+
+#[test]
+fn approx_percentile_matches_across_memory_budgets_for_seven_groups_200k_rows() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ap_7g_200k.jsonl");
+    let mut content = String::with_capacity(6_000_000);
+    // Deterministic LCG producing uniform values in [0.0, 100.0) across 7 groups.
+    let mut state: u64 = 0x5eed_cafe_1234_5678;
+    for i in 0..200_000u64 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let v = ((state >> 11) as f64) * (100.0 / ((1u64 << 53) as f64));
+        let g = i % 7;
+        writeln!(content, "{{\"g\":\"g{g}\",\"v\":{v:.6}}}").unwrap();
+    }
+    std::fs::write(&path, &content).unwrap();
+    let table_spec = format!("it:jsonl={}", path.display());
+    let sql = "SELECT g, approx_percentile(0.9) WITHIN GROUP (ORDER BY v) AS p90 FROM it GROUP BY g ORDER BY g ASC";
+
+    let run = |budget: Option<&str>| -> Vec<u8> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args(["query", "--output", "json", "--threads", "1", "--table", &table_spec]);
+        if let Some(limit) = budget {
+            cmd.args(["--max-memory", limit]);
+        }
+        cmd.arg(sql);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "approx_percentile failed under budget={budget:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    let baseline = run(None);
+    let rows: Vec<Value> = serde_json::from_slice(&baseline).unwrap();
+    assert_eq!(rows.len(), 7);
+    for row in &rows {
+        let p90 = row["p90"].as_f64().unwrap();
+        assert!(
+            (p90 - 90.0).abs() < 1.0,
+            "expected p90 near 90.0 for uniform [0,100), got {p90} in {row}"
+        );
+    }
+
+    for budget in ["1MiB", "512KiB", "256KiB", "128KiB"] {
+        let actual = run(Some(budget));
+        assert_eq!(
+            actual, baseline,
+            "approx_percentile result changed under --max-memory {budget}"
+        );
+    }
+}
+
+#[test]
+fn approx_percentile_spills_identically_for_many_groups_under_128kib() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ap_64g.jsonl");
+    let mut content = String::with_capacity(2_000_000);
+    // 64 groups x 1,000 rows = 64,000 rows: forces disk spill under 128KiB.
+    for row in 0..1_000u64 {
+        for g in 0..64u64 {
+            let v = (row * 17 + g * 31) % 1_000;
+            writeln!(content, "{{\"g\":\"grp_{g:02}\",\"v\":{v}}}").unwrap();
+        }
+    }
+    std::fs::write(&path, &content).unwrap();
+    let table_spec = format!("it:jsonl={}", path.display());
+    let sql = "SELECT g, approx_percentile(0.95) WITHIN GROUP (ORDER BY v) AS p95, count(*) AS c FROM it GROUP BY g ORDER BY g ASC";
+
+    let base = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &table_spec,
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(base.status.success(), "{}", String::from_utf8_lossy(&base.stderr));
+
+    let spilled = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "128KiB",
+            "--table",
+            &table_spec,
+            sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spilled.status.success(),
+        "64-group approx_percentile spill failed under 128KiB: {}",
+        String::from_utf8_lossy(&spilled.stderr)
+    );
+    assert_eq!(
+        spilled.stdout, base.stdout,
+        "64-group spilled approx_percentile diverged from in-memory"
+    );
+}

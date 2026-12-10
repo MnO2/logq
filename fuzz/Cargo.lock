@@ -611,13 +611,12 @@ dependencies = [
  "lru",
  "memchr",
  "nom",
- "ordered-float 5.3.0",
+ "ordered-float",
  "rayon",
  "regex",
  "serde",
  "serde_json",
  "smallvec",
- "tdigest",
  "tempfile",
  "thiserror",
  "toml",
@@ -694,16 +693,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "ordered-float"
-version = "2.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
-dependencies = [
- "num-traits",
- "serde",
-]
 
 [[package]]
 name = "ordered-float"
@@ -955,16 +944,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "tdigest"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c45d225a08ebccf0e0c7d46db4066ea8ab05b29d3750ecc1a04f1675978bf3c8"
-dependencies = [
- "ordered-float 2.10.1",
- "serde",
 ]
 
 [[package]]
