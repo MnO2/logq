@@ -270,3 +270,69 @@ fn explain_renders_readable_indented_tree_without_raw_debug_noise() {
         "raw Rust Debug leaked into explain output:\n{stdout}"
     );
 }
+
+#[test]
+fn explain_handles_broken_pipe_without_panic() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.jsonl");
+    std::fs::write(&path, "{\"k\":\"a\",\"v\":1}\n").unwrap();
+    let table = format!("it:jsonl={}", path.display());
+
+    for args in [
+        vec!["explain", "--table", &table, "select k, v from it"],
+        vec!["explain", "--analyze", "--table", &table, "select k, v from it"],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut byte = [0u8; 1];
+        let _ = out.read(&mut byte);
+        drop(out);
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "`{args:?}` failed on BrokenPipe: {:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&result.stderr).contains("panicked"),
+            "`{args:?}` panicked on BrokenPipe"
+        );
+    }
+}
+
+#[test]
+fn schema_supports_clf_combined_and_custom_format_file() {
+    let list_out = output(&["schema"]);
+    assert!(list_out.contains("clf"), "{list_out}");
+    assert!(list_out.contains("combined"), "{list_out}");
+
+    let clf = output(&["schema", "clf"]);
+    assert!(clf.contains("remote_addr") && clf.contains("status"), "{clf}");
+
+    let combined = output(&["schema", "combined"]);
+    assert!(
+        combined.contains("remote_addr") && combined.contains("user_agent"),
+        "{combined}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let fmt = dir.path().join("custom.toml");
+    std::fs::write(
+        &fmt,
+        "pattern = '^(?P<level>\\w+) (?P<code>\\d+)$'\n[types]\ncode = 'int'\n",
+    )
+    .unwrap();
+    let custom = output(&["schema", "regex", "--format-file", fmt.to_str().unwrap()]);
+    assert!(
+        custom.contains("level") && custom.contains("code") && custom.contains("Int64"),
+        "{custom}"
+    );
+}

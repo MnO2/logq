@@ -660,3 +660,29 @@ fn test_push_having_below_groupby_does_not_push_is_missing() {
         }
     }
 }
+
+#[test]
+fn rebuild_conjunction_produces_balanced_tree_for_8000_conjuncts() {
+    fn depth(f: &Formula) -> usize {
+        match f {
+            Formula::InfixOperator(_, l, r) => 1 + depth(l).max(depth(r)),
+            _ => 1,
+        }
+    }
+    let conjuncts: Vec<Formula> = (0..8_000)
+        .map(|i| {
+            Formula::Predicate(
+                Relation::Equal,
+                var("k"),
+                Box::new(Expression::Constant(crate::common::types::Value::Int(i))),
+            )
+        })
+        .collect();
+    let rebuilt = rebuild_conjunction(conjuncts);
+    assert!(
+        depth(&rebuilt) <= 15,
+        "expected balanced tree depth <= 15 for 8000 conjuncts, got {}",
+        depth(&rebuilt)
+    );
+    assert_eq!(extract_conjuncts(rebuilt).len(), 8_000);
+}

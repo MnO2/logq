@@ -34,18 +34,19 @@ fn extract_conjuncts_inner(formula: Formula, out: &mut Vec<Formula>) {
     }
 }
 
-/// Rebuild a conjunction (AND tree) from a flat list of conjuncts.
-/// Folds right: [a, b, c] -> And(a, And(b, c)).
+/// Rebuild a balanced conjunction (AND tree) from a flat list of conjuncts, keeping depth
+/// `O(log N)` even for `MAX_LOGICAL_CHAIN_LENGTH` (8,192) conjuncts so recursive passes and
+/// `Drop` never overflow the stack.
 pub(crate) fn rebuild_conjunction(mut conjuncts: Vec<Formula>) -> Formula {
     assert!(!conjuncts.is_empty(), "cannot rebuild empty conjunction");
-    if conjuncts.len() == 1 {
+    let len = conjuncts.len();
+    if len == 1 {
         return conjuncts.pop().unwrap();
     }
-    let mut result = conjuncts.pop().unwrap();
-    while let Some(f) = conjuncts.pop() {
-        result = Formula::InfixOperator(LogicInfixOp::And, Box::new(f), Box::new(result));
-    }
-    result
+    let right_vec = conjuncts.split_off(len / 2);
+    let left = rebuild_conjunction(conjuncts);
+    let right = rebuild_conjunction(right_vec);
+    Formula::InfixOperator(LogicInfixOp::And, Box::new(left), Box::new(right))
 }
 
 /// Estimated cost of evaluating a predicate. Lower = evaluate first.

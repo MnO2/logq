@@ -42,6 +42,40 @@ pub(crate) fn is_time_ordered(format: &str) -> Option<&'static str> {
 /// batch scans, so all formats read stdin in batches unless `LOGQ_STDIN_ROW_READER` is set
 /// (which integration tests set in `.cargo/config.toml` to keep the stdin row pipeline as
 /// a reference oracle).
+pub fn schema_fields_for_format(
+    format: &str,
+    format_file: Option<&std::path::Path>,
+) -> Result<Vec<(String, String)>, String> {
+    match format {
+        "elb" => Ok(ClassicLoadBalancerLogField::schema()
+            .into_iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect()),
+        "alb" => Ok(ApplicationLoadBalancerLogField::schema()
+            .into_iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect()),
+        "s3" => Ok(S3Field::schema()
+            .into_iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect()),
+        "squid" => Ok(SquidLogField::schema()
+            .into_iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect()),
+        "clf" | "combined" => crate::execution::regex_format::RegexFormat::shared(format)
+            .map(|rf| rf.schema_fields())
+            .map_err(|e| e.to_string()),
+        "regex" => {
+            let path = format_file.ok_or_else(|| "--format-file is required for `regex` schema".to_string())?;
+            crate::execution::regex_format::RegexFormat::from_file(path)
+                .map(|rf| rf.schema_fields())
+                .map_err(|e| e.to_string())
+        }
+        _ => Err("Unknown log format".to_string()),
+    }
+}
+
 pub(crate) fn stdin_reads_in_batches(_format: &str) -> bool {
     static ROW_READER: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("LOGQ_STDIN_ROW_READER").is_some());

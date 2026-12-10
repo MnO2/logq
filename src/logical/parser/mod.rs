@@ -86,6 +86,10 @@ fn apply_where_clause(
     Ok(root)
 }
 
+/// Upper bound on logical plan nodes produced during CTE expansion to prevent exponential OOM
+/// from nested `WITH` DAGs (`c(i) = c(i-1) UNION ALL c(i-1)`).
+const MAX_PLAN_NODES: usize = 100_000;
+
 pub(crate) fn parse_query_top(
     q: ast::Query,
     data_sources: common::DataSourceRegistry,
@@ -121,9 +125,20 @@ pub(super) fn parse_query_top_with_ctes(
                     &scoped_ctes,
                     outer_aliases,
                 )?;
+                if cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
+                    return Err(ParseError::InvalidArguments(
+                        "query plan size limit exceeded (possible exponential CTE expansion)".into(),
+                    ));
+                }
                 scoped_ctes.insert(cte.name, cte_node);
             }
-            parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes, outer_aliases)
+            let body_node = parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes, outer_aliases)?;
+            if body_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
+                return Err(ParseError::InvalidArguments(
+                    "query plan size limit exceeded (possible exponential CTE expansion)".into(),
+                ));
+            }
+            Ok(body_node)
         }
         ast::Query::Select(stmt) => parse_query_with_ctes(*stmt, data_sources, registry, outer_ctes, outer_aliases),
         ast::Query::SetOp { op, all, left, right } => {

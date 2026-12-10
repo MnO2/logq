@@ -152,31 +152,41 @@ pub fn explain_with_options(
     let node = plan_query(query_str, q, data_sources, registry)?;
     let (physical_plan, variables) = node.physical();
 
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
     let pipeline = physical_plan.execution_pipeline_with_variables_and_memory(&variables, max_memory);
     let batch = matches!(pipeline, execution::types::ExecutionPipeline::Batch);
     match pipeline {
-        execution::types::ExecutionPipeline::Batch => println!("Execution pipeline: batch"),
+        execution::types::ExecutionPipeline::Batch => {
+            writeln!(stdout, "Execution pipeline: batch").map_err(AppError::WriteIo)?;
+        }
         execution::types::ExecutionPipeline::Row(fallback) => {
-            println!("Execution pipeline: row");
-            println!("Batch fallback: {} ({})", fallback.node, fallback.reason);
+            writeln!(stdout, "Execution pipeline: row").map_err(AppError::WriteIo)?;
+            writeln!(stdout, "Batch fallback: {} ({})", fallback.node, fallback.reason).map_err(AppError::WriteIo)?;
         }
     }
     for line in execution::join_build::explain_lines(&physical_plan, batch) {
-        println!("{line}");
+        writeln!(stdout, "{line}").map_err(AppError::WriteIo)?;
     }
     let stdin_reads = physical_plan.stdin_reads();
     if stdin_reads > 1 {
-        println!("Stdin spool: temporary file (read {stdin_reads} times)");
+        writeln!(stdout, "Stdin spool: temporary file (read {stdin_reads} times)").map_err(AppError::WriteIo)?;
     }
-    println!("Requested threads: {threads} (0 = auto)");
-    println!("Resolved thread limit: {}", execution::types::resolve_threads(threads));
+    writeln!(stdout, "Requested threads: {threads} (0 = auto)").map_err(AppError::WriteIo)?;
+    writeln!(
+        stdout,
+        "Resolved thread limit: {}",
+        execution::types::resolve_threads(threads)
+    )
+    .map_err(AppError::WriteIo)?;
     if let Some(limit) = max_memory {
-        println!("Memory limit: {limit} bytes (retained execution state)");
+        writeln!(stdout, "Memory limit: {limit} bytes (retained execution state)").map_err(AppError::WriteIo)?;
     }
-    println!("Query Plan:");
+    writeln!(stdout, "Query Plan:").map_err(AppError::WriteIo)?;
     for line in execution::plan_trace::render_physical_plan(&physical_plan, &variables) {
-        println!("{line}");
+        writeln!(stdout, "{line}").map_err(AppError::WriteIo)?;
     }
+    stdout.flush().map_err(AppError::WriteIo)?;
     Ok(())
 }
 
@@ -221,17 +231,25 @@ pub fn explain_analyze(
         }
     };
     let elapsed = started.elapsed();
-    println!("Operators (as run):");
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "Operators (as run):").map_err(AppError::WriteIo)?;
     for line in lines {
-        println!("{line}");
+        writeln!(stdout, "{line}").map_err(AppError::WriteIo)?;
     }
-    println!("Rows: {rows}");
-    println!("Elapsed: {:.1} ms", elapsed.as_secs_f64() * 1000.0);
-    println!("Requested threads: {threads} (0 = auto)");
-    println!("Resolved thread limit: {}", execution::types::resolve_threads(threads));
+    writeln!(stdout, "Rows: {rows}").map_err(AppError::WriteIo)?;
+    writeln!(stdout, "Elapsed: {:.1} ms", elapsed.as_secs_f64() * 1000.0).map_err(AppError::WriteIo)?;
+    writeln!(stdout, "Requested threads: {threads} (0 = auto)").map_err(AppError::WriteIo)?;
+    writeln!(
+        stdout,
+        "Resolved thread limit: {}",
+        execution::types::resolve_threads(threads)
+    )
+    .map_err(AppError::WriteIo)?;
     if let Some(limit) = max_memory {
-        println!("Memory limit: {limit} bytes (retained execution state)");
+        writeln!(stdout, "Memory limit: {limit} bytes (retained execution state)").map_err(AppError::WriteIo)?;
     }
+    stdout.flush().map_err(AppError::WriteIo)?;
     Ok(())
 }
 

@@ -1886,3 +1886,35 @@ fn test_derived_table_in_from_and_join() {
     // Semicolon inside a derived table is rejected.
     assert!(query("SELECT * FROM (SELECT a FROM it;) AS sub").is_err());
 }
+
+#[test]
+fn test_keyword_boundaries_and_comma_join_chain_limit() {
+    for sql in [
+        "SELECT a FROM t WHERE a LIKE'foo%'",
+        "SELECT a FROM t WHERE a LIKE('foo%')",
+        "SELECT a FROM t WHERE a ILIKE'foo%'",
+        "SELECT a FROM t WHERE a NOT LIKE'foo%'",
+        "SELECT a FROM t WHERE a BETWEEN(1) AND (10)",
+        "SELECT a FROM t WHERE a BETWEEN'a' AND 'z'",
+        "SELECT a FROM t WHERE a NOT BETWEEN(1) AND (10)",
+        "SELECT CASE WHEN(a = 1) THEN(2) ELSE(3) END FROM t",
+        "SELECT VALUE{'a': 1} FROM t",
+        "SELECT VALUE[1, 2] FROM t",
+        "SELECT(a) FROM t GROUP BY(a) ORDER BY(a)",
+    ] {
+        assert_full_parse(query(sql), sql);
+    }
+
+    // Missing boundary between LIMIT/OFFSET digits and following keyword must not fully parse.
+    for bad in ["SELECT a FROM t LIMIT 10OFFSET 5", "SELECT a FROM t OFFSET 5LIMIT 10"] {
+        let fully_parsed = matches!(query(bad), Ok((rest, _)) if rest.trim().is_empty());
+        assert!(!fully_parsed, "`{bad}` should not fully parse");
+    }
+
+    // Unbounded comma-join / CROSS JOIN chains must fail cleanly with TooLarge.
+    let comma_chain = format!("SELECT 1 FROM {}", vec!["t"; 1_000].join(", "));
+    match query(&comma_chain) {
+        Err(nom::Err::Failure(e)) => assert_eq!(e.code, nom::error::ErrorKind::TooLarge),
+        other => panic!("expected TooLarge for 1000 comma-joins, got {other:?}"),
+    }
+}

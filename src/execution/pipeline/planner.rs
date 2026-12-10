@@ -699,7 +699,7 @@ fn extract_pipeline(
                         // Let `batch_build.rs` handle external Grace Hash Join spill cleanly.
                         return None;
                     }
-                    Err(err) => return Some(Err(CreateStreamError::Stream(Box::new(err)))),
+                    Err(err) => return Some(Err(CreateStreamError::from(err))),
                 };
                 WorkerOp::HashJoinProbe {
                     table,

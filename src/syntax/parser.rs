@@ -164,9 +164,9 @@ fn ws1(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
 
 fn case_when_branch(i: &str) -> IResult<&str, (ast::Expression, ast::Expression), nom::error::Error<&str>> {
     let (remaining_input, (_, condition, _, then_expr)) = tuple((
-        tuple((ws0, tag_no_case("when"), ws1)),
+        tuple((ws0, tag_no_case("when"), keyword_boundary, ws0)),
         expression,
-        tuple((ws0, tag_no_case("then"), ws1)),
+        tuple((ws0, tag_no_case("then"), keyword_boundary, ws0)),
         expression,
     ))(i)?;
 
@@ -175,10 +175,14 @@ fn case_when_branch(i: &str) -> IResult<&str, (ast::Expression, ast::Expression)
 
 fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::error::Error<&str>> {
     let (remaining_input, (_, branches, else_expr, _)) = tuple((
-        terminated(tag_no_case("case"), ws1),
+        tuple((tag_no_case("case"), keyword_boundary, ws0)),
         many1(case_when_branch),
-        opt(delimited(tuple((ws0, tag_no_case("else"), ws1)), expression, ws0)),
-        preceded(ws0, terminated(tag_no_case("end"), literal_boundary)),
+        opt(delimited(
+            tuple((ws0, tag_no_case("else"), keyword_boundary, ws0)),
+            expression,
+            ws0,
+        )),
+        preceded(ws0, terminated(tag_no_case("end"), keyword_boundary)),
     ))(i)?;
 
     Ok((
@@ -721,18 +725,28 @@ fn table_reference_separator(i: &str) -> IResult<&str, (), nom::error::Error<&st
     ))(i)
 }
 
-/// Parse a comma-separated or CROSS JOIN separated list of table references into FromClause::Tables.
+/// Parse a comma-separated or CROSS JOIN separated list of table references into FromClause::Tables,
+/// bounded by `ChainGuard` (`MAX_CHAIN_LENGTH`) so pathological comma-join chains fail cleanly.
 fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
-    context(
-        "table_reference_list",
-        map(
-            terminated(
-                separated_list1(table_reference_separator, preceded(ws0, table_reference)),
-                ws0,
-            ),
-            FromClause::Tables,
-        ),
-    )(i)
+    let (i, _) = ws0(i)?;
+    let (mut i, first) = table_reference(i)?;
+    let mut tables = vec![first];
+    let mut chain = ChainGuard::new();
+    loop {
+        match table_reference_separator(i) {
+            Ok((next_i, ())) => {
+                chain.step(i)?;
+                let (next_i, _) = ws0(next_i)?;
+                let (next_i, tr) = table_reference(next_i)?;
+                tables.push(tr);
+                i = next_i;
+            }
+            Err(nom::Err::Error(_)) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    let (i, _) = ws0(i)?;
+    Ok((i, FromClause::Tables(tables)))
 }
 
 /// Parse LEFT [OUTER] JOIN ... ON ... returning (JoinType, TableReference, Option<Expression>)
@@ -848,7 +862,7 @@ fn having_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error:
 fn group_by_expression(i: &str) -> IResult<&str, ast::GroupByExpression, nom::error::Error<&str>> {
     map(
         preceded(
-            tuple((ws0, tag_no_case("group"), ws1, tag_no_case("by"), ws1)),
+            tuple((ws0, tag_no_case("group"), ws1, tag_no_case("by"), keyword_boundary, ws0)),
             pair(
                 column_expression_list,
                 opt(preceded(
@@ -865,14 +879,25 @@ fn group_by_expression(i: &str) -> IResult<&str, ast::GroupByExpression, nom::er
 
 fn limit_expression(i: &str) -> IResult<&str, ast::LimitExpression, nom::error::Error<&str>> {
     map_res(
-        delimited(ws0, preceded(tuple((tag_no_case("limit"), ws1)), digit1), ws0),
+        delimited(
+            ws0,
+            preceded(tuple((tag_no_case("limit"), ws1)), terminated(digit1, keyword_boundary)),
+            ws0,
+        ),
         |limit: &str| limit.parse::<u32>().map(ast::LimitExpression::new),
     )(i)
 }
 
 fn offset_expression(i: &str) -> IResult<&str, ast::OffsetExpression, nom::error::Error<&str>> {
     map_res(
-        delimited(ws0, preceded(tuple((tag_no_case("offset"), ws1)), digit1), ws0),
+        delimited(
+            ws0,
+            preceded(
+                tuple((tag_no_case("offset"), ws1)),
+                terminated(digit1, keyword_boundary),
+            ),
+            ws0,
+        ),
         |offset: &str| offset.parse::<u32>().map(ast::OffsetExpression::new),
     )(i)
 }
@@ -913,7 +938,7 @@ fn ordering_term(i: &str) -> IResult<&str, ast::OrderingTerm, nom::error::Error<
 fn order_by_clause(i: &str) -> IResult<&str, ast::OrderByExpression, nom::error::Error<&str>> {
     map(
         preceded(
-            tuple((ws0, tag_no_case("order"), ws1, tag_no_case("by"), ws1)),
+            tuple((ws0, tag_no_case("order"), ws1, tag_no_case("by"), keyword_boundary, ws0)),
             terminated(separated_list1(delimited(ws0, char(','), ws0), ordering_term), ws0),
         ),
         ast::OrderByExpression::new,
@@ -1125,24 +1150,28 @@ fn parse_postfix_like<'a>(
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = ws1(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("ilike")(i) {
-                let (i, _) = ws1(i)?;
+                let (i, _) = keyword_boundary(i)?;
+                let (i, _) = ws0(i)?;
                 let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((i, ast::Expression::NotILike(Box::new(expr), Box::new(pattern))));
             }
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
-                let (i, _) = ws1(i)?;
+                let (i, _) = keyword_boundary(i)?;
+                let (i, _) = ws0(i)?;
                 let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((i, ast::Expression::NotLike(Box::new(expr), Box::new(pattern))));
             }
         }
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("ilike")(i) {
-        let (i, _) = ws1(i)?;
+        let (i, _) = keyword_boundary(i)?;
+        let (i, _) = ws0(i)?;
         let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
         return Ok((i, ast::Expression::ILike(Box::new(expr), Box::new(pattern))));
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
-        let (i, _) = ws1(i)?;
+        let (i, _) = keyword_boundary(i)?;
+        let (i, _) = ws0(i)?;
         let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
         return Ok((i, ast::Expression::Like(Box::new(expr), Box::new(pattern))));
     }
@@ -1223,7 +1252,8 @@ fn parse_postfix_between<'a>(
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = ws1(i) {
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("between")(i) {
-                let (i, _) = ws1(i)?;
+                let (i, _) = keyword_boundary(i)?;
+                let (i, _) = ws0(i)?;
                 let (i, lo) = parse_predicate_operand(i, precedence_table)?;
                 let (i, _) = ws0(i)?;
                 let (i, _) = terminated(tag_no_case("and"), keyword_boundary)(i)?;
@@ -1237,7 +1267,8 @@ fn parse_postfix_between<'a>(
         }
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("between")(i) {
-        let (i, _) = ws1(i)?;
+        let (i, _) = keyword_boundary(i)?;
+        let (i, _) = ws0(i)?;
         let (i, lo) = parse_predicate_operand(i, precedence_table)?;
         let (i, _) = ws0(i)?;
         let (i, _) = terminated(tag_no_case("and"), keyword_boundary)(i)?;
@@ -1418,7 +1449,7 @@ fn value_constructor(i: &str) -> IResult<&str, ast::SelectClause, nom::error::Er
     delimited(
         ws0,
         preceded(
-            pair(tag_no_case("value"), ws1),
+            tuple((tag_no_case("value"), keyword_boundary, ws0)),
             alt((
                 map(tuple_constructor, |v| {
                     ast::SelectClause::ValueConstructor(ast::ValueConstructor::TupleConstructor(v))
@@ -1446,7 +1477,8 @@ fn select_core(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error
     let _depth = DepthGuard::enter_weight(i, 3)?;
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("select")(i)?;
-    let (i, _) = ws1(i)?;
+    let (i, _) = keyword_boundary(i)?;
+    let (i, _) = ws0(i)?;
     let (i, distinct) = opt(|i| {
         let (i, _) = tag_no_case("distinct")(i)?;
         let (i, _) = alt((ws1, map(peek(tag("(")), |_| ())))(i)?;

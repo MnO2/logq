@@ -504,3 +504,80 @@ fn mid_file_reader_errors_include_exact_path_and_line_across_threads_and_formats
         "{stderr:#?}"
     );
 }
+
+#[test]
+fn diagnostics_handle_nested_oom_multiline_from_comment_agg_and_cte_bomb() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.jsonl");
+    let mut rows = String::new();
+    for i in 0..2_000usize {
+        rows.push_str(&format!("{{\"id\":{i},\"v\":\"v{i:06}_{}\"}}\n", "x".repeat(200)));
+    }
+    std::fs::write(&a, rows.as_bytes()).unwrap();
+    let a_arg = format!("a:jsonl={}", a.display());
+
+    // 1. MemoryBudgetExceeded inside a UNION ALL right-branch HashJoin must not print `--> query:1:1`.
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--max-memory",
+            "64KiB",
+            "--table",
+            &a_arg,
+            "SELECT id, v FROM a UNION ALL SELECT a1.id, a2.v FROM a AS a1 INNER JOIN a AS a2 ON a1.id = a2.id",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("query exceeded memory budget"), "{stderr:#?}");
+    assert!(!stderr.contains("--> query:1:1"), "bogus caret on OOM:\n{stderr}");
+
+    // 2. Multiline query with FROM must not suggest adding `from <table>`.
+    let stderr_multiline = run_query("SELECT a\nFROM it WHERE");
+    assert!(
+        !stderr_multiline.contains("add `from <table>`"),
+        "bogus FROM hint on multiline query:\n{stderr_multiline}"
+    );
+
+    // 3. `aggregate_offset` must ignore `sum(` inside string literals/comments and point at `avg(`.
+    let bad_avg = dir.path().join("bad_avg.jsonl");
+    std::fs::write(&bad_avg, "{\"bad\":\"text\"}\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--table",
+            &format!("it:jsonl={}", bad_avg.display()),
+            "SELECT '-- sum(x)', avg(bad) FROM it",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("query:1:21"),
+        "caret should point at `avg(` (col 21), not inside string literal:\n{stderr}"
+    );
+
+    // 4. Exponential CTE expansion fails cleanly at planning time instead of OOMing.
+    let mut cte_sql = String::from("WITH c0 AS (SELECT id FROM a)");
+    for i in 1..=26 {
+        cte_sql.push_str(&format!(
+            ", c{i} AS (SELECT id FROM c{} UNION ALL SELECT id FROM c{})",
+            i - 1,
+            i - 1
+        ));
+    }
+    cte_sql.push_str(" SELECT * FROM c26");
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["explain", "--table", &a_arg, &cte_sql])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "exponential CTE bomb should fail cleanly");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("plan size limit"), "{stderr:#?}");
+}

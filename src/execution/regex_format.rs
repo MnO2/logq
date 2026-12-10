@@ -99,6 +99,21 @@ impl RegexFormat {
         Self::from_definition(definition)
     }
 
+    pub(crate) fn schema_fields(&self) -> Vec<(String, String)> {
+        self.fields
+            .iter()
+            .map(|f| {
+                let ty = match &f.kind {
+                    CaptureType::String => "String".to_string(),
+                    CaptureType::Integer => "Int64".to_string(),
+                    CaptureType::Float => "Float64".to_string(),
+                    CaptureType::DateTime(fmt) => format!("DateTime ({fmt})"),
+                };
+                (f.name.clone(), ty)
+            })
+            .collect()
+    }
+
     /// The format of a table's format string: `clf`, `combined` or `regex:<definition file>`
     /// (`datasource::is_regex_format`).
     pub(crate) fn for_table(file_format: &str) -> Result<Self, RegexFormatError> {

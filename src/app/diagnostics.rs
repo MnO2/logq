@@ -80,10 +80,18 @@ fn syntax_hint(query: &str, offset: usize) -> Option<String> {
     let lowered_query = query.to_ascii_lowercase();
     let lowered_token = token.to_ascii_lowercase();
 
+    let spans = sql_code_spans(query);
+    let has_from_keyword = spans.iter().any(|&(start, end)| {
+        let slice = query[start..end].to_ascii_lowercase();
+        slice.match_indices("from").any(|(rel, _)| {
+            let abs = start + rel;
+            is_word_boundary(query, abs, abs + 4)
+        })
+    });
     if lowered_query.starts_with("select from ") {
         return Some("add an expression between `select` and `from`".to_string());
     }
-    if lowered_query.starts_with("select ") && !lowered_query.contains(" from ") {
+    if lowered_query.starts_with("select ") && !has_from_keyword {
         return Some("add `from <table>` after the select list".to_string());
     }
     match lowered_token.as_str() {
@@ -247,7 +255,38 @@ pub(super) fn render_planning_error(
         }
         ParseError::InvalidArguments(details) => {
             let lowered = details.to_ascii_lowercase();
-            if lowered.contains("order by") {
+            if lowered.contains("having") {
+                (
+                    find_identifier(query, "having"),
+                    "invalid HAVING clause",
+                    Some("HAVING aggregates require an explicit GROUP BY or an aggregate in SELECT".to_string()),
+                )
+            } else if lowered.contains("percentile_disc") || lowered.contains("approx_percentile") {
+                let name = details.split_whitespace().next().unwrap_or("");
+                (
+                    find_identifier(query, name),
+                    "invalid percentile aggregate",
+                    Some("use `percentile_disc(p) WITHIN GROUP (ORDER BY col)`".to_string()),
+                )
+            } else if lowered.contains("duplicate cte") {
+                (
+                    find_identifier(query, "with"),
+                    "duplicate CTE name",
+                    Some("each CTE in a WITH clause must have a distinct name".to_string()),
+                )
+            } else if lowered.contains("plan size limit") {
+                (
+                    find_identifier(query, "with"),
+                    "query plan size limit exceeded",
+                    Some("reduce repeated CTE expansion depth".to_string()),
+                )
+            } else if lowered.contains("select value") {
+                (
+                    find_identifier(query, "value"),
+                    "invalid SELECT VALUE clause",
+                    Some("check the SELECT VALUE expression and GROUP BY compatibility".to_string()),
+                )
+            } else if lowered.contains("order by") {
                 (
                     find_identifier(query, "order"),
                     "invalid ORDER BY clause",
@@ -258,12 +297,6 @@ pub(super) fn render_planning_error(
                     find_identifier(query, "group"),
                     "invalid GROUP BY clause",
                     Some("check GROUP BY columns, positions, and expressions".to_string()),
-                )
-            } else if lowered.contains("where") {
-                (
-                    find_identifier(query, "where"),
-                    "invalid WHERE clause",
-                    Some("aggregate functions belong in SELECT or HAVING, not WHERE".to_string()),
                 )
             } else if lowered.contains("set operation")
                 || lowered.contains("union")
@@ -276,12 +309,6 @@ pub(super) fn render_planning_error(
                         .max(find_identifier(query, "except")),
                     "invalid set operation",
                     Some("all branches of a set operation must return the same number of columns".to_string()),
-                )
-            } else if lowered.contains("select value") {
-                (
-                    find_identifier(query, "value"),
-                    "invalid SELECT VALUE clause",
-                    Some("check the SELECT VALUE expression and GROUP BY compatibility".to_string()),
                 )
             } else {
                 let name = details.split_whitespace().next().unwrap_or("");
@@ -433,27 +460,32 @@ fn expression_offset(query: &str) -> usize {
     best.unwrap_or(0)
 }
 
-/// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`).
+/// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`),
+/// searching only SQL code spans (skipping comments and string literals).
 fn aggregate_offset(query: &str) -> usize {
-    let lowered = query.to_ascii_lowercase();
-    ["sum", "avg", "approx_percentile"]
-        .into_iter()
-        .filter_map(|name| {
-            lowered.match_indices(name).map(|(offset, _)| offset).find(|&offset| {
-                let word_start = !lowered[..offset]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
-                word_start && lowered[offset + name.len()..].trim_start().starts_with('(')
-            })
-        })
-        .min()
-        .unwrap_or(0)
+    let spans = sql_code_spans(query);
+    let mut best: Option<usize> = None;
+    for &(start, end) in &spans {
+        let lowered_slice = query[start..end].to_ascii_lowercase();
+        for name in ["sum", "avg", "approx_percentile"] {
+            for (rel, _) in lowered_slice.match_indices(name) {
+                let abs = start + rel;
+                let abs_end = abs + name.len();
+                if is_word_boundary(query, abs, abs_end) && query[abs_end..].trim_start().starts_with('(') {
+                    best = Some(best.map_or(abs, |cur| cur.min(abs)));
+                }
+            }
+        }
+    }
+    best.unwrap_or(0)
 }
 
 pub(super) fn render_runtime_error(query: &str, error: execution::types::StreamError) -> AppError {
     use execution::types::{AggregateError, CreateStreamError, ExpressionError, StreamError};
 
+    if let StreamError::Get(CreateStreamError::Stream(inner)) = error {
+        return render_runtime_error(query, *inner);
+    }
     // Input/reader/I/O and resource-limit failures belong to the input data, files, or runtime
     // budget, not to column 1 of the SQL query.
     if matches!(

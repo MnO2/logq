@@ -12,7 +12,29 @@ use crate::execution::stream::{
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
+use std::cell::Cell;
 use std::sync::Arc;
+
+thread_local! {
+    /// Active while constructing streams for a spooled multi-read `stdin` plan under
+    /// `LOGQ_STDIN_ROW_READER=1` so rewriting `Stdin` to `File` preserves row-reader parity.
+    static FORCE_ROW_PIPELINE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ForceRowGuard(bool);
+
+impl ForceRowGuard {
+    fn enter() -> Self {
+        let prev = FORCE_ROW_PIPELINE.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for ForceRowGuard {
+    fn drop(&mut self) {
+        FORCE_ROW_PIPELINE.with(|c| c.set(self.0));
+    }
+}
 
 /// Normalize auto once at the query boundary; worker queues remain bounded.
 pub(crate) fn resolve_threads(requested: usize) -> usize {
@@ -258,14 +280,10 @@ impl Node {
         if self.stdin_reads() > 1 {
             let spool = Arc::new(stdin_spool::spool_stdin_to_tempfile()?);
             let spooled = self.with_stdin_rewritten_to_file(spool.path());
-            let stream = spooled.get_execution_stream_with_context(
-                variables,
-                registry,
-                threads,
-                memory,
-                required_roots,
-                parent_scoped,
-            )?;
+            let _force_row = (!crate::execution::datasource::stdin_reads_in_batches("")).then(ForceRowGuard::enter);
+            let stream = spooled
+                .get_execution_stream_with_context(variables, registry, threads, memory, required_roots, parent_scoped)
+                .map_err(|e| stdin_spool::sanitize_create_error(e, spool.path()))?;
             return Ok(stream.with_stdin_spool(spool));
         }
         if self.has_subquery_formula() {
@@ -292,10 +310,13 @@ impl Node {
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
             }
         }
+        let force_row = FORCE_ROW_PIPELINE.with(|c| c.get());
         // `SELECT *` over JSONL files: filter and sort on the columns those read, and decode
         // the full records only for the rows that are returned.
-        if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory) {
-            return stream;
+        if !force_row {
+            if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory) {
+                return stream;
+            }
         }
         // Try batch pipeline first for supported node patterns.
         // Skip for bare DataSource — the columnar round-trip (parse to columns →
@@ -303,7 +324,8 @@ impl Node {
         // when there's no downstream operator (Filter, GroupBy) that benefits.
         let own_scoped = crate::execution::field_analysis::extract_scoped_projections(self);
         let effective_scoped = parent_scoped.or(own_scoped.as_ref());
-        if !matches!(self, Node::DataSource(..))
+        if !force_row
+            && !matches!(self, Node::DataSource(..))
             && self
                 .batch_support_with_memory(
                     required_roots.is_some(),

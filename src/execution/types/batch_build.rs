@@ -842,7 +842,7 @@ impl Node {
             join_type == LogicalJoinType::Full,
         ) {
             Ok(t) => t,
-            Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
+            Err(e) => return Some(Err(CreateStreamError::from(e))),
         };
         let left_fields = left.compute_required_fields_for_batch();
         let left_stream = match left.try_get_batch_limited(
@@ -1006,7 +1006,7 @@ impl Node {
         );
         let bag = match crate::execution::batch_setop::RightRowBag::build_or_spill(right_stream, memory.clone()) {
             Ok(bag) => bag,
-            Err(e) => return Some(Err(CreateStreamError::Stream(Box::new(e)))),
+            Err(e) => return Some(Err(CreateStreamError::from(e))),
         };
         let left_fields = left.compute_required_fields_for_batch();
         let left_stream = match left.try_get_batch_limited(

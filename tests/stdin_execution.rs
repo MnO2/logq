@@ -561,3 +561,57 @@ fn parallel_hash_join_budget_fallback_does_not_reopen_stdin() {
     );
     assert_eq!(spill_out.stdout, ref_out.stdout);
 }
+
+#[test]
+fn multi_read_stdin_parse_errors_report_stdin_origin_and_limit_zero_does_not_block() {
+    // 1. Multi-read stdin parse errors must report `stdin:2`, never the internal temp file path.
+    let bad_stdin = b"{\"a\":1}\n{bad\n";
+    let err_out = run(
+        &[
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "t:jsonl=stdin",
+            "SELECT a FROM t UNION ALL SELECT a FROM t",
+        ],
+        Some(bad_stdin),
+    );
+    assert!(!err_out.status.success());
+    let stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(stderr.contains("stdin:2:"), "expected stdin:2 in stderr, got: {stderr}");
+    assert!(
+        !stderr.contains("logq-stdin-"),
+        "temp spool path leaked into stderr: {stderr}"
+    );
+
+    // 2. `(SELECT a FROM t LIMIT 0) UNION ALL (SELECT a FROM t LIMIT 0)` must not block on open stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            "t:jsonl=stdin",
+            "(SELECT a FROM t LIMIT 0) UNION ALL (SELECT a FROM t LIMIT 0)",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin_pipe = child.stdin.take().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "multi-read LIMIT 0 over open stdin hung waiting for EOF"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(stdin_pipe);
+    assert!(status.success(), "multi-read LIMIT 0 failed: {status:?}");
+}

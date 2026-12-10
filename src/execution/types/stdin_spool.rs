@@ -86,6 +86,7 @@ impl Node {
             Node::Filter(child, f) => child.stdin_reads() + formula(f),
             Node::Map(list, child) => list.iter().map(named).sum::<usize>() + child.stdin_reads(),
             Node::GroupBy(_, aggs, child) => aggs.iter().map(aggregate).sum::<usize>() + child.stdin_reads(),
+            Node::Limit(0, _) => 0,
             Node::Limit(_, child)
             | Node::Offset(_, child)
             | Node::OrderBy(_, _, child)
@@ -320,16 +321,42 @@ pub(super) fn spool_stdin_to_tempfile() -> CreateStreamResult<tempfile::NamedTem
     Ok(temp)
 }
 
+/// Replace the internal temporary spool path with `"stdin"` in reader/IO errors so user-facing
+/// diagnostics still attribute errors to `stdin:<line>`.
+pub(super) fn sanitize_create_error(err: CreateStreamError, spool_path: &Path) -> CreateStreamError {
+    let needle = spool_path.display().to_string();
+    match err {
+        CreateStreamError::Io(msg) => CreateStreamError::Io(msg.replace(&needle, "stdin")),
+        CreateStreamError::Reader(msg) => CreateStreamError::Reader(msg.replace(&needle, "stdin")),
+        CreateStreamError::Stream(inner) => {
+            CreateStreamError::Stream(Box::new(sanitize_stream_error(*inner, spool_path)))
+        }
+        CreateStreamError::MemoryBudgetExceeded => CreateStreamError::MemoryBudgetExceeded,
+    }
+}
+
+pub(super) fn sanitize_stream_error(err: StreamError, spool_path: &Path) -> StreamError {
+    let needle = spool_path.display().to_string();
+    match err {
+        StreamError::Reader(msg) => StreamError::Reader(msg.replace(&needle, "stdin")),
+        StreamError::Get(inner) => StreamError::Get(sanitize_create_error(inner, spool_path)),
+        StreamError::General(msg) => StreamError::General(msg.replace(&needle, "stdin")),
+        other => other,
+    }
+}
+
 /// Transparent guard keeping the spooled `stdin` temp file alive until the inner `RecordStream`
 /// is dropped (`inner` is declared first so readers close before the file is unlinked).
 struct TempStdinRecordStream {
     inner: Box<dyn RecordStream>,
-    _spool: Arc<tempfile::NamedTempFile>,
+    spool: Arc<tempfile::NamedTempFile>,
 }
 
 impl RecordStream for TempStdinRecordStream {
     fn next(&mut self) -> StreamResult<Option<Record>> {
-        self.inner.next()
+        self.inner
+            .next()
+            .map_err(|e| sanitize_stream_error(e, self.spool.path()))
     }
 
     fn close(&self) {
@@ -349,12 +376,14 @@ impl RecordStream for TempStdinRecordStream {
 /// is dropped (`inner` is declared first so readers/workers close before the file is unlinked).
 struct TempStdinBatchStream {
     inner: Box<dyn BatchStream>,
-    _spool: Arc<tempfile::NamedTempFile>,
+    spool: Arc<tempfile::NamedTempFile>,
 }
 
 impl BatchStream for TempStdinBatchStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        self.inner.next_batch()
+        self.inner
+            .next_batch()
+            .map_err(|e| sanitize_stream_error(e, self.spool.path()))
     }
 
     fn schema(&self) -> &BatchSchema {
@@ -381,14 +410,12 @@ impl BatchStream for TempStdinBatchStream {
 impl ExecutionStream {
     pub(super) fn with_stdin_spool(self, spool: Arc<tempfile::NamedTempFile>) -> Self {
         match self {
-            ExecutionStream::Rows(inner) => {
-                ExecutionStream::Rows(Box::new(TempStdinRecordStream { inner, _spool: spool }))
-            }
+            ExecutionStream::Rows(inner) => ExecutionStream::Rows(Box::new(TempStdinRecordStream { inner, spool })),
             ExecutionStream::Batches(inner) => {
-                ExecutionStream::Batches(Box::new(TempStdinBatchStream { inner, _spool: spool }))
+                ExecutionStream::Batches(Box::new(TempStdinBatchStream { inner, spool }))
             }
             ExecutionStream::StarLines(inner) => {
-                ExecutionStream::StarLines(Box::new(TempStdinBatchStream { inner, _spool: spool }))
+                ExecutionStream::StarLines(Box::new(TempStdinBatchStream { inner, spool }))
             }
         }
     }

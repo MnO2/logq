@@ -79,6 +79,44 @@ impl Node {
         }
     }
 
+    /// Count logical plan nodes up to `cap`, stopping early so exponential CTE expansions
+    /// can be rejected before cloning huge trees.
+    pub(crate) fn node_count_capped(&self, cap: usize) -> usize {
+        fn visit(node: &Node, acc: &mut usize, cap: usize) {
+            if *acc >= cap {
+                return;
+            }
+            *acc += 1;
+            match node {
+                Node::DataSource(..) => {}
+                Node::Filter(_, child)
+                | Node::Map(_, child)
+                | Node::GroupBy(_, _, child)
+                | Node::Limit(_, child)
+                | Node::Offset(_, child)
+                | Node::OrderBy(_, _, child)
+                | Node::Distinct(child)
+                | Node::Alias(_, _, child) => visit(child, acc, cap),
+                Node::CrossJoin(l, r)
+                | Node::LeftJoin(l, r, _)
+                | Node::FullJoin(l, r, _)
+                | Node::Union(l, r)
+                | Node::Intersect(l, r, _)
+                | Node::Except(l, r, _) => {
+                    visit(l, acc, cap);
+                    visit(r, acc, cap);
+                }
+                Node::HashJoin { left, right, .. } => {
+                    visit(left, acc, cap);
+                    visit(right, acc, cap);
+                }
+            }
+        }
+        let mut count = 0;
+        visit(self, &mut count, cap);
+        count
+    }
+
     pub(crate) fn physical(&self) -> (Box<execution::Node>, common::Variables) {
         match self {
             Node::DataSource(data_source, bindings) => {

@@ -69,17 +69,33 @@ enum Commands {
     Schema {
         /// Log format.
         r#type: Option<String>,
+        /// TOML format definition file (required when format is `regex`).
+        #[arg(long = "format-file")]
+        format_file: Option<PathBuf>,
     },
 }
 
 fn print_help(command: Option<&str>) {
     let mut cli = Cli::command();
-    if let Some(command) = command {
-        cli.find_subcommand_mut(command).unwrap().print_help().unwrap();
+    let mut stdout = std::io::stdout().lock();
+    let res = if let Some(command) = command {
+        cli.find_subcommand_mut(command)
+            .unwrap()
+            .write_help(&mut stdout)
+            .and_then(|_| writeln!(stdout))
+            .and_then(|_| stdout.flush())
     } else {
-        cli.print_help().unwrap();
+        cli.write_help(&mut stdout)
+            .and_then(|_| writeln!(stdout))
+            .and_then(|_| stdout.flush())
+    };
+    if let Err(error) = res {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("{error}");
+        std::process::exit(1);
     }
-    println!();
 }
 
 fn print_schema_table(table: &Table) {
@@ -173,7 +189,8 @@ where
         let (table_name, file_format) = table_and_format
             .split_once(':')
             .ok_or_else(|| AppError::InvalidTableSpecString(table_spec_string.to_string()))?;
-        if table_name.is_empty() || !table_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        let valid_table_name = !table_name.is_empty() && table_name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !valid_table_name {
             return Err(AppError::InvalidTableSpecString(table_spec_string.to_string()));
         }
         if ![
@@ -205,7 +222,9 @@ where
                     let entries = glob::glob(item).map_err(|_| AppError::InvalidGlobPattern(item.to_string()))?;
                     let mut matched = Vec::new();
                     for entry in entries {
-                        matched.push(entry.map_err(|_| AppError::InvalidGlobPattern(item.to_string()))?);
+                        matched.push(entry.map_err(|e| {
+                            AppError::CreateStream(execution::types::CreateStreamError::Io(e.to_string()))
+                        })?);
                     }
                     if matched.is_empty() {
                         return Err(AppError::NoFilesMatched(item.to_string()));
@@ -335,56 +354,28 @@ fn main() {
                 print_help(Some("explain"));
             }
         }
-        Some(Commands::Schema { r#type }) => {
+        Some(Commands::Schema { r#type, format_file }) => {
             if let Some(type_str) = r#type {
-                if type_str == "elb" {
-                    let schema = execution::datasource::ClassicLoadBalancerLogField::schema();
-                    let mut table = Table::new();
-                    for (field, datatype) in schema.iter() {
-                        table.add_row(Row::new(vec![
-                            Cell::new(&field.to_string()),
-                            Cell::new(&datatype.to_string()),
-                        ]));
+                match execution::datasource::schema_fields_for_format(&type_str, format_file.as_deref()) {
+                    Ok(fields) => {
+                        let mut table = Table::new();
+                        for (field, datatype) in fields {
+                            table.add_row(Row::new(vec![Cell::new(&field), Cell::new(&datatype)]));
+                        }
+                        print_schema_table(&table);
                     }
-                    print_schema_table(&table);
-                } else if type_str == "alb" {
-                    let schema = execution::datasource::ApplicationLoadBalancerLogField::schema();
-                    let mut table = Table::new();
-                    for (field, datatype) in schema.iter() {
-                        table.add_row(Row::new(vec![
-                            Cell::new(&field.to_string()),
-                            Cell::new(&datatype.to_string()),
-                        ]));
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        std::process::exit(1);
                     }
-                    print_schema_table(&table);
-                } else if type_str == "s3" {
-                    let schema = execution::datasource::S3Field::schema();
-                    let mut table = Table::new();
-                    for (field, datatype) in schema.iter() {
-                        table.add_row(Row::new(vec![
-                            Cell::new(&field.to_string()),
-                            Cell::new(&datatype.to_string()),
-                        ]));
-                    }
-                    print_schema_table(&table);
-                } else if type_str == "squid" {
-                    let schema = execution::datasource::SquidLogField::schema();
-                    let mut table = Table::new();
-                    for (field, datatype) in schema.iter() {
-                        table.add_row(Row::new(vec![
-                            Cell::new(&field.to_string()),
-                            Cell::new(&datatype.to_string()),
-                        ]));
-                    }
-                    print_schema_table(&table);
-                } else {
-                    eprintln!("Unknown log format");
-                    std::process::exit(1);
                 }
             } else {
                 let mut stdout = std::io::stdout().lock();
-                if let Err(error) = writeln!(stdout, "The supported log format\n* elb\n* alb\n* squid\n* s3")
-                    .and_then(|_| stdout.flush())
+                if let Err(error) = writeln!(
+                    stdout,
+                    "The supported log formats:\n* elb\n* alb\n* squid\n* s3\n* clf\n* combined\n* regex (with --format-file)"
+                )
+                .and_then(|_| stdout.flush())
                 {
                     if error.kind() == std::io::ErrorKind::BrokenPipe {
                         std::process::exit(0);
