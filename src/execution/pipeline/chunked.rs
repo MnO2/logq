@@ -12,7 +12,7 @@ use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::csv_batch_scan::{CsvBatchScanOperator, read_csv_header_with_lines};
-use crate::execution::datasource::{InputOrigin, ReaderError};
+use crate::execution::datasource::{ErrorTracker, InputOrigin, ReaderError};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -55,10 +55,12 @@ pub(crate) fn csv_parallel_threshold() -> u64 {
 pub(crate) enum ChunkFormat {
     Json {
         projection: JsonProjection,
+        error_tracker: ErrorTracker,
     },
     Delimited {
         delimiter: u8,
         projection: JsonProjection,
+        error_tracker: ErrorTracker,
     },
     Regex {
         scan: RegexScan,
@@ -68,6 +70,7 @@ pub(crate) enum ChunkFormat {
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
         pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+        error_tracker: ErrorTracker,
     },
 }
 
@@ -109,6 +112,7 @@ impl ChunkFormat {
 
     pub(crate) fn open_chunk(&self, chunk: StreamChunk, cancelled: Arc<AtomicBool>) -> Box<dyn BatchStream> {
         let csv_headers = chunk.csv_headers;
+        let strip_bom = chunk.start_line == 1;
         let origin = Some(InputOrigin::known(chunk.source_label, chunk.start_line));
         let reader = ChunkReader {
             cursor: io::Cursor::new(chunk.data),
@@ -117,10 +121,20 @@ impl ChunkFormat {
             terminal_read_error: chunk.terminal_read_error,
         };
         match self {
-            ChunkFormat::Json { projection } => {
-                Box::new(JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone()).with_origin(origin))
-            }
-            ChunkFormat::Delimited { delimiter, projection } => {
+            ChunkFormat::Json {
+                projection,
+                error_tracker,
+            } => Box::new(
+                JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
+                    .with_origin(origin)
+                    .with_strip_leading_bom(strip_bom)
+                    .with_error_tracker(error_tracker.clone()),
+            ),
+            ChunkFormat::Delimited {
+                delimiter,
+                projection,
+                error_tracker,
+            } => {
                 let headers = csv_headers.expect("delimited chunk carries parsed header row");
                 Box::new(
                     CsvBatchScanOperator::new_projected_with_headers(
@@ -129,7 +143,8 @@ impl ChunkFormat {
                         headers,
                         projection.clone(),
                     )
-                    .with_origin(origin),
+                    .with_origin(origin)
+                    .with_error_tracker(error_tracker.clone()),
                 )
             }
             ChunkFormat::Regex { scan } => Box::new(scan.open(Box::new(reader)).with_origin(origin)),
@@ -138,6 +153,7 @@ impl ChunkFormat {
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
+                error_tracker,
             } => Box::new(
                 BatchScanOperator::new(
                     Box::new(reader),
@@ -146,7 +162,8 @@ impl ChunkFormat {
                     filter_fields.clone(),
                     pushed_predicate.clone(),
                 )
-                .with_origin(origin),
+                .with_origin(origin)
+                .with_error_tracker(error_tracker.clone()),
             ),
         }
     }

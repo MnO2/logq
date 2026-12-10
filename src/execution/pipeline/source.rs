@@ -10,7 +10,7 @@ use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope
 use crate::execution::batch_hash_join::BucketJoinSource;
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::csv_batch_scan::CsvBatchScanOperator;
-use crate::execution::datasource::InputOrigin;
+use crate::execution::datasource::{ErrorTracker, InputOrigin};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -333,6 +333,7 @@ struct JsonFileScan {
     path: PathBuf,
     schema: BatchSchema,
     projection: JsonProjection,
+    error_tracker: ErrorTracker,
     cancelled: Arc<AtomicBool>,
     stream: Option<JsonBatchScanOperator>,
 }
@@ -356,7 +357,8 @@ impl BatchStream for JsonFileScan {
                     )),
                     self.projection.clone(),
                 )
-                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
+                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1)))
+                .with_error_tracker(self.error_tracker.clone()),
             );
         }
         self.stream.as_mut().unwrap().next_batch()
@@ -380,6 +382,7 @@ struct CsvFileScan {
     delimiter: u8,
     schema: BatchSchema,
     projection: JsonProjection,
+    error_tracker: ErrorTracker,
     cancelled: Arc<AtomicBool>,
     stream: Option<CsvBatchScanOperator>,
 }
@@ -404,7 +407,8 @@ impl BatchStream for CsvFileScan {
                     self.delimiter,
                     self.projection.clone(),
                 )
-                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
+                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1)))
+                .with_error_tracker(self.error_tracker.clone()),
             );
         }
         self.stream.as_mut().unwrap().next_batch()
@@ -474,6 +478,7 @@ struct FixedFileScan {
     projected_fields: Vec<usize>,
     filter_fields: Vec<usize>,
     pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+    error_tracker: ErrorTracker,
     cancelled: Arc<AtomicBool>,
     stream: Option<BatchScanOperator>,
 }
@@ -500,7 +505,8 @@ impl BatchStream for FixedFileScan {
                     self.filter_fields.clone(),
                     self.pushed_predicate.clone(),
                 )
-                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1))),
+                .with_origin(Some(InputOrigin::known(self.path.display().to_string(), 1)))
+                .with_error_tracker(self.error_tracker.clone()),
             );
         }
         self.stream.as_mut().unwrap().next_batch()
@@ -523,6 +529,7 @@ pub(crate) enum PipelineSource {
     FileJson {
         input: Arc<FileInput>,
         projection: JsonProjection,
+        error_tracker: ErrorTracker,
     },
     FileFixed {
         input: Arc<FileInput>,
@@ -530,6 +537,7 @@ pub(crate) enum PipelineSource {
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
         pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+        error_tracker: ErrorTracker,
     },
     /// Multi-file fixed-format shards (`elb`, `alb`, `s3`, `squid`), one shard per task.
     FixedFiles {
@@ -538,16 +546,19 @@ pub(crate) enum PipelineSource {
         projected_fields: Vec<usize>,
         filter_fields: Vec<usize>,
         pushed_predicate: Option<(Formula, Variables, Arc<FunctionRegistry>)>,
+        error_tracker: ErrorTracker,
     },
     JsonFiles {
         paths: Arc<Vec<PathBuf>>,
         projection: JsonProjection,
+        error_tracker: ErrorTracker,
     },
     /// Multi-file CSV/TSV shards, one shard per task.
     CsvFiles {
         paths: Arc<Vec<PathBuf>>,
         delimiter: u8,
         projection: JsonProjection,
+        error_tracker: ErrorTracker,
     },
     /// One plain file of a regex format (`clf`, `combined`, `--format-file`).
     FileRegex { input: Arc<FileInput>, scan: RegexScan },
@@ -691,11 +702,21 @@ impl PipelineSource {
         cancelled: Arc<AtomicBool>,
     ) -> Box<dyn BatchStream> {
         match self {
-            PipelineSource::FileJson { input, projection } => {
+            PipelineSource::FileJson {
+                input,
+                projection,
+                error_tracker,
+            } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
+                let strip_bom = cell.start == 0;
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
                 let origin = reader.origin();
-                Box::new(JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone()).with_origin(origin))
+                Box::new(
+                    JsonBatchScanOperator::new_projected(Box::new(reader), projection.clone())
+                        .with_origin(origin)
+                        .with_strip_leading_bom(strip_bom)
+                        .with_error_tracker(error_tracker.clone()),
+                )
             }
             PipelineSource::FileFixed {
                 input,
@@ -703,6 +724,7 @@ impl PipelineSource {
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
+                error_tracker,
             } => {
                 let cell = Self::cell(input.len(), morsel_id, total_morsels, morsel_bytes, split);
                 let reader = FileRangeReader::new(input.clone(), cell, cancelled);
@@ -715,7 +737,8 @@ impl PipelineSource {
                         filter_fields.clone(),
                         pushed_predicate.clone(),
                     )
-                    .with_origin(origin),
+                    .with_origin(origin)
+                    .with_error_tracker(error_tracker.clone()),
                 )
             }
             PipelineSource::FixedFiles {
@@ -724,6 +747,7 @@ impl PipelineSource {
                 projected_fields,
                 filter_fields,
                 pushed_predicate,
+                error_tracker,
             } => Box::new(FixedFileScan {
                 path: paths[morsel_id].clone(),
                 schema: self.schema(),
@@ -731,13 +755,19 @@ impl PipelineSource {
                 projected_fields: projected_fields.clone(),
                 filter_fields: filter_fields.clone(),
                 pushed_predicate: pushed_predicate.clone(),
+                error_tracker: error_tracker.clone(),
                 cancelled,
                 stream: None,
             }),
-            PipelineSource::JsonFiles { paths, projection } => Box::new(JsonFileScan {
+            PipelineSource::JsonFiles {
+                paths,
+                projection,
+                error_tracker,
+            } => Box::new(JsonFileScan {
                 path: paths[morsel_id].clone(),
                 schema: self.schema(),
                 projection: projection.clone(),
+                error_tracker: error_tracker.clone(),
                 cancelled,
                 stream: None,
             }),
@@ -745,11 +775,13 @@ impl PipelineSource {
                 paths,
                 delimiter,
                 projection,
+                error_tracker,
             } => Box::new(CsvFileScan {
                 path: paths[morsel_id].clone(),
                 delimiter: *delimiter,
                 schema: self.schema(),
                 projection: projection.clone(),
+                error_tracker: error_tracker.clone(),
                 cancelled,
                 stream: None,
             }),

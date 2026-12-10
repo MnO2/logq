@@ -10,7 +10,7 @@ use crate::common::types::{Value, Variables};
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
-use crate::execution::datasource::{InputOrigin, ReaderError, ReaderResult};
+use crate::execution::datasource::{ErrorTracker, InputOrigin, ReaderError, ReaderResult};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::stream::Record;
@@ -149,6 +149,30 @@ impl CsvRecordReader {
             self.pending_pos += amount;
         } else {
             reader.consume(amount);
+        }
+    }
+
+    /// Discard bytes up to and including the next `\n` (or EOF) to resynchronize after a
+    /// malformed CSV record when `--on-error skip` is enabled.
+    pub(crate) fn discard_to_newline(&mut self, reader: &mut dyn BufRead) -> ReaderResult<()> {
+        loop {
+            let (nl_opt, chunk_len, from_pending) = {
+                let (chunk, from_pending) = self.peek_chunk(reader)?;
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                (memchr::memchr(b'\n', chunk), chunk.len(), from_pending)
+            };
+            match nl_opt {
+                Some(pos) => {
+                    self.consume_chunk(reader, from_pending, pos + 1);
+                    self.newlines_seen += 1;
+                    return Ok(());
+                }
+                None => {
+                    self.consume_chunk(reader, from_pending, chunk_len);
+                }
+            }
         }
     }
 
@@ -508,6 +532,7 @@ pub(crate) struct CsvRowReader {
     headers: Option<Vec<String>>,
     keep_col: Vec<bool>,
     done: bool,
+    error_tracker: ErrorTracker,
 }
 
 impl CsvRowReader {
@@ -519,7 +544,13 @@ impl CsvRowReader {
             headers: None,
             keep_col: Vec::new(),
             done: false,
+            error_tracker: ErrorTracker::default(),
         }
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
+        self
     }
 
     #[cfg(test)]
@@ -569,45 +600,65 @@ impl CsvRowReader {
             self.keep_col = keep_col;
         }
 
-        if !self
-            .record_reader
-            .read_record(rdr, &mut self.record)
-            .map_err(|e| wrap(e, self.record_reader.record_start_line()))?
-        {
-            self.done = true;
-            return Ok(None);
-        }
+        loop {
+            match self.record_reader.read_record(rdr, &mut self.record) {
+                Ok(false) => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Ok(true) => {}
+                Err(ReaderError::CsvParse(_)) if self.error_tracker.is_skip() => {
+                    self.record_reader
+                        .discard_to_newline(rdr)
+                        .map_err(|e| wrap(e, self.record_reader.record_start_line()))?;
+                    self.error_tracker.record_skipped();
+                    continue;
+                }
+                Err(e) => {
+                    return Err(wrap(e, self.record_reader.record_start_line()));
+                }
+            }
 
-        let headers = self.headers.as_ref().unwrap();
-        let num_fields = self.record.len();
+            let headers = self.headers.as_ref().unwrap();
+            let num_fields = self.record.len();
 
-        // Validate UTF-8 on every field of the row (including unprojected and trailing extra fields)
-        // so parse errors never depend on which columns a query projects.
-        for i in 0..num_fields {
-            let (bytes, _) = self.record.field_bytes(i);
-            if std::str::from_utf8(bytes).is_err() {
+            // Validate UTF-8 on every field of the row (including unprojected and trailing extra fields)
+            // so parse errors never depend on which columns a query projects.
+            let mut invalid_utf8 = false;
+            for i in 0..num_fields {
+                let (bytes, _) = self.record.field_bytes(i);
+                if std::str::from_utf8(bytes).is_err() {
+                    invalid_utf8 = true;
+                    break;
+                }
+            }
+            if invalid_utf8 {
+                if self.error_tracker.is_skip() {
+                    self.error_tracker.record_skipped();
+                    continue;
+                }
                 return Err(wrap(
                     ReaderError::CsvParse("invalid UTF-8 in CSV field".to_string()),
                     self.record_reader.record_start_line(),
                 ));
             }
-        }
 
-        let mut vars = Variables::with_capacity(headers.len());
-        for (i, header) in headers.iter().enumerate() {
-            if !self.keep_col[i] {
-                continue;
+            let mut vars = Variables::with_capacity(headers.len());
+            for (i, header) in headers.iter().enumerate() {
+                if !self.keep_col[i] {
+                    continue;
+                }
+                if i < num_fields {
+                    let (bytes, quoted) = self.record.field_bytes(i);
+                    // Already validated above.
+                    let s = std::str::from_utf8(bytes).expect("validated UTF-8");
+                    vars.insert(header.clone(), cell_str_to_value(s, quoted));
+                } else {
+                    vars.insert(header.clone(), Value::Null);
+                }
             }
-            if i < num_fields {
-                let (bytes, quoted) = self.record.field_bytes(i);
-                // Already validated above.
-                let s = std::str::from_utf8(bytes).expect("validated UTF-8");
-                vars.insert(header.clone(), cell_str_to_value(s, quoted));
-            } else {
-                vars.insert(header.clone(), Value::Null);
-            }
+            return Ok(Some(Record::new_with_variables(vars)));
         }
-        Ok(Some(Record::new_with_variables(vars)))
     }
 }
 
@@ -628,6 +679,7 @@ pub(crate) struct CsvBatchScanOperator {
     done: bool,
     dictionary: bool,
     origin: Option<InputOrigin>,
+    error_tracker: ErrorTracker,
 }
 
 impl CsvBatchScanOperator {
@@ -678,6 +730,7 @@ impl CsvBatchScanOperator {
             done: false,
             dictionary: false,
             origin: None,
+            error_tracker: ErrorTracker::default(),
         }
     }
 
@@ -707,11 +760,17 @@ impl CsvBatchScanOperator {
             done: false,
             dictionary: false,
             origin: None,
+            error_tracker: ErrorTracker::default(),
         }
     }
 
     pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
         self.origin = origin;
+        self
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
         self
     }
 
@@ -762,97 +821,117 @@ impl CsvBatchScanOperator {
     /// UTF-8 once over the line and SIMD-scan delimiters, skipping unprojected columns with
     /// zero copies. Quoted rows and buffer-straddling rows fall back to `CsvRecordReader`.
     fn scan_row(&mut self, columns: &mut [JsonColumnBuilder]) -> StreamResult<Option<()>> {
-        let col_map = self.col_map.as_ref().expect("headers initialized");
-
-        if !self.record_reader.has_pending() {
-            let window = match await_fill_buf(&mut *self.reader) {
-                Ok(w) => w,
-                Err(err) => return Err(self.format_error(None, &err.detail())),
-            };
-            if window.is_empty() {
-                return Ok(None);
-            }
-            if let Some(nl) = memchr::memchr(b'\n', window) {
-                let line = &window[..nl];
-                if memchr::memchr(b'"', line).is_none() {
-                    let row_line = self.record_reader.newlines_seen();
-                    let line_end = if nl > 0 && line[nl - 1] == b'\r' { nl - 1 } else { nl };
-                    let Ok(line_str) = std::str::from_utf8(&line[..line_end]) else {
-                        self.reader.consume(nl + 1);
-                        self.record_reader.advance_newlines(1);
-                        return Err(self.format_error(Some(row_line), "invalid CSV/TSV input"));
-                    };
-                    for col in columns.iter_mut() {
-                        col.begin_row();
-                    }
-                    if self.has_projected_cols {
-                        let bytes = line_str.as_bytes();
-                        let mut start = 0usize;
-                        let mut field_idx = 0usize;
-                        for pos in memchr::memchr_iter(self.delimiter, bytes) {
+        loop {
+            if !self.record_reader.has_pending() {
+                let window = match await_fill_buf(&mut *self.reader) {
+                    Ok(w) => w,
+                    Err(err) => return Err(self.format_error(None, &err.detail())),
+                };
+                if window.is_empty() {
+                    return Ok(None);
+                }
+                if let Some(nl) = memchr::memchr(b'\n', window) {
+                    let line = &window[..nl];
+                    if memchr::memchr(b'"', line).is_none() {
+                        let row_line = self.record_reader.newlines_seen();
+                        let line_end = if nl > 0 && line[nl - 1] == b'\r' { nl - 1 } else { nl };
+                        let Ok(line_str) = std::str::from_utf8(&line[..line_end]) else {
+                            self.reader.consume(nl + 1);
+                            self.record_reader.advance_newlines(1);
+                            if self.error_tracker.is_skip() {
+                                self.error_tracker.record_skipped();
+                                continue;
+                            }
+                            return Err(self.format_error(Some(row_line), "invalid CSV/TSV input"));
+                        };
+                        let col_map = self.col_map.as_ref().expect("headers initialized");
+                        for col in columns.iter_mut() {
+                            col.begin_row();
+                        }
+                        if self.has_projected_cols {
+                            let bytes = line_str.as_bytes();
+                            let mut start = 0usize;
+                            let mut field_idx = 0usize;
+                            for pos in memchr::memchr_iter(self.delimiter, bytes) {
+                                if field_idx < col_map.len() {
+                                    if let Some(dest) = col_map[field_idx] {
+                                        push_csv_cell_str(&mut columns[dest], &line_str[start..pos], false);
+                                    }
+                                }
+                                start = pos + 1;
+                                field_idx += 1;
+                            }
                             if field_idx < col_map.len() {
                                 if let Some(dest) = col_map[field_idx] {
-                                    push_csv_cell_str(&mut columns[dest], &line_str[start..pos], false);
+                                    push_csv_cell_str(&mut columns[dest], &line_str[start..], false);
                                 }
                             }
-                            start = pos + 1;
-                            field_idx += 1;
-                        }
-                        if field_idx < col_map.len() {
-                            if let Some(dest) = col_map[field_idx] {
-                                push_csv_cell_str(&mut columns[dest], &line_str[start..], false);
+                            let num_fields = field_idx + 1;
+                            for &dest in &col_map[num_fields.min(col_map.len())..] {
+                                if let Some(dest) = dest {
+                                    columns[dest].put_null();
+                                }
                             }
                         }
-                        let num_fields = field_idx + 1;
-                        for &dest in &col_map[num_fields.min(col_map.len())..] {
-                            if let Some(dest) = dest {
-                                columns[dest].put_null();
-                            }
-                        }
+                        self.reader.consume(nl + 1);
+                        self.record_reader.advance_newlines(1);
+                        return Ok(Some(()));
                     }
-                    self.reader.consume(nl + 1);
-                    self.record_reader.advance_newlines(1);
-                    return Ok(Some(()));
                 }
             }
-        }
 
-        // General RFC 4180 path (quoted fields, multiline records, window-spanning rows, or EOF without LF).
-        let read_ok = self
-            .record_reader
-            .read_record(&mut *self.reader, &mut self.record)
-            .map_err(|err| self.format_reader_error(err))?;
-        if !read_ok {
-            return Ok(None);
-        }
+            // General RFC 4180 path (quoted fields, multiline records, window-spanning rows, or EOF without LF).
+            match self.record_reader.read_record(&mut *self.reader, &mut self.record) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(ReaderError::CsvParse(_)) if self.error_tracker.is_skip() => {
+                    self.record_reader
+                        .discard_to_newline(&mut *self.reader)
+                        .map_err(|err| self.format_reader_error(err))?;
+                    self.error_tracker.record_skipped();
+                    continue;
+                }
+                Err(err) => return Err(self.format_reader_error(err)),
+            }
 
-        let num_fields = self.record.len();
-        for i in 0..num_fields {
-            let (bytes, _) = self.record.field_bytes(i);
-            if std::str::from_utf8(bytes).is_err() {
+            let num_fields = self.record.len();
+            let mut invalid_utf8 = false;
+            for i in 0..num_fields {
+                let (bytes, _) = self.record.field_bytes(i);
+                if std::str::from_utf8(bytes).is_err() {
+                    invalid_utf8 = true;
+                    break;
+                }
+            }
+            if invalid_utf8 {
+                if self.error_tracker.is_skip() {
+                    self.error_tracker.record_skipped();
+                    continue;
+                }
                 return Err(self.format_error(Some(self.record_reader.record_start_line()), "invalid CSV/TSV input"));
             }
-        }
 
-        for col in columns.iter_mut() {
-            col.begin_row();
-        }
-        if self.has_projected_cols {
-            let mapped_fields = num_fields.min(col_map.len());
-            for (i, &dest) in col_map.iter().enumerate().take(mapped_fields) {
-                if let Some(dest) = dest {
-                    let (bytes, quoted) = self.record.field_bytes(i);
-                    let s = std::str::from_utf8(bytes).expect("validated UTF-8");
-                    push_csv_cell_str(&mut columns[dest], s, quoted);
+            let col_map = self.col_map.as_ref().expect("headers initialized");
+            for col in columns.iter_mut() {
+                col.begin_row();
+            }
+            if self.has_projected_cols {
+                let mapped_fields = num_fields.min(col_map.len());
+                for (i, &dest) in col_map.iter().enumerate().take(mapped_fields) {
+                    if let Some(dest) = dest {
+                        let (bytes, quoted) = self.record.field_bytes(i);
+                        let s = std::str::from_utf8(bytes).expect("validated UTF-8");
+                        push_csv_cell_str(&mut columns[dest], s, quoted);
+                    }
+                }
+                for &dest in &col_map[mapped_fields..] {
+                    if let Some(dest) = dest {
+                        columns[dest].put_null();
+                    }
                 }
             }
-            for &dest in &col_map[mapped_fields..] {
-                if let Some(dest) = dest {
-                    columns[dest].put_null();
-                }
-            }
+            return Ok(Some(()));
         }
-        Ok(Some(()))
     }
 }
 

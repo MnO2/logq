@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::common::types::{DataSource, Variables};
-use crate::execution::datasource::ReaderBuilder;
+use crate::execution::datasource::{ErrorTracker, ReaderBuilder};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::stream::{
     CrossJoinStream, DistinctStream, ExceptStream, FilterStream, GroupByStream, HashJoinStream, InMemoryStream,
@@ -50,8 +50,9 @@ fn projected_reader(
     bindings: &[crate::common::types::Binding],
     fields: Option<&JsonProjection>,
     scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+    error_tracker: &ErrorTracker,
 ) -> ReaderBuilder {
-    let builder = ReaderBuilder::new(format.to_string());
+    let builder = ReaderBuilder::new(format.to_string()).with_error_tracker(error_tracker.clone());
     if format == "jsonl" || crate::execution::datasource::is_delimited_format(format) {
         if let Some(fields) = fields {
             return builder.with_json_projection(fields.clone());
@@ -98,12 +99,14 @@ impl Node {
     /// result, including plain column projections. Row Map/Filter/Distinct stages
     /// preserve that demand all the way to the reader, not merely an outer mask
     /// applied after a JSON batch has already been parsed.
+    #[allow(clippy::too_many_arguments)]
     fn get_expression_prefix_rows(
         &self,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: &ErrorTracker,
         required_roots: Option<&JsonProjection>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
@@ -113,6 +116,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory,
+                    error_tracker,
                     required_roots,
                 )?;
                 Ok(Box::new(MapStream::new(named.clone(), variables, child, registry)))
@@ -123,6 +127,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory,
+                    error_tracker,
                     required_roots,
                 )?;
                 Ok(Box::new(FilterStream::new(
@@ -133,25 +138,51 @@ impl Node {
                 )))
             }
             Node::Distinct(source) => {
-                let child =
-                    source.get_expression_prefix_rows(variables, registry, threads, memory.clone(), required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory.clone(),
+                    error_tracker,
+                    required_roots,
+                )?;
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(child, memory)))
             }
             Node::Limit(count, source) => {
                 if *count == 0 {
                     return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
                 }
-                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    required_roots,
+                )?;
                 Ok(Box::new(LimitStream::new(*count, child)))
             }
             Node::Offset(count, source) => {
-                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    required_roots,
+                )?;
                 Ok(Box::new(OffsetStream::new(*count, child)))
             }
             Node::Alias(alias, preserve_bare, source) => {
                 let child_roots = source.required_json_projection(&variables);
-                let child =
-                    source.get_expression_prefix_rows(variables, registry, threads, memory, child_roots.as_ref())?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    child_roots.as_ref(),
+                )?;
                 let bindings = vec![crate::common::types::Binding {
                     path_expr: PathExpr::new(vec![]),
                     name: alias.clone(),
@@ -160,7 +191,15 @@ impl Node {
                 }];
                 Ok(Box::new(ProjectionStream::new(child, bindings)))
             }
-            _ => self.get_with_context(variables, registry, threads, memory, required_roots, None),
+            _ => self.get_with_context(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+                required_roots,
+                None,
+            ),
         }
     }
 
@@ -199,20 +238,33 @@ impl Node {
         threads: usize,
         max_memory: Option<usize>,
     ) -> CreateStreamResult<ExecutionStream> {
-        self.get_execution_stream_with_memory_tracker(
+        self.get_output_with_options(variables, registry, threads, max_memory, ErrorTracker::default())
+    }
+
+    pub(crate) fn get_output_with_options(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        max_memory: Option<usize>,
+        error_tracker: ErrorTracker,
+    ) -> CreateStreamResult<ExecutionStream> {
+        self.get_execution_stream_with_memory_and_error_tracker(
             variables,
             registry,
             threads,
             crate::execution::memory::MemoryTracker::new(max_memory),
+            error_tracker,
         )
     }
 
-    pub(crate) fn get_execution_stream_with_memory_tracker(
+    pub(crate) fn get_execution_stream_with_memory_and_error_tracker(
         &self,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: ErrorTracker,
     ) -> CreateStreamResult<ExecutionStream> {
         let required_roots = self.required_json_projection(&variables);
         let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
@@ -221,6 +273,7 @@ impl Node {
             registry,
             resolve_threads(threads),
             memory,
+            &error_tracker,
             required_roots.as_ref(),
             scoped.as_ref(),
         )
@@ -233,6 +286,17 @@ impl Node {
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        self.get_with_memory_and_error_tracker(variables, registry, threads, memory, ErrorTracker::default())
+    }
+
+    pub(crate) fn get_with_memory_and_error_tracker(
+        &self,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+        error_tracker: ErrorTracker,
+    ) -> CreateStreamResult<Box<dyn RecordStream>> {
         let required_roots = self.required_json_projection(&variables);
         let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
         self.get_with_context(
@@ -240,30 +304,43 @@ impl Node {
             registry,
             resolve_threads(threads),
             memory,
+            &error_tracker,
             required_roots.as_ref(),
             scoped.as_ref(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_with_context(
         &self,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: &ErrorTracker,
         required_roots: Option<&JsonProjection>,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
-        self.get_execution_stream_with_context(variables, registry, threads, memory, required_roots, scoped)
-            .map(ExecutionStream::into_rows)
+        self.get_execution_stream_with_context(
+            variables,
+            registry,
+            threads,
+            memory,
+            error_tracker,
+            required_roots,
+            scoped,
+        )
+        .map(ExecutionStream::into_rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_execution_stream_with_context(
         &self,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: &ErrorTracker,
         required_roots: Option<&JsonProjection>,
         parent_scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
     ) -> CreateStreamResult<ExecutionStream> {
@@ -279,12 +356,20 @@ impl Node {
             let spooled = self.with_stdin_rewritten_to_file(spool.path());
             let _force_row = (!crate::execution::datasource::stdin_reads_in_batches("")).then(ForceRowGuard::enter);
             let stream = spooled
-                .get_execution_stream_with_context(variables, registry, threads, memory, required_roots, parent_scoped)
+                .get_execution_stream_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    required_roots,
+                    parent_scoped,
+                )
                 .map_err(|e| stdin_spool::sanitize_create_error(e, spool.path()))?;
             return Ok(stream.with_stdin_spool(spool));
         }
         if self.has_subquery_formula() {
-            let materialized = self.materialize_subqueries(&variables, &registry, threads, &memory)?;
+            let materialized = self.materialize_subqueries(&variables, &registry, threads, &memory, error_tracker)?;
             let mat_roots = materialized.required_json_projection(&variables);
             let mat_scoped = crate::execution::field_analysis::extract_scoped_projections(&materialized);
             return materialized.get_execution_stream_with_context(
@@ -292,6 +377,7 @@ impl Node {
                 registry,
                 threads,
                 memory,
+                error_tracker,
                 mat_roots.as_ref(),
                 mat_scoped.as_ref(),
             );
@@ -303,7 +389,14 @@ impl Node {
                     .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
                     || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
             if source.prefix_requires_row_scan() && !join_may_spill {
-                let child = source.get_expression_prefix_rows(variables, registry, threads, memory, required_roots)?;
+                let child = source.get_expression_prefix_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    required_roots,
+                )?;
                 return Ok(ExecutionStream::Rows(Box::new(LimitStream::new(*count, child))));
             }
         }
@@ -311,7 +404,7 @@ impl Node {
         // `SELECT *` over JSONL files: filter and sort on the columns those read, and decode
         // the full records only for the rows that are returned.
         if !force_row {
-            if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory) {
+            if let Some(stream) = self.try_star_stream(&variables, &registry, threads, &memory, error_tracker) {
                 return stream;
             }
         }
@@ -343,6 +436,7 @@ impl Node {
                     scoped_projections: own_scoped.as_ref(),
                     memory: &memory,
                     join_build: crate::execution::join_build::JoinBuild::Choose,
+                    error_tracker,
                 },
             }) {
                 let batch_stream = batch_result?;
@@ -350,16 +444,26 @@ impl Node {
             }
         }
 
-        self.get_rows_with_context(variables, registry, threads, memory, required_roots, effective_scoped)
-            .map(ExecutionStream::Rows)
+        self.get_rows_with_context(
+            variables,
+            registry,
+            threads,
+            memory,
+            error_tracker,
+            required_roots,
+            effective_scoped,
+        )
+        .map(ExecutionStream::Rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_rows_with_context(
         &self,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: &ErrorTracker,
         required_roots: Option<&JsonProjection>,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
@@ -370,6 +474,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory,
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -386,6 +491,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory,
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -397,7 +503,7 @@ impl Node {
                 )))
             }
             Node::DataSource(data_source, bindings) => {
-                build_data_source_rows(data_source, bindings, required_roots, scoped)
+                build_data_source_rows(data_source, bindings, required_roots, scoped, error_tracker)
             }
             Node::GroupBy(fields, named_aggregates, source) => {
                 let record_stream = source.get_with_context(
@@ -405,6 +511,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -424,12 +531,20 @@ impl Node {
                 registry,
                 threads,
                 memory,
+                error_tracker,
                 required_roots,
                 scoped,
             ),
             Node::Offset(offset, source) => {
-                let record_stream =
-                    source.get_with_context(variables.clone(), registry, threads, memory, required_roots, scoped)?;
+                let record_stream = source.get_with_context(
+                    variables.clone(),
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    required_roots,
+                    scoped,
+                )?;
                 Ok(Box::new(OffsetStream::new(*offset, record_stream)))
             }
             Node::OrderBy(column_names, orderings, source) => {
@@ -438,6 +553,7 @@ impl Node {
                     registry,
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -450,24 +566,44 @@ impl Node {
                 )?)
             }
             Node::Distinct(source) => {
-                let record_stream =
-                    source.get_with_context(variables, registry, threads, memory.clone(), required_roots, scoped)?;
+                let record_stream = source.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory.clone(),
+                    error_tracker,
+                    required_roots,
+                    scoped,
+                )?;
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(record_stream, memory)))
             }
             Node::CrossJoin(..)
             | Node::LeftJoin(..)
             | Node::RightJoin(..)
             | Node::FullJoin(..)
-            | Node::HashJoin { .. } => {
-                self.build_join_rows(variables, registry, threads, memory, required_roots, scoped)
-            }
+            | Node::HashJoin { .. } => self.build_join_rows(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+                required_roots,
+                scoped,
+            ),
             Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
-                self.build_setop_rows(variables, registry, threads, memory)
+                self.build_setop_rows(variables, registry, threads, memory, error_tracker)
             }
             Node::Alias(alias, preserve_bare, child) => {
                 let child_roots = child.required_json_projection(&variables);
-                let child_stream =
-                    child.get_with_context(variables, registry, threads, memory, child_roots.as_ref(), None)?;
+                let child_stream = child.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    child_roots.as_ref(),
+                    None,
+                )?;
                 let bindings = vec![crate::common::types::Binding {
                     path_expr: PathExpr::new(vec![]),
                     name: alias.clone(),
@@ -484,8 +620,15 @@ impl Node {
                 condition,
                 source,
             } => {
-                let child_stream =
-                    source.get_with_context(variables.clone(), registry.clone(), threads, memory, None, None)?;
+                let child_stream = source.get_with_context(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory,
+                    error_tracker,
+                    None,
+                    None,
+                )?;
                 Ok(Box::new(UnnestStream::new(
                     child_stream,
                     path.clone(),
@@ -500,12 +643,14 @@ impl Node {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_join_rows(
         &self,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: &ErrorTracker,
         required_roots: Option<&JsonProjection>,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
@@ -516,17 +661,21 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
-                Ok(Box::new(CrossJoinStream::new_with_memory_tracker(
-                    left_stream,
-                    *right.clone(),
-                    variables,
-                    registry,
-                    threads,
-                    memory,
-                )))
+                Ok(Box::new(
+                    CrossJoinStream::new_with_memory_tracker(
+                        left_stream,
+                        *right.clone(),
+                        variables,
+                        registry,
+                        threads,
+                        memory,
+                    )
+                    .with_error_tracker(error_tracker.clone()),
+                ))
             }
             Node::RightJoin(left, right, condition) => {
                 let mut orig_left_aliases = Vec::new();
@@ -539,6 +688,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -550,7 +700,8 @@ impl Node {
                     registry,
                     threads,
                     memory,
-                );
+                )
+                .with_error_tracker(error_tracker.clone());
                 Ok(Box::new(
                     stream
                         .with_left_aliases(orig_right_aliases)
@@ -568,6 +719,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -591,7 +743,8 @@ impl Node {
                         threads,
                         memory,
                     )
-                };
+                }
+                .with_error_tracker(error_tracker.clone());
                 Ok(Box::new(
                     stream.with_left_aliases(left_aliases).with_right_aliases(right_aliases),
                 ))
@@ -612,6 +765,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -620,6 +774,7 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     required_roots,
                     scoped,
                 )?;
@@ -669,6 +824,7 @@ impl Node {
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
+        error_tracker: &ErrorTracker,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
             Node::Union(left, right) => {
@@ -679,13 +835,23 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     left_roots.as_ref(),
                     None,
                 )?;
                 let right_node = (**right).clone();
+                let right_error_tracker = error_tracker.clone();
                 let make_right = Box::new(move || -> StreamResult<Box<dyn RecordStream>> {
                     right_node
-                        .get_with_context(variables, registry, threads, memory, right_roots.as_ref(), None)
+                        .get_with_context(
+                            variables,
+                            registry,
+                            threads,
+                            memory,
+                            &right_error_tracker,
+                            right_roots.as_ref(),
+                            None,
+                        )
                         .map_err(StreamError::from)
                 });
                 Ok(Box::new(UnionStream::new_lazy(left_stream, make_right)))
@@ -698,12 +864,20 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     right_roots.as_ref(),
                     None,
                 )?;
                 let right_set = build_setop_right_set(right_stream, &memory)?;
-                let left_stream =
-                    left.get_with_context(variables, registry, threads, memory, left_roots.as_ref(), None)?;
+                let left_stream = left.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    left_roots.as_ref(),
+                    None,
+                )?;
                 Ok(Box::new(IntersectStream::from_right_set(left_stream, right_set, *all)))
             }
             Node::Except(left, right, all) => {
@@ -714,12 +888,20 @@ impl Node {
                     registry.clone(),
                     threads,
                     memory.clone(),
+                    error_tracker,
                     right_roots.as_ref(),
                     None,
                 )?;
                 let right_set = build_setop_right_set(right_stream, &memory)?;
-                let left_stream =
-                    left.get_with_context(variables, registry, threads, memory.clone(), left_roots.as_ref(), None)?;
+                let left_stream = left.get_with_context(
+                    variables,
+                    registry,
+                    threads,
+                    memory.clone(),
+                    error_tracker,
+                    left_roots.as_ref(),
+                    None,
+                )?;
                 let except_stream: Box<dyn RecordStream> =
                     Box::new(ExceptStream::from_right_set(left_stream, right_set, *all));
                 if *all {
@@ -738,18 +920,19 @@ fn build_data_source_rows(
     bindings: &[crate::common::types::Binding],
     required_roots: Option<&JsonProjection>,
     scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+    error_tracker: &ErrorTracker,
 ) -> CreateStreamResult<Box<dyn RecordStream>> {
     let reader: Box<dyn crate::execution::datasource::RecordRead> = match data_source {
         DataSource::File(path, file_format, _table_name) => {
-            Box::new(projected_reader(file_format, bindings, required_roots, scoped).with_path(path)?)
+            Box::new(projected_reader(file_format, bindings, required_roots, scoped, error_tracker).with_path(path)?)
         }
         DataSource::Files(paths, file_format, _table_name) => {
-            Box::new(projected_reader(file_format, bindings, required_roots, scoped).with_paths(paths))
+            Box::new(projected_reader(file_format, bindings, required_roots, scoped, error_tracker).with_paths(paths))
         }
         DataSource::Stdin(file_format, _table_name) => {
             let stdin_reader = crate::execution::datasource::open_stdin()?;
             Box::new(
-                projected_reader(file_format, bindings, required_roots, scoped)
+                projected_reader(file_format, bindings, required_roots, scoped, error_tracker)
                     .with_source_label("stdin")
                     .with_reader(stdin_reader)?,
             )
@@ -771,6 +954,7 @@ fn build_limit_rows(
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
+    error_tracker: &ErrorTracker,
     required_roots: Option<&JsonProjection>,
     scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
 ) -> CreateStreamResult<Box<dyn RecordStream>> {
@@ -779,8 +963,15 @@ fn build_limit_rows(
         return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
     }
     if let Node::OrderBy(column_names, orderings, order_source) = source {
-        let record_stream =
-            order_source.get_with_context(variables, registry, threads, memory.clone(), required_roots, scoped)?;
+        let record_stream = order_source.get_with_context(
+            variables,
+            registry,
+            threads,
+            memory.clone(),
+            error_tracker,
+            required_roots,
+            scoped,
+        )?;
         return Ok(crate::execution::sort_spill::top_n_records(
             record_stream,
             column_names,
@@ -793,8 +984,15 @@ fn build_limit_rows(
     }
     if let Node::Offset(offset, offset_source) = source {
         if let Node::OrderBy(column_names, orderings, order_source) = offset_source.as_ref() {
-            let record_stream =
-                order_source.get_with_context(variables, registry, threads, memory.clone(), required_roots, scoped)?;
+            let record_stream = order_source.get_with_context(
+                variables,
+                registry,
+                threads,
+                memory.clone(),
+                error_tracker,
+                required_roots,
+                scoped,
+            )?;
             return Ok(crate::execution::sort_spill::top_n_records(
                 record_stream,
                 column_names,
@@ -806,8 +1004,15 @@ fn build_limit_rows(
             )?);
         }
     }
-    let record_stream =
-        source.get_with_context(variables.clone(), registry, threads, memory, required_roots, scoped)?;
+    let record_stream = source.get_with_context(
+        variables.clone(),
+        registry,
+        threads,
+        memory,
+        error_tracker,
+        required_roots,
+        scoped,
+    )?;
     Ok(Box::new(LimitStream::new(row_count, record_stream)))
 }
 

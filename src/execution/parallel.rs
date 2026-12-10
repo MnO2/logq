@@ -12,6 +12,7 @@ use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnType};
 use crate::execution::batch_groupby::{PARALLEL_MERGE_MIN_GROUPS, PartialAggregateState};
 use crate::execution::batch_scan::BatchScanOperator;
+use crate::execution::datasource::ErrorTracker;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
 use crate::execution::pipeline::source::{FileInput, FileRangeReader};
@@ -57,6 +58,7 @@ pub(crate) struct ParallelCountStream {
     pending: VecDeque<(ColumnBatch, MemoryReservation)>,
     /// The charge of the batch returned last, held until the next pull.
     output_memory: MemoryReservation,
+    error_tracker: ErrorTracker,
 }
 
 impl ParallelCountStream {
@@ -90,7 +92,13 @@ impl ParallelCountStream {
             consumed: false,
             pending: VecDeque::new(),
             output_memory: MemoryReservation::default(),
+            error_tracker: ErrorTracker::default(),
         }
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
+        self
     }
 
     fn consume(&self) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
@@ -118,6 +126,7 @@ impl ParallelCountStream {
                 predicate.clone(),
             )
             .with_origin(origin)
+            .with_error_tracker(self.error_tracker.clone())
             .consume_count()?;
             PartialAggregateState::count_star(count, output_name.clone(), memory.clone())
         };

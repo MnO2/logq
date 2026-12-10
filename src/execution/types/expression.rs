@@ -673,29 +673,44 @@ impl Formula {
                 let negated = matches!(self, Formula::NotInSubquery(..));
                 let empty_vars = Variables::new();
                 let mem = crate::execution::memory::MemoryTracker::default();
-                let set = crate::execution::semi_join::SemiJoinSet::build(subquery, &empty_vars, registry, 1, &mem)
-                    .map_err(|err| match err {
-                        CreateStreamError::Stream(inner) => match *inner {
-                            StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
-                            _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                        },
+                let err_tracker = crate::execution::datasource::ErrorTracker::default();
+                let set = crate::execution::semi_join::SemiJoinSet::build(
+                    subquery,
+                    &empty_vars,
+                    registry,
+                    1,
+                    &mem,
+                    &err_tracker,
+                )
+                .map_err(|err| match err {
+                    CreateStreamError::Stream(inner) => match *inner {
+                        StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
                         _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                    })?;
+                    },
+                    _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
+                })?;
                 let val = expr.expression_value_in_env(env, registry)?;
                 Ok(set.probe_value(&val, negated))
             }
             Formula::Exists(subquery) => {
                 let empty_vars = Variables::new();
                 let mem = crate::execution::memory::MemoryTracker::default();
-                let exists =
-                    crate::execution::semi_join::SemiJoinSet::eval_exists(subquery, &empty_vars, registry, 1, &mem)
-                        .map_err(|err| match err {
-                            CreateStreamError::Stream(inner) => match *inner {
-                                StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
-                                _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                            },
-                            _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
-                        })?;
+                let err_tracker = crate::execution::datasource::ErrorTracker::default();
+                let exists = crate::execution::semi_join::SemiJoinSet::eval_exists(
+                    subquery,
+                    &empty_vars,
+                    registry,
+                    1,
+                    &mem,
+                    &err_tracker,
+                )
+                .map_err(|err| match err {
+                    CreateStreamError::Stream(inner) => match *inner {
+                        StreamError::Expression(expr_err) => EvaluateError::Expression(expr_err),
+                        _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
+                    },
+                    _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
+                })?;
                 Ok(Some(exists))
             }
         }
@@ -836,70 +851,95 @@ impl Formula {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Formula> {
         match self {
             Formula::Constant(b) => Ok(Formula::Constant(*b)),
             Formula::And(l, r) => Ok(Formula::And(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Formula::Or(l, r) => Ok(Formula::Or(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
-            Formula::Not(inner) => Ok(Formula::Not(Box::new(
-                inner.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
+            Formula::Not(inner) => Ok(Formula::Not(Box::new(inner.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
             Formula::Predicate(rel, l, r) => Ok(Formula::Predicate(
                 rel.clone(),
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
-            Formula::IsNull(e) => Ok(Formula::IsNull(Box::new(
-                e.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
-            Formula::IsNotNull(e) => Ok(Formula::IsNotNull(Box::new(
-                e.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
-            Formula::IsMissing(e) => Ok(Formula::IsMissing(Box::new(
-                e.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
-            Formula::IsNotMissing(e) => Ok(Formula::IsNotMissing(Box::new(
-                e.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
-            Formula::ExpressionPredicate(e) => Ok(Formula::ExpressionPredicate(Box::new(
-                e.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
+            Formula::IsNull(e) => Ok(Formula::IsNull(Box::new(e.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
+            Formula::IsNotNull(e) => Ok(Formula::IsNotNull(Box::new(e.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
+            Formula::IsMissing(e) => Ok(Formula::IsMissing(Box::new(e.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
+            Formula::IsNotMissing(e) => Ok(Formula::IsNotMissing(Box::new(e.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
+            Formula::ExpressionPredicate(e) => Ok(Formula::ExpressionPredicate(Box::new(e.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
             Formula::Like(l, r) => Ok(Formula::Like(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Formula::NotLike(l, r) => Ok(Formula::NotLike(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Formula::ILike(l, r) => Ok(Formula::ILike(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Formula::NotILike(l, r) => Ok(Formula::NotILike(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Formula::In(e, list) => Ok(Formula::In(
-                Box::new(e.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(e.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 list.iter()
-                    .map(|item| item.materialize_subqueries(variables, registry, threads, memory))
+                    .map(|item| item.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
             )),
             Formula::NotIn(e, list) => Ok(Formula::NotIn(
-                Box::new(e.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(e.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 list.iter()
-                    .map(|item| item.materialize_subqueries(variables, registry, threads, memory))
+                    .map(|item| item.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
             )),
             Formula::InSet { expr, set, negated } => Ok(Formula::InSet {
-                expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory)?),
+                expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 set: Arc::clone(set),
                 negated: *negated,
             }),
@@ -909,15 +949,21 @@ impl Formula {
                 upper,
                 negated,
             } => Ok(Formula::Between {
-                expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory)?),
-                lower: Box::new(lower.materialize_subqueries(variables, registry, threads, memory)?),
-                upper: Box::new(upper.materialize_subqueries(variables, registry, threads, memory)?),
+                expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                lower: Box::new(lower.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                upper: Box::new(upper.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 negated: *negated,
             }),
             Formula::InSubquery(expr, subquery) => {
-                let expr = expr.materialize_subqueries(variables, registry, threads, memory)?;
-                let set =
-                    crate::execution::semi_join::SemiJoinSet::build(subquery, variables, registry, threads, memory)?;
+                let expr = expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?;
+                let set = crate::execution::semi_join::SemiJoinSet::build(
+                    subquery,
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                )?;
                 Ok(Formula::InSet {
                     expr: Box::new(expr),
                     set,
@@ -925,9 +971,15 @@ impl Formula {
                 })
             }
             Formula::NotInSubquery(expr, subquery) => {
-                let expr = expr.materialize_subqueries(variables, registry, threads, memory)?;
-                let set =
-                    crate::execution::semi_join::SemiJoinSet::build(subquery, variables, registry, threads, memory)?;
+                let expr = expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?;
+                let set = crate::execution::semi_join::SemiJoinSet::build(
+                    subquery,
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                )?;
                 Ok(Formula::InSet {
                     expr: Box::new(expr),
                     set,
@@ -936,7 +988,12 @@ impl Formula {
             }
             Formula::Exists(subquery) => {
                 let exists = crate::execution::semi_join::SemiJoinSet::eval_exists(
-                    subquery, variables, registry, threads, memory,
+                    subquery,
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
                 )?;
                 Ok(Formula::Constant(exists))
             }
@@ -969,20 +1026,32 @@ impl Expression {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Expression> {
         match self {
             Expression::Constant(v) => Ok(Expression::Constant(v.clone())),
             Expression::Variable(p) => Ok(Expression::Variable(p.clone())),
             Expression::Subquery(node) => Ok(Expression::Constant(
-                crate::execution::semi_join::SemiJoinSet::eval_scalar(node, variables, registry, threads, memory)?,
+                crate::execution::semi_join::SemiJoinSet::eval_scalar(
+                    node,
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                )?,
             )),
-            Expression::Logic(f) => Ok(Expression::Logic(Box::new(
-                f.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
+            Expression::Logic(f) => Ok(Expression::Logic(Box::new(f.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
             Expression::Function(name, args) => Ok(Expression::Function(
                 name.clone(),
                 args.iter()
-                    .map(|a| a.materialize_subqueries(variables, registry, threads, memory))
+                    .map(|a| a.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
             )),
             Expression::Branch(branches, else_expr) => {
@@ -990,33 +1059,33 @@ impl Expression {
                     .iter()
                     .map(|(f, e)| {
                         Ok((
-                            Box::new(f.materialize_subqueries(variables, registry, threads, memory)?),
-                            Box::new(e.materialize_subqueries(variables, registry, threads, memory)?),
+                            Box::new(f.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                            Box::new(e.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                         ))
                     })
                     .collect::<CreateStreamResult<Vec<_>>>()?;
                 let mat_else = else_expr
                     .as_ref()
                     .map(|e| {
-                        e.materialize_subqueries(variables, registry, threads, memory)
+                        e.materialize_subqueries(variables, registry, threads, memory, error_tracker)
                             .map(Box::new)
                     })
                     .transpose()?;
                 Ok(Expression::Branch(mat_branches, mat_else))
             }
             Expression::Cast(inner, ty) => Ok(Expression::Cast(
-                Box::new(inner.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(inner.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 ty.clone(),
             )),
             Expression::Coalesce(exprs) => Ok(Expression::Coalesce(
                 exprs
                     .iter()
-                    .map(|e| e.materialize_subqueries(variables, registry, threads, memory))
+                    .map(|e| e.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
             )),
             Expression::NullIf(l, r) => Ok(Expression::NullIf(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
         }
     }
@@ -1036,10 +1105,11 @@ impl Named {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Named> {
         match self {
             Named::Expression(e, name) => Ok(Named::Expression(
-                e.materialize_subqueries(variables, registry, threads, memory)?,
+                e.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
                 name.clone(),
             )),
             Named::Star => Ok(Named::Star),
@@ -1074,55 +1144,56 @@ impl NamedAggregate {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<NamedAggregate> {
         let aggregate = match &self.aggregate {
             Aggregate::Avg(a, n) => Aggregate::Avg(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::Count(a, n) => Aggregate::Count(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::First(a, n) => Aggregate::First(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::Last(a, n) => Aggregate::Last(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::Max(a, n) => Aggregate::Max(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::Min(a, n) => Aggregate::Min(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::Sum(a, n) => Aggregate::Sum(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::CountDistinct(a, n) => Aggregate::CountDistinct(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::SumDistinct(a, n) => Aggregate::SumDistinct(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::AvgDistinct(a, n) => Aggregate::AvgDistinct(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::ApproxCountDistinct(a, n) => Aggregate::ApproxCountDistinct(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::GroupAs(a, n) => Aggregate::GroupAs(
                 a.clone(),
-                n.materialize_subqueries(variables, registry, threads, memory)?,
+                n.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
             ),
             Aggregate::PercentileDisc(a, col) => Aggregate::PercentileDisc(a.clone(), col.clone()),
             Aggregate::ApproxPercentile(a, col) => Aggregate::ApproxPercentile(a.clone(), col.clone()),
@@ -1174,30 +1245,35 @@ impl Node {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Node> {
         match self {
             Node::DataSource(..) => Ok(self.clone()),
             Node::Limit(0, _) => Ok(self.clone()),
             Node::Limit(n, s) => Ok(Node::Limit(
                 *n,
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::Offset(n, s) => Ok(Node::Offset(
                 *n,
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::OrderBy(cols, ords, s) => Ok(Node::OrderBy(
                 cols.clone(),
                 ords.clone(),
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
-            Node::Distinct(s) => Ok(Node::Distinct(Box::new(
-                s.materialize_subqueries(variables, registry, threads, memory)?,
-            ))),
+            Node::Distinct(s) => Ok(Node::Distinct(Box::new(s.materialize_subqueries(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+            )?))),
             Node::Alias(alias, preserve_bare, s) => Ok(Node::Alias(
                 alias.clone(),
                 *preserve_bare,
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::Unnest {
                 path,
@@ -1214,48 +1290,48 @@ impl Node {
                 condition: condition
                     .as_ref()
                     .map(|c| {
-                        c.materialize_subqueries(variables, registry, threads, memory)
+                        c.materialize_subqueries(variables, registry, threads, memory, error_tracker)
                             .map(Box::new)
                     })
                     .transpose()?,
-                source: Box::new(source.materialize_subqueries(variables, registry, threads, memory)?),
+                source: Box::new(source.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             }),
             Node::Filter(s, f) => Ok(Node::Filter(
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(f.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(f.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::Map(named_list, s) => Ok(Node::Map(
                 named_list
                     .iter()
-                    .map(|n| n.materialize_subqueries(variables, registry, threads, memory))
+                    .map(|n| n.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::GroupBy(keys, aggs, s) => Ok(Node::GroupBy(
                 keys.clone(),
                 aggs.iter()
-                    .map(|a| a.materialize_subqueries(variables, registry, threads, memory))
+                    .map(|a| a.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
-                Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::CrossJoin(l, r) => Ok(Node::CrossJoin(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::LeftJoin(l, r, cond) => Ok(Node::LeftJoin(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(cond.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(cond.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::RightJoin(l, r, cond) => Ok(Node::RightJoin(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(cond.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(cond.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::FullJoin(l, r, cond) => Ok(Node::FullJoin(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(cond.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(cond.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::HashJoin {
                 left,
@@ -1264,30 +1340,30 @@ impl Node {
                 residual,
                 join_type,
             } => Ok(Node::HashJoin {
-                left: Box::new(left.materialize_subqueries(variables, registry, threads, memory)?),
-                right: Box::new(right.materialize_subqueries(variables, registry, threads, memory)?),
+                left: Box::new(left.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                right: Box::new(right.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 equi_keys: equi_keys.clone(),
                 residual: residual
                     .as_ref()
                     .map(|f| {
-                        f.materialize_subqueries(variables, registry, threads, memory)
+                        f.materialize_subqueries(variables, registry, threads, memory, error_tracker)
                             .map(Box::new)
                     })
                     .transpose()?,
                 join_type: *join_type,
             }),
             Node::Union(l, r) => Ok(Node::Union(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::Intersect(l, r, all) => Ok(Node::Intersect(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 *all,
             )),
             Node::Except(l, r, all) => Ok(Node::Except(
-                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
-                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 *all,
             )),
         }

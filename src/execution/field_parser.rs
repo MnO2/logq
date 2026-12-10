@@ -74,6 +74,27 @@ pub(crate) fn parse_field_column<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
     parse_field_column_selected(lines, fields, field_idx, datatype, &SelectionVector::All)
 }
 
+/// Parse a single field column from all rows in the batch, marking every unparseable row
+/// in `bad_rows` (used when `--on-error skip` skips malformed rows instead of failing at
+/// the first one).
+pub(crate) fn parse_field_column_marking_bad<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
+    lines: &[L],
+    fields: &[F],
+    field_idx: usize,
+    datatype: &DataType,
+    bad_rows: &mut Bitmap,
+) -> TypedColumn {
+    parse_field_column_inner(
+        lines,
+        fields,
+        field_idx,
+        datatype,
+        &SelectionVector::All,
+        Some(bad_rows),
+    )
+    .column
+}
+
 /// Parse a field column only for active rows in the selection vector.
 /// Inactive rows get zero-length entries (strings) or zero values (numbers).
 ///
@@ -89,8 +110,25 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
     datatype: &DataType,
     selection: &SelectionVector,
 ) -> ParsedFieldColumn {
+    parse_field_column_inner(lines, fields, field_idx, datatype, selection, None)
+}
+
+fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
+    lines: &[L],
+    fields: &[F],
+    field_idx: usize,
+    datatype: &DataType,
+    selection: &SelectionVector,
+    mut bad_rows: Option<&mut Bitmap>,
+) -> ParsedFieldColumn {
     let len = lines.len();
     let mut first_bad_row: Option<usize> = None;
+    let mut note_bad = |row: usize| {
+        first_bad_row.get_or_insert(row);
+        if let Some(bad) = bad_rows.as_deref_mut() {
+            bad.set(row);
+        }
+    };
     let column = match datatype {
         DataType::String => {
             let mut data_builder = PaddedVecBuilder::<u8>::new();
@@ -131,7 +169,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     match parse_i64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
-                            first_bad_row.get_or_insert(row);
+                            note_bad(row);
                             data.push(0);
                             null_bm.unset(row);
                         }
@@ -163,7 +201,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     match parse_f64_fast(bytes) {
                         Some(v) => data.push(v),
                         None => {
-                            first_bad_row.get_or_insert(row);
+                            note_bad(row);
                             data.push(0.0);
                             null_bm.unset(row);
                         }
@@ -200,7 +238,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     {
                         Some(dt) => data.push(Value::DateTime(dt)),
                         None => {
-                            first_bad_row.get_or_insert(row);
+                            note_bad(row);
                             data.push(Value::Null);
                             null_bm.unset(row);
                         }
@@ -236,13 +274,13 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                         Some(s) => match crate::common::types::parse_host(s) {
                             Ok(host) => data.push(Value::Host(Box::new(host))),
                             Err(_) => {
-                                first_bad_row.get_or_insert(row);
+                                note_bad(row);
                                 data.push(Value::Null);
                                 null_bm.unset(row);
                             }
                         },
                         None => {
-                            first_bad_row.get_or_insert(row);
+                            note_bad(row);
                             data.push(Value::Null);
                             null_bm.unset(row);
                         }
@@ -279,7 +317,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                     {
                         Some(req) => data.push(Value::HttpRequest(Box::new(req))),
                         None => {
-                            first_bad_row.get_or_insert(row);
+                            note_bad(row);
                             data.push(Value::Null);
                             null_bm.unset(row);
                         }

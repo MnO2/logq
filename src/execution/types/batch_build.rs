@@ -81,6 +81,7 @@ impl Node {
             scoped_projections,
             memory,
             join_build,
+            error_tracker,
         } = ctx.options;
         let single_alias: Option<(String, bool)> = match bindings {
             [] => None,
@@ -102,6 +103,7 @@ impl Node {
                 single_alias.is_some(),
                 effective_json,
             )
+            .map(|res| res.map(|scan| scan.with_error_tracker(error_tracker.clone())))
         };
         let wrap_scope = |stream: Box<dyn BatchStream>| -> Box<dyn BatchStream> {
             match &single_alias {
@@ -147,7 +149,8 @@ impl Node {
                                     Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)),
                                     fields,
                                 )
-                                .with_origin(origin);
+                                .with_origin(origin)
+                                .with_error_tracker(error_tracker.clone());
                                 wrap_scope(Box::new(scan))
                             })
                             .map_err(CreateStreamError::from),
@@ -163,7 +166,8 @@ impl Node {
                                     delim,
                                     fields,
                                 )
-                                .with_origin(origin);
+                                .with_origin(origin)
+                                .with_error_tracker(error_tracker.clone());
                                 wrap_scope(Box::new(scan))
                             })
                             .map_err(CreateStreamError::from),
@@ -197,7 +201,9 @@ impl Node {
                 match open(data_source) {
                     Ok(file) => {
                         let reader: Box<dyn std::io::BufRead> = Box::new(std::io::BufReader::new(file));
-                        let scan = BatchScanOperator::new(reader, schema, fields, vec![], None).with_origin(origin);
+                        let scan = BatchScanOperator::new(reader, schema, fields, vec![], None)
+                            .with_origin(origin)
+                            .with_error_tracker(error_tracker.clone());
                         Some(Ok(wrap_scope(Box::new(scan))))
                     }
                     Err(err) => Some(Err(CreateStreamError::from(err))),
@@ -309,6 +315,7 @@ impl Node {
                 };
                 let shard_json = effective_json.cloned();
                 let memory = memory.clone();
+                let error_tracker = error_tracker.clone();
                 let stream = crate::execution::batch::LazyConcatBatchStream::new(batch_schema, move || {
                     let Some(path) = paths.next() else {
                         return Ok(None);
@@ -326,6 +333,7 @@ impl Node {
                             scoped_projections: None,
                             memory: &memory,
                             join_build,
+                            error_tracker: &error_tracker,
                         },
                     )
                     .unwrap_or_else(|| {
@@ -362,7 +370,7 @@ impl Node {
                             ctx.options.json_fields,
                         ) {
                             let scan = match scan_res {
-                                Ok(scan) => scan,
+                                Ok(scan) => scan.with_error_tracker(ctx.options.error_tracker.clone()),
                                 Err(error) => return Some(Err(error)),
                             };
                             let (scan, covers_all) = scan.with_pushed_filter(formula, ctx.variables, None);
@@ -417,9 +425,11 @@ impl Node {
                                     filter_fields,
                                     Some((formula.clone(), ctx.variables.clone(), ctx.registry.clone())),
                                 )
-                                .with_origin(Some(
-                                    crate::execution::datasource::InputOrigin::known(path.display().to_string(), 1),
-                                ));
+                                .with_origin(Some(crate::execution::datasource::InputOrigin::known(
+                                    path.display().to_string(),
+                                    1,
+                                )))
+                                .with_error_tracker(ctx.options.error_tracker.clone());
                                 return Some(Ok(Box::new(scan) as Box<dyn BatchStream>));
                             }
                             Err(err) => return Some(Err(CreateStreamError::from(err))),
@@ -613,6 +623,7 @@ impl Node {
                     ctx.registry,
                     ctx.options.threads,
                     ctx.options.memory,
+                    ctx.options.error_tracker,
                 ) {
                     return Some(scan_result);
                 }
@@ -892,6 +903,7 @@ impl Node {
             threads,
             memory,
             join_build,
+            error_tracker,
             ..
         } = ctx.options;
         let left_json = left.required_json_projection(ctx.variables);
@@ -919,6 +931,7 @@ impl Node {
                 scoped_projections: left_scoped.as_ref(),
                 memory,
                 join_build,
+                error_tracker,
             },
         ) {
             Some(Ok(stream)) => stream,
@@ -929,6 +942,7 @@ impl Node {
         let right_vars = ctx.variables.clone();
         let right_registry = ctx.registry.clone();
         let right_memory = memory.clone();
+        let right_error_tracker = error_tracker.clone();
         let right_fields = right.compute_required_fields_for_batch();
         let make_right = Box::new(move || -> StreamResult<Box<dyn BatchStream>> {
             right_node
@@ -943,6 +957,7 @@ impl Node {
                         scoped_projections: right_scoped.as_ref(),
                         memory: &right_memory,
                         join_build,
+                        error_tracker: &right_error_tracker,
                     },
                 )
                 .unwrap_or_else(|| {
@@ -968,6 +983,7 @@ impl Node {
             threads,
             memory,
             join_build,
+            error_tracker,
             ..
         } = ctx.options;
         let left_json = left.required_json_projection(ctx.variables);
@@ -995,6 +1011,7 @@ impl Node {
                 scoped_projections: right_scoped.as_ref(),
                 memory,
                 join_build,
+                error_tracker,
             },
         ) {
             Some(Ok(stream)) => stream,
@@ -1020,6 +1037,7 @@ impl Node {
                 scoped_projections: left_scoped.as_ref(),
                 memory,
                 join_build,
+                error_tracker,
             },
         ) {
             Some(Ok(stream)) => stream,
@@ -1053,6 +1071,7 @@ impl Node {
             threads,
             memory,
             join_build,
+            error_tracker,
             ..
         } = ctx.options;
         let child_json = child.required_json_projection(ctx.variables);
@@ -1075,6 +1094,7 @@ impl Node {
                 scoped_projections: child_scoped.as_ref(),
                 memory,
                 join_build,
+                error_tracker,
             },
         ) {
             Some(Ok(stream)) => stream,

@@ -298,7 +298,7 @@ fn select_star_reports_bad_lines_like_the_row_pipeline() {
         "{\"id\":1,\"k\":3,\n",
         "{\"id\":1,\"k\":3,\"ignored\":18446744073709551616}\n",
         "[1,2,3]\n",
-        "\n",
+        "\"bare string\"\n",
     ]
     .into_iter()
     .enumerate()

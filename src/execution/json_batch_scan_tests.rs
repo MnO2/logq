@@ -221,7 +221,6 @@ fn test_json_batch_validation_matches_projected_reader() {
         r#"{"x":1,"ignored":[1,]}"#,
         r#"{"x":1} trailing"#,
         "[]",
-        " \n",
     ] {
         for fields in [&["x"][..], &[][..]] {
             let mut scan = scanner(input, fields);
@@ -455,6 +454,7 @@ fn reference_scan(input: &[u8], fields: &[&str]) -> ScanOutcome {
     let mut keys = KeyResolver::new(&names);
     let mut reader = Cursor::new(input);
     let mut line = String::new();
+    let mut bom_checked = false;
     let mut rows = Vec::new();
     loop {
         let mut columns: Vec<_> = (0..names.len()).map(|_| JsonColumnBuilder::new()).collect();
@@ -473,6 +473,15 @@ fn reference_scan(input: &[u8], fields: &[&str]) -> ScanOutcome {
                     failed = true;
                     break;
                 }
+            }
+            if !bom_checked {
+                bom_checked = true;
+                if line.starts_with('\u{FEFF}') {
+                    line.drain(..'\u{FEFF}'.len_utf8());
+                }
+            }
+            if line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                continue;
             }
             if parse_projected_columns(&line, &mut keys, &mut columns, Some(&field_projections)).is_err() {
                 failed = true;

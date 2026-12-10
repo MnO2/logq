@@ -2,7 +2,7 @@
 //! (`--table name:format=path`, globs and comma lists), `--format-file` for regex formats,
 //! `--threads`, `--max-memory` and the output format.
 
-use logq::app::{self, AppError, OutputMode};
+use logq::app::{self, AppError, OnError, OutputMode};
 use logq::common;
 use logq::execution;
 
@@ -41,6 +41,9 @@ enum Commands {
         /// TOML definition for tables using the regex format.
         #[arg(long = "format-file")]
         format_file: Option<PathBuf>,
+        /// How to handle malformed input lines (fail or skip).
+        #[arg(long = "on-error")]
+        on_error: Option<String>,
         /// Query string.
         query: Option<String>,
     },
@@ -128,7 +131,14 @@ fn preprocess_sql_comment_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::O
         return args;
     };
     let value_flags: &[&str] = match subcmd {
-        "query" => &["--output", "--table", "--threads", "--max-memory", "--format-file"],
+        "query" => &[
+            "--output",
+            "--table",
+            "--threads",
+            "--max-memory",
+            "--format-file",
+            "--on-error",
+        ],
         "explain" => &["--table", "--threads", "--max-memory", "--format-file"],
         _ => return args,
     };
@@ -258,6 +268,7 @@ fn main() {
             threads,
             max_memory,
             format_file,
+            on_error,
             query,
         }) => {
             if let Some(query_str) = query {
@@ -273,6 +284,18 @@ fn main() {
                     OutputMode::Table
                 };
 
+                let on_error_mode = if let Some(raw) = on_error {
+                    match OnError::from_str(&raw) {
+                        Ok(mode) => mode,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    OnError::Fail
+                };
+
                 let threads = threads.unwrap_or(0);
                 let max_memory = match max_memory.as_deref().map(parse_memory_size).transpose() {
                     Ok(value) => value,
@@ -286,19 +309,33 @@ fn main() {
                     Err(AppError::InvalidTableSpecString("missing --table argument".to_string()))
                 } else {
                     match parse_table_specs(tables.iter().map(String::as_str), format_file.as_deref()) {
-                        Ok(data_sources) => {
-                            app::run_with_options(&query_str, data_sources, output_mode, threads, max_memory, header)
-                        }
+                        Ok(data_sources) => app::run_with_on_error(
+                            &query_str,
+                            data_sources,
+                            output_mode,
+                            threads,
+                            max_memory,
+                            header,
+                            on_error_mode,
+                        ),
                         Err(e) => Err(e),
                     }
                 };
 
-                if let Err(e) = result {
-                    if e.is_broken_pipe() {
-                        std::process::exit(0);
+                match result {
+                    Ok(skipped) => {
+                        if skipped > 0 {
+                            let unit = if skipped == 1 { "line" } else { "lines" };
+                            eprintln!("warning: skipped {skipped} malformed {unit}");
+                        }
                     }
-                    eprintln!("{}", e);
-                    std::process::exit(1);
+                    Err(e) => {
+                        if e.is_broken_pipe() {
+                            std::process::exit(0);
+                        }
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
                 }
             } else {
                 print_help(Some("query"));

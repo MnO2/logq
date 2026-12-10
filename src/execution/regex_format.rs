@@ -144,10 +144,10 @@ impl RegexFormat {
     pub(crate) fn builtin(name: &str) -> Result<Self, RegexFormatError> {
         let pattern = match name {
             "clf" => {
-                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?P<method>\S+) (?P<path>\S+) (?P<protocol>[^"]+)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-)$"#
+                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?:(?P<method>(?:\\.|[^\s"\\])+) (?P<path>(?:\\.|[^\s"\\])+)(?: (?P<protocol>(?:\\.|[^"\\])+))?|-|)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-)$"#
             }
             "combined" => {
-                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?P<method>\S+) (?P<path>\S+) (?P<protocol>[^"]+)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-) "(?P<referer>[^"]*)" "(?P<user_agent>[^"]*)"$"#
+                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?:(?P<method>(?:\\.|[^\s"\\])+) (?P<path>(?:\\.|[^\s"\\])+)(?: (?P<protocol>(?:\\.|[^"\\])+))?|-|)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-) "(?P<referer>(?:\\.|[^"\\])*)" "(?P<user_agent>(?:\\.|[^"\\])*)"$"#
             }
             _ => unreachable!("validated built-in regex format"),
         };
@@ -373,6 +373,29 @@ fn visible_word(text: &[u8], start: usize) -> Option<usize> {
     (at > start && text.get(at) == Some(&b' ')).then_some(at)
 }
 
+/// Visible ASCII word for request `method`/`path` without `"` or `\` (escaped quotes are left to the regex).
+#[inline(always)]
+fn request_word(text: &[u8], start: usize) -> Option<usize> {
+    let mut at = start;
+    while at < text.len() {
+        let b = text[at];
+        if !(b'!'..=b'~').contains(&b) || b == b'"' || b == b'\\' {
+            break;
+        }
+        at += 1;
+    }
+    (at > start && text.get(at) == Some(&b' ')).then_some(at)
+}
+
+/// Find the closing `"` of an unescaped quoted field, bailing (`None`) if a backslash escape
+/// appears so the compiled regex engine handles escaped quotes (`\"`, `\\`) authoritatively.
+#[inline(always)]
+fn unescaped_quote_end(text: &[u8], start: usize) -> Option<usize> {
+    let rel = memchr::memchr2(b'"', b'\\', &text[start..])?;
+    let pos = start + rel;
+    (text[pos] == b'"').then_some(pos)
+}
+
 /// Splits one line of a built-in format — as `read_line` frames it — at its delimiters.
 ///
 /// `Some(len)` says that the format's pattern matches `line.trim_end()`, that this is the
@@ -418,13 +441,13 @@ fn tokenize_access_log(
     if time_end == time_start || !text[time_end..].starts_with(b"] \"") {
         return None;
     }
-    // `(\S+) (\S+) ([^"]+)" `
+    // `(\S+) (\S+) ([^"\\]+)" ` (escaped quotes or `-`/empty/HTTP-0.9 requests fall back to regex)
     let method_start = time_end + 3;
-    let method_end = visible_word(text, method_start)?;
+    let method_end = request_word(text, method_start)?;
     let path_start = method_end + 1;
-    let path_end = visible_word(text, path_start)?;
+    let path_end = request_word(text, path_start)?;
     let protocol_start = path_end + 1;
-    let protocol_end = protocol_start + memchr::memchr(b'"', &text[protocol_start..])?;
+    let protocol_end = unescaped_quote_end(text, protocol_start)?;
     if protocol_end == protocol_start || text.get(protocol_end + 1) != Some(&b' ') {
         return None;
     }
@@ -464,12 +487,12 @@ fn tokenize_access_log(
                 return None;
             }
             let referer_start = size_end + 2;
-            let referer_end = referer_start + memchr::memchr(b'"', &text[referer_start..])?;
+            let referer_end = unescaped_quote_end(text, referer_start)?;
             if !text[referer_end..].starts_with(b"\" \"") {
                 return None;
             }
             let agent_start = referer_end + 3;
-            let agent_end = agent_start + memchr::memchr(b'"', &text[agent_start..])?;
+            let agent_end = unescaped_quote_end(text, agent_start)?;
             spans[8] = (referer_start, referer_end);
             spans[9] = (agent_start, agent_end);
             (agent_end + 1 == end).then_some(end)
@@ -711,12 +734,14 @@ mod tests {
             "-1",
             "99999999999999999999999",
         ];
-        const QUOTED: [&str; 7] = [
+        const QUOTED: [&str; 9] = [
             "-",
             "",
             "https://example.com/?q=a b",
             "na\u{ef}ve \u{2713}",
             "a\"b",
+            "a\\\"b",
+            "a\\\\b",
             "tab\there",
             "x\\",
         ];

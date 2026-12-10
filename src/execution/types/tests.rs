@@ -61,6 +61,7 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
     let registry = test_registry();
     let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
     let memory = crate::execution::memory::MemoryTracker::default();
+    let error_tracker = crate::execution::datasource::ErrorTracker::default();
     let empty_vars = Variables::new();
     let plan_ctx = |options| BatchPlanCtx {
         variables: &empty_vars,
@@ -79,6 +80,7 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                 scoped_projections: None,
                 memory: &memory,
                 join_build: Default::default(),
+                error_tracker: &error_tracker,
             }),
         )
         .is_some(),
@@ -97,6 +99,7 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                     scoped_projections: None,
                     memory,
                     join_build: Default::default(),
+                    error_tracker: &error_tracker,
                 }),
             )
             .is_none(),
@@ -149,6 +152,7 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
     let empty_vars = Variables::new();
     let empty_json = JsonProjection::default();
     let default_mem = crate::execution::memory::MemoryTracker::default();
+    let error_tracker = crate::execution::datasource::ErrorTracker::default();
     assert!(
         Node::try_build_parallel_aggregation(
             &[],
@@ -164,6 +168,7 @@ fn multifile_parallel_aggregation_leaves_named_pipes_lazy() {
                     scoped_projections: None,
                     memory: &default_mem,
                     join_build: Default::default(),
+                    error_tracker: &error_tracker,
                 },
             },
         )
@@ -433,6 +438,7 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
     let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
     let unlimited = crate::execution::memory::MemoryTracker::default();
     let budget = crate::execution::memory::MemoryTracker::new(Some(64 * 1024 * 1024));
+    let error_tracker = crate::execution::datasource::ErrorTracker::default();
     // A LIMIT above DISTINCT pulls only the rows it needs, so the malformed last shard is
     // never read; the merged aggregate would read it first.
     for (limit, memory) in [(Some(3), &unlimited), (None, &budget)] {
@@ -449,6 +455,7 @@ fn distinct_below_a_limit_or_under_a_memory_budget_keeps_the_streaming_operator(
                     scoped_projections: None,
                     memory,
                     join_build: Default::default(),
+                    error_tracker: &error_tracker,
                 },
             )
             .unwrap()
@@ -504,12 +511,14 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
     };
     let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
     let memory = crate::execution::memory::MemoryTracker::default();
+    let error_tracker = crate::execution::datasource::ErrorTracker::default();
     let options = |threads| BatchOptions {
         threads,
         json_fields: Some(&fields),
         scoped_projections: None,
         memory: &memory,
         join_build: Default::default(),
+        error_tracker: &error_tracker,
     };
     let empty_vars = Variables::new();
     let plan_ctx = |threads| BatchPlanCtx {
@@ -547,12 +556,14 @@ fn parallel_top_n_routes_only_bounded_limits_on_parallel_threads() {
     let (input, registry, _threads) = recorded_distinct_input(distinct_shards(directory.path(), false));
     let fields = JsonProjection::from_roots(vec!["g".into(), "x".into(), "keep".into()]);
     let memory = crate::execution::memory::MemoryTracker::default();
+    let error_tracker = crate::execution::datasource::ErrorTracker::default();
     let options = |threads| BatchOptions {
         threads,
         json_fields: Some(&fields),
         scoped_projections: None,
         memory: &memory,
         join_build: Default::default(),
+        error_tracker: &error_tracker,
     };
     let path = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
     let keys = vec![path("g"), path("x")];

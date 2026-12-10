@@ -18,6 +18,7 @@ pub mod lifecycle_probe;
 mod output;
 mod table_output;
 
+pub use execution::datasource::OnError;
 pub use output::OutputMode;
 pub use table_output::write_ascii_table;
 
@@ -282,12 +283,34 @@ pub fn run_with_options(
     max_memory: Option<usize>,
     csv_header: bool,
 ) -> AppResult<()> {
+    run_with_on_error(
+        query_str,
+        data_sources,
+        output_mode,
+        threads,
+        max_memory,
+        csv_header,
+        OnError::Fail,
+    )
+    .map(|_| ())
+}
+
+pub fn run_with_on_error(
+    query_str: &str,
+    data_sources: common::types::DataSourceRegistry,
+    output_mode: OutputMode,
+    threads: usize,
+    max_memory: Option<usize>,
+    csv_header: bool,
+    on_error: OnError,
+) -> AppResult<u64> {
     let q = parse_query_input(query_str)?;
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
     let physical_plan = node.physical();
     let variables = common::types::empty_variables();
+    let error_tracker = execution::datasource::ErrorTracker::new(on_error);
 
     // A blocking operator can fail while it consumes its input during construction; render
     // that row error exactly like one raised later by `next()`.
@@ -295,10 +318,10 @@ pub fn run_with_options(
         execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
         error => AppError::CreateStream(error),
     };
-    match output_mode {
+    let write_res = match output_mode {
         OutputMode::Json | OutputMode::Ndjson => {
             let stream = physical_plan
-                .get_output_with_memory_limit(variables, registry, threads, max_memory)
+                .get_output_with_options(variables, registry, threads, max_memory, error_tracker.clone())
                 .map_err(creation_error)?;
             let stdout = std::io::stdout();
             let writer = std::io::BufWriter::new(stdout.lock());
@@ -313,7 +336,7 @@ pub fn run_with_options(
         OutputMode::Csv => {
             let static_cols = csv_header.then(|| static_plan_columns(&physical_plan)).flatten();
             let stream = physical_plan
-                .get_output_with_memory_limit(variables, registry, threads, max_memory)
+                .get_output_with_options(variables, registry, threads, max_memory, error_tracker.clone())
                 .map_err(creation_error)?;
             let stdout = std::io::stdout();
             write_csv_stream(
@@ -329,12 +352,14 @@ pub fn run_with_options(
         OutputMode::Table => {
             let static_cols = static_plan_columns(&physical_plan);
             let stream = physical_plan
-                .get_output_with_memory_limit(variables, registry, threads, max_memory)
+                .get_output_with_options(variables, registry, threads, max_memory, error_tracker.clone())
                 .map_err(creation_error)?;
             let stdout = std::io::stdout();
             table_output::write_table_stream(stdout.lock(), stream, query_str, static_cols.as_deref(), max_memory)
         }
-    }
+    };
+    write_res?;
+    Ok(error_tracker.skipped_count())
 }
 
 #[cfg(test)]

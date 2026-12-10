@@ -815,6 +815,7 @@ mod tests {
             PipelineSource::FileJson {
                 input: input.clone(),
                 projection: proj.clone(),
+                error_tracker: crate::execution::datasource::ErrorTracker::default(),
             },
             Vec::new(),
             4,
@@ -843,6 +844,7 @@ mod tests {
             PipelineSource::FileJson {
                 input,
                 projection: proj,
+                error_tracker: crate::execution::datasource::ErrorTracker::default(),
             },
             Vec::new(),
             4,

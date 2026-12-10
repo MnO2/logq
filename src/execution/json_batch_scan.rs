@@ -5,7 +5,7 @@ use crate::common::types::Value;
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
-use crate::execution::datasource::InputOrigin;
+use crate::execution::datasource::{ErrorTracker, InputOrigin};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::json_reader::{
@@ -38,6 +38,8 @@ pub(crate) struct JsonBatchScanOperator {
     keep_lines: bool,
     origin: Option<InputOrigin>,
     lines_read: usize,
+    strip_leading_bom: bool,
+    error_tracker: ErrorTracker,
 }
 
 /// A batch that keeps lines ends early once they reach this many bytes, so that its string
@@ -107,11 +109,23 @@ impl JsonBatchScanOperator {
             keep_lines: projection.keeps_line(),
             origin: None,
             lines_read: 0,
+            strip_leading_bom: true,
+            error_tracker: ErrorTracker::default(),
         }
     }
 
     pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
         self.origin = origin;
+        self
+    }
+
+    pub(crate) fn with_strip_leading_bom(mut self, strip: bool) -> Self {
+        self.strip_leading_bom = strip;
+        self
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
         self
     }
 
@@ -148,15 +162,29 @@ fn await_data(reader: &mut dyn BufRead) -> Result<(), ScanLineError> {
     }
 }
 
+enum ScanLineOutcome {
+    Row,
+    Blank,
+    Eof,
+}
+
+#[inline]
+fn is_json_blank_line(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
 /// Scans the next line into the row it begins: usually straight from the
 /// reader's window, and otherwise through framing that replicates
 /// `BufRead::read_line` byte for byte — split at the first newline, assemble
 /// a line crossing windows in `spill`, validate the complete line's UTF-8,
 /// and hand the line verbatim to the line parsers, so every acceptance,
-/// value, error and position stays that of read_line framing. `Ok(None)` is
+/// value, error and position stays that of read_line framing. Blank lines
+/// return `ScanLineOutcome::Blank`, a leading UTF-8 BOM at stream start is
+/// stripped when `strip_leading_bom` is true, and `ScanLineOutcome::Eof` is
 /// the end of input at a line boundary; if the reader ends mid-attempt (a
 /// cancelled scan), any begun row is rolled back so every column stays at
 /// its prior length.
+#[allow(clippy::too_many_arguments)]
 fn scan_line(
     reader: &mut dyn BufRead,
     spill: &mut Vec<u8>,
@@ -164,42 +192,78 @@ fn scan_line(
     targets: &mut [CompiledTarget],
     columns: &mut [JsonColumnBuilder],
     mut lines: Option<&mut Lines>,
-) -> Result<Option<()>, ScanLineError> {
+    strip_leading_bom: &mut bool,
+) -> Result<ScanLineOutcome, ScanLineError> {
     await_data(reader)?;
-    let window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
+    let mut window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
     if window.is_empty() {
-        return Ok(None);
+        return Ok(ScanLineOutcome::Eof);
+    }
+    let mut defer_bom_to_spill = false;
+    if *strip_leading_bom {
+        if window[0] != 0xEF {
+            *strip_leading_bom = false;
+        } else if window.len() >= 3 {
+            *strip_leading_bom = false;
+            if &window[..3] == b"\xef\xbb\xbf" {
+                reader.consume(3);
+                await_data(reader)?;
+                window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
+                if window.is_empty() {
+                    return Ok(ScanLineOutcome::Eof);
+                }
+            }
+        } else {
+            // Window has 1-2 bytes starting with 0xEF; let the framed spill path assemble the
+            // full first line and strip the BOM cleanly before decoding.
+            defer_bom_to_spill = true;
+        }
     }
     let rows_before = columns.first().map_or(0, JsonColumnBuilder::len);
-    if let Ok(consumed) = parse_targeted_columns_window(window, keys, targets, columns) {
-        // The bytes the window scan took are the line `read_line` would frame here.
-        let kept = match lines.as_deref_mut() {
-            Some(lines) => lines.push(&window[..consumed]).map_err(ScanLineError::Other),
-            None => Ok(()),
-        };
-        reader.consume(consumed);
-        return kept.map(Some);
-    }
-    // The window scan refused the line: frame it as read_line would and let
-    // the line parsers decide.
-    await_data(reader)?;
-    let window = reader.fill_buf().map_err(|err| ScanLineError::Io(err.to_string()))?;
-    if let Some(end) = memchr::memchr(b'\n', window) {
-        let utf8 = std::str::from_utf8(&window[..=end]);
-        let is_utf8 = utf8.is_ok();
-        let parsed = utf8
-            .ok()
-            .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
-        let kept = match (parsed, lines.as_deref_mut()) {
-            (Some(true), Some(lines)) => lines.push(&window[..=end]).map_err(ScanLineError::Other),
-            _ => Ok(()),
-        };
-        reader.consume(end + 1);
-        return match (is_utf8, parsed) {
-            (true, Some(true)) => kept.map(Some),
-            (false, _) => Err(ScanLineError::Line("stream did not contain valid UTF-8")),
-            _ => Err(ScanLineError::Line("invalid JSON input")),
-        };
+    if !defer_bom_to_spill {
+        if matches!(window[0], b' ' | b'\t' | b'\r' | b'\n') {
+            if let Some(end) = memchr::memchr(b'\n', window) {
+                if is_json_blank_line(&window[..=end]) {
+                    reader.consume(end + 1);
+                    return Ok(ScanLineOutcome::Blank);
+                }
+            }
+        }
+        if let Ok(consumed) = parse_targeted_columns_window(window, keys, targets, columns) {
+            // The bytes the window scan took are the line `read_line` would frame here.
+            let kept = match lines.as_deref_mut() {
+                Some(lines) => lines.push(&window[..consumed]).map_err(ScanLineError::Other),
+                None => Ok(()),
+            };
+            reader.consume(consumed);
+            return kept.map(|()| ScanLineOutcome::Row);
+        }
+        // The window scan refused the line: frame it as read_line would and let
+        // the line parsers decide.
+        if let Some(end) = memchr::memchr(b'\n', window) {
+            if is_json_blank_line(&window[..=end]) {
+                for column in columns.iter_mut() {
+                    column.rollback_to(rows_before);
+                }
+                reader.consume(end + 1);
+                return Ok(ScanLineOutcome::Blank);
+            }
+            let utf8 = std::str::from_utf8(&window[..=end]);
+            let is_utf8 = utf8.is_ok();
+            let parsed = utf8
+                .ok()
+                .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
+            let kept = match (parsed, lines.as_deref_mut()) {
+                (Some(true), Some(lines)) => lines.push(&window[..=end]).map_err(ScanLineError::Other),
+                _ => Ok(()),
+            };
+            reader.consume(end + 1);
+            return match (is_utf8, parsed) {
+                (true, Some(true)) => kept.map(|()| ScanLineOutcome::Row),
+                (false, _) => Err(ScanLineError::Line("stream did not contain valid UTF-8")),
+                _ => Err(ScanLineError::Line("invalid JSON input")),
+            };
+        }
     }
     spill.clear();
     spill.extend_from_slice(window);
@@ -231,15 +295,41 @@ fn scan_line(
         for column in columns.iter_mut() {
             column.rollback_to(rows_before);
         }
-        return Ok(None);
+        return Ok(ScanLineOutcome::Eof);
+    }
+    if *strip_leading_bom {
+        *strip_leading_bom = false;
+        if spill.starts_with(b"\xef\xbb\xbf") {
+            spill.drain(..3);
+            if spill.is_empty() {
+                for column in columns.iter_mut() {
+                    column.rollback_to(rows_before);
+                }
+                return Ok(ScanLineOutcome::Eof);
+            }
+        }
+    }
+    if is_json_blank_line(spill) {
+        for column in columns.iter_mut() {
+            column.rollback_to(rows_before);
+        }
+        return Ok(ScanLineOutcome::Blank);
     }
     let Ok(line) = std::str::from_utf8(spill) else {
         return Err(ScanLineError::Line("stream did not contain valid UTF-8"));
     };
+    if defer_bom_to_spill {
+        for column in columns.iter_mut() {
+            column.begin_row();
+        }
+    }
     if parse_targeted_columns_framed(line, keys, targets, columns).is_ok() {
         match lines {
-            Some(lines) => lines.push(spill).map_err(ScanLineError::Other).map(Some),
-            None => Ok(Some(())),
+            Some(lines) => lines
+                .push(spill)
+                .map_err(ScanLineError::Other)
+                .map(|()| ScanLineOutcome::Row),
+            None => Ok(ScanLineOutcome::Row),
         }
     } else {
         Err(ScanLineError::Line("invalid JSON input"))
@@ -271,17 +361,28 @@ impl BatchStream for JsonBatchScanOperator {
                 &mut self.targets,
                 &mut columns,
                 lines.as_mut(),
+                &mut self.strip_leading_bom,
             ) {
-                Ok(Some(())) => {
+                Ok(ScanLineOutcome::Row) => {
                     self.lines_read += 1;
                     len += 1;
                 }
-                Ok(None) => {
+                Ok(ScanLineOutcome::Blank) => {
+                    self.lines_read += 1;
+                }
+                Ok(ScanLineOutcome::Eof) => {
                     for column in &mut columns {
                         column.rollback_to(len);
                     }
                     self.done = true;
                     break;
+                }
+                Err(ScanLineError::Line(_)) if self.error_tracker.is_skip() => {
+                    for column in &mut columns {
+                        column.rollback_to(len);
+                    }
+                    self.lines_read += 1;
+                    self.error_tracker.record_skipped();
                 }
                 Err(error) => {
                     let error = match error {

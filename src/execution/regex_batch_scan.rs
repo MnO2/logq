@@ -19,7 +19,7 @@ use crate::common::types::{Value, Variables};
 use crate::execution::batch::{
     BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch, ColumnType, DeferredError, TypedColumn,
 };
-use crate::execution::datasource::InputOrigin;
+use crate::execution::datasource::{ErrorTracker, InputOrigin};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::regex_format::{
     ACCESS_LOG_TIME_FORMAT, CaptureType, LineMatcher, RegexFormat, RegexFormatError, is_access_log_time,
@@ -478,6 +478,7 @@ pub(crate) struct RegexScan {
     format: Arc<RegexFormat>,
     fields: Vec<usize>,
     prefilter: Option<Arc<RegexPrefilter>>,
+    error_tracker: ErrorTracker,
 }
 
 impl RegexScan {
@@ -491,7 +492,13 @@ impl RegexScan {
             format,
             fields,
             prefilter: None,
+            error_tracker: ErrorTracker::default(),
         })
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
+        self
     }
 
     /// Try to push leading pure conjuncts of `formula` into this scan. Returns `(scan, covers_all)`.
@@ -538,6 +545,7 @@ impl RegexScan {
             self.fields.clone(),
             self.prefilter.clone(),
         )
+        .with_error_tracker(self.error_tracker.clone())
     }
 }
 
@@ -1047,6 +1055,7 @@ pub(crate) struct RegexBatchScanOperator {
     done: bool,
     origin: Option<InputOrigin>,
     lines_read: usize,
+    error_tracker: ErrorTracker,
 }
 
 impl RegexBatchScanOperator {
@@ -1072,11 +1081,17 @@ impl RegexBatchScanOperator {
             done: false,
             origin: None,
             lines_read: 0,
+            error_tracker: ErrorTracker::default(),
         }
     }
 
     pub(crate) fn with_origin(mut self, origin: Option<InputOrigin>) -> Self {
         self.origin = origin;
+        self
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
         self
     }
 
@@ -1138,6 +1153,10 @@ impl RegexBatchScanOperator {
                 let line_offset = self.lines_read;
                 self.lines_read += 1;
                 if !self.decoder.push_line(line) {
+                    if self.error_tracker.is_skip() {
+                        self.error_tracker.record_skipped();
+                        continue;
+                    }
                     let detail = if std::str::from_utf8(line).is_err() {
                         "stream did not contain valid UTF-8"
                     } else {
@@ -1184,7 +1203,11 @@ impl RegexBatchScanOperator {
             let line_offset = self.lines_read;
             self.lines_read += 1;
             if !self.decoder.push_line(&self.spill) {
-                return Err(self.line_error(&self.spill, line_offset));
+                if self.error_tracker.is_skip() {
+                    self.error_tracker.record_skipped();
+                } else {
+                    return Err(self.line_error(&self.spill, line_offset));
+                }
             }
             if self.done {
                 return Ok(());

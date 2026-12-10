@@ -95,6 +95,7 @@ pub(crate) struct CrossJoinStream {
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
+    error_tracker: crate::execution::datasource::ErrorTracker,
     right_reservation: MemoryReservation,
 }
 
@@ -118,18 +119,25 @@ impl CrossJoinStream {
             registry,
             threads,
             memory,
+            error_tracker: crate::execution::datasource::ErrorTracker::default(),
             right_reservation,
         }
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: crate::execution::datasource::ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
+        self
     }
 
     fn materialize_right(&mut self) -> StreamResult<()> {
         let mut right_stream = self
             .right_node
-            .get_with_memory_tracker(
+            .get_with_memory_and_error_tracker(
                 self.right_variables.clone(),
                 self.registry.clone(),
                 self.threads,
                 self.memory.clone(),
+                self.error_tracker.clone(),
             )
             .map_err(StreamError::Get)?;
         let mut rows = Vec::new();
@@ -209,6 +217,7 @@ pub(crate) struct LeftJoinStream {
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
+    error_tracker: crate::execution::datasource::ErrorTracker,
     right_reservation: MemoryReservation,
 }
 
@@ -308,8 +317,14 @@ impl LeftJoinStream {
             registry,
             threads,
             memory,
+            error_tracker: crate::execution::datasource::ErrorTracker::default(),
             right_reservation,
         }
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: crate::execution::datasource::ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
+        self
     }
 
     pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
@@ -325,11 +340,12 @@ impl LeftJoinStream {
     fn materialize_right(&mut self) -> StreamResult<()> {
         let mut right_stream = self
             .right_node
-            .get_with_memory_tracker(
+            .get_with_memory_and_error_tracker(
                 self.right_variables.clone(),
                 self.registry.clone(),
                 self.threads,
                 self.memory.clone(),
+                self.error_tracker.clone(),
             )
             .map_err(StreamError::Get)?;
         let mut rows = Vec::new();

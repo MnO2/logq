@@ -126,6 +126,7 @@ impl Node {
 
     /// Try to build a scan operator with aggregation pushed down.
     /// Returns None if the source doesn't resolve to a simple DataSource or Filter(DataSource).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_build_scan_with_aggregation(
         source: &Node,
         _scan_agg_hint: &crate::execution::batch_scan::ScanAggregation,
@@ -134,6 +135,7 @@ impl Node {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         use crate::execution::batch_scan::ScanAggregation;
 
@@ -178,15 +180,18 @@ impl Node {
 
         if threads > 1 {
             if let Some(input) = parallel::open_parallel_input(path) {
-                return Some(Ok(Box::new(parallel::ParallelCountStream::new(
-                    input,
-                    threads,
-                    schema,
-                    filter_fields,
-                    pushed_pred,
-                    agg_name,
-                    memory.clone(),
-                ))));
+                return Some(Ok(Box::new(
+                    parallel::ParallelCountStream::new(
+                        input,
+                        threads,
+                        schema,
+                        filter_fields,
+                        pushed_pred,
+                        agg_name,
+                        memory.clone(),
+                    )
+                    .with_error_tracker(error_tracker.clone()),
+                )));
             }
         }
         match crate::execution::datasource::open_path(path) {
@@ -200,6 +205,7 @@ impl Node {
                         path.display().to_string(),
                         1,
                     )))
+                    .with_error_tracker(error_tracker.clone())
                     .with_scan_aggregation(scan_agg, batch_schema);
                 Some(Ok(Box::new(scan) as Box<dyn BatchStream>))
             }

@@ -322,6 +322,7 @@ impl SemiJoinSet {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Arc<Self>> {
         if let Some(arity) = static_output_arity(subquery) {
             if arity != 1 {
@@ -329,11 +330,12 @@ impl SemiJoinSet {
             }
         }
 
-        let stream = subquery.get_execution_stream_with_memory_tracker(
+        let stream = subquery.get_execution_stream_with_memory_and_error_tracker(
             variables.clone(),
             registry.clone(),
             threads,
             memory.clone(),
+            error_tracker.clone(),
         )?;
         let mut builder = SemiJoinBuilder::new(memory);
 
@@ -445,13 +447,15 @@ impl SemiJoinSet {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<bool> {
         let limited = Node::Limit(1, Box::new(subquery.clone()));
-        let stream = limited.get_execution_stream_with_memory_tracker(
+        let stream = limited.get_execution_stream_with_memory_and_error_tracker(
             variables.clone(),
             registry.clone(),
             threads,
             memory.clone(),
+            error_tracker.clone(),
         )?;
         match stream {
             ExecutionStream::Batches(mut batch_stream) => {
@@ -487,6 +491,7 @@ impl SemiJoinSet {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Value> {
         let fail = |error: ExpressionError| CreateStreamError::Stream(Box::new(StreamError::Expression(error)));
         if static_output_arity(subquery).is_some_and(|arity| arity != 1) {
@@ -494,7 +499,13 @@ impl SemiJoinSet {
         }
         let limited = Node::Limit(2, Box::new(subquery.clone()));
         let mut rows = limited
-            .get_execution_stream_with_memory_tracker(variables.clone(), registry.clone(), threads, memory.clone())?
+            .get_execution_stream_with_memory_and_error_tracker(
+                variables.clone(),
+                registry.clone(),
+                threads,
+                memory.clone(),
+                error_tracker.clone(),
+            )?
             .into_rows();
         let next = |rows: &mut Box<dyn crate::execution::stream::RecordStream>| {
             rows.next().map_err(|e| CreateStreamError::Stream(Box::new(e)))

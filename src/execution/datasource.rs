@@ -841,12 +841,84 @@ impl ReaderError {
     }
 }
 
+/// Policy for handling malformed input lines/records during scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnError {
+    /// Abort the query immediately on the first malformed input line (default).
+    #[default]
+    Fail,
+    /// Skip malformed input lines/records and report the skipped count on stderr.
+    Skip,
+}
+
+impl FromStr for OnError {
+    type Err = String;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        match s {
+            "fail" => Ok(OnError::Fail),
+            "skip" => Ok(OnError::Skip),
+            _ => Err(format!("invalid --on-error value `{s}`: expected `fail` or `skip`")),
+        }
+    }
+}
+
+/// Shared, lock-free input error policy and skipped-line counter passed to every scanner in a query.
+#[derive(Clone, Default, Debug)]
+pub struct ErrorTracker {
+    mode: OnError,
+    skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl ErrorTracker {
+    pub fn new(mode: OnError) -> Self {
+        let skipped = match mode {
+            OnError::Fail => None,
+            OnError::Skip => Some(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        };
+        Self { mode, skipped }
+    }
+
+    #[inline]
+    pub fn mode(&self) -> OnError {
+        self.mode
+    }
+
+    #[inline]
+    pub fn is_skip(&self) -> bool {
+        self.mode == OnError::Skip
+    }
+
+    #[inline]
+    pub fn record_skipped(&self) {
+        if let Some(counter) = &self.skipped {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_skipped_n(&self, n: u64) {
+        if n > 0 {
+            if let Some(counter) = &self.skipped {
+                counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn skipped_count(&self) -> u64 {
+        self.skipped
+            .as_ref()
+            .map_or(0, |counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReaderBuilder {
     capacity: usize,
     file_format: String,
     required_fields: Option<Arc<JsonProjection>>,
     source_label: Option<String>,
+    error_tracker: ErrorTracker,
 }
 
 pub trait RecordRead {
@@ -990,7 +1062,13 @@ impl ReaderBuilder {
             file_format,
             required_fields: None,
             source_label: None,
+            error_tracker: ErrorTracker::default(),
         }
+    }
+
+    pub(crate) fn with_error_tracker(mut self, error_tracker: ErrorTracker) -> Self {
+        self.error_tracker = error_tracker;
+        self
     }
 
     pub(crate) fn with_source_label(mut self, label: impl Into<String>) -> Self {
@@ -1112,6 +1190,7 @@ pub struct Reader<R> {
     rdr: io::BufReader<R>,
     format: LogFormat,
     buf: String,
+    raw_buf: Vec<u8>,
     /// Cached field info to avoid per-record match dispatch
     field_names: Vec<String>,
     datatypes: Vec<DataType>,
@@ -1125,6 +1204,8 @@ pub struct Reader<R> {
     csv: Option<super::csv_batch_scan::CsvRowReader>,
     source_label: Option<String>,
     line_number: usize,
+    bom_checked: bool,
+    error_tracker: ErrorTracker,
 }
 
 impl<R: io::Read> Reader<R> {
@@ -1161,12 +1242,15 @@ impl<R: io::Read> Reader<R> {
         } else {
             None
         };
-        let csv = delimited_separator(&file_format)
-            .map(|delim| super::csv_batch_scan::CsvRowReader::new(delim, builder.required_fields.clone()));
+        let csv = delimited_separator(&file_format).map(|delim| {
+            super::csv_batch_scan::CsvRowReader::new(delim, builder.required_fields.clone())
+                .with_error_tracker(builder.error_tracker.clone())
+        });
         Ok(Reader {
             rdr: io::BufReader::with_capacity(builder.capacity, rdr),
             format,
             buf: String::with_capacity(512),
+            raw_buf: Vec::new(),
             field_names,
             datatypes,
             field_count,
@@ -1177,6 +1261,8 @@ impl<R: io::Read> Reader<R> {
             csv,
             source_label,
             line_number: 0,
+            bom_checked: false,
+            error_tracker: builder.error_tracker.clone(),
         })
     }
 
@@ -1188,6 +1274,41 @@ impl<R: io::Read> Reader<R> {
         let line = (err.kind() == io::ErrorKind::InvalidData).then_some(self.line_number + 1);
         ReaderError::Io(err).with_context(self.source_label.as_deref(), line)
     }
+
+    /// Read the next UTF-8 line into `self.buf`. When `error_tracker.is_skip()` is active,
+    /// invalid UTF-8 lines are skipped and counted while real I/O errors still propagate.
+    fn next_utf8_line(&mut self) -> ReaderResult<bool> {
+        if !self.error_tracker.is_skip() {
+            self.buf.clear();
+            let n = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
+            if n == 0 {
+                return Ok(false);
+            }
+            self.line_number += 1;
+            return Ok(true);
+        }
+        loop {
+            self.raw_buf.clear();
+            let n = self
+                .rdr
+                .read_until(b'\n', &mut self.raw_buf)
+                .map_err(|e| self.wrap_read_err(e))?;
+            if n == 0 {
+                return Ok(false);
+            }
+            self.line_number += 1;
+            match std::str::from_utf8(&self.raw_buf) {
+                Ok(s) => {
+                    self.buf.clear();
+                    self.buf.push_str(s);
+                    return Ok(true);
+                }
+                Err(_) => {
+                    self.error_tracker.record_skipped();
+                }
+            }
+        }
+    }
 }
 
 impl<R: io::Read> RecordRead for Reader<R> {
@@ -1196,42 +1317,49 @@ impl<R: io::Read> RecordRead for Reader<R> {
             return csv.read_record_with_source(&mut self.rdr, self.source_label.as_deref());
         }
         if matches!(self.format, LogFormat::Regex) {
-            self.buf.clear();
-            let more_data = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
-            return if more_data > 0 {
-                self.line_number += 1;
-                let variables = self
-                    .regex_format
-                    .as_ref()
-                    .unwrap()
-                    .parse_line(&self.buf)
-                    .map_err(|e| self.wrap_line_err(e.into()))?;
-                Ok(Some(Record::new_with_variables(variables)))
-            } else {
-                Ok(None)
-            };
+            loop {
+                if !self.next_utf8_line()? {
+                    return Ok(None);
+                }
+                match self.regex_format.as_ref().unwrap().parse_line(&self.buf) {
+                    Ok(variables) => return Ok(Some(Record::new_with_variables(variables))),
+                    Err(_) if self.error_tracker.is_skip() => {
+                        self.error_tracker.record_skipped();
+                    }
+                    Err(e) => return Err(self.wrap_line_err(e.into())),
+                }
+            }
         }
         if matches!(self.format, LogFormat::Jsonl) {
-            self.buf.clear();
-            let more_data = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
-            return if more_data > 0 {
-                self.line_number += 1;
-                let variables = self.json.decode(&self.buf).map_err(|e| self.wrap_line_err(e.into()))?;
-                Ok(Some(Record::new_with_variables(variables)))
-            } else {
-                Ok(None)
-            };
+            loop {
+                if !self.next_utf8_line()? {
+                    return Ok(None);
+                }
+                if !self.bom_checked {
+                    self.bom_checked = true;
+                    if self.buf.starts_with('\u{FEFF}') {
+                        self.buf.drain(..'\u{FEFF}'.len_utf8());
+                    }
+                }
+                if self.buf.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                    continue;
+                }
+                match self.json.decode(&self.buf) {
+                    Ok(variables) => return Ok(Some(Record::new_with_variables(variables))),
+                    Err(_) if self.error_tracker.is_skip() => {
+                        self.error_tracker.record_skipped();
+                    }
+                    Err(e) => return Err(self.wrap_line_err(e.into())),
+                }
+            }
         }
 
         // Fixed formats (`elb`, `alb`, `s3`, `squid`): skip blank lines and share the exact
         // batch tokenizer and string quote-stripping rules.
-        loop {
-            self.buf.clear();
-            let more_data = self.rdr.read_line(&mut self.buf).map_err(|e| self.wrap_read_err(e))?;
-            if more_data == 0 {
+        'next_fixed_line: loop {
+            if !self.next_utf8_line()? {
                 return Ok(None);
             }
-            self.line_number += 1;
             let trimmed = self.buf.trim_end();
             if trimmed.is_empty() {
                 continue;
@@ -1249,6 +1377,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
             let field_names = &self.field_names;
             let datatypes = &self.datatypes;
             let field_count = self.field_count;
+            let skip = self.error_tracker.is_skip();
             let mut record_vars = common::types::Variables::with_capacity(field_count);
 
             for i in 0..field_count {
@@ -1260,41 +1389,47 @@ impl<R: io::Read> RecordRead for Reader<R> {
                     continue;
                 };
                 let s = &trimmed[start..end];
-                match &datatypes[i] {
-                    DataType::DateTime => {
-                        let dt = parse_utc_timestamp(s).map_err(|e| self.wrap_line_err(e.into()))?;
-                        record_vars.insert(field_names[i].clone(), Value::DateTime(dt));
-                    }
+                let parsed: Result<Value, ReaderError> = match &datatypes[i] {
+                    DataType::DateTime => parse_utc_timestamp(s).map(Value::DateTime).map_err(Into::into),
                     DataType::String => {
                         let stripped = super::field_parser::strip_quotes(s.as_bytes());
                         // `s` is valid UTF-8 and `strip_quotes` removes only 1-byte ASCII quotes/brackets.
                         let unquoted = std::str::from_utf8(stripped).expect("ASCII delimiter strip preserves UTF-8");
-                        record_vars.insert(field_names[i].clone(), Value::String(unquoted.into()));
+                        Ok(Value::String(unquoted.into()))
                     }
-                    DataType::Integral => {
-                        let i_val = s.parse::<i64>().map_err(|e| self.wrap_line_err(e.into()))?;
-                        record_vars.insert(field_names[i].clone(), Value::Int(i_val));
-                    }
-                    DataType::Float => {
-                        let f = s.parse::<f64>().map_err(|e| self.wrap_line_err(e.into()))?;
-                        if !f.is_finite() {
-                            return Err(self.wrap_line_err(ReaderError::NumericOutOfRange));
+                    DataType::Integral => s.parse::<i64>().map(Value::Int).map_err(Into::into),
+                    DataType::Float => s.parse::<f64>().map_err(ReaderError::from).and_then(|f| {
+                        if f.is_finite() {
+                            Ok(Value::Float(OrderedFloat::from(f)))
+                        } else {
+                            Err(ReaderError::NumericOutOfRange)
                         }
-                        record_vars.insert(field_names[i].clone(), Value::Float(OrderedFloat::from(f)));
-                    }
+                    }),
                     DataType::Host => {
                         if s == "-" {
-                            record_vars.insert(field_names[i].clone(), Value::Null);
+                            Ok(Value::Null)
                         } else {
-                            let host = common::types::parse_host(s).map_err(|e| self.wrap_line_err(e.into()))?;
-                            record_vars.insert(field_names[i].clone(), Value::Host(Box::new(host)));
+                            common::types::parse_host(s)
+                                .map(|host| Value::Host(Box::new(host)))
+                                .map_err(Into::into)
                         }
                     }
                     DataType::HttpRequest => {
                         let s = s.trim_matches('"');
-                        let request = common::types::parse_http_request(s).map_err(|e| self.wrap_line_err(e.into()))?;
-                        record_vars.insert(field_names[i].clone(), Value::HttpRequest(Box::new(request)));
+                        common::types::parse_http_request(s)
+                            .map(|request| Value::HttpRequest(Box::new(request)))
+                            .map_err(Into::into)
                     }
+                };
+                match parsed {
+                    Ok(v) => {
+                        record_vars.insert(field_names[i].clone(), v);
+                    }
+                    Err(_) if skip => {
+                        self.error_tracker.record_skipped();
+                        continue 'next_fixed_line;
+                    }
+                    Err(e) => return Err(self.wrap_line_err(e)),
                 }
             }
 
@@ -1409,7 +1544,6 @@ mod tests {
             r#"{"keep":1,"omit":0} {}"#,
             r#"{"keep":1,"omit":0,"omit":"\x"}"#,
             r#"{"keep":1,"omit": [false, 1e100, {"\u006eame":"\uD83D\uDE00"}]}"#,
-            " ",
         ]
         .into_iter()
         .map(str::to_string)

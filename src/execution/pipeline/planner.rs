@@ -152,6 +152,7 @@ fn table_source(
         json_fields,
         scoped_projections,
         memory,
+        error_tracker,
         ..
     } = options;
     let single_alias: Option<(String, bool)> = match bindings {
@@ -170,7 +171,7 @@ fn table_source(
 
     let regex_scan = |format: &str| -> Option<CreateStreamResult<(RegexScan, usize)>> {
         let scan = match RegexScan::for_source(format, single_alias.is_some(), leaf_json_proj)? {
-            Ok(scan) => scan,
+            Ok(scan) => scan.with_error_tracker(error_tracker.clone()),
             Err(error) => return Some(Err(error)),
         };
         if let Some(RawStage::Filter(formula)) = stages_top_down.first() {
@@ -188,6 +189,7 @@ fn table_source(
                 (
                     ChunkFormat::Json {
                         projection: leaf_json_proj?.clone(),
+                        error_tracker: error_tracker.clone(),
                     },
                     0,
                 )
@@ -196,6 +198,7 @@ fn table_source(
                     ChunkFormat::Delimited {
                         delimiter,
                         projection: leaf_json_proj?.clone(),
+                        error_tracker: error_tracker.clone(),
                     },
                     0,
                 )
@@ -216,6 +219,7 @@ fn table_source(
                         projected_fields: plan.projected_fields,
                         filter_fields: plan.filter_fields,
                         pushed_predicate: plan.pushed_predicate,
+                        error_tracker: error_tracker.clone(),
                     },
                     plan.ops_start_idx,
                 )
@@ -255,6 +259,7 @@ fn table_source(
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
+                        error_tracker: error_tracker.clone(),
                     }
                 } else if crate::execution::datasource::is_regex_format(format) {
                     match regex_scan(format)? {
@@ -276,6 +281,7 @@ fn table_source(
                         projected_fields: plan.projected_fields,
                         filter_fields: plan.filter_fields,
                         pushed_predicate: plan.pushed_predicate,
+                        error_tracker: error_tracker.clone(),
                     }
                 }
             }
@@ -301,11 +307,13 @@ fn table_source(
                     PipelineSource::FileJson {
                         input,
                         projection: leaf_json_proj?.clone(),
+                        error_tracker: error_tracker.clone(),
                     }
                 } else if allow_multi_files {
                     PipelineSource::JsonFiles {
                         paths: Arc::new(paths.clone()),
                         projection: leaf_json_proj?.clone(),
+                        error_tracker: error_tracker.clone(),
                     }
                 } else {
                     return None;
@@ -314,6 +322,7 @@ fn table_source(
                 PipelineSource::JsonFiles {
                     paths: Arc::new(paths.clone()),
                     projection: leaf_json_proj?.clone(),
+                    error_tracker: error_tracker.clone(),
                 }
             } else {
                 return None;
@@ -344,6 +353,7 @@ fn table_source(
                         paths: Arc::new(paths.clone()),
                         delimiter: crate::execution::datasource::delimited_separator(format)?,
                         projection: leaf_json_proj?.clone(),
+                        error_tracker: error_tracker.clone(),
                     }
                 } else {
                     return None;
@@ -353,6 +363,7 @@ fn table_source(
                     paths: Arc::new(paths.clone()),
                     delimiter: crate::execution::datasource::delimited_separator(format)?,
                     projection: leaf_json_proj?.clone(),
+                    error_tracker: error_tracker.clone(),
                 }
             } else {
                 return None;
@@ -435,6 +446,7 @@ fn table_source(
                         projected_fields: plan.projected_fields,
                         filter_fields: plan.filter_fields,
                         pushed_predicate: plan.pushed_predicate,
+                        error_tracker: error_tracker.clone(),
                     }
                 } else if allow_multi_files {
                     let plan = build_fixed_scan_plan(format, single_alias.as_ref(), stages_top_down, ctx)?;
@@ -445,6 +457,7 @@ fn table_source(
                         projected_fields: plan.projected_fields,
                         filter_fields: plan.filter_fields,
                         pushed_predicate: plan.pushed_predicate,
+                        error_tracker: error_tracker.clone(),
                     }
                 } else {
                     return None;
@@ -458,6 +471,7 @@ fn table_source(
                     projected_fields: plan.projected_fields,
                     filter_fields: plan.filter_fields,
                     pushed_predicate: plan.pushed_predicate,
+                    error_tracker: error_tracker.clone(),
                 }
             } else {
                 return None;

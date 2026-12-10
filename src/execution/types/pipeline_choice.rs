@@ -129,6 +129,7 @@ impl Node {
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &crate::execution::memory::MemoryTracker,
+        error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> Option<CreateStreamResult<ExecutionStream>> {
         let plan = self.star_plan()?;
         let (scan, projection) = Self::star_scan(&plan, variables)?;
@@ -142,6 +143,7 @@ impl Node {
                 scoped_projections: None,
                 memory,
                 join_build: crate::execution::join_build::JoinBuild::Choose,
+                error_tracker,
             },
         })? {
             Ok(stream) => stream,

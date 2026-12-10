@@ -92,6 +92,7 @@ pub(crate) struct BatchOptions<'a> {
     pub(crate) memory: &'a crate::execution::memory::MemoryTracker,
     /// Whether the hash joins at and below the node may build on their left input.
     pub(crate) join_build: crate::execution::join_build::JoinBuild,
+    pub(crate) error_tracker: &'a crate::execution::datasource::ErrorTracker,
 }
 
 /// Shared planning context passed through parallel pipeline planning and batch stream builders.
