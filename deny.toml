@@ -4,4 +4,7 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # chrono is marked unmaintained; no vulnerability, migration to jiff/time tracked separately.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained advisory; no security vulnerability, migration deferred past 0.5.0" },
+]
