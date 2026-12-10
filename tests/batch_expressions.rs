@@ -1175,3 +1175,155 @@ fn http2_http3_and_options_connect_trace_parse_in_elb_logs() {
         ])
     );
 }
+
+#[test]
+fn stage4a_vectorized_kernels_and_regex_prefilter_match_row_oracle() {
+    // 1. Vectorized batch kernels: datetime (date_trunc, date_add, date_diff, year..second),
+    //    string (starts_with, ends_with, position/strpos, replace, regexp_like),
+    //    math (abs, floor, ceil, round 1-arg & 2-arg), CASE DateTime, and NullIf.
+    let mut rows = String::new();
+    for i in 0..300 {
+        let s = match i % 5 {
+            0 => "GET /api/v1/items",
+            1 => "POST /api/v2/orders",
+            2 => "GET /healthz",
+            3 => "DELETE /café/über",
+            _ => "-",
+        };
+        let n = (i as i64) - 150;
+        let f = (i as f64) * 0.37 - 50.5;
+        let ts = format!(
+            "2026-06-{:02}T{:02}:{:02}:{:02}Z",
+            (i % 28) + 1,
+            i % 24,
+            i % 60,
+            (i * 7) % 60
+        );
+        if i % 11 == 0 {
+            rows.push_str(&format!(
+                "{{\"s\":null,\"n\":null,\"f\":null,\"ts\":null,\"ts2\":\"{ts}\"}}\n"
+            ));
+        } else if i % 13 == 0 {
+            rows.push_str(&format!("{{\"ts\":\"{ts}\"}}\n"));
+        } else {
+            rows.push_str(&format!(
+                "{{\"s\":\"{s}\",\"n\":{n},\"f\":{f},\"ts\":\"{ts}\",\"ts2\":\"2026-06-15T12:00:00Z\"}}\n"
+            ));
+        }
+    }
+
+    let queries = [
+        "select year(ts) as y, month(ts) as mo, day(ts) as d, hour(ts) as h, minute(ts) as mi, second(ts) as sec from it",
+        "select date_trunc('hour', ts) as th, date_trunc('week', ts) as tw, date_add('day', 3, ts) as da, date_diff('hour', ts, ts2) as dd from it",
+        "select starts_with(s, 'GET') as sw, ends_with(s, 'items') as ew, position(s, 'v') as p1, strpos(s, 'ü') as p2, replace(s, '/', '_') as rep, regexp_like(s, 'v[12]') as rx from it",
+        "select abs(n) as ai, abs(f) as af, floor(f) as fl, ceil(f) as ce, ceiling(f) as ce2, round(f) as r1, round(f, 1) as r2, round(n, 2) as r3 from it",
+        "select case when n >= 0 then cast(ts as timestamp) else cast(ts2 as timestamp) end as dt from it",
+        "select nullif(s, '-') as ns, nullif(n, 0) as nn, nullif(f, 0) as nf, nullif(n, f) as nmix from it",
+    ];
+    for sql in queries {
+        assert_batch(sql);
+        let expected = run(&rows, sql, 1, true);
+        assert!(
+            expected.status.success(),
+            "`{sql}` row failed: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        for threads in [1, 4] {
+            let actual = run(&rows, sql, threads, false);
+            assert!(
+                actual.status.success(),
+                "`{sql}` batch threads={threads} failed: {}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+            assert_eq!(actual.stdout, expected.stdout, "`{sql}` threads={threads}");
+        }
+    }
+
+    // 2. Expanded RegexPrefilter (IN, NOT IN, IS NULL, IS NOT NULL, prefix/suffix LIKE, ILIKE,
+    //    DateTime range) + DictUtf8 on CLF logs must match row oracle identically.
+    let dir = tempfile::tempdir().unwrap();
+    let clf = dir.path().join("access.clf");
+    let mut clf_buf = String::new();
+    for i in 0..400 {
+        let method = if i % 3 == 0 {
+            "GET"
+        } else if i % 3 == 1 {
+            "POST"
+        } else {
+            "DELETE"
+        };
+        let path = if i % 4 == 0 { "/api/items" } else { "/static/app.js" };
+        let status = match i % 4 {
+            0 => 200,
+            1 => 404,
+            2 => 500,
+            _ => 302,
+        };
+        let bytes = if i % 7 == 0 {
+            "-".to_string()
+        } else {
+            (i * 100).to_string()
+        };
+        let day = (i % 20) + 1;
+        clf_buf.push_str(&format!(
+            "10.0.0.{} - - [{day:02}/Oct/2026:12:00:00 +0000] \"{method} {path} HTTP/1.1\" {status} {bytes}\n",
+            i % 4
+        ));
+    }
+    std::fs::write(&clf, &clf_buf).unwrap();
+
+    for sql in [
+        "select host, request, status, bytes from it where status in (200, 500) and request like 'GET%'",
+        "select host, request, status from it where status not in (302, 404) and request ilike '%items%'",
+        "select host, bytes from it where bytes is null",
+        "select host, bytes from it where bytes is not null and request like '%.js%'",
+        "select timestamp, status from it where timestamp >= cast('2026-10-10T00:00:00Z' as timestamp) and status = 500",
+    ] {
+        let mut row_cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        row_cmd
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                "it:clf=stdin",
+                sql,
+            ])
+            .env("LOGQ_STDIN_ROW_READER", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = row_cmd.spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(clf_buf.as_bytes()).unwrap();
+        let row_out = child.wait_with_output().unwrap();
+        assert!(row_out.status.success(), "{}", String::from_utf8_lossy(&row_out.stderr));
+
+        for threads in [1, 4] {
+            let batch_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    &threads.to_string(),
+                    "--table",
+                    &format!("it:clf={}", clf.display()),
+                    sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                batch_out.status.success(),
+                "`{sql}` threads={threads} failed: {}",
+                String::from_utf8_lossy(&batch_out.stderr)
+            );
+            assert_eq!(
+                batch_out.stdout, row_out.stdout,
+                "RegexPrefilter mismatch for `{sql}` (threads={threads})"
+            );
+        }
+    }
+}

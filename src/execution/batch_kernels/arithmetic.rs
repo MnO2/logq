@@ -273,3 +273,139 @@ pub(super) fn unary_arithmetic(
         _ => None,
     }
 }
+
+/// `abs`, `floor`, `ceil`/`ceiling`, and 1-arg `round` over `Int64` and `Float64` columns.
+pub(super) fn math_unary(
+    kernel: BuiltinKernel,
+    operand: &Operand<'_>,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    let Operand::Column(column) = operand else {
+        return None;
+    };
+    match (kernel, column.as_ref()) {
+        (BuiltinKernel::Abs, TypedColumn::Int64 { data, null, missing }) => {
+            let mut overflow = false;
+            let mut out = Vec::with_capacity(len + 32);
+            out.extend(data[..len].iter().map(|&x| {
+                let (value, overflowed) = x.overflowing_abs();
+                overflow |= overflowed;
+                value
+            }));
+            if overflow {
+                let mut rows = null.and(missing);
+                rows.and_inplace(active);
+                let rows = rows_before(&rows, frontier.limit());
+                if let Some(row) = set_rows(&rows).find(|&row| data[row].checked_abs().is_none()) {
+                    frontier.fail(row, ExpressionError::NumericOverflow);
+                }
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        (BuiltinKernel::Abs, TypedColumn::Float64 { data, null, missing }) => {
+            let mut out = Vec::with_capacity(len + 32);
+            out.extend(data[..len].iter().map(|&x| x.abs()));
+            Some(TypedColumn::Float64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        (
+            BuiltinKernel::Floor | BuiltinKernel::Ceil | BuiltinKernel::Round,
+            TypedColumn::Int64 { data, null, missing },
+        ) => Some(TypedColumn::Int64 {
+            data: PaddedVec::from_vec(data[..len].to_vec()),
+            null: null.clone(),
+            missing: missing.clone(),
+        }),
+        (
+            BuiltinKernel::Floor | BuiltinKernel::Ceil | BuiltinKernel::Round,
+            TypedColumn::Float64 { data, null, missing },
+        ) => {
+            let mut rows = null.and(missing);
+            rows.and_inplace(active);
+            let rows = rows_before(&rows, frontier.limit());
+            let mut out = vec![0i64; len];
+            for row in set_rows(&rows) {
+                let rounded = match kernel {
+                    BuiltinKernel::Floor => data[row].floor(),
+                    BuiltinKernel::Ceil => data[row].ceil(),
+                    _ => data[row].round(),
+                };
+                match crate::common::types::f64_trunc_to_checked_i64(rounded) {
+                    Some(v) => out[row] = v,
+                    None => {
+                        frontier.fail(row, ExpressionError::NumericOverflow);
+                        break;
+                    }
+                }
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 2-arg `round(value_col, scalar_decimals)` over `Int64` or `Float64` columns -> `Float64`.
+pub(super) fn round_2arg(
+    operand: &Operand<'_>,
+    decimals_op: &Operand<'_>,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    let (Operand::Column(column), Operand::Scalar(Value::Int(decimals_i64))) = (operand, decimals_op) else {
+        return None;
+    };
+    let (null, missing) = match column.as_ref() {
+        TypedColumn::Int64 { null, missing, .. } | TypedColumn::Float64 { null, missing, .. } => (null, missing),
+        _ => return None,
+    };
+    let Ok(decimals) = i32::try_from(*decimals_i64) else {
+        let mut rows = null.and(missing);
+        rows.and_inplace(active);
+        let rows = rows_before(&rows, frontier.limit());
+        if let Some(row) = set_rows(&rows).next() {
+            frontier.fail(row, ExpressionError::InvalidArguments);
+        }
+        return Some(TypedColumn::Float64 {
+            data: PaddedVec::from_vec(vec![0.0; len]),
+            null: null.clone(),
+            missing: missing.clone(),
+        });
+    };
+    let mut out = Vec::with_capacity(len + 32);
+    match column.as_ref() {
+        TypedColumn::Int64 { data, .. } => {
+            out.extend(
+                data[..len]
+                    .iter()
+                    .map(|&v| crate::functions::arithmetic::round_f64_decimals(v as f64, decimals)),
+            );
+        }
+        TypedColumn::Float64 { data, .. } => {
+            out.extend(
+                data[..len]
+                    .iter()
+                    .map(|&v| crate::functions::arithmetic::round_f64_decimals(v, decimals)),
+            );
+        }
+        _ => unreachable!(),
+    }
+    Some(TypedColumn::Float64 {
+        data: PaddedVec::from_vec(out),
+        null: null.clone(),
+        missing: missing.clone(),
+    })
+}

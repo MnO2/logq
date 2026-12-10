@@ -479,6 +479,98 @@ pub(crate) fn extract_parsed_date_part(unit: common::types::DatePartUnit, p: Par
     }
 }
 
+/// Apply `date_add(unit, amount, dt)` preserving `dt`'s offset and checked overflow rules.
+pub(crate) fn apply_date_add(
+    parsed_unit: common::types::DatePartUnit,
+    amount: i64,
+    dt: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
+    use common::types::DatePartUnit;
+    let add_months = |months: i64| -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        let cur_months = i64::from(dt.year()) * 12 + i64::from(dt.month() - 1);
+        let total_months = cur_months.checked_add(months)?;
+        let new_year = i32::try_from(total_months.div_euclid(12)).ok()?;
+        let new_month = (total_months.rem_euclid(12) + 1) as u32;
+        let new_day = dt.day().min(days_in_month(new_year, new_month));
+        let day_delta =
+            days_from_civil(new_year, new_month, new_day) - days_from_civil(dt.year(), dt.month(), dt.day());
+        TimeDelta::try_days(day_delta).and_then(|delta| dt.checked_add_signed(delta))
+    };
+    let shifted = match parsed_unit {
+        DatePartUnit::Second => TimeDelta::try_seconds(amount).and_then(|d| dt.checked_add_signed(d)),
+        DatePartUnit::Minute => TimeDelta::try_minutes(amount).and_then(|d| dt.checked_add_signed(d)),
+        DatePartUnit::Hour => TimeDelta::try_hours(amount).and_then(|d| dt.checked_add_signed(d)),
+        DatePartUnit::Day => TimeDelta::try_days(amount).and_then(|d| dt.checked_add_signed(d)),
+        DatePartUnit::Week => amount
+            .checked_mul(7)
+            .and_then(TimeDelta::try_days)
+            .and_then(|d| dt.checked_add_signed(d)),
+        DatePartUnit::Month => add_months(amount),
+        DatePartUnit::Quarter => amount.checked_mul(3).and_then(add_months),
+        DatePartUnit::Year => amount.checked_mul(12).and_then(add_months),
+        _ => return Err(ExpressionError::InvalidArguments),
+    };
+    shifted.ok_or(ExpressionError::NumericOverflow)
+}
+
+/// Apply `date_diff(unit, start, end)` returning elapsed whole units truncated toward zero.
+pub(crate) fn apply_date_diff(
+    parsed_unit: common::types::DatePartUnit,
+    start: chrono::DateTime<chrono::FixedOffset>,
+    end: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<i64, ExpressionError> {
+    use common::types::DatePartUnit;
+    let diff = end - start;
+    match parsed_unit {
+        DatePartUnit::Second => Ok(diff.num_seconds()),
+        DatePartUnit::Minute => Ok(diff.num_minutes()),
+        DatePartUnit::Hour => Ok(diff.num_hours()),
+        DatePartUnit::Day => Ok(diff.num_days()),
+        DatePartUnit::Week => Ok(diff.num_weeks()),
+        _ => Err(ExpressionError::InvalidArguments),
+    }
+}
+
+/// Apply `date_trunc(unit, dt)` preserving `dt`'s offset and checked overflow rules.
+pub(crate) fn apply_date_trunc(
+    parsed_unit: common::types::DatePartUnit,
+    dt: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<chrono::DateTime<chrono::FixedOffset>, ExpressionError> {
+    use common::types::DatePartUnit;
+    let truncate_day = || {
+        dt.with_nanosecond(0)
+            .and_then(|d| d.with_second(0))
+            .and_then(|d| d.with_minute(0))
+            .and_then(|d| d.with_hour(0))
+    };
+    let truncate_days_back =
+        |days_back: i64| truncate_day().and_then(|d| d.checked_sub_signed(TimeDelta::days(days_back)));
+    let truncated = match parsed_unit {
+        DatePartUnit::Second => dt.with_nanosecond(0),
+        DatePartUnit::Minute => dt.with_nanosecond(0).and_then(|d| d.with_second(0)),
+        DatePartUnit::Hour => dt
+            .with_nanosecond(0)
+            .and_then(|d| d.with_second(0))
+            .and_then(|d| d.with_minute(0)),
+        DatePartUnit::Day => truncate_day(),
+        // ISO week starts on Monday 00:00:00 in the timestamp's local offset.
+        DatePartUnit::Week => truncate_days_back(i64::from(dt.weekday().num_days_from_monday())),
+        DatePartUnit::Month => truncate_days_back(i64::from(dt.day() - 1)),
+        DatePartUnit::Quarter => {
+            let q_start_month = ((dt.month() - 1) / 3) * 3 + 1;
+            let days_back =
+                days_from_civil(dt.year(), dt.month(), dt.day()) - days_from_civil(dt.year(), q_start_month, 1);
+            truncate_days_back(days_back)
+        }
+        DatePartUnit::Year => {
+            let days_back = days_from_civil(dt.year(), dt.month(), dt.day()) - days_from_civil(dt.year(), 1, 1);
+            truncate_days_back(days_back)
+        }
+        _ => return Err(ExpressionError::InvalidArguments),
+    };
+    truncated.ok_or(ExpressionError::NumericOverflow)
+}
+
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // date_part: extract a date component from a DateTime or RFC 3339 timestamp string
     registry.register_builtin(
@@ -519,52 +611,70 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     )?;
 
     // year: extract year component from DateTime or RFC 3339 string
-    registry.register(FunctionDef {
-        name: "year".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.year())))),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Year,
+        FunctionDef {
+            name: "year".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.year())))),
+        },
+    )?;
 
     // month: extract month (1-12)
-    registry.register(FunctionDef {
-        name: "month".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.month())))),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Month,
+        FunctionDef {
+            name: "month".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.month())))),
+        },
+    )?;
 
     // day: extract day of month (1-31)
-    registry.register(FunctionDef {
-        name: "day".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.day())))),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Day,
+        FunctionDef {
+            name: "day".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.day())))),
+        },
+    )?;
 
     // hour: extract hour (0-23)
-    registry.register(FunctionDef {
-        name: "hour".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.hour())))),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Hour,
+        FunctionDef {
+            name: "hour".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.hour())))),
+        },
+    )?;
 
     // minute: extract minute (0-59)
-    registry.register(FunctionDef {
-        name: "minute".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.minute())))),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Minute,
+        FunctionDef {
+            name: "minute".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.minute())))),
+        },
+    )?;
 
     // second: extract second (0-59)
-    registry.register(FunctionDef {
-        name: "second".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.second())))),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Second,
+        FunctionDef {
+            name: "second".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| Ok(Value::Int(i64::from(extract_timestamp(&args[0])?.second())))),
+        },
+    )?;
 
     // millisecond: extract millisecond component
     registry.register(FunctionDef {
@@ -619,125 +729,62 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // date_add: date_add(unit, amount, timestamp) -> DateTime
-    registry.register(FunctionDef {
-        name: "date_add".to_string(),
-        arity: Arity::Exact(3),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(unit), Value::Int(amount)) => {
-                use common::types::DatePartUnit;
-                let dt = extract_timestamp(&args[2])?;
-                let parsed_unit =
-                    common::types::parse_date_part_unit(unit).map_err(|_| ExpressionError::InvalidArguments)?;
-                let add_months = |months: i64| -> Option<chrono::DateTime<chrono::FixedOffset>> {
-                    let cur_months = i64::from(dt.year()) * 12 + i64::from(dt.month() - 1);
-                    let total_months = cur_months.checked_add(months)?;
-                    let new_year = i32::try_from(total_months.div_euclid(12)).ok()?;
-                    let new_month = (total_months.rem_euclid(12) + 1) as u32;
-                    let new_day = dt.day().min(days_in_month(new_year, new_month));
-                    let day_delta = days_from_civil(new_year, new_month, new_day)
-                        - days_from_civil(dt.year(), dt.month(), dt.day());
-                    TimeDelta::try_days(day_delta).and_then(|delta| dt.checked_add_signed(delta))
-                };
-                // An amount outside `TimeDelta` (±i64::MAX milliseconds) or a result outside
-                // chrono's years -262143 to 262142 overflows, as checked Int64 arithmetic does.
-                let shifted = match parsed_unit {
-                    DatePartUnit::Second => TimeDelta::try_seconds(*amount).and_then(|d| dt.checked_add_signed(d)),
-                    DatePartUnit::Minute => TimeDelta::try_minutes(*amount).and_then(|d| dt.checked_add_signed(d)),
-                    DatePartUnit::Hour => TimeDelta::try_hours(*amount).and_then(|d| dt.checked_add_signed(d)),
-                    DatePartUnit::Day => TimeDelta::try_days(*amount).and_then(|d| dt.checked_add_signed(d)),
-                    DatePartUnit::Week => amount
-                        .checked_mul(7)
-                        .and_then(TimeDelta::try_days)
-                        .and_then(|d| dt.checked_add_signed(d)),
-                    DatePartUnit::Month => add_months(*amount),
-                    DatePartUnit::Quarter => amount.checked_mul(3).and_then(add_months),
-                    DatePartUnit::Year => amount.checked_mul(12).and_then(add_months),
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                shifted.map(Value::DateTime).ok_or(ExpressionError::NumericOverflow)
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::DateAdd,
+        FunctionDef {
+            name: "date_add".to_string(),
+            arity: Arity::Exact(3),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(unit), Value::Int(amount)) => {
+                    let dt = extract_timestamp(&args[2])?;
+                    let parsed_unit =
+                        common::types::parse_date_part_unit(unit).map_err(|_| ExpressionError::InvalidArguments)?;
+                    apply_date_add(parsed_unit, *amount, dt).map(Value::DateTime)
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // date_diff: date_diff(unit, start, end) -> Int (elapsed whole units, truncated toward zero)
-    registry.register(FunctionDef {
-        name: "date_diff".to_string(),
-        arity: Arity::Exact(3),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(unit) => {
-                use common::types::DatePartUnit;
-                let start = extract_timestamp(&args[1])?;
-                let end = extract_timestamp(&args[2])?;
-                let parsed_unit =
-                    common::types::parse_date_part_unit(unit).map_err(|_| ExpressionError::InvalidArguments)?;
-                let diff = end - start;
-                let result = match parsed_unit {
-                    DatePartUnit::Second => diff.num_seconds(),
-                    DatePartUnit::Minute => diff.num_minutes(),
-                    DatePartUnit::Hour => diff.num_hours(),
-                    DatePartUnit::Day => diff.num_days(),
-                    DatePartUnit::Week => diff.num_weeks(),
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                Ok(Value::Int(result))
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::DateDiff,
+        FunctionDef {
+            name: "date_diff".to_string(),
+            arity: Arity::Exact(3),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(unit) => {
+                    let start = extract_timestamp(&args[1])?;
+                    let end = extract_timestamp(&args[2])?;
+                    let parsed_unit =
+                        common::types::parse_date_part_unit(unit).map_err(|_| ExpressionError::InvalidArguments)?;
+                    apply_date_diff(parsed_unit, start, end).map(Value::Int)
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // date_trunc: date_trunc(unit, timestamp) -> DateTime
-    registry.register(FunctionDef {
-        name: "date_trunc".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(unit) => {
-                use common::types::DatePartUnit;
-                let dt = extract_timestamp(&args[1])?;
-                let parsed_unit =
-                    common::types::parse_date_part_unit(unit).map_err(|_| ExpressionError::InvalidArguments)?;
-                let truncate_day = || {
-                    dt.with_nanosecond(0)
-                        .and_then(|d| d.with_second(0))
-                        .and_then(|d| d.with_minute(0))
-                        .and_then(|d| d.with_hour(0))
-                };
-                let truncate_days_back =
-                    |days_back: i64| truncate_day().and_then(|d| d.checked_sub_signed(TimeDelta::days(days_back)));
-                let truncated = match parsed_unit {
-                    DatePartUnit::Second => dt.with_nanosecond(0),
-                    DatePartUnit::Minute => dt.with_nanosecond(0).and_then(|d| d.with_second(0)),
-                    DatePartUnit::Hour => dt
-                        .with_nanosecond(0)
-                        .and_then(|d| d.with_second(0))
-                        .and_then(|d| d.with_minute(0)),
-                    DatePartUnit::Day => truncate_day(),
-                    // ISO week starts on Monday 00:00:00 in the timestamp's local offset.
-                    DatePartUnit::Week => truncate_days_back(i64::from(dt.weekday().num_days_from_monday())),
-                    DatePartUnit::Month => truncate_days_back(i64::from(dt.day() - 1)),
-                    DatePartUnit::Quarter => {
-                        let q_start_month = ((dt.month() - 1) / 3) * 3 + 1;
-                        let days_back = days_from_civil(dt.year(), dt.month(), dt.day())
-                            - days_from_civil(dt.year(), q_start_month, 1);
-                        truncate_days_back(days_back)
-                    }
-                    DatePartUnit::Year => {
-                        let days_back =
-                            days_from_civil(dt.year(), dt.month(), dt.day()) - days_from_civil(dt.year(), 1, 1);
-                        truncate_days_back(days_back)
-                    }
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                // Truncating only moves the instant back, so `None` means the local boundary
-                // precedes chrono's first instant: an overflow, as for `date_add`.
-                truncated.map(Value::DateTime).ok_or(ExpressionError::NumericOverflow)
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::DateTrunc,
+        FunctionDef {
+            name: "date_trunc".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::String(unit) => {
+                    let dt = extract_timestamp(&args[1])?;
+                    let parsed_unit =
+                        common::types::parse_date_part_unit(unit).map_err(|_| ExpressionError::InvalidArguments)?;
+                    apply_date_trunc(parsed_unit, dt).map(Value::DateTime)
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // from_unixtime: from_unixtime(epoch) -> DateTime
     registry.register(FunctionDef {

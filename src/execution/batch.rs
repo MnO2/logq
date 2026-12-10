@@ -402,31 +402,6 @@ pub struct ColumnBatch {
 }
 
 impl ColumnBatch {
-    /// Build a dense `Mixed`-column [`ColumnBatch`] from pre-transposed column value vectors.
-    pub(crate) fn from_mixed_columns(cols: Vec<Vec<Value>>, names: Vec<String>, len: usize) -> Self {
-        let columns = cols
-            .into_iter()
-            .map(|data| {
-                let mut null = Bitmap::all_set(len);
-                let mut missing = Bitmap::all_set(len);
-                for (i, v) in data.iter().enumerate() {
-                    match v {
-                        Value::Missing => missing.unset(i),
-                        Value::Null => null.unset(i),
-                        _ => {}
-                    }
-                }
-                TypedColumn::Mixed { data, null, missing }
-            })
-            .collect();
-        ColumnBatch {
-            columns,
-            names,
-            selection: SelectionVector::All,
-            len,
-        }
-    }
-
     /// When a selective filter leaves fewer than `1 / divisor` of rows active, compact into
     /// a dense batch so inactive string arenas and column storage are freed on the worker
     /// thread rather than held in reorder queues or dropped on the single consumer thread.

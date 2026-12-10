@@ -516,6 +516,7 @@ fn extract_pipeline(
 
     // Walk downward collecting stages top-down.
     let mut stages_top_down: Vec<RawStage<'_>> = Vec::new();
+    let mut full_join_count = 0usize;
     let mut current = node;
     loop {
         match current {
@@ -540,11 +541,13 @@ fn extract_pipeline(
                 residual,
                 join_type,
             } => {
-                // FULL OUTER JOIN tracks matched build rows across the whole probe stream and
-                // emits unmatched right rows after EOF; its left and right subtrees still run
-                // in parallel inside `build_hash_join_batch`.
+                // Support up to one morsel-parallel FULL OUTER JOIN per pipeline (its unmatched
+                // right rows drain in build-table order after all probe morsels finish cleanly).
                 if *join_type == crate::execution::types::LogicalJoinType::Full {
-                    return None;
+                    full_join_count += 1;
+                    if full_join_count > 1 {
+                        return None;
+                    }
                 }
                 if equi_keys.is_empty() || scoped_projections.is_none() {
                     return None;
@@ -688,8 +691,14 @@ fn extract_pipeline(
                     };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-                let table = match HashJoinTable::build_with_threads(right_stream, &right_keys, memory.clone(), threads)
-                {
+                let retain_absent = *join_type == crate::execution::types::LogicalJoinType::Full;
+                let table = match HashJoinTable::build_with_options(
+                    right_stream,
+                    &right_keys,
+                    memory.clone(),
+                    retain_absent,
+                    threads,
+                ) {
                     Ok(t) => t,
                     Err(crate::execution::types::StreamError::MemoryBudgetExceeded)
                         if memory
@@ -701,6 +710,8 @@ fn extract_pipeline(
                     }
                     Err(err) => return Some(Err(CreateStreamError::from(err))),
                 };
+                let full_state = retain_absent
+                    .then(|| Arc::new(crate::execution::batch_hash_join::FullJoinProbeState::new(table.rows)));
                 WorkerOp::HashJoinProbe {
                     table,
                     left_key_fields: left_keys,
@@ -709,6 +720,7 @@ fn extract_pipeline(
                     projections: shared_scoped.clone(),
                     scope: variables.clone(),
                     registry: registry.clone(),
+                    full_state,
                 }
             }
             RawStage::Filter(formula) => WorkerOp::Filter {

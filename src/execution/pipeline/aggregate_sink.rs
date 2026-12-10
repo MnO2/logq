@@ -12,7 +12,9 @@ use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::pipeline::cardinality_tail::HighCardinalityTail;
 use crate::execution::pipeline::chunked::{ChunkReceiver, ChunkedStreamSource, chunk_params, spawn_chunked_feeder};
-use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
+use crate::execution::pipeline::operators::{
+    WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, wrap_chain_for_morsel,
+};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillSegment, choose_hash_partitions, spill_row_threshold};
 use crate::execution::types::{Aggregate, AggregateDef, NamedAggregate, StreamError, StreamResult};
@@ -451,7 +453,7 @@ impl MorselAggregateStream {
                     while let Some((morsel, leaf_res)) = feeder.next_morsel(&worker_shared) {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let leaf = leaf_res?;
-                            let stream = wrap_chain(leaf, &ops);
+                            let stream = wrap_chain_for_morsel(leaf, &ops, morsel);
                             BatchGroupByOperator::new(
                                 stream,
                                 (*keys).clone(),
@@ -626,18 +628,64 @@ impl MorselAggregateStream {
             }
         }
 
-        if let Some((part_lists, _)) = spilled_collector {
-            return Ok(AggDrainOutcome::Spilled(part_lists));
+        if let Some((part_lists, seq_base)) = spilled_collector {
+            return Ok(AggDrainOutcome::Spilled(part_lists, seq_base));
         }
         states.extend(merged.take());
         states.append(&mut tail.states);
         Ok(AggDrainOutcome::InMemory(states))
     }
 
+    fn consume_post_eof_group_by(
+        &self,
+        post_stream: Box<dyn BatchStream>,
+        spill_cfg: Option<(usize, usize)>,
+        soft_flush_bytes: Option<usize>,
+    ) -> StreamResult<GroupConsumeResult> {
+        BatchGroupByOperator::new(
+            post_stream,
+            self.keys.clone(),
+            self.aggregates.clone(),
+            self.variables.clone(),
+            self.registry.clone(),
+        )
+        .with_memory_tracker(self.memory.clone())
+        .with_preserve_missing_keys(self.preserve_missing_keys)
+        .consume_partial_or_spill(spill_cfg, soft_flush_bytes)
+    }
+
     fn consume(&mut self) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
         let source = self.source.take().expect("aggregate source consumed once");
+        let leaf_schema = source.schema();
+        let leaf_scopes = source.scopes();
+        let budget = self.memory.limit();
+        let hook_set = spill_row_threshold("LOGQ_SPILL_GROUP_ROWS").is_some()
+            || (self.aggregates.is_empty() && spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS").is_some());
+        let can_spill = BatchGroupByOperator::supports_spill(&self.keys, &self.aggregates)
+            && (hook_set || budget.is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET));
+        let spill_cfg = can_spill.then(|| choose_hash_partitions(budget));
+
         let (workers, total_morsels, morsel_bytes) = source.plan_morsels(self.threads, MorselSplit::WorkerRanges);
         if workers == 0 || total_morsels == 0 {
+            if let Some(post_stream) = build_full_join_post_eof_stream(&self.ops, &leaf_schema, &leaf_scopes) {
+                match self.consume_post_eof_group_by(post_stream, spill_cfg, None)? {
+                    GroupConsumeResult::InMemory(st) => {
+                        return self.finish_states(vec![*st], 1);
+                    }
+                    GroupConsumeResult::Spilled(sp) => {
+                        let part_lists: Vec<Vec<(SpillSegment, u64)>> = sp
+                            .segments
+                            .into_iter()
+                            .map(|seg| seg.into_iter().map(|s| (s, 0u64)).collect())
+                            .collect();
+                        self.open_spilled_stream(part_lists, 1)?;
+                        return Ok(Vec::new());
+                    }
+                    GroupConsumeResult::UngroupedBatch(_) => {
+                        unreachable!("parallel aggregation does not run ungrouped spill")
+                    }
+                }
+            }
             let empty_state = self.empty_partial_state()?;
             return self.finish_states(vec![empty_state], 1);
         }
@@ -670,12 +718,6 @@ impl MorselAggregateStream {
             cancelled_atomic: Arc::new(AtomicBool::new(false)),
         });
 
-        let budget = self.memory.limit();
-        let hook_set = spill_row_threshold("LOGQ_SPILL_GROUP_ROWS").is_some()
-            || (self.aggregates.is_empty() && spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS").is_some());
-        let can_spill = BatchGroupByOperator::supports_spill(&self.keys, &self.aggregates)
-            && (hook_set || budget.is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET));
-        let spill_cfg = can_spill.then(|| choose_hash_partitions(budget));
         let soft_flush_bytes = if can_spill {
             budget.map(|b| (b / (workers * 2).max(1)).max(16 * 1024))
         } else {
@@ -694,8 +736,73 @@ impl MorselAggregateStream {
         let drain_res = self.drain_worker_results(&shared, workers, collect, can_spill, budget, spill_cfg);
         stop_and_join_workers(&shared, spawned.handles, spawned.framer);
 
-        let mut states = match drain_res? {
-            AggDrainOutcome::Spilled(part_lists) => {
+        let mut outcome = drain_res?;
+        if let Some(post_stream) = build_full_join_post_eof_stream(&self.ops, &leaf_schema, &leaf_scopes) {
+            let post_res = self.consume_post_eof_group_by(post_stream, spill_cfg, soft_flush_bytes)?;
+            outcome = match (outcome, post_res) {
+                (AggDrainOutcome::Spilled(mut part_lists, mut seq_base), GroupConsumeResult::Spilled(sp)) => {
+                    let base = seq_base;
+                    seq_base = seq_base.saturating_add(sp.seq_count);
+                    for (p, seg) in sp.segments.into_iter().enumerate() {
+                        if let Some(seg) = seg {
+                            part_lists[p].push((seg, base));
+                        }
+                    }
+                    AggDrainOutcome::Spilled(part_lists, seq_base)
+                }
+                (AggDrainOutcome::Spilled(part_lists, seq_base), GroupConsumeResult::InMemory(st)) => {
+                    let mut collector = Some((part_lists, seq_base));
+                    let mut empty_states = Vec::new();
+                    let mut merged = None;
+                    let mut tail = HighCardinalityTail::new(false, false);
+                    flush_in_memory_into_collector(
+                        spill_cfg,
+                        &mut empty_states,
+                        &mut merged,
+                        &mut tail,
+                        Some(*st),
+                        &mut collector,
+                    )?;
+                    let (part_lists, seq_base) = collector.unwrap();
+                    AggDrainOutcome::Spilled(part_lists, seq_base)
+                }
+                (AggDrainOutcome::InMemory(mut states), GroupConsumeResult::InMemory(st)) => {
+                    if st.len() > 0 {
+                        states.push(*st);
+                    }
+                    AggDrainOutcome::InMemory(states)
+                }
+                (AggDrainOutcome::InMemory(mut states), GroupConsumeResult::Spilled(sp)) => {
+                    let mut collector = None;
+                    let mut merged = None;
+                    let mut tail = HighCardinalityTail::new(false, false);
+                    flush_in_memory_into_collector(
+                        spill_cfg,
+                        &mut states,
+                        &mut merged,
+                        &mut tail,
+                        None,
+                        &mut collector,
+                    )?;
+                    let (mut part_lists, mut seq_base) =
+                        collector.unwrap_or_else(|| (vec![Vec::new(); sp.segments.len()], 0));
+                    let base = seq_base;
+                    seq_base = seq_base.saturating_add(sp.seq_count);
+                    for (p, seg) in sp.segments.into_iter().enumerate() {
+                        if let Some(seg) = seg {
+                            part_lists[p].push((seg, base));
+                        }
+                    }
+                    AggDrainOutcome::Spilled(part_lists, seq_base)
+                }
+                (_, GroupConsumeResult::UngroupedBatch(_)) => {
+                    unreachable!("parallel aggregation does not run ungrouped spill")
+                }
+            };
+        }
+
+        let mut states = match outcome {
+            AggDrainOutcome::Spilled(part_lists, _) => {
                 self.open_spilled_stream(part_lists, workers)?;
                 return Ok(Vec::new());
             }
@@ -742,7 +849,7 @@ struct SpawnedWorkers {
 
 enum AggDrainOutcome {
     InMemory(Vec<PartialAggregateState>),
-    Spilled(Vec<Vec<(SpillSegment, u64)>>),
+    Spilled(Vec<Vec<(SpillSegment, u64)>>, u64),
 }
 
 fn stop_and_join_workers(shared: &Arc<AggShared>, handles: Vec<JoinHandle<()>>, framer_handle: Option<JoinHandle<()>>) {

@@ -49,7 +49,7 @@ pub mod probe;
 #[cfg(test)]
 mod tests;
 
-use column_builder::TypedColumnBuilder;
+pub(crate) use column_builder::TypedColumnBuilder;
 use key_store::GroupSlot;
 #[cfg(test)]
 use key_store::mixed_column;

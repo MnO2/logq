@@ -607,9 +607,11 @@ impl SpilledSchemaRowDrain {
             .iter()
             .map(|v| std::mem::size_of::<Value>() + crate::execution::memory::estimate_value(v))
             .sum();
-        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::new()).collect();
-        for (col, val) in cols.iter_mut().zip(first.2) {
-            col.push(val);
+        let mut builders: Vec<crate::execution::batch_groupby::TypedColumnBuilder> = (0..num_cols)
+            .map(|_| crate::execution::batch_groupby::TypedColumnBuilder::with_capacity(64))
+            .collect();
+        for (builder, val) in builders.iter_mut().zip(first.2) {
+            builder.push_value(val);
         }
         let mut row_count = 1usize;
         while row_count < SPILL_SCHEMA_DRAIN_ROWS && batch_bytes < self.max_batch_bytes {
@@ -620,8 +622,8 @@ impl SpilledSchemaRowDrain {
                             std::mem::size_of::<Value>() + crate::execution::memory::estimate_value(val),
                         );
                     }
-                    for (col, val) in cols.iter_mut().zip(row.2) {
-                        col.push(val);
+                    for (builder, val) in builders.iter_mut().zip(row.2) {
+                        builder.push_value(val);
                     }
                     row_count += 1;
                 }
@@ -643,6 +645,12 @@ impl SpilledSchemaRowDrain {
             .get(target_sid as usize)
             .cloned()
             .unwrap_or_else(|| default_names.to_vec());
-        Ok(Some(ColumnBatch::from_mixed_columns(cols, names, row_count)))
+        let columns = builders.into_iter().map(|b| b.finish()).collect();
+        Ok(Some(ColumnBatch {
+            columns,
+            names,
+            selection: SelectionVector::All,
+            len: row_count,
+        }))
     }
 }

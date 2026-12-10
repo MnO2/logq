@@ -963,17 +963,21 @@ impl BatchStream for GraceHashJoinOperator {
 
         let row_count = chunk.len();
         let num_cols = self.schema.names.len();
-        let mut cols: Vec<Vec<Value>> = (0..num_cols).map(|_| Vec::with_capacity(row_count)).collect();
+        let mut builders: Vec<crate::execution::batch_groupby::TypedColumnBuilder> = (0..num_cols)
+            .map(|_| crate::execution::batch_groupby::TypedColumnBuilder::with_capacity(row_count))
+            .collect();
         for row in chunk {
-            for (col, val) in cols.iter_mut().zip(row) {
-                col.push(val);
+            for (builder, val) in builders.iter_mut().zip(row) {
+                builder.push_value(val);
             }
         }
-        Ok(Some(ColumnBatch::from_mixed_columns(
-            cols,
-            self.schema.names.clone(),
-            row_count,
-        )))
+        let columns = builders.into_iter().map(|b| b.finish()).collect();
+        Ok(Some(ColumnBatch {
+            columns,
+            names: self.schema.names.clone(),
+            selection: SelectionVector::All,
+            len: row_count,
+        }))
     }
 
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {

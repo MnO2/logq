@@ -38,14 +38,17 @@ mod cast;
 mod datetime;
 mod string;
 
-use arithmetic::arithmetic;
+use arithmetic::{arithmetic, math_unary, round_2arg};
 use case::merge_branches;
 use cast::cast;
 #[cfg(test)]
 use cast::push_i64;
-use datetime::{date_part_column, time_bucket_column};
+use datetime::{
+    date_add_column, date_component_column, date_diff_column, date_part_column, date_trunc_column, time_bucket_column,
+};
 use string::{
-    char_length_column, concat_strings, lowercase_into, map_strings, substring_into, trim_into, uppercase_into,
+    char_length_column, concat_strings, lowercase_into, map_strings, position_column, regexp_like_column, replace_into,
+    starts_or_ends_with_column, substring_into, trim_into, uppercase_into,
 };
 /// What a kernel reads: the input batch of the projection and the context its formulas are
 /// evaluated in.
@@ -230,7 +233,7 @@ impl BoundExpression {
                     && otherwise.as_ref().is_none_or(|value| value.has_kernel_shape())
             }
             Self::Coalesce(exprs) => exprs.iter().all(Self::has_kernel_shape),
-            Self::NullIf(_, _) => false,
+            Self::NullIf(left, right) => left.has_kernel_shape() && right.has_kernel_shape(),
         }
     }
 
@@ -366,6 +369,58 @@ impl BoundExpression {
                         };
                         char_length_column(column, len, active)?
                     }
+                    BuiltinKernel::StartsWith | BuiltinKernel::EndsWith => {
+                        let [Operand::Column(column), Operand::Scalar(Value::String(needle))] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        starts_or_ends_with_column(
+                            column,
+                            needle.as_str(),
+                            kernel == BuiltinKernel::StartsWith,
+                            len,
+                            active,
+                        )?
+                    }
+                    BuiltinKernel::Position => {
+                        let [Operand::Column(column), Operand::Scalar(Value::String(needle))] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        position_column(column, needle.as_str(), len, active)?
+                    }
+                    BuiltinKernel::Replace => {
+                        let [
+                            Operand::Column(column),
+                            Operand::Scalar(Value::String(search)),
+                            Operand::Scalar(Value::String(replacement)),
+                        ] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        let finder = (!search.is_empty()).then(|| memchr::memmem::Finder::new(search.as_bytes()));
+                        map_strings(column, len, active, |bytes, out| {
+                            replace_into(bytes, search.as_str(), finder.as_ref(), replacement.as_str(), out)
+                        })?
+                    }
+                    BuiltinKernel::RegexpLike => {
+                        let [Operand::Column(column), Operand::Scalar(Value::String(pattern))] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        regexp_like_column(column, pattern.as_str(), len, active, frontier)?
+                    }
+                    BuiltinKernel::Abs | BuiltinKernel::Floor | BuiltinKernel::Ceil => {
+                        let [operand] = operands.as_slice() else {
+                            return None;
+                        };
+                        math_unary(kernel, operand, len, active, frontier)?
+                    }
+                    BuiltinKernel::Round => match operands.as_slice() {
+                        [operand] => math_unary(kernel, operand, len, active, frontier)?,
+                        [operand, decimals] => round_2arg(operand, decimals, len, active, frontier)?,
+                        _ => return None,
+                    },
                     BuiltinKernel::Concat => {
                         let [left, right] = operands.as_slice() else {
                             return None;
@@ -385,6 +440,41 @@ impl BoundExpression {
                             return None;
                         };
                         time_bucket_column(interval.as_str(), column, len, active, frontier)?
+                    }
+                    BuiltinKernel::DateTrunc => {
+                        let [Operand::Scalar(Value::String(unit)), Operand::Column(column)] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        date_trunc_column(unit.as_str(), column, len, active, frontier)?
+                    }
+                    BuiltinKernel::DateAdd => {
+                        let [
+                            Operand::Scalar(Value::String(unit)),
+                            Operand::Scalar(Value::Int(amount)),
+                            Operand::Column(column),
+                        ] = operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        date_add_column(unit.as_str(), *amount, column, len, active, frontier)?
+                    }
+                    BuiltinKernel::DateDiff => {
+                        let [Operand::Scalar(Value::String(unit)), start_op, end_op] = operands.as_slice() else {
+                            return None;
+                        };
+                        date_diff_column(unit.as_str(), start_op, end_op, len, active, frontier)?
+                    }
+                    BuiltinKernel::Year
+                    | BuiltinKernel::Month
+                    | BuiltinKernel::Day
+                    | BuiltinKernel::Hour
+                    | BuiltinKernel::Minute
+                    | BuiltinKernel::Second => {
+                        let [Operand::Column(column)] = operands.as_slice() else {
+                            return None;
+                        };
+                        date_component_column(kernel, column, len, active, frontier)?
                     }
                 };
                 Some(Operand::Column(Cow::Owned(column)))
@@ -462,6 +552,11 @@ impl BoundExpression {
                 }
                 merge_branches(pieces, len)
             }
+            Self::NullIf(left, right) => {
+                let left_op = left.evaluate_column(input, active, frontier)?;
+                let right_op = right.evaluate_column(input, active, frontier)?;
+                eval_nullif(left_op, right_op, len, active, frontier)
+            }
             // A formula as a value: TRUE and FALSE are booleans, UNKNOWN is NULL.
             Self::Logic(bound, formula) => {
                 let (yes, unknown) = truth(bound, formula, input, active, frontier);
@@ -495,6 +590,251 @@ pub(super) fn evaluated_rows(column: &TypedColumn, active: &Bitmap, frontier: &F
     let mut rows = null.and(missing);
     rows.and_inplace(active);
     rows_before(&rows, frontier.limit())
+}
+
+/// `NULLIF(left, right)`: returns `NULL` where both operands are non-absent and equal under
+/// `Value::eq` (matching `Relation::Equal`), and `left` verbatim otherwise (preserving `MISSING`).
+fn eval_nullif<'a>(
+    left_op: Operand<'a>,
+    right_op: Operand<'a>,
+    len: usize,
+    active: &Bitmap,
+    frontier: &Frontier,
+) -> Option<Operand<'a>> {
+    use crate::common::types::f64_to_exact_i64;
+    use ordered_float::OrderedFloat;
+
+    match (left_op, right_op) {
+        (Operand::Scalar(lv), Operand::Scalar(rv)) => {
+            if !matches!(lv, Value::Null | Value::Missing) && !matches!(rv, Value::Null | Value::Missing) && lv == rv {
+                Some(Operand::Scalar(Value::Null))
+            } else {
+                Some(Operand::Scalar(lv))
+            }
+        }
+        (Operand::Scalar(lv @ (Value::Null | Value::Missing)), Operand::Column(_)) => Some(Operand::Scalar(lv)),
+        (Operand::Scalar(_), Operand::Column(_)) => None,
+        (Operand::Column(lcol), Operand::Scalar(Value::Null | Value::Missing)) => Some(Operand::Column(lcol)),
+        (Operand::Column(lcol), right_op) => {
+            if matches!(lcol.as_ref(), TypedColumn::Mixed { .. }) {
+                return None;
+            }
+            if let Operand::Column(ref rcol) = right_op {
+                if matches!(rcol.as_ref(), TypedColumn::Mixed { .. }) {
+                    return None;
+                }
+            }
+            let mut rows = evaluated_rows(&lcol, active, frontier);
+            if let Operand::Column(ref rcol) = right_op {
+                let (rn, rm) = validity(rcol);
+                rows.and_inplace(rn);
+                rows.and_inplace(rm);
+            }
+            let mut eq_mask = Bitmap::all_unset(len);
+            let mut any_eq = false;
+
+            match (lcol.as_ref(), &right_op) {
+                (TypedColumn::Int64 { data, .. }, Operand::Scalar(Value::Int(rv))) => {
+                    for row in set_rows(&rows) {
+                        if data[row] == *rv {
+                            eq_mask.set(row);
+                            any_eq = true;
+                        }
+                    }
+                }
+                (TypedColumn::Int64 { data, .. }, Operand::Scalar(Value::Float(rv))) => {
+                    if let Some(exact) = f64_to_exact_i64(rv.into_inner()) {
+                        for row in set_rows(&rows) {
+                            if data[row] == exact {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                }
+                (TypedColumn::Int64 { data: ld, .. }, Operand::Column(rcol)) => match rcol.as_ref() {
+                    TypedColumn::Int64 { data: rd, .. } => {
+                        for row in set_rows(&rows) {
+                            if ld[row] == rd[row] {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                    TypedColumn::Float64 { data: rd, .. } => {
+                        for row in set_rows(&rows) {
+                            if f64_to_exact_i64(rd[row]) == Some(ld[row]) {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                (TypedColumn::Float64 { data, .. }, Operand::Scalar(Value::Float(rv))) => {
+                    for row in set_rows(&rows) {
+                        if OrderedFloat(data[row]) == *rv {
+                            eq_mask.set(row);
+                            any_eq = true;
+                        }
+                    }
+                }
+                (TypedColumn::Float64 { data, .. }, Operand::Scalar(Value::Int(rv))) => {
+                    for row in set_rows(&rows) {
+                        if f64_to_exact_i64(data[row]) == Some(*rv) {
+                            eq_mask.set(row);
+                            any_eq = true;
+                        }
+                    }
+                }
+                (TypedColumn::Float64 { data: ld, .. }, Operand::Column(rcol)) => match rcol.as_ref() {
+                    TypedColumn::Float64 { data: rd, .. } => {
+                        for row in set_rows(&rows) {
+                            if OrderedFloat(ld[row]) == OrderedFloat(rd[row]) {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                    TypedColumn::Int64 { data: rd, .. } => {
+                        for row in set_rows(&rows) {
+                            if f64_to_exact_i64(ld[row]) == Some(rd[row]) {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                (TypedColumn::Boolean { data, .. }, Operand::Scalar(Value::Boolean(rv))) => {
+                    for row in set_rows(&rows) {
+                        if data.is_set(row) == *rv {
+                            eq_mask.set(row);
+                            any_eq = true;
+                        }
+                    }
+                }
+                (TypedColumn::Boolean { data: ld, .. }, Operand::Column(rcol)) => {
+                    if let TypedColumn::Boolean { data: rd, .. } = rcol.as_ref() {
+                        for row in set_rows(&rows) {
+                            if ld.is_set(row) == rd.is_set(row) {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                }
+                (
+                    TypedColumn::DictUtf8 {
+                        dict_data,
+                        dict_offsets,
+                        codes,
+                        ..
+                    },
+                    Operand::Scalar(Value::String(rv)),
+                ) => {
+                    let target = rv.as_bytes();
+                    let dict_len = dict_offsets.len().saturating_sub(1);
+                    let mut matching_code: Option<u16> = None;
+                    for i in 0..dict_len {
+                        let entry = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
+                        if entry == target {
+                            matching_code = Some(i as u16);
+                            break;
+                        }
+                    }
+                    if let Some(code) = matching_code {
+                        for row in set_rows(&rows) {
+                            if codes[row] == code {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                }
+                (TypedColumn::Utf8 { data, offsets, .. }, Operand::Scalar(Value::String(rv))) => {
+                    let target = rv.as_bytes();
+                    for row in set_rows(&rows) {
+                        if &data[offsets[row] as usize..offsets[row + 1] as usize] == target {
+                            eq_mask.set(row);
+                            any_eq = true;
+                        }
+                    }
+                }
+                (TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }, Operand::Column(rcol))
+                    if matches!(rcol.as_ref(), TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. }) =>
+                {
+                    fn str_at(col: &TypedColumn, row: usize) -> &[u8] {
+                        match col {
+                            TypedColumn::Utf8 { data, offsets, .. } => {
+                                &data[offsets[row] as usize..offsets[row + 1] as usize]
+                            }
+                            TypedColumn::DictUtf8 {
+                                dict_data,
+                                dict_offsets,
+                                codes,
+                                ..
+                            } => {
+                                let c = codes[row] as usize;
+                                &dict_data[dict_offsets[c] as usize..dict_offsets[c + 1] as usize]
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    for row in set_rows(&rows) {
+                        if str_at(lcol.as_ref(), row) == str_at(rcol.as_ref(), row) {
+                            eq_mask.set(row);
+                            any_eq = true;
+                        }
+                    }
+                }
+                (TypedColumn::DateTime { data, .. }, Operand::Scalar(Value::DateTime(rv))) => {
+                    let nanos = rv.timestamp_subsec_nanos();
+                    if nanos % 1_000 == 0 {
+                        if let Some(target_us) = rv
+                            .timestamp()
+                            .checked_mul(1_000_000)
+                            .and_then(|m| m.checked_add(i64::from(nanos / 1_000)))
+                        {
+                            for row in set_rows(&rows) {
+                                if data[row] == target_us {
+                                    eq_mask.set(row);
+                                    any_eq = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                (TypedColumn::DateTime { data: ld, .. }, Operand::Column(rcol)) => {
+                    if let TypedColumn::DateTime { data: rd, .. } = rcol.as_ref() {
+                        for row in set_rows(&rows) {
+                            if ld[row] == rd[row] {
+                                eq_mask.set(row);
+                                any_eq = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if !any_eq {
+                return Some(Operand::Column(lcol));
+            }
+            let keep_non_null = eq_mask.not(len);
+            let mut owned = lcol.into_owned();
+            match &mut owned {
+                TypedColumn::Int64 { null, .. }
+                | TypedColumn::Float64 { null, .. }
+                | TypedColumn::Boolean { null, .. }
+                | TypedColumn::Utf8 { null, .. }
+                | TypedColumn::DictUtf8 { null, .. }
+                | TypedColumn::DateTime { null, .. }
+                | TypedColumn::Mixed { null, .. } => null.and_inplace(&keep_non_null),
+            }
+            Some(Operand::Column(Cow::Owned(owned)))
+        }
+    }
 }
 
 #[cfg(test)]

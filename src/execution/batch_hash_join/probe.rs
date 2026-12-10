@@ -14,7 +14,140 @@ use crate::functions::FunctionRegistry;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::PathExpr;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+
+/// Shared match-tracking state for morsel-parallel `FULL OUTER JOIN` probing.
+///
+/// Each probe worker records matched right-table row indices lock-free (`AtomicBool`) and its
+/// earliest active left row's column-presence mask keyed by `morsel_id`. Only after ALL probe
+/// morsels complete without error does a single [`FullJoinUnmatchedRightStream`] emit unmatched
+/// right rows in build-table input order.
+pub(crate) struct FullJoinProbeState {
+    right_matched: Vec<AtomicBool>,
+    first_left_row: Mutex<Option<(usize, Vec<bool>)>>,
+}
+
+impl FullJoinProbeState {
+    pub(crate) fn new(right_rows: usize) -> Self {
+        Self {
+            right_matched: (0..right_rows).map(|_| AtomicBool::new(false)).collect(),
+            first_left_row: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_right_matched(&self, right_idx: usize) {
+        let slot = &self.right_matched[right_idx];
+        if !slot.load(AtomicOrdering::Relaxed) {
+            slot.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_first_left_row(&self, morsel_id: usize, present: Vec<bool>) {
+        let mut guard = self.first_left_row.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|(prev, _)| morsel_id < *prev) {
+            *guard = Some((morsel_id, present));
+        }
+    }
+}
+
+/// Emits unmatched right-side rows for a parallel `FULL OUTER JOIN` in exact build-table input
+/// order after all probe workers have completed cleanly.
+pub(crate) struct FullJoinUnmatchedRightStream {
+    table: Arc<HashJoinTable>,
+    plan: JoinOutputPlan,
+    state: Arc<FullJoinProbeState>,
+    cursor: usize,
+    left_meta: Option<(bool, Vec<bool>)>,
+}
+
+impl FullJoinUnmatchedRightStream {
+    pub(crate) fn new(table: Arc<HashJoinTable>, plan: JoinOutputPlan, state: Arc<FullJoinProbeState>) -> Self {
+        Self {
+            table,
+            plan,
+            state,
+            cursor: 0,
+            left_meta: None,
+        }
+    }
+}
+
+impl BatchStream for FullJoinUnmatchedRightStream {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        let (left_saw_any_row, left_first_row_present) = self.left_meta.get_or_insert_with(|| {
+            let guard = self.state.first_left_row.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some((_, present)) => (true, present.clone()),
+                None => (false, Vec::new()),
+            }
+        });
+        let mut unmatched = Vec::new();
+        while self.cursor < self.table.rows && unmatched.len() < BATCH_SIZE {
+            let idx = self.cursor;
+            self.cursor += 1;
+            if !self.state.right_matched[idx].load(AtomicOrdering::Acquire) {
+                unmatched.push(idx as u32);
+            }
+        }
+        if unmatched.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(materialize_unmatched_right_from(
+                &self.table,
+                &self.plan,
+                *left_saw_any_row,
+                left_first_row_present,
+                &unmatched,
+            )))
+        }
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.plan.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.plan.scopes
+    }
+
+    fn close(&self) {}
+}
+
+fn materialize_unmatched_right_from(
+    table: &HashJoinTable,
+    plan: &JoinOutputPlan,
+    left_saw_any_row: bool,
+    left_first_row_present: &[bool],
+    right_slice: &[u32],
+) -> ColumnBatch {
+    let n = right_slice.len();
+    let mut out_cols = Vec::with_capacity(plan.schema.names.len());
+    for lspec in &plan.left_specs {
+        let is_null = lspec.null_when_unmatched
+            && left_saw_any_row
+            && left_first_row_present.get(lspec.left_col).copied().unwrap_or(false);
+        out_cols.push(TypedColumn::all_absent(&lspec.col_type, n, is_null));
+    }
+    for rspec in &plan.right_specs {
+        let build_col = &table.columns[rspec.right_col];
+        let col = if let Some(left_fb_idx) = rspec.left_bare_fallback {
+            let left_unmatched_null =
+                left_saw_any_row && left_first_row_present.get(left_fb_idx).copied().unwrap_or(false);
+            build_col.gather_bare_unmatched_left(right_slice, left_unmatched_null)
+        } else {
+            build_col.gather(right_slice, UnmatchedFill::Missing)
+        };
+        out_cols.push(col);
+    }
+    ColumnBatch {
+        columns: out_cols,
+        names: plan.schema.names.clone(),
+        selection: SelectionVector::All,
+        len: n,
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct LeftOutputCol {
@@ -71,8 +204,10 @@ pub(crate) struct BatchHashJoinOperator {
     /// Rows of `left` read before the batch being probed ([`JoinHashIndex::ByProbeRow`]).
     probe_base: usize,
     failed: DeferredError,
-    /// Per-right-row matched flags for `FULL OUTER JOIN` (`table.rows` long when `Full`).
+    /// Per-right-row matched flags for sequential `FULL OUTER JOIN` (`table.rows` long when `Full`).
     right_matched: Vec<bool>,
+    /// Shared match-tracking state for morsel-parallel `FULL OUTER JOIN` probing (`(state, morsel_id)`).
+    parallel_full: Option<(Arc<FullJoinProbeState>, usize)>,
     right_unmatched_cursor: usize,
     left_exhausted: bool,
     left_saw_any_row: bool,
@@ -142,6 +277,7 @@ impl BatchHashJoinOperator {
             probe_base: 0,
             failed: DeferredError::default(),
             right_matched,
+            parallel_full: None,
             right_unmatched_cursor: 0,
             left_exhausted: false,
             left_saw_any_row: false,
@@ -149,6 +285,24 @@ impl BatchHashJoinOperator {
             left_meta_fixed: false,
             grace_seq_col: None,
             last_failed_left_seq: None,
+        }
+    }
+
+    /// Attach shared match-tracking state for a morsel-parallel `FULL OUTER JOIN` probe worker:
+    /// right-row matches are recorded into `state` and unmatched right rows are deferred to the
+    /// post-EOF [`FullJoinUnmatchedRightStream`] once every morsel finishes cleanly.
+    pub(crate) fn with_parallel_full(mut self, state: Arc<FullJoinProbeState>, morsel_id: usize) -> Self {
+        self.right_matched = Vec::new();
+        self.parallel_full = Some((state, morsel_id));
+        self
+    }
+
+    #[inline]
+    fn mark_right_matched(&mut self, right_idx: usize) {
+        if let Some((ref shared, _)) = self.parallel_full {
+            shared.mark_right_matched(right_idx);
+        } else {
+            self.right_matched[right_idx] = true;
         }
     }
 
@@ -197,6 +351,9 @@ impl BatchHashJoinOperator {
                 if c < self.left_first_row_present.len() {
                     self.left_first_row_present[c] = !is_column_missing(col, row);
                 }
+            }
+            if let Some((ref shared, morsel_id)) = self.parallel_full {
+                shared.record_first_left_row(morsel_id, self.left_first_row_present.clone());
             }
         }
     }
@@ -317,35 +474,13 @@ impl BatchHashJoinOperator {
     /// and right columns are gathered from `self.table` with left row-0 `NULL` fallback on bare
     /// colliding columns.
     fn materialize_unmatched_right(&self, right_slice: &[u32]) -> ColumnBatch {
-        let n = right_slice.len();
-        let mut out_cols = Vec::with_capacity(self.plan.schema.names.len());
-        for lspec in &self.plan.left_specs {
-            let is_null = lspec.null_when_unmatched
-                && self.left_saw_any_row
-                && self
-                    .left_first_row_present
-                    .get(lspec.left_col)
-                    .copied()
-                    .unwrap_or(false);
-            out_cols.push(TypedColumn::all_absent(&lspec.col_type, n, is_null));
-        }
-        for rspec in &self.plan.right_specs {
-            let build_col = &self.table.columns[rspec.right_col];
-            let col = if let Some(left_fb_idx) = rspec.left_bare_fallback {
-                let left_unmatched_null =
-                    self.left_saw_any_row && self.left_first_row_present.get(left_fb_idx).copied().unwrap_or(false);
-                build_col.gather_bare_unmatched_left(right_slice, left_unmatched_null)
-            } else {
-                build_col.gather(right_slice, UnmatchedFill::Missing)
-            };
-            out_cols.push(col);
-        }
-        ColumnBatch {
-            columns: out_cols,
-            names: self.plan.schema.names.clone(),
-            selection: SelectionVector::All,
-            len: n,
-        }
+        materialize_unmatched_right_from(
+            &self.table,
+            &self.plan,
+            self.left_saw_any_row,
+            &self.left_first_row_present,
+            right_slice,
+        )
     }
 
     /// Drain the next chunk of unmatched right rows for `FULL OUTER JOIN` after `left` reaches EOF.
@@ -429,6 +564,9 @@ impl BatchHashJoinOperator {
                                     self.left_first_row_present[c] = !is_column_missing(col, 0);
                                 }
                             }
+                            if let Some((ref shared, morsel_id)) = self.parallel_full {
+                                shared.record_first_left_row(morsel_id, self.left_first_row_present.clone());
+                            }
                         }
                         for row in 0..left_batch.len {
                             let valid = all_present || (missing.is_set(row) && null.is_set(row));
@@ -458,7 +596,11 @@ impl BatchHashJoinOperator {
                                 let mut count = 0usize;
                                 while cur != NO_ROW {
                                     if is_full {
-                                        self.right_matched[cur as usize] = true;
+                                        if let Some((ref shared, _)) = self.parallel_full {
+                                            shared.mark_right_matched(cur as usize);
+                                        } else {
+                                            self.right_matched[cur as usize] = true;
+                                        }
                                     }
                                     left_indices.push(row as u32);
                                     right_indices.push(cur);
@@ -499,7 +641,7 @@ impl BatchHashJoinOperator {
                 } else {
                     if is_full {
                         for &r in &right_indices[before..] {
-                            self.right_matched[r as usize] = true;
+                            self.mark_right_matched(r as usize);
                         }
                     }
                     if matched != 1 {
@@ -619,7 +761,7 @@ impl BatchHashJoinOperator {
                                 if passed.is_set(global_c - cand_start) {
                                     let right_idx = cand_right[global_c];
                                     if is_full {
-                                        self.right_matched[right_idx as usize] = true;
+                                        self.mark_right_matched(right_idx as usize);
                                     }
                                     final_left.push(cand_left[global_c]);
                                     final_right.push(right_idx);
@@ -727,6 +869,9 @@ impl BatchStream for BatchHashJoinOperator {
         self.failed.raise()?;
 
         if self.left_exhausted {
+            if self.parallel_full.is_some() {
+                return Ok(None);
+            }
             return Ok(self.next_unmatched_right_batch());
         }
 
@@ -743,7 +888,7 @@ impl BatchStream for BatchHashJoinOperator {
             }
         }
         self.left_exhausted = true;
-        if self.join_type == LogicalJoinType::Full {
+        if self.join_type == LogicalJoinType::Full && self.parallel_full.is_none() {
             return Ok(self.next_unmatched_right_batch());
         }
         Ok(None)

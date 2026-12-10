@@ -24,7 +24,7 @@ enum ColumnBuf {
 
 /// Typed column builder that tracks NULL and MISSING bitmaps separately and promotes to `Mixed`
 /// on demand while preserving exact values, bit patterns, and NULL vs MISSING distinctions.
-pub(super) struct TypedColumnBuilder {
+pub(crate) struct TypedColumnBuilder {
     buf: ColumnBuf,
     null: Bitmap,
     missing: Bitmap,
@@ -33,7 +33,7 @@ pub(super) struct TypedColumnBuilder {
 }
 
 impl TypedColumnBuilder {
-    pub(super) fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         let words = capacity.div_ceil(64);
         Self {
             buf: ColumnBuf::Empty,
@@ -226,7 +226,7 @@ impl TypedColumnBuilder {
         self.len = row + 1;
     }
 
-    pub(super) fn push_value(&mut self, value: Value) {
+    pub(crate) fn push_value(&mut self, value: Value) {
         match value {
             Value::Null => self.push_null(),
             Value::Missing => self.push_missing(),
@@ -420,7 +420,7 @@ impl TypedColumnBuilder {
         self.buf = ColumnBuf::Mixed(values);
     }
 
-    pub(super) fn finish(self) -> TypedColumn {
+    pub(crate) fn finish(self) -> TypedColumn {
         let len = self.len;
         let null = finish_bitmap(self.null, len);
         let missing = finish_bitmap(self.missing, len);

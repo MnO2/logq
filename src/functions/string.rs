@@ -129,17 +129,20 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     )?;
 
     // replace: replace(string, search, replacement) → String
-    registry.register(FunctionDef {
-        name: "replace".to_string(),
-        arity: Arity::Exact(3),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
-            (Value::String(s), Value::String(search), Value::String(replacement)) => {
-                Ok(Value::String(s.replace(search.as_str(), replacement.as_str()).into()))
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Replace,
+        FunctionDef {
+            name: "replace".to_string(),
+            arity: Arity::Exact(3),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1], &args[2]) {
+                (Value::String(s), Value::String(search), Value::String(replacement)) => {
+                    Ok(Value::String(s.replace(search.as_str(), replacement.as_str()).into()))
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // reverse: reverse(string) → String, or reverse(array) → Array
     registry.register(FunctionDef {
@@ -313,63 +316,75 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     )?;
 
     // position / strpos: position(string, substring) → Int (1-based, 0 if not found)
-    registry.register(FunctionDef {
-        name: "position".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(s), Value::String(sub)) => {
-                match s.find(sub.as_str()) {
+    registry.register_builtin(
+        BuiltinKernel::Position,
+        FunctionDef {
+            name: "position".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(s), Value::String(sub)) => {
+                    match s.find(sub.as_str()) {
+                        Some(byte_pos) => {
+                            // Convert byte position to 1-based character position
+                            let char_pos = s[..byte_pos].chars().count() + 1;
+                            Ok(Value::Int(char_pos as i64))
+                        }
+                        None => Ok(Value::Int(0)),
+                    }
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
+
+    // strpos: alias for position (same arg order: string, substring)
+    registry.register_builtin(
+        BuiltinKernel::Position,
+        FunctionDef {
+            name: "strpos".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(s), Value::String(sub)) => match s.find(sub.as_str()) {
                     Some(byte_pos) => {
-                        // Convert byte position to 1-based character position
                         let char_pos = s[..byte_pos].chars().count() + 1;
                         Ok(Value::Int(char_pos as i64))
                     }
                     None => Ok(Value::Int(0)),
-                }
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
-
-    // strpos: alias for position (same arg order: string, substring)
-    registry.register(FunctionDef {
-        name: "strpos".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(s), Value::String(sub)) => match s.find(sub.as_str()) {
-                Some(byte_pos) => {
-                    let char_pos = s[..byte_pos].chars().count() + 1;
-                    Ok(Value::Int(char_pos as i64))
-                }
-                None => Ok(Value::Int(0)),
-            },
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+                },
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // starts_with: starts_with(string, prefix) → Boolean
-    registry.register(FunctionDef {
-        name: "starts_with".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(s), Value::String(prefix)) => Ok(Value::Boolean(s.starts_with(prefix.as_str()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::StartsWith,
+        FunctionDef {
+            name: "starts_with".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(s), Value::String(prefix)) => Ok(Value::Boolean(s.starts_with(prefix.as_str()))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // ends_with: ends_with(string, suffix) → Boolean
-    registry.register(FunctionDef {
-        name: "ends_with".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(s), Value::String(suffix)) => Ok(Value::Boolean(s.ends_with(suffix.as_str()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::EndsWith,
+        FunctionDef {
+            name: "ends_with".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(s), Value::String(suffix)) => Ok(Value::Boolean(s.ends_with(suffix.as_str()))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // split: split(string, delimiter) → Array of Strings
     registry.register(FunctionDef {

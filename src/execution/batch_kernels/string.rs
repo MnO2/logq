@@ -1,8 +1,9 @@
 //! Typed string kernels (`lower`, `upper`, `trim`, `substring`, `char_length`, `concat`).
 
-use super::{Operand, validity};
+use super::{Frontier, Operand, evaluated_rows, first_set_below, set_rows, validity};
 use crate::common::types::Value;
 use crate::execution::batch::TypedColumn;
+use crate::execution::types::ExpressionError;
 use crate::functions::registry::BuiltinKernel;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
@@ -292,4 +293,267 @@ pub(super) fn map_strings(
         }
         _ => None,
     }
+}
+
+/// `starts_with(col, prefix)` or `ends_with(col, suffix)` over `Utf8` / `DictUtf8` columns.
+pub(super) fn starts_or_ends_with_column(
+    column: &TypedColumn,
+    needle: &str,
+    is_starts: bool,
+    len: usize,
+    active: &Bitmap,
+) -> Option<TypedColumn> {
+    let needle_bytes = needle.as_bytes();
+    let matches_bytes = |bytes: &[u8]| -> bool {
+        if std::str::from_utf8(bytes).is_ok() {
+            if is_starts {
+                bytes.starts_with(needle_bytes)
+            } else {
+                bytes.ends_with(needle_bytes)
+            }
+        } else {
+            let owned = String::from_utf8_lossy(bytes);
+            if is_starts {
+                owned.starts_with(needle)
+            } else {
+                owned.ends_with(needle)
+            }
+        }
+    };
+    match column {
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            null,
+            missing,
+        } => {
+            let dict_len = dict_offsets.len().saturating_sub(1);
+            let mut matched = vec![false; dict_len];
+            for (i, slot) in matched.iter_mut().enumerate() {
+                let bytes = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
+                *slot = matches_bytes(bytes);
+            }
+            let mut present = null.and(missing);
+            present.and_inplace(active);
+            let mut data = Bitmap::all_unset(len);
+            for row in set_rows(&present) {
+                if matched[codes[row] as usize] {
+                    data.set(row);
+                }
+            }
+            Some(TypedColumn::Boolean {
+                data,
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        TypedColumn::Utf8 {
+            data: bytes_buf,
+            offsets,
+            null,
+            missing,
+        } => {
+            let mut present = null.and(missing);
+            present.and_inplace(active);
+            let mut data = Bitmap::all_unset(len);
+            for row in set_rows(&present) {
+                let bytes = &bytes_buf[offsets[row] as usize..offsets[row + 1] as usize];
+                if matches_bytes(bytes) {
+                    data.set(row);
+                }
+            }
+            Some(TypedColumn::Boolean {
+                data,
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `position(col, sub)` / `strpos(col, sub)` over `Utf8` / `DictUtf8` columns (1-based char index, 0 if absent).
+pub(super) fn position_column(column: &TypedColumn, needle: &str, len: usize, active: &Bitmap) -> Option<TypedColumn> {
+    let finder = (!needle.is_empty()).then(|| memchr::memmem::Finder::new(needle.as_bytes()));
+    let find_pos = |bytes: &[u8]| -> i64 {
+        let Some(ref finder) = finder else {
+            return 1;
+        };
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            match finder.find(bytes) {
+                Some(byte_pos) => {
+                    if bytes[..byte_pos].is_ascii() {
+                        (byte_pos + 1) as i64
+                    } else {
+                        (s[..byte_pos].chars().count() + 1) as i64
+                    }
+                }
+                None => 0,
+            }
+        } else {
+            let owned = String::from_utf8_lossy(bytes);
+            match owned.find(needle) {
+                Some(byte_pos) => (owned[..byte_pos].chars().count() + 1) as i64,
+                None => 0,
+            }
+        }
+    };
+    match column {
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            null,
+            missing,
+        } => {
+            let dict_len = dict_offsets.len().saturating_sub(1);
+            let mut positions = vec![0i64; dict_len];
+            for (i, slot) in positions.iter_mut().enumerate() {
+                let bytes = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
+                *slot = find_pos(bytes);
+            }
+            let mut present = null.and(missing);
+            present.and_inplace(active);
+            let mut out = vec![0i64; len];
+            for row in set_rows(&present) {
+                out[row] = positions[codes[row] as usize];
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        TypedColumn::Utf8 {
+            data: bytes_buf,
+            offsets,
+            null,
+            missing,
+        } => {
+            let mut present = null.and(missing);
+            present.and_inplace(active);
+            let mut out = vec![0i64; len];
+            for row in set_rows(&present) {
+                let bytes = &bytes_buf[offsets[row] as usize..offsets[row + 1] as usize];
+                out[row] = find_pos(bytes);
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `replace(s, search, replacement)` streaming directly into `out`.
+pub(super) fn replace_into(
+    bytes: &[u8],
+    search: &str,
+    finder: Option<&memchr::memmem::Finder<'_>>,
+    replacement: &str,
+    out: &mut Vec<u8>,
+) {
+    let Some(finder) = finder else {
+        let s = String::from_utf8_lossy(bytes);
+        out.extend_from_slice(s.replace(search, replacement).as_bytes());
+        return;
+    };
+    if std::str::from_utf8(bytes).is_ok() {
+        let rep_bytes = replacement.as_bytes();
+        let search_len = search.len();
+        let mut pos = 0usize;
+        while let Some(rel) = finder.find(&bytes[pos..]) {
+            let hit = pos + rel;
+            out.extend_from_slice(&bytes[pos..hit]);
+            out.extend_from_slice(rep_bytes);
+            pos = hit + search_len;
+        }
+        out.extend_from_slice(&bytes[pos..]);
+    } else {
+        let owned = String::from_utf8_lossy(bytes);
+        out.extend_from_slice(owned.replace(search, replacement).as_bytes());
+    }
+}
+
+/// `regexp_like(col, pattern)` compiling `pattern` once per batch (with dictionary-entry
+/// deduplication on `DictUtf8` columns).
+pub(super) fn regexp_like_column(
+    column: &TypedColumn,
+    pattern: &str,
+    len: usize,
+    active: &Bitmap,
+    frontier: &mut Frontier,
+) -> Option<TypedColumn> {
+    let (null, missing) = match column {
+        TypedColumn::Utf8 { null, missing, .. } | TypedColumn::DictUtf8 { null, missing, .. } => (null, missing),
+        _ => return None,
+    };
+    let rows = evaluated_rows(column, active, frontier);
+    let re = match regex::Regex::new(pattern) {
+        Ok(re) => re,
+        Err(_) => {
+            if let Some(row) = first_set_below(&rows, frontier.limit()) {
+                frontier.fail(row, ExpressionError::InvalidArguments);
+            }
+            return Some(TypedColumn::Boolean {
+                data: Bitmap::all_unset(len),
+                null: null.clone(),
+                missing: missing.clone(),
+            });
+        }
+    };
+    let match_bytes = |bytes: &[u8]| -> bool {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => re.is_match(s),
+            Err(_) => re.is_match(&String::from_utf8_lossy(bytes)),
+        }
+    };
+    let mut data = Bitmap::all_unset(len);
+    match column {
+        TypedColumn::DictUtf8 {
+            dict_data,
+            dict_offsets,
+            codes,
+            ..
+        } => {
+            let dict_len = dict_offsets.len().saturating_sub(1);
+            let mut matched: Vec<Option<bool>> = vec![None; dict_len];
+            for row in set_rows(&rows) {
+                let c = codes[row] as usize;
+                let hit = match matched[c] {
+                    Some(v) => v,
+                    None => {
+                        let bytes = &dict_data[dict_offsets[c] as usize..dict_offsets[c + 1] as usize];
+                        let v = match_bytes(bytes);
+                        matched[c] = Some(v);
+                        v
+                    }
+                };
+                if hit {
+                    data.set(row);
+                }
+            }
+        }
+        TypedColumn::Utf8 {
+            data: bytes_buf,
+            offsets,
+            ..
+        } => {
+            for row in set_rows(&rows) {
+                let bytes = &bytes_buf[offsets[row] as usize..offsets[row + 1] as usize];
+                if match_bytes(bytes) {
+                    data.set(row);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Some(TypedColumn::Boolean {
+        data,
+        null: null.clone(),
+        missing: missing.clone(),
+    })
 }

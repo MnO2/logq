@@ -22,7 +22,9 @@ use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch}
 use crate::execution::pipeline::chunked::{
     ChunkReceiver, ChunkedStreamSource, chunk_params, max_chunk_bytes, spawn_chunked_feeder,
 };
-use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
+use crate::execution::pipeline::operators::{
+    WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, wrap_chain_for_morsel,
+};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
@@ -203,7 +205,7 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<S
             break;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut stream = wrap_chain(leaf?, &plan.ops);
+            let mut stream = wrap_chain_for_morsel(leaf?, &plan.ops, morsel);
             let mut first_row = 0u64;
             while !plan.first_error.reaches(morsel) && !plan.cancelled.load(AtomicOrdering::Relaxed) {
                 let Some(mut batch) = stream.next_batch()? else {
@@ -332,10 +334,75 @@ impl MorselTopNStream {
         }
     }
 
+    fn consume_post_eof_top_n(
+        &self,
+        mut stream: Box<dyn BatchStream>,
+    ) -> StreamResult<(Vec<HeldRow>, Option<SpilledRuns>, MemoryReservation)> {
+        let mut heap = ColumnTopN::new(self.limit, self.keys.clone());
+        let mut reservation = MemoryReservation::new(self.memory.clone());
+        let mut runs: Option<SpilledRuns> = None;
+        let can_spill = self.memory.limit().is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);
+        let soft_cap = can_spill
+            .then(|| self.memory.limit().map(|b| (b / 2).max(64 * 1024)))
+            .flatten();
+        let mut first_row = 0u64;
+        while let Some(mut batch) = stream.next_batch()? {
+            let mut start_row = 0usize;
+            while start_row < batch.len {
+                match heap.push_batch_from_or_spill_at(
+                    u64::MAX,
+                    first_row,
+                    &mut batch,
+                    start_row,
+                    &mut reservation,
+                    can_spill,
+                    soft_cap,
+                )? {
+                    None => break,
+                    Some(next_row) => {
+                        spill_worker_heap(&mut heap, &mut runs, &mut reservation)?;
+                        start_row = next_row;
+                    }
+                }
+            }
+            first_row += batch.len as u64;
+        }
+        stream.close();
+        Ok((heap.finish(), runs, reservation))
+    }
+
     fn consume(&mut self) -> StreamResult<TopNConsumed> {
         let source = self.source.take().expect("top-N source consumed once");
+        let leaf_schema = source.schema();
+        let leaf_scopes = source.scopes();
+        if self.limit == 0 {
+            return Ok(TopNConsumed::InMemory(Vec::new()));
+        }
         let (workers, total_morsels, morsel_bytes) = source.plan_morsels(self.threads, MorselSplit::WorkerRanges);
-        if workers == 0 || total_morsels == 0 || self.limit == 0 {
+        if workers == 0 || total_morsels == 0 {
+            if let Some(post_stream) = build_full_join_post_eof_stream(&self.ops, &leaf_schema, &leaf_scopes) {
+                let (rows, spilled, reservation) = self.consume_post_eof_top_n(post_stream)?;
+                if let Some(runs) = spilled {
+                    let mut combined = runs;
+                    if !rows.is_empty() {
+                        let mut writer = combined.begin_run()?;
+                        for row in rows {
+                            row.encode(writer.row());
+                            writer.end_row()?;
+                        }
+                        writer.finish()?;
+                    }
+                    drop(reservation);
+                    let keys = self.keys.clone();
+                    let merge = combined.into_merge(
+                        &self.memory,
+                        Box::new(move |left: &HeldRow, right: &HeldRow| ColumnTopN::compare_rows(&keys, left, right)),
+                    )?;
+                    return Ok(TopNConsumed::Spilled(merge));
+                }
+                drop(reservation);
+                return Ok(TopNConsumed::InMemory(rows));
+            }
             return Ok(TopNConsumed::InMemory(Vec::new()));
         }
         let plan = Arc::new(WorkerPlan {
@@ -424,6 +491,14 @@ impl MorselTopNStream {
         }
         if panicked {
             return Err(StreamError::General("parallel top-N worker panicked".into()));
+        }
+        if let Some(post_stream) = build_full_join_post_eof_stream(&plan.ops, &leaf_schema, &leaf_scopes) {
+            let (rows, spilled, reservation) = self.consume_post_eof_top_n(post_stream)?;
+            parts.push(rows);
+            if let Some(runs) = spilled {
+                worker_spills.push(runs);
+            }
+            reservations.push(reservation);
         }
         let total_reserved: usize = reservations.iter().map(MemoryReservation::bytes).sum();
         let can_spill = self.memory.limit().is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);

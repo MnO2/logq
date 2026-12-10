@@ -74,6 +74,14 @@ pub(crate) fn scan_schema(format: &RegexFormat, fields: &[usize]) -> BatchSchema
 /// A single pure comparison pushed into [`RegexBatchScanOperator`] so rejected lines avoid
 /// copying projected string captures or constructing `DateTime` values while still validating
 /// every line's regex match and typed captures identically to the row reader.
+#[derive(Clone, Copy)]
+enum StrPatternKind {
+    Exact,
+    Prefix,
+    Suffix,
+    Contains,
+}
+
 #[derive(Clone)]
 enum RegexClause {
     IntCmp {
@@ -86,14 +94,35 @@ enum RegexClause {
         op: Relation,
         rhs: f64,
     },
+    DateTimeCmp {
+        field: usize,
+        op: Relation,
+        rhs: chrono::DateTime<chrono::FixedOffset>,
+    },
     StrCmp {
         field: usize,
         op: Relation,
         rhs: Vec<u8>,
     },
-    StrContains {
+    StrPattern {
         field: usize,
+        kind: StrPatternKind,
         needle: Vec<u8>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    IntIn {
+        field: usize,
+        values: Vec<i64>,
+        negated: bool,
+    },
+    StrIn {
+        field: usize,
+        values: Vec<Vec<u8>>,
+        negated: bool,
+    },
+    IsNull {
+        field: usize,
         negated: bool,
     },
 }
@@ -149,21 +178,49 @@ impl RegexPrefilter {
         text: &[u8],
         parsed_ints: &[Option<i64>],
         parsed_floats: &[Option<f64>],
+        parsed_datetimes: &[Option<chrono::DateTime<chrono::FixedOffset>>],
     ) -> bool {
-        let mut saw_unknown = false;
         for clause in &self.clauses {
             let outcome: Option<bool> = match clause {
                 RegexClause::IntCmp { field, op, rhs } => parsed_ints[*field].map(|lhs| eval_rel_ord(op, lhs.cmp(rhs))),
                 RegexClause::FloatCmp { field, op, rhs } => {
                     parsed_floats[*field].and_then(|lhs| lhs.partial_cmp(rhs).map(|o| eval_rel_ord(op, o)))
                 }
+                RegexClause::DateTimeCmp { field, op, rhs } => {
+                    parsed_datetimes[*field].map(|lhs| eval_rel_ord(op, lhs.cmp(rhs)))
+                }
                 RegexClause::StrCmp { field, op, rhs } => matcher
                     .span(format, *field)
                     .map(|(s, e)| eval_rel_ord(op, text[s..e].cmp(rhs.as_slice()))),
-                RegexClause::StrContains { field, needle, negated } => matcher.span(format, *field).map(|(s, e)| {
-                    let found = memchr::memmem::find(&text[s..e], needle).is_some();
+                RegexClause::StrPattern {
+                    field,
+                    kind,
+                    needle,
+                    case_insensitive,
+                    negated,
+                } => matcher.span(format, *field).map(|(s, e)| {
+                    let hay = &text[s..e];
+                    let matched = match_str_pattern(hay, needle, *kind, *case_insensitive);
+                    if *negated { !matched } else { matched }
+                }),
+                RegexClause::IntIn { field, values, negated } => parsed_ints[*field].map(|lhs| {
+                    let found = values.contains(&lhs);
                     if *negated { !found } else { found }
                 }),
+                RegexClause::StrIn { field, values, negated } => matcher.span(format, *field).map(|(s, e)| {
+                    let hay = &text[s..e];
+                    let found = values.iter().any(|v| v.as_slice() == hay);
+                    if *negated { !found } else { found }
+                }),
+                RegexClause::IsNull { field, negated } => {
+                    let is_null = match format.field_type(*field) {
+                        CaptureType::Integer => parsed_ints[*field].is_none(),
+                        CaptureType::Float => parsed_floats[*field].is_none(),
+                        CaptureType::DateTime(_) => parsed_datetimes[*field].is_none(),
+                        CaptureType::String => matcher.span(format, *field).is_none(),
+                    };
+                    Some(if *negated { !is_null } else { is_null })
+                }
             };
             match outcome {
                 Some(true) => {}
@@ -172,12 +229,43 @@ impl RegexPrefilter {
                     if self.covers_all {
                         return false;
                     }
-                    saw_unknown = true;
                 }
             }
         }
-        let _ = saw_unknown;
         true
+    }
+}
+
+#[inline]
+fn match_str_pattern(hay: &[u8], needle: &[u8], kind: StrPatternKind, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return match kind {
+            StrPatternKind::Exact => hay == needle,
+            StrPatternKind::Prefix => hay.starts_with(needle),
+            StrPatternKind::Suffix => hay.ends_with(needle),
+            StrPatternKind::Contains => memchr::memmem::find(hay, needle).is_some(),
+        };
+    }
+    if hay.is_ascii() {
+        return match kind {
+            StrPatternKind::Exact => hay.eq_ignore_ascii_case(needle),
+            StrPatternKind::Prefix => hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle),
+            StrPatternKind::Suffix => {
+                hay.len() >= needle.len() && hay[hay.len() - needle.len()..].eq_ignore_ascii_case(needle)
+            }
+            StrPatternKind::Contains => {
+                needle.is_empty() || hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+            }
+        };
+    }
+    // Non-ASCII slow path: preserve exact Unicode `to_lowercase()` semantics.
+    let hay_lower = std::str::from_utf8(hay).map(str::to_lowercase).unwrap_or_default();
+    let needle_lower = std::str::from_utf8(needle).unwrap_or("");
+    match kind {
+        StrPatternKind::Exact => hay_lower == needle_lower,
+        StrPatternKind::Prefix => hay_lower.starts_with(needle_lower),
+        StrPatternKind::Suffix => hay_lower.ends_with(needle_lower),
+        StrPatternKind::Contains => hay_lower.contains(needle_lower),
     }
 }
 
@@ -276,6 +364,11 @@ fn compile_clause(
                     op: effective_op,
                     rhs: rhs.into_inner(),
                 }),
+                (CaptureType::DateTime(_), Value::DateTime(rhs)) => Some(RegexClause::DateTimeCmp {
+                    field,
+                    op: effective_op,
+                    rhs: *rhs,
+                }),
                 (CaptureType::String, Value::String(rhs)) => Some(RegexClause::StrCmp {
                     field,
                     op: effective_op,
@@ -284,8 +377,12 @@ fn compile_clause(
                 _ => None,
             }
         }
-        Formula::Like(lhs, rhs) | Formula::NotLike(lhs, rhs) => {
-            let negated = matches!(formula, Formula::NotLike(..));
+        Formula::Like(lhs, rhs)
+        | Formula::NotLike(lhs, rhs)
+        | Formula::ILike(lhs, rhs)
+        | Formula::NotILike(lhs, rhs) => {
+            let negated = matches!(formula, Formula::NotLike(..) | Formula::NotILike(..));
+            let case_insensitive = matches!(formula, Formula::ILike(..) | Formula::NotILike(..));
             let (Expression::Variable(path), Expression::Constant(Value::String(pattern))) =
                 (lhs.as_ref(), rhs.as_ref())
             else {
@@ -295,16 +392,80 @@ fn compile_clause(
             if !matches!(format.field_type(field), CaptureType::String) {
                 return None;
             }
-            // Fast substring match for `%<literal>%` with no inner wildcards.
-            let inner = pattern.strip_prefix('%')?.strip_suffix('%')?;
-            if inner.is_empty() || inner.contains('%') || inner.contains('_') {
+            // Only ASCII needles for ILIKE so fast ASCII folding matches Unicode lowercase.
+            if case_insensitive && !pattern.is_ascii() {
                 return None;
             }
-            Some(RegexClause::StrContains {
+            let leading = pattern.starts_with('%');
+            let trailing = pattern.ends_with('%');
+            let (kind, inner) = match (leading, trailing) {
+                (true, true) => {
+                    let inner = pattern.strip_prefix('%')?.strip_suffix('%')?;
+                    if inner.is_empty() {
+                        return None;
+                    }
+                    (StrPatternKind::Contains, inner)
+                }
+                (false, true) => (StrPatternKind::Prefix, pattern.strip_suffix('%')?),
+                (true, false) => (StrPatternKind::Suffix, pattern.strip_prefix('%')?),
+                (false, false) => (StrPatternKind::Exact, pattern.as_str()),
+            };
+            if inner.contains('%') || inner.contains('_') {
+                return None;
+            }
+            let needle = if case_insensitive {
+                inner.to_ascii_lowercase().into_bytes()
+            } else {
+                inner.as_bytes().to_vec()
+            };
+            Some(RegexClause::StrPattern {
                 field,
-                needle: inner.as_bytes().to_vec(),
+                kind,
+                needle,
+                case_insensitive,
                 negated,
             })
+        }
+        Formula::In(lhs, items) | Formula::NotIn(lhs, items) => {
+            let negated = matches!(formula, Formula::NotIn(..));
+            let Expression::Variable(path) = lhs.as_ref() else {
+                return None;
+            };
+            let field = resolve_regex_field(format, path, variables, single_alias)?;
+            if items.is_empty() {
+                return None;
+            }
+            match format.field_type(field) {
+                CaptureType::Integer => {
+                    let mut values = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Expression::Constant(Value::Int(n)) = item else {
+                            return None;
+                        };
+                        values.push(*n);
+                    }
+                    Some(RegexClause::IntIn { field, values, negated })
+                }
+                CaptureType::String => {
+                    let mut values = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Expression::Constant(Value::String(s)) = item else {
+                            return None;
+                        };
+                        values.push(s.as_bytes().to_vec());
+                    }
+                    Some(RegexClause::StrIn { field, values, negated })
+                }
+                _ => None,
+            }
+        }
+        Formula::IsNull(expr) | Formula::IsNotNull(expr) => {
+            let negated = matches!(formula, Formula::IsNotNull(..));
+            let Expression::Variable(path) = expr.as_ref() else {
+                return None;
+            };
+            let field = resolve_regex_field(format, path, variables, single_alias)?;
+            Some(RegexClause::IsNull { field, negated })
         }
         _ => None,
     }
@@ -504,7 +665,7 @@ impl ColumnBuilder {
         }
     }
 
-    fn finish(self, len: usize) -> TypedColumn {
+    fn finish(self, len: usize, allow_dict: bool) -> (TypedColumn, bool) {
         debug_assert_eq!(self.rows(), len);
         let mut null = Bitmap::all_set(len);
         for row in self.nulls {
@@ -512,23 +673,38 @@ impl ColumnBuilder {
         }
         let missing = Bitmap::all_set(len);
         match self.data {
-            ColumnData::Utf8 { data, offsets } => TypedColumn::Utf8 {
-                data: PaddedVec::from_vec(data),
-                offsets: PaddedVec::from_vec(offsets),
-                null,
-                missing,
-            },
-            ColumnData::Int64(data) => TypedColumn::Int64 {
-                data: PaddedVec::from_vec(data),
-                null,
-                missing,
-            },
-            ColumnData::Float64(data) => TypedColumn::Float64 {
-                data: PaddedVec::from_vec(data),
-                null,
-                missing,
-            },
-            ColumnData::DateTime(data) => TypedColumn::Mixed { data, null, missing },
+            ColumnData::Utf8 { data, offsets } => {
+                let col = TypedColumn::Utf8 {
+                    data: PaddedVec::from_vec(data),
+                    offsets: PaddedVec::from_vec(offsets),
+                    null,
+                    missing,
+                };
+                if allow_dict {
+                    let encoded = crate::execution::field_parser::try_dict_encode(col);
+                    let keep_dict = matches!(encoded, TypedColumn::DictUtf8 { .. }) || len < 256;
+                    (encoded, keep_dict)
+                } else {
+                    (col, false)
+                }
+            }
+            ColumnData::Int64(data) => (
+                TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(data),
+                    null,
+                    missing,
+                },
+                false,
+            ),
+            ColumnData::Float64(data) => (
+                TypedColumn::Float64 {
+                    data: PaddedVec::from_vec(data),
+                    null,
+                    missing,
+                },
+                false,
+            ),
+            ColumnData::DateTime(data) => (TypedColumn::Mixed { data, null, missing }, false),
         }
     }
 }
@@ -562,6 +738,7 @@ struct LineDecoder {
     parsed_datetimes: Vec<Option<chrono::DateTime<chrono::FixedOffset>>>,
     /// The projected fields, one per column.
     fields: Vec<usize>,
+    dict_enabled: Vec<bool>,
     columns: Vec<ColumnBuilder>,
     len: usize,
 }
@@ -608,6 +785,7 @@ impl LineDecoder {
             parsed_ints: vec![None; field_count],
             parsed_floats: vec![None; field_count],
             parsed_datetimes: vec![None; field_count],
+            dict_enabled: vec![true; fields.len()],
             fields,
             columns: Vec::new(),
             len: 0,
@@ -798,6 +976,7 @@ impl LineDecoder {
             text,
             &self.parsed_ints,
             &self.parsed_floats,
+            &self.parsed_datetimes,
         ) {
             return LineOutcome::Skip;
         }
@@ -836,9 +1015,15 @@ impl LineDecoder {
 
     fn finish_batch(&mut self, names: &[String]) -> ColumnBatch {
         let len = self.len;
+        let dict_enabled = &mut self.dict_enabled;
         let columns = std::mem::take(&mut self.columns)
             .into_iter()
-            .map(|column| column.finish(len))
+            .enumerate()
+            .map(|(i, column)| {
+                let (typed, keep_dict) = column.finish(len, dict_enabled[i]);
+                dict_enabled[i] = keep_dict;
+                typed
+            })
             .collect();
         self.start_batch();
         ColumnBatch {

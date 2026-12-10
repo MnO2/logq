@@ -5,7 +5,9 @@ use crate::execution::batch::{
     BatchSchema, BatchStream, ColumnScope, ColumnType, ScopedBatchStream, resolve_column_path,
 };
 use crate::execution::batch_filter::BatchFilterOperator;
-use crate::execution::batch_hash_join::{BatchHashJoinOperator, HashJoinTable, JoinKeyTagOperator};
+use crate::execution::batch_hash_join::{
+    BatchHashJoinOperator, FullJoinProbeState, FullJoinUnmatchedRightStream, HashJoinTable, JoinKeyTagOperator,
+};
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::batch_project::{BatchExpressionOperator, BatchProjectOperator};
 use crate::execution::field_analysis::ScopedProjections;
@@ -30,6 +32,7 @@ pub(crate) enum WorkerOp {
         projections: Option<Arc<ScopedProjections>>,
         scope: Variables,
         registry: Arc<FunctionRegistry>,
+        full_state: Option<Arc<FullJoinProbeState>>,
     },
     /// Keep the rows whose key the shared left-side table has, tagged with its bucket, for a
     /// join built on its left input (`join_build.rs`).
@@ -148,8 +151,8 @@ impl WorkerOp {
         }
     }
 
-    /// Wrap a worker-local `BatchStream` with this operator.
-    pub(crate) fn wrap(&self, child: Box<dyn BatchStream>) -> Box<dyn BatchStream> {
+    /// Wrap a worker-local `BatchStream` with this operator for `morsel_id`.
+    pub(crate) fn wrap_for_morsel(&self, child: Box<dyn BatchStream>, morsel_id: usize) -> Box<dyn BatchStream> {
         match self {
             WorkerOp::AttachScope { alias, preserve_bare } => {
                 Box::new(ScopedBatchStream::new(child, alias.clone(), *preserve_bare))
@@ -162,18 +165,25 @@ impl WorkerOp {
                 projections,
                 scope,
                 registry,
-            } => Box::new(BatchHashJoinOperator::new(
-                child,
-                table.clone(),
-                crate::execution::batch_hash_join::JoinProbeSpec {
-                    left_key_fields: left_key_fields.clone(),
-                    residual: residual.clone(),
-                    join_type: *join_type,
-                    projections: projections.as_deref(),
-                    variables: scope.clone(),
-                    registry: registry.clone(),
-                },
-            )),
+                full_state,
+            } => {
+                let op = BatchHashJoinOperator::new(
+                    child,
+                    table.clone(),
+                    crate::execution::batch_hash_join::JoinProbeSpec {
+                        left_key_fields: left_key_fields.clone(),
+                        residual: residual.clone(),
+                        join_type: *join_type,
+                        projections: projections.as_deref(),
+                        variables: scope.clone(),
+                        registry: registry.clone(),
+                    },
+                );
+                match full_state {
+                    Some(state) => Box::new(op.with_parallel_full(state.clone(), morsel_id)),
+                    None => Box::new(op),
+                }
+            }
             WorkerOp::JoinKeyTag {
                 table,
                 key_fields,
@@ -233,9 +243,62 @@ pub(crate) fn chain_schema_and_scopes(source: &PipelineSource, ops: &[WorkerOp])
 }
 
 /// Wrap a leaf `BatchStream` with a bottom-up chain of `WorkerOp`s.
-pub(crate) fn wrap_chain(mut stream: Box<dyn BatchStream>, ops: &[WorkerOp]) -> Box<dyn BatchStream> {
+pub(crate) fn wrap_chain(stream: Box<dyn BatchStream>, ops: &[WorkerOp]) -> Box<dyn BatchStream> {
+    wrap_chain_for_morsel(stream, ops, 0)
+}
+
+/// Wrap a leaf `BatchStream` with a bottom-up chain of `WorkerOp`s for `morsel_id`.
+pub(crate) fn wrap_chain_for_morsel(
+    mut stream: Box<dyn BatchStream>,
+    ops: &[WorkerOp],
+    morsel_id: usize,
+) -> Box<dyn BatchStream> {
     for op in ops {
-        stream = op.wrap(stream);
+        stream = op.wrap_for_morsel(stream, morsel_id);
     }
     stream
+}
+
+/// Whether `ops` contains a morsel-parallel `FULL OUTER JOIN` probe whose unmatched right rows
+/// must be drained after all probe morsels finish without error.
+pub(crate) fn has_parallel_full_join(ops: &[WorkerOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            WorkerOp::HashJoinProbe {
+                full_state: Some(_),
+                ..
+            }
+        )
+    })
+}
+
+/// Build the post-EOF stream emitting unmatched right rows of a morsel-parallel `FULL OUTER JOIN`
+/// through all downstream `ops[full_join_idx + 1..]`.
+pub(crate) fn build_full_join_post_eof_stream(
+    ops: &[WorkerOp],
+    leaf_schema: &BatchSchema,
+    leaf_scopes: &[ColumnScope],
+) -> Option<Box<dyn BatchStream>> {
+    let mut schema = leaf_schema.clone();
+    let mut scopes = leaf_scopes.to_vec();
+    for (idx, op) in ops.iter().enumerate() {
+        if let WorkerOp::HashJoinProbe {
+            table,
+            join_type: LogicalJoinType::Full,
+            projections,
+            full_state: Some(state),
+            ..
+        } = op
+        {
+            let plan = table.output_plan(&schema, &scopes, LogicalJoinType::Full, projections.as_deref());
+            let unmatched: Box<dyn BatchStream> =
+                Box::new(FullJoinUnmatchedRightStream::new(table.clone(), plan, state.clone()));
+            return Some(wrap_chain(unmatched, &ops[idx + 1..]));
+        }
+        let (next_schema, next_scopes) = op.output_schema_and_scopes(&schema, &scopes);
+        schema = next_schema;
+        scopes = next_scopes;
+    }
+    None
 }

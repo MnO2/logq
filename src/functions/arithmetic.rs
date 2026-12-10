@@ -9,6 +9,23 @@ use ordered_float::OrderedFloat;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+/// Round `val` to `decimals` decimal places using logq's `round(x, d)` overflow-safe formula.
+#[inline]
+pub(crate) fn round_f64_decimals(val: f64, decimals: i32) -> f64 {
+    if !val.is_finite() || decimals >= 309 {
+        return val;
+    }
+    if decimals <= -309 {
+        return 0.0;
+    }
+    let factor = 10.0_f64.powi(decimals);
+    let scaled = val * factor;
+    if !factor.is_finite() || factor == 0.0 || !scaled.is_finite() {
+        return if decimals > 0 { val } else { 0.0 };
+    }
+    scaled.round() / factor
+}
+
 /// Thread-local SplitMix64 PRNG seeded without panicking even if the system clock precedes the
 /// Unix epoch, giving each call an independent pseudo-random 64-bit word.
 pub(super) fn next_rand_u64() -> u64 {
@@ -174,103 +191,103 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // ── Basic math (Arity::Exact(1)) ──
 
     // abs
-    registry.register(FunctionDef {
-        name: "abs".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::Int(v) => v.checked_abs().map(Value::Int).ok_or(ExpressionError::NumericOverflow),
-            Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().abs()))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Abs,
+        FunctionDef {
+            name: "abs".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::Int(v) => v.checked_abs().map(Value::Int).ok_or(ExpressionError::NumericOverflow),
+                Value::Float(v) => Ok(Value::Float(OrderedFloat(v.into_inner().abs()))),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // ceil
-    registry.register(FunctionDef {
-        name: "ceil".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().ceil())
-                .map(Value::Int)
-                .ok_or(ExpressionError::NumericOverflow),
-            Value::Int(v) => Ok(Value::Int(*v)),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Ceil,
+        FunctionDef {
+            name: "ceil".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().ceil())
+                    .map(Value::Int)
+                    .ok_or(ExpressionError::NumericOverflow),
+                Value::Int(v) => Ok(Value::Int(*v)),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // ceiling (alias for ceil)
-    registry.register(FunctionDef {
-        name: "ceiling".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().ceil())
-                .map(Value::Int)
-                .ok_or(ExpressionError::NumericOverflow),
-            Value::Int(v) => Ok(Value::Int(*v)),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Ceil,
+        FunctionDef {
+            name: "ceiling".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().ceil())
+                    .map(Value::Int)
+                    .ok_or(ExpressionError::NumericOverflow),
+                Value::Int(v) => Ok(Value::Int(*v)),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // floor
-    registry.register(FunctionDef {
-        name: "floor".to_string(),
-        arity: Arity::Exact(1),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().floor())
-                .map(Value::Int)
-                .ok_or(ExpressionError::NumericOverflow),
-            Value::Int(v) => Ok(Value::Int(*v)),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::Floor,
+        FunctionDef {
+            name: "floor".to_string(),
+            arity: Arity::Exact(1),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match &args[0] {
+                Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().floor())
+                    .map(Value::Int)
+                    .ok_or(ExpressionError::NumericOverflow),
+                Value::Int(v) => Ok(Value::Int(*v)),
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // round: 1 arg → round to integer, 2 args → round to N decimals → Float
-    registry.register(FunctionDef {
-        name: "round".to_string(),
-        arity: Arity::Range(1, 2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| {
-            if args.len() == 1 {
-                match &args[0] {
-                    Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().round())
-                        .map(Value::Int)
-                        .ok_or(ExpressionError::NumericOverflow),
-                    Value::Int(v) => Ok(Value::Int(*v)),
-                    _ => Err(ExpressionError::InvalidArguments),
+    registry.register_builtin(
+        BuiltinKernel::Round,
+        FunctionDef {
+            name: "round".to_string(),
+            arity: Arity::Range(1, 2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| {
+                if args.len() == 1 {
+                    match &args[0] {
+                        Value::Float(v) => f64_trunc_to_checked_i64(v.into_inner().round())
+                            .map(Value::Int)
+                            .ok_or(ExpressionError::NumericOverflow),
+                        Value::Int(v) => Ok(Value::Int(*v)),
+                        _ => Err(ExpressionError::InvalidArguments),
+                    }
+                } else {
+                    // 2-arg form: round(value, decimals) → Float
+                    let val = match &args[0] {
+                        Value::Float(v) => v.into_inner(),
+                        Value::Int(v) => *v as f64,
+                        _ => return Err(ExpressionError::InvalidArguments),
+                    };
+                    let decimals = match &args[1] {
+                        Value::Int(d) => i32::try_from(*d).map_err(|_| ExpressionError::InvalidArguments)?,
+                        _ => return Err(ExpressionError::InvalidArguments),
+                    };
+                    Ok(Value::Float(OrderedFloat(round_f64_decimals(val, decimals))))
                 }
-            } else {
-                // 2-arg form: round(value, decimals) → Float
-                let val = match &args[0] {
-                    Value::Float(v) => v.into_inner(),
-                    Value::Int(v) => *v as f64,
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                let decimals = match &args[1] {
-                    Value::Int(d) => i32::try_from(*d).map_err(|_| ExpressionError::InvalidArguments)?,
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                if !val.is_finite() {
-                    return Ok(Value::Float(OrderedFloat(val)));
-                }
-                if decimals >= 309 {
-                    return Ok(Value::Float(OrderedFloat(val)));
-                }
-                if decimals <= -309 {
-                    return Ok(Value::Float(OrderedFloat(0.0)));
-                }
-                let factor = 10.0_f64.powi(decimals);
-                let scaled = val * factor;
-                if !factor.is_finite() || factor == 0.0 || !scaled.is_finite() {
-                    let result = if decimals > 0 { val } else { 0.0 };
-                    return Ok(Value::Float(OrderedFloat(result)));
-                }
-                Ok(Value::Float(OrderedFloat(scaled.round() / factor)))
-            }
-        }),
-    })?;
+            }),
+        },
+    )?;
 
     // sqrt
     registry.register(FunctionDef {

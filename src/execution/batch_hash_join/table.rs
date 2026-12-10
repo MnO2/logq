@@ -219,7 +219,7 @@ pub(crate) struct HashJoinTable {
     /// Whether the right stream produced at least one row (even if its join key was NULL).
     saw_any_row: bool,
     /// Rows stored (those with a present join key, or all rows when `retain_absent_keys`).
-    pub(super) rows: usize,
+    pub(crate) rows: usize,
     pub(super) index: JoinHashIndex,
     /// Keeps build-side memory reserved for the lifetime of this table.
     _memory: MemoryReservation,
@@ -511,16 +511,23 @@ impl HashJoinTable {
         right_key_fields: &[PathExpr],
         memory: MemoryTracker,
     ) -> StreamResult<Arc<Self>> {
-        Self::build_with_threads(right, right_key_fields, memory, 1)
+        Self::build_with_options(right, right_key_fields, memory, false, 1)
     }
 
-    pub(crate) fn build_with_threads(
+    pub(crate) fn build_with_options(
         right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         memory: MemoryTracker,
+        retain_absent_keys: bool,
         threads: usize,
     ) -> StreamResult<Arc<Self>> {
-        Self::build_in_with_threads(right, right_key_fields, Self::build_tracker(memory), threads)
+        Self::build_in_with_unmatched_with_threads(
+            right,
+            right_key_fields,
+            Self::build_tracker(memory),
+            retain_absent_keys,
+            threads,
+        )
     }
 
     /// The tracker a join's tables are charged to: the query's when it has a budget, otherwise

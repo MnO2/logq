@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 
 use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
-use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
+use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 
 /// Thread-local compiled regex LRU cache retaining each `Regex`'s internal search workspace.
 pub(crate) struct RegexLruCache {
@@ -60,15 +60,20 @@ fn with_regex<T>(
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // regexp_like: regexp_like(string, pattern) -> Boolean
-    registry.register(FunctionDef {
-        name: "regexp_like".to_string(),
-        arity: Arity::Exact(2),
-        null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match (&args[0], &args[1]) {
-            (Value::String(s), Value::String(pattern)) => with_regex(pattern, |re| Ok(Value::Boolean(re.is_match(s)))),
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
-    })?;
+    registry.register_builtin(
+        BuiltinKernel::RegexpLike,
+        FunctionDef {
+            name: "regexp_like".to_string(),
+            arity: Arity::Exact(2),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(|args| match (&args[0], &args[1]) {
+                (Value::String(s), Value::String(pattern)) => {
+                    with_regex(pattern, |re| Ok(Value::Boolean(re.is_match(s))))
+                }
+                _ => Err(ExpressionError::InvalidArguments),
+            }),
+        },
+    )?;
 
     // regexp_extract: regexp_extract(string, pattern [, group_index]) -> String or Null
     registry.register(FunctionDef {

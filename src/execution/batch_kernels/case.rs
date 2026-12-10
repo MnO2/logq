@@ -14,6 +14,19 @@ enum CellKind {
     Float,
     Boolean,
     String,
+    DateTime,
+}
+
+#[inline]
+fn utc_micros_exact(dt: &chrono::DateTime<chrono::FixedOffset>) -> Option<i64> {
+    let nanos = dt.timestamp_subsec_nanos();
+    if dt.offset().local_minus_utc() == 0 && nanos < 1_000_000_000 && nanos % 1_000 == 0 {
+        dt.timestamp()
+            .checked_mul(1_000_000)
+            .and_then(|m| m.checked_add(i64::from(nanos / 1_000)))
+    } else {
+        None
+    }
 }
 
 /// The column of a `CASE`: on the rows of each piece, that piece's operand. The pieces' row
@@ -36,13 +49,15 @@ pub(super) fn merge_branches<'a>(mut pieces: Vec<(Bitmap, Operand<'a>)>, len: us
             Operand::Scalar(Value::Float(_)) => CellKind::Float,
             Operand::Scalar(Value::Boolean(_)) => CellKind::Boolean,
             Operand::Scalar(Value::String(_)) => CellKind::String,
+            Operand::Scalar(Value::DateTime(dt)) if utc_micros_exact(dt).is_some() => CellKind::DateTime,
             Operand::Scalar(_) => return None,
             Operand::Column(column) => match column.as_ref() {
                 TypedColumn::Int64 { .. } => CellKind::Int,
                 TypedColumn::Float64 { .. } => CellKind::Float,
                 TypedColumn::Boolean { .. } => CellKind::Boolean,
                 TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. } => CellKind::String,
-                TypedColumn::DateTime { .. } | TypedColumn::Mixed { .. } => return None,
+                TypedColumn::DateTime { .. } => CellKind::DateTime,
+                TypedColumn::Mixed { .. } => return None,
             },
         };
         if kind.is_some_and(|kind| kind != piece) {
@@ -131,6 +146,28 @@ pub(super) fn merge_branches<'a>(mut pieces: Vec<(Bitmap, Operand<'a>)>, len: us
                 }
             }
             TypedColumn::Boolean { data, null, missing }
+        }
+        CellKind::DateTime => {
+            let mut data = vec![0i64; len];
+            for (rows, operand) in &pieces {
+                match operand {
+                    Operand::Scalar(Value::DateTime(dt)) => {
+                        let micros = utc_micros_exact(dt).expect("verified UTC microseconds");
+                        set_rows(rows).for_each(|row| data[row] = micros);
+                    }
+                    Operand::Column(column) => {
+                        if let TypedColumn::DateTime { data: piece, .. } = column.as_ref() {
+                            set_rows(rows).for_each(|row| data[row] = piece[row]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TypedColumn::DateTime {
+                data: PaddedVec::from_vec(data),
+                null,
+                missing,
+            }
         }
         CellKind::String if pieces.iter().all(|(_, operand)| matches!(operand, Operand::Scalar(_))) => {
             // Constants only: a dictionary of the branches' strings, a code per row.

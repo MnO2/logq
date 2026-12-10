@@ -1254,6 +1254,13 @@ fn kernel_shape_is_decided_without_a_batch() {
                 "plus",
                 vec![call("times", vec![field("a"), int(2)]), call("abs", vec![field("a")])],
             ),
+            true,
+        ),
+        (
+            call(
+                "plus",
+                vec![call("times", vec![field("a"), int(2)]), call("sqrt", vec![field("a")])],
+            ),
             false,
         ),
         (call("lower", vec![call("reverse", vec![field("s")])]), false),

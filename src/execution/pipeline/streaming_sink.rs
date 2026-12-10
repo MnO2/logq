@@ -5,7 +5,9 @@
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::pipeline::chunked::{ChunkReceiver, ChunkedStreamSource, chunk_params, spawn_chunked_feeder};
-use crate::execution::pipeline::operators::{WorkerOp, chain_schema_and_scopes, wrap_chain};
+use crate::execution::pipeline::operators::{
+    WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, has_parallel_full_join, wrap_chain_for_morsel,
+};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -207,6 +209,10 @@ pub(crate) struct MorselStreamingStream {
     scopes: Vec<ColumnScope>,
     remaining: Option<usize>,
     drain_slots: bool,
+    /// Post-EOF unmatched-right stream specification for morsel-parallel `FULL OUTER JOIN`.
+    post_eof_spec: Option<(Vec<WorkerOp>, BatchSchema, Vec<ColumnScope>)>,
+    /// Active post-EOF stream once all probe morsels complete cleanly without error.
+    post_eof_stream: Option<Box<dyn BatchStream>>,
     /// What the stream was built with, for `explain --analyze` (the source moves to workers).
     plan: String,
 }
@@ -220,7 +226,11 @@ impl MorselStreamingStream {
         row_limit: Option<usize>,
         memory: MemoryTracker,
     ) -> Self {
+        let leaf_schema = source.schema();
+        let leaf_scopes = source.scopes();
         let (schema, scopes) = chain_schema_and_scopes(&source, &ops);
+        let post_eof_spec =
+            (row_limit != Some(0) && has_parallel_full_join(&ops)).then(|| (ops.clone(), leaf_schema, leaf_scopes));
         let (workers, total_morsels, morsel_bytes) = if row_limit == Some(0) {
             (0, 0, 1)
         } else {
@@ -291,8 +301,56 @@ impl MorselStreamingStream {
             scopes,
             remaining: row_limit,
             drain_slots: !budgeted && row_limit.is_none(),
+            post_eof_spec,
+            post_eof_stream: None,
             plan,
         }
+    }
+
+    fn apply_row_limit(&mut self, mut batch: ColumnBatch) -> ColumnBatch {
+        if let Some(remaining) = self.remaining {
+            let active = batch.selection.count_active(batch.len);
+            if active >= remaining {
+                if active > remaining {
+                    let mut selected = Bitmap::all_unset(batch.len);
+                    let mut kept = 0;
+                    for row in 0..batch.len {
+                        if batch.selection.is_active(row, batch.len) {
+                            if kept == remaining {
+                                break;
+                            }
+                            selected.set(row);
+                            kept += 1;
+                        }
+                    }
+                    batch.selection = SelectionVector::Bitmap(selected);
+                }
+                self.remaining = Some(0);
+                self.stop();
+            } else {
+                self.remaining = Some(remaining - active);
+            }
+        }
+        batch
+    }
+
+    fn next_post_eof_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        while let Some(stream) = self.post_eof_stream.as_mut() {
+            match stream.next_batch()? {
+                Some(batch) => {
+                    if !batch.selection.any_active(batch.len) {
+                        continue;
+                    }
+                    return Ok(Some(self.apply_row_limit(batch)));
+                }
+                None => {
+                    stream.close();
+                    self.post_eof_stream = None;
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn start_workers(&mut self) -> StreamResult<()> {
@@ -393,7 +451,7 @@ impl MorselStreamingStream {
         while let Some((morsel, leaf_res)) = feeder.next_morsel(&shared) {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let leaf = leaf_res?;
-                let mut stream = wrap_chain(leaf, &ops);
+                let mut stream = wrap_chain_for_morsel(leaf, &ops, morsel);
                 while !shared.cancelled_atomic.load(AtomicOrdering::Relaxed) {
                     let Some(batch) = stream.next_batch()? else {
                         break;
@@ -577,7 +635,12 @@ impl BatchStream for MorselStreamingStream {
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.remaining == Some(0) {
             self.stop();
+            self.post_eof_spec = None;
+            self.post_eof_stream = None;
             return Ok(None);
+        }
+        if self.post_eof_stream.is_some() {
+            return self.next_post_eof_batch();
         }
         if let Some((batch, reservation)) = self.local_batches.borrow_mut().pop_front() {
             drop(reservation);
@@ -683,40 +746,24 @@ impl BatchStream for MorselStreamingStream {
         }
 
         match event {
-            ConsumerEvent::Batch(mut batch, reservation) => {
+            ConsumerEvent::Batch(batch, reservation) => {
                 drop(reservation);
                 self.shared.mem_cv.notify_all();
-                if let Some(remaining) = self.remaining {
-                    let active = batch.selection.count_active(batch.len);
-                    if active >= remaining {
-                        if active > remaining {
-                            let mut selected = Bitmap::all_unset(batch.len);
-                            let mut kept = 0;
-                            for row in 0..batch.len {
-                                if batch.selection.is_active(row, batch.len) {
-                                    if kept == remaining {
-                                        break;
-                                    }
-                                    selected.set(row);
-                                    kept += 1;
-                                }
-                            }
-                            batch.selection = SelectionVector::Bitmap(selected);
-                        }
-                        self.remaining = Some(0);
-                        self.stop();
-                    } else {
-                        self.remaining = Some(remaining - active);
-                    }
-                }
-                Ok(Some(batch))
+                Ok(Some(self.apply_row_limit(batch)))
             }
             ConsumerEvent::Error(err) => {
                 self.stop();
+                self.post_eof_spec = None;
                 Err(err)
             }
             ConsumerEvent::Eof => {
                 self.stop();
+                if let Some((ops, leaf_schema, leaf_scopes)) = self.post_eof_spec.take() {
+                    if let Some(post_stream) = build_full_join_post_eof_stream(&ops, &leaf_schema, &leaf_scopes) {
+                        self.post_eof_stream = Some(post_stream);
+                        return self.next_post_eof_batch();
+                    }
+                }
                 Ok(None)
             }
         }

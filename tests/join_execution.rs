@@ -17,10 +17,18 @@ fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn logq");
-    if let Some(input) = stdin_bytes {
-        child.stdin.take().unwrap().write_all(input).unwrap();
+    let writer = stdin_bytes.map(|input| {
+        let mut stdin = child.stdin.take().unwrap();
+        let data = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        })
+    });
+    let output = child.wait_with_output().expect("wait for logq");
+    if let Some(handle) = writer {
+        let _ = handle.join();
     }
-    child.wait_with_output().expect("wait for logq")
+    output
 }
 
 fn run_join_files(tables: &[(&str, &Path)], sql: &str, threads: usize, format: &str) -> Output {
@@ -871,5 +879,189 @@ fn join_pure_prefix_pushdown_and_three_table_comma_join_hash_extraction() {
         let out = run_join_files(&[("a", &a), ("b", &b), ("c", &c)], comma3_sql, threads, "json");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.stdout, oracle3.stdout);
+    }
+}
+
+#[test]
+fn parallel_full_outer_join_probe_matches_row_oracle_across_sinks() {
+    use std::fmt::Write as _;
+    let dir = tempdir().unwrap();
+    let a_big = dir.path().join("a_big.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let empty = dir.path().join("empty.jsonl");
+    let empty_gz = dir.path().join("empty.jsonl.gz");
+    fs::write(&empty, b"").unwrap();
+    // Valid empty gzip member so ChunkedStreamSource runs the parallel pipeline with 0 morsels.
+    fs::write(
+        &empty_gz,
+        [
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+    )
+    .unwrap();
+
+    // Generate 4,000 rows in `a_buf` (for the fast stdin row oracle) and an identical >16 MiB
+    // padded copy in `a_big` so `a_big` crosses PARALLEL_THRESHOLD and genuinely exercises
+    // multi-morsel parallel probing across MorselStreamingStream / MorselAggregateStream / MorselTopNStream.
+    let mut a_buf = String::with_capacity(256 * 1024);
+    let mut b_buf = String::with_capacity(64 * 1024);
+    let pad = "p".repeat(4_300);
+    {
+        let file = File::create(&a_big).unwrap();
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
+        for i in 0..4_000i64 {
+            if i % 13 == 0 {
+                writeln!(a_buf, "{{\"id\":null,\"av\":{i},\"tag\":\"a-{}\"}}", i % 5).unwrap();
+                writeln!(
+                    w,
+                    "{{\"id\":null,\"av\":{i},\"tag\":\"a-{}\",\"pad\":\"{pad}\"}}",
+                    i % 5
+                )
+                .unwrap();
+            } else if i % 17 == 0 {
+                writeln!(a_buf, "{{\"av\":{i},\"tag\":\"missing-id\"}}").unwrap();
+                writeln!(w, "{{\"av\":{i},\"tag\":\"missing-id\",\"pad\":\"{pad}\"}}").unwrap();
+            } else {
+                writeln!(a_buf, "{{\"id\":{},\"av\":{i},\"tag\":\"a-{}\"}}", i * 2, i % 5).unwrap();
+                writeln!(
+                    w,
+                    "{{\"id\":{},\"av\":{i},\"tag\":\"a-{}\",\"pad\":\"{pad}\"}}",
+                    i * 2,
+                    i % 5
+                )
+                .unwrap();
+            }
+        }
+        w.flush().unwrap();
+    }
+    assert!(fs::metadata(&a_big).unwrap().len() >= 16 * 1024 * 1024);
+    for j in 0..600i64 {
+        if j % 11 == 0 {
+            writeln!(b_buf, "{{\"id\":null,\"bv\":{j},\"tag\":\"b-null\"}}").unwrap();
+        } else {
+            // Even keys match `a`, odd keys are unmatched right rows.
+            let key = if j % 2 == 0 { j * 2 } else { j * 2 + 1 };
+            writeln!(b_buf, "{{\"id\":{key},\"bv\":{j},\"tag\":\"b-{}\"}}", j % 7).unwrap();
+        }
+    }
+    fs::write(&b, &b_buf).unwrap();
+
+    let queries = [
+        // 1. Streaming sink
+        "select a.id as aid, b.id as bid, a.av, b.bv, tag from a full outer join b on a.id = b.id",
+        // 2. Streaming sink with LIMIT cutting into probe phase vs unmatched-right phase
+        "select a.id as aid, b.id as bid from a full outer join b on a.id = b.id limit 20",
+        "select a.id as aid, b.id as bid from a full outer join b on a.id = b.id limit 4050",
+        // 3. Streaming sink with post-join filter
+        "select a.id as aid, b.id as bid, b.bv from a full outer join b on a.id = b.id where b.bv is not null",
+        // 4. Aggregate sink (MorselAggregateStream)
+        "select count(*) as total, count(a.av) as ca, count(b.bv) as cb, sum(a.av) as sa, sum(b.bv) as sb from a full outer join b on a.id = b.id",
+        "select b.tag as bt, count(*) as n from a full outer join b on a.id = b.id group by b.tag order by bt asc",
+        // 5. Top-N sink (MorselTopNStream) with tie-breaking across probe & unmatched right rows
+        "select a.id as aid, b.id as bid, b.bv from a full outer join b on a.id = b.id order by b.bv desc, aid asc limit 25",
+    ];
+
+    for sql in queries {
+        let oracle = run_join_row_oracle("a", a_buf.as_bytes(), &[("b", &b)], sql, "json");
+        assert!(
+            oracle.status.success(),
+            "row oracle failed for `{sql}`: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        for threads in [1, 4] {
+            let out = run_join_files(&[("a", &a_big), ("b", &b)], sql, threads, "json");
+            assert!(
+                out.status.success(),
+                "batch threads={threads} failed for `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.stdout, oracle.stdout,
+                "parallel FULL OUTER JOIN mismatch for `{sql}` (threads={threads})"
+            );
+        }
+    }
+
+    // 6. Verify `explain --analyze` runs MorselStreamingStream / MorselAggregateStream / MorselTopNStream on 4T.
+    for (sql, expected_op) in [
+        (
+            "select a.id as aid, b.id as bid from a full outer join b on a.id = b.id",
+            "MorselStreamingStream",
+        ),
+        (
+            "select count(*) as n from a full outer join b on a.id = b.id",
+            "MorselAggregateStream",
+        ),
+        (
+            "select a.id as aid, b.id as bid from a full outer join b on a.id = b.id order by bid asc limit 10",
+            "MorselTopNStream",
+        ),
+    ] {
+        let analyze = run_cli(
+            &[
+                "explain",
+                "--analyze",
+                "--threads",
+                "4",
+                "--table",
+                &format!("a:jsonl={}", a_big.display()),
+                "--table",
+                &format!("b:jsonl={}", b.display()),
+                sql,
+            ],
+            None,
+        );
+        assert!(analyze.status.success(), "{}", String::from_utf8_lossy(&analyze.stderr));
+        let text = String::from_utf8_lossy(&analyze.stdout);
+        assert!(
+            text.contains(expected_op),
+            "expected {expected_op} in explain --analyze for `{sql}`, got:\n{text}"
+        );
+    }
+
+    // 7. Empty left input (both plain and compressed 0-morsel parallel) MUST still emit all
+    //    unmatched right rows across streaming, aggregate, and top-N.
+    for sql in [
+        "select a.id as aid, b.id as bid, b.bv from a full outer join b on a.id = b.id limit 10",
+        "select count(*) as n, sum(b.bv) as sb from a full outer join b on a.id = b.id",
+        "select b.id as bid, b.bv from a full outer join b on a.id = b.id order by b.bv asc limit 10",
+    ] {
+        let oracle = run_join_row_oracle("a", b"", &[("b", &b)], sql, "json");
+        assert!(oracle.status.success());
+        for empty_path in [&empty, &empty_gz] {
+            for threads in [1, 4] {
+                let out = run_join_files(&[("a", empty_path), ("b", &b)], sql, threads, "json");
+                assert!(
+                    out.status.success(),
+                    "empty-left `{sql}` ({}) threads={threads}: {}",
+                    empty_path.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    out.stdout,
+                    oracle.stdout,
+                    "empty-left `{sql}` ({}) threads={threads}",
+                    empty_path.display()
+                );
+            }
+        }
+    }
+
+    // 8. Residual evaluation error during a parallel probe morsel MUST fail the query and NOT
+    //    proceed to emit unmatched right rows. Row i=400 (id=800) matches b (j=400, id=800).
+    for sql in [
+        "select a.id as aid, b.id as bid from a full outer join b on a.id = b.id and (case when a.av = 400 then regexp_like(a.tag, '[') else true end)",
+        "select count(*) as n from a full outer join b on a.id = b.id and (case when a.av = 400 then regexp_like(a.tag, '[') else true end)",
+        "select a.id as aid, b.id as bid from a full outer join b on a.id = b.id and (case when a.av = 400 then regexp_like(a.tag, '[') else true end) order by bid asc limit 10",
+    ] {
+        for threads in [1, 4] {
+            let out = run_join_files(&[("a", &a_big), ("b", &b)], sql, threads, "json");
+            assert!(
+                !out.status.success(),
+                "expected residual error for `{sql}` threads={threads}, stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
     }
 }
