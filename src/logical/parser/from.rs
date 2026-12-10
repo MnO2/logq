@@ -351,6 +351,7 @@ pub(super) fn build_from_node(
             right,
             join_type,
             condition,
+            using_columns,
         } => {
             let left_aliases = collect_aliases_from_clause(&left);
             let right_alias = get_alias_for_ref(&right);
@@ -359,7 +360,57 @@ pub(super) fn build_from_node(
             match join_type {
                 JoinType::Cross => Ok(types::Node::CrossJoin(Box::new(left_node), Box::new(right_node))),
                 JoinType::Left | JoinType::Inner | JoinType::Right | JoinType::Full => {
-                    let on_expr = condition.as_ref().expect("JOIN requires ON condition");
+                    let synthesized_using;
+                    let on_expr = if !using_columns.is_empty() {
+                        let Some(ra) = right_alias.as_deref() else {
+                            return Err(ParseError::InvalidArguments(
+                                "JOIN ... USING requires named or aliased tables on both sides".to_string(),
+                            ));
+                        };
+                        let mut sorted_left: Vec<&String> = left_aliases.iter().collect();
+                        sorted_left.sort();
+                        let Some(&la) = sorted_left.first() else {
+                            return Err(ParseError::InvalidArguments(
+                                "JOIN ... USING requires named or aliased tables on both sides".to_string(),
+                            ));
+                        };
+                        let mut eqs = Vec::with_capacity(using_columns.len());
+                        for col in &using_columns {
+                            let left_expr = if sorted_left.len() == 1 {
+                                ast::Expression::Column(PathExpr::new(vec![
+                                    PathSegment::AttrName(la.clone()),
+                                    PathSegment::AttrName(col.clone()),
+                                ]))
+                            } else {
+                                let args = sorted_left
+                                    .iter()
+                                    .map(|alias| {
+                                        ast::SelectExpression::Expression(
+                                            Box::new(ast::Expression::Column(PathExpr::new(vec![
+                                                PathSegment::AttrName((*alias).clone()),
+                                                PathSegment::AttrName(col.clone()),
+                                            ]))),
+                                            None,
+                                        )
+                                    })
+                                    .collect();
+                                ast::Expression::FuncCall("coalesce".to_string(), args, None)
+                            };
+                            let right_expr = ast::Expression::Column(PathExpr::new(vec![
+                                PathSegment::AttrName(ra.to_string()),
+                                PathSegment::AttrName(col.clone()),
+                            ]));
+                            eqs.push(ast::Expression::BinaryOperator(
+                                ast::BinaryOperator::Equal,
+                                Box::new(left_expr),
+                                Box::new(right_expr),
+                            ));
+                        }
+                        synthesized_using = fold_balanced_and(eqs);
+                        &synthesized_using
+                    } else {
+                        condition.as_ref().expect("JOIN requires ON or USING condition")
+                    };
                     let (equi_keys, residual) = match right_alias.as_deref() {
                         Some(ra) => extract_equi_predicates_from_ast(on_expr, &left_aliases, ra),
                         None => (Vec::new(), Some(on_expr.clone())),
@@ -381,6 +432,11 @@ pub(super) fn build_from_node(
                                 Box::new(right_node),
                                 formula,
                             )),
+                            types::LogicalJoinType::Right => Ok(types::Node::RightJoin(
+                                Box::new(left_node),
+                                Box::new(right_node),
+                                formula,
+                            )),
                             types::LogicalJoinType::Full => Ok(types::Node::FullJoin(
                                 Box::new(left_node),
                                 Box::new(right_node),
@@ -390,9 +446,6 @@ pub(super) fn build_from_node(
                                 let cross = types::Node::CrossJoin(Box::new(left_node), Box::new(right_node));
                                 Ok(types::Node::Filter(formula, Box::new(cross)))
                             }
-                            types::LogicalJoinType::Right => Err(ParseError::UnsupportedJoinType(
-                                "RIGHT JOIN requires an equality condition (e.g., ON a.id = b.id)".to_string(),
-                            )),
                         }
                     } else {
                         let residual_formula = residual.map(|r| parse_logic_ctx(ctx, &r)).transpose()?;

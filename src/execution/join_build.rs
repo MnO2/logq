@@ -170,6 +170,7 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
             | Node::Alias(_, _, source) => walk(source, batch, lines),
             Node::CrossJoin(left, right)
             | Node::LeftJoin(left, right, _)
+            | Node::RightJoin(left, right, _)
             | Node::FullJoin(left, right, _)
             | Node::Union(left, right)
             | Node::Intersect(left, right, _)

@@ -1152,7 +1152,7 @@ impl Node {
             Node::CrossJoin(l, r) | Node::Union(l, r) | Node::Intersect(l, r, _) | Node::Except(l, r, _) => {
                 l.has_subquery_formula() || r.has_subquery_formula()
             }
-            Node::LeftJoin(l, r, cond) | Node::FullJoin(l, r, cond) => {
+            Node::LeftJoin(l, r, cond) | Node::RightJoin(l, r, cond) | Node::FullJoin(l, r, cond) => {
                 cond.has_subquery_formula() || l.has_subquery_formula() || r.has_subquery_formula()
             }
             Node::HashJoin {
@@ -1219,6 +1219,11 @@ impl Node {
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
             )),
             Node::LeftJoin(l, r, cond) => Ok(Node::LeftJoin(
+                Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
+                Box::new(cond.materialize_subqueries(variables, registry, threads, memory)?),
+            )),
+            Node::RightJoin(l, r, cond) => Ok(Node::RightJoin(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory)?),
                 Box::new(cond.materialize_subqueries(variables, registry, threads, memory)?),

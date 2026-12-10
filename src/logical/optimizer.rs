@@ -426,7 +426,12 @@ fn count_distinct_column(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> Op
 fn node_may_carry_scopes(node: &Node) -> bool {
     match node {
         Node::DataSource(_, bindings) => !bindings.is_empty(),
-        Node::Alias(..) | Node::CrossJoin(..) | Node::LeftJoin(..) | Node::FullJoin(..) | Node::HashJoin { .. } => true,
+        Node::Alias(..)
+        | Node::CrossJoin(..)
+        | Node::LeftJoin(..)
+        | Node::RightJoin(..)
+        | Node::FullJoin(..)
+        | Node::HashJoin { .. } => true,
         Node::Map(..) | Node::GroupBy(..) => false,
         Node::Filter(_, child)
         | Node::Limit(_, child)

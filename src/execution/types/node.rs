@@ -30,6 +30,7 @@ pub enum Node {
     Distinct(Box<Node>),
     CrossJoin(Box<Node>, Box<Node>),
     LeftJoin(Box<Node>, Box<Node>, Box<Formula>),
+    RightJoin(Box<Node>, Box<Node>, Box<Formula>),
     FullJoin(Box<Node>, Box<Node>, Box<Formula>),
     HashJoin {
         left: Box<Node>,

@@ -536,6 +536,7 @@ fn rewrite_scan_order_expr_for_post_inner(
                         // when present on the row, otherwise fall back to the computed alias.
                         let hidden = project_input(path);
                         Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                            operand: None,
                             branches: vec![(
                                 ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
                                 ast::Expression::Column(hidden),
@@ -557,6 +558,7 @@ fn rewrite_scan_order_expr_for_post_inner(
                     let hidden_root = project_input(&root_path);
                     let hidden_full = project_input(path);
                     Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                        operand: None,
                         branches: vec![(
                             ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden_root))),
                             ast::Expression::Column(hidden_full),

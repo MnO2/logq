@@ -1092,3 +1092,86 @@ fn constant_folding_preserves_left_evaluation_errors_before_false_or_true() {
         }
     }
 }
+
+#[test]
+fn bracketed_string_attrs_simple_case_full_query_scalar_subquery_and_log_functions() {
+    let input = concat!(
+        r#"{"@timestamp":"2026-01-01T00:00:00Z","x-forwarded-for":"10.0.0.5","from":"edge","nested":{"a.b":{"c":10}},"status":200,"url":"/api/v1/items?id=42&mode=fast","host":"192.168.1.9:8080"}"#,
+        "\n",
+        r#"{"@timestamp":"2026-01-01T00:01:00Z","x-forwarded-for":"8.8.8.8","from":"core","nested":{"a.b":{"c":20}},"status":404,"url":"https://shop.example.com:8443/checkout?coupon=SAVE10","host":"api.example.com"}"#,
+        "\n",
+        r#"{"@timestamp":"2026-01-01T00:02:00Z","x-forwarded-for":null,"from":"edge","nested":{"a.b":{"c":30}},"status":null,"url":"/health","host":"[::1]:9000"}"#,
+        "\n",
+    );
+
+    let queries = [
+        // 1. Bracketed string attributes with `@`, `-`, reserved keyword `from`, and dotted nested keys.
+        (
+            "select it['@timestamp'] as ts, it['x-forwarded-for'] as xff, it['from'] as src, it.nested['a.b']['c'] as leaf from it order by ts asc",
+            vec![
+                json!({"ts": "2026-01-01T00:00:00Z", "xff": "10.0.0.5", "src": "edge", "leaf": 10}),
+                json!({"ts": "2026-01-01T00:01:00Z", "xff": "8.8.8.8", "src": "core", "leaf": 20}),
+                json!({"ts": "2026-01-01T00:02:00Z", "xff": null, "src": "edge", "leaf": 30}),
+            ],
+        ),
+        // 2. Simple CASE expr WHEN (including NULL != NULL SQL semantics).
+        (
+            "select case status when 200 then 'ok' when 404 then 'missing' when null then 'wrong' else 'other' end as label from it order by it['@timestamp'] asc",
+            vec![
+                json!({"label": "ok"}),
+                json!({"label": "missing"}),
+                json!({"label": "other"}),
+            ],
+        ),
+        // 3. Full Query in scalar subquery (WITH CTE + UNION + ORDER BY + LIMIT).
+        (
+            "select (with s as (select status as v from it where status is not null) select v from s union select 500 as v from it order by v desc limit 1) as top_code from it limit 1",
+            vec![json!({"top_code": 500})],
+        ),
+        // 4. URL string functions, url_extract_parameter, host_* on strings, cidr_match, is_private_ip.
+        (
+            "select url_path(url) as p, url_extract_parameter(url, 'id') as qid, host_name(host) as hn, host_port(host) as hp, cidr_match(it['x-forwarded-for'], '10.0.0.0/8') as in10, is_private_ip(it['x-forwarded-for']) as priv from it order by it['@timestamp'] asc",
+            vec![
+                json!({"p": "/api/v1/items", "qid": "42", "hn": "192.168.1.9", "hp": 8080, "in10": true, "priv": true}),
+                json!({"p": "/checkout", "qid": null, "hn": "api.example.com", "hp": null, "in10": false, "priv": false}),
+                json!({"p": "/health", "qid": null, "hn": "::1", "hp": 9000, "in10": null, "priv": null}),
+            ],
+        ),
+    ];
+
+    for (sql, expected) in queries {
+        for (threads, force_row) in [(1, true), (1, false), (4, false)] {
+            let out = run(input, sql, threads, force_row);
+            assert!(
+                out.status.success(),
+                "`{sql}` (threads={threads}, row={force_row}) failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(values(out), expected, "`{sql}` (threads={threads}, row={force_row})");
+        }
+    }
+}
+
+#[test]
+fn http2_http3_and_options_connect_trace_parse_in_elb_logs() {
+    let line = "2015-11-07T18:45:33.559871Z elb1 78.168.134.92:4586 10.0.0.215:80 0.000036 0.001035 0.000025 200 200 0 42355 \"OPTIONS https://example.com:443/cors?k=v HTTP/2\" \"Agent\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2\n\
+2015-11-07T18:45:34.559871Z elb1 10.0.0.1:4586 10.0.0.215:80 0.000036 0.001035 0.000025 200 200 0 42355 \"TRACE https://example.com:443/ping HTTP/3\" \"Agent\" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h23.elb");
+    std::fs::write(&path, line).unwrap();
+    let table = format!("it:elb={}", path.display());
+    let sql = "select url_path(request) as p, url_extract_parameter(request, 'k') as k, is_private_ip(client_and_port) as priv from it order by timestamp asc";
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &table, sql])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let actual: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        actual,
+        json!([
+            {"p": "/cors", "k": "v", "priv": false},
+            {"p": "/ping", "k": null, "priv": true}
+        ])
+    );
+}

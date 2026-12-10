@@ -189,12 +189,19 @@ impl RecordStream for CrossJoinStream {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NestedLoopJoinKind {
+    Left,
+    Right,
+    Full,
+}
+
 pub(crate) struct LeftJoinStream {
     left: Box<dyn RecordStream>,
     right_node: Node,
     right_variables: Variables,
     condition: Formula,
-    is_full: bool,
+    kind: NestedLoopJoinKind,
     current_left: Option<Record>,
     right_rows: Option<Vec<Record>>,
     right_matched: Vec<bool>,
@@ -227,7 +234,28 @@ impl LeftJoinStream {
             right_node,
             right_variables,
             condition,
-            false,
+            NestedLoopJoinKind::Left,
+            registry,
+            threads,
+            memory,
+        )
+    }
+
+    pub(crate) fn new_right_with_memory_tracker(
+        probe_right_stream: Box<dyn RecordStream>,
+        build_left_node: Node,
+        variables: Variables,
+        condition: Formula,
+        registry: Arc<FunctionRegistry>,
+        threads: usize,
+        memory: crate::execution::memory::MemoryTracker,
+    ) -> Self {
+        Self::new_inner(
+            probe_right_stream,
+            build_left_node,
+            variables,
+            condition,
+            NestedLoopJoinKind::Right,
             registry,
             threads,
             memory,
@@ -248,7 +276,7 @@ impl LeftJoinStream {
             right_node,
             right_variables,
             condition,
-            true,
+            NestedLoopJoinKind::Full,
             registry,
             threads,
             memory,
@@ -261,7 +289,7 @@ impl LeftJoinStream {
         right_node: Node,
         right_variables: Variables,
         condition: Formula,
-        is_full: bool,
+        kind: NestedLoopJoinKind,
         registry: Arc<FunctionRegistry>,
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
@@ -272,7 +300,7 @@ impl LeftJoinStream {
             right_node,
             right_variables,
             condition,
-            is_full,
+            kind,
             current_left: None,
             right_rows: None,
             right_matched: Vec::new(),
@@ -321,7 +349,7 @@ impl LeftJoinStream {
         if !rows.is_empty() {
             self.right_field_names = Some(rows[0].to_variables().keys().cloned().collect());
         }
-        if self.is_full {
+        if self.kind == NestedLoopJoinKind::Full {
             self.right_matched = vec![false; rows.len()];
         }
         self.right_rows = Some(rows);
@@ -365,10 +393,10 @@ impl LeftJoinStream {
 
 impl RecordStream for LeftJoinStream {
     fn describe(&self) -> String {
-        if self.is_full {
-            "FullJoinStream".to_string()
-        } else {
-            "LeftJoinStream".to_string()
+        match self.kind {
+            NestedLoopJoinKind::Left => "LeftJoinStream".to_string(),
+            NestedLoopJoinKind::Right => "RightJoinStream".to_string(),
+            NestedLoopJoinKind::Full => "FullJoinStream".to_string(),
         }
     }
 
@@ -384,6 +412,8 @@ impl RecordStream for LeftJoinStream {
 
         let right_rows = self.right_rows.as_ref().unwrap();
         let outer_scope = (!self.right_variables.is_empty()).then_some(&self.right_variables);
+        let is_full = self.kind == NestedLoopJoinKind::Full;
+        let is_right = self.kind == NestedLoopJoinKind::Right;
 
         if self.left_exhausted {
             while self.right_unmatched_cursor < right_rows.len() {
@@ -404,7 +434,14 @@ impl RecordStream for LeftJoinStream {
                     let right_idx = self.right_index;
                     let right_record = &right_rows[right_idx];
                     self.right_index += 1;
-                    let merged = left.merge(right_record);
+                    // For RIGHT JOIN, `left` is the preserved original-right probe row and
+                    // `right_record` is the nullable original-left build row; merge as
+                    // `original_left.merge(original_right)` to match SQL column order and shadowing.
+                    let merged = if is_right {
+                        right_record.merge(left)
+                    } else {
+                        left.merge(right_record)
+                    };
 
                     // Evaluate ON condition
                     let env = EvalEnv::new(merged.to_variables(), merged.scopes(), outer_scope);
@@ -412,7 +449,7 @@ impl RecordStream for LeftJoinStream {
 
                     if predicate == Some(true) {
                         self.matched = true;
-                        if self.is_full {
+                        if is_full {
                             self.right_matched[right_idx] = true;
                         }
                         return Ok(Some(merged));
@@ -423,20 +460,22 @@ impl RecordStream for LeftJoinStream {
             }
 
             // If we just finished scanning right for a left row and found no match,
-            // emit left row with NULL padding for right-only columns (preserving left's own values)
+            // emit probe row with NULL padding for the nullable side's columns.
             if self.current_left.is_some() && !self.matched {
                 let left = self.current_left.take().unwrap();
                 let null_right = self.null_padded_right_record();
-                let merged = left.merge_unmatched(&null_right);
-                // Now fall through to get next left row on next call
-                // But first return this result
+                let merged = if is_right {
+                    null_right.merge(&left)
+                } else {
+                    left.merge_unmatched(&null_right)
+                };
                 return Ok(Some(merged));
             }
 
             // Get next left record and reset right index
             match self.left.next()? {
                 Some(left_record) => {
-                    if self.is_full && self.left_field_names.is_none() {
+                    if is_full && self.left_field_names.is_none() {
                         self.left_field_names = Some(left_record.to_variables().keys().cloned().collect());
                     }
                     self.current_left = Some(left_record);
@@ -445,7 +484,7 @@ impl RecordStream for LeftJoinStream {
                 }
                 None => {
                     self.left_exhausted = true;
-                    if self.is_full {
+                    if is_full {
                         while self.right_unmatched_cursor < right_rows.len() {
                             let idx = self.right_unmatched_cursor;
                             self.right_unmatched_cursor += 1;

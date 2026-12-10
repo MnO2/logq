@@ -174,8 +174,13 @@ fn case_when_branch(i: &str) -> IResult<&str, (ast::Expression, ast::Expression)
 }
 
 fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::error::Error<&str>> {
-    let (remaining_input, (_, branches, else_expr, _)) = tuple((
+    let (remaining_input, (_, operand, branches, else_expr, _)) = tuple((
         tuple((tag_no_case("case"), keyword_boundary, ws0)),
+        // Simple `CASE expr WHEN val THEN ...` parses an operand when the next token is not `WHEN`.
+        opt(preceded(
+            not(tuple((tag_no_case("when"), keyword_boundary))),
+            expression,
+        )),
         many1(case_when_branch),
         opt(delimited(
             tuple((ws0, tag_no_case("else"), keyword_boundary, ws0)),
@@ -188,6 +193,7 @@ fn case_when_expression(i: &str) -> IResult<&str, ast::CaseWhenExpression, nom::
     Ok((
         remaining_input,
         ast::CaseWhenExpression {
+            operand: operand.map(Box::new),
             branches,
             else_expr: else_expr.map(Box::new),
         },
@@ -459,8 +465,8 @@ fn select_column_reference(i: &str) -> IResult<&str, ast::PathExpr, nom::error::
 
 fn subquery(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     map(
-        delimited(tuple((ws0, tag("("), ws0)), select_query, tuple((ws0, tag(")"), ws0))),
-        |stmt| ast::Expression::Subquery(Box::new(stmt)),
+        delimited(tuple((ws0, tag("("), ws0)), query_inner, tuple((ws0, tag(")"), ws0))),
+        |q| ast::Expression::Subquery(Box::new(q)),
     )(i)
 }
 
@@ -561,23 +567,37 @@ fn path_bracket(i: &str) -> IResult<&str, usize, nom::error::Error<&str>> {
     delimited(tag("["), map_res(digit1, |s: &str| s.parse::<usize>()), tag("]"))(i)
 }
 
-/// Parse a bracket suffix: either `[*]` (wildcard) or `[<non-negative integer>]` (array index)
+fn path_bracket_string(i: &str) -> IResult<&str, String, nom::error::Error<&str>> {
+    delimited(
+        tuple((tag("["), ws0)),
+        alt((
+            single_quote_string_literal,
+            preceded(
+                char('"'),
+                cut(terminated(string_literal_interior("\"", "\"\""), char('"'))),
+            ),
+        )),
+        tuple((ws0, tag("]"))),
+    )(i)
+}
+
+/// Parse a bracket suffix: `[*]`, `[<non-negative integer>]`, or `['attr']`/`["attr"]`.
 fn path_bracket_or_wildcard(i: &str) -> IResult<&str, PathSegment, nom::error::Error<&str>> {
     alt((
         map(tag("[*]"), |_| PathSegment::Wildcard),
         map(path_bracket, |idx| PathSegment::ArrayIndex(String::new(), idx)),
+        map(path_bracket_string, PathSegment::AttrName),
     ))(i)
 }
 
 /// A trailing segment after the first identifier:
-/// - `.<identifier>` (possibly followed by `[<index>]` or `[*]`)
+/// - `.<identifier>` (possibly followed by `[<index>]`, `[*]`, or `['attr']`)
 /// - `.*` (wildcard attr)
-/// - `[<index>]` (array index on previous segment — handled separately)
-/// - `[*]` (array wildcard on previous segment — handled separately)
+/// - `[<index>]`, `[*]`, or `['attr']`
 enum TrailingSegment {
     DotAttr(String, Option<PathSegment>), // .attr possibly followed by bracket
     DotWildcardAttr,                      // .*
-    Bracket(PathSegment),                 // [index] or [*]
+    Bracket(PathSegment),                 // [index], [*], or ['attr']
 }
 
 fn trailing_dot_wildcard_attr(i: &str) -> IResult<&str, TrailingSegment, nom::error::Error<&str>> {
@@ -616,7 +636,11 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
             segments.push(PathSegment::AttrName(first_id.to_string()));
             segments.push(PathSegment::Wildcard);
         }
-        Some(_) => unreachable!(),
+        Some(PathSegment::AttrName(attr)) => {
+            segments.push(PathSegment::AttrName(first_id.to_string()));
+            segments.push(PathSegment::AttrName(attr));
+        }
+        Some(PathSegment::WildcardAttr) => unreachable!(),
         None => {
             segments.push(PathSegment::AttrName(first_id.to_string()));
         }
@@ -636,7 +660,11 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
                     segments.push(PathSegment::AttrName(name));
                     segments.push(PathSegment::Wildcard);
                 }
-                Some(_) => unreachable!(),
+                Some(PathSegment::AttrName(attr)) => {
+                    segments.push(PathSegment::AttrName(name));
+                    segments.push(PathSegment::AttrName(attr));
+                }
+                Some(PathSegment::WildcardAttr) => unreachable!(),
                 None => {
                     segments.push(PathSegment::AttrName(name));
                 }
@@ -656,7 +684,10 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
                 PathSegment::Wildcard => {
                     segments.push(PathSegment::Wildcard);
                 }
-                _ => unreachable!(),
+                PathSegment::AttrName(attr) => {
+                    segments.push(PathSegment::AttrName(attr));
+                }
+                PathSegment::WildcardAttr => unreachable!(),
             },
         }
     }
@@ -749,96 +780,81 @@ fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<
     Ok((i, FromClause::Tables(tables)))
 }
 
-/// Parse LEFT [OUTER] JOIN ... ON ... returning (JoinType, TableReference, Option<Expression>)
-fn left_join_clause(
-    i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
-    let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("left")(i)?;
-    let (i, _) = ws1(i)?;
-    // Optional "OUTER" keyword
-    let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
-    let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, on_condition) = expression(i)?;
+type ParsedJoin = (JoinType, ast::TableReference, Option<ast::Expression>, Vec<String>);
 
-    Ok((i, (JoinType::Left, right_ref, Some(on_condition))))
+fn join_on_or_using(i: &str) -> IResult<&str, (Option<ast::Expression>, Vec<String>), nom::error::Error<&str>> {
+    alt((
+        map(
+            preceded(tuple((tag_no_case("on"), keyword_boundary, ws0)), expression),
+            |cond| (Some(cond), Vec::new()),
+        ),
+        map(
+            preceded(
+                tuple((tag_no_case("using"), keyword_boundary, ws0)),
+                delimited(
+                    tuple((char('('), ws0)),
+                    separated_list1(delimited(ws0, char(','), ws0), map(identifier, str::to_string)),
+                    tuple((ws0, char(')'))),
+                ),
+            ),
+            |cols| (None, cols),
+        ),
+    ))(i)
 }
 
-/// Parse [INNER] JOIN ... ON ... returning (JoinType::Inner, TableReference, Option<Expression>)
-/// Bare `JOIN` (without INNER keyword) also maps to Inner.
-fn inner_join_clause(
-    i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
+/// Parse `[LEFT|RIGHT|FULL [OUTER] | [INNER]] JOIN <table_ref> (ON <expr> | USING (<col>, ...))`.
+fn qualified_join_clause(i: &str) -> IResult<&str, ParsedJoin, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
-    // Optional "INNER" keyword
-    let (i, _) = opt(terminated(tag_no_case("inner"), ws1))(i)?;
-    let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, on_condition) = expression(i)?;
-
-    Ok((i, (JoinType::Inner, right_ref, Some(on_condition))))
-}
-
-/// Parse RIGHT [OUTER] JOIN ... ON ... returning (JoinType::Right, TableReference, Option<Expression>)
-fn right_join_clause(
-    i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
-    let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("right")(i)?;
-    let (i, _) = ws1(i)?;
-    // Optional "OUTER" keyword
-    let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
-    let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, right_ref) = table_reference(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, on_condition) = expression(i)?;
-
-    Ok((i, (JoinType::Right, right_ref, Some(on_condition))))
-}
-
-/// Parse FULL [OUTER] JOIN ... ON ... returning (JoinType::Full, TableReference, Option<Expression>)
-fn full_join_clause(
-    i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
-    let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("full")(i)?;
-    let (i, _) = ws1(i)?;
-    let (i, _) = opt(terminated(tag_no_case("outer"), ws1))(i)?;
-    let (i, _) = tag_no_case("join")(i)?;
-    let (i, _) = keyword_boundary(i)?;
+    let (i, join_type) = alt((
+        map(
+            tuple((
+                tag_no_case("left"),
+                ws1,
+                opt(terminated(tag_no_case("outer"), ws1)),
+                tag_no_case("join"),
+                keyword_boundary,
+            )),
+            |_| JoinType::Left,
+        ),
+        map(
+            tuple((
+                tag_no_case("right"),
+                ws1,
+                opt(terminated(tag_no_case("outer"), ws1)),
+                tag_no_case("join"),
+                keyword_boundary,
+            )),
+            |_| JoinType::Right,
+        ),
+        map(
+            tuple((
+                tag_no_case("full"),
+                ws1,
+                opt(terminated(tag_no_case("outer"), ws1)),
+                tag_no_case("join"),
+                keyword_boundary,
+            )),
+            |_| JoinType::Full,
+        ),
+        map(
+            tuple((
+                opt(terminated(tag_no_case("inner"), ws1)),
+                tag_no_case("join"),
+                keyword_boundary,
+            )),
+            |_| JoinType::Inner,
+        ),
+    ))(i)?;
     let (i, _) = ws0(i)?;
     let (i, right_ref) = table_reference(i)?;
     let (i, _) = ws0(i)?;
-    let (i, _) = tag_no_case("on")(i)?;
-    let (i, _) = keyword_boundary(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, on_condition) = expression(i)?;
+    let (i, (on_condition, using_columns)) = join_on_or_using(i)?;
 
-    Ok((i, (JoinType::Full, right_ref, Some(on_condition))))
+    Ok((i, (join_type, right_ref, on_condition, using_columns)))
 }
 
 /// Parse CROSS JOIN or `,` chained after an earlier JOIN clause.
-fn cross_join_clause(
-    i: &str,
-) -> IResult<&str, (JoinType, ast::TableReference, Option<ast::Expression>), nom::error::Error<&str>> {
+fn cross_join_clause(i: &str) -> IResult<&str, ParsedJoin, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     let (i, _) = alt((
         map(char(','), |_| ()),
@@ -849,7 +865,7 @@ fn cross_join_clause(
     ))(i)?;
     let (i, _) = ws0(i)?;
     let (i, right_ref) = table_reference(i)?;
-    Ok((i, (JoinType::Cross, right_ref, None)))
+    Ok((i, (JoinType::Cross, right_ref, None, Vec::new())))
 }
 
 fn having_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error::Error<&str>> {
@@ -952,24 +968,18 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
     let (mut i, mut result) = table_reference_list(i)?;
 
-    // Parse zero or more JOIN clauses (LEFT, RIGHT, INNER, CROSS, `,`, or bare JOIN) chained after the base
+    // Parse zero or more JOIN clauses (LEFT, RIGHT, FULL, INNER, CROSS, `,`, or bare JOIN) chained after the base
     let mut chain = ChainGuard::new();
     loop {
-        match alt((
-            left_join_clause,
-            right_join_clause,
-            full_join_clause,
-            inner_join_clause,
-            cross_join_clause,
-        ))(i)
-        {
-            Ok((next_i, (join_type, right_ref, on_expr))) => {
+        match alt((qualified_join_clause, cross_join_clause))(i) {
+            Ok((next_i, (join_type, right_ref, on_expr, using_columns))) => {
                 chain.step(i)?;
                 result = FromClause::Join {
                     left: Box::new(result),
                     right: right_ref,
                     join_type,
                     condition: on_expr,
+                    using_columns,
                 };
                 i = next_i;
             }
@@ -1533,6 +1543,7 @@ fn order_limit_offset(i: &str) -> IResult<&str, TrailingClauses, nom::error::Err
     Ok((i, (order_by_expr, limit_expr, offset_expr)))
 }
 
+#[cfg(test)]
 pub(crate) fn select_query(i: &str) -> IResult<&str, ast::SelectStatement, nom::error::Error<&str>> {
     let _depth = DepthGuard::enter(i)?;
     let (i, mut stmt) = select_core(i)?;

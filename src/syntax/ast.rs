@@ -55,12 +55,13 @@ pub(crate) enum JoinType {
 pub(crate) enum FromClause {
     /// Single table or comma-separated tables (existing behavior)
     Tables(Vec<TableReference>),
-    /// JOIN: left source, right table, join type, ON condition
+    /// JOIN: left source, right table, join type, ON condition or USING column list
     Join {
         left: Box<FromClause>,
         right: TableReference,
         join_type: JoinType,
-        condition: Option<Expression>, // None for CROSS JOIN, Some for LEFT JOIN
+        condition: Option<Expression>, // None for CROSS JOIN or USING, Some for ON
+        using_columns: Vec<String>,    // Non-empty for JOIN ... USING (col, ...)
     },
 }
 
@@ -228,6 +229,7 @@ pub(crate) enum SelectExpression {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct CaseWhenExpression {
+    pub(crate) operand: Option<Box<Expression>>,
     pub(crate) branches: Vec<(Expression, Expression)>,
     pub(crate) else_expr: Option<Box<Expression>>,
 }
@@ -257,7 +259,7 @@ pub(crate) enum Expression {
     Between(Box<Expression>, Box<Expression>, Box<Expression>), // expr BETWEEN lo AND hi
     NotBetween(Box<Expression>, Box<Expression>, Box<Expression>), // expr NOT BETWEEN lo AND hi
     Cast(Box<Expression>, CastType),
-    Subquery(Box<SelectStatement>), // A parenthesized SELECT statement used as a scalar expression
+    Subquery(Box<Query>), // A parenthesized Query used as a scalar expression
 }
 
 impl Expression {
@@ -311,6 +313,9 @@ impl Expression {
                 }
             }
             Expression::CaseWhenExpression(cwe) => {
+                if let Some(op) = &cwe.operand {
+                    f(op);
+                }
                 for (cond, then_expr) in &cwe.branches {
                     f(cond);
                     f(then_expr);
@@ -374,6 +379,9 @@ impl Expression {
                 }
             }
             Expression::CaseWhenExpression(cwe) => {
+                if let Some(op) = &mut cwe.operand {
+                    f(op)?;
+                }
                 for (cond, then_expr) in &mut cwe.branches {
                     f(cond)?;
                     f(then_expr)?;
@@ -448,12 +456,17 @@ impl Expression {
                 Expression::DistinctFuncCall(name, mapped_args)
             }
             Expression::CaseWhenExpression(cwe) => {
+                let operand = cwe.operand.map(|e| f(*e).map(Box::new)).transpose()?;
                 let mut branches = Vec::with_capacity(cwe.branches.len());
                 for (cond, then_expr) in cwe.branches {
                     branches.push((f(cond)?, f(then_expr)?));
                 }
                 let else_expr = cwe.else_expr.map(|e| f(*e).map(Box::new)).transpose()?;
-                Expression::CaseWhenExpression(CaseWhenExpression { branches, else_expr })
+                Expression::CaseWhenExpression(CaseWhenExpression {
+                    operand,
+                    branches,
+                    else_expr,
+                })
             }
         })
     }

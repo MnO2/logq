@@ -676,3 +676,56 @@ fn equi_join_extraction_preserves_preceding_fallible_errors_and_fixed_format_ali
         );
     }
 }
+
+#[test]
+fn non_equi_right_join_and_join_using_match_across_pipelines() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let a_bytes = b"{\"id\":1,\"k\":\"x\",\"val\":10}\n{\"id\":2,\"k\":\"y\",\"val\":20}\n";
+    let b_bytes = b"{\"id\":2,\"k\":\"y\",\"val\":15}\n{\"id\":3,\"k\":\"z\",\"val\":5}\n";
+    fs::write(&a, a_bytes).unwrap();
+    fs::write(&b, b_bytes).unwrap();
+
+    // Non-equi RIGHT JOIN preserves unmatched right rows and keeps original left-then-right column order.
+    let non_equi_sql =
+        "select a.id as aid, b.id as bid, val from a right join b on a.val < b.val order by bid asc, aid asc";
+    let row = run_join_row_oracle("a", a_bytes, &[("b", &b)], non_equi_sql, "json");
+    assert!(row.status.success(), "{}", String::from_utf8_lossy(&row.stderr));
+    let expected: serde_json::Value = serde_json::from_slice(&row.stdout).unwrap();
+    assert_eq!(
+        expected,
+        serde_json::json!([
+            {"aid": 1, "bid": 2, "val": 15},
+            {"aid": null, "bid": 3, "val": 5}
+        ])
+    );
+    let file_out = run_join_files(&[("a", &a), ("b", &b)], non_equi_sql, 4, "json");
+    assert!(file_out.status.success());
+    assert_eq!(file_out.stdout, row.stdout);
+
+    // JOIN ... USING across INNER, LEFT, RIGHT, FULL and multi-column USING(id, k).
+    for sql in [
+        "select id, a.val as av, b.val as bv from a join b using (id) order by id asc",
+        "select id, a.val as av, b.val as bv from a left join b using (id) order by id asc",
+        "select id, a.val as av, b.val as bv from a right join b using (id) order by id asc",
+        "select id, a.val as av, b.val as bv from a full outer join b using (id) order by id asc",
+        "select id, k, a.val as av, b.val as bv from a inner join b using (id, k) order by id asc",
+    ] {
+        let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b)], sql, "json");
+        assert!(
+            oracle.status.success(),
+            "`{sql}` row failed: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        for threads in [1, 4] {
+            let batch = run_join_files(&[("a", &a), ("b", &b)], sql, threads, "json");
+            assert!(
+                batch.status.success(),
+                "`{sql}` threads={threads} failed: {}",
+                String::from_utf8_lossy(&batch.stderr)
+            );
+            assert_eq!(batch.stdout, oracle.stdout, "mismatch for `{sql}` threads={threads}");
+        }
+    }
+}

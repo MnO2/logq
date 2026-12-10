@@ -28,6 +28,7 @@ pub(crate) enum Node {
     Distinct(Box<Node>),
     CrossJoin(Box<Node>, Box<Node>),
     LeftJoin(Box<Node>, Box<Node>, Box<Formula>), // left, right, ON condition
+    RightJoin(Box<Node>, Box<Node>, Box<Formula>), // left, right, ON condition (non-equi)
     FullJoin(Box<Node>, Box<Node>, Box<Formula>), // left, right, ON condition (non-equi)
     HashJoin {
         left: Box<Node>,
@@ -58,6 +59,7 @@ impl Node {
             Node::Distinct(source) => Node::Distinct(Box::new(f(*source))),
             Node::CrossJoin(left, right) => Node::CrossJoin(Box::new(f(*left)), Box::new(f(*right))),
             Node::LeftJoin(left, right, cond) => Node::LeftJoin(Box::new(f(*left)), Box::new(f(*right)), cond),
+            Node::RightJoin(left, right, cond) => Node::RightJoin(Box::new(f(*left)), Box::new(f(*right)), cond),
             Node::FullJoin(left, right, cond) => Node::FullJoin(Box::new(f(*left)), Box::new(f(*right)), cond),
             Node::HashJoin {
                 left,
@@ -99,6 +101,7 @@ impl Node {
                 | Node::Alias(_, _, child) => visit(child, acc, cap),
                 Node::CrossJoin(l, r)
                 | Node::LeftJoin(l, r, _)
+                | Node::RightJoin(l, r, _)
                 | Node::FullJoin(l, r, _)
                 | Node::Union(l, r)
                 | Node::Intersect(l, r, _)
@@ -201,6 +204,15 @@ impl Node {
                 let return_variables =
                     common::merge(&left_variables, &common::merge(&right_variables, &condition_variables));
                 let node = execution::Node::LeftJoin(left_child, right_child, physical_condition);
+                (Box::new(node), return_variables)
+            }
+            Node::RightJoin(left, right, condition) => {
+                let (left_child, left_variables) = left.physical();
+                let (right_child, right_variables) = right.physical();
+                let (physical_condition, condition_variables) = condition.physical();
+                let return_variables =
+                    common::merge(&left_variables, &common::merge(&right_variables, &condition_variables));
+                let node = execution::Node::RightJoin(left_child, right_child, physical_condition);
                 (Box::new(node), return_variables)
             }
             Node::FullJoin(left, right, condition) => {

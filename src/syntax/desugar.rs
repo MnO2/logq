@@ -93,11 +93,13 @@ fn desugar_from_clause(from: FromClause) -> FromClause {
             right,
             join_type,
             condition,
+            using_columns,
         } => FromClause::Join {
             left: Box::new(desugar_from_clause(*left)),
             right: desugar_table_ref(right),
             join_type,
             condition: condition.map(desugar_expr),
+            using_columns,
         },
     }
 }
@@ -149,7 +151,31 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
             Expression::NotInSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
         }
         Expression::Exists(q) => Expression::Exists(Box::new(desugar_query(*q))),
-        Expression::Subquery(stmt) => Expression::Subquery(Box::new(desugar_statement(*stmt))),
+        Expression::Subquery(q) => Expression::Subquery(Box::new(desugar_query(*q))),
+        Expression::CaseWhenExpression(cwe) => {
+            let operand = cwe.operand.map(|op| desugar_expr(*op));
+            let branches = cwe
+                .branches
+                .into_iter()
+                .map(|(cond, then_expr)| {
+                    let cond = desugar_expr(cond);
+                    let then_expr = desugar_expr(then_expr);
+                    let rewritten_cond = match &operand {
+                        Some(op) => {
+                            Expression::BinaryOperator(BinaryOperator::Equal, Box::new(op.clone()), Box::new(cond))
+                        }
+                        None => cond,
+                    };
+                    (rewritten_cond, then_expr)
+                })
+                .collect();
+            let else_expr = cwe.else_expr.map(|e| Box::new(desugar_expr(*e)));
+            Expression::CaseWhenExpression(CaseWhenExpression {
+                operand: None,
+                branches,
+                else_expr,
+            })
+        }
         Expression::Between(expr, lo, hi) => {
             // BETWEEN(x, lo, hi) → x >= lo AND x <= hi only when `x` is a leaf column/literal
             // (enabling SIMD range kernels and scan pushdown without AST blowup or re-evaluation).

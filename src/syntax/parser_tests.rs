@@ -117,6 +117,7 @@ fn test_float() {
 #[test]
 fn test_case_when_expression() {
     let ans = ast::CaseWhenExpression {
+        operand: None,
         branches: vec![(
             ast::Expression::Value(ast::Value::Boolean(true)),
             ast::Expression::Value(ast::Value::Integral(1)),

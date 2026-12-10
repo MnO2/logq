@@ -273,6 +273,9 @@ pub(crate) fn parse_http_method(s: &str) -> ParseHttpRequestResult<HttpMethod> {
         "HEAD" => Ok("HEAD"),
         "PUT" => Ok("PUT"),
         "PATCH" => Ok("PATCH"),
+        "OPTIONS" => Ok("OPTIONS"),
+        "CONNECT" => Ok("CONNECT"),
+        "TRACE" => Ok("TRACE"),
         _ => Err(ParseHttpRequestError::ParseHttpMethod),
     }
 }
@@ -281,7 +284,9 @@ pub(crate) fn parse_http_version(s: &str) -> ParseHttpRequestResult<HttpVersion>
     match s {
         "HTTP/1.1" => Ok("HTTP/1.1"),
         "HTTP/1.0" => Ok("HTTP/1.0"),
+        "HTTP/2" => Ok("HTTP/2"),
         "HTTP/2.0" => Ok("HTTP/2.0"),
+        "HTTP/3" => Ok("HTTP/3"),
         _ => Err(ParseHttpRequestError::ParseHttpVersion),
     }
 }

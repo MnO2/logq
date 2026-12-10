@@ -367,6 +367,10 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
             format!("LeftJoin(ON {})", format_formula(cond, vars)),
             vec![l.as_ref(), r.as_ref()],
         ),
+        Node::RightJoin(l, r, cond) => (
+            format!("RightJoin(ON {})", format_formula(cond, vars)),
+            vec![l.as_ref(), r.as_ref()],
+        ),
         Node::FullJoin(l, r, cond) => (
             format!("FullJoin(ON {})", format_formula(cond, vars)),
             vec![l.as_ref(), r.as_ref()],

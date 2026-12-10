@@ -5477,7 +5477,7 @@ fn round3_batch1_high_priority_regressions() {
     std::fs::write(&b_path, "{\"id\":2,\"w\":\"b2\"}\n{\"id\":3,\"w\":\"b3\"}\n").unwrap();
     for bad_sql in [
         "select * from a natural join b",
-        "select * from a join b using (id)",
+        "select * from a using (id)",
         "select * from a window w as ()",
         "select * from a qualify id > 0",
         "select * from a fetch first 1 rows only",

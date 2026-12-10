@@ -351,6 +351,10 @@ impl Node {
                 node: "LeftJoin",
                 reason: "join execution is row-based".to_string(),
             }),
+            Node::RightJoin(..) => Err(BatchFallback {
+                node: "RightJoin",
+                reason: "non-equi RIGHT JOIN execution is row-based".to_string(),
+            }),
             Node::FullJoin(..) => Err(BatchFallback {
                 node: "FullJoin",
                 reason: "non-equi FULL OUTER JOIN execution is row-based".to_string(),
@@ -479,6 +483,7 @@ impl Node {
             Node::HashJoin { left, right, .. }
             | Node::CrossJoin(left, right)
             | Node::LeftJoin(left, right, _)
+            | Node::RightJoin(left, right, _)
             | Node::FullJoin(left, right, _) => left.contains_union() || right.contains_union(),
             Node::DataSource(..) => false,
         }
@@ -536,6 +541,7 @@ impl Node {
             | Node::Alias(..)
             | Node::CrossJoin(..)
             | Node::LeftJoin(..)
+            | Node::RightJoin(..)
             | Node::FullJoin(..)
             | Node::HashJoin { .. } => None,
         }

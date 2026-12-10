@@ -552,6 +552,7 @@ fn test_parse_logic_case_when_in_boolean_context() {
     // WHERE CASE WHEN a = 1 THEN true ELSE false END
     let path_expr_a = PathExpr::new(vec![PathSegment::AttrName("a".to_string())]);
     let case_when = ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+        operand: None,
         branches: vec![(
             ast::Expression::BinaryOperator(
                 ast::BinaryOperator::Equal,
@@ -861,6 +862,7 @@ fn test_parse_query_left_join_with_equi_predicate_produces_hash_join() {
         right: table_ref_b,
         join_type: ast::JoinType::Left,
         condition: Some(on_condition),
+        using_columns: Vec::new(),
     };
 
     let stmt = ast::SelectStatement::new(
@@ -955,6 +957,7 @@ fn test_parse_query_left_join_non_equi_falls_back_to_left_join() {
         right: table_ref_b,
         join_type: ast::JoinType::Left,
         condition: Some(on_condition),
+        using_columns: Vec::new(),
     };
 
     let stmt = ast::SelectStatement::new(

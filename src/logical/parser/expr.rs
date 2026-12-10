@@ -3,7 +3,7 @@
 use super::binder::validate_input_column;
 use super::error::{ParseError, ParseResult};
 use super::post_select::output_arity;
-use super::{PlanCtx, parse_query_top_with_ctes, parse_query_with_ctes};
+use super::{PlanCtx, parse_query_top_with_ctes};
 use crate::common::types as common;
 #[cfg(test)]
 use crate::common::types::ParsingContext;
@@ -416,9 +416,9 @@ pub(super) fn parse_value_expression_ctx(
             let expr = parse_value_expression_ctx(ctx, inner)?;
             Ok(Box::new(types::Expression::Cast(expr, cast_type.clone())))
         }
-        ast::Expression::Subquery(stmt) => {
-            let inner_node = parse_query_with_ctes(
-                *stmt.clone(),
+        ast::Expression::Subquery(q) => {
+            let inner_node = parse_query_top_with_ctes(
+                *q.clone(),
                 ctx.parsing.data_sources.clone(),
                 ctx.parsing.registry.clone(),
                 ctx.ctes,

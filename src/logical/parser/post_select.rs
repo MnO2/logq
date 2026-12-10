@@ -365,6 +365,7 @@ impl<'a> OrderByBinder<'a> {
                 let is_bare = matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
                 if output_first_bare && is_bare {
                     Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                        operand: None,
                         branches: vec![(
                             ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(path.clone()))),
                             ast::Expression::Column(path.clone()),
@@ -373,6 +374,7 @@ impl<'a> OrderByBinder<'a> {
                     }))
                 } else {
                     Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                        operand: None,
                         branches: vec![(
                             ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
                             ast::Expression::Column(hidden),

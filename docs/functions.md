@@ -114,21 +114,24 @@ All timestamp functions accept both native `DateTime` values (from ELB/ALB/S3/Sq
 | `to_unixtime(ts)` | 1 | Convert `DateTime` / timestamp string to Unix epoch seconds (`Int64`). |
 | `now()` | 0 | Current UTC `DateTime`. |
 
-## URL & Host (Log Inspection)
+## URL, Host & Network (Log Inspection)
 
-URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column) or URL strings.
+URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column) or URL strings (including path-relative strings such as `'/api/v1/users?id=42'`). Host and IP functions accept `Host` (`host:port`) values or strings.
 
 | Function | Arity | Description |
 | --- | --- | --- |
-| `url_host(url)` | 1 | Host component of a URL. |
+| `url_host(url)` | 1 | Host component of a URL (`NULL` for path-relative URLs). |
 | `url_port(url)` | 1 | Port number (`Int64`) or `NULL`. |
 | `url_path(url)` | 1 | Path component of a URL. |
 | `url_query(url)` | 1 | Query string component of a URL. |
 | `url_fragment(url)` | 1 | Fragment (`#...`) component of a URL. |
 | `url_path_segments(url, idx)` | 2 | Segment at index `idx` of the URL path. |
 | `url_path_bucket(url, idx, target)` | 3 | Normalize path segment at `idx` to `target` for grouping routes. |
-| `host_name(host)` | 1 | Hostname / IP from a `Host` (`host:port`) value. |
-| `host_port(host)` | 1 | Port (`Int64`) from a `Host` (`host:port`) value. |
+| `url_extract_parameter(url, param)` | 2 | First percent-decoded value of query parameter `param`, or `NULL` if absent. |
+| `host_name(host)` | 1 | Hostname / IP from a `Host` (`host:port`) or string (`host`, `host:port`, `[ipv6]:port`). |
+| `host_port(host)` | 1 | Port (`Int64`) from a `Host` or string (`NULL` when no port is present). |
+| `cidr_match(ip, cidr)` | 2 | `true` if IPv4/IPv6 address (or `Host` hostname) falls inside CIDR block (e.g., `'10.0.0.0/8'`, `'2001:db8::/32'`). |
+| `is_private_ip(ip)` | 1 | `true` if IPv4/IPv6 address (or `Host` hostname) is private/loopback/link-local/CGNAT/ULA. |
 
 ## Array
 

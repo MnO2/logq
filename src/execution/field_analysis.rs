@@ -539,7 +539,9 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
         }
-        Node::LeftJoin(left, right, condition) | Node::FullJoin(left, right, condition) => {
+        Node::LeftJoin(left, right, condition)
+        | Node::RightJoin(left, right, condition)
+        | Node::FullJoin(left, right, condition) => {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
             collect_formula_fields(condition, out);
@@ -684,7 +686,7 @@ pub(crate) fn star_scan_projection(
             fields.root(name);
         }
     }
-    if fields.all {
+    if fields.all || fields.names.iter().any(|name| name.contains('\u{0}')) {
         return None;
     }
     fields.names.sort();
@@ -925,6 +927,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
             }
             Node::CrossJoin(..)
             | Node::LeftJoin(..)
+            | Node::RightJoin(..)
             | Node::FullJoin(..)
             | Node::Union(..)
             | Node::Intersect(..)
