@@ -8448,3 +8448,107 @@ fn full_outer_join_semantics_spill_and_pipelines() {
         String::from_utf8_lossy(&mem_out.stdout)
     );
 }
+
+/// Verified semantics for Lean-proved optimizer upgrades (`compareRel_int_numeric_ok`,
+/// `finalize_count_isInt`, `Form.eval_and_short_circuit_of_false`, `Form.eval_and_split_of_twoValued`,
+/// `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible`):
+/// 1. `HAVING env = 'prod' AND count(*) > 1` pushes `env = 'prod'` below `GroupBy` safely because
+///    `COUNT(*)` always finalizes to `Int`, which compares error-free against numeric constants.
+/// 2. `WHERE a.status = 500 AND b.tier = 'vip' AND a.lat > 100` pushes sound semi-filters below
+///    `HashJoin` without suppressing `UNKNOWN AND TypeMismatch` errors on `NULL` rows.
+#[test]
+fn verified_optimizer_having_count_pushdown_and_join_semifilter() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs.jsonl");
+    std::fs::write(
+        &logs,
+        concat!(
+            "{\"env\":\"prod\",\"v\":10}\n",
+            "{\"env\":\"prod\",\"v\":20}\n",
+            "{\"env\":\"dev\",\"v\":\"not_a_number\"}\n",
+        ),
+    )
+    .unwrap();
+
+    // 1a. With total aggregates (`count(*)`), `env = 'prod'` IS pushed below GroupBy even alongside
+    //     `count(*) > 1` (`compareRel_int_numeric_ok` + `finalize_count_isInt`).
+    let having_sql = "select env, count(*) as c from it group by env having env = 'prod' and count(*) > 1";
+    let explain = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "explain",
+            "--table",
+            &format!("it:jsonl={}", logs.display()),
+            having_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+    let plan = String::from_utf8_lossy(&explain.stdout);
+    let gb_pos = plan.find("GroupBy").expect("expected GroupBy");
+    assert!(
+        plan[gb_pos..].contains("Filter"),
+        "expected env = 'prod' pushed below GroupBy:\n{plan}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:jsonl={}", logs.display()),
+            having_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!([{"env": "prod", "c": 2}])
+    );
+
+    // 1b. With fallible `sum(v)`, `env = 'prod'` MUST NOT be pushed below GroupBy so the type error
+    //     on `dev` is still reported (preserves exact SQL / Lean error semantics).
+    let having_sum_sql =
+        "select env, count(*) as c, sum(v) as s from it group by env having env = 'prod' and count(*) > 1";
+    let sum_res = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &format!("it:jsonl={}", logs.display()),
+            having_sum_sql,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sum_res.status.success(),
+        "HAVING pushdown must not suppress sum(v) error on excluded group"
+    );
+
+    // Join semi-filter: NULL status + non-numeric `lat` must STILL raise TypeMismatch on LEFT & INNER joins.
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    std::fs::write(&a, "{\"id\":1,\"status\":null,\"lat\":\"bad\"}\n").unwrap();
+    std::fs::write(&b, "{\"id\":1,\"tier\":\"vip\"}\n").unwrap();
+    for join_kw in ["inner join", "left join"] {
+        let sql = format!("select a.id from a {join_kw} b on a.id = b.id where a.status = 500 and a.lat > 100");
+        let res = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "json",
+                "--table",
+                &format!("a:jsonl={}", a.display()),
+                "--table",
+                &format!("b:jsonl={}", b.display()),
+                &sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "semi-filter on {join_kw} suppressed UNKNOWN AND error"
+        );
+    }
+}

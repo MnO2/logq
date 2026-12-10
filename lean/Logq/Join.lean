@@ -525,6 +525,96 @@ theorem join_push_right_filter_left_unsound :
     simp [joinSpec, joinRows, joinRowSpec, finishRow, probeCandidates, keysMatch, hasAbsent,
       joinKey, isAbsent, Truth.passes, List.filter, Except.map]
 
+/-- Fallible row-order `WHERE` filter over a list of rows (`BatchFilterOperator` / `FilterStream`). -/
+def filterList {γ ε : Type} (p : γ → Except ε Bool) : List γ → Except ε (List γ)
+  | [] => .ok []
+  | x :: xs => do
+    let keep ← p x
+    let rest ← filterList p xs
+    pure (if keep then x :: rest else rest)
+
+private theorem filterList_filter_of_sound {γ ε : Type} (semi : γ → Bool) (p : γ → Except ε Bool)
+    (hsound : ∀ x, semi x = false → p x = .ok false) (xs : List γ) :
+    filterList p (xs.filter semi) = filterList p xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.filter_cons]
+    cases hs : semi x with
+    | true =>
+      simp only [↓reduceIte, filterList, Bind.bind, Except.bind]
+      cases p x with
+      | error e => rfl
+      | ok keep => rw [ih]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, filterList, hsound x hs, Bind.bind, Except.bind]
+      rw [ih]
+      cases filterList p xs <;> rfl
+
+/-- **Verified pure-prefix / semi-filter pushdown on the left side before a fallible `WHERE`.**
+When a join's residual is error-free and a left-side boolean predicate `semi` agrees with
+`semiOut` on every emitted row such that `semiOut row = false → outer row = .ok false`
+(holding for both two-valued prefix conjuncts like `a.x IS NOT NULL` and semi-filters like
+`a.status = 500 OR a.status IS NULL` before a fallible tail like `a.latency > 100`), filtering
+`left` before `INNER` or `LEFT` join yields the exact same output rows and exact same error as
+running `outer` after the join (`push_filters_below_joins` in `src/logical/optimizer.rs`). -/
+theorem join_push_left_semifilter_fallible
+    (semi : α → Bool) (semiOut : γ → Bool) (outer : γ → Except ε Bool)
+    (hmerge : ∀ l r, semiOut (merge l r) = semi l)
+    (hpad : ∀ l, semiOut (nullPad l) = semi l)
+    (hsound : ∀ row, semiOut row = false → outer row = .ok false)
+    (resPure : α → β → Truth)
+    (kind : JoinType) (left : List α) (right : List β) :
+    (joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        kind (left.filter semi) right).bind (filterList outer) =
+      (joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        kind left right).bind (filterList outer) := by
+  cases kind with
+  | inner =>
+    have hpush := join_push_left_filter_pure (ε := ε) leftKey rightKey merge nullPad
+      semi semiOut hmerge resPure left right
+    rw [hpush]
+    cases joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .inner left right with
+    | error e => rfl
+    | ok rows =>
+      simp only [Except.map, Except.bind]
+      exact filterList_filter_of_sound semiOut outer hsound rows
+  | left =>
+    have hpush := join_push_left_filter_left_pure (ε := ε) leftKey rightKey merge nullPad
+      semi semiOut hmerge hpad resPure left right
+    rw [hpush]
+    cases joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .left left right with
+    | error e => rfl
+    | ok rows =>
+      simp only [Except.map, Except.bind]
+      exact filterList_filter_of_sound semiOut outer hsound rows
+
+/-- **Verified pure-prefix / semi-filter pushdown on the right side before a fallible `WHERE`.**
+Symmetric to `join_push_left_semifilter_fallible` for `INNER JOIN`: filtering `right` by a
+sound semi-filter `semi` before `INNER JOIN` yields the exact same rows and errors under any
+potentially fallible outer `WHERE` filter `outer`. -/
+theorem join_push_right_semifilter_fallible
+    (semi : β → Bool) (semiOut : γ → Bool) (outer : γ → Except ε Bool)
+    (hmerge : ∀ l r, semiOut (merge l r) = semi r)
+    (hsound : ∀ row, semiOut row = false → outer row = .ok false)
+    (resPure : α → β → Truth)
+    (left : List α) (right : List β) :
+    (joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .inner left (right.filter semi)).bind (filterList outer) =
+      (joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+        .inner left right).bind (filterList outer) := by
+  have hpush := join_push_right_filter_pure (ε := ε) leftKey rightKey merge nullPad
+    semi semiOut hmerge resPure left right
+  rw [hpush]
+  cases joinSpec leftKey rightKey merge nullPad (fun l r => (Except.ok (resPure l r) : Except ε Truth))
+      .inner left right with
+  | error e => rfl
+  | ok rows =>
+    simp only [Except.map, Except.bind]
+    exact filterList_filter_of_sound semiOut outer hsound rows
+
 end HashJoin
 
 /-! ## Building on the left input

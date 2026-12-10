@@ -52,13 +52,14 @@ assert_standard_axioms Truth.and3_comm Truth.and3_assoc Truth.or3_comm Truth.or3
 assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.filterConjOld_hides_error
   Form.filterConjOld_order_matters Form.eval_fold Form.fold_invariant Form.eval_fold_of_ok Form.eval_fold_ok
   Form.foldOld_hides_error Form.evalB_spec Form.evalB_yes Form.eval_and_swap_of_errorFree
-  Form.eval_and_split_of_errorFree Form.filterConj_prefilter_prefix Form.filterConj_prefilter_all
+  Form.eval_and_split_of_errorFree Form.eval_and_short_circuit_of_false
+  Form.eval_and_split_of_twoValued Form.filterConj_prefilter_prefix Form.filterConj_prefilter_all
 
 -- Values: exact Int64/Float64 comparison, unified numeric equality, ORDER BY order, O(1) Rust helpers.
 assert_standard_axioms cmpNumKey_eq_iff cmpNumKey_swap cmpNumKey_le_trans cmpNumKey_lt_trans
   Value.gkey_coerceMissingToNull
   eqv_iff_sortCmp_eq compareRel_lt_trans compareRel_eq_sortCmp compareOld_not_transitive
-  compareRel_absent compareRel_eq_ok f64TruncToCheckedI64_inI64 f64ToExactI64_iff cmpI64F64_eq
+  compareRel_absent compareRel_eq_ok compareRel_int_numeric_ok f64TruncToCheckedI64_inI64 f64ToExactI64_iff cmpI64F64_eq
   arith_missing arith_int_add arith_div_zero arith_div_overflow
   arith_mod_zero arith_mod_min_neg1 inI64_tmod arith_mod_no_overflow neg_int_min
   sortCmpDir_refl sortCmpDir_swap
@@ -90,7 +91,8 @@ assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
   Join.hashJoin_eq_joinSpec Join.hashJoin_chunks Join.probeRow_absent_inner
   Join.probeRow_absent_left Join.hashJoin_inner_empty_right Join.join_push_left_filter_pure
   Join.join_push_left_filter_left_pure Join.join_push_right_filter_pure
-  Join.join_push_right_filter_left_unsound
+  Join.join_push_right_filter_left_unsound Join.join_push_left_semifilter_fallible
+  Join.join_push_right_semifilter_fallible
 
 -- Join build side: the build-left join keeps the nested-loop order; swapping the inputs does not.
 assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable_tagRows
@@ -154,8 +156,8 @@ assert_standard_axioms f64Exp_eq f64Frac_eq f64Sign_eq f64IsNaN_eq f64IsInf_eq f
 assert_standard_axioms evalCond_eq_eval evalCond_isNull_absent constVal_sound whereTruth_of_ok
   scanRows_prefix scanRows_offset_prefix runQuery_limit_zero
   runQuery_orderInput
-  having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound having_pushdown_sum_error_unsound
-  having_pushdown_isMissing_unsound
+  finalize_count_isInt having_hiddenAgg_rewrite having_pushdown_ungrouped_unsound
+  having_pushdown_sum_error_unsound having_pushdown_isMissing_unsound
   pruneJson_all_id pruneJson_lookup_eq decodePruned_isSome_iff decodePruned_lookup_eq
   streamFlat_eq_rawLookupPath decodeFlatLeaf_eq_decodeFull
 

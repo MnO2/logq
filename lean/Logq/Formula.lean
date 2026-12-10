@@ -759,6 +759,34 @@ theorem eval_and_split_of_errorFree (leaf : α → Except ε Truth) (a b : Form 
     · rcases Truth.cases3 x with rfl | rfl | rfl <;>
         rcases Truth.cases3 y with rfl | rfl | rfl <;> rfl
 
+/-- A formula that is both error-free and never `UNKNOWN` (e.g. `IS [NOT] NULL`, `IS [NOT] MISSING`,
+boolean constants, and boolean combinations thereof). -/
+def TwoValued (leaf : α → Except ε Truth) (f : Form α) : Prop :=
+  ∃ b : Bool, f.eval leaf = .ok (some b)
+
+/-- Whenever `a` evaluates to `FALSE`, `a AND b` short-circuits to `FALSE` even when `b` fails. -/
+theorem eval_and_short_circuit_of_false (leaf : α → Except ε Truth) (a b : Form α)
+    (ha : a.eval leaf = .ok (some false)) :
+    (Form.and a b).eval leaf = .ok (some false) := by
+  simp [eval, ha]
+
+/-- Splitting a two-valued leading conjunct `a` from a potentially fallible tail `b` preserves
+both boolean pass decisions and errors (`push_filters_below_joins` pure-prefix pushdown). -/
+theorem eval_and_split_of_twoValued (leaf : α → Except ε Truth) (a b : Form α)
+    (ha : TwoValued leaf a) :
+    ((Form.and a b).eval leaf).map passes =
+      (a.eval leaf).bind fun ta => if passes ta then (b.eval leaf).map passes else .ok false := by
+  rcases ha with ⟨bv, hbv⟩
+  cases bv with
+  | false =>
+    simp only [eval, hbv]
+    rfl
+  | true =>
+    simp only [eval, hbv]
+    cases b.eval leaf with
+    | error e => rfl
+    | ok tb => rcases Truth.cases3 tb with rfl | rfl | rfl <;> rfl
+
 /-- Model of `RegexPrefilter::keep` (`src/execution/regex_batch_scan.rs`) over a leading prefix
 of statically error-free AND-conjuncts. When `coversAll = false`, only strictly `FALSE` rows are
 dropped (retaining `TRUE` and `UNKNOWN` so `UNKNOWN AND error` still reaches downstream evaluation).

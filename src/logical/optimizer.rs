@@ -12,7 +12,7 @@
 //! - Conjunct utilities (`extract_conjuncts`, `rebuild_conjunction`, `predicate_cost`).
 
 use crate::logical::types::{
-    Aggregate, Expression, Formula, LogicInfixOp, LogicalJoinType, Named, NamedAggregate, Node, Relation,
+    Aggregate, Expression, Formula, LogicInfixOp, LogicPrefixOp, LogicalJoinType, Named, NamedAggregate, Node, Relation,
 };
 use crate::syntax::ast::{PathExpr, PathSegment};
 use std::collections::{HashMap, HashSet};
@@ -234,14 +234,64 @@ fn classify_conjunct(
     }
 }
 
+/// Whether `formula` is both error-free and strictly two-valued (never evaluates to `UNKNOWN`),
+/// matching `Form.TwoValued` in `lean/Logq/Formula.lean`.
+fn is_two_valued_formula(formula: &Formula) -> bool {
+    match formula {
+        Formula::Constant(_) => true,
+        Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
+            is_error_free_expr(e)
+        }
+        Formula::PrefixOperator(LogicPrefixOp::Not, inner) => is_two_valued_formula(inner),
+        Formula::InfixOperator(LogicInfixOp::And | LogicInfixOp::Or, l, r) => {
+            is_two_valued_formula(l) && is_two_valued_formula(r)
+        }
+        _ => false,
+    }
+}
+
+/// Build a two-valued semi-filter for a single-column error-free 3-valued conjunct `c`
+/// (e.g. `a.status = 500` -> `a.status = 500 OR a.status IS NULL`) that returns `FALSE` iff
+/// `c` is strictly `FALSE` (so `c AND fallible_tail` short-circuits to `FALSE` without error),
+/// and `TRUE` whenever `c` is `TRUE` or `UNKNOWN` (preserving `UNKNOWN AND error` above the join;
+/// verified by `Join.join_push_{left,right}_semifilter_fallible` in `lean/Logq/Join.lean`).
+fn semi_filter_for_pure_conjunct(conjunct: &Formula) -> Option<Formula> {
+    let is_non_null_const = |e: &Expression| {
+        matches!(
+            e,
+            Expression::Constant(v) if !matches!(v, crate::common::types::Value::Null | crate::common::types::Value::Missing)
+        )
+    };
+    let col_path: &PathExpr = match conjunct {
+        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expression::Variable(p), c) if is_non_null_const(c) => p,
+            (c, Expression::Variable(p)) if is_non_null_const(c) => p,
+            _ => return None,
+        },
+        Formula::In(e, list) | Formula::NotIn(e, list) if !list.is_empty() && list.iter().all(is_non_null_const) => {
+            match e.as_ref() {
+                Expression::Variable(p) => p,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(Formula::InfixOperator(
+        LogicInfixOp::Or,
+        Box::new(conjunct.clone()),
+        Box::new(Formula::IsNull(Box::new(Expression::Variable(col_path.clone())))),
+    ))
+}
+
 /// Push single-side error-free `WHERE` conjuncts below `HashJoin` nodes:
-/// - Left-only error-free conjuncts push into `left` for both `INNER` and `LEFT` joins
-///   (proved in `lean/Logq/Join.lean`: `join_push_left_filter_pure`).
-/// - Right-only error-free conjuncts push into `right` for `INNER` joins only (shrinking the
-///   build-side hash table before materialization).
-///
-/// Only runs when every conjunct in the `Filter` and any join `residual` is error-free so
-/// error reporting and evaluation order are preserved identically (`eval_and_swap_of_errorFree`).
+/// - When every conjunct is error-free: move left-only conjuncts into `left` for `INNER`/`LEFT`
+///   joins (`join_push_left_filter_pure`, `join_push_left_filter_left_pure`) and right-only
+///   conjuncts into `right` for `INNER` joins (`join_push_right_filter_pure`).
+/// - When a later conjunct is potentially fallible: walk the leading error-free prefix before the
+///   first fallible conjunct; move strictly two-valued predicates (`IS [NOT] NULL/MISSING`,
+///   `Form.eval_and_split_of_twoValued`) and push sound semi-filters (`x = c OR x IS NULL`,
+///   `Join.join_push_{left,right}_semifilter_fallible`) while keeping 3-valued predicates in their
+///   written position above the join so `UNKNOWN AND error` is preserved identically.
 pub(crate) fn push_filters_below_joins(node: Node) -> Node {
     match node {
         Node::Filter(formula, child) => {
@@ -264,7 +314,7 @@ pub(crate) fn push_filters_below_joins(node: Node) -> Node {
                     let conjuncts = extract_conjuncts(*formula);
                     let all_pure = conjuncts.iter().all(is_error_free_formula);
 
-                    if !distinct_aliases || !residual_pure || !all_pure || join_type == LogicalJoinType::Full {
+                    if !distinct_aliases || !residual_pure || join_type == LogicalJoinType::Full {
                         let rebuilt = rebuild_conjunction(conjuncts);
                         return Node::Filter(
                             Box::new(rebuilt),
@@ -282,11 +332,44 @@ pub(crate) fn push_filters_below_joins(node: Node) -> Node {
                     let mut left_push = Vec::new();
                     let mut right_push = Vec::new();
                     let mut stay = Vec::new();
-                    for c in conjuncts {
-                        match classify_conjunct(&c, &left_aliases, &right_aliases, allow_right) {
-                            PushTarget::Left => left_push.push(c),
-                            PushTarget::Right => right_push.push(c),
-                            PushTarget::Stay => stay.push(c),
+                    if all_pure {
+                        for c in conjuncts {
+                            match classify_conjunct(&c, &left_aliases, &right_aliases, allow_right) {
+                                PushTarget::Left => left_push.push(c),
+                                PushTarget::Right => right_push.push(c),
+                                PushTarget::Stay => stay.push(c),
+                            }
+                        }
+                    } else {
+                        let mut seen_fallible = false;
+                        for c in conjuncts {
+                            if !seen_fallible && is_error_free_formula(&c) {
+                                let target = classify_conjunct(&c, &left_aliases, &right_aliases, allow_right);
+                                if is_two_valued_formula(&c) {
+                                    match target {
+                                        PushTarget::Left => {
+                                            left_push.push(c);
+                                            continue;
+                                        }
+                                        PushTarget::Right => {
+                                            right_push.push(c);
+                                            continue;
+                                        }
+                                        PushTarget::Stay => {}
+                                    }
+                                } else if !matches!(target, PushTarget::Stay) {
+                                    if let Some(semi) = semi_filter_for_pure_conjunct(&c) {
+                                        match target {
+                                            PushTarget::Left => left_push.push(semi),
+                                            PushTarget::Right => right_push.push(semi),
+                                            PushTarget::Stay => unreachable!(),
+                                        }
+                                    }
+                                }
+                            } else {
+                                seen_fallible = true;
+                            }
+                            stay.push(c);
                         }
                     }
 
@@ -710,12 +793,72 @@ fn attach_pure_filter(source: Node, pushed: Formula) -> Node {
     }
 }
 
+/// Collect `GroupBy` output column names statically guaranteed to hold `Value::Int`
+/// (`Aggregate::Count` / `Aggregate::CountDistinct`, `finalize_count_isInt` in `lean/Logq/Query.lean`),
+/// respecting later duplicate output-name overwrites.
+fn collect_guaranteed_int_agg_cols(keys: &[PathExpr], aggs: &[NamedAggregate]) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    for (idx, agg) in aggs.iter().enumerate() {
+        let out_name = agg
+            .name_opt
+            .clone()
+            .unwrap_or_else(|| format!("_{}", keys.len() + idx + 1));
+        if matches!(agg.aggregate, Aggregate::Count(_) | Aggregate::CountDistinct(_)) {
+            cols.insert(out_name);
+        } else {
+            cols.remove(&out_name);
+        }
+    }
+    cols
+}
+
+fn is_guaranteed_numeric_or_absent(expr: &Expression, int_cols: &HashSet<String>) -> bool {
+    match expr {
+        Expression::Constant(
+            crate::common::types::Value::Int(_)
+            | crate::common::types::Value::Float(_)
+            | crate::common::types::Value::Null
+            | crate::common::types::Value::Missing,
+        ) => true,
+        Expression::Variable(path) => matches!(
+            path.path_segments.as_slice(),
+            [PathSegment::AttrName(name)] if int_cols.contains(name)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `formula` cannot raise a runtime error on rows produced by `GroupBy` whose
+/// `int_cols` are statically `Int64` (`finalize_count_isInt` + `compareRel_int_numeric_ok`
+/// in `lean/Logq/Query.lean` and `lean/Logq/Value.lean`).
+fn is_error_free_having_formula(formula: &Formula, int_cols: &HashSet<String>) -> bool {
+    if is_error_free_formula(formula) {
+        return true;
+    }
+    match formula {
+        Formula::Predicate(_, l, r) => {
+            is_guaranteed_numeric_or_absent(l, int_cols) && is_guaranteed_numeric_or_absent(r, int_cols)
+        }
+        Formula::Between { expr, lower, upper, .. } => {
+            is_guaranteed_numeric_or_absent(expr, int_cols)
+                && is_guaranteed_numeric_or_absent(lower, int_cols)
+                && is_guaranteed_numeric_or_absent(upper, int_cols)
+        }
+        Formula::PrefixOperator(LogicPrefixOp::Not, inner) => is_error_free_having_formula(inner, int_cols),
+        Formula::InfixOperator(LogicInfixOp::And | LogicInfixOp::Or, l, r) => {
+            is_error_free_having_formula(l, int_cols) && is_error_free_having_formula(r, int_cols)
+        }
+        _ => false,
+    }
+}
+
 /// Push error-free `HAVING` group-key conjuncts below `GroupBy` (and below its input `Map`)
 /// when grouping has explicit keys and every aggregate is total (`groupAcc_filter_keyPred` in
 /// `lean/Logq/GroupMerge.lean`).
 ///
-/// Only runs when every conjunct in `HAVING` is error-free so group-level error precedence
-/// (including `UNKNOWN AND error`) is preserved identically.
+/// Recognizes `COUNT(*)` / `COUNT(x)` / `COUNT(DISTINCT x)` comparisons against numeric constants
+/// as statically error-free (`finalize_count_isInt` + `compareRel_int_numeric_ok`), so common
+/// patterns such as `HAVING k = 'prod' AND count(*) > 10` push `k = 'prod'` below `GroupBy`.
 pub(crate) fn push_having_below_groupby(node: Node) -> Node {
     match node {
         Node::Filter(formula, child) => {
@@ -723,7 +866,8 @@ pub(crate) fn push_having_below_groupby(node: Node) -> Node {
             match child {
                 Node::GroupBy(keys, aggs, gb_child) => {
                     let conjuncts = extract_conjuncts(*formula);
-                    let all_pure = conjuncts.iter().all(is_error_free_formula);
+                    let int_cols = collect_guaranteed_int_agg_cols(&keys, &aggs);
+                    let all_pure = conjuncts.iter().all(|c| is_error_free_having_formula(c, &int_cols));
                     let Some((key_map, push_below_map)) = all_pure
                         .then(|| build_groupby_key_map(&keys, &aggs, &gb_child))
                         .flatten()

@@ -385,8 +385,43 @@ fn push_having_below_groupby_refuses_unsound_cases() {
     );
     assert!(matches!(push_having_below_groupby(sum_gb), Node::Filter(..)));
 
-    // 3. Fallible HAVING predicate (`k > 1`) or fallible sibling (`k = 'a' AND c > 1`) must NOT push.
+    // 3a. Genuinely fallible sibling (`k = 'a' AND m > 1` where `m = MIN(x)` may be non-numeric)
+    //     must NOT push `k = 'a'` below GroupBy.
     let fallible_having = Node::Filter(
+        Box::new(Formula::InfixOperator(
+            LogicInfixOp::And,
+            Box::new(key_pred.clone()),
+            Box::new(Formula::Predicate(Relation::MoreThan, var("m"), int_const(1))),
+        )),
+        Box::new(Node::GroupBy(
+            vec![key_path.clone()],
+            vec![NamedAggregate::new(
+                Aggregate::Min(Named::Expression(*var("x"), None)),
+                Some("m".into()),
+            )],
+            Box::new(Node::Map(
+                vec![
+                    Named::Expression(*var("k"), Some("k".into())),
+                    Named::Expression(*var("x"), None),
+                ],
+                aliased_source("it"),
+            )),
+        )),
+    );
+    match push_having_below_groupby(fallible_having) {
+        Node::Filter(_, child) => match *child {
+            Node::GroupBy(_, _, gb_child) => match *gb_child {
+                Node::Map(_, map_src) => assert!(matches!(*map_src, Node::DataSource(..))),
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        },
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 3b. Conversely, `k = 'a' AND c > 1` where `c = COUNT(*)` DOES push `k = 'a'` below GroupBy
+    //     while leaving `c > 1` above (`finalize_count_isInt` + `compareRel_int_numeric_ok`).
+    let count_having = Node::Filter(
         Box::new(Formula::InfixOperator(
             LogicInfixOp::And,
             Box::new(key_pred.clone()),
@@ -401,14 +436,17 @@ fn push_having_below_groupby_refuses_unsound_cases() {
             )),
         )),
     );
-    match push_having_below_groupby(fallible_having) {
-        Node::Filter(_, child) => match *child {
-            Node::GroupBy(_, _, gb_child) => match *gb_child {
-                Node::Map(_, map_src) => assert!(matches!(*map_src, Node::DataSource(..))),
+    match push_having_below_groupby(count_having) {
+        Node::Filter(rem, child) => {
+            assert_eq!(*rem, Formula::Predicate(Relation::MoreThan, var("c"), int_const(1)));
+            match *child {
+                Node::GroupBy(_, _, gb_child) => match *gb_child {
+                    Node::Map(_, map_src) => assert!(matches!(*map_src, Node::Filter(..))),
+                    other => panic!("unexpected {other:?}"),
+                },
                 other => panic!("unexpected {other:?}"),
-            },
-            other => panic!("unexpected {other:?}"),
-        },
+            }
+        }
         other => panic!("unexpected {other:?}"),
     }
 

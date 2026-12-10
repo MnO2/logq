@@ -729,3 +729,147 @@ fn non_equi_right_join_and_join_using_match_across_pipelines() {
         }
     }
 }
+
+#[test]
+fn join_pure_prefix_pushdown_and_three_table_comma_join_hash_extraction() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let c = dir.path().join("c.jsonl");
+
+    let a_bytes = concat!(
+        "{\"id\":1,\"status\":500,\"lat\":150}\n",
+        "{\"id\":2,\"status\":200,\"lat\":\"bad\"}\n",
+        "{\"id\":3,\"status\":500,\"lat\":50}\n",
+    )
+    .as_bytes();
+    let b_bytes = concat!(
+        "{\"id\":1,\"tier\":\"vip\"}\n",
+        "{\"id\":2,\"tier\":\"free\"}\n",
+        "{\"id\":3,\"tier\":\"vip\"}\n",
+    )
+    .as_bytes();
+    let c_bytes = concat!(
+        "{\"id\":1,\"region\":\"us\"}\n",
+        "{\"id\":2,\"region\":\"eu\"}\n",
+        "{\"id\":3,\"region\":\"ap\"}\n",
+    )
+    .as_bytes();
+    fs::write(&a, a_bytes).unwrap();
+    fs::write(&b, b_bytes).unwrap();
+    fs::write(&c, c_bytes).unwrap();
+
+    // 1. Pure prefix ahead of fallible `a.lat > 100`: `status = 200` with `lat = "bad"` must
+    //    short-circuit to FALSE (succeeding with id=1), and EXPLAIN must push semi-filters
+    //    below the HashJoin while retaining the full predicate above.
+    let semi_sql = "select a.id, b.tier from a inner join b on a.id = b.id where a.status = 500 and b.tier = 'vip' and a.lat > 100";
+    let explain = run_cli(
+        &[
+            "explain",
+            "--table",
+            &format!("a:jsonl={}", a.display()),
+            "--table",
+            &format!("b:jsonl={}", b.display()),
+            semi_sql,
+        ],
+        None,
+    );
+    assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+    let plan = String::from_utf8_lossy(&explain.stdout);
+    let join_pos = plan.find("HashJoin").expect("expected HashJoin in plan");
+    assert!(
+        plan[join_pos..].contains("Filter"),
+        "expected pushed semi-filter below HashJoin, got:\n{plan}"
+    );
+    let oracle = run_join_row_oracle("a", a_bytes, &[("b", &b)], semi_sql, "json");
+    assert!(oracle.status.success(), "{}", String::from_utf8_lossy(&oracle.stderr));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&oracle.stdout).unwrap(),
+        serde_json::json!([{"id": 1, "tier": "vip"}])
+    );
+    for threads in [1, 4] {
+        let out = run_join_files(&[("a", &a), ("b", &b)], semi_sql, threads, "json");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, oracle.stdout);
+    }
+
+    // 2. UNKNOWN AND error must STILL fail when `a.status` is NULL and `a.lat` is `"bad"`,
+    //    proving the pushed semi-filter (`status = 500 OR status IS NULL`) preserves NULL rows.
+    let a_null = dir.path().join("a_null.jsonl");
+    let a_null_bytes = b"{\"id\":1,\"status\":null,\"lat\":\"bad\"}\n";
+    fs::write(&a_null, a_null_bytes).unwrap();
+    for threads in [1, 4] {
+        let err_out = run_join_files(&[("a", &a_null), ("b", &b)], semi_sql, threads, "json");
+        assert!(
+            !err_out.status.success(),
+            "UNKNOWN AND TypeMismatch must fail (threads={threads}), got stdout={}",
+            String::from_utf8_lossy(&err_out.stdout)
+        );
+    }
+
+    // 3. Strictly two-valued `a.status IS NOT NULL` ahead of `a.lat > 100` DOES drop NULL rows
+    //    before the join, so `status = null, lat = "bad"` succeeds with empty output.
+    let two_val_sql =
+        "select a.id, b.tier from a inner join b on a.id = b.id where a.status is not null and a.lat > 100";
+    let two_val_oracle = run_join_row_oracle("a", a_null_bytes, &[("b", &b)], two_val_sql, "json");
+    assert!(
+        two_val_oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&two_val_oracle.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&two_val_oracle.stdout).unwrap(),
+        serde_json::json!([])
+    );
+    for threads in [1, 4] {
+        let out = run_join_files(&[("a", &a_null), ("b", &b)], two_val_sql, threads, "json");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, two_val_oracle.stdout);
+    }
+
+    // 4. Three-table comma join extracts both equi-predicates into left-deep HashJoins (no CrossJoin).
+    let comma3_sql = "select a.id, b.tier, c.region from a, b, c where a.id = b.id and b.id = c.id and a.status = 500 order by a.id asc";
+    let explain3 = run_cli(
+        &[
+            "explain",
+            "--table",
+            &format!("a:jsonl={}", a.display()),
+            "--table",
+            &format!("b:jsonl={}", b.display()),
+            "--table",
+            &format!("c:jsonl={}", c.display()),
+            comma3_sql,
+        ],
+        None,
+    );
+    assert!(
+        explain3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explain3.stderr)
+    );
+    let plan3 = String::from_utf8_lossy(&explain3.stdout);
+    assert_eq!(
+        plan3.matches("HashJoin").count(),
+        2,
+        "expected two HashJoin nodes for 3-table comma join, got:\n{plan3}"
+    );
+    assert!(
+        !plan3.contains("CrossJoin"),
+        "unexpected CrossJoin in 3-table equi comma join:\n{plan3}"
+    );
+
+    let oracle3 = run_join_row_oracle("a", a_bytes, &[("b", &b), ("c", &c)], comma3_sql, "json");
+    assert!(oracle3.status.success(), "{}", String::from_utf8_lossy(&oracle3.stderr));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&oracle3.stdout).unwrap(),
+        serde_json::json!([
+            {"id": 1, "tier": "vip", "region": "us"},
+            {"id": 3, "tier": "vip", "region": "ap"}
+        ])
+    );
+    for threads in [1, 4] {
+        let out = run_join_files(&[("a", &a), ("b", &b), ("c", &c)], comma3_sql, threads, "json");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, oracle3.stdout);
+    }
+}

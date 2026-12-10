@@ -1068,6 +1068,28 @@ private theorem foldlM_filterHaving_strip (visibleCols hiddenCols : List String)
         simpa [Bind.bind, Except.bind, Pure.pure, Except.pure, hmap] using
           ih (acc ++ [p.1 ++ p.2]) hps
 
+/-- Every count accumulator (`COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`), when it finalizes
+without `i64` cardinality overflow, produces an integer value (`Value.int`). Combined with
+`compareRel_int_numeric_ok`, comparisons like `COUNT(*) > 10` in `HAVING` are statically
+error-free, enabling `push_having_below_groupby` to push group-key conjuncts below `GROUP BY`. -/
+theorem finalize_count_isInt (a : Acc ExactSum) (v : Value)
+    (hkind : (∃ n, a = .countStar n) ∨ (∃ n, a = .count n) ∨ (∃ seen, a = .countDistinct seen))
+    (hfin : finalize a = .ok v) :
+    ∃ n : Int, v = .int n := by
+  rcases hkind with ⟨n, rfl⟩ | ⟨n, rfl⟩ | ⟨seen, rfl⟩
+  · simp only [finalize] at hfin
+    split at hfin
+    · cases hfin; exact ⟨↑n, rfl⟩
+    · cases hfin
+  · simp only [finalize] at hfin
+    split at hfin
+    · cases hfin; exact ⟨↑n, rfl⟩
+    · cases hfin
+  · simp only [finalize] at hfin
+    split at hfin
+    · cases hfin; exact ⟨↑seen.length, rfl⟩
+    · cases hfin
+
 /-- **Soundness of `src/logical/having.rs`'s hidden-aggregate rewrite.**
 Computing hidden aggregates alongside visible aggregates in `GroupBy`, filtering by `HAVING` over
 `visibleCols ++ hiddenCols`, and stripping the trailing hidden columns (`List.take visibleCols.length`)

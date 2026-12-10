@@ -331,3 +331,26 @@ fn select_star_with_ungrouped_aggregate_and_select_value_group_by_are_rejected()
         );
     }
 }
+
+#[test]
+fn having_pushes_key_filter_below_groupby_alongside_count_comparisons() {
+    let input = "{\"env\":\"prod\",\"u\":1}\n{\"env\":\"prod\",\"u\":2}\n{\"env\":\"dev\",\"u\":1}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("it.jsonl");
+    std::fs::write(&path, input).unwrap();
+    let table = format!("it:jsonl={}", path.display());
+
+    let sql = "select env, count(*) as c from it group by env having env = 'prod' and count(*) > 1";
+    let explain = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["explain", "--table", &table, sql])
+        .output()
+        .unwrap();
+    assert!(explain.status.success());
+    let plan = String::from_utf8_lossy(&explain.stdout);
+    let gb_pos = plan.find("GroupBy(").expect("expected GroupBy in plan");
+    assert!(
+        plan[gb_pos..].contains("Filter(") && plan[gb_pos..].contains("prod"),
+        "expected `env = 'prod'` pushed below GroupBy alongside `count(*) > 1`:\n{plan}"
+    );
+    assert_query(input, sql, json!([{"env": "prod", "c": 2}]));
+}

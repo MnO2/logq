@@ -50,35 +50,90 @@ struct PlanCtx<'a> {
     local_alias_counts: &'a HashMap<String, usize>,
 }
 
+/// Flatten a left-deep `CrossJoin` chain into its ordered leaf nodes `[t0, t1, ..., t_{n-1}]`.
+fn flatten_cross_join_chain(node: types::Node) -> Vec<types::Node> {
+    fn walk(n: types::Node, out: &mut Vec<types::Node>) {
+        match n {
+            types::Node::CrossJoin(left, right) => {
+                walk(*left, out);
+                out.push(*right);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, &mut out);
+    out
+}
+
 /// Apply `WHERE` before `SELECT` projection (SQL order: `FROM -> WHERE -> SELECT`), rewriting
-/// a 2-table `CrossJoin` with equi-predicates in `WHERE` directly into a `HashJoin`.
+/// 2+ table comma-join `CrossJoin` chains with leading error-free equi-predicates in `WHERE`
+/// directly into left-deep `HashJoin` nodes while keeping remaining predicates above the join
+/// (where `push_filters_below_joins` can further push single-side filters).
 fn apply_where_clause(
     plan_ctx: &PlanCtx<'_>,
     mut root: types::Node,
-    comma_join_aliases: Option<(String, String)>,
+    comma_join_aliases: Option<Vec<String>>,
     where_expr_opt: Option<ast::WhereExpression>,
 ) -> ParseResult<types::Node> {
     let Some(where_expr) = where_expr_opt else {
         return Ok(root);
     };
-    if let types::Node::CrossJoin(_, _) = &root {
-        if let Some((left_name, right_alias)) = comma_join_aliases {
-            let mut left_alias: HashSet<String> = HashSet::new();
-            left_alias.insert(left_name);
+    if matches!(&root, types::Node::CrossJoin(_, _)) {
+        if let Some(aliases) = comma_join_aliases {
+            let tables = flatten_cross_join_chain(root);
+            if tables.len() == aliases.len() && tables.len() >= 2 {
+                let mut iter = tables.into_iter().zip(aliases);
+                let (first_node, first_alias) = iter.next().unwrap();
+                let mut left_aliases: HashSet<String> = HashSet::new();
+                left_aliases.insert(first_alias);
+                let mut current = first_node;
+                let mut remaining_where: Option<ast::Expression> = Some(where_expr.expr);
+                let mut any_hash = false;
 
-            let (equi_keys, residual) = extract_equi_predicates_from_ast(&where_expr.expr, &left_alias, &right_alias);
-            if !equi_keys.is_empty() {
-                let residual_formula = residual.map(|r| parse_logic_ctx(plan_ctx, &r)).transpose()?;
-                if let types::Node::CrossJoin(cross_left, cross_right) = root {
-                    return Ok(types::Node::HashJoin {
-                        left: cross_left,
-                        right: cross_right,
-                        equi_keys,
-                        residual: residual_formula,
-                        join_type: types::LogicalJoinType::Inner,
-                    });
+                for (right_node, right_alias) in iter {
+                    let equi_keys = if let Some(ref expr) = remaining_where {
+                        let (keys, residual) = extract_equi_predicates_from_ast(expr, &left_aliases, &right_alias);
+                        if !keys.is_empty() {
+                            remaining_where = residual;
+                            any_hash = true;
+                        }
+                        keys
+                    } else {
+                        Vec::new()
+                    };
+                    if !equi_keys.is_empty() {
+                        current = types::Node::HashJoin {
+                            left: Box::new(current),
+                            right: Box::new(right_node),
+                            equi_keys,
+                            residual: None,
+                            join_type: types::LogicalJoinType::Inner,
+                        };
+                    } else {
+                        current = types::Node::CrossJoin(Box::new(current), Box::new(right_node));
+                    }
+                    left_aliases.insert(right_alias);
                 }
+
+                if any_hash {
+                    if let Some(rem) = remaining_where {
+                        let filter_formula = parse_logic_ctx(plan_ctx, &rem)?;
+                        return Ok(types::Node::Filter(filter_formula, Box::new(current)));
+                    }
+                    return Ok(current);
+                }
+                // Nothing was upgraded; reconstruct Filter over the original CrossJoin chain.
+                let filter_formula = parse_logic_ctx(plan_ctx, remaining_where.as_ref().unwrap())?;
+                return Ok(types::Node::Filter(filter_formula, Box::new(current)));
             }
+            // Length mismatch (should not happen for FromClause::Tables) — rebuild chain.
+            let mut iter = tables.into_iter();
+            let mut rebuilt = iter.next().unwrap();
+            for right in iter {
+                rebuilt = types::Node::CrossJoin(Box::new(rebuilt), Box::new(right));
+            }
+            root = rebuilt;
         }
     }
     let filter_formula = parse_logic_ctx(plan_ctx, &where_expr.expr)?;
@@ -435,13 +490,15 @@ fn parse_query_with_ctes(
         local_alias_counts: &scope.local_alias_counts,
     };
 
-    let comma_join_aliases = {
-        let table_refs = query.from_clause.collect_table_references();
-        if table_refs.len() == 2 {
-            get_alias_for_ref(table_refs[0]).zip(get_alias_for_ref(table_refs[1]))
-        } else {
-            None
+    let comma_join_aliases = match &query.from_clause {
+        ast::FromClause::Tables(table_refs) if table_refs.len() >= 2 => {
+            let aliases: Option<Vec<String>> = table_refs.iter().map(get_alias_for_ref).collect();
+            aliases.filter(|list| {
+                let mut seen = HashSet::with_capacity(list.len());
+                list.iter().all(|a| seen.insert(a.as_str()))
+            })
         }
+        _ => None,
     };
     let mut root = build_from_node(&plan_ctx, query.from_clause, include_table_scopes)?;
     let mut state = SelectPlanState {

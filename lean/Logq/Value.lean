@@ -1200,6 +1200,18 @@ theorem compareRel_eq_ok (l r : Value) : ∃ t, compareRel .eq l r = .ok t := by
   unfold compareRel
   split <;> exact ⟨_, rfl⟩
 
+/-- Comparing an integer against any numeric or absent value succeeds for every comparison
+operator (`=`, `!=`, `<`, `<=`, `>`, `>=`), justifying `HAVING` pushdown alongside
+`COUNT(*) > k` (`push_having_below_groupby` in `src/logical/optimizer.rs`). -/
+theorem compareRel_int_numeric_ok (rel : Rel) (n : Int) (c : Value)
+    (hc : (∃ m, c = .int m) ∨ (∃ f, c = .float f) ∨ c.isAbsent = true) :
+    (∃ t, compareRel rel (.int n) c = .ok t) ∧ (∃ t, compareRel rel c (.int n) = .ok t) := by
+  rcases hc with ⟨m, rfl⟩ | ⟨f, rfl⟩ | habs
+  · constructor <;> cases rel <;> exact ⟨_, rfl⟩
+  · constructor <;> cases rel <;> exact ⟨_, rfl⟩
+  · exact ⟨⟨none, compareRel_absent rel (.int n) c (Or.inr habs)⟩,
+           ⟨none, compareRel_absent rel c (.int n) (Or.inl habs)⟩⟩
+
 /-- MISSING takes precedence over NULL in arithmetic, and both absorb any other operand. -/
 theorem arith_missing (op : ArithOp) (v : Value) :
     arith op .missing v = .ok .missing ∧ arith op v .missing = .ok .missing := by
