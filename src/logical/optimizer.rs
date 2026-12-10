@@ -510,6 +510,7 @@ fn node_may_carry_scopes(node: &Node) -> bool {
     match node {
         Node::DataSource(_, bindings) => !bindings.is_empty(),
         Node::Alias(..)
+        | Node::Unnest { .. }
         | Node::CrossJoin(..)
         | Node::LeftJoin(..)
         | Node::RightJoin(..)

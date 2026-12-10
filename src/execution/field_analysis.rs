@@ -535,6 +535,18 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
         Node::DataSource(_, _) | Node::Alias(_, _, _) => {
             // Base / scope boundary — `Alias` computes its own independent projection for its child.
         }
+        Node::Unnest {
+            path,
+            condition,
+            source,
+            ..
+        } => {
+            out.path(path);
+            if let Some(cond) = condition {
+                collect_formula_fields(cond, out);
+            }
+            collect_node_fields(source, out);
+        }
         Node::CrossJoin(left, right) | Node::Union(left, right) => {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
@@ -915,6 +927,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                     && collect_aliases(right, right_null, out, nullable_aliases, has_datasource_leaf)
             }
             Node::CrossJoin(..)
+            | Node::Unnest { .. }
             | Node::LeftJoin(..)
             | Node::RightJoin(..)
             | Node::FullJoin(..)

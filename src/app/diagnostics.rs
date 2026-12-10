@@ -323,6 +323,11 @@ pub(super) fn render_planning_error(
             "invalid FROM clause",
             Some("check the table name and alias".to_string()),
         ),
+        ParseError::InvalidFromPath(_) => (
+            find_identifier(query, "from"),
+            "invalid FROM path",
+            Some("use the table's alias for lateral unnest (e.g. `FROM t AS x, x.arr AS a`)".to_string()),
+        ),
         ParseError::UnsupportedJoinType(_) => (
             find_identifier(query, "join"),
             "invalid JOIN",

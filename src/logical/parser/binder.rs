@@ -52,6 +52,9 @@ impl QueryScope {
                 *local_alias_counts.entry(alias.clone()).or_default() += 1;
                 local_aliases.insert(alias);
             }
+            if let Some(idx_name) = &table_ref.at_clause {
+                local_aliases.insert(idx_name.clone());
+            }
         }
         let query_aliases = collect_query_aliases(query, having_referenced);
         let referenced_input_columns = collect_referenced_input_columns(query, &local_aliases);

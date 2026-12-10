@@ -8,7 +8,7 @@ use crate::execution::field_analysis::JsonProjection;
 use crate::execution::stream::{
     CrossJoinStream, DistinctStream, ExceptStream, FilterStream, GroupByStream, HashJoinStream, InMemoryStream,
     IntersectStream, LeftJoinStream, LimitStream, LogFileStream, MapStream, OffsetStream, ProjectionStream,
-    RecordStream, UnionStream, build_setop_right_set,
+    RecordStream, UnionStream, UnnestStream, build_setop_right_set,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
@@ -476,6 +476,27 @@ impl Node {
                 }];
                 Ok(Box::new(ProjectionStream::new(child_stream, bindings)))
             }
+            Node::Unnest {
+                path,
+                alias,
+                idx_name,
+                left_outer,
+                condition,
+                source,
+            } => {
+                let child_stream =
+                    source.get_with_context(variables.clone(), registry.clone(), threads, memory, None, None)?;
+                Ok(Box::new(UnnestStream::new(
+                    child_stream,
+                    path.clone(),
+                    alias.clone(),
+                    idx_name.clone(),
+                    *left_outer,
+                    condition.as_deref().cloned(),
+                    variables,
+                    registry,
+                )))
+            }
         }
     }
 
@@ -802,6 +823,12 @@ fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
             }
         }
         Node::Alias(alias, _, _) => {
+            if !out.contains(alias) {
+                out.push(alias.clone());
+            }
+        }
+        Node::Unnest { alias, source, .. } => {
+            collect_table_aliases(source, out);
             if !out.contains(alias) {
                 out.push(alias.clone());
             }

@@ -8,17 +8,99 @@ use crate::logical::types;
 use crate::syntax::ast::{self, FromClause, JoinType, PathExpr, PathSegment, TableReference};
 use hashbrown::{HashMap, HashSet};
 
+fn lateral_path_head(table_ref: &TableReference) -> Option<(&PathExpr, &str)> {
+    let ast::TableSource::Path(path_expr) = &table_ref.source else {
+        return None;
+    };
+    match path_expr.path_segments.first()? {
+        PathSegment::AttrName(head) if path_expr.path_segments.len() >= 2 => Some((path_expr, head.as_str())),
+        PathSegment::ArrayIndex(head, _) if !head.is_empty() => Some((path_expr, head.as_str())),
+        _ => None,
+    }
+}
+
+fn format_path_tail(path_expr: &PathExpr) -> String {
+    let mut out = String::new();
+    for (idx, seg) in path_expr.path_segments.iter().enumerate() {
+        match seg {
+            PathSegment::AttrName(name) => {
+                if idx == 0 {
+                    continue;
+                }
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            PathSegment::ArrayIndex(name, i) => {
+                if idx == 0 {
+                    out.push_str(&format!("[{i}]"));
+                } else {
+                    if !out.is_empty() && !name.is_empty() {
+                        out.push('.');
+                    }
+                    out.push_str(name);
+                    out.push_str(&format!("[{i}]"));
+                }
+            }
+            PathSegment::Wildcard => out.push_str("[*]"),
+            PathSegment::WildcardAttr => out.push_str(".*"),
+        }
+    }
+    out
+}
+
+fn record_ref_scope(
+    table_ref: &TableReference,
+    preceding_aliases: &mut HashSet<String>,
+    aliased_away: &mut HashMap<String, String>,
+) {
+    if let Some(alias) = get_alias_for_ref(table_ref) {
+        if let ast::TableSource::Path(path_expr) = &table_ref.source {
+            if path_expr.path_segments.len() == 1 {
+                if let PathSegment::AttrName(base) = &path_expr.path_segments[0] {
+                    if table_ref.as_clause.is_some() && base != &alias {
+                        aliased_away.insert(base.clone(), alias.clone());
+                    }
+                }
+            }
+        }
+        preceding_aliases.insert(alias);
+    }
+    if let Some(idx_name) = &table_ref.at_clause {
+        preceding_aliases.insert(idx_name.clone());
+    }
+}
+
 fn check_env_ref(
     data_sources: &common::DataSourceRegistry,
     ctes: &HashMap<String, types::Node>,
     table_reference: &TableReference,
-) -> ParseResult<()> {
+    preceding_aliases: &HashSet<String>,
+    aliased_away: &HashMap<String, String>,
+) -> ParseResult<bool> {
     let ast::TableSource::Path(path_expr) = &table_reference.source else {
         // Derived table subqueries validate their own FROM clauses when lowered.
-        return Ok(());
+        return Ok(false);
     };
     if path_expr.path_segments.is_empty() {
         return Err(ParseError::FromClausePathInvalidTableReference);
+    }
+
+    if let Some((path, head)) = lateral_path_head(table_reference) {
+        if preceding_aliases.contains(head) {
+            if table_reference.as_clause.is_none() {
+                return Err(ParseError::FromClauseMissingAsForPathExpr);
+            }
+            return Ok(true);
+        }
+        if let Some(alias) = aliased_away.get(head) {
+            let tail = format_path_tail(path);
+            let sep = if tail.starts_with('[') { "" } else { "." };
+            return Err(ParseError::InvalidFromPath(format!(
+                "table '{head}' is aliased as '{alias}'; use '{alias}{sep}{tail}' for lateral unnest"
+            )));
+        }
     }
 
     match &path_expr.path_segments[0] {
@@ -27,7 +109,7 @@ fn check_env_ref(
                 if path_expr.path_segments.len() > 1 {
                     return Err(ParseError::FromClausePathInvalidTableReference);
                 }
-                return Ok(());
+                return Ok(false);
             }
             if !data_sources.contains_key(s) {
                 let mut available: Vec<_> = data_sources.keys().chain(ctes.keys()).cloned().collect();
@@ -42,7 +124,49 @@ fn check_env_ref(
     if path_expr.path_segments.len() > 1 && table_reference.as_clause.is_none() {
         return Err(ParseError::FromClauseMissingAsForPathExpr);
     }
-    Ok(())
+    Ok(false)
+}
+
+fn check_env_clause(
+    data_sources: &common::DataSourceRegistry,
+    ctes: &HashMap<String, types::Node>,
+    from_clause: &FromClause,
+    preceding_aliases: &mut HashSet<String>,
+    aliased_away: &mut HashMap<String, String>,
+) -> ParseResult<()> {
+    match from_clause {
+        FromClause::Tables(refs) => {
+            for table_reference in refs {
+                check_env_ref(data_sources, ctes, table_reference, preceding_aliases, aliased_away)?;
+                record_ref_scope(table_reference, preceding_aliases, aliased_away);
+            }
+            Ok(())
+        }
+        FromClause::Join {
+            left,
+            right,
+            join_type,
+            using_columns,
+            ..
+        } => {
+            check_env_clause(data_sources, ctes, left, preceding_aliases, aliased_away)?;
+            let is_lateral = check_env_ref(data_sources, ctes, right, preceding_aliases, aliased_away)?;
+            if is_lateral {
+                if matches!(join_type, JoinType::Right | JoinType::Full) {
+                    return Err(ParseError::UnsupportedJoinType(
+                        "lateral unnest is not supported on the right side of RIGHT or FULL JOIN".to_string(),
+                    ));
+                }
+                if !using_columns.is_empty() {
+                    return Err(ParseError::InvalidArguments(
+                        "JOIN ... USING is not supported with lateral unnest".to_string(),
+                    ));
+                }
+            }
+            record_ref_scope(right, preceding_aliases, aliased_away);
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn check_env(
@@ -50,11 +174,15 @@ pub(super) fn check_env(
     ctes: &HashMap<String, types::Node>,
     from_clause: &FromClause,
 ) -> ParseResult<()> {
-    let refs = from_clause.collect_table_references();
-    for table_reference in refs {
-        check_env_ref(data_sources, ctes, table_reference)?;
-    }
-    Ok(())
+    let mut preceding_aliases = HashSet::new();
+    let mut aliased_away = HashMap::new();
+    check_env_clause(
+        data_sources,
+        ctes,
+        from_clause,
+        &mut preceding_aliases,
+        &mut aliased_away,
+    )
 }
 
 fn to_bindings_for_ref(
@@ -338,10 +466,31 @@ pub(super) fn build_from_node(
             } else {
                 let mut iter = table_references.into_iter();
                 let ref0 = iter.next().ok_or(ParseError::FromClausePathInvalidTableReference)?;
+                let mut preceding_aliases = HashSet::new();
+                let mut aliased_away = HashMap::new();
+                record_ref_scope(&ref0, &mut preceding_aliases, &mut aliased_away);
                 let mut node = build_table_ref_node(ctx, ref0, true)?;
                 for table_ref in iter {
-                    let right = build_table_ref_node(ctx, table_ref, true)?;
-                    node = types::Node::CrossJoin(Box::new(node), Box::new(right));
+                    let is_lateral =
+                        lateral_path_head(&table_ref).is_some_and(|(_, head)| preceding_aliases.contains(head));
+                    record_ref_scope(&table_ref, &mut preceding_aliases, &mut aliased_away);
+                    if is_lateral {
+                        let ast::TableSource::Path(path) = table_ref.source else {
+                            unreachable!("lateral_path_head requires TableSource::Path");
+                        };
+                        let alias = table_ref.as_clause.ok_or(ParseError::FromClauseMissingAsForPathExpr)?;
+                        node = types::Node::Unnest {
+                            path,
+                            alias,
+                            idx_name: table_ref.at_clause,
+                            left_outer: false,
+                            condition: None,
+                            source: Box::new(node),
+                        };
+                    } else {
+                        let right = build_table_ref_node(ctx, table_ref, true)?;
+                        node = types::Node::CrossJoin(Box::new(node), Box::new(right));
+                    }
                 }
                 Ok(node)
             }
@@ -354,8 +503,40 @@ pub(super) fn build_from_node(
             using_columns,
         } => {
             let left_aliases = collect_aliases_from_clause(&left);
-            let right_alias = get_alias_for_ref(&right);
+            let is_lateral = lateral_path_head(&right).is_some_and(|(_, head)| left_aliases.contains(head));
             let left_node = build_from_node(ctx, *left, true)?;
+            if is_lateral {
+                let ast::TableSource::Path(path) = right.source else {
+                    unreachable!("lateral_path_head requires TableSource::Path");
+                };
+                let alias = right.as_clause.ok_or(ParseError::FromClauseMissingAsForPathExpr)?;
+                let left_outer = match join_type {
+                    JoinType::Cross | JoinType::Inner => false,
+                    JoinType::Left => true,
+                    JoinType::Right | JoinType::Full => {
+                        return Err(ParseError::UnsupportedJoinType(
+                            "lateral unnest is not supported on the right side of RIGHT or FULL JOIN".to_string(),
+                        ));
+                    }
+                };
+                let cond_formula = match join_type {
+                    JoinType::Cross => None,
+                    JoinType::Inner | JoinType::Left => {
+                        let on_expr = condition.as_ref().expect("JOIN requires ON condition");
+                        Some(parse_logic_ctx(ctx, on_expr)?)
+                    }
+                    JoinType::Right | JoinType::Full => unreachable!(),
+                };
+                return Ok(types::Node::Unnest {
+                    path,
+                    alias,
+                    idx_name: right.at_clause,
+                    left_outer,
+                    condition: cond_formula,
+                    source: Box::new(left_node),
+                });
+            }
+            let right_alias = get_alias_for_ref(&right);
             let right_node = build_table_ref_node(ctx, right, true)?;
             match join_type {
                 JoinType::Cross => Ok(types::Node::CrossJoin(Box::new(left_node), Box::new(right_node))),

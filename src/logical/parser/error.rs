@@ -36,6 +36,8 @@ pub enum ParseError {
     HavingClauseWithoutGroupBy,
     #[error("Invalid table reference in From Clause")]
     FromClausePathInvalidTableReference,
+    #[error("Invalid path in FROM clause: {0}")]
+    InvalidFromPath(String),
     #[error("Using 'as' to define an alias is required in From Clause for nested path expr")]
     FromClauseMissingAsForPathExpr,
     #[error("Unknown table '{0}'. Available tables: {1}")]

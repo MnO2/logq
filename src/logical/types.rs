@@ -42,6 +42,17 @@ pub(crate) enum Node {
     Except(Box<Node>, Box<Node>, bool),    // Rows in left not in right (bool = ALL)
     /// Wraps a non-DataSource subtree (e.g. a CTE) with a table alias scope `(alias, preserve_bare)`.
     Alias(String, bool, Box<Node>),
+    /// Lateral unnest (`FROM t AS x, x.arr AS a [AT idx]` or `LEFT/INNER JOIN x.arr AS a ON ...`):
+    /// evaluates `path` against each incoming row and emits one row per element (or a NULL-padded
+    /// row when `left_outer` is true and no elements match).
+    Unnest {
+        path: ast::PathExpr,
+        alias: String,
+        idx_name: Option<String>,
+        left_outer: bool,
+        condition: Option<Box<Formula>>,
+        source: Box<Node>,
+    },
 }
 
 impl Node {
@@ -78,6 +89,21 @@ impl Node {
             Node::Intersect(left, right, all) => Node::Intersect(Box::new(f(*left)), Box::new(f(*right)), all),
             Node::Except(left, right, all) => Node::Except(Box::new(f(*left)), Box::new(f(*right)), all),
             Node::Alias(alias, preserve_bare, source) => Node::Alias(alias, preserve_bare, Box::new(f(*source))),
+            Node::Unnest {
+                path,
+                alias,
+                idx_name,
+                left_outer,
+                condition,
+                source,
+            } => Node::Unnest {
+                path,
+                alias,
+                idx_name,
+                left_outer,
+                condition,
+                source: Box::new(f(*source)),
+            },
         }
     }
 
@@ -98,7 +124,8 @@ impl Node {
                 | Node::Offset(_, child)
                 | Node::OrderBy(_, _, child)
                 | Node::Distinct(child)
-                | Node::Alias(_, _, child) => visit(child, acc, cap),
+                | Node::Alias(_, _, child)
+                | Node::Unnest { source: child, .. } => visit(child, acc, cap),
                 Node::CrossJoin(l, r)
                 | Node::LeftJoin(l, r, _)
                 | Node::RightJoin(l, r, _)
@@ -196,6 +223,21 @@ impl Node {
             Node::Alias(alias, preserve_bare, source) => {
                 Box::new(execution::Node::Alias(alias.clone(), *preserve_bare, source.physical()))
             }
+            Node::Unnest {
+                path,
+                alias,
+                idx_name,
+                left_outer,
+                condition,
+                source,
+            } => Box::new(execution::Node::Unnest {
+                path: path.clone(),
+                alias: alias.clone(),
+                idx_name: idx_name.clone(),
+                left_outer: *left_outer,
+                condition: condition.as_deref().map(Formula::physical),
+                source: source.physical(),
+            }),
         }
     }
 }

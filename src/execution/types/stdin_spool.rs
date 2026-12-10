@@ -101,6 +101,7 @@ impl Node {
             Node::HashJoin {
                 left, right, residual, ..
             } => left.stdin_reads() + right.stdin_reads() + residual.as_deref().map_or(0, formula),
+            Node::Unnest { condition, source, .. } => source.stdin_reads() + condition.as_deref().map_or(0, formula),
         }
     }
 
@@ -259,6 +260,21 @@ impl Node {
                 *preserve,
                 Box::new(child.with_stdin_rewritten_to_file(path)),
             ),
+            Node::Unnest {
+                path: unnest_path,
+                alias,
+                idx_name,
+                left_outer,
+                condition,
+                source,
+            } => Node::Unnest {
+                path: unnest_path.clone(),
+                alias: alias.clone(),
+                idx_name: idx_name.clone(),
+                left_outer: *left_outer,
+                condition: condition.as_deref().map(|c| Box::new(rewrite_formula(c, path))),
+                source: Box::new(source.with_stdin_rewritten_to_file(path)),
+            },
             Node::CrossJoin(l, r) => Node::CrossJoin(
                 Box::new(l.with_stdin_rewritten_to_file(path)),
                 Box::new(r.with_stdin_rewritten_to_file(path)),

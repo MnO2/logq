@@ -405,6 +405,10 @@ impl Node {
                 let child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
                 child.batch_support_with_memory(child_proj.is_some(), child_scoped.as_ref(), variables, max_memory)
             }
+            Node::Unnest { .. } => Err(BatchFallback {
+                node: "Unnest",
+                reason: "lateral unnest execution is row-based".to_string(),
+            }),
         }
     }
 
@@ -421,7 +425,8 @@ impl Node {
             | Node::Offset(_, source)
             | Node::Distinct(source)
             | Node::OrderBy(_, _, source)
-            | Node::Alias(_, _, source) => source.find_datasource_format(),
+            | Node::Alias(_, _, source)
+            | Node::Unnest { source, .. } => source.find_datasource_format(),
             Node::GroupBy(_, _, source) => source.find_datasource_format(),
             _ => None,
         }
@@ -437,7 +442,8 @@ impl Node {
             | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::GroupBy(_, _, source)
-            | Node::Alias(_, _, source) => source.has_hash_join(),
+            | Node::Alias(_, _, source)
+            | Node::Unnest { source, .. } => source.has_hash_join(),
             _ => false,
         }
     }
@@ -456,7 +462,8 @@ impl Node {
             | Node::Distinct(source)
             | Node::Limit(_, source)
             | Node::Offset(_, source)
-            | Node::Alias(_, _, source) => source.prefix_requires_row_scan(),
+            | Node::Alias(_, _, source)
+            | Node::Unnest { source, .. } => source.prefix_requires_row_scan(),
             Node::HashJoin { left, .. } => left.prefix_requires_row_scan(),
             // These operators must consume all input before LIMIT can emit.
             Node::OrderBy(..) | Node::GroupBy(..) => false,
@@ -476,7 +483,8 @@ impl Node {
             | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::GroupBy(_, _, source)
-            | Node::Alias(_, _, source) => source.contains_union(),
+            | Node::Alias(_, _, source)
+            | Node::Unnest { source, .. } => source.contains_union(),
             Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
                 left.contains_union() || right.contains_union()
             }
@@ -539,6 +547,7 @@ impl Node {
             Node::Intersect(left, _, _) | Node::Except(left, _, _) => left.static_batch_output_names(),
             Node::DataSource(..)
             | Node::Alias(..)
+            | Node::Unnest { .. }
             | Node::CrossJoin(..)
             | Node::LeftJoin(..)
             | Node::RightJoin(..)

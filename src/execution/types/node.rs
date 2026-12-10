@@ -43,6 +43,14 @@ pub enum Node {
     Intersect(Box<Node>, Box<Node>, bool),
     Except(Box<Node>, Box<Node>, bool),
     Alias(String, bool, Box<Node>),
+    Unnest {
+        path: PathExpr,
+        alias: String,
+        idx_name: Option<String>,
+        left_outer: bool,
+        condition: Option<Box<Formula>>,
+        source: Box<Node>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

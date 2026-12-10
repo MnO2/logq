@@ -488,3 +488,118 @@ impl RecordStream for ProjectionStream {
         self.source.close();
     }
 }
+
+/// Lateral unnest stream (`FROM t AS x, x.arr AS a [AT idx]` / `LEFT/INNER JOIN x.arr AS a ON ...`).
+///
+/// For each incoming record from `source`, evaluates `path` against that record and emits one
+/// augmented record per element of the array (or one singleton record for a non-null scalar/object,
+/// matching PartiQL collection coercion). Empty arrays, `NULL`, and `MISSING` yield 0 rows for
+/// inner/comma unnest and 1 `NULL`-padded row when `left_outer` is true (including when an `ON`
+/// condition rejects every element).
+pub(crate) struct UnnestStream {
+    source: Box<dyn RecordStream>,
+    path: crate::syntax::ast::PathExpr,
+    alias: String,
+    idx_name: Option<String>,
+    left_outer: bool,
+    condition: Option<Formula>,
+    variables: Variables,
+    registry: Arc<FunctionRegistry>,
+    pending: std::collections::VecDeque<Record>,
+}
+
+impl UnnestStream {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        source: Box<dyn RecordStream>,
+        path: crate::syntax::ast::PathExpr,
+        alias: String,
+        idx_name: Option<String>,
+        left_outer: bool,
+        condition: Option<Formula>,
+        variables: Variables,
+        registry: Arc<FunctionRegistry>,
+    ) -> Self {
+        Self {
+            source,
+            path,
+            alias,
+            idx_name,
+            left_outer,
+            condition: condition.map(|f| f.fold_constants()),
+            variables,
+            registry,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn augment(&self, base: &Record, elem: Value, idx_val: Value) -> Record {
+        let mut vars = base.to_variables().clone();
+        vars.insert(self.alias.clone(), elem.clone());
+        if let Some(ref idx_name) = self.idx_name {
+            vars.insert(idx_name.clone(), idx_val);
+        }
+        let mut scopes = base.scopes().cloned().unwrap_or_default();
+        scopes.insert(self.alias.clone(), elem);
+        Record::new_with_variables_and_scopes(vars, Some(Box::new(scopes)))
+    }
+}
+
+impl RecordStream for UnnestStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
+    }
+
+    fn next(&mut self) -> StreamResult<Option<Record>> {
+        loop {
+            if let Some(rec) = self.pending.pop_front() {
+                return Ok(Some(rec));
+            }
+            let Some(record) = self.source.next()? else {
+                return Ok(None);
+            };
+            let outer_scope = if self.variables.is_empty() {
+                None
+            } else {
+                Some(&self.variables)
+            };
+            let val = common::types::get_value_by_path_expr_env(
+                &self.path,
+                0,
+                record.to_variables(),
+                record.scopes(),
+                outer_scope,
+            );
+            let candidates: Vec<(Value, Value)> = match val {
+                Value::Array(items) => items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| (e, Value::Int(i as i64)))
+                    .collect(),
+                Value::Null | Value::Missing => Vec::new(),
+                other => vec![(other, Value::Missing)],
+            };
+            let mut matched_any = false;
+            for (elem, idx_val) in candidates {
+                let candidate = self.augment(&record, elem, idx_val);
+                let keep = if let Some(ref cond) = self.condition {
+                    let env = EvalEnv::new(candidate.to_variables(), candidate.scopes(), outer_scope);
+                    cond.evaluate_in_env(env, &self.registry)? == Some(true)
+                } else {
+                    true
+                };
+                if keep {
+                    matched_any = true;
+                    self.pending.push_back(candidate);
+                }
+            }
+            if !matched_any && self.left_outer {
+                self.pending.push_back(self.augment(&record, Value::Null, Value::Null));
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.source.close();
+    }
+}

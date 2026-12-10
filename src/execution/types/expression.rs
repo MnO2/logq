@@ -1162,6 +1162,9 @@ impl Node {
                     || left.has_subquery_formula()
                     || right.has_subquery_formula()
             }
+            Node::Unnest { condition, source, .. } => {
+                condition.as_ref().is_some_and(|f| f.has_subquery_formula()) || source.has_subquery_formula()
+            }
         }
     }
 
@@ -1196,6 +1199,27 @@ impl Node {
                 *preserve_bare,
                 Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
             )),
+            Node::Unnest {
+                path,
+                alias,
+                idx_name,
+                left_outer,
+                condition,
+                source,
+            } => Ok(Node::Unnest {
+                path: path.clone(),
+                alias: alias.clone(),
+                idx_name: idx_name.clone(),
+                left_outer: *left_outer,
+                condition: condition
+                    .as_ref()
+                    .map(|c| {
+                        c.materialize_subqueries(variables, registry, threads, memory)
+                            .map(Box::new)
+                    })
+                    .transpose()?,
+                source: Box::new(source.materialize_subqueries(variables, registry, threads, memory)?),
+            }),
             Node::Filter(s, f) => Ok(Node::Filter(
                 Box::new(s.materialize_subqueries(variables, registry, threads, memory)?),
                 Box::new(f.materialize_subqueries(variables, registry, threads, memory)?),

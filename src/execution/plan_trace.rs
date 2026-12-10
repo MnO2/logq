@@ -322,8 +322,18 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
             let bind_str = if bindings.is_empty() {
                 String::new()
             } else {
-                let names: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
-                format!(" AS [{}]", names.join(", "))
+                let parts: Vec<String> = bindings
+                    .iter()
+                    .map(|b| {
+                        let idx = b.idx_name.as_deref().map_or(String::new(), |i| format!(" AT {i}"));
+                        if b.path_expr.path_segments.is_empty() {
+                            format!("{}{idx}", b.name)
+                        } else {
+                            format!("{} AS {}{idx}", format_path(&b.path_expr), b.name)
+                        }
+                    })
+                    .collect();
+                format!(" AS [{}]", parts.join(", "))
             };
             (format!("DataSource({}{bind_str})", format_datasource(ds)), vec![])
         }
@@ -414,6 +424,24 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
             format!("Alias({name}{})", if *preserve_bare { ", bare" } else { "" }),
             vec![child.as_ref()],
         ),
+        Node::Unnest {
+            path,
+            alias,
+            idx_name,
+            left_outer,
+            condition,
+            source,
+        } => {
+            let idx = idx_name.as_deref().map_or(String::new(), |i| format!(" AT {i}"));
+            let outer = if *left_outer { ", LEFT" } else { "" };
+            let cond = condition
+                .as_deref()
+                .map_or(String::new(), |f| format!(", ON {}", format_formula(f, vars)));
+            (
+                format!("Unnest({} AS {alias}{idx}{outer}{cond})", format_path(path)),
+                vec![source.as_ref()],
+            )
+        }
     };
     lines.push(format!("{first}{label}"));
     let count = children.len();

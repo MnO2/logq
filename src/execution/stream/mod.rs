@@ -11,8 +11,8 @@ pub use group_by::GroupByStream;
 pub(crate) use join::{CrossJoinStream, HashJoinStream, LeftJoinStream, RowHashJoinSpec};
 #[cfg(test)]
 pub(crate) use join::{JoinKey, extract_key};
-pub(crate) use scan::ProjectionStream;
 pub use scan::{FilterStream, LimitStream, MapStream, OffsetStream};
+pub(crate) use scan::{ProjectionStream, UnnestStream};
 pub(crate) use setop::{DistinctStream, ExceptStream, IntersectStream, UnionStream, build_setop_right_set};
 
 use super::datasource::RecordRead;
