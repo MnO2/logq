@@ -56,8 +56,8 @@ The binary concatenation operator `||` concatenates two strings (propagating `NU
 | --- | --- | --- |
 | `upper(s)` | 1 | Convert string to uppercase (Unicode). |
 | `lower(s)` | 1 | Convert string to lowercase (Unicode). |
-| `char_length(s)` / `character_length(s)` | 1 | Number of Unicode scalar values (`char`s) in `s`. |
-| `substring(s, start[, length])` | 2–3 | 1-based character substring (negative `start` counts from end). |
+| `char_length(s)` / `character_length(s)` / `length(s)` | 1 | Number of Unicode scalar values (`char`s) in `s`. |
+| `substring(s, start[, length])` / `substr(s, start[, length])` | 2–3 | 1-based character substring. |
 | `trim(s)` | 1 | Strip leading and trailing whitespace. |
 | `ltrim(s)` | 1 | Strip leading whitespace. |
 | `rtrim(s)` | 1 | Strip trailing whitespace. |
@@ -110,7 +110,7 @@ All timestamp functions accept both native `DateTime` values (from ELB/ALB/S3/Sq
 | `week(ts)` | 1 | ISO 8601 week number `1..53` (`Int64`). |
 | `day_of_week(ts)` | 1 | ISO day of week `1`=Monday..`7`=Sunday (`Int64`). |
 | `day_of_year(ts)` | 1 | Day of year `1..366` (`Int64`). |
-| `from_unixtime(epoch)` | 1 | Convert Unix epoch seconds (`Int64`) to UTC `DateTime`. |
+| `from_unixtime(epoch)` | 1 | Convert Unix epoch seconds (`Int64` or `Float64`) to UTC `DateTime`. |
 | `to_unixtime(ts)` | 1 | Convert `DateTime` / timestamp string to Unix epoch seconds (`Int64`). |
 | `now()` | 0 | Current UTC `DateTime`. |
 
@@ -138,6 +138,7 @@ URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column
 | Function | Arity | Description |
 | --- | --- | --- |
 | `cardinality(arr)` | 1 | Number of elements in an array (or entries in an object). |
+| `array_length(arr)` | 1 | Number of elements in an array (`Int64`). |
 | `array_sort(arr)` | 1 | Sort array elements using logq's unified value order. |
 | `array_distinct(arr)` | 1 | Deduplicate array elements preserving first occurrence. |
 | `array_contains(arr, elem)` | 2 | `true` if `arr` contains `elem`. |

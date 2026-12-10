@@ -1939,3 +1939,66 @@ fn fuzz_crash_regressions_do_not_panic() {
         let _ = query(input);
     }
 }
+
+#[test]
+fn test_select_omit_as_aliases_and_keyword_guards() {
+    let q = assert_full_parse(
+        select_query(
+            "SELECT count(*) c, k kk, a + 1 x, CAST(b AS INT) bi, CASE WHEN flag THEN 1 ELSE 0 END s, a as_col FROM it ORDER BY x DESC",
+        ),
+        "omit-AS aliases",
+    );
+    let ast::SelectClause::SelectExpressions(exprs) = q.select_clause else {
+        panic!("expected SelectExpressions");
+    };
+    let aliases: Vec<Option<&str>> = exprs
+        .iter()
+        .map(|e| match e {
+            ast::SelectExpression::Expression(_, a) => a.as_deref(),
+            ast::SelectExpression::Star => None,
+        })
+        .collect();
+    assert_eq!(
+        aliases,
+        vec![Some("c"), Some("kk"), Some("x"), Some("bi"), Some("s"), Some("as_col")]
+    );
+
+    // SQL clause keywords must never be consumed as bare aliases.
+    for sql in [
+        "SELECT a FROM it",
+        "SELECT a FROM it WHERE b = 1",
+        "SELECT a FROM it GROUP BY a",
+        "SELECT a FROM it ORDER BY a",
+        "SELECT a FROM it LIMIT 1",
+        "SELECT a FROM it OFFSET 1",
+        "SELECT a FROM it UNION SELECT b FROM it",
+        "SELECT a FROM it INTERSECT SELECT b FROM it",
+        "SELECT a FROM it EXCEPT SELECT b FROM it",
+    ] {
+        let parsed = assert_full_parse(query(sql), sql);
+        let ast::Query::Select(stmt) = parsed else {
+            continue;
+        };
+        let ast::SelectClause::SelectExpressions(exprs) = stmt.select_clause else {
+            panic!("{sql}");
+        };
+        assert!(
+            matches!(exprs.as_slice(), [ast::SelectExpression::Expression(_, None)]),
+            "unexpected alias in {sql}: {exprs:?}"
+        );
+    }
+
+    // Glued tokens, reserved AS target, and bare aliases inside function calls remain errors.
+    for bad in [
+        "SELECT 1abc FROM it",
+        "SELECT a AS from FROM it",
+        "SELECT upper(a b) FROM it",
+        "SELECT * it",
+    ] {
+        let parsed = query(bad);
+        assert!(
+            parsed.is_err() || !parsed.unwrap().0.trim().is_empty(),
+            "expected parse error for `{bad}`"
+        );
+    }
+}

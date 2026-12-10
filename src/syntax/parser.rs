@@ -434,7 +434,7 @@ fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>>
                     ws0,
                     terminated(tag_no_case("distinct"), alt((ws1, map(peek(tag("(")), |_| ())))),
                 )),
-                opt(select_expression_list),
+                opt(func_arg_list),
                 ws0,
             )),
             tag(")"),
@@ -509,7 +509,7 @@ fn expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>
     Ok((i1, expr))
 }
 
-fn select_expression(i: &str) -> IResult<&str, ast::SelectExpression, nom::error::Error<&str>> {
+fn func_arg_expression(i: &str) -> IResult<&str, ast::SelectExpression, nom::error::Error<&str>> {
     preceded(
         ws0,
         alt((
@@ -523,6 +523,45 @@ fn select_expression(i: &str) -> IResult<&str, ast::SelectExpression, nom::error
             ),
         )),
     )(i)
+}
+
+fn func_arg_list(i: &str) -> IResult<&str, Vec<SelectExpression>, nom::error::Error<&str>> {
+    terminated(separated_list0(preceded(ws0, char(',')), func_arg_expression), ws0)(i)
+}
+
+fn select_expression(i: &str) -> IResult<&str, ast::SelectExpression, nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
+    if let Ok((rest, _)) = char::<_, nom::error::Error<&str>>('*')(i) {
+        return Ok((rest, ast::SelectExpression::Star));
+    }
+    let (i1, expr) = parse_expression_at_precedence(i, 1, &PRECEDENCE_TABLE)?;
+    let consumed = &i[..i.len() - i1.len()];
+    let had_ws_before = consumed.ends_with(|c: char| c.is_whitespace())
+        || consumed.ends_with("*/")
+        || i1.starts_with(|c: char| c.is_whitespace())
+        || i1.starts_with("--")
+        || i1.starts_with("/*");
+    let (i2, _) = ws0(i1)?;
+    match preceded(tuple((tag_no_case("as"), ws1)), identifier)(i2) {
+        Ok((rest, alias)) => {
+            return Ok((
+                rest,
+                ast::SelectExpression::Expression(Box::new(expr), Some(alias.to_string())),
+            ));
+        }
+        Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
+        Err(nom::Err::Incomplete(n)) => return Err(nom::Err::Incomplete(n)),
+        Err(nom::Err::Error(_)) => {}
+    }
+    if had_ws_before {
+        if let Ok((rest, alias)) = non_keyword_table_alias(i2) {
+            return Ok((
+                rest,
+                ast::SelectExpression::Expression(Box::new(expr), Some(alias.to_string())),
+            ));
+        }
+    }
+    Ok((i2, ast::SelectExpression::Expression(Box::new(expr), None)))
 }
 
 fn select_expression_list(i: &str) -> IResult<&str, Vec<SelectExpression>, nom::error::Error<&str>> {

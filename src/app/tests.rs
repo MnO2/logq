@@ -3546,3 +3546,57 @@ fn table_output_batch_row_and_spill_match_byte_for_byte() {
         "table output must not emit partial rows before a runtime error"
     );
 }
+
+#[test]
+fn omit_as_aliases_and_function_aliases_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aliases.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"s\":\"héllo\",\"arr\":[1,2,3],\"ts\":1515734740.494}\n",
+            "{\"s\":\"world\",\"arr\":[],\"ts\":0.0}\n",
+            "{\"s\":null,\"arr\":null,\"ts\":null}\n",
+        ),
+    )
+    .unwrap();
+    let mut ds = common::types::DataSourceRegistry::new();
+    ds.insert(
+        "it".into(),
+        common::types::DataSource::File(path, "jsonl".into(), "it".into()),
+    );
+
+    let rows = run_to_vec(
+        "SELECT length(s) len, substr(s, 2, 3) sub3, substr(s, 2) sub_rest, array_length(arr) alen, from_unixtime(ts) dt FROM it",
+        ds.clone(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][0], ("len".into(), Value::Int(5)));
+    assert_eq!(rows[0][1], ("sub3".into(), Value::String("éll".into())));
+    assert_eq!(rows[0][2], ("sub_rest".into(), Value::String("éllo".into())));
+    assert_eq!(rows[0][3], ("alen".into(), Value::Int(3)));
+    assert_eq!(
+        rows[0][4],
+        (
+            "dt".into(),
+            Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.494Z").unwrap())
+        )
+    );
+    assert_eq!(rows[1][0], ("len".into(), Value::Int(5)));
+    assert_eq!(rows[1][3], ("alen".into(), Value::Int(0)));
+    assert_eq!(rows[2][0], ("len".into(), Value::Null));
+    assert_eq!(rows[2][3], ("alen".into(), Value::Null));
+    assert_eq!(rows[2][4], ("dt".into(), Value::Null));
+
+    // Omitted AS in GROUP BY / aggregate query (`SELECT count(*) c`).
+    let agg = run_to_vec(
+        "SELECT count(*) c, length(s) l FROM it GROUP BY length(s) ORDER BY c DESC",
+        ds,
+        1,
+    )
+    .unwrap();
+    assert_eq!(agg[0][0], ("c".into(), Value::Int(2)));
+    assert_eq!(agg[0][1], ("l".into(), Value::Int(5)));
+}

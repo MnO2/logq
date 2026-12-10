@@ -786,7 +786,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         },
     )?;
 
-    // from_unixtime: from_unixtime(epoch) -> DateTime
+    // from_unixtime: from_unixtime(epoch) -> DateTime (accepts Int or Float seconds)
     registry.register(FunctionDef {
         name: "from_unixtime".to_string(),
         arity: Arity::Exact(1),
@@ -796,6 +796,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 let fixed = chrono::DateTime::from_timestamp(*epoch, 0)
                     .ok_or(ExpressionError::InvalidArguments)?
                     .fixed_offset();
+                Ok(Value::DateTime(fixed))
+            }
+            Value::Float(epoch) => {
+                let fixed = float_epoch_to_datetime(epoch.into_inner()).ok_or(ExpressionError::InvalidArguments)?;
                 Ok(Value::DateTime(fixed))
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -819,6 +823,22 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     Ok(())
+}
+
+/// Convert a finite Unix epoch in seconds (possibly fractional or negative) to UTC `DateTime`,
+/// rounding fractional seconds to microseconds to avoid IEEE-754 binary64 decimal artifacts.
+pub(crate) fn float_epoch_to_datetime(epoch: f64) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if !epoch.is_finite() || !(-9.0e12..=9.0e12).contains(&epoch) {
+        return None;
+    }
+    let secs_f = epoch.floor();
+    let mut secs = secs_f as i64;
+    let mut micros = ((epoch - secs_f) * 1_000_000.0).round() as u32;
+    if micros >= 1_000_000 {
+        secs = secs.checked_add(1)?;
+        micros -= 1_000_000;
+    }
+    chrono::DateTime::from_timestamp(secs, micros * 1_000).map(|dt| dt.fixed_offset())
 }
 
 #[cfg(test)]

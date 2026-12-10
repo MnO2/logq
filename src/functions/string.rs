@@ -83,36 +83,54 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         },
     )?;
 
-    // substring: SUBSTRING(str, start) or SUBSTRING(str, start, length)
-    // SQL SUBSTRING uses 1-based indexing
+    // length: alias for char_length
     registry.register_builtin(
-        BuiltinKernel::Substring,
+        BuiltinKernel::CharLength,
         FunctionDef {
-            name: "substring".to_string(),
-            arity: Arity::Range(2, 3),
+            name: "length".to_string(),
+            arity: Arity::Exact(1),
             null_handling: NullHandling::Propagate,
             func: Box::new(|args| match &args[0] {
-                Value::String(s) => {
-                    let start = match &args[1] {
-                        Value::Int(i) => i.saturating_sub(1).max(0) as usize, // 1-based to 0-based
-                        _ => return Err(ExpressionError::InvalidArguments),
-                    };
-                    if args.len() == 3 {
-                        let len = match &args[2] {
-                            Value::Int(i) => (*i).max(0) as usize,
-                            _ => return Err(ExpressionError::InvalidArguments),
-                        };
-                        let result: String = s.chars().skip(start).take(len).collect();
-                        Ok(Value::String(result.into()))
-                    } else {
-                        let result: String = s.chars().skip(start).collect();
-                        Ok(Value::String(result.into()))
-                    }
-                }
+                Value::String(s) => i64::try_from(s.chars().count())
+                    .map(Value::Int)
+                    .map_err(|_| ExpressionError::NumericOverflow),
                 _ => Err(ExpressionError::InvalidArguments),
             }),
         },
     )?;
+
+    // substring & substr: SUBSTRING(str, start) or SUBSTRING(str, start, length)
+    // SQL SUBSTRING uses 1-based indexing
+    for name in ["substring", "substr"] {
+        registry.register_builtin(
+            BuiltinKernel::Substring,
+            FunctionDef {
+                name: name.to_string(),
+                arity: Arity::Range(2, 3),
+                null_handling: NullHandling::Propagate,
+                func: Box::new(|args| match &args[0] {
+                    Value::String(s) => {
+                        let start = match &args[1] {
+                            Value::Int(i) => i.saturating_sub(1).max(0) as usize, // 1-based to 0-based
+                            _ => return Err(ExpressionError::InvalidArguments),
+                        };
+                        if args.len() == 3 {
+                            let len = match &args[2] {
+                                Value::Int(i) => (*i).max(0) as usize,
+                                _ => return Err(ExpressionError::InvalidArguments),
+                            };
+                            let result: String = s.chars().skip(start).take(len).collect();
+                            Ok(Value::String(result.into()))
+                        } else {
+                            let result: String = s.chars().skip(start).collect();
+                            Ok(Value::String(result.into()))
+                        }
+                    }
+                    _ => Err(ExpressionError::InvalidArguments),
+                }),
+            },
+        )?;
+    }
 
     // trim: trim whitespace from both ends
     registry.register_builtin(

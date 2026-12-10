@@ -1120,3 +1120,34 @@ fn test_date_add_and_diff_extended_units() {
         );
     }
 }
+
+#[test]
+fn test_from_unixtime_float_and_edges() {
+    use ordered_float::OrderedFloat;
+    let r = make_registry();
+    assert_eq!(
+        r.call("from_unixtime", &[Value::Float(OrderedFloat(1515734740.494))]),
+        Ok(make_datetime("2018-01-12T05:25:40.494Z"))
+    );
+    assert_eq!(
+        r.call("from_unixtime", &[Value::Float(OrderedFloat(0.0))]),
+        Ok(make_datetime("1970-01-01T00:00:00Z"))
+    );
+    assert_eq!(
+        r.call("from_unixtime", &[Value::Float(OrderedFloat(-0.5))]),
+        Ok(make_datetime("1969-12-31T23:59:59.500Z"))
+    );
+    assert_eq!(
+        r.call("from_unixtime", &[Value::Float(OrderedFloat(-0.0000001))]),
+        Ok(make_datetime("1970-01-01T00:00:00Z"))
+    );
+    assert!(
+        r.call("from_unixtime", &[Value::Float(OrderedFloat(f64::NAN))])
+            .is_err()
+    );
+    assert!(
+        r.call("from_unixtime", &[Value::Float(OrderedFloat(f64::INFINITY))])
+            .is_err()
+    );
+    assert!(r.call("from_unixtime", &[Value::Float(OrderedFloat(1e30))]).is_err());
+}

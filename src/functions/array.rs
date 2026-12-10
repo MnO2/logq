@@ -198,6 +198,19 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
+    // array_length: Return length of an array
+    registry.register(FunctionDef {
+        name: "array_length".to_string(),
+        arity: Arity::Exact(1),
+        null_handling: NullHandling::Propagate,
+        func: Box::new(|args| match &args[0] {
+            Value::Array(arr) => i64::try_from(arr.len())
+                .map(Value::Int)
+                .map_err(|_| ExpressionError::NumericOverflow),
+            _ => Err(ExpressionError::InvalidArguments),
+        }),
+    })?;
+
     // flatten: Flatten nested arrays one level
     registry.register(FunctionDef {
         name: "flatten".to_string(),
