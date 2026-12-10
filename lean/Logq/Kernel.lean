@@ -9,7 +9,7 @@ A computed projection is specified row by row (`BatchExpressionOperator`,
 `src/execution/batch_project.rs`): for each active row in order, the SELECT-list expressions
 are evaluated left to right, each depth first, and the first evaluation that fails ends the
 batch — the rows before that row are passed on, then its error is raised. The kernels of
-`src/execution/batch_kernels.rs` evaluate one expression over the whole batch instead. This
+`src/execution/batch_kernels/` evaluate one expression over the whole batch instead. This
 file proves that they compute the same thing.
 
 ## Results
@@ -128,7 +128,7 @@ theorem IsFirst.congr {f g : Nat → Option ε} {n : Nat} {r : Option (Nat × ε
 
 /-! ## The frontier -/
 
-/-- `Frontier` in `src/execution/batch_kernels.rs`: the rows from `limit` on are dead, and
+/-- `Frontier` in `src/execution/batch_kernels/mod.rs`: the rows from `limit` on are dead, and
 `error` is the error of row `limit` once a failure has been found. -/
 structure Frontier (ε : Type) where
   limit : Nat
@@ -305,7 +305,7 @@ section Truth
 
 variable {α : Type}
 
-/-- `truth` in `batch_kernels.rs`: the TRUE rows of a formula among the rows `act` before the
+/-- `truth` in `batch_kernels/mod.rs`: the TRUE rows of a formula among the rows `act` before the
 frontier. The bitmap evaluator of WHERE answers when no row fails; when it reports a failure
 the formula is evaluated row by row up to the first failing row. -/
 def truthColumn (leaf : α → Nat → Except ε Truth) (leafB : α → (Nat → Bool) → Option Form.PT)
@@ -623,7 +623,7 @@ that is used of it is that it leaves an `i64` unchanged. -/
 def arithData (wrap : Int → Int) (op : ArithOp) (x y : Int) : Int :=
   if byZero op y then 0 else wrap (exactOp op x y)
 
-/-- The `Int64` arm of `arithmetic` in `batch_kernels.rs` for `n` rows. The first pass fills
+/-- The `Int64` arm of `arithmetic` in `batch_kernels/arithmetic.rs` for `n` rows. The first pass fills
 every row — also NULL, MISSING and inactive ones, from whatever data they hold — and records
 whether any row overflowed. Only then does the second pass look for the first row that is
 evaluated (active, present in both operands, not a division by zero) and overflows. -/
@@ -796,7 +796,7 @@ theorem arithColumn_spec (wrap : Int → Int) (hwrap : ∀ r, inI64 r = true →
 /-! ## Dictionary-encoded string kernels (`TypedColumn::DictUtf8`)
 
 Models `map_string_unary` (`lower`, `upper`, `trim`, `ltrim`, `rtrim`, `substring`, `char_length`)
-in `src/execution/batch_kernels.rs`, which evaluates a pure function once per unique dictionary
+in `src/execution/batch_kernels/string.rs`, which evaluates a pure function once per unique dictionary
 entry instead of once per row while sharing the `codes`, `null`, and `missing` buffers. -/
 
 /-- A dictionary-encoded string column (`TypedColumn::DictUtf8`). -/

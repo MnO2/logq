@@ -15,9 +15,10 @@ Implementation decisions finalized during adoption:
   `f64`, and guarded `(H2)` interior prefix-sort encoding.
 - **Aggregate `SUM` / `AVG`**: integer-only `SUM` accumulates in exact checked 2-limb `i128`
   state (keeping `AccumulatorState <= 40` bytes) with checked `Int64` finalization across every
-  partition layout. Mixed/float `SUM` and `AVG` return `Float64` and retain parallel `f64`
-  partial-sum merging (matching DuckDB), verified 0-ULP bit-for-bit against the chunked Lean
-  reference interpreter (`runQueryChunked` / `runMultiQueryChunked`).
+  partition layout. Mixed/float `SUM`, `AVG`, and `AVG(DISTINCT)` return `Float64` and use
+  exact order-independent Kulisch summation (`ExactFloatSum`), guaranteeing identical binary64
+  bits across threads, shard boundaries, and `--max-memory` spill (verified 0-ULP bit-for-bit
+  against `Logq.ExactSum` in the Lean reference interpreter).
 - **Strict JSON / input parsing**: integers outside `i64::MIN..=i64::MAX` (including `u64 > i64::MAX`)
   and non-finite floats (`1e309`) return explicit numeric-range errors even inside pruned/ignored
   fields; `-0` becomes `Float64(-0.0)`; `serde_json`'s `float_roundtrip` feature is enabled for

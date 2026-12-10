@@ -170,9 +170,11 @@ select * from it where user_id in (select id from vip_users)
 select * from it where exists (select 1 from alerts where severity = 'high')
 select * from it where c is null or d is missing
 
+-- Searched and simple CASE expressions
 select case when elb_status_code = '200' then 'ok'
             when elb_status_code = '500' then 'error'
-            else 'other' end as status
+            else 'other' end as status,
+       case elb_status_code when '200' then 1 else 0 end as is_ok
 from it
 ```
 
@@ -218,15 +220,18 @@ select service, sum(bytes) as total from it group by service order by count(*) d
 ### JOINs, Subqueries, and Set Operations
 
 ```sql
--- INNER, LEFT [OUTER], RIGHT [OUTER], FULL [OUTER], CROSS, and comma joins (with optional AS aliases & residuals)
+-- INNER, LEFT [OUTER], RIGHT [OUTER], FULL [OUTER], CROSS, and comma joins
+-- (with optional AS aliases, ON residuals, or USING (col1, ...))
 select req.path, rt.service
 from requests req
 left join routes as rt
   on req.route_id = rt.id and req.status >= rt.min_status
+select * from requests join routes using (route_id)
 
--- Derived tables in FROM / JOIN, plus scalar, IN, and EXISTS subqueries (non-correlated)
+-- Derived tables in FROM / JOIN, plus full-query scalar, IN, and EXISTS subqueries (non-correlated)
 select sub.service, sub.n from (select service, count(*) as n from it group by service) as sub where sub.n > 10
 select * from it where sent_bytes > (select avg(sent_bytes) from it)
+select * from it where sent_bytes = (select sent_bytes from it order by sent_bytes desc limit 1)
 select * from it where route_id not in (select id from ignored_routes)
 
 -- Set operations (DISTINCT default — deduplicating UNION, INTERSECT, and EXCEPT — or ALL)
@@ -244,6 +249,7 @@ For JSONL objects such as `{"a": 1, "b": "hello", "d": [0, 1, 2], "e": {"f": {"g
 
 ```sql
 select e.f.g, d[0] from it              -- nested path & array index
+select it['@timestamp'], headers['x-forwarded-for'] from it -- bracketed string keys
 select d[*] from it                     -- array wildcard
 select e.* from it                      -- object wildcard
 select x, count(*) from it group by d[0] as x
@@ -260,7 +266,7 @@ select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 
 `CAST` targets are `int`/`integer`, `float`, `varchar`/`string`, `boolean`/`bool`, and `timestamp` (alias `datetime`). The date and time functions and `CAST(x AS TIMESTAMP)` read ISO 8601 / RFC 3339 text: `YYYY-MM-DD`, optionally followed by `T` (or `t`, or a space) and `hh:mm:ss` with an optional `.` fraction, then an optional offset `Z`, `+hh:mm`, `+hhmm` or `+hh` (or `-`), possibly after a space, so logq's own output (`2026-07-11 00:05:00 +00:00`) reads back. Without an offset a timestamp is UTC; a date alone is its midnight. Leap seconds (`23:59:60`) and a comma before the fraction are rejected, as in DuckDB. Text that is not a timestamp is an error in row order (`Type Mismatch` for a cast, `Invalid Arguments` for a function); `try_cast` gives `NULL` instead. Timestamps keep their offset: grouping compares instants and `time_bucket`, `date_trunc`, and `date_part` work on the timestamp's own clock, while DuckDB's `::timestamp` drops the offset, so the two agree whenever a column uses one offset throughout. `date_trunc`, `date_add`, `date_diff`, and `date_part` accept both singular and plural unit names case-insensitively: `date_trunc` and `date_add` accept `second`, `minute`, `hour`, `day`, `week` (ISO Monday), `month`, `quarter`, and `year`; `date_part` also accepts `millisecond` (`0..999`, matching `millisecond()`), `dow`/`dayofweek` (0=Sunday..6=Saturday), `isodow`/`day_of_week` (1=Monday..7=Sunday), `doy`/`dayofyear`/`day_of_year` (1..366), and `epoch`. `date_diff` accepts `second`, `minute`, `hour`, `day`, and `week` and measures **elapsed whole units** truncated toward zero (unlike DuckDB's calendar-boundary count).
 
-**Scalar functions (136 built-ins):** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_path_segments`, `url_path_bucket`, `time_bucket`, `date_part`, `date_trunc`, `date_add`, `date_diff`, `from_unixtime`, `to_unixtime`, `now`, `host_name`, `host_port`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`, plus math, bitwise, string, regex, array, map/object, JSON, and formatting functions — see [docs/functions.md](docs/functions.md) for the complete reference.
+**Scalar functions (139 built-ins):** `url_host`, `url_port`, `url_path`, `url_fragment`, `url_query`, `url_extract_parameter`, `url_path_segments`, `url_path_bucket` (all accepting both `HttpRequest` and plain URL strings), `cidr_match`, `is_private_ip`, `host_name`, `host_port` (accepting `Host` and `'host:port'` strings), `time_bucket`, `date_part`, `date_trunc`, `date_add`, `date_diff`, `from_unixtime`, `to_unixtime`, `now`, `upper`, `lower`, `char_length`, `substring`, `trim`, `split_part`, `regexp_like`, `abs`, `round`, `floor`, `ceil`, plus math, bitwise, string, regex, array, map/object, JSON, and formatting functions — see [docs/functions.md](docs/functions.md) for the complete reference.
 
 **Aggregate functions:** `count(*)` / `count([distinct] expr)`, `sum([distinct] expr)`, `avg([distinct] expr)`, `min(expr)`, `max(expr)`, `first(expr)`, `last(expr)`, `percentile_disc(p) within group (order by expr)`, `approx_percentile(p) within group (order by expr)`, `approx_count_distinct(expr)`.
 
@@ -304,8 +310,10 @@ logq explain 'select service, count(*) from it group by service' --table it:json
 # top-N or full sort, row fallbacks), with the row count and elapsed time
 logq explain --analyze 'select service, count(*) from it group by service' --table it:jsonl=app.jsonl
 
-# Inspect built-in schema for elb, alb, s3, or squid
+# Inspect built-in schema for elb, alb, s3, squid, clf, combined, or a custom --format-file
 logq schema elb
+logq schema combined
+logq schema regex --format-file examples/formats/nginx-combined.toml
 ```
 
 ## Numeric Semantics and Compatibility
@@ -318,12 +326,12 @@ logq schema elb
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **359 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation, batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown, `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`) and Grace Hash Join, `FULL OUTER JOIN` equivalence & filter-pushdown counterexamples, `ColumnScope` / unmatched `LEFT`/`RIGHT`/`FULL` JOIN shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **366 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation (including error-preserving constant folding and short-circuit/two-valued splitting), batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown (including `COUNT(*)`/`COUNT(expr)` vs numeric constants), `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`), parallel `FULL OUTER JOIN` probe, and Grace Hash Join, join pure-prefix semi-filter pushdown with fallible residuals, `ColumnScope` / unmatched `LEFT`/`RIGHT`/`FULL` JOIN shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
 The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table (including `ILIKE`, unary `-`, `%`, `NULLS FIRST`/`NULLS LAST`, `ORDER BY` expressions/aliases & 1-based ordinals, `FROM it [AS] t` aliases, compound aggregates with `HAVING` aliases, and `SELECT VALUE ... ORDER BY`), `HAVING`, `SELECT * [FROM it [AS] t]` (mixed clean/dirty JSONL, byte-exact against the row oracle), fixed-format file/stdin/shards parity, 2- and 3-table chained join (including bare-column `RIGHT JOIN` and `FULL OUTER JOIN`), CTE, subquery, and heterogeneous-column set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. In addition, [`scripts/duckdb_diff_fuzz.py`](scripts/duckdb_diff_fuzz.py) runs randomized SQL differential fuzzing directly against DuckDB across row, batch, parallel, and spill pipelines. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (359 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (366 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

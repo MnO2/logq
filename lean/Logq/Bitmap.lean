@@ -9,8 +9,8 @@ meets a bit-list specification.
   `unpack_to_bytes` and `pack_from_bytes`.
 * `src/simd/selection.rs`: `SelectionVector::{All, Bitmap}` with `any_active`,
   `count_active`, `to_bitmap` and `is_active`.
-* `src/simd/kernels.rs`: the `filter_*_i32` and `filter_*_f32` byte kernels,
-  `filter_ge_i32_to_bitmap`, `filter_eq_i32_to_bitmap`, `sum_i32_selected` and
+* `src/simd/kernels.rs`: the `filter_*_i64` and `filter_*_f64` byte kernels,
+  `filter_ge_i64_to_bitmap`, `filter_eq_i64_to_bitmap`, `sum_i64_selected` and
   `count_selected`.
 
 ## How the model follows the Rust

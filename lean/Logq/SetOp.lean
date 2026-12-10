@@ -6,7 +6,7 @@ import Logq.Distinct
 
 A Lean 4 model of `BatchUnionOperator`, `BatchIntersectOperator`, and `BatchExceptOperator`
 (`src/execution/batch_setop.rs`), together with the row-pipeline operators (`UnionStream`,
-`IntersectStream`, `ExceptStream`, `DistinctStream` in `src/execution/stream.rs`).
+`IntersectStream`, `ExceptStream`, `DistinctStream` in `src/execution/stream/setop.rs`).
 
 ## Model
 

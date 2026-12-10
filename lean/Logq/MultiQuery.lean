@@ -289,7 +289,7 @@ def runFullJoinBody (leftKey : Row → List Value) (rightKey : Row → List Valu
 
 /-- Execute a `JOIN` query using `Logq.Join.buildTable` and `Logq.Join.probeRow` / `hashJoin`.
 `RIGHT JOIN` is lowered by swapping probe and build sides as a `LEFT JOIN`, matching
-`src/logical/parser.rs`. Unmatched rows omit the unmatched side's prefixed attributes so
+`src/logical/parser/`. Unmatched rows omit the unmatched side's prefixed attributes so
 qualified lookups (`b.col` / `a.col`) evaluate to `Value.missing`, matching `apply_path_to_value`
 on a NULL-padded alias slot. -/
 def runJoin (env : TableEnv) (kind : JoinKind) (leftTbl rightTbl : String)
@@ -435,7 +435,7 @@ def aggFoldChunks (foldOne : ∀ {σ : Type}, (σ → Row → Except EvalError (
     return g.rep ++ vals
 
 /-- Execute a left-deep 3-table chained join `((t1 <kind1> t2) <kind2> t3)`, sequentially or
-chunked along the leftmost probe table (matching `src/logical/parser.rs` and `pipeline/planner.rs`). -/
+chunked along the leftmost probe table (matching `src/logical/parser/` and `pipeline/planner.rs`). -/
 def runJoin3Body (env : TableEnv) (chunksOpt : Option ChunkEnv)
     (kind1 : JoinKind) (t1 t2 : String) (keys1 : List (String × String)) (res1 : Option Cond)
     (kind2 : JoinKind) (t3 : String) (keys2 : List (String × String)) (res2 : Option Cond)

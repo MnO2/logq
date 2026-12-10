@@ -7,7 +7,7 @@ import Logq.GroupMerge
 
 A Lean 4 model of `BatchHashJoinOperator` and `HashJoinProbeOp`
 (`src/execution/batch_hash_join/`, `src/execution/pipeline/`), together with
-the reference nested-loop join semantics (`HashJoinStream`, `src/execution/stream.rs`).
+the reference nested-loop join semantics (`HashJoinStream`, `src/execution/stream/join.rs`).
 
 ## Model
 

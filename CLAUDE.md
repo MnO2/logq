@@ -7,11 +7,11 @@ logq is a Rust CLI tool implementing a PartiQL subset for JSONL, CSV, TSV, ELB, 
 - **App / CLI** (`src/main.rs`, `src/app/`): CLI commands (`query`, `explain`, `schema`), parse → plan → execute orchestration (`mod.rs`), diagnostics (`diagnostics.rs`), JSON/CSV writers (`output.rs`), batch-native parallel output (`batch_output.rs`)
 - **Parser** (`src/syntax/`): nom-based parser producing AST nodes and desugaring (`BETWEEN`, `COALESCE`, `NULLIF`)
 - **Logical Planner & Optimizer** (`src/logical/`): AST → logical plan tree, `HAVING` binding, verified optimizer passes (`optimizer.rs`), physical plan conversion
-- **Physical Executor** (`src/execution/`): Pull execution through `RecordStream` and typed `BatchStream` operators, unified morsel-parallel pipeline (`pipeline/`), columnar formats (`json_batch_scan.rs`, `csv_batch_scan.rs`, `regex_batch_scan.rs`, `batch_scan.rs`), modular `batch_groupby/` & `batch_hash_join/`, and LZ4 external spill (`spill.rs`, `sort_spill.rs`)
+- **Physical Executor** (`src/execution/`): Pull execution through `RecordStream` and typed `BatchStream` operators, unified morsel-parallel pipeline (`pipeline/`), columnar formats (`json_batch_scan.rs`, `csv_batch_scan.rs`, `regex_batch_scan.rs`, `batch_scan.rs`), modular `batch_groupby/` & `batch_hash_join/`, and LZ4 external spill (`spill/`, `sort_spill.rs`)
 - **Common Types** (`src/common/`): `Value` enum, path evaluation, data sources
 - **Functions** (`src/functions/`): Scalar registry and bound function handles
 - **Typed Kernels** (`src/simd/`): Bitmaps, selection vectors, padded columns, numeric kernels
-- **Lean Model** (`lean/`): 359 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
+- **Lean Model** (`lean/`): 366 audited Lean 4 theorems and the differential-test reference interpreter (`logq-model`)
 
 See `docs/architecture.md` for pipeline selection, source ownership, numeric representation, and memory/spill behavior.
 
@@ -41,7 +41,7 @@ When changing semantics covered by `lean/` (see `docs/verification.md`), update 
 ## Execution Invariants
 
 - Preserve `NULL`/`MISSING`, field presence, numeric types, and output ordering across row, batch, parallel, and spilled pipelines at every thread setting.
-- Runtime numbers are signed `Int64` and IEEE 754 binary64 `Float64`. Cross-type equality, hashing, grouping, joins, and ordering are unified without rounding `i64` through `f64` (`Int64(n) == Float64(n as f64)`, `Int64(0) == Float64(0.0) == Float64(-0.0)`). Integer-only `SUM` uses checked `i128` accumulation with checked `Int64` finalization; mixed/float `SUM`, `AVG`, and `AVG(DISTINCT)` use exact order-independent Kulisch binary64 summation (`ExactFloatSum`) returning `Float64`. Parsers reject integers outside `i64::MIN..=i64::MAX` and non-finite floats (including in pruned/ignored fields) with exact binary64 round-trip parsing.
+- Runtime numbers are signed `Int64` and IEEE 754 binary64 `Float64`. Cross-type equality, hashing, grouping, joins, and ordering are unified without rounding `i64` through `f64` (`Int64(n) == Float64(x)` iff `x` is exact integral equal to `n`, and `Int64(0) == Float64(0.0) == Float64(-0.0)`). Integer-only `SUM` uses checked `i128` accumulation with checked `Int64` finalization; mixed/float `SUM`, `AVG`, and `AVG(DISTINCT)` use exact order-independent Kulisch binary64 summation (`ExactFloatSum`) returning `Float64`. Parsers reject integers outside `i64::MIN..=i64::MAX` and non-finite floats (including in pruned/ignored fields) with exact binary64 round-trip parsing.
 - Required-field pruning reduces retained values while still validating ignored JSON/CSV/regex fields in consumed lines.
 - `LIMIT` and `OFFSET` must remain demand-driven where later input or expression errors would otherwise become observable.
 - Input files must not change during a query. Plain files are read through per-worker windows (`FileRangeReader`), never memory-mapped. Parallel queues and cancellation must remain bounded and must not hide earlier errors.

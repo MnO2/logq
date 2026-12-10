@@ -10,7 +10,7 @@ src/                    the logq crate
   logical/              logical plan, HAVING binding, verified optimizer passes, physical conversion
   execution/            row (RecordStream) and batch (BatchStream) operators, readers,
                         morsel-parallel pipeline (pipeline/), batch_groupby/, batch_hash_join/,
-                        LZ4 external spill (spill.rs, sort_spill.rs), memory accounting
+                        LZ4 external spill (spill/, sort_spill.rs), memory accounting
   functions/            scalar function registry and implementations
   simd/                 bitmaps, selection vectors, padded columns, typed kernels
   common/               runtime Value and shared types
@@ -24,7 +24,7 @@ examples/               diagnostic probes (bench-internals) and example format f
 scripts/
   bench_e2e/            answer-checked end-to-end benchmark harness (Python)
   verify.sh             Lean proofs + full test suite with the differential test required
-fuzz/                   cargo-fuzz target for the parser
+fuzz/                   cargo-fuzz targets (parse_query, json_scan, canonical_json)
 data/                   small sample logs used by tests and examples
 docs/                   guides, dated performance reports, specifications (see docs/README.md)
 ```
@@ -57,4 +57,4 @@ Rust 1.85 is the MSRV (checked in CI). The Lean toolchain is pinned in `lean/lea
 
 1. Bump `version` in `Cargo.toml`, refresh `Cargo.lock`, and promote `Unreleased` sections in `CHANGELOG.md` under `## X.Y.Z - YYYY-MM-DD`.
 2. Commit as `release: prepare version X.Y.Z`, tag `vX.Y.Z`, push the branch, then the tag (triggers `.github/workflows/release.yml`).
-3. Publish to crates.io from a clean `git worktree` at the tag so untracked files are never packaged (`benches/`, `data/`, and `lean/` are excluded from the crate).
+3. Publish to crates.io from a clean `git worktree` at the tag so untracked files are never packaged (`benches/`, `docs/`, `fuzz/`, `lean/`, `scripts/`, and `tests/` are excluded from the crate via `Cargo.toml`, while `data/` is kept for unit tests).

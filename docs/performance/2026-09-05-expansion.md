@@ -3,8 +3,8 @@
 This milestone tests the next set of performance hypotheses against the already
 optimized `0d21af7` baseline. It implements direct JSON column construction and
 bound batch expressions, fixes computed aggregate inputs and cardinality
-narrowing, and retains experiments that can be reproduced. The
-[execution plan](../plans/2026-09-05-performance-expansion.md) lists acceptance
+narrowing, and retains experiments that can be reproduced. The archived
+2026-09-05 performance expansion plan listed acceptance
 criteria and the subsequent architecture work.
 
 ## Changes and correctness boundaries
@@ -272,8 +272,8 @@ There is no established broad fixed-format regression in these controls.
 
 ## Next implementation sequence
 
-The follow-on experiments are specified in the
-[plan](../plans/2026-09-05-performance-expansion.md), with advancement gates rather
+The follow-on experiments were specified in the archived
+2026-09-05 performance expansion plan, with advancement gates rather
 than assumed speedups. The evidence now supports this order:
 
 1. **File and decompression scheduling**, alongside a COUNT-only profile.

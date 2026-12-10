@@ -3,16 +3,16 @@ import Logq.Value
 /-!
 # Aggregation and parallel merging
 
-A model of `AccumulatorState` (`src/execution/types/accumulator.rs`) for COUNT(*), COUNT, SUM, AVG, MIN,
+A model of `AccumulatorState` (`src/execution/types/accumulator/mod.rs`) for COUNT(*), COUNT, SUM, AVG, MIN,
 MAX, FIRST and LAST, of grouping by key, and of the merge that combines worker-local partial
-states (`PartialAggregateState::merge` and `merge_accumulator`, `src/execution/batch_groupby.rs`;
-`MorselAggregateStream`, `src/execution/pipeline/sinks.rs`).
+states (`PartialAggregateState::merge` and `merge_accumulator`, `src/execution/batch_groupby/`;
+`MorselAggregateStream`, `src/execution/pipeline/aggregate_sink.rs`).
 
-SUM and AVG accumulate in a number type `σ`: f64 (`Float`) when the model executes, as in
-Rust, and an arbitrary associative type with a zero in the theorems (in particular exact
-`Int` or `Rat` arithmetic). Floating-point addition is not associative, so a parallel SUM of
-floats can differ from the sequential one in the last bits of the f64 accumulator; see
-`docs/verification.md`.
+SUM and AVG accumulate in a number type `σ`: exact Kulisch binary64 superaccumulator (`ExactSum`)
+when the model executes, as in Rust (`ExactFloatSum`), and an arbitrary associative type with a
+zero in the theorems (in particular exact `Int` or `Rat` arithmetic). Because exact summation is
+associative and commutative (`exactSumOps_lawful`, `exactSumOps_comm`), parallel SUM and AVG
+produce identical binary64 bits regardless of partitioning; see `docs/verification.md`.
 
 ## Family-partitioned MIN and MAX
 
@@ -20,7 +20,7 @@ A naive single-value `Option Value` state cannot merge parallel MIN/MAX chunks o
 heterogeneous inputs (`minMerge_not_sequential`: `[3] ++ ["s", 1]` gives `1` sequentially,
 but naive merging gives `3`). Keeping the first seen `ValueFamily` together with one extremum
 slot per comparable family (`ExtremumState`, matching Rust's `ExtremumState` in
-`src/execution/types/accumulator.rs`) forms an exact associative monoid whose finalization equals
+`src/execution/types/accumulator/exact_sum.rs`) forms an exact associative monoid whose finalization equals
 sequential MIN/MAX on every heterogeneous stream (`ExtremumState.finalize_fold_eq_seq`,
 `ExtremumState.merge_step`).
 

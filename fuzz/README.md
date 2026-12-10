@@ -28,10 +28,12 @@ CI runs a non-blocking one-minute smoke test. Long fuzz runs remain a local or
 scheduled maintenance task so a transient infrastructure failure cannot block a
 pull request.
 
-The 512-byte ceiling accommodates the checked-in seed queries, while avoiding a known stack-depth limit in
-the recursive nom grammar for multi-kilobyte, parenthesis-only adversarial input.
-An unbounded soak found and fixed integer and `LIMIT` overflow panics before it
-reached that structural limit.
+The 512-byte ceiling accommodates the checked-in seed queries during quick fuzz runs.
+Recursive expression, subquery, and chain nesting are guarded by `MAX_PARSE_DEPTH` (96)
+and `ChainGuard` (`MAX_CHAIN_LENGTH` / `MAX_LOGICAL_CHAIN_LENGTH`), so multi-kilobyte
+parenthesis-only or deeply nested adversarial inputs fail cleanly with a structured error
+rather than overflowing the stack. An earlier unbounded soak also found and fixed integer
+and `LIMIT` overflow panics.
 
 ## JSONL scan
 

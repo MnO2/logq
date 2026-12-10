@@ -324,7 +324,7 @@ def sortCmpDir (d : OrderDir) (a b : Value) : Ordering :=
     else if b.isAbsent then .lt
     else (sortCmp a b).swap
 
-/-- `value_less_than` (`src/execution/types/accumulator.rs`), the order of the MIN and MAX accumulators:
+/-- `value_less_than` (`src/execution/types/accumulator/mod.rs`), the order of the MIN and MAX accumulators:
 numbers exactly, strings, `false < true`; values of different families are incomparable. -/
 def lessThan (a b : Value) : Bool :=
   match a, b with

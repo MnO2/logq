@@ -1,6 +1,6 @@
 # Execution, reuse and capacity results — 2026-09-06
 
-The [six-milestone plan](../plans/2026-09-06-execution-milestones.md) produced three
+The archived 2026-09-06 six-milestone execution plan produced three
 production execution improvements, several SQL correctness repairs, and two
 bounded architecture experiments. This report supersedes intermediate samples
 for this work; the earlier September 5 and audit reports retain their original

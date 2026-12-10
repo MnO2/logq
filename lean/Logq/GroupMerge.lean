@@ -6,9 +6,9 @@ import Logq.Sort
 
 A parallel GROUP BY query in logq (COUNT(*), COUNT, SUM, AVG, MIN, MAX, FIRST, LAST) groups
 each contiguous chunk of the input in a separate worker (`PartialAggregateState`,
-`src/execution/batch_groupby.rs`): an insertion-ordered list of groups, each with its key,
+`src/execution/batch_groupby/`): an insertion-ordered list of groups, each with its key,
 the key values of its first row and its accumulators. The consumer (`MorselAggregateStream`,
-`src/execution/pipeline/sinks.rs`) merges the chunk states in task order (serially or via
+`src/execution/pipeline/aggregate_sink.rs`) merges the chunk states in task order (serially or via
 parallel hash-partitioned merging), optionally fusing lazy per-segment top-N pruning directly
 into `finish_segment`. This file proves that every variant produces the exact sequential
 grouping (`Group.groupAcc`), with the same groups, first-occurrence order, representatives,
@@ -1011,7 +1011,7 @@ theorem groupAcc_distinct {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
 /-! ## Partitioned merging
 
 With many groups, the consumer merges the chunk states in parallel
-(`PartialAggregateState::finish_merged`, `src/execution/batch_groupby.rs`). It assigns every key
+(`PartialAggregateState::finish_merged`, `src/execution/batch_groupby/merge.rs`). It assigns every key
 a partition by bits of its hash, a function `part` of the key. Each partition merges its own
 groups of every chunk state, chunk by chunk in task order, as `mergeGroups` does (`partMerge`).
 The output then walks the chunk states in task order and emits each group whose key occurs in no

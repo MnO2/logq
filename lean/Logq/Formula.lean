@@ -10,7 +10,7 @@ logq evaluates a WHERE/HAVING predicate in four ways, and all of them must agree
    mismatch, an invalid cast, an overflow) propagate. AND skips its right operand only when the
    left one is FALSE, OR only when it is TRUE; an UNKNOWN left operand still evaluates — and
    can still fail on — the right one.
-2. **The row filter** (`FilterStream`, `src/execution/stream.rs`) flattens an AND tree into a
+2. **The row filter** (`FilterStream`, `src/execution/stream/mod.rs`) flattens an AND tree into a
    list of conjuncts and evaluates them one after another.
 3. **Constant folding** (`Formula::fold_constants`), applied by both the row and the batch
    filter before execution.

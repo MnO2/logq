@@ -51,8 +51,8 @@ required rather than optional and 400 random tables (`LOGQ_DIFF_SCENARIOS` chang
 
 Requirements: a Rust toolchain and [elan](https://github.com/leanprover/elan), which fetches
 the Lean version pinned in `lean/lean-toolchain` (4.36.0). The Lean project uses core Lean
-only — no Mathlib, no network dependencies — has about 8,600 lines, and builds from scratch
-in about ten seconds.
+only — no Mathlib, no network dependencies — has about 20,500 lines across 18 modules, and builds
+from scratch in under a minute.
 
 The pieces separately:
 
@@ -83,7 +83,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`IEEE`](../lean/Logq/IEEE.lean) | IEEE-754 bit patterns, `encode_number`, exact conversions, numeric sort slots | `encode_number`, `encode_value` |
 | [`ValueIEEE`](../lean/Logq/ValueIEEE.lean) | The interpreter's float keys against the IEEE-754 binary64 decoding and guarded prefix-sort monotonicity | `OrderedFloat<f64>`, `Value` equality/comparison, guarded `(H2)` `PrefixSortEncoder` |
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
-| [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, checked `Int64` arithmetic, `DictUtf8` dictionary pushdown, columnar `CAST`, and order-independent disjoint branch merging | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic`, `map_string_unary`, `cast_column`, `merge_branch_pieces` (`src/execution/batch_kernels/`), the kernel pass of `BatchExpressionOperator` |
+| [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, checked `Int64` arithmetic, `DictUtf8` dictionary pushdown, columnar `CAST`, and order-independent disjoint branch merging | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic`, `map_string_unary`, `cast_column`, `merge_branches` (`src/execution/batch_kernels/`), the kernel pass of `BatchExpressionOperator` |
 | [`Split`](../lean/Logq/Split.lean) | Newline-aligned parallel file range partitioning (`alignedRange`, `nextLineStart`, exact byte concatenation and line-boundary preservation) | `aligned_range`, `FileRangeReader` (`src/execution/pipeline/source.rs`) |
 | [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`), including `HAVING` + hidden aggregates (with rewrite soundness and pushdown counterexamples), `SELECT *`, `OFFSET`, no-aggregate `GROUP BY`, `COUNT`/`SUM`/`AVG(DISTINCT)`, and nested JSON projection pruning equivalence | the planner, `having.rs`, `field_analysis.rs`, `json_reader.rs`, and single-table operators |
 | [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (2-table and 3-table chained `INNER`/`LEFT`/`RIGHT` joins, set operations, `WITH` CTEs, `[NOT] IN (SELECT …)`, `[NOT] EXISTS (SELECT …)`, sequential and chunked `runMultiQueryChunked`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator`, `SemiJoinSet`, `Node::Alias` |
@@ -91,14 +91,16 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 Floats are modelled by their IEEE-754 binary64 (`UInt64`) bit patterns. Everything that decides a result through an
 *order* — comparisons, unified numeric equality, sorting, grouping, MIN/MAX — is defined in pure Lean on those bits and
 is therefore provable; `cmpNumKey_f64NumKey` and `eqv_int_float_iff` prove the interpreter's numeric order and equality
-equal to exact real-value comparison and `OrderedFloat<f64>::cmp` of the `IEEE` module. Float *arithmetic* (`+ - * /` on f64,
-and the f64 partial accumulators of mixed/float SUM and AVG) uses Lean's native IEEE-754 operations, which are the same
-correctly rounded operations Rust uses; the theorems never depend on the values of float arithmetic.
+equal to exact real-value comparison and `OrderedFloat<f64>::cmp` of the `IEEE` module. Mixed/float `SUM`, `AVG`, and
+`AVG(DISTINCT)` accumulate in an exact order-independent signed fixed-point superaccumulator (`ExactSum`, proved
+associative and commutative by `exactSumOps_lawful` and `exactSumOps_comm`), matching Rust's `ExactFloatSum`. Scalar
+float *arithmetic* (`+ - * /` on f64) uses Lean's native IEEE-754 operations, which are the same correctly rounded
+operations Rust uses; the theorems never depend on the values of scalar float arithmetic.
 
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 359 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 366 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -115,16 +117,21 @@ Statements are summarised; the exact forms are in the files named, and
   operands of AND and OR select exactly the rows on which the row evaluator evaluates them, so
   no error is invented and none is lost. `evalB_yes`: the rows kept by WHERE are the rows the
   row evaluator accepts.
-* Constant folding (`fold_invariant`): on every row, either the original predicate fails, or
-  folding does not change its result. So folding never changes a successful answer and never
-  introduces an error (`eval_fold_ok`, `eval_fold_of_ok`); it may drop the error of an operand
-  of `AND FALSE` or `OR TRUE` (`fold_hides_error`) — see section 7.
+* Constant folding (`Form.eval_fold`, `fold_invariant`, `eval_fold_ok`, `eval_fold_of_ok`):
+  left-to-right 3VL folding (`FALSE AND right` → `FALSE`, `TRUE OR right` → `TRUE`, keeping
+  `left AND FALSE` and `left OR TRUE` unfolded so errors in `left` are preserved) evaluates
+  identically to the original predicate on every row, including errors. `Form.foldOld_hides_error`
+  records the counterexample to the previous folding that dropped errors in `left AND FALSE` /
+  `left OR TRUE`.
 * `evalCond_eq_eval`, `whereTruth_of_ok`: the reference interpreter's WHERE is literally
   folding followed by this row evaluator, so the theorems above apply to it.
-* `Form.eval_and_swap_of_errorFree`, `Form.eval_and_split_of_errorFree`: when both conjuncts
-  satisfy `Form.ErrorFree` (no leaf can fail), `p AND q` and `q AND p` evaluate identically on
-  every row and `passes (eval (and p q))` splits cleanly into `passes (eval p) ∧ passes (eval q)`,
-  justifying safe reordering and predicate pushdown for statically error-free predicates.
+* `Form.eval_and_swap_of_errorFree`, `Form.eval_and_split_of_errorFree`,
+  `Form.eval_and_short_circuit_of_false`, `Form.eval_and_split_of_twoValued`: when both
+  conjuncts satisfy `Form.ErrorFree` (no leaf can fail), `p AND q` and `q AND p` evaluate
+  identically on every row and `passes (eval (and p q))` splits cleanly into
+  `passes (eval p) ∧ passes (eval q)`. Even when a later conjunct `q` may fail, a leading
+  error-free two-valued prefix `p` short-circuits on `FALSE` and splits cleanly, justifying
+  pure-prefix semi-filter pushdown below joins.
 * `Form.filterConj_prefilter_prefix`, `Form.filterConj_prefilter_all`: `RegexPrefilter`'s partial
   Kleene prefix pushdown (`covers_all = false`) drops only strictly `FALSE` rows while retaining
   `TRUE` and `UNKNOWN`, preserving exact filter results and downstream errors (including
@@ -142,7 +149,9 @@ Statements are summarised; the exact forms are in the files named, and
   canonical key encoding and hash join indices), and truncating `f64` for `CAST(... AS INT)`
   match the exact real-number specification on all 64-bit inputs.
 * `compareRel_absent`: NULL or MISSING makes every comparison UNKNOWN before any type check;
-  `compareRel_eq_ok`: equality never fails.
+  `compareRel_eq_ok`: equality never fails; `compareRel_int_numeric_ok`: comparing an `Int64`
+  value (such as a `COUNT(*)`/`COUNT` result, `finalize_count_isInt`) against any numeric
+  constant never fails for any ordering relation (`=`, `!=`, `<`, `<=`, `>`, `>=`).
 * Arithmetic: MISSING takes precedence over NULL (`arith_missing`); checked Int64 arithmetic is
   exact or an overflow error (`arith_int_add`); integer division by zero is NULL
   (`arith_div_zero`); `i64::MIN / -1` is the only overflowing division (`arith_div_overflow`).
@@ -372,15 +381,18 @@ found so far (the frontier).
 * `gkey_eq_iff` & `Value.gkey_coerceMissingToNull`: two values fall into the same group/set-op
   equivalence class exactly when canonical PartiQL §11.1.1 equality (`eqv` / `gkey`) says they
   are equal (`NULL` and `MISSING` unify to `GKey.null`, `GROUP BY` coerces `MISSING` group keys
-  to `NULL` before grouping, `OrderedFloat<f64>` for floats, and `Int64(n) == Float64(n as f64)`
-  with `Int64(0) == Float64(0.0) == Float64(-0.0)`).
+  to `NULL` before grouping, `OrderedFloat<f64>` for floats, and `Int64(n) == Float64(x)` iff
+  `x` is exact integral equal to `n`, with `Int64(0) == Float64(0.0) == Float64(-0.0)`).
 * `groupAcc_filter_keyPred` (with `Acc.step_total`, `Group.stepAll_total`, `Group.insertRow_total`,
-  `Group.insertRow_filter_keyPred_false`, `Group.insertRow_filter_keyPred_true`): when grouping
+  `Group.insertRow_filter_keyPred_false`, `Group.insertRow_filter_keyPred_true`,
+  `finalize_count_isInt`, `compareRel_int_numeric_ok`): when grouping
   has explicit non-empty keys and every aggregate is total (`COUNT(*)`, `COUNT`, `MIN`, `MAX`,
   `FIRST`, `LAST`, `COUNT(DISTINCT)`), filtering groups after `GROUP BY` by a group-key predicate
-  that factors through `GKey` (i.e. does not distinguish `MISSING` from `NULL`)
-  returns the exact same groups, representatives, accumulators, and first-occurrence order as
-  filtering input rows before `GROUP BY` (`push_having_below_groupby`).
+  that factors through `GKey` (i.e. does not distinguish `MISSING` from `NULL`) — including alongside
+  `COUNT(*)`/`COUNT(expr)` comparisons against numeric constants such as
+  `HAVING k = 'prod' AND count(*) > 10` — returns the exact same groups, representatives,
+  accumulators, and first-occurrence order as filtering input rows before `GROUP BY`
+  (`push_having_below_groupby`).
 * `evalCond_isNull_absent`, `having_hiddenAgg_rewrite`, `having_pushdown_ungrouped_unsound`,
   `having_pushdown_sum_error_unsound`, `having_pushdown_isMissing_unsound`:
   PartiQL §8 `IS [NOT] NULL` treats `NULL` and `MISSING` identically (`evalCond_isNull_absent`);
@@ -403,10 +415,15 @@ found so far (the frontier).
   NULL/MISSING join keys never match (`INNER` drops, `LEFT` emits right-padded row); an
   empty right input short-circuits `INNER` join to empty.
 * `Join.join_push_left_filter_pure`, `Join.join_push_left_filter_left_pure`,
-  `Join.join_push_right_filter_pure`, and `Join.join_push_right_filter_left_unsound`: pushing a
-  pure left-only predicate below `INNER` or `LEFT` join, or a pure right-only predicate below
-  `INNER` join, yields the exact same row sequence (`push_filters_below_joins`), whereas pushing
-  a right-only predicate below `LEFT` join is proved unsound by counterexample.
+  `Join.join_push_right_filter_pure`, `Join.join_push_right_filter_left_unsound`,
+  `Join.join_push_left_semifilter_fallible`, and `Join.join_push_right_semifilter_fallible`:
+  pushing a pure left-only predicate below `INNER` or `LEFT` join, or a pure right-only
+  predicate below `INNER` join, yields the exact same row sequence (`push_filters_below_joins`),
+  whereas pushing a right-only predicate below `LEFT` join is proved unsound by counterexample.
+  Even when later `WHERE` conjuncts or the join residual may fail, pushing a leading error-free
+  two-valued prefix conjunct as a semi-filter below the join preserves exact output rows and
+  first-error semantics (`join_push_left_semifilter_fallible`,
+  `join_push_right_semifilter_fallible`).
 * `Join.bucketJoin_eq_joinSpec`: the join built on its **left** input — build the table on
   `left`, tag each row of `right` with the bucket of that table its key falls in and drop the
   rows without one (`tagRow`), collect the tagged rows per bucket in arrival order
@@ -514,18 +531,18 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 359 headline theorems depends on anything other than Lean's three standard
+build if any of the 366 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
 ```text
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- three-valued logic
-info: Logq/Audit.lean: 14 theorems checked: standard axioms only    -- predicate evaluation, safe reordering & regex prefilter pushdown
-info: Logq/Audit.lean: 31 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, MISSING→NULL coercion, unary neg, % modulo, NULLS FIRST/LAST & O(1) helpers
+info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- predicate evaluation, error-preserving folding, safe reordering/splitting & regex prefilter pushdown
+info: Logq/Audit.lean: 32 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, MISSING→NULL coercion, unary neg, % modulo, NULLS FIRST/LAST & O(1) helpers
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- aggregation, exact i128 & Kulisch ExactSum, DISTINCT aggregates & family-partitioned MIN/MAX
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel grouping & verified HAVING group-key pushdown
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
-info: Logq/Audit.lean: 11 theorems checked: standard axioms only    -- hash join, morsel probing & filter pushdown
+info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- hash join, morsel probing, pure filter & pure-prefix semi-filter pushdown
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
 info: Logq/Audit.lean: 22 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT/FULL JOIN, FULL OUTER JOIN & 3-table chained joins
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- scalar subqueries
@@ -534,7 +551,7 @@ info: Logq/Audit.lean:  1 theorems checked: standard axioms only    -- PERCENTIL
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- set ops, EXCEPT deduplication, hash-spill INTERSECT/EXCEPT, UNION ALL LIMIT pushdown & outer ORDER BY/precedence
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- partitioned parallel merging, fused top-N & hash-spill GROUP BY
 info: Logq/Audit.lean: 15 theorems checked: standard axioms only    -- binary64 float order & guarded prefix-sort
-info: Logq/Audit.lean: 18 theorems checked: standard axioms only    -- interpreter (LIMIT/OFFSET, PartiQL §8 IS NULL), ORDER BY input keys, HAVING rewrite/pushdown counterexamples & nested JSON pruning
+info: Logq/Audit.lean: 19 theorems checked: standard axioms only    -- interpreter (LIMIT/OFFSET, PartiQL §8 IS NULL), ORDER BY input keys, HAVING rewrite/COUNT pushdown & nested JSON pruning
 info: Logq/Audit.lean: 16 theorems checked: standard axioms only    -- LIKE
 info: Logq/Audit.lean: 30 theorems checked: standard axioms only    -- sorting, top-N, hash-partitioned & per-worker top-N
 info: Logq/Audit.lean: 14 theorems checked: standard axioms only    -- external merge sort & mid-stream ColumnTopN spill
@@ -623,9 +640,11 @@ several rows fail, that is the error of the first failing row in input order.
 JSON output cannot distinguish NULL from MISSING and renders NaN and infinities as `null`,
 while integers and floats are distinguished in JSON (`1` vs `1.0`) and checked **0-ULP
 bit-for-bit** (exact `i64` integer equality and exact `f64::to_bits()` binary64 bit equality,
-including `-0.0` sign bits). Parallel multi-shard pipelines are checked against the chunked
-reference entrypoints (`query-chunks` / `query-multi-chunks`) matching the exact shard cuts so
-even parallel `f64` partial-sum reassociation is verified with zero ULP tolerance.
+including `-0.0` sign bits). Parallel multi-shard pipelines are also checked against the chunked
+reference entrypoints (`query-chunks` / `query-multi-chunks`) matching the exact shard cuts, and
+because mixed/float `SUM`, `AVG`, and `AVG(DISTINCT)` use exact order-independent Kulisch
+summation (`ExactSum` / `ExactFloatSum`), sequential, parallel, multi-shard, and spilled runs all
+match bit-for-bit with zero ULP tolerance.
 
 **Depth**: `cargo test` runs 48 tables × 20 queries × 3 pipelines (12 general queries, 4
 DISTINCT queries over mostly plain columns — the shape the parallel pipeline groups in its
@@ -837,8 +856,11 @@ that runs on all three pipelines and names the theorem it checks.
     outer stdin table, a set operation with stdin on both sides, or a CTE over stdin used twice
     consumed standard input in its first reader, so `select v from it union all select v from it`
     returned 3 rows for 6 and `v in (select v from it)` returned none. Only a join with stdin on
-    its right side was rejected. The planner now counts the stdin scans of the whole plan,
-    subqueries included, and rejects a second one (`stdin_read_more_than_once_is_rejected`).
+    its right side was rejected. The engine now counts stdin reads across the whole plan
+    (`src/execution/types/stdin_spool.rs`) and automatically spools stdin once to an anonymous
+    temporary file whenever a query reads it more than once — preserving exact `stdin:line`
+    diagnostics, raw gzip/zstd bytes, and `LIMIT 0` short-circuiting
+    (`stdin_read_more_than_once_spools_to_temp_file`).
 
 23. **ORDER BY a column outside the SELECT output did not sort.** `OrderBy` sorted the projected
     rows, where a key naming no output column — an input column renamed (`SELECT v AS w …
@@ -872,14 +894,17 @@ deliberate or need a product decision:
   PostgreSQL (`select distinct id from it order by v`). DuckDB accepts it and sorts each distinct
   row by one of its group's values (`first(v)` in a hash aggregate), which parallel execution
   does not make deterministic.
-* **Constant folding may drop errors.** `x > 1 and 2 < 1` folds to FALSE before `x > 1` is
-  evaluated, so a type error in `x > 1` is not reported (`fold_hides_error`). SQL leaves the
-  evaluation order of AND unspecified, and both pipelines fold, so they agree.
-* **Conjunct reordering stays off; error-free join pushdown is enabled.** `logical/optimizer.rs`
+* **Constant folding preserves left-to-right errors.** `Formula::fold_constants` folds
+  `FALSE AND right` → `FALSE` and `TRUE OR right` → `TRUE`, while keeping `left AND FALSE` and
+  `left OR TRUE` unfolded so any runtime error in `left` is never dropped (`Form.eval_fold`,
+  contrasting the previous error-dropping fold `Form.foldOld_hides_error`).
+* **Conjunct reordering stays off; error-free join pushdown and pure-prefix semi-filters are enabled.** `logical/optimizer.rs`
   retains `reorder_and_conjuncts` disabled because arbitrary reordering changes which errors a
   query reports (`filterConjOld_order_matters`). By contrast, `push_filters_below_joins` pushes
-  only statically error-free conjuncts (`is_error_free_formula`, justified by
-  `eval_and_swap_of_errorFree` and `join_push_left_filter_pure`).
+  statically error-free conjuncts (`is_error_free_formula`, justified by
+  `eval_and_swap_of_errorFree` and `join_push_left_filter_pure`) and leading error-free
+  two-valued semi-filter prefixes (`join_push_left_semifilter_fallible`,
+  `join_push_right_semifilter_fallible`).
 * **The fixed-format row reader and batch scan share one tokenizer, quote-stripping rule,
   blank-line policy, and field-validation order.** Both `Reader::read_record` and
   `BatchScanOperator` skip blank lines, tokenize with `batch_tokenizer::tokenize_line_into`,
@@ -947,9 +972,7 @@ deliberate or need a product decision:
   generated query is parsed by the real parser, and printed with minimal parentheses, so the
   grouping of operators is checked against the model's explicit trees) but not modelled;
   neither is planning.
-* **Language outside the differential fragment**: scalar subqueries over the outer table itself
-  (the row pipeline of the test reads that table from stdin, which can be read only once; the
-  generated subqueries read another table with the same column names), non-equi/cross joins,
+* **Language outside the differential fragment**: non-equi/cross joins,
   GROUP AS, percentiles, approximate aggregates, DateTime/Host/HttpRequest values (with them
   `CAST(… AS TIMESTAMP)` and the timestamp text of `datetime::parse_rfc3339_bytes`), object and
   array paths, and the function library beyond arithmetic and CAST remain outside the Lean model.
@@ -1008,15 +1031,15 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `like_pattern_to_regex` | `Like.likePatternToRegex`, `Like.tokenize` |
 | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `insertDistinctKey`/`mergeDistinctKeys`, `insertDistinctVal`/`mergeDistinctVals`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |
-| `HashJoinTable`, `BatchHashJoinOperator`, `gather_bare_prefer_left`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.scopedRightJoin_bare_eq`, `Join.gatherBarePreferLeft_eq_merge`, `Join.join_push_left_filter_pure` |
+| `HashJoinTable`, `BatchHashJoinOperator`, `FullJoinProbeState`, `gather_bare_prefer_left`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.fullHashJoin_eq_fullJoinSpec`, `Join.scopedRightJoin_bare_eq`, `Join.gatherBarePreferLeft_eq_merge`, `Join.join_push_left_filter_pure`, `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible` |
 | `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |
-| `rewrite_count_distinct` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup` |
+| `rewrite_count_distinct`, `push_having_below_groupby` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup`, `groupAcc_filter_keyPred`, `finalize_count_isInt`, `compareRel_int_numeric_ok` |
 | `PartialAggregateState::finish_distinct_counts`, `MorselAggregateStream::with_distinct_counts` | `countDistinct_eq_sum_partition_counts`, `countDistinct_eq_count_of_dedup` |
 | `DistinctKeySet::parallel_count_union`, `DistinctNumState::parallel_sum_int_only`, `PartialAggregateState::merge_states_parallel_distinct` | `countDistinct_partitioned_merge`, `sumDistinct_intOnly_partitioned_merge` |
 | `select_discrete_percentile` (`types/accumulator/mod.rs`) | `Sort.stableSort_get_eq_ranked`, `Sort.map_fst_eq_stableSort` |
-| `HashJoinTable::build_int64_index`, `build_utf8_index`, `build_generic_index` | `Join.prepend_chains` |
+| `JoinHashIndex::build_int64`, `build_utf8`, `build_generic` (`batch_hash_join/index.rs`) | `Join.prepend_chains` |
 | `BatchUnionOperator`, `RightRowBag`, `BatchSetFilterOperator` | `SetOp.unionAll`, `SetOp.intersectAll`, `SetOp.intersectDistinct`, `SetOp.exceptAll`, `SetOp.exceptDistinct` |
 | `compare_records`, `BoundedTopN`, `PrefixSortEncoder::sort`, `BatchOffsetOperator`, `OffsetStream` | `Sort.compareRecords`, `Sort.topN`, `Sort.topN_offset_eq`, `Sort.prefixSort`, `prefixKey64_exact_interior`, `scanRows_offset_prefix` |
 | `ColumnTopN::push_batch`, `ColumnTopN::merge`, `ColumnTopN::spill_to_runs`, `MorselTopNStream` | `Sort.topNPush`, `Sort.topNAccepts`, `Sort.topN_eq_take`, `Sort.topN_worker_heaps`, `Sort.topNSpillToRuns_eq_take`, `Sort.topNSpillToRuns_passes` |

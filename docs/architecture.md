@@ -25,22 +25,22 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
 | `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
-| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll}.rs`) |
+| `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels/` | Bound scalar expressions for batch projections; typed column kernels (`mod.rs`, `case.rs`, `arithmetic.rs`, `cast.rs`, `string.rs`, `datetime.rs`) with the error frontier |
-| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `planner.rs`) |
+| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `cardinality_tail.rs`, `planner.rs`) |
 | `src/execution/json_tokenizer.rs`, `json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | SIMD (`aarch64` NEON / `x86_64` SSE2) JSON scanning, predicted raw-key matching, zero-multiply number skipping, full validation, selective retention, direct column construction |
 | `src/execution/csv_batch_scan.rs` | Shared RFC 4180 CSV/TSV parser, dynamic cell typer, row reader, and columnar batch scanner with column pruning |
 | `src/execution/datasource.rs`, `regex_format.rs` | Readers, gzip/zstd compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
-| `src/execution/regex_batch_scan.rs` | Batch scan of `clf`, `combined` and `--format-file` tables with `RegexPrefilter` `WHERE` pushdown: one match per line, typed columns for the captures a query reads |
+| `src/execution/regex_batch_scan.rs` | Batch scan of `clf`, `combined` and `--format-file` tables with adaptive `DictUtf8` encoding and `RegexPrefilter` `WHERE` pushdown: one match per line, typed columns for the captures a query reads |
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON/CSV/TSV projection, and per-alias scoped join projections |
 | `src/execution/parallel.rs` | Parallel-input eligibility, parallel framing `COUNT(*)` |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
 | `src/execution/prefix_sort.rs` | Sort-key encoding and the row-wise bounded top-N heap (nested-path sort keys, the row pipeline) |
 | `src/execution/columnar_top_n.rs` | `ColumnTopN`: bounded top-N over column batches, typed keys compared in place, rows positioned by `(chunk, row)` |
-| `src/execution/spill.rs`, `columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Zero-dependency LZ4-compressed external spill layer (framed `SpillSegment` with per-pass disk reclamation); columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
+| `src/execution/spill/`, `columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Zero-dependency LZ4-compressed external spill layer (`spill/{mod,io,codec,partition}.rs` with framed `SpillSegment`, per-pass disk reclamation, `TypedColumnBuilder` drains, and shared skew-safe repartitioning); columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
 | `src/app/batch_output.rs` | Batch-native NDJSON/JSON/CSV formatting, parallel for large results |
 | `src/execution/star_scan.rs` | `SELECT *` over JSONL files: zero-DOM `canonical_json_bytes` fast path for clean lines, falling back to full record decode for non-canonical lines |
 | `src/execution/semi_join.rs` | Immutable `SemiJoinSet` (`DenseInt64` bitset / `Int64` / `Str` / `Generic`) and `LIMIT 1` `EXISTS` evaluation for batch/parallel semi-join and anti-join predicates |
@@ -57,10 +57,11 @@ SELECT statements contain projection (including compound aggregate expressions s
 `round(avg(x), 2)`), FROM, and optional filtering, grouping (including arbitrary expressions,
 SELECT aliases, and 1-based ordinals, with or without aggregates), HAVING, ordering (defaulting
 to `ASC`, with `NULLS FIRST` / `NULLS LAST`, arbitrary expressions, and 1-based ordinals), LIMIT,
-and OFFSET clauses. Keywords are case-insensitive. Expressions include nested paths, array
+and OFFSET clauses. Keywords are case-insensitive. Expressions include nested paths, bracketed
+string attribute access (`t['@timestamp']`, `headers['x-forwarded-for']`), array
 indices, literals, unary `-`/`+`, arithmetic (`+`, `-`, `*`, `/`, `%`), comparisons (`!=` and
 `<>`), `LIKE`/`ILIKE`, boolean operators, casts, function calls, `COUNT/SUM/AVG(DISTINCT expr)`,
-CASE, scalar subqueries, `[NOT] IN (SELECT ...)`, and `[NOT] EXISTS (SELECT ...)`. Multiline SQL,
+searched and simple `CASE` (`CASE expr WHEN ...`), full-`Query` scalar subqueries (`WITH`/`UNION`/`ORDER BY`/`LIMIT`), `[NOT] IN (SELECT ...)`, `[NOT] EXISTS (SELECT ...)`, and `JOIN ... USING (...)`. Multiline SQL,
 `--` / `/* ... */` comments, and optional trailing `;` are supported; the application rejects
 unconsumed query text.
 
@@ -70,15 +71,16 @@ The AST types in `syntax/ast.rs` are the source of truth for supported syntax;
 ### 2. Desugaring (`syntax/desugar.rs`)
 
 This recursive pass rewrites syntactic sugar before planning when operands are safe to duplicate
-(subqueries and non-deterministic calls such as `rand()`/`now()` keep native single-evaluation
-nodes):
+(compound expressions in `BETWEEN` / `COALESCE` keep native single-evaluation nodes so fallible,
+expensive, or non-deterministic operands are never evaluated twice):
 
 | Input | Core behavior |
 | --- | --- |
-| `x BETWEEN a AND b` | `x >= a AND x <= b` (native single-eval `Between` if `x` has subqueries/non-deterministic calls) |
-| `x NOT BETWEEN a AND b` | `x < a OR x > b` (native single-eval `NotBetween` if `x` has subqueries/non-deterministic calls) |
-| `COALESCE(a, b, ...)` | CASE branches skip both NULL and MISSING (native single-eval `Coalesce` when unsafe to duplicate) |
-| `NULLIF(a, b)` | `CASE WHEN a = b THEN NULL ELSE a END` (native single-eval `NullIf` when unsafe to duplicate) |
+| `x BETWEEN a AND b` | `x >= a AND x <= b` for leaf `x` (native single-eval `Between` for compound `x`) |
+| `x NOT BETWEEN a AND b` | `x < a OR x > b` for leaf `x` (native single-eval `NotBetween` for compound `x`) |
+| `COALESCE(a, b, ...)` | Native single-eval `Coalesce` skipping both NULL and MISSING (vectorized kernel in batch mode) |
+| `NULLIF(a, b)` | Native single-eval `NullIf` returning NULL when `a = b`, else `a` (zero-copy bitmap kernel in batch mode) |
+| `CASE x WHEN v THEN r ...` | Lowered to searched `CASE WHEN x = v THEN r ...` |
 
 Rewrites also traverse nested expressions and subqueries. Changes here must
 preserve three-valued logic and branch evaluation behavior.
@@ -117,8 +119,13 @@ a second row or for a row of several fields; only two rows are read), keeping `B
 `BatchExpressionOperator`, and parallel morsel workers lock-free and vectorized. Subqueries are
 not correlated: each runs with the query's variables, never an outer row's, so an unqualified
 column inside one names its own table's column. The planner rejects a scalar subquery whose
-SELECT list has several expressions, and any plan that scans standard input more than once
-(a subquery, set-operation branch or second CTE use over stdin would read it already consumed).
+SELECT list has several expressions. When a query scans standard input more than once
+(set operations, repeated CTEs, self-joins, or subqueries over the same `stdin` table),
+`execution/types/stdin_spool.rs` automatically spools `stdin` once to an anonymous temporary
+file in `TMPDIR` (preserving raw gzip/zstd bytes for transparent decompression on every read,
+bypassing spooling under `LIMIT 0` or single-read queries, and cleaning up on drop).
+Comma-join chains of 2 or more tables extract equi-join predicates directly into left-deep
+`HashJoin` trees across all aliases accumulated on the left side.
 
 `logical/having.rs` binds aggregate calls in HAVING to aggregate outputs before
 ordinary planning. It reuses unambiguous SELECT aggregates or adds collision-free
@@ -152,20 +159,28 @@ after logical planning:
 3. **Verified `HAVING` group-key pushdown** (`push_having_below_groupby`): pushes error-free
    `HAVING` group-key conjuncts below `GroupBy` (and below error-free `Map`s, rewriting key
    output names to source paths so downstream join pushdown composes automatically) when
-   grouping has explicit non-empty keys, every `HAVING` conjunct is error-free, and every
-   aggregate is total (`COUNT(*)`, `COUNT`, `MIN`, `MAX`, `FIRST`, `LAST`, `COUNT(DISTINCT)`),
-   refusing ungrouped `HAVING`, fallible aggregates such as `SUM`/`AVG`, and predicates
-   distinguishing `MISSING` from `NULL` (`IS [NOT] MISSING`, since `GROUP BY` coerces
-   `MISSING` group keys to `NULL` before `HAVING`)
-   (`groupAcc_filter_keyPred`, `having_pushdown_ungrouped_unsound`,
-   `having_pushdown_sum_error_unsound`, and `having_pushdown_isMissing_unsound`).
-4. **Error-free join predicate pushdown** (`push_filters_below_joins`): pushes
-   single-side conjuncts below `INNER` joins (left or right) and `LEFT` joins
-   (left side only) when every conjunct and any join residual predicate is statically
-   error-free (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`,
+   grouping has explicit non-empty keys, every `HAVING` conjunct is error-free (including
+   comparisons of `COUNT(*)` / `COUNT(expr)` against numeric constants such as
+   `HAVING k = 'prod' AND count(*) > 10`, proved total by `finalize_count_isInt` and
+   `compareRel_int_numeric_ok`), and every aggregate is total (`COUNT(*)`, `COUNT`, `MIN`,
+   `MAX`, `FIRST`, `LAST`, `COUNT(DISTINCT)`), refusing ungrouped `HAVING`, fallible aggregates
+   such as `SUM`/`AVG`, and predicates distinguishing `MISSING` from `NULL` (`IS [NOT] MISSING`,
+   since `GROUP BY` coerces `MISSING` group keys to `NULL` before `HAVING`)
+   (`groupAcc_filter_keyPred`, `finalize_count_isInt`, `compareRel_int_numeric_ok`,
+   `having_pushdown_ungrouped_unsound`, `having_pushdown_sum_error_unsound`, and
+   `having_pushdown_isMissing_unsound`).
+4. **Error-free join predicate & pure-prefix semi-filter pushdown** (`push_filters_below_joins`):
+   pushes single-side conjuncts below `INNER` joins (left or right) and `LEFT` joins (left side
+   only) when every conjunct and any join residual predicate is statically error-free
+   (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`,
    `join_push_left_filter_pure`, `join_push_left_filter_left_pure`,
    `join_push_right_filter_pure`, and `join_push_right_filter_left_unsound` in `lean/`).
-   Error-raising conjuncts stay in written order above the join.
+   When later conjuncts or the join residual may fail, any leading two-valued error-free
+   prefix conjunct (`eval_and_short_circuit_of_false`, `eval_and_split_of_twoValued`) is still
+   pushed as a semi-filter below `INNER` / `LEFT` joins (`join_push_left_semifilter_fallible`,
+   `join_push_right_semifilter_fallible`) while keeping error-raising conjuncts in written order
+   above the join. Neither side is pushed below `FULL OUTER JOIN`
+   (`join_push_left_filter_full_unsound`, `join_push_right_filter_full_unsound`).
 5. **GroupBy projection deduplication** (`dedup_groupby_map_projections`): collapses
    identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
    so each referenced column is materialized once.
@@ -204,16 +219,21 @@ built. Lines of the built-in formats are split by a tokenizer (`tokenize_access_
 ASCII alone decides the pattern's one match, and by the pattern otherwise; their timestamp
 is decided without `chrono`'s format interpreter in the spelling servers write and by
 `chrono` in every other. Differential tests pin the tokenizer to the pattern, the timestamp
-path to `chrono`, and every projection of the scan to the row reader. Simple single-column
-`WHERE` predicates (`RegexPrefilter`: integer/float/string comparisons, `IN`, `IS [NOT] NULL`)
-push into `RegexBatchScanOperator` across sequential, `FileRegex`, `RegexFiles`, and
-`ChunkedStream::Regex` scans, validating every consumed line and typed capture while skipping
-column materialization for rejected rows.
+path to `chrono`, and every projection of the scan to the row reader. Projected string columns
+use adaptive `DictUtf8` dictionary encoding (automatically disabling per column after the first
+high-cardinality batch `>= 256` rows). Single-column `WHERE` predicates (`RegexPrefilter`:
+integer, float, `DateTime`, and string comparisons, `LIKE`/`NOT LIKE`/`ILIKE`/`NOT ILIKE`,
+`IN`/`NOT IN`, and `IS [NOT] NULL`) push into `RegexBatchScanOperator` across sequential,
+`FileRegex`, `RegexFiles`, and `ChunkedStream::Regex` scans, validating every consumed line and
+typed capture while skipping column materialization for rejected rows.
 
-Equi-joins (`Node::HashJoin` for `INNER`, `LEFT`, and `RIGHT`) execute in the batch
+Equi-joins (`Node::HashJoin` for `INNER`, `LEFT`, `RIGHT`, and `FULL OUTER`) execute in the batch
 pipeline via `BatchHashJoinOperator` (`src/execution/batch_hash_join/probe.rs`) whenever
 the join has at least one equality key, a batch-supported residual predicate, and
-per-alias scoped projections on its inputs. `BatchStream::scopes()` carries table-alias
+per-alias scoped projections on its inputs (and run in parallel across morsel workers via
+`WorkerOp::HashJoinProbe`, including up to one `FULL OUTER JOIN` per pipeline tracked by a
+lock-free `FullJoinProbeState` atomic matched-row bitset whose unmatched right rows drain in
+build-table order after all probe morsels finish cleanly). `BatchStream::scopes()` carries table-alias
 visibility (`ColumnScope::Both`, `QualifiedOnly`, `BareOnly`) without altering
 `ColumnBatch` or `BatchSchema` for single-table queries, preserving exact `LEFT`, `RIGHT`,
 and `FULL OUTER` join qualified (`MISSING`) versus bare (`NULL`/fallback) semantics. Set operations
@@ -243,13 +263,10 @@ each row's bucket instead of hashing its key. With several threads that join is 
 of a morsel pipeline (`PipelineSource::BucketJoin`): a morsel is a contiguous range of left
 rows, cut by the number of candidate pairs before each row, so the workers emit the join and
 run the filters, projections, partial aggregation and top-N above it, and the sinks keep the
-left input's order as they do over a file. Before this choice such a join was aggregated on
-one thread, in order, and its float sums are still those of that order at every thread
-count: `AVG`, which accumulates in `f64` whatever its input, is taken on the consumer from
-the rows the workers emit in order, and a `SUM` that met a float in some range is taken
-again from the join's rows in order (the tables are in memory, so no input is read twice).
-`COUNT`, `MIN`, `MAX`, `FIRST`, `LAST` and integer `SUM` merge exactly from the ranges. The
-output — rows, order, column names and
+left input's order as they do over a file. Because mixed/float `SUM` and `AVG` use exact
+order-independent Kulisch summation (`ExactFloatSum`), all aggregates (`COUNT`, `MIN`, `MAX`,
+`FIRST`, `LAST`, integer `SUM`, float `SUM`, and `AVG`) merge directly across ranges with
+bit-identical results at every thread count. The output — rows, order, column names and
 scopes, residual evaluation order and its first error — is that of the right-side build
 (`bucketJoin_eq_joinSpec` in `lean/Logq/Join.lean`; `tests/join_build_side.rs`), and only the
 right rows that match are retained. The choice reads the sizes of the plan's files and
@@ -358,11 +375,16 @@ rows before it and raises the error on the next pull. Later stages can still fai
 those rows first, and a LIMIT they satisfy never sees the error.
 
 A computed projection (`BatchExpressionOperator`) evaluates each SELECT-list expression
-with typed column kernels where it has them (`batch_kernels.rs`): `lower`, `upper`, `trim`,
-`ltrim`, `rtrim`, `substring`, `char_length`, `split_part`, `concat` (`||`), `date_part`,
-and `time_bucket` (accepting both `DateTime` and ISO-8601 / RFC 3339 `Utf8`/`DictUtf8` string timestamps, with `DictUtf8` dictionary pushdown for unary string and timestamp kernels), formulas
-used as values (through the bitmap evaluator), `CAST` between the scalar types, checked
-`Int64` arithmetic and its `Float64` mixes, and `CASE` on selection bitmaps. A kernel exists
+with typed column kernels where it has them (`batch_kernels/`): string functions (`lower`,
+`upper`, `trim`, `ltrim`, `rtrim`, `substring`, `char_length`, `split_part`, `concat` (`||`),
+`starts_with`, `ends_with`, `position`/`strpos`, `replace`, `regexp_like`), numeric functions
+(`abs`, `floor`, `ceil`/`ceiling`, `round`), datetime functions (`date_part`, `time_bucket`,
+`date_trunc`, `date_add`, `date_diff`, `year`/`month`/`day`/`hour`/`minute`/`second`, accepting
+both `DateTime` and ISO-8601 / RFC 3339 `Utf8`/`DictUtf8` string timestamps, with `DictUtf8`
+dictionary pushdown for unary string and timestamp kernels), formulas used as values (through
+the bitmap evaluator), `CAST` between the scalar types, `COALESCE` and zero-copy bitmap-masked
+`NULLIF`, checked `Int64` arithmetic and its `Float64` mixes, and `CASE` on selection bitmaps
+(including `DateTime` branch merging). A kernel exists
 only where the operand columns' types determine the result column; nested paths, other
 functions and `Mixed` operands leave the whole expression to the bound row evaluator.
 The first-failing-row rule is kept by a frontier: subexpressions are evaluated in the row
@@ -412,7 +434,9 @@ scan operator:
   and cross-type `f64_to_exact_i64` float probing),
   then probes it lock-free across all left-side morsel workers — fusing scan,
   probe, filter, projection, and worker-local partial aggregation (`MorselAggregateStream`)
-  into one parallel pipeline. When the table is built on the left input instead
+  into one parallel pipeline (`MorselStreamingStream`, `MorselAggregateStream`, and
+  `MorselTopNStream` — including parallel `FULL OUTER JOIN` probing via lock-free
+  `FullJoinProbeState` with post-EOF unmatched right-row draining). When the table is built on the left input instead
   (`join_build.rs`), the workers first probe it with the right input's morsels
   (`WorkerOp::JoinKeyTag`) and hand the matching rows on in input order to the
   thread that stores and chains them (the one sequential step); the join is then a
@@ -421,9 +445,9 @@ scan operator:
 - **Chunk sizes and high-cardinality merging of a `ChunkedStream`**: streaming pipelines cut
   256 KiB chunks; aggregation, DISTINCT and top-N start at 512 KiB and, without a memory budget,
   double every 8 chunks up to 2 MiB (`ramped_chunk_bytes`), since every chunk costs aggregation
-  a partial state. The sizes depend on the chunk index only, so the chunk
-  boundaries — and the order of float additions — are the same at every thread count. The
-  consumer merges each chunk's partial state into the states before it; once a chunk's keys are
+  a partial state. The sizes depend on the chunk index only, so chunk boundaries stay deterministic
+  across thread counts (and exact `ExactFloatSum` guarantees identical float results regardless
+  of chunking). The consumer merges each chunk's partial state into the states before it; once a chunk's keys are
   mostly new, the following states are held unmerged and merged at the end by the partitioned
   parallel merge, until a 1-in-64 sample of the held key hashes (`RepeatProbe`) shows a chunk
   repeating more than half of its keys, which returns to merging one by one.
@@ -518,8 +542,8 @@ batches are gathered from the retained columns in sorted order, by worker thread
 a bounded number of batches ahead of the consumer (`ordered_parallel.rs`).
 
 Under `--max-memory` (at least `MIN_HASH_SPILL_BUDGET = 128 KiB`), all five stateful batch
-operators spill to LZ4-compressed anonymous temporary files (`src/execution/spill.rs`,
-per-pass / per-partition `Arc<File>` disk reclamation as each pass finishes):
+operators spill to LZ4-compressed anonymous temporary files (`src/execution/spill/`,
+per-pass / per-partition `Arc<File>` disk reclamation and `TypedColumnBuilder` spill drains):
 
 - **External `ORDER BY` & Top-N (`sort_spill.rs`, `columnar_top_n.rs`)**: when retained rows (or
   a bounded `ColumnTopN` / `BoundedTopN` heap) no longer fit — or would leave too little budget
