@@ -1,9 +1,7 @@
 //! Query orchestration: parse, desugar, plan and execute a query, then write the result as a
 //! table, CSV, JSON or NDJSON. Errors become [`AppError`]s; diagnostics live in [`diagnostics`]
-//! and result writers in [`output`] / [`batch_output`].
+//! and result writers in [`output`] / [`batch_output`] / [`table_output`].
 
-use prettytable::{Row, Table};
-use std::io::Write;
 use std::result;
 use std::sync::Arc;
 
@@ -18,8 +16,10 @@ mod diagnostics;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod lifecycle_probe;
 mod output;
+mod table_output;
 
 pub use output::OutputMode;
+pub use table_output::write_ascii_table;
 
 #[cfg(test)]
 pub(crate) use output::value_to_json;
@@ -295,58 +295,46 @@ pub fn run_with_options(
         execution::types::CreateStreamError::Stream(error) => render_runtime_error(query_str, *error),
         error => AppError::CreateStream(error),
     };
-    if matches!(output_mode, OutputMode::Json | OutputMode::Ndjson) {
-        let stream = physical_plan
-            .get_output_with_memory_limit(variables, registry, threads, max_memory)
-            .map_err(creation_error)?;
-        let stdout = std::io::stdout();
-        let writer = std::io::BufWriter::new(stdout.lock());
-        return write_json_stream_threaded(
-            writer,
-            stream,
-            matches!(output_mode, OutputMode::Json),
-            query_str,
-            execution::types::resolve_threads(threads),
-        );
-    }
-    if matches!(output_mode, OutputMode::Csv) {
-        let static_cols = csv_header.then(|| static_plan_columns(&physical_plan)).flatten();
-        let stream = physical_plan
-            .get_output_with_memory_limit(variables, registry, threads, max_memory)
-            .map_err(creation_error)?;
-        let stdout = std::io::stdout();
-        return write_csv_stream(
-            stdout.lock(),
-            stream,
-            query_str,
-            execution::types::resolve_threads(threads),
-            csv_header,
-            static_cols.as_deref(),
-            max_memory,
-        );
-    }
-    let mut stream = physical_plan
-        .get_with_memory_limit(variables, registry, threads, max_memory)
-        .map_err(creation_error)?;
-
     match output_mode {
-        OutputMode::Table => {
-            let mut table = Table::new();
-
-            while let Some(record) = stream.next().map_err(|error| render_runtime_error(query_str, error))? {
-                table.add_row(Row::new(record.to_row()));
-            }
+        OutputMode::Json | OutputMode::Ndjson => {
+            let stream = physical_plan
+                .get_output_with_memory_limit(variables, registry, threads, max_memory)
+                .map_err(creation_error)?;
             let stdout = std::io::stdout();
-            let mut writer = stdout.lock();
-            table.print(&mut writer)?;
-            writer.flush()?;
+            let writer = std::io::BufWriter::new(stdout.lock());
+            write_json_stream_threaded(
+                writer,
+                stream,
+                matches!(output_mode, OutputMode::Json),
+                query_str,
+                execution::types::resolve_threads(threads),
+            )
         }
-        OutputMode::Csv | OutputMode::Json | OutputMode::Ndjson => {
-            unreachable!("CSV and JSON output were handled above")
+        OutputMode::Csv => {
+            let static_cols = csv_header.then(|| static_plan_columns(&physical_plan)).flatten();
+            let stream = physical_plan
+                .get_output_with_memory_limit(variables, registry, threads, max_memory)
+                .map_err(creation_error)?;
+            let stdout = std::io::stdout();
+            write_csv_stream(
+                stdout.lock(),
+                stream,
+                query_str,
+                execution::types::resolve_threads(threads),
+                csv_header,
+                static_cols.as_deref(),
+                max_memory,
+            )
+        }
+        OutputMode::Table => {
+            let static_cols = static_plan_columns(&physical_plan);
+            let stream = physical_plan
+                .get_output_with_memory_limit(variables, registry, threads, max_memory)
+                .map_err(creation_error)?;
+            let stdout = std::io::stdout();
+            table_output::write_table_stream(stdout.lock(), stream, query_str, static_cols.as_deref(), max_memory)
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

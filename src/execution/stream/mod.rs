@@ -21,7 +21,6 @@ use crate::common;
 use crate::common::types::{Value, VariableName, Variables};
 use crate::syntax::ast;
 use linked_hash_map::LinkedHashMap;
-use prettytable::Cell;
 use std::collections::VecDeque;
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -155,25 +154,6 @@ impl Record {
 
     pub fn into_tuples(self) -> Vec<(VariableName, Value)> {
         self.variables.into_iter().collect()
-    }
-
-    pub(crate) fn to_row(&self) -> Vec<Cell> {
-        self.variables
-            .values()
-            .map(|val| match val {
-                Value::String(s) => Cell::new(s),
-                Value::Int(i) => Cell::new(&i.to_string()),
-                Value::Float(f) => Cell::new(&f.to_string()),
-                Value::Boolean(b) => Cell::new(&b.to_string()),
-                Value::Null => Cell::new("<null>"),
-                Value::DateTime(dt) => Cell::new(&dt.to_string()),
-                Value::HttpRequest(request) => Cell::new(&request.to_string()),
-                Value::Host(host) => Cell::new(&host.to_string()),
-                Value::Missing => Cell::new("<null>"),
-                Value::Object(_) => Cell::new("{...}"),
-                Value::Array(_) => Cell::new("[...]"),
-            })
-            .collect()
     }
 
     pub(crate) fn merge(&self, other: &Record) -> Record {

@@ -12,6 +12,25 @@ use std::io::Write;
 use std::result;
 use std::str::FromStr;
 
+/// Format a `Float64` compactly for human-readable tables and RFC 4180 CSV:
+/// normal magnitudes use plain decimal notation (preserving `-0`, `0`, `3.5`, `0.000036`),
+/// while very large (`>= 1e16`) or very small (`< 1e-6`) finite magnitudes use shortest
+/// scientific notation (`1e300`, `1e-300`) instead of hundreds of digits.
+#[inline]
+pub(crate) fn write_compact_float(value: f64, out: &mut String) {
+    use std::fmt::Write as _;
+    if !value.is_finite() || value == 0.0 {
+        let _ = write!(out, "{value}");
+        return;
+    }
+    let abs = value.abs();
+    if (1e-6..1e16).contains(&abs) {
+        let _ = write!(out, "{value}");
+    } else {
+        let _ = write!(out, "{value:e}");
+    }
+}
+
 pub enum OutputMode {
     Table,
     Csv,
@@ -223,7 +242,7 @@ pub(super) fn write_json_stream_threaded<W: Write>(
 
 /// Deduplicate column names in last-occurrence order, matching `LinkedHashMap::insert` and
 /// [`json_output_columns`].
-fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
+pub(super) fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
     let mut seen = hashbrown::HashSet::with_capacity(cols.len());
     let mut kept: Vec<String> = cols.into_iter().rev().filter(|c| seen.insert(c.clone())).collect();
     kept.reverse();

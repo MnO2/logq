@@ -7,7 +7,6 @@ use logq::common;
 use logq::execution;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use prettytable::{Cell, Row, Table};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -98,9 +97,9 @@ fn print_help(command: Option<&str>) {
     }
 }
 
-fn print_schema_table(table: &Table) {
+fn print_schema_table(rows: &[Vec<String>]) {
     let mut stdout = std::io::stdout().lock();
-    if let Err(error) = table.print(&mut stdout).and_then(|_| stdout.flush()) {
+    if let Err(error) = app::write_ascii_table(&mut stdout, &["Field", "Type"], rows).and_then(|_| stdout.flush()) {
         if error.kind() == std::io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
@@ -358,11 +357,11 @@ fn main() {
             if let Some(type_str) = r#type {
                 match execution::datasource::schema_fields_for_format(&type_str, format_file.as_deref()) {
                     Ok(fields) => {
-                        let mut table = Table::new();
-                        for (field, datatype) in fields {
-                            table.add_row(Row::new(vec![Cell::new(&field), Cell::new(&datatype)]));
-                        }
-                        print_schema_table(&table);
+                        let rows: Vec<Vec<String>> = fields
+                            .into_iter()
+                            .map(|(field, datatype)| vec![field, datatype])
+                            .collect();
+                        print_schema_table(&rows);
                     }
                     Err(msg) => {
                         eprintln!("{msg}");

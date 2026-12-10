@@ -753,7 +753,10 @@ fn run_to_bytes(
         OutputMode::Json => write_json_stream_threaded(&mut bytes, stream, true, query_str, threads)?,
         OutputMode::Ndjson => write_json_stream_threaded(&mut bytes, stream, false, query_str, threads)?,
         OutputMode::Csv => write_csv_stream(&mut bytes, stream, query_str, threads, false, None, None)?,
-        OutputMode::Table => unreachable!("Table output is not captured in bytes tests"),
+        OutputMode::Table => {
+            let static_cols = static_plan_columns(&physical_plan);
+            table_output::write_table_stream(&mut bytes, stream, query_str, static_cols.as_deref(), None)?;
+        }
     }
     Ok(bytes)
 }
@@ -1891,9 +1894,16 @@ fn test_integration_json_output_mode() {
         "{\"x\":1,\"y\":\"hello\"}\n{\"x\":2,\"y\":\"world\"}\n"
     );
 
-    // CSV output mode (Table mode omitted: prettytable may SIGSEGV without a TTY)
+    // CSV output mode
     let csv_bytes = run_to_bytes(r#"select x, y from it"#, data_sources.clone(), OutputMode::Csv, 1).unwrap();
     assert_eq!(String::from_utf8(csv_bytes).unwrap(), "1,hello\n2,world\n");
+
+    // Table output mode (headers + aligned columns, no TTY dependency)
+    let table_bytes = run_to_bytes(r#"select x, y from it"#, data_sources.clone(), OutputMode::Table, 1).unwrap();
+    assert_eq!(
+        String::from_utf8(table_bytes).unwrap(),
+        "+---+-------+\n| x | y     |\n+---+-------+\n| 1 | hello |\n| 2 | world |\n+---+-------+\n"
+    );
 
     dir.close().unwrap();
 }
@@ -3333,5 +3343,200 @@ fn test_func_call_allows_whitespace_before_parens() {
             ("d".to_string(), Value::Int(2)),
             ("m".to_string(), Value::Float(ordered_float::OrderedFloat(1.75))),
         ]]
+    );
+}
+
+#[test]
+fn table_output_aligns_heterogeneous_jsonl_with_headers_and_nested_json() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("hetero.jsonl");
+    std::fs::write(
+        &file_path,
+        concat!(
+            "{\"a\":1,\"k\":\"x\",\"v\":10}\n",
+            "{\"a\":2,\"v\":20}\n",
+            "{\"a\":3,\"k\":null,\"nested\":{\"p\":1},\"arr\":[1,2]}\n",
+        ),
+    )
+    .unwrap();
+    let data_sources: common::types::DataSourceRegistry = vec![(
+        "it".to_string(),
+        common::types::DataSource::File(file_path, "jsonl".to_string(), "it".to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    // SELECT * over heterogeneous JSONL must compute the column union and align missing keys
+    // instead of shifting later columns left.
+    let bytes = run_to_bytes("select * from it", data_sources.clone(), OutputMode::Table, 1).unwrap();
+    let rendered = String::from_utf8(bytes).unwrap();
+    let expected = concat!(
+        "+---+--------+--------+---------+-------+\n",
+        "| a | k      | v      | nested  | arr   |\n",
+        "+---+--------+--------+---------+-------+\n",
+        "| 1 | x      | 10     | <null>  | <null>|\n",
+    );
+    // Check header & exact alignment of every row (single trailing space inside every cell).
+    let expected_exact = concat!(
+        "+---+--------+--------+---------+--------+\n",
+        "| a | k      | v      | nested  | arr    |\n",
+        "+---+--------+--------+---------+--------+\n",
+        "| 1 | x      | 10     | <null>  | <null> |\n",
+        "| 2 | <null> | 20     | <null>  | <null> |\n",
+        "| 3 | <null> | <null> | {\"p\":1} | [1,2]  |\n",
+        "+---+--------+--------+---------+--------+\n",
+    );
+    let _ = expected;
+    assert_eq!(rendered, expected_exact);
+
+    // Parallel threads must produce identical table bytes.
+    let bytes_4t = run_to_bytes("select * from it", data_sources, OutputMode::Table, 4).unwrap();
+    assert_eq!(String::from_utf8(bytes_4t).unwrap(), expected_exact);
+}
+
+#[test]
+fn table_output_formats_extreme_floats_multiline_cells_and_empty_results() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("edge.jsonl");
+    std::fs::write(
+        &file_path,
+        "{\"f\":1e300,\"s\":\"line1\\nline2\"}\n{\"f\":1e-300,\"s\":\"ok\"}\n{\"f\":-0.0,\"s\":\"\"}\n",
+    )
+    .unwrap();
+    let data_sources: common::types::DataSourceRegistry = vec![(
+        "it".to_string(),
+        common::types::DataSource::File(file_path, "jsonl".to_string(), "it".to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    let rendered =
+        String::from_utf8(run_to_bytes("select f, s from it", data_sources.clone(), OutputMode::Table, 1).unwrap())
+            .unwrap();
+    assert_eq!(
+        rendered,
+        concat!(
+            "+--------+-------+\n",
+            "| f      | s     |\n",
+            "+--------+-------+\n",
+            "| 1e300  | line1 |\n",
+            "|        | line2 |\n",
+            "| 1e-300 | ok    |\n",
+            "| -0     |       |\n",
+            "+--------+-------+\n",
+        )
+    );
+
+    // Empty result with statically known projection prints header-only box.
+    let empty_static = String::from_utf8(
+        run_to_bytes(
+            "select f, s from it where f > 1e308",
+            data_sources.clone(),
+            OutputMode::Table,
+            1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty_static, "+---+---+\n| f | s |\n+---+---+\n");
+
+    // Empty result with dynamic SELECT * prints nothing.
+    let empty_dynamic = String::from_utf8(
+        run_to_bytes("select * from it where f > 1e308", data_sources, OutputMode::Table, 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty_dynamic, "");
+}
+
+#[test]
+fn table_output_batch_row_and_spill_match_byte_for_byte() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("many.jsonl");
+    let mut content = String::new();
+    for i in 0..400 {
+        if i % 3 == 0 {
+            content.push_str(&format!("{{\"id\":{i},\"msg\":\"row-{i:04}-padding-text\"}}\n"));
+        } else {
+            content.push_str(&format!(
+                "{{\"id\":{i},\"extra\":\"extra-{i:04}-val\",\"msg\":\"row-{i:04}-padding-text\"}}\n"
+            ));
+        }
+    }
+    std::fs::write(&file_path, &content).unwrap();
+    let data_sources: common::types::DataSourceRegistry = vec![(
+        "it".to_string(),
+        common::types::DataSource::File(file_path, "jsonl".to_string(), "it".to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    // Projected batch query: verify batch vs row output parity and tight-budget spill parity.
+    for query in ["select id, msg, extra from it", "select * from it"] {
+        let parsed = parse_query_input(query).unwrap();
+        let registry = Arc::new(functions::register_all().unwrap());
+        let node = plan_query(query, parsed, data_sources.clone(), registry.clone()).unwrap();
+        let physical = node.physical();
+        let static_cols = static_plan_columns(&physical);
+
+        let batch_stream = physical
+            .get_output_with_memory_limit(common::types::empty_variables(), registry.clone(), 2, None)
+            .unwrap();
+        let mut batch_out = Vec::new();
+        table_output::write_table_stream(&mut batch_out, batch_stream, query, static_cols.as_deref(), None).unwrap();
+
+        let row_stream = execution::types::ExecutionStream::Rows(
+            physical
+                .get_with_memory_limit(common::types::empty_variables(), registry.clone(), 1, None)
+                .unwrap(),
+        );
+        let mut row_out = Vec::new();
+        table_output::write_table_stream(&mut row_out, row_stream, query, static_cols.as_deref(), None).unwrap();
+
+        let spilled_stream = physical
+            .get_output_with_memory_limit(common::types::empty_variables(), registry.clone(), 2, Some(128 * 1024))
+            .unwrap();
+        let mut spilled_out = Vec::new();
+        table_output::write_table_stream(
+            &mut spilled_out,
+            spilled_stream,
+            query,
+            static_cols.as_deref(),
+            Some(128 * 1024),
+        )
+        .unwrap();
+
+        assert_eq!(batch_out, row_out, "batch vs row table mismatch for `{query}`");
+        assert_eq!(
+            spilled_out, batch_out,
+            "spilled vs unbudgeted table mismatch for `{query}`"
+        );
+    }
+
+    // Mid-stream runtime error must leave output empty rather than printing a half-rendered table.
+    let err_path = dir.path().join("err.jsonl");
+    std::fs::write(&err_path, "{\"x\":1}\n{\"x\":\"oops\"}\n").unwrap();
+    let err_sources: common::types::DataSourceRegistry = vec![(
+        "it".to_string(),
+        common::types::DataSource::File(err_path, "jsonl".to_string(), "it".to_string()),
+    )]
+    .into_iter()
+    .collect();
+    let err_query = "select x + 1 as q from it";
+    let parsed = parse_query_input(err_query).unwrap();
+    let registry = Arc::new(functions::register_all().unwrap());
+    let node = plan_query(err_query, parsed, err_sources, registry.clone()).unwrap();
+    let physical = node.physical();
+    let stream = physical
+        .get_output_with_memory_limit(common::types::empty_variables(), registry, 1, None)
+        .unwrap();
+    let mut err_buf = Vec::new();
+    let err = table_output::write_table_stream(&mut err_buf, stream, err_query, None, None).unwrap_err();
+    assert!(
+        matches!(err, AppError::Runtime(_)),
+        "expected Runtime error, got {err:?}"
+    );
+    assert!(
+        err_buf.is_empty(),
+        "table output must not emit partial rows before a runtime error"
     );
 }
