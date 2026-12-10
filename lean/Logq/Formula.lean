@@ -30,9 +30,9 @@ is in `Logq.Value`.
 * `filterConjOld_hides_error`, `filterConjOld_order_matters`: the previous row filter stopped
   at the first UNKNOWN conjunct and reordered conjuncts by measured cost, so it could skip an
   error that the batch path reported, and whether a query failed depended on timing.
-* `eval_fold_of_ok`, `eval_fold_ok`: folding never changes a successful result and never
-  introduces an error; `fold_hides_error` shows it may drop the error of an operand of
-  `AND FALSE` / `OR TRUE`. Both pipelines fold, so they agree.
+* `eval_fold`: constant folding preserves both successful results and evaluation errors
+  identically (`eval_fold_of_ok` and `eval_fold_ok` follow directly); `foldOld_hides_error`
+  records the previous folding bug that dropped errors on the left of `AND FALSE` / `OR TRUE`.
 * `evalB_spec`: the bitmap evaluator computes, row by row, the encoding of the row evaluator's
   result, and fails exactly when the row evaluator fails on some active row.
 -/
@@ -190,19 +190,19 @@ theorem filterConj_assoc (leaf : α → Except ε Truth) (a b c : Form α) :
 
 /-! ## Constant folding -/
 
-/-- The AND arm of `Formula::fold_constants`, applied to already folded operands. The match
-arms are in the Rust order. -/
+/-- The AND arm of `Formula::fold_constants`, applied to already folded operands.
+`FALSE AND r` short-circuits, and `l AND TRUE` still evaluates `l`; `l AND FALSE` is kept
+so errors in `l` are preserved. -/
 def mkAnd : Form α → Form α → Form α
   | .const true, r => r
   | l, .const true => l
   | .const false, _ => .const false
-  | _, .const false => .const false
   | l, r => .and l r
 
-/-- The OR arm of `Formula::fold_constants`. -/
+/-- The OR arm of `Formula::fold_constants`. `TRUE OR r` short-circuits, and `l OR FALSE`
+still evaluates `l`; `l OR TRUE` is kept so errors in `l` are preserved. -/
 def mkOr : Form α → Form α → Form α
   | .const true, _ => .const true
-  | _, .const true => .const true
   | .const false, r => r
   | l, .const false => l
   | l, r => .or l r
@@ -224,13 +224,40 @@ def fold (constVal : α → Option Bool) : Form α → Form α
     | none => .atom a
   | .const b => .const b
 
+/-- The previous AND arm of `Formula::fold_constants`, which also folded `l AND FALSE` to FALSE. -/
+def mkAndOld : Form α → Form α → Form α
+  | .const true, r => r
+  | l, .const true => l
+  | .const false, _ => .const false
+  | _, .const false => .const false
+  | l, r => .and l r
+
+/-- The previous OR arm of `Formula::fold_constants`, which also folded `l OR TRUE` to TRUE. -/
+def mkOrOld : Form α → Form α → Form α
+  | .const true, _ => .const true
+  | _, .const true => .const true
+  | .const false, r => r
+  | l, .const false => l
+  | l, r => .or l r
+
+/-- The previous constant folding before `l AND FALSE` / `l OR TRUE` error preservation. -/
+def foldOld (constVal : α → Option Bool) : Form α → Form α
+  | .and l r => mkAndOld (foldOld constVal l) (foldOld constVal r)
+  | .or l r => mkOrOld (foldOld constVal l) (foldOld constVal r)
+  | .not f => mkNot (foldOld constVal f)
+  | .atom a =>
+    match constVal a with
+    | some b => .const b
+    | none => .atom a
+  | .const b => .const b
+
 /-- An `Except` result that is either the given success or some error. -/
 def OkOrError (r : Except ε Truth) (t : Truth) : Prop := r = .ok t ∨ ∃ e, r = .error e
 
 /-- Whether an evaluation failed. -/
 def Failed (r : Except ε Truth) : Prop := ∃ e, r = .error e
 
-theorem eval_mkAnd (leaf : α → Except ε Truth) (l r : Form α) (hl : ¬ Failed (l.eval leaf)) :
+theorem eval_mkAnd (leaf : α → Except ε Truth) (l r : Form α) :
     (mkAnd l r).eval leaf = (Form.and l r).eval leaf := by
   unfold mkAnd
   split
@@ -243,21 +270,13 @@ theorem eval_mkAnd (leaf : α → Except ε Truth) (l r : Form α) (hl : ¬ Fail
     · rfl
     · rcases Truth.cases3 x with rfl | rfl | rfl <;> rfl
   · rfl
-  · simp only [eval]
-    rcases hle : l.eval leaf with e | x
-    · exact absurd ⟨e, hle⟩ hl
-    · rcases Truth.cases3 x with rfl | rfl | rfl <;> rfl
   · rfl
 
-theorem eval_mkOr (leaf : α → Except ε Truth) (l r : Form α) (hl : ¬ Failed (l.eval leaf)) :
+theorem eval_mkOr (leaf : α → Except ε Truth) (l r : Form α) :
     (mkOr l r).eval leaf = (Form.or l r).eval leaf := by
   unfold mkOr
   split
   · rfl
-  · simp only [eval]
-    rcases hle : l.eval leaf with e | x
-    · exact absurd ⟨e, hle⟩ hl
-    · rcases Truth.cases3 x with rfl | rfl | rfl <;> rfl
   · simp only [eval]
     rcases r.eval leaf with e | y
     · rfl
@@ -273,86 +292,56 @@ theorem eval_mkNot (leaf : α → Except ε Truth) (f : Form α) :
   unfold mkNot
   split <;> rfl
 
-/-- The folding invariant: on every row, either the original predicate fails, or folding did
-not change its result. -/
-theorem fold_invariant (constVal : α → Option Bool) (leaf : α → Except ε Truth)
+/-- **Exact error-preserving constant folding.** Folding produces the exact same truth value
+or error as evaluating the unfolded formula, on every row. -/
+theorem eval_fold (constVal : α → Option Bool) (leaf : α → Except ε Truth)
     (hconst : ∀ a b, constVal a = some b → leaf a = .ok (some b)) :
-    ∀ f : Form α, Failed (f.eval leaf) ∨ (fold constVal f).eval leaf = f.eval leaf := by
-  intro f
-  induction f with
-  | const b => exact Or.inr rfl
-  | atom a =>
-    right
+    ∀ f : Form α, (fold constVal f).eval leaf = f.eval leaf
+  | .const _ => rfl
+  | .atom a => by
     simp only [fold]
     cases hc : constVal a with
     | none => rfl
     | some b => simp only [eval]; exact (hconst a b hc).symm
-  | not f ih =>
-    rcases ih with ⟨e, he⟩ | h
-    · left; exact ⟨e, by simp [eval, he]⟩
-    · right
-      simp only [fold]
-      rw [eval_mkNot]
-      simp only [eval, h]
-  | and l r ihl ihr =>
-    rcases ihl with ⟨e, he⟩ | hl
-    · left; exact ⟨e, by simp [eval, he]⟩
-    · rcases hle : l.eval leaf with e | x
-      · left; exact ⟨e, by simp [eval, hle]⟩
-      · simp only [fold]
-        rw [eval_mkAnd _ _ _ (by rw [hl, hle]; rintro ⟨_, h⟩; cases h)]
-        simp only [eval, hl, hle]
-        rcases Truth.cases3 x with rfl | rfl | rfl
-        · rcases ihr with ⟨e, he⟩ | hr
-          · left; exact ⟨e, by simp [he]⟩
-          · right; rw [hr]
-        · rcases ihr with ⟨e, he⟩ | hr
-          · left; exact ⟨e, by simp [he]⟩
-          · right; rw [hr]
-        · right; rfl
-  | or l r ihl ihr =>
-    rcases ihl with ⟨e, he⟩ | hl
-    · left; exact ⟨e, by simp [eval, he]⟩
-    · rcases hle : l.eval leaf with e | x
-      · left; exact ⟨e, by simp [eval, hle]⟩
-      · simp only [fold]
-        rw [eval_mkOr _ _ _ (by rw [hl, hle]; rintro ⟨_, h⟩; cases h)]
-        simp only [eval, hl, hle]
-        rcases Truth.cases3 x with rfl | rfl | rfl
-        · rcases ihr with ⟨e, he⟩ | hr
-          · left; exact ⟨e, by simp [he]⟩
-          · right; rw [hr]
-        · right; rfl
-        · rcases ihr with ⟨e, he⟩ | hr
-          · left; exact ⟨e, by simp [he]⟩
-          · right; rw [hr]
+  | .not f => by
+    simp only [fold]
+    rw [eval_mkNot]
+    simp only [eval, eval_fold constVal leaf hconst f]
+  | .and l r => by
+    simp only [fold]
+    rw [eval_mkAnd]
+    simp only [eval, eval_fold constVal leaf hconst l, eval_fold constVal leaf hconst r]
+  | .or l r => by
+    simp only [fold]
+    rw [eval_mkOr]
+    simp only [eval, eval_fold constVal leaf hconst l, eval_fold constVal leaf hconst r]
+
+/-- The folding invariant (immediate corollary of `eval_fold`). -/
+theorem fold_invariant (constVal : α → Option Bool) (leaf : α → Except ε Truth)
+    (hconst : ∀ a b, constVal a = some b → leaf a = .ok (some b)) (f : Form α) :
+    Failed (f.eval leaf) ∨ (fold constVal f).eval leaf = f.eval leaf :=
+  Or.inr (eval_fold constVal leaf hconst f)
 
 /-- Folding is sound: whatever the folded predicate returns successfully, the original
-returns too — unless the original fails. -/
+returns too. -/
 theorem eval_fold_of_ok (constVal : α → Option Bool) (leaf : α → Except ε Truth)
     (hconst : ∀ a b, constVal a = some b → leaf a = .ok (some b)) (f : Form α) (t : Truth)
-    (h : (fold constVal f).eval leaf = .ok t) : OkOrError (f.eval leaf) t := by
-  rcases fold_invariant constVal leaf hconst f with hf | heq
-  · exact Or.inr hf
-  · exact Or.inl (heq ▸ h)
+    (h : (fold constVal f).eval leaf = .ok t) : OkOrError (f.eval leaf) t :=
+  Or.inl ((eval_fold constVal leaf hconst f).symm.trans h)
 
 /-- Folding never changes a successful result: if the original predicate evaluates to `t`
-on a row, the folded one evaluates to `t` as well (in particular, folding introduces no
-error). -/
+on a row, the folded one evaluates to `t` as well. -/
 theorem eval_fold_ok (constVal : α → Option Bool) (leaf : α → Except ε Truth)
     (hconst : ∀ a b, constVal a = some b → leaf a = .ok (some b)) (f : Form α) (t : Truth)
-    (h : f.eval leaf = .ok t) : (fold constVal f).eval leaf = .ok t := by
-  rcases fold_invariant constVal leaf hconst f with ⟨e, he⟩ | heq
-  · rw [h] at he; cases he
-  · rw [heq, h]
+    (h : f.eval leaf = .ok t) : (fold constVal f).eval leaf = .ok t :=
+  (eval_fold constVal leaf hconst f).trans h
 
-/-- Folding `x AND FALSE` to FALSE drops the error that evaluating `x` would raise. Both the
-row and the batch filter fold before evaluating, so this does not separate the pipelines;
-it is a documented property of logq's WHERE semantics. -/
-theorem fold_hides_error :
+/-- The previous folding of `x AND FALSE` to FALSE dropped the error that evaluating `x`
+would raise, diverging from `SELECT (x AND FALSE)` and `LeftJoinStream`. -/
+theorem foldOld_hides_error :
     let leaf : Unit → Except String Truth := fun _ => .error "type mismatch"
     (Form.and (.atom ()) (.const false)).eval leaf = .error "type mismatch" ∧
-      (fold (fun _ => none) (Form.and (.atom ()) (.const false))).eval leaf = .ok (some false) := by
+      (foldOld (fun _ => none) (Form.and (.atom ()) (.const false))).eval leaf = .ok (some false) := by
   constructor <;> rfl
 
 /-! ## Batch evaluation over bitmaps

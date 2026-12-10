@@ -726,18 +726,24 @@ impl Formula {
             Formula::And(left, right) => {
                 let left = left.fold_constants();
                 let right = right.fold_constants();
+                // Left-to-right 3VL evaluation: `FALSE AND right` short-circuits, and
+                // `left AND TRUE` evaluates `left` first; `left AND FALSE` must still
+                // evaluate `left` so runtime errors in `left` are never dropped.
                 match (&left, &right) {
                     (Formula::Constant(true), _) => right,
                     (_, Formula::Constant(true)) => left,
-                    (Formula::Constant(false), _) | (_, Formula::Constant(false)) => Formula::Constant(false),
+                    (Formula::Constant(false), _) => Formula::Constant(false),
                     _ => Formula::And(Box::new(left), Box::new(right)),
                 }
             }
             Formula::Or(left, right) => {
                 let left = left.fold_constants();
                 let right = right.fold_constants();
+                // Left-to-right 3VL evaluation: `TRUE OR right` short-circuits, and
+                // `left OR FALSE` evaluates `left` first; `left OR TRUE` must still
+                // evaluate `left` so runtime errors in `left` are never dropped.
                 match (&left, &right) {
-                    (Formula::Constant(true), _) | (_, Formula::Constant(true)) => Formula::Constant(true),
+                    (Formula::Constant(true), _) => Formula::Constant(true),
                     (Formula::Constant(false), _) => right,
                     (_, Formula::Constant(false)) => left,
                     _ => Formula::Or(Box::new(left), Box::new(right)),

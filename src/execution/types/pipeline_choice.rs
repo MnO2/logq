@@ -298,6 +298,12 @@ impl Node {
                         reason: "nested sort keys require row path evaluation".into(),
                     });
                 }
+                if source.contains_union() && source.static_batch_output_names().is_none() {
+                    return Err(BatchFallback {
+                        node: "OrderBy",
+                        reason: "UNION with dynamic or differing branch schemas requires row sort".into(),
+                    });
+                }
                 source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::Map(named_list, source) => {
@@ -441,6 +447,85 @@ impl Node {
             // UNION ALL streams left then right lazily; preserve demand-driven prefix LIMIT.
             Node::Union(left, right) => left.prefix_requires_row_scan() || right.prefix_requires_row_scan(),
             _ => false,
+        }
+    }
+
+    pub(super) fn contains_union(&self) -> bool {
+        match self {
+            Node::Union(..) => true,
+            Node::Map(_, source)
+            | Node::Filter(source, _)
+            | Node::Distinct(source)
+            | Node::Limit(_, source)
+            | Node::Offset(_, source)
+            | Node::OrderBy(_, _, source)
+            | Node::GroupBy(_, _, source)
+            | Node::Alias(_, _, source) => source.contains_union(),
+            Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
+                left.contains_union() || right.contains_union()
+            }
+            Node::HashJoin { left, right, .. }
+            | Node::CrossJoin(left, right)
+            | Node::LeftJoin(left, right, _)
+            | Node::FullJoin(left, right, _) => left.contains_union() || right.contains_union(),
+            Node::DataSource(..) => false,
+        }
+    }
+
+    pub(super) fn static_batch_output_names(&self) -> Option<Vec<String>> {
+        match self {
+            Node::Map(named_list, _) => {
+                if named_list.is_empty() || named_list.iter().any(Named::is_wildcard) {
+                    return None;
+                }
+                let names = named_list
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| match item {
+                        Named::Expression(_, Some(alias)) => alias.clone(),
+                        Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
+                            Some(PathSegment::AttrName(name)) => name.clone(),
+                            _ => format!("_{idx}"),
+                        },
+                        Named::Expression(_, None) => format!("_{idx}"),
+                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
+                    })
+                    .collect();
+                Some(names)
+            }
+            Node::GroupBy(fields, aggregates, _) => {
+                let mut names: Vec<String> = fields
+                    .iter()
+                    .map(|path| match path.path_segments.last() {
+                        Some(PathSegment::AttrName(name)) => name.clone(),
+                        _ => String::new(),
+                    })
+                    .collect();
+                for (idx, agg) in aggregates.iter().enumerate() {
+                    names.push(
+                        agg.name_opt
+                            .clone()
+                            .unwrap_or_else(|| format!("_{}", fields.len() + idx + 1)),
+                    );
+                }
+                Some(names)
+            }
+            Node::Filter(child, _)
+            | Node::Limit(_, child)
+            | Node::Offset(_, child)
+            | Node::OrderBy(_, _, child)
+            | Node::Distinct(child) => child.static_batch_output_names(),
+            Node::Union(left, right) => match (left.static_batch_output_names(), right.static_batch_output_names()) {
+                (Some(ln), Some(rn)) if ln == rn => Some(ln),
+                _ => None,
+            },
+            Node::Intersect(left, _, _) | Node::Except(left, _, _) => left.static_batch_output_names(),
+            Node::DataSource(..)
+            | Node::Alias(..)
+            | Node::CrossJoin(..)
+            | Node::LeftJoin(..)
+            | Node::FullJoin(..)
+            | Node::HashJoin { .. } => None,
         }
     }
 }

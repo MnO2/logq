@@ -642,3 +642,72 @@ fn except_deduplicates_left_rows_and_spills_with_empty_right() {
         assert_eq!(spilled.stdout, unbudgeted.stdout);
     }
 }
+
+#[test]
+fn heterogeneous_union_all_order_by_matches_row_without_panic() {
+    let dir = tempdir().unwrap();
+    let elb1 = dir.path().join("e1.elb");
+    let elb2 = dir.path().join("e2.elb");
+    let line1 = "2015-05-13T23:39:43.945958Z app1 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 200 200 0 29 \"GET http://www.example.com:80/ HTTP/1.1\" \"curl/7.38.0\" - -\n";
+    let line2 = "2015-05-13T23:40:43.945958Z app2 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 200 200 0 29 \"GET http://www.example.com:80/ HTTP/1.1\" \"curl/7.38.0\" - -\n";
+    fs::write(&elb1, line1).unwrap();
+    fs::write(&elb2, line2).unwrap();
+    let e1_arg = format!("e1:elb={}", elb1.display());
+    let e2_arg = format!("e2:elb={}", elb2.display());
+
+    for sql in [
+        "(SELECT * FROM e1 WHERE elbname = 'app1') UNION ALL (SELECT elbname FROM e2) ORDER BY elbname",
+        "(SELECT * FROM e1 WHERE elbname = 'app1') UNION ALL (SELECT elbname FROM e2) ORDER BY elbname LIMIT 2",
+        "(SELECT elbname FROM e2) UNION ALL (SELECT * FROM e1 WHERE elbname = 'app1') ORDER BY elbname",
+    ] {
+        let out1 = run_cli(
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                &e1_arg,
+                "--table",
+                &e2_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out1.status.success(),
+            "`{sql}` failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+        let rows = parsed.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "`{sql}` expected 2 rows, got {rows:?}");
+        assert_eq!(rows[0]["elbname"], "app1", "`{sql}` row 0: {rows:?}");
+        assert_eq!(rows[1]["elbname"], "app2", "`{sql}` row 1: {rows:?}");
+
+        let out_spill = run_cli(
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--max-memory",
+                "128KiB",
+                "--table",
+                &e1_arg,
+                "--table",
+                &e2_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out_spill.status.success(),
+            "`{sql}` (spilled) failed: {}",
+            String::from_utf8_lossy(&out_spill.stderr)
+        );
+        assert_eq!(out_spill.stdout, out1.stdout, "`{sql}` spilled mismatch");
+    }
+}

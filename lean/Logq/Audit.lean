@@ -50,8 +50,8 @@ assert_standard_axioms Truth.and3_comm Truth.and3_assoc Truth.or3_comm Truth.or3
 
 -- Predicate evaluation: row filter, constant folding, bitmaps, safe reordering/splitting, regex prefilter pushdown.
 assert_standard_axioms Form.filterConj_flattenAnd Form.filterConj_assoc Form.filterConjOld_hides_error
-  Form.filterConjOld_order_matters Form.fold_invariant Form.eval_fold_of_ok Form.eval_fold_ok
-  Form.fold_hides_error Form.evalB_spec Form.evalB_yes Form.eval_and_swap_of_errorFree
+  Form.filterConjOld_order_matters Form.eval_fold Form.fold_invariant Form.eval_fold_of_ok Form.eval_fold_ok
+  Form.foldOld_hides_error Form.evalB_spec Form.evalB_yes Form.eval_and_swap_of_errorFree
   Form.eval_and_split_of_errorFree Form.filterConj_prefilter_prefix Form.filterConj_prefilter_all
 
 -- Values: exact Int64/Float64 comparison, unified numeric equality, ORDER BY order, O(1) Rust helpers.

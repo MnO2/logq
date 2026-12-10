@@ -97,8 +97,14 @@ fn input_bytes(node: &Node) -> Option<u64> {
 
 /// The side the batch pipeline builds a hash join's table on, and the sizes it compared.
 pub(crate) fn planned_build(left: &Node, right: &Node, join_type: LogicalJoinType) -> (BuildSide, Option<(u64, u64)>) {
+    let hook_val = hook();
+    // Never choose a speculative left-side build over unspooled `stdin` unless `require-left`
+    // explicitly forbids fallback, because falling back to right-build would re-open `stdin`.
+    if hook_val != Some(Hook::RequireLeft) && (left.stdin_reads() > 0 || right.stdin_reads() > 0) {
+        return (BuildSide::Right, None);
+    }
     let sizes = input_bytes(left).zip(input_bytes(right));
-    (choose(hook(), join_type, sizes), sizes)
+    (choose(hook_val, join_type, sizes), sizes)
 }
 
 /// The build side for a join of `join_type` over inputs of `sizes` bytes (left, right).

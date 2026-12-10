@@ -1062,3 +1062,33 @@ fn expression_prefix_limit_does_not_parse_unrequested_json_suffix() {
     assert_batch(sql);
     assert!(!run("{\"x\":1}\n{bad}\n", sql, 4, false).status.success());
 }
+
+#[test]
+fn bare_column_shadowed_by_matching_derived_table_alias_matches_row_in_batch() {
+    let input = "{\"id\":1,\"x\":5}\n{\"id\":2,\"x\":3}\n";
+    let sql = "select * from (select id, x as a from it) as a where a.id > 0 order by id asc";
+    let row_out = values(run(input, sql, 1, true));
+    assert_eq!(row_out, vec![json!({"id": 1, "a": 5}), json!({"id": 2, "a": 3})]);
+    for threads in [1, 4] {
+        let batch_out = values(run(input, sql, threads, false));
+        assert_eq!(batch_out, row_out, "threads={threads}");
+    }
+}
+
+#[test]
+fn constant_folding_preserves_left_evaluation_errors_before_false_or_true() {
+    let input = "{\"id\":1}\n";
+    for sql in [
+        "select id from it where cast('bad' as int) = 1 and false",
+        "select id from it where cast('bad' as int) = 1 or true",
+    ] {
+        for (threads, force_row) in [(1, true), (1, false), (4, false)] {
+            let out = run(input, sql, threads, force_row);
+            assert!(
+                !out.status.success(),
+                "`{sql}` (threads={threads}, row={force_row}) unexpectedly succeeded: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+}

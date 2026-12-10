@@ -495,6 +495,7 @@ fn extract_pipeline(
     ctx: BatchPlanCtx<'_>,
     allow_multi_files: bool,
     allow_star: bool,
+    allow_expr_project: bool,
 ) -> Option<CreateStreamResult<(PipelineSource, Vec<WorkerOp>)>> {
     let BatchPlanCtx {
         variables,
@@ -578,7 +579,8 @@ fn extract_pipeline(
 
     for stage in &stages_top_down {
         if let RawStage::Map(named_list) = stage {
-            if !is_simple_projection(named_list, scoped_projections) && !BatchExpressionOperator::supports(named_list) {
+            let is_simple = is_simple_projection(named_list, scoped_projections);
+            if !is_simple && (!allow_expr_project || !BatchExpressionOperator::supports(named_list)) {
                 return None;
             }
             // Workers bind their projections; a subquery is bound only once
@@ -587,6 +589,20 @@ fn extract_pipeline(
                 return None;
             }
         }
+    }
+
+    // Never speculatively consume an unspooled `stdin` join build side when a later fallback
+    // (Grace spill under `--max-memory`, or another join stage) could discard this pipeline and
+    // re-open `io::stdin()` mid-stream.
+    let join_stage_count = stages_top_down
+        .iter()
+        .filter(|s| matches!(s, RawStage::HashJoin { .. }))
+        .count();
+    let has_stdin_join = stages_top_down
+        .iter()
+        .any(|s| matches!(s, RawStage::HashJoin { right, .. } if right.stdin_reads() > 0));
+    if has_stdin_join && (memory.limit().is_some() || join_stage_count > 1) {
+        return None;
     }
 
     let (source, single_alias, ops_start_idx) = match current {
@@ -622,6 +638,7 @@ fn extract_pipeline(
                         }),
                         allow_multi_files,
                         allow_star,
+                        allow_expr_project,
                     );
                 }
             }
@@ -783,13 +800,10 @@ pub(crate) fn try_build_parallel_streaming(
         threads: workers,
         ..ctx.options
     });
-    let (source, ops) = match extract_pipeline(node, ctx, false, true)? {
+    let (source, ops) = match extract_pipeline(node, ctx, false, true, row_limit.is_none())? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
-    if row_limit.is_some() && ops.iter().any(|op| matches!(op, WorkerOp::ExpressionProject { .. })) {
-        return None;
-    }
     let stream = MorselStreamingStream::new(
         source,
         ops,
@@ -825,7 +839,7 @@ pub(crate) fn try_build_parallel_tagged(
         threads: workers,
         ..ctx.options
     });
-    let (source, mut ops) = match extract_pipeline(node, ctx, false, false)? {
+    let (source, mut ops) = match extract_pipeline(node, ctx, false, false, true)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -898,7 +912,7 @@ fn parallel_aggregation_stream(
     if Node::is_time_bucket_groupby(keys, source_node, ctx.variables) {
         return None;
     }
-    let (source, ops) = match extract_pipeline(source_node, ctx, true, false)? {
+    let (source, ops) = match extract_pipeline(source_node, ctx, true, false, true)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -959,7 +973,7 @@ pub(crate) fn try_build_parallel_distinct(
     if ctx.options.threads <= 1 {
         return None;
     }
-    let (source, ops) = match extract_pipeline(source_node, ctx, true, false)? {
+    let (source, ops) = match extract_pipeline(source_node, ctx, true, false, true)? {
         Ok(pair) => pair,
         Err(err) => return Some(Err(err)),
     };
@@ -1028,7 +1042,7 @@ pub(crate) fn try_build_parallel_top_n(
             )
         }
         source => {
-            let (pipeline_source, mut ops) = match extract_pipeline(source, ctx, true, false)? {
+            let (pipeline_source, mut ops) = match extract_pipeline(source, ctx, true, false, true)? {
                 Ok(pair) => pair,
                 Err(err) => return Some(Err(err)),
             };

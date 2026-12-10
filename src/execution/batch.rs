@@ -604,37 +604,39 @@ pub(crate) fn resolve_column_path_detail(
         };
     }
     debug_assert_eq!(names.len(), scopes.len());
-    if let PathSegment::AttrName(alias) = first {
-        if scopes.iter().any(|s| s.matches_alias(alias)) {
-            if let Some((index, depth)) = find_leaf(&path.path_segments[1..], &|s| s.matches_alias(alias)) {
-                return Some(ResolvedColumn {
-                    index,
-                    next_segment: 1 + depth,
-                    direct_array_index: None,
-                });
-            }
-            let second = path.path_segments.get(1)?;
-            return match second {
-                PathSegment::AttrName(col) => names
-                    .iter()
-                    .zip(scopes.iter())
-                    .rposition(|(n, s)| s.matches_alias(alias) && n == col)
-                    .map(|index| ResolvedColumn {
+    if path.path_segments.len() > 1 {
+        if let PathSegment::AttrName(alias) = first {
+            if scopes.iter().any(|s| s.matches_alias(alias)) {
+                if let Some((index, depth)) = find_leaf(&path.path_segments[1..], &|s| s.matches_alias(alias)) {
+                    return Some(ResolvedColumn {
                         index,
-                        next_segment: 2,
+                        next_segment: 1 + depth,
                         direct_array_index: None,
-                    }),
-                PathSegment::ArrayIndex(col, arr_idx) => names
-                    .iter()
-                    .zip(scopes.iter())
-                    .rposition(|(n, s)| s.matches_alias(alias) && n == col)
-                    .map(|index| ResolvedColumn {
-                        index,
-                        next_segment: 2,
-                        direct_array_index: Some(*arr_idx),
-                    }),
-                _ => None,
-            };
+                    });
+                }
+                let second = path.path_segments.get(1)?;
+                return match second {
+                    PathSegment::AttrName(col) => names
+                        .iter()
+                        .zip(scopes.iter())
+                        .rposition(|(n, s)| s.matches_alias(alias) && n == col)
+                        .map(|index| ResolvedColumn {
+                            index,
+                            next_segment: 2,
+                            direct_array_index: None,
+                        }),
+                    PathSegment::ArrayIndex(col, arr_idx) => names
+                        .iter()
+                        .zip(scopes.iter())
+                        .rposition(|(n, s)| s.matches_alias(alias) && n == col)
+                        .map(|index| ResolvedColumn {
+                            index,
+                            next_segment: 2,
+                            direct_array_index: Some(*arr_idx),
+                        }),
+                    _ => None,
+                };
+            }
         }
     }
     if let Some((index, next_segment)) = find_leaf(&path.path_segments, &|s| s.allows_bare()) {

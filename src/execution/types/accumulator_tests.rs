@@ -624,6 +624,28 @@ fn test_fold_or_true() {
 }
 
 #[test]
+fn test_fold_preserves_left_errors_before_right_short_circuit_constant() {
+    let fallible = Formula::Predicate(
+        Relation::Equal,
+        Box::new(Expression::Cast(
+            Box::new(Expression::Constant(Value::String("bad".into()))),
+            crate::syntax::ast::CastType::Int,
+        )),
+        Box::new(Expression::Constant(Value::Int(1))),
+    );
+    let and_false = Formula::And(Box::new(fallible.clone()), Box::new(Formula::Constant(false))).fold_constants();
+    assert!(
+        matches!(and_false, Formula::And(..)),
+        "left AND FALSE must preserve fallible left evaluation, got {and_false:?}"
+    );
+    let or_true = Formula::Or(Box::new(fallible), Box::new(Formula::Constant(true))).fold_constants();
+    assert!(
+        matches!(or_true, Formula::Or(..)),
+        "left OR TRUE must preserve fallible left evaluation, got {or_true:?}"
+    );
+}
+
+#[test]
 fn test_fold_not_constant() {
     assert_eq!(
         Formula::Not(Box::new(Formula::Constant(true))).fold_constants(),

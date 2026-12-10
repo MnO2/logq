@@ -748,10 +748,11 @@ fn join_left_alias_survives_colliding_right_field_name() {
     }
 }
 
-/// `eval_fold_of_ok`, `fold_hides_error`: both pipelines fold constants before evaluation, so
-/// `AND FALSE` rejects every row and `OR TRUE` accepts every row without evaluating the other
-/// operand or its error. The fixed-format scan's pushed-down WHERE did not fold, so queries
-/// read from an ELB file failed with the operand's error where stdin returned no rows.
+/// `Form.eval_fold`: constant folding preserves both successful results and left-hand evaluation
+/// errors across row, batch, and parallel pushed-down fixed-format scans:
+/// - `FALSE AND <overflow>` and `TRUE OR <overflow>` short-circuit to constant across every path.
+/// - `<overflow> AND FALSE` and `<overflow> OR TRUE` evaluate the left operand first and report
+///   the integer overflow identically across every path (matching `SELECT (<overflow> AND FALSE)`).
 #[test]
 fn the_pushed_down_where_folds_constants_like_the_row_filter() {
     // `sent_bytes` is 42355, then 85, and 42355 * 1000000000000000 overflows Int64.
@@ -787,11 +788,11 @@ fn the_pushed_down_where_folds_constants_like_the_row_filter() {
     };
     for (sql, expected) in [
         (
-            "select sent_bytes from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+            "select sent_bytes from it where 2 < 1 and sent_bytes * 1000000000000000 > 0",
             "[]",
         ),
         (
-            "select count(*) as n from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+            "select count(*) as n from it where 2 < 1 and sent_bytes * 1000000000000000 > 0",
             "[{\"n\":0}]",
         ),
         (
@@ -810,6 +811,25 @@ fn the_pushed_down_where_folds_constants_like_the_row_filter() {
                 String::from_utf8_lossy(&output.stdout).trim(),
                 expected,
                 "`{sql}` (threads {threads}, stdin {stdin})"
+            );
+        }
+    }
+    for sql in [
+        "select sent_bytes from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+        "select count(*) as n from it where sent_bytes * 1000000000000000 > 0 and 2 < 1",
+        "select sent_bytes from it where sent_bytes * 1000000000000000 > 0 or 2 > 1",
+    ] {
+        for (threads, stdin) in [("1", true), ("1", false), ("4", false)] {
+            let output = run(sql, threads, stdin);
+            assert!(
+                !output.status.success(),
+                "`{sql}` (threads {threads}, stdin {stdin}) unexpectedly succeeded: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                err.contains("64-bit integer range"),
+                "`{sql}` (threads {threads}, stdin {stdin}) wrong error: {err}"
             );
         }
     }

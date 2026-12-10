@@ -488,3 +488,76 @@ fn stdin_prefix_limit_exits_immediately_on_open_pipe() {
         assert_eq!(stdout.lines().count(), 3, "{format} expected 3 rows, got:\n{stdout}");
     }
 }
+
+#[test]
+fn parallel_hash_join_budget_fallback_does_not_reopen_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("a1.jsonl");
+    let f2 = dir.path().join("a2.jsonl");
+    let mut a1_buf = String::new();
+    let mut a2_buf = String::new();
+    for i in 0..5_000usize {
+        a1_buf.push_str(&format!("{{\"id\":{i},\"v\":\"v{i}\"}}\n"));
+    }
+    for i in 5_000..10_000usize {
+        a2_buf.push_str(&format!("{{\"id\":{i},\"v\":\"v{i}\"}}\n"));
+    }
+    std::fs::write(&f1, a1_buf.as_bytes()).unwrap();
+    std::fs::write(&f2, a2_buf.as_bytes()).unwrap();
+
+    // ~3.3 MiB of unique strings so right-side build exceeds 2 MiB budget and must spill cleanly.
+    let pad = "y".repeat(300);
+    let mut stdin_buf = String::new();
+    for i in 0..10_000usize {
+        stdin_buf.push_str(&format!("{{\"id\":{i},\"w\":\"w{i:06}_{pad}\"}}\n"));
+    }
+
+    let a_arg = format!("a:jsonl={}/a*.jsonl", dir.path().display());
+    let sql = "SELECT count(b.w) AS c FROM a INNER JOIN b ON a.id = b.id";
+
+    let ref_out = run(
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &a_arg,
+            "--table",
+            "b:jsonl=stdin",
+            sql,
+        ],
+        Some(stdin_buf.as_bytes()),
+    );
+    assert!(
+        ref_out.status.success(),
+        "reference join failed: {}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ref_out.stdout).trim(), "[{\"c\":10000}]");
+
+    let spill_out = run(
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "4",
+            "--max-memory",
+            "2MiB",
+            "--table",
+            &a_arg,
+            "--table",
+            "b:jsonl=stdin",
+            sql,
+        ],
+        Some(stdin_buf.as_bytes()),
+    );
+    assert!(
+        spill_out.status.success(),
+        "parallel budgeted join with stdin right side failed: {}",
+        String::from_utf8_lossy(&spill_out.stderr)
+    );
+    assert_eq!(spill_out.stdout, ref_out.stdout);
+}

@@ -198,10 +198,13 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                             }
                         }
                         Value::Int(i) => {
-                            if member.is_number()
-                                && (member.as_i64() == Some(*i)
-                                    || member.as_f64().and_then(crate::common::types::f64_to_exact_i64) == Some(*i))
-                            {
+                            if let Some(mi) = member.as_i64() {
+                                if mi == *i {
+                                    return Ok(Value::Boolean(true));
+                                }
+                            } else if member.is_u64() {
+                                // JSON integer > i64::MAX can never equal any Int64.
+                            } else if member.as_f64().and_then(crate::common::types::f64_to_exact_i64) == Some(*i) {
                                 return Ok(Value::Boolean(true));
                             }
                         }
@@ -210,6 +213,14 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                             if member.is_number() {
                                 if let Some(mi) = member.as_i64() {
                                     if crate::common::types::f64_to_exact_i64(fv) == Some(mi) {
+                                        return Ok(Value::Boolean(true));
+                                    }
+                                } else if let Some(mu) = member.as_u64() {
+                                    if fv.is_finite()
+                                        && fv.fract() == 0.0
+                                        && (0.0..18_446_744_073_709_551_616.0).contains(&fv)
+                                        && (fv as u64) == mu
+                                    {
                                         return Ok(Value::Boolean(true));
                                     }
                                 } else if let Some(mf) = member.as_f64() {
@@ -477,5 +488,65 @@ mod tests {
         let r = make_registry();
         assert_eq!(r.call("json_array_length", &[Value::Null]), Ok(Value::Null));
         assert_eq!(r.call("json_array_length", &[Value::Missing]), Ok(Value::Missing));
+    }
+
+    #[test]
+    fn test_json_array_contains_large_int_and_u64_exactness() {
+        let r = make_registry();
+        // 2^53 + 1 != 2^53 (must not lossily round JSON i64 via f64)
+        assert_eq!(
+            r.call(
+                "json_array_contains",
+                &[
+                    Value::String("[9007199254740993]".into()),
+                    Value::Int(9_007_199_254_740_992)
+                ],
+            ),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(
+            r.call(
+                "json_array_contains",
+                &[
+                    Value::String("[9007199254740993]".into()),
+                    Value::Int(9_007_199_254_740_993)
+                ],
+            ),
+            Ok(Value::Boolean(true))
+        );
+        // i64::MIN + 1 != i64::MIN
+        assert_eq!(
+            r.call(
+                "json_array_contains",
+                &[Value::String("[-9223372036854775807]".into()), Value::Int(i64::MIN)],
+            ),
+            Ok(Value::Boolean(false))
+        );
+        // JSON u64 > i64::MAX must never match i64 or lossily-rounded f64
+        assert_eq!(
+            r.call(
+                "json_array_contains",
+                &[
+                    Value::String("[9223372036854775809]".into()),
+                    Value::Float(ordered_float::OrderedFloat(9_223_372_036_854_775_808.0)),
+                ],
+            ),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(
+            r.call(
+                "json_array_contains",
+                &[
+                    Value::String("[9223372036854775808]".into()),
+                    Value::Float(ordered_float::OrderedFloat(9_223_372_036_854_775_808.0)),
+                ],
+            ),
+            Ok(Value::Boolean(true))
+        );
+        // Exact float-int equality (1 == 1.0, 2^53 == 2^53.0)
+        assert_eq!(
+            r.call("json_array_contains", &[Value::String("[1.0]".into()), Value::Int(1)],),
+            Ok(Value::Boolean(true))
+        );
     }
 }

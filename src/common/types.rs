@@ -318,6 +318,8 @@ pub enum ParseTimeIntervalError {
     MissingPart,
     #[error("Unknown Time Unit")]
     UnknownTimeUnit,
+    #[error("Unexpected trailing token in time interval")]
+    UnexpectedToken,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -462,11 +464,19 @@ pub(crate) fn parse_time_interval(s: &str) -> ParseTimeIntervalResult<TimeInterv
     };
 
     let time_unit_opt = if let (Some(token), Some(integral)) = (iter.next(), integral_opt) {
-        let time_unit = parse_time_interval_unit(token, integral > 1)?;
+        let time_unit = if integral == 0 {
+            parse_time_interval_unit(token, true).or_else(|_| parse_time_interval_unit(token, false))?
+        } else {
+            parse_time_interval_unit(token, integral > 1)?
+        };
         Some(time_unit)
     } else {
         None
     };
+
+    if iter.next().is_some() {
+        return Err(ParseTimeIntervalError::UnexpectedToken);
+    }
 
     if let (Some(integral), Some(time_unit)) = (integral_opt, time_unit_opt) {
         let interval = TimeInterval {
@@ -741,6 +751,26 @@ mod tests {
         ] {
             assert_eq!(parse_time_interval(input).unwrap(), TimeInterval { n, unit });
         }
+    }
+
+    #[test]
+    fn test_parse_time_interval_rejects_trailing_tokens_and_accepts_zero_plural() {
+        assert!(parse_time_interval("1 hour 30 minutes").is_err());
+        assert!(parse_time_interval("5 minutes garbage").is_err());
+        assert_eq!(
+            parse_time_interval("0 seconds").unwrap(),
+            TimeInterval {
+                n: 0,
+                unit: TimeIntervalUnit::Second,
+            }
+        );
+        assert_eq!(
+            parse_time_interval("0 second").unwrap(),
+            TimeInterval {
+                n: 0,
+                unit: TimeIntervalUnit::Second,
+            }
+        );
     }
 
     #[test]

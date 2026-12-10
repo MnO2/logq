@@ -135,8 +135,8 @@ impl BatchOrderByOperator {
             .iter()
             .enumerate()
             .map(|(index, path)| SortKey {
-                column: match path.path_segments.last() {
-                    Some(PathSegment::AttrName(name)) => self.schema.names.iter().rposition(|column| column == name),
+                column: match path.path_segments.as_slice() {
+                    [PathSegment::AttrName(name)] => self.schema.names.iter().rposition(|column| column == name),
                     _ => None,
                 },
                 ordering: self.orderings.get(index).copied().unwrap_or(Ordering::Asc),
