@@ -492,3 +492,131 @@ fn on_error_skip_recovers_from_malformed_lines_across_formats_and_pipelines() {
     );
     assert_eq!(String::from_utf8(comment_out.stdout).unwrap(), "{\"n\":3}\n");
 }
+
+#[test]
+fn s3_and_squid_typed_fields_fail_and_skip_across_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // S3: bad timestamp on line 2, bad bytes_sent on line 3, valid dash placeholders on line 4.
+    let s3_data = concat!(
+        "o1 bkt [06/Feb/2019:00:00:38 +0000] 1.2.3.4 o1 R1 REST.GET.OBJECT k1 \"GET /k1 HTTP/1.1\" 200 - 100 100 10 5 \"-\" \"ua\" - h1 SigV4 c a h t\n",
+        "o1 bkt [99/Feb/2019:00:00:38 +0000] 1.2.3.4 o1 R2 REST.GET.OBJECT k2 \"GET /k2 HTTP/1.1\" 200 - 200 200 20 5 \"-\" \"ua\" - h2 SigV4 c a h t\n",
+        "o1 bkt [06/Feb/2019:00:01:00 +0000] 1.2.3.4 o1 R3 REST.GET.OBJECT k3 \"GET /k3 HTTP/1.1\" 200 - NOTINT 300 30 5 \"-\" \"ua\" - h3 SigV4 c a h t\n",
+        "o1 bkt [06/Feb/2019:00:02:00 +0000] 1.2.3.4 o1 R4 REST.PUT.OBJECT k4 \"PUT /k4 HTTP/1.1\" 200 - - 400 40 - \"-\" \"ua\" - h4 SigV4 c a h t\n",
+    );
+    let s3_path = dir.path().join("bad_s3.log");
+    std::fs::write(&s3_path, s3_data).unwrap();
+    let s3_spec = format!("it:s3={}", s3_path.display());
+
+    // Default `--on-error fail` fails on both file (batch) and stdin (row oracle).
+    for (table, stdin_data) in [(s3_spec.as_str(), None), ("it:s3=stdin", Some(s3_data.as_bytes()))] {
+        let out = run_cli(
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--table",
+                table,
+                "SELECT time, bytes_sent FROM it",
+            ],
+            stdin_data,
+        );
+        assert!(!out.status.success(), "{table}: expected fail on malformed S3 line");
+    }
+
+    // `--on-error skip` skips both malformed lines across file (1 & 4 threads) and stdin.
+    for (table, stdin_data, threads) in [
+        (s3_spec.as_str(), None, "1"),
+        (s3_spec.as_str(), None, "4"),
+        ("it:s3=stdin", Some(s3_data.as_bytes()), "1"),
+    ] {
+        let out = run_cli(
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--on-error",
+                "skip",
+                "--threads",
+                threads,
+                "--table",
+                table,
+                "SELECT time_bucket('5 minutes', time) tb, sum(bytes_sent) total_sent, sum(object_size) total_obj, count(*) cnt FROM it WHERE http_status = 200 GROUP BY tb",
+            ],
+            stdin_data,
+        );
+        assert!(
+            out.status.success(),
+            "s3 skip ({table}, t={threads}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "{\"tb\":\"2019-02-06 00:00:00 +00:00\",\"total_sent\":100,\"total_obj\":500,\"cnt\":2}\n"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("skipped 2 malformed lines"), "{table}: got {stderr:?}");
+    }
+
+    // Squid: bad epoch on line 2, bad bytes on line 3, valid dash elapsed/bytes on line 4.
+    let squid_data = concat!(
+        "1515734740.494 10 [10.0.0.1] TCP_MISS/200 1000 GET http://a.com/ - DIRECT/1.1.1.1 text/html\n",
+        "not_an_epoch   20 [10.0.0.2] TCP_MISS/200 2000 GET http://b.com/ - DIRECT/1.1.1.2 text/html\n",
+        "1515734742.000 30 [10.0.0.3] TCP_MISS/200 BADB GET http://c.com/ - DIRECT/1.1.1.3 text/html\n",
+        "1515734743.500 -  [10.0.0.4] TCP_MISS/200 -    GET http://d.com/ - DIRECT/1.1.1.4 text/html\n",
+    );
+    let squid_path = dir.path().join("bad_squid.log");
+    std::fs::write(&squid_path, squid_data).unwrap();
+    let squid_spec = format!("it:squid={}", squid_path.display());
+
+    for (table, stdin_data) in [
+        (squid_spec.as_str(), None),
+        ("it:squid=stdin", Some(squid_data.as_bytes())),
+    ] {
+        let out = run_cli(
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--table",
+                table,
+                "SELECT timestamp, bytes FROM it",
+            ],
+            stdin_data,
+        );
+        assert!(!out.status.success(), "{table}: expected fail on malformed Squid line");
+    }
+
+    for (table, stdin_data, threads) in [
+        (squid_spec.as_str(), None, "1"),
+        (squid_spec.as_str(), None, "4"),
+        ("it:squid=stdin", Some(squid_data.as_bytes()), "1"),
+    ] {
+        let out = run_cli(
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--on-error",
+                "skip",
+                "--threads",
+                threads,
+                "--table",
+                table,
+                "SELECT time_bucket('1 minute', timestamp) bucket, sum(bytes) total_bytes, sum(elapsed) total_ms, count(*) cnt FROM it GROUP BY bucket",
+            ],
+            stdin_data,
+        );
+        assert!(
+            out.status.success(),
+            "squid skip ({table}, t={threads}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "{\"bucket\":\"2018-01-12 05:25:00 +00:00\",\"total_bytes\":1000,\"total_ms\":10,\"cnt\":2}\n"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("skipped 2 malformed lines"), "{table}: got {stderr:?}");
+    }
+}

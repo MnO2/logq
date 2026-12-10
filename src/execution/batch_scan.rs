@@ -109,8 +109,8 @@ pub(crate) struct BatchScanOperator {
 
 fn bad_field_detail(datatype: &DataType) -> &'static str {
     match datatype {
-        DataType::DateTime => "invalid timestamp field",
-        DataType::Integral => "invalid integer field",
+        DataType::DateTime | DataType::AccessLogDateTime | DataType::EpochDateTime => "invalid timestamp field",
+        DataType::Integral | DataType::NullableIntegral => "invalid integer field",
         DataType::Float => "invalid float field",
         DataType::Host => "invalid host field",
         DataType::HttpRequest => "invalid HTTP request field",
@@ -813,9 +813,9 @@ impl BatchStream for BatchScanOperator {
 pub(crate) fn datatype_to_column_type(dt: &DataType) -> ColumnType {
     match dt {
         DataType::String => ColumnType::Utf8,
-        DataType::Integral => ColumnType::Int64,
+        DataType::Integral | DataType::NullableIntegral => ColumnType::Int64,
         DataType::Float => ColumnType::Float64,
-        DataType::DateTime => ColumnType::Mixed,
+        DataType::DateTime | DataType::AccessLogDateTime | DataType::EpochDateTime => ColumnType::Mixed,
         DataType::Host => ColumnType::Mixed,
         DataType::HttpRequest => ColumnType::Mixed,
     }

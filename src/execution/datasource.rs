@@ -197,11 +197,89 @@ fn parse_4digit(b: &[u8], pos: usize) -> Option<i32> {
     }
 }
 
+/// Parse an AWS S3 bracketed access-log timestamp (`[dd/Mon/yyyy:HH:MM:SS ±hhmm]`).
+/// Uses the zero-allocation fast path in `regex_format::parse_access_log_time` and falls
+/// back to `chrono` (rejecting leap seconds) for edge-case representations.
+pub(crate) fn parse_s3_timestamp(raw: &[u8]) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let inner = raw.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    if let Some(dt) = super::regex_format::parse_access_log_time(inner) {
+        return Some(dt);
+    }
+    use chrono::Timelike;
+    let s = std::str::from_utf8(inner).ok()?;
+    let dt = chrono::DateTime::parse_from_str(s, super::regex_format::ACCESS_LOG_TIME_FORMAT).ok()?;
+    if dt.nanosecond() >= 1_000_000_000 {
+        return None;
+    }
+    Some(dt)
+}
+
+/// Parse a Unix epoch timestamp with optional fractional seconds (e.g. Squid's `1515734740.494`)
+/// directly from ASCII digits into UTC `DateTime<FixedOffset>` with nanosecond precision.
+pub(crate) fn parse_epoch_timestamp(raw: &[u8]) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match raw[0] {
+        b'-' => (true, &raw[1..]),
+        b'+' => (false, &raw[1..]),
+        _ => (false, raw),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (int_bytes, frac_bytes) = match rest.iter().position(|&b| b == b'.') {
+        Some(dot) => (&rest[..dot], Some(&rest[dot + 1..])),
+        None => (rest, None),
+    };
+    if int_bytes.is_empty() {
+        return None;
+    }
+    let mut abs_secs: u64 = 0;
+    for &b in int_bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        abs_secs = abs_secs.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    let mut nanos: u32 = 0;
+    if let Some(frac) = frac_bytes {
+        if frac.is_empty() {
+            return None;
+        }
+        let mut multiplier = 100_000_000u32;
+        for &b in frac {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            if multiplier > 0 {
+                nanos += (b - b'0') as u32 * multiplier;
+                multiplier /= 10;
+            }
+        }
+    }
+    let abs_secs_i64 = i64::try_from(abs_secs).ok()?;
+    let (secs, nanos) = if neg {
+        if nanos == 0 {
+            (abs_secs_i64.checked_neg()?, 0)
+        } else {
+            (abs_secs_i64.checked_neg()?.checked_sub(1)?, 1_000_000_000 - nanos)
+        }
+    } else {
+        (abs_secs_i64, nanos)
+    };
+    let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)?;
+    Some(utc.fixed_offset())
+}
+
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub enum DataType {
     DateTime,
+    AccessLogDateTime,
+    EpochDateTime,
     String,
     Integral,
+    NullableIntegral,
     Float,
     Host,
     HttpRequest,
@@ -210,9 +288,9 @@ pub enum DataType {
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
-            DataType::DateTime => "DateTime",
+            DataType::DateTime | DataType::AccessLogDateTime | DataType::EpochDateTime => "DateTime",
             DataType::String => "String",
-            DataType::Integral => "Integral",
+            DataType::Integral | DataType::NullableIntegral => "Integral",
             DataType::Float => "Float",
             DataType::Host => "Host",
             DataType::HttpRequest => "HttpRequest",
@@ -364,7 +442,34 @@ static AWS_S3_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     .collect()
 });
 
-static AWS_S3_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::String; 24]);
+static AWS_S3_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| {
+    vec![
+        DataType::String,            // bucket_owner
+        DataType::String,            // bucket
+        DataType::AccessLogDateTime, // time
+        DataType::String,            // remote_ip
+        DataType::String,            // requester
+        DataType::String,            // request_id
+        DataType::String,            // operation
+        DataType::String,            // key
+        DataType::String,            // request_uri
+        DataType::NullableIntegral,  // http_status
+        DataType::String,            // error_code
+        DataType::NullableIntegral,  // bytes_sent
+        DataType::NullableIntegral,  // object_size
+        DataType::NullableIntegral,  // total_time
+        DataType::NullableIntegral,  // turn_around_time
+        DataType::String,            // refererr
+        DataType::String,            // user_agent
+        DataType::String,            // version_id
+        DataType::String,            // host_id
+        DataType::String,            // signature_version
+        DataType::String,            // cipher_suite
+        DataType::String,            // authentication_type
+        DataType::String,            // host_header
+        DataType::String,            // tls_version
+    ]
+});
 
 static SQUID_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     [
@@ -384,7 +489,20 @@ static SQUID_FIELD_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
     .collect()
 });
 
-static SQUID_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| vec![DataType::String; 10]);
+static SQUID_DATATYPES: LazyLock<Vec<DataType>> = LazyLock::new(|| {
+    vec![
+        DataType::EpochDateTime,    // timestamp
+        DataType::NullableIntegral, // elapsed
+        DataType::String,           // remote_host
+        DataType::String,           // code_and_status
+        DataType::NullableIntegral, // bytes
+        DataType::String,           // method
+        DataType::String,           // url
+        DataType::String,           // rfc931
+        DataType::String,           // peer_status_and_peer_host
+        DataType::String,           // type
+    ]
+});
 
 //Reference: https://docs.aws.amazon.com/elasticloadbalancing/latest/classic/access-log-collection.html
 pub enum ClassicLoadBalancerLogField {
@@ -768,6 +886,8 @@ pub enum ReaderError {
     },
     #[error("{0}")]
     ParseDateTime(#[from] chrono::format::ParseError),
+    #[error("invalid timestamp field")]
+    InvalidDateTime,
     #[error("{0}")]
     ParseIntegral(#[from] std::num::ParseIntError),
     #[error("{0}")]
@@ -821,7 +941,7 @@ impl ReaderError {
             ReaderError::IoPath(path, err) => format!("{}: {err}", path.display()),
             ReaderError::WithContext { origin, line, detail } => Self::format_context(origin, *line, detail),
             ReaderError::Io(err) => err.to_string(),
-            ReaderError::ParseDateTime(_) => "invalid timestamp field".to_string(),
+            ReaderError::ParseDateTime(_) | ReaderError::InvalidDateTime => "invalid timestamp field".to_string(),
             ReaderError::ParseIntegral(_) => "invalid integer field".to_string(),
             ReaderError::ParseFloat(_) | ReaderError::NumericOutOfRange => "invalid float field".to_string(),
             ReaderError::ParseUrl(err) => err.to_string(),
@@ -1391,6 +1511,24 @@ impl<R: io::Read> RecordRead for Reader<R> {
                 let s = &trimmed[start..end];
                 let parsed: Result<Value, ReaderError> = match &datatypes[i] {
                     DataType::DateTime => parse_utc_timestamp(s).map(Value::DateTime).map_err(Into::into),
+                    DataType::AccessLogDateTime => {
+                        if s == "-" {
+                            Ok(Value::Null)
+                        } else {
+                            parse_s3_timestamp(s.as_bytes())
+                                .map(Value::DateTime)
+                                .ok_or(ReaderError::InvalidDateTime)
+                        }
+                    }
+                    DataType::EpochDateTime => {
+                        if s == "-" {
+                            Ok(Value::Null)
+                        } else {
+                            parse_epoch_timestamp(s.as_bytes())
+                                .map(Value::DateTime)
+                                .ok_or(ReaderError::InvalidDateTime)
+                        }
+                    }
                     DataType::String => {
                         let stripped = super::field_parser::strip_quotes(s.as_bytes());
                         // `s` is valid UTF-8 and `strip_quotes` removes only 1-byte ASCII quotes/brackets.
@@ -1398,6 +1536,13 @@ impl<R: io::Read> RecordRead for Reader<R> {
                         Ok(Value::String(unquoted.into()))
                     }
                     DataType::Integral => s.parse::<i64>().map(Value::Int).map_err(Into::into),
+                    DataType::NullableIntegral => {
+                        if s == "-" {
+                            Ok(Value::Null)
+                        } else {
+                            s.parse::<i64>().map(Value::Int).map_err(Into::into)
+                        }
+                    }
                     DataType::Float => s.parse::<f64>().map_err(ReaderError::from).and_then(|f| {
                         if f.is_finite() {
                             Ok(Value::Float(OrderedFloat::from(f)))
@@ -1716,7 +1861,7 @@ mod tests {
                     .into(),
             ),
             Value::String("awsexamplebucket".to_string().into()),
-            Value::String("06/Feb/2019:00:00:38 +0000".to_string().into()),
+            Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-02-06T00:00:38+00:00").unwrap()),
             Value::String("192.0.2.3".to_string().into()),
             Value::String(
                 "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be"
@@ -1727,12 +1872,12 @@ mod tests {
             Value::String("REST.GET.VERSIONING".to_string().into()),
             Value::String("-".to_string().into()),
             Value::String("GET /awsexamplebucket?versioning HTTP/1.1".to_string().into()),
-            Value::String("200".to_string().into()),
+            Value::Int(200),
             Value::String("-".to_string().into()),
-            Value::String("113".to_string().into()),
-            Value::String("-".to_string().into()),
-            Value::String("7".to_string().into()),
-            Value::String("-".to_string().into()),
+            Value::Int(113),
+            Value::Null,
+            Value::Int(7),
+            Value::Null,
             Value::String("-".to_string().into()),
             Value::String("S3Console/0.4".to_string().into()),
             Value::String("-".to_string().into()),
@@ -1761,11 +1906,11 @@ mod tests {
         let record = reader.read_record().unwrap();
         let fields = SquidLogField::field_names();
         let data = vec![
-            Value::String("1515734740.494".to_string().into()),
-            Value::String("1".to_string().into()),
+            Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.494+00:00").unwrap()),
+            Value::Int(1),
             Value::String("MASKEDIPADDRESS".to_string().into()),
             Value::String("TCP_DENIED/407".to_string().into()),
-            Value::String("3922".to_string().into()),
+            Value::Int(3922),
             Value::String("CONNECT".to_string().into()),
             Value::String("d.dropbox.com:443".to_string().into()),
             Value::String("-".to_string().into()),
@@ -1896,6 +2041,67 @@ mod format_tests {
                 super::parse_utc_timestamp(bad).is_err(),
                 "expected parse_utc_timestamp to reject `{bad}`"
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_s3_and_epoch_timestamps() {
+        assert_eq!(
+            super::parse_s3_timestamp(b"[06/Feb/2019:00:00:38 +0000]"),
+            Some(chrono::DateTime::parse_from_rfc3339("2019-02-06T00:00:38+00:00").unwrap())
+        );
+        assert_eq!(
+            super::parse_s3_timestamp(b"[06/Feb/2019:13:55:36 -0700]"),
+            Some(chrono::DateTime::parse_from_rfc3339("2019-02-06T13:55:36-07:00").unwrap())
+        );
+        for bad in [
+            b"06/Feb/2019:00:00:38 +0000".as_slice(),
+            b"[06/Feb/2019:23:59:60 +0000]",
+            b"[32/Feb/2019:00:00:00 +0000]",
+            b"[]",
+            b"-",
+        ] {
+            assert!(super::parse_s3_timestamp(bad).is_none(), "should reject {bad:?}");
+        }
+
+        assert_eq!(
+            super::parse_epoch_timestamp(b"1515734740.494"),
+            Some(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.494+00:00").unwrap())
+        );
+        assert_eq!(
+            super::parse_epoch_timestamp(b"1515734740"),
+            Some(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40+00:00").unwrap())
+        );
+        assert_eq!(
+            super::parse_epoch_timestamp(b"0"),
+            Some(chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap())
+        );
+        assert_eq!(
+            super::parse_epoch_timestamp(b"-0.000"),
+            Some(chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap())
+        );
+        assert_eq!(
+            super::parse_epoch_timestamp(b"-1.25"),
+            Some(chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:58.750+00:00").unwrap())
+        );
+        assert_eq!(
+            super::parse_epoch_timestamp(b"1515734740.123456789999"),
+            Some(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.123456789+00:00").unwrap())
+        );
+        for bad in [
+            b"".as_slice(),
+            b"-",
+            b"+",
+            b".5",
+            b"1515734740.",
+            b"1.2.3",
+            b"1515734740.49a",
+            b"1e9",
+            b"NaN",
+            b"inf",
+            b"99999999999999999999",
+        ] {
+            assert!(super::parse_epoch_timestamp(bad).is_none(), "should reject {bad:?}");
         }
     }
 

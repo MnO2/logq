@@ -153,7 +153,8 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                 missing: missing_bm,
             })
         }
-        DataType::Integral => {
+        DataType::Integral | DataType::NullableIntegral => {
+            let allow_dash_null = matches!(datatype, DataType::NullableIntegral);
             let mut data = Vec::with_capacity(len);
             let mut null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
@@ -166,12 +167,17 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let bytes = &lines[row].as_ref()[start..end];
-                    match parse_i64_fast(bytes) {
-                        Some(v) => data.push(v),
-                        None => {
-                            note_bad(row);
-                            data.push(0);
-                            null_bm.unset(row);
+                    if allow_dash_null && bytes == b"-" {
+                        data.push(0);
+                        null_bm.unset(row);
+                    } else {
+                        match parse_i64_fast(bytes) {
+                            Some(v) => data.push(v),
+                            None => {
+                                note_bad(row);
+                                data.push(0);
+                                null_bm.unset(row);
+                            }
                         }
                     }
                 } else {
@@ -217,9 +223,10 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                 missing: missing_bm,
             }
         }
-        DataType::DateTime => {
-            // The row reader parses the raw token, so a quoted timestamp is bad, not
-            // unquoted first.
+        DataType::DateTime | DataType::AccessLogDateTime | DataType::EpochDateTime => {
+            // The row reader parses the raw token, so a quoted RFC 3339 timestamp is bad, not
+            // unquoted first; S3 (`AccessLogDateTime`) and Squid (`EpochDateTime`) treat `-`
+            // as NULL and parse via the shared `datasource` helpers.
             let mut data = Vec::with_capacity(len);
             let mut null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
@@ -232,10 +239,20 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                 if field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
                     let raw = &lines[row].as_ref()[start..end];
-                    match std::str::from_utf8(raw)
-                        .ok()
-                        .and_then(|s| crate::execution::datasource::parse_utc_timestamp(s).ok())
-                    {
+                    if matches!(datatype, DataType::AccessLogDateTime | DataType::EpochDateTime) && raw == b"-" {
+                        data.push(Value::Null);
+                        null_bm.unset(row);
+                        continue;
+                    }
+                    let parsed = match datatype {
+                        DataType::DateTime => std::str::from_utf8(raw)
+                            .ok()
+                            .and_then(|s| crate::execution::datasource::parse_utc_timestamp(s).ok()),
+                        DataType::AccessLogDateTime => crate::execution::datasource::parse_s3_timestamp(raw),
+                        DataType::EpochDateTime => crate::execution::datasource::parse_epoch_timestamp(raw),
+                        _ => unreachable!(),
+                    };
+                    match parsed {
                         Some(dt) => data.push(Value::DateTime(dt)),
                         None => {
                             note_bad(row);
@@ -676,5 +693,38 @@ mod tests {
             matches!(col, TypedColumn::Utf8 { .. }),
             "high cardinality should stay Utf8"
         );
+    }
+
+    #[test]
+    fn test_nullable_integral_and_s3_and_epoch_datetime_columns() {
+        use crate::execution::batch::BatchToRowAdapter;
+
+        let lines: Vec<Vec<u8>> = vec![b"200".to_vec(), b"-".to_vec(), b"bad".to_vec()];
+        let fields: Vec<Vec<(usize, usize)>> = lines.iter().map(|l| vec![(0, l.len())]).collect();
+        let parsed = parse_field_column(&lines, &fields, 0, &DataType::NullableIntegral);
+        assert_eq!(parsed.first_bad_row, Some(2));
+        assert_eq!(BatchToRowAdapter::extract_value(&parsed.column, 0), Value::Int(200));
+        assert_eq!(BatchToRowAdapter::extract_value(&parsed.column, 1), Value::Null);
+        assert_eq!(BatchToRowAdapter::extract_value(&parsed.column, 2), Value::Null);
+
+        let s3_lines: Vec<Vec<u8>> = vec![b"[06/Feb/2019:00:00:38 +0000]".to_vec(), b"-".to_vec(), b"bad".to_vec()];
+        let s3_fields: Vec<Vec<(usize, usize)>> = s3_lines.iter().map(|l| vec![(0, l.len())]).collect();
+        let parsed_s3 = parse_field_column(&s3_lines, &s3_fields, 0, &DataType::AccessLogDateTime);
+        assert_eq!(parsed_s3.first_bad_row, Some(2));
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&parsed_s3.column, 0),
+            Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-02-06T00:00:38+00:00").unwrap())
+        );
+        assert_eq!(BatchToRowAdapter::extract_value(&parsed_s3.column, 1), Value::Null);
+
+        let squid_lines: Vec<Vec<u8>> = vec![b"1515734740.494".to_vec(), b"-".to_vec(), b"not-epoch".to_vec()];
+        let squid_fields: Vec<Vec<(usize, usize)>> = squid_lines.iter().map(|l| vec![(0, l.len())]).collect();
+        let parsed_squid = parse_field_column(&squid_lines, &squid_fields, 0, &DataType::EpochDateTime);
+        assert_eq!(parsed_squid.first_bad_row, Some(2));
+        assert_eq!(
+            BatchToRowAdapter::extract_value(&parsed_squid.column, 0),
+            Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.494+00:00").unwrap())
+        );
+        assert_eq!(BatchToRowAdapter::extract_value(&parsed_squid.column, 1), Value::Null);
     }
 }

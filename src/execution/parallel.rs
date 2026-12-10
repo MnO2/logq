@@ -321,7 +321,7 @@ mod tests {
             Box::new(Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(
                 "elapsed".into(),
             )]))),
-            Box::new(Expression::Constant(Value::String(format!("{first_match:08}").into()))),
+            Box::new(Expression::Constant(Value::Int(first_match as i64))),
         );
         for threads in [1, 4] {
             let mut stream = count_stream(

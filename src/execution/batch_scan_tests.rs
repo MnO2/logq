@@ -75,8 +75,8 @@ fn consume_count_keeps_i128_state_without_output_column() {
 /// as the row reader returns them first.
 #[test]
 fn scan_propagates_io_failure_after_the_rows_before_it() {
-    let reader = Box::new(FailingAfterData(Cursor::new(b"first row\n".to_vec())));
-    let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![0], vec![], None);
+    let reader = Box::new(FailingAfterData(Cursor::new(b"1515734740.000 1 first\n".to_vec())));
+    let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![2], vec![], None);
     let batch = scan.next_batch().unwrap().unwrap();
     assert_eq!(batch.len, 1);
     assert_eq!(
@@ -90,14 +90,14 @@ fn scan_propagates_io_failure_after_the_rows_before_it() {
     assert!(scan.next_batch().unwrap().is_none());
     // With nothing read before it, the failure is the first pull's answer.
     let reader = Box::new(FailingAfterData(Cursor::new(Vec::new())));
-    let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![0], vec![], None);
+    let mut scan = BatchScanOperator::new(reader, LogSchema::from_format("squid"), vec![2], vec![], None);
     assert!(matches!(
         scan.next_batch(),
         Err(crate::execution::types::StreamError::Reader(_))
     ));
     // The COUNT(*) path fails the same way instead of counting the rows before it.
     let mut scan = BatchScanOperator::new(
-        Box::new(FailingAfterData(Cursor::new(b"first row\n".to_vec()))),
+        Box::new(FailingAfterData(Cursor::new(b"1515734740.000 1 first\n".to_vec()))),
         LogSchema::from_format("squid"),
         vec![],
         vec![0],
@@ -148,12 +148,12 @@ fn count_framing_rejects_invalid_utf8_like_the_row_reader() {
 
 #[test]
 fn scan_offsets_remain_correct_across_batches_with_different_widths() {
-    let mut data = "first \"quoted field\" tail\n".repeat(BATCH_SIZE);
-    data.push_str("last\nnext [bracket field] trailing");
+    let mut data = "1515734740.000 1 first \"quoted field\" 0 tail\n".repeat(BATCH_SIZE);
+    data.push_str("1515734740.000 1 last\n1515734740.000 1 next [bracket field] 0 trailing");
     let mut scan = BatchScanOperator::new(
         Box::new(Cursor::new(data.into_bytes())),
         LogSchema::from_format("squid"),
-        vec![0, 1, 2],
+        vec![2, 3, 5],
         vec![],
         None,
     );
@@ -177,7 +177,7 @@ fn scan_offsets_remain_correct_across_batches_with_different_widths() {
 
 #[test]
 fn test_batch_scan_simple() {
-    let data = b"hello world foo\nbar baz qux\n";
+    let data = b"1515734740.000 1 host1 status1 100\n1515734741.000 2 host2 status2 200\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     let all_fields: Vec<usize> = (0..schema.field_count()).collect();
@@ -205,7 +205,7 @@ fn test_batch_scan_respects_batch_size() {
     // Create more than BATCH_SIZE lines
     let mut data = String::new();
     for i in 0..BATCH_SIZE + 10 {
-        data.push_str(&format!("line{} data{}\n", i, i));
+        data.push_str(&format!("{}.000 {}\n", 1515734740 + i, i));
     }
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.into_bytes()));
     let schema = LogSchema::from_format("squid");
@@ -245,7 +245,7 @@ fn test_batch_scan_with_real_elb_data() {
 #[test]
 fn test_two_phase_scan_no_predicate_unchanged() {
     // With no pushed predicate, behavior should be identical to before
-    let data = b"hello world foo\nbar baz qux\n";
+    let data = b"1515734740.000 1 host1\n1515734741.000 2 host2\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     let projected: Vec<usize> = vec![0, 1];
@@ -260,12 +260,12 @@ fn test_two_phase_scan_no_predicate_unchanged() {
 
 #[test]
 fn test_two_phase_scan_with_pushed_predicate() {
-    // Squid format: field 5 = "method" (all String type)
+    // Squid format: field 5 = "method" (String type)
     // Lines: 3 rows, method is field index 5
     // We'll filter on method == "GET"
-    let data = b"ts1 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
-                  ts2 2 host2 status2 200 POST url2 rfc2 peer2 type2\n\
-                  ts3 3 host3 status3 300 GET url3 rfc3 peer3 type3\n";
+    let data = b"1515734740.000 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
+                  1515734741.000 2 host2 status2 200 POST url2 rfc2 peer2 type2\n\
+                  1515734742.000 3 host3 status3 300 GET url3 rfc3 peer3 type3\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     // Project fields 0 (timestamp), 5 (method), 6 (url)
@@ -310,12 +310,12 @@ fn test_two_phase_scan_with_pushed_predicate() {
 #[test]
 fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
     use crate::syntax::ast::CastType;
-    // `method = 'GET' and cast(elapsed as int) > 0`: row 0 passes, row 1 is a POST, row 2
+    // `method = 'GET' and cast(rfc931 as int) > 0`: row 0 passes, row 1 is a POST, row 2
     // fails the cast, and row 3 would pass but comes after the failing row.
-    let data = b"ts1 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
-                  ts2 x host2 status2 200 POST url2 rfc2 peer2 type2\n\
-                  ts3 x host3 status3 300 GET url3 rfc3 peer3 type3\n\
-                  ts4 4 host4 status4 400 GET url4 rfc4 peer4 type4\n";
+    let data = b"1515734740.000 1 host1 status1 100 GET url1 1 peer1 type1\n\
+                  1515734741.000 2 host2 status2 200 POST url2 x peer2 type2\n\
+                  1515734742.000 3 host3 status3 300 GET url3 x peer3 type3\n\
+                  1515734743.000 4 host4 status4 400 GET url4 4 peer4 type4\n";
     let field = |name: &str| Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.into())]));
     let formula = Formula::And(
         Box::new(Formula::Predicate(
@@ -325,7 +325,7 @@ fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
         )),
         Box::new(Formula::Predicate(
             Relation::MoreThan,
-            Box::new(Expression::Cast(Box::new(field("elapsed")), CastType::Int)),
+            Box::new(Expression::Cast(Box::new(field("rfc931")), CastType::Int)),
             Box::new(Expression::Constant(Value::Int(0))),
         )),
     );
@@ -334,8 +334,8 @@ fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
         BatchScanOperator::new(
             Box::new(Cursor::new(data.to_vec())),
             LogSchema::from_format("squid"),
-            vec![0, 5],
-            vec![1, 5],
+            vec![2, 5],
+            vec![5, 7],
             Some((formula.clone(), Variables::new(), registry.clone())),
         )
     };
@@ -347,7 +347,7 @@ fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
     assert_eq!(active, [0]);
     assert_eq!(
         BatchToRowAdapter::extract_value(&batch.columns[0], 0),
-        Value::String("ts1".into())
+        Value::String("host1".into())
     );
     assert_eq!(rows.next_batch().err().unwrap().to_string(), "Type Mismatch");
     assert!(
@@ -362,8 +362,8 @@ fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
 #[test]
 fn test_two_phase_scan_all_filtered_skips_batch() {
     // All rows have method "POST", filter for "GET" => all filtered out
-    let data = b"ts1 1 host1 status1 100 POST url1 rfc1 peer1 type1\n\
-                  ts2 2 host2 status2 200 POST url2 rfc2 peer2 type2\n";
+    let data = b"1515734740.000 1 host1 status1 100 POST url1 rfc1 peer1 type1\n\
+                  1515734741.000 2 host2 status2 200 POST url2 rfc2 peer2 type2\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     let projected = vec![0, 5];
@@ -419,9 +419,9 @@ fn test_batch_line_arena() {
 #[test]
 fn test_scan_aggregation_count_star_no_predicate() {
     // 3 lines, no predicate => COUNT(*) = 3
-    let data = b"ts1 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
-                  ts2 2 host2 status2 200 POST url2 rfc2 peer2 type2\n\
-                  ts3 3 host3 status3 300 GET url3 rfc3 peer3 type3\n";
+    let data = b"1515734740.000 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
+                  1515734741.000 2 host2 status2 200 POST url2 rfc2 peer2 type2\n\
+                  1515734742.000 3 host3 status3 300 GET url3 rfc3 peer3 type3\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     let projected = vec![0];
@@ -447,9 +447,9 @@ fn test_scan_aggregation_count_star_no_predicate() {
 #[test]
 fn test_scan_aggregation_count_star_with_predicate() {
     // 3 lines, filter method == "GET" => COUNT(*) = 2
-    let data = b"ts1 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
-                  ts2 2 host2 status2 200 POST url2 rfc2 peer2 type2\n\
-                  ts3 3 host3 status3 300 GET url3 rfc3 peer3 type3\n";
+    let data = b"1515734740.000 1 host1 status1 100 GET url1 rfc1 peer1 type1\n\
+                  1515734741.000 2 host2 status2 200 POST url2 rfc2 peer2 type2\n\
+                  1515734742.000 3 host3 status3 300 GET url3 rfc3 peer3 type3\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     let projected = vec![5]; // method field
@@ -488,8 +488,8 @@ fn test_scan_aggregation_count_star_with_predicate() {
 #[test]
 fn test_scan_aggregation_count_star_all_filtered() {
     // All rows have POST, filter for GET => COUNT(*) = 0
-    let data = b"ts1 1 host1 status1 100 POST url1 rfc1 peer1 type1\n\
-                  ts2 2 host2 status2 200 POST url2 rfc2 peer2 type2\n";
+    let data = b"1515734740.000 1 host1 status1 100 POST url1 rfc1 peer1 type1\n\
+                  1515734741.000 2 host2 status2 200 POST url2 rfc2 peer2 type2\n";
     let reader: Box<dyn BufRead> = Box::new(Cursor::new(data.to_vec()));
     let schema = LogSchema::from_format("squid");
     let projected = vec![5];

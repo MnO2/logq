@@ -808,11 +808,14 @@ fn test_run_explain_mode() {
     assert_eq!(
         rows,
         vec![vec![
-            ("timestamp".to_string(), Value::String("1515734740.494".into())),
-            ("elapsed".to_string(), Value::String("1".into())),
+            (
+                "timestamp".to_string(),
+                Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.494+00:00").unwrap())
+            ),
+            ("elapsed".to_string(), Value::Int(1)),
             ("remote_host".to_string(), Value::String("MASKEDIPADDRESS".into())),
             ("code_and_status".to_string(), Value::String("TCP_DENIED/407".into())),
-            ("bytes".to_string(), Value::String("3922".into())),
+            ("bytes".to_string(), Value::Int(3922)),
             ("method".to_string(), Value::String("CONNECT".into())),
             ("url".to_string(), Value::String("d.dropbox.com:443".into())),
             ("rfc931".to_string(), Value::String("-".into())),
@@ -2211,15 +2214,118 @@ fn test_s3_group_by_http_status() {
         rows,
         vec![
             vec![
-                ("http_status".to_string(), Value::String("200".into())),
+                ("http_status".to_string(), Value::Int(200)),
                 ("cnt".to_string(), Value::Int(4)),
             ],
             vec![
-                ("http_status".to_string(), Value::String("403".into())),
+                ("http_status".to_string(), Value::Int(403)),
                 ("cnt".to_string(), Value::Int(2)),
             ],
             vec![
-                ("http_status".to_string(), Value::String("404".into())),
+                ("http_status".to_string(), Value::Int(404)),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn test_s3_typed_schema_time_bucket_and_numeric_aggregates() {
+    let lines = &[
+        r#"owner1 mybucket [06/Feb/2019:00:00:38 +0000] 192.0.2.3 owner1 REQ001 REST.GET.OBJECT key1 "GET /mybucket/key1 HTTP/1.1" 200 - 1024 1024 50 10 "-" "aws-sdk/1.0" - abc1= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader mybucket.s3.amazonaws.com TLSv1.2"#,
+        r#"owner1 mybucket [06/Feb/2019:00:02:15 +0000] 192.0.2.4 owner1 REQ002 REST.PUT.OBJECT key2 "PUT /mybucket/key2 HTTP/1.1" 200 - - 4096 70 20 "-" "aws-sdk/1.0" - abc2= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader mybucket.s3.amazonaws.com TLSv1.2"#,
+        r#"owner1 mybucket [06/Feb/2019:00:05:10 +0000] 192.0.2.5 owner1 REQ003 REST.GET.OBJECT key3 "GET /mybucket/key3 HTTP/1.1" 404 NoSuchKey 256 - 30 - "-" "aws-sdk/1.0" - abc3= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader mybucket.s3.amazonaws.com TLSv1.2"#,
+        r#"owner1 mybucket [06/Feb/2019:00:06:00 +0000] 192.0.2.6 owner1 REQ004 REST.GET.OBJECT key4 "GET /mybucket/key4 HTTP/1.1" 200 - 512 512 40 15 "-" "aws-sdk/1.0" - abc4= SigV4 ECDHE-RSA-AES128-GCM-SHA256 AuthHeader mybucket.s3.amazonaws.com TLSv1.2"#,
+    ];
+    let rows = run_format_query_to_vec(
+        "s3",
+        lines,
+        r#"SELECT time_bucket('5 minutes', time) tb, sum(bytes_sent) total_bytes, sum(object_size) total_obj, count(*) cnt FROM it WHERE http_status = 200 GROUP BY tb ORDER BY tb ASC"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                (
+                    "tb".to_string(),
+                    Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-02-06T00:00:00+00:00").unwrap())
+                ),
+                ("total_bytes".to_string(), Value::Int(1024)),
+                ("total_obj".to_string(), Value::Int(5120)),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+            vec![
+                (
+                    "tb".to_string(),
+                    Value::DateTime(chrono::DateTime::parse_from_rfc3339("2019-02-06T00:05:00+00:00").unwrap())
+                ),
+                ("total_bytes".to_string(), Value::Int(512)),
+                ("total_obj".to_string(), Value::Int(512)),
+                ("cnt".to_string(), Value::Int(1)),
+            ],
+        ]
+    );
+
+    // Dash placeholders in numeric S3 columns become NULL rather than failing.
+    let null_rows = run_format_query_to_vec(
+        "s3",
+        lines,
+        r#"SELECT request_id, bytes_sent, object_size, turn_around_time FROM it WHERE bytes_sent IS NULL OR turn_around_time IS NULL ORDER BY request_id ASC"#,
+    )
+    .unwrap();
+    assert_eq!(
+        null_rows,
+        vec![
+            vec![
+                ("request_id".to_string(), Value::String("REQ002".into())),
+                ("bytes_sent".to_string(), Value::Null),
+                ("object_size".to_string(), Value::Int(4096)),
+                ("turn_around_time".to_string(), Value::Int(20)),
+            ],
+            vec![
+                ("request_id".to_string(), Value::String("REQ003".into())),
+                ("bytes_sent".to_string(), Value::Int(256)),
+                ("object_size".to_string(), Value::Null),
+                ("turn_around_time".to_string(), Value::Null),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn test_squid_typed_schema_time_bucket_and_numeric_aggregates() {
+    let lines = &[
+        r#"1515734740.494      1 [192.168.1.1] TCP_DENIED/407 3922 CONNECT d.dropbox.com:443 - HIER_NONE/- text/html"#,
+        r#"1515734750.250     19 [192.168.1.2] TCP_MISS/200 1000 GET http://www.google.com/ - HIER_DIRECT/216.58.214.196 text/html"#,
+        r#"1515734801.274  60719 [192.168.1.3] TCP_TUNNEL/200 3790 CONNECT d.dropbox.com:443 erik HIER_DIRECT/162.125.34.6 -"#,
+        r#"1515734810.000      - [192.168.1.4] TCP_MISS/200 - GET http://example.com/ - HIER_DIRECT/93.184.216.34 text/html"#,
+    ];
+    let rows = run_format_query_to_vec(
+        "squid",
+        lines,
+        r#"SELECT time_bucket('1 minute', timestamp) bucket, sum(bytes) total_bytes, sum(elapsed) total_ms, count(*) cnt FROM it GROUP BY bucket ORDER BY bucket ASC"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                (
+                    "bucket".to_string(),
+                    Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:00+00:00").unwrap())
+                ),
+                ("total_bytes".to_string(), Value::Int(4922)),
+                ("total_ms".to_string(), Value::Int(20)),
+                ("cnt".to_string(), Value::Int(2)),
+            ],
+            vec![
+                (
+                    "bucket".to_string(),
+                    Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:26:00+00:00").unwrap())
+                ),
+                ("total_bytes".to_string(), Value::Int(3790)),
+                ("total_ms".to_string(), Value::Int(60719)),
                 ("cnt".to_string(), Value::Int(2)),
             ],
         ]

@@ -338,3 +338,68 @@ fn schema_supports_clf_combined_and_custom_format_file() {
         "{custom}"
     );
 }
+
+#[test]
+fn schema_s3_and_squid_report_typed_columns_and_preserve_s3_refererr() {
+    let parse_schema_table = |text: &str| -> std::collections::HashMap<String, String> {
+        text.lines()
+            .filter_map(|line| {
+                let cells: Vec<&str> = line.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+                (cells.len() == 2).then(|| (cells[0].to_string(), cells[1].to_string()))
+            })
+            .collect()
+    };
+
+    let s3 = output(&["schema", "s3"]);
+    let s3_fields = parse_schema_table(&s3);
+    assert_eq!(s3_fields.get("time").map(String::as_str), Some("DateTime"), "{s3}");
+    assert_eq!(
+        s3_fields.get("http_status").map(String::as_str),
+        Some("Integral"),
+        "{s3}"
+    );
+    assert_eq!(
+        s3_fields.get("bytes_sent").map(String::as_str),
+        Some("Integral"),
+        "{s3}"
+    );
+    assert_eq!(
+        s3_fields.get("object_size").map(String::as_str),
+        Some("Integral"),
+        "{s3}"
+    );
+    assert_eq!(
+        s3_fields.get("total_time").map(String::as_str),
+        Some("Integral"),
+        "{s3}"
+    );
+    assert_eq!(
+        s3_fields.get("turn_around_time").map(String::as_str),
+        Some("Integral"),
+        "{s3}"
+    );
+    assert_eq!(s3_fields.get("refererr").map(String::as_str), Some("String"), "{s3}");
+
+    let squid = output(&["schema", "squid"]);
+    let squid_fields = parse_schema_table(&squid);
+    assert_eq!(
+        squid_fields.get("timestamp").map(String::as_str),
+        Some("DateTime"),
+        "{squid}"
+    );
+    assert_eq!(
+        squid_fields.get("elapsed").map(String::as_str),
+        Some("Integral"),
+        "{squid}"
+    );
+    assert_eq!(
+        squid_fields.get("bytes").map(String::as_str),
+        Some("Integral"),
+        "{squid}"
+    );
+    assert_eq!(
+        squid_fields.get("method").map(String::as_str),
+        Some("String"),
+        "{squid}"
+    );
+}

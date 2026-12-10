@@ -720,15 +720,15 @@ fn fixed_format_computed_projections_run_in_batches_with_row_reader_values() {
     }
     let s3 = std::fs::read("data/S3.log").unwrap();
     for sql in [
-        "select upper(operation) as operation, time, request_uri, cast(http_status as int) + 1 as status from it",
-        "select lower(bucket) as bucket, split_part(time, ':', 2) as hour, user_agent from it",
+        "select upper(operation) as operation, time, request_uri, http_status + 1 as status, coalesce(bytes_sent, 0) as bytes_sent from it",
+        "select lower(bucket) as bucket, date_part('hour', time) as hour, time_bucket('1 minute', time) as bucket_min, total_time, turn_around_time, user_agent from it",
     ] {
         assert_fixed_row_parity("s3", &s3, sql);
     }
     let squid = std::fs::read("data/Squid.log").unwrap();
     for sql in [
-        "select cast(bytes as int) * 2 as doubled, upper(method) as method, remote_host from it",
-        "select split_part(code_and_status, '/', 2) as status, cast(elapsed as int) + 1 as elapsed from it",
+        "select bytes * 2 as doubled, upper(method) as method, remote_host, timestamp from it",
+        "select split_part(code_and_status, '/', 2) as status, elapsed + 1 as elapsed, time_bucket('1 minute', timestamp) as bucket from it",
     ] {
         assert_fixed_row_parity("squid", &squid, sql);
     }
