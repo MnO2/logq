@@ -443,9 +443,12 @@ impl ColumnBuilder {
 
     #[inline]
     fn push_null(&mut self) {
-        self.nulls.push(self.rows() as u32);
+        self.nulls
+            .push(u32::try_from(self.rows()).expect("column row count exceeds u32::MAX"));
         match &mut self.data {
-            ColumnData::Utf8 { data, offsets } => offsets.push(data.len() as u32),
+            ColumnData::Utf8 { data, offsets } => {
+                offsets.push(u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB"))
+            }
             ColumnData::Int64(data) => data.push(0),
             ColumnData::Float64(data) => data.push(0.0),
             ColumnData::DateTime(data) => data.push(Value::Null),
@@ -458,7 +461,7 @@ impl ColumnBuilder {
             unreachable!("a string capture has a string column");
         };
         data.extend_from_slice(value);
-        offsets.push(data.len() as u32);
+        offsets.push(u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB"));
     }
 
     #[inline]

@@ -105,18 +105,21 @@ impl PartialAggregateState {
         let mut merged = iter.next().expect("caller checked states.len() > 1");
         merged.key_store.ensure_bytes();
         let stride = merged.stride;
-        let mut deferred: Vec<DeferredDistinct> = Vec::with_capacity(merged.accumulators.len());
+        let charge_enabled = merged.reservation.is_enabled();
+        let mut deferred_mem = MemoryReservation::new(merged.reservation.tracker());
+        let mut deferred: Vec<(DeferredDistinct, usize, usize)> = Vec::with_capacity(merged.accumulators.len());
         for acc in &mut merged.accumulators {
+            let before = if charge_enabled { estimate_accumulator(acc) } else { 0 };
             match acc {
                 AccumulatorState::CountDistinct(set) => {
                     let taken = std::mem::replace(set.as_mut(), DistinctKeySet::new());
-                    deferred.push(DeferredDistinct::CountDistinct(vec![taken]));
+                    deferred.push((DeferredDistinct::CountDistinct(vec![taken]), before, 0));
                 }
                 AccumulatorState::SumDistinct(num) => {
                     let taken = std::mem::replace(num.as_mut(), DistinctNumState::new());
-                    deferred.push(DeferredDistinct::SumDistinct(vec![taken]));
+                    deferred.push((DeferredDistinct::SumDistinct(vec![taken]), before, 0));
                 }
-                _ => deferred.push(DeferredDistinct::None),
+                _ => deferred.push((DeferredDistinct::None, 0, 0)),
             }
         }
 
@@ -154,15 +157,30 @@ impl PartialAggregateState {
                     Entry::Occupied(entry) => {
                         let index = entry.get().index();
                         let base = index * stride;
-                        let charge_enabled = merged.reservation.is_enabled();
                         for offset in 0..stride {
                             let right = later_accs.next().expect("stride matches accumulator count");
                             let slot = base + offset;
                             match (&mut deferred[slot], right) {
-                                (DeferredDistinct::CountDistinct(sets), AccumulatorState::CountDistinct(set)) => {
+                                (
+                                    (DeferredDistinct::CountDistinct(sets), _, extra),
+                                    AccumulatorState::CountDistinct(set),
+                                ) => {
+                                    if charge_enabled {
+                                        let payload = set.estimated_payload_bytes();
+                                        deferred_mem.add(payload)?;
+                                        *extra = extra.saturating_add(payload);
+                                    }
                                     sets.push(*set);
                                 }
-                                (DeferredDistinct::SumDistinct(nums), AccumulatorState::SumDistinct(num)) => {
+                                (
+                                    (DeferredDistinct::SumDistinct(nums), _, extra),
+                                    AccumulatorState::SumDistinct(num),
+                                ) => {
+                                    if charge_enabled {
+                                        let payload = num.estimated_payload_bytes();
+                                        deferred_mem.add(payload)?;
+                                        *extra = extra.saturating_add(payload);
+                                    }
                                     nums.push(*num);
                                 }
                                 (_, right) => {
@@ -180,31 +198,59 @@ impl PartialAggregateState {
                         let index = merged.hashes.len();
                         check_group_count(index)?;
                         let first = merged.accumulators.len();
+                        let mut added_deferred_bytes = 0usize;
                         for right in later_accs.by_ref().take(stride) {
                             match right {
                                 AccumulatorState::CountDistinct(set) => {
-                                    deferred.push(DeferredDistinct::CountDistinct(vec![*set]));
-                                    merged
-                                        .accumulators
-                                        .push(AccumulatorState::CountDistinct(Box::new(DistinctKeySet::new())));
+                                    let payload = if charge_enabled {
+                                        set.estimated_payload_bytes()
+                                    } else {
+                                        0
+                                    };
+                                    if charge_enabled {
+                                        deferred_mem.add(payload)?;
+                                        added_deferred_bytes = added_deferred_bytes.saturating_add(payload);
+                                    }
+                                    let empty = AccumulatorState::CountDistinct(Box::new(DistinctKeySet::new()));
+                                    let before = if charge_enabled {
+                                        estimate_accumulator(&empty)
+                                    } else {
+                                        0
+                                    };
+                                    deferred.push((DeferredDistinct::CountDistinct(vec![*set]), before, payload));
+                                    merged.accumulators.push(empty);
                                 }
                                 AccumulatorState::SumDistinct(num) => {
-                                    deferred.push(DeferredDistinct::SumDistinct(vec![*num]));
-                                    merged
-                                        .accumulators
-                                        .push(AccumulatorState::SumDistinct(Box::new(DistinctNumState::new())));
+                                    let payload = if charge_enabled {
+                                        num.estimated_payload_bytes()
+                                    } else {
+                                        0
+                                    };
+                                    if charge_enabled {
+                                        deferred_mem.add(payload)?;
+                                        added_deferred_bytes = added_deferred_bytes.saturating_add(payload);
+                                    }
+                                    let empty = AccumulatorState::SumDistinct(Box::new(DistinctNumState::new()));
+                                    let before = if charge_enabled {
+                                        estimate_accumulator(&empty)
+                                    } else {
+                                        0
+                                    };
+                                    deferred.push((DeferredDistinct::SumDistinct(vec![*num]), before, payload));
+                                    merged.accumulators.push(empty);
                                 }
                                 other => {
-                                    deferred.push(DeferredDistinct::None);
+                                    deferred.push((DeferredDistinct::None, 0, 0));
                                     merged.accumulators.push(other);
                                 }
                             }
                         }
-                        if merged.reservation.is_enabled() {
+                        if charge_enabled {
                             let charge = estimate_group(bytes.len(), &merged.accumulators[first..], exact.as_deref());
                             if let Err(error) = merged.reservation.add(charge) {
                                 merged.accumulators.truncate(first);
                                 deferred.truncate(first);
+                                let _ = deferred_mem.resize(deferred_mem.bytes().saturating_sub(added_deferred_bytes));
                                 return Err(error);
                             }
                         }
@@ -222,8 +268,8 @@ impl PartialAggregateState {
 
         // Resolve large deferred distinct sets via parallel radix partitioning; batch smaller
         // multi-worker slots and resolve them in parallel across slots.
-        let mut small_slots: Vec<(usize, DeferredDistinct)> = Vec::new();
-        for (slot, item) in deferred.into_iter().enumerate() {
+        let mut small_slots: Vec<(usize, DeferredDistinct, usize, usize)> = Vec::new();
+        for (slot, (item, before, extra)) in deferred.into_iter().enumerate() {
             match item {
                 DeferredDistinct::None => {}
                 DeferredDistinct::CountDistinct(mut sets) => {
@@ -232,10 +278,18 @@ impl PartialAggregateState {
                         let count = DistinctKeySet::parallel_count_union(sets, threads);
                         merged.accumulators[slot] =
                             AccumulatorState::CountDistinct(Box::new(DistinctKeySet::from_count(count)));
+                        if charge_enabled {
+                            deferred_mem.resize(deferred_mem.bytes().saturating_sub(extra))?;
+                            update_charge(&mut merged.reservation, &merged.accumulators[slot], before)?;
+                        }
                     } else if sets.len() == 1 {
                         merged.accumulators[slot] = AccumulatorState::CountDistinct(Box::new(sets.pop().unwrap()));
+                        if charge_enabled {
+                            deferred_mem.resize(deferred_mem.bytes().saturating_sub(extra))?;
+                            update_charge(&mut merged.reservation, &merged.accumulators[slot], before)?;
+                        }
                     } else {
-                        small_slots.push((slot, DeferredDistinct::CountDistinct(sets)));
+                        small_slots.push((slot, DeferredDistinct::CountDistinct(sets), before, extra));
                     }
                 }
                 DeferredDistinct::SumDistinct(mut nums) => {
@@ -243,45 +297,59 @@ impl PartialAggregateState {
                     if nums.len() > 1 && total_elems >= PARALLEL_DISTINCT_MIN_ELEMS {
                         if let Some(res) = DistinctNumState::parallel_sum_int_only(&nums, threads) {
                             merged.accumulators[slot] = AccumulatorState::Sum(res?);
+                            if charge_enabled {
+                                deferred_mem.resize(deferred_mem.bytes().saturating_sub(extra))?;
+                                update_charge(&mut merged.reservation, &merged.accumulators[slot], before)?;
+                            }
                         } else {
-                            small_slots.push((slot, DeferredDistinct::SumDistinct(nums)));
+                            small_slots.push((slot, DeferredDistinct::SumDistinct(nums), before, extra));
                         }
                     } else if nums.len() == 1 {
                         merged.accumulators[slot] = AccumulatorState::SumDistinct(Box::new(nums.pop().unwrap()));
+                        if charge_enabled {
+                            deferred_mem.resize(deferred_mem.bytes().saturating_sub(extra))?;
+                            update_charge(&mut merged.reservation, &merged.accumulators[slot], before)?;
+                        }
                     } else {
-                        small_slots.push((slot, DeferredDistinct::SumDistinct(nums)));
+                        small_slots.push((slot, DeferredDistinct::SumDistinct(nums), before, extra));
                     }
                 }
             }
         }
 
         if !small_slots.is_empty() {
-            let resolved: Vec<(usize, AccumulatorState)> = run_parallel(threads, small_slots, |_, (slot, item)| {
-                let acc = match item {
-                    DeferredDistinct::CountDistinct(sets) => {
-                        let mut iter = sets.into_iter();
-                        let mut acc = iter.next().unwrap_or_else(DistinctKeySet::new);
-                        for s in iter {
-                            acc.merge_from(s);
+            let resolved: Vec<(usize, AccumulatorState, usize, usize)> =
+                run_parallel(threads, small_slots, |_, (slot, item, before, extra)| {
+                    let acc = match item {
+                        DeferredDistinct::CountDistinct(sets) => {
+                            let mut iter = sets.into_iter();
+                            let mut acc = iter.next().unwrap_or_else(DistinctKeySet::new);
+                            for s in iter {
+                                acc.merge_from(s);
+                            }
+                            AccumulatorState::CountDistinct(Box::new(acc))
                         }
-                        AccumulatorState::CountDistinct(Box::new(acc))
-                    }
-                    DeferredDistinct::SumDistinct(nums) => {
-                        let mut iter = nums.into_iter();
-                        let mut acc = iter.next().unwrap_or_else(DistinctNumState::new);
-                        for n in iter {
-                            acc.merge_from(n);
+                        DeferredDistinct::SumDistinct(nums) => {
+                            let mut iter = nums.into_iter();
+                            let mut acc = iter.next().unwrap_or_else(DistinctNumState::new);
+                            for n in iter {
+                                acc.merge_from(n);
+                            }
+                            AccumulatorState::SumDistinct(Box::new(acc))
                         }
-                        AccumulatorState::SumDistinct(Box::new(acc))
-                    }
-                    DeferredDistinct::None => unreachable!(),
-                };
-                Ok((slot, acc))
-            })?;
-            for (slot, acc) in resolved {
+                        DeferredDistinct::None => unreachable!(),
+                    };
+                    Ok((slot, acc, before, extra))
+                })?;
+            for (slot, acc, before, extra) in resolved {
                 merged.accumulators[slot] = acc;
+                if charge_enabled {
+                    deferred_mem.resize(deferred_mem.bytes().saturating_sub(extra))?;
+                    update_charge(&mut merged.reservation, &merged.accumulators[slot], before)?;
+                }
             }
         }
+        drop(deferred_mem);
 
         Ok(merged)
     }

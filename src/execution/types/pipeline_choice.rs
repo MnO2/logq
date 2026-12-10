@@ -96,13 +96,17 @@ impl Node {
     /// batch pipeline does not support the filter.
     fn star_scan(plan: &StarPlan<'_>, variables: &Variables) -> Option<(Node, JsonProjection)> {
         use crate::execution::field_analysis::{LINE_COLUMN, star_scan_projection};
+        // Dynamic JSON rows can have a field present on some rows (shadowing outer `variables`)
+        // and absent on others (falling back to outer `variables`), so stay on the row reader
+        // when outer variables are supplied.
+        if !variables.is_empty() {
+            return None;
+        }
         let keys = plan.order.map_or(&[][..], |(keys, _)| keys);
         let projection = star_scan_projection(plan.filter, keys, variables)?;
         let mut columns: Vec<&PathExpr> = Vec::new();
         for key in keys {
-            // A name that is a query variable is not a field, and a repeated key is one column.
-            let is_field =
-                matches!(key.path_segments.as_slice(), [PathSegment::AttrName(name)] if !variables.contains_key(name));
+            let is_field = matches!(key.path_segments.as_slice(), [PathSegment::AttrName(_)]);
             if is_field && !columns.contains(&key) {
                 columns.push(key);
             }
@@ -260,11 +264,19 @@ impl Node {
                             reason: "table bindings require row projection".to_string(),
                         });
                     }
-                } else if crate::execution::datasource::is_dynamic_format(format) && !has_json_proj {
-                    return Err(BatchFallback {
-                        node: "DataSource",
-                        reason: format!("dynamic format `{format}`"),
-                    });
+                } else if crate::execution::datasource::is_dynamic_format(format) {
+                    if !variables.is_empty() {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: "dynamic format with outer variables uses the row reader".to_string(),
+                        });
+                    }
+                    if !has_json_proj {
+                        return Err(BatchFallback {
+                            node: "DataSource",
+                            reason: format!("dynamic format `{format}`"),
+                        });
+                    }
                 }
                 if matches!(data_source, DataSource::Files(paths, _, _) if paths.is_empty()) {
                     return Err(BatchFallback {

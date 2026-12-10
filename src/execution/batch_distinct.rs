@@ -48,6 +48,7 @@ pub(crate) struct BatchDistinctOperator {
     /// The current row's encoded key, reused from row to row.
     key: Vec<u8>,
     memory: MemoryReservation,
+    output_memory: MemoryReservation,
     spilled: Option<SpilledSchemaRowDrain>,
     spill_hook_rows: Option<usize>,
 }
@@ -65,13 +66,15 @@ impl BatchDistinctOperator {
             seen: HashMap::new(),
             key: Vec::new(),
             memory: MemoryReservation::default(),
+            output_memory: MemoryReservation::default(),
             spilled: None,
             spill_hook_rows: spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS"),
         }
     }
 
     pub(crate) fn with_memory_tracker(mut self, memory: MemoryTracker) -> Self {
-        self.memory = MemoryReservation::new(memory);
+        self.memory = MemoryReservation::new(memory.clone());
+        self.output_memory = MemoryReservation::new(memory);
         self
     }
 
@@ -149,6 +152,7 @@ impl BatchDistinctOperator {
         }
         self.seen = HashMap::new();
         self.memory.resize(0)?;
+        self.output_memory.resize(0)?;
 
         let mut seq: u64 = 0;
         let mut key_buf = Vec::new();
@@ -384,10 +388,10 @@ impl BatchStream for BatchDistinctOperator {
                 selection: SelectionVector::Bitmap(selected),
                 len: batch.len,
             };
-            if self.memory.is_enabled() {
-                // Keep emitted storage conservatively charged along with the
-                // keys, since ColumnBatch has no reservation of its own.
-                match self.memory.add(estimate_batch(&result)) {
+            if self.output_memory.is_enabled() {
+                // Keep only the currently emitted batch charged along with the
+                // keys, replacing the previous batch's charge on each call.
+                match self.output_memory.resize(estimate_batch(&result)) {
                     Ok(()) => {}
                     Err(StreamError::MemoryBudgetExceeded) if self.can_spill() && !self.seen.is_empty() => {
                         self.transition_to_spill(None)?;
@@ -398,6 +402,7 @@ impl BatchStream for BatchDistinctOperator {
             }
             return Ok(Some(result));
         }
+        self.output_memory.resize(0)?;
         Ok(None)
     }
 

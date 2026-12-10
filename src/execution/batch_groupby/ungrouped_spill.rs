@@ -47,7 +47,7 @@ enum SlotSpill {
         ordering: Ordering,
         runs: SpilledRuns,
         buf: Vec<(u64, Value)>,
-        buf_bytes: usize,
+        reservation: MemoryReservation,
         flush_bytes: usize,
         next_seq: u64,
     },
@@ -178,7 +178,7 @@ impl UngroupedSpill {
                         ordering,
                         runs,
                         buf,
-                        buf_bytes: 0,
+                        reservation: MemoryReservation::new(memory.clone()),
                         flush_bytes: pct_flush,
                         next_seq,
                     });
@@ -239,18 +239,34 @@ impl UngroupedSpill {
                 ordering,
                 runs,
                 buf,
-                buf_bytes,
+                reservation,
                 flush_bytes,
                 next_seq,
                 ..
             } => {
                 let seq = *next_seq;
                 *next_seq += 1;
-                *buf_bytes = buf_bytes.saturating_add(std::mem::size_of::<(u64, Value)>() + estimate_value(val));
+                let item_bytes = std::mem::size_of::<(u64, Value)>() + estimate_value(val);
+                if reservation.is_enabled() {
+                    if let Err(StreamError::MemoryBudgetExceeded) = reservation.add(item_bytes) {
+                        if !buf.is_empty() {
+                            flush_percentile_run(buf, *ordering, runs)?;
+                            reservation.resize(0)?;
+                            reservation.add(item_bytes)?;
+                        } else {
+                            return Err(StreamError::MemoryBudgetExceeded);
+                        }
+                    }
+                }
                 buf.push((seq, val.clone()));
-                if *buf_bytes >= *flush_bytes {
+                let buffered_bytes = if reservation.is_enabled() {
+                    reservation.bytes()
+                } else {
+                    buf.len().saturating_mul(std::mem::size_of::<(u64, Value)>())
+                };
+                if buffered_bytes >= *flush_bytes {
                     flush_percentile_run(buf, *ordering, runs)?;
-                    *buf_bytes = 0;
+                    reservation.resize(0)?;
                 }
                 Ok(())
             }
@@ -322,7 +338,23 @@ impl UngroupedSpill {
     }
 
     /// Finalize every slot into its single output [`Value`].
-    pub(super) fn finish_values(self, accumulators: &mut [AccumulatorState]) -> StreamResult<Vec<Value>> {
+    pub(super) fn finish_values(mut self, accumulators: &mut [AccumulatorState]) -> StreamResult<Vec<Value>> {
+        // Flush all buffered percentile runs and release their reservations up front so later
+        // k-way merges or hash-partition finalizations do not compete with residual buffers.
+        for slot in &mut self.slots {
+            if let SlotSpill::Percentile {
+                ordering,
+                runs,
+                buf,
+                reservation,
+                ..
+            } = slot
+            {
+                flush_percentile_run(buf, *ordering, runs)?;
+                reservation.resize(0)?;
+            }
+        }
+
         let mut row_values = Vec::with_capacity(accumulators.len());
         let tracker = self.memory;
 
@@ -346,12 +378,10 @@ impl UngroupedSpill {
                 SlotSpill::Percentile {
                     percentile,
                     ordering,
-                    mut runs,
-                    mut buf,
+                    runs,
                     next_seq,
                     ..
                 } => {
-                    flush_percentile_run(&mut buf, ordering, &mut runs)?;
                     if next_seq == 0 {
                         Value::Null
                     } else {

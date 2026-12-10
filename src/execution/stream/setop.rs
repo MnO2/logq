@@ -67,32 +67,41 @@ impl RecordStream for UnionStream {
 
 pub(crate) type SetOpRightBag = hashbrown::HashMap<Vec<u8>, usize>;
 
+pub(crate) struct TrackedSetOpRightBag {
+    pub(crate) bag: SetOpRightBag,
+    _reservation: MemoryReservation,
+}
+
 pub(crate) fn build_setop_right_set(
     mut right: Box<dyn RecordStream>,
     memory: &crate::execution::memory::MemoryTracker,
-) -> StreamResult<SetOpRightBag> {
+) -> StreamResult<TrackedSetOpRightBag> {
     let mut right_set: SetOpRightBag = hashbrown::HashMap::new();
+    let mut reservation = MemoryReservation::new(memory.clone());
     let mut key_buf = Vec::new();
     while let Some(record) = right.next()? {
         encode_named_record_key(&record, &mut key_buf);
         if !right_set.contains_key(&key_buf) {
-            memory.add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
+            reservation.add(crate::execution::memory::estimate_record(&record).saturating_add(32))?;
         }
         *right_set.entry_ref(&key_buf).or_insert(0) += 1;
     }
     right.close();
-    Ok(right_set)
+    Ok(TrackedSetOpRightBag {
+        bag: right_set,
+        _reservation: reservation,
+    })
 }
 
 pub(crate) struct IntersectStream {
     left: Box<dyn RecordStream>,
-    right_set: SetOpRightBag,
+    right_set: TrackedSetOpRightBag,
     all: bool,
     key_buf: Vec<u8>,
 }
 
 impl IntersectStream {
-    pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: SetOpRightBag, all: bool) -> Self {
+    pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: TrackedSetOpRightBag, all: bool) -> Self {
         IntersectStream {
             left,
             right_set,
@@ -110,12 +119,12 @@ impl RecordStream for IntersectStream {
     fn next(&mut self) -> StreamResult<Option<Record>> {
         while let Some(record) = self.left.next()? {
             encode_named_record_key(&record, &mut self.key_buf);
-            if let Some(count) = self.right_set.get_mut(&self.key_buf) {
+            if let Some(count) = self.right_set.bag.get_mut(&self.key_buf) {
                 if *count > 0 {
                     if self.all {
                         *count -= 1;
                     } else {
-                        self.right_set.remove(&self.key_buf);
+                        self.right_set.bag.remove(&self.key_buf);
                     }
                     return Ok(Some(record));
                 }
@@ -131,13 +140,13 @@ impl RecordStream for IntersectStream {
 
 pub(crate) struct ExceptStream {
     left: Box<dyn RecordStream>,
-    right_set: SetOpRightBag,
+    right_set: TrackedSetOpRightBag,
     all: bool,
     key_buf: Vec<u8>,
 }
 
 impl ExceptStream {
-    pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: SetOpRightBag, all: bool) -> Self {
+    pub(crate) fn from_right_set(left: Box<dyn RecordStream>, right_set: TrackedSetOpRightBag, all: bool) -> Self {
         ExceptStream {
             left,
             right_set,
@@ -156,14 +165,14 @@ impl RecordStream for ExceptStream {
         while let Some(record) = self.left.next()? {
             encode_named_record_key(&record, &mut self.key_buf);
             if self.all {
-                if let Some(count) = self.right_set.get_mut(&self.key_buf) {
+                if let Some(count) = self.right_set.bag.get_mut(&self.key_buf) {
                     if *count > 0 {
                         *count -= 1;
                         continue;
                     }
                 }
                 return Ok(Some(record));
-            } else if !self.right_set.contains_key(&self.key_buf) {
+            } else if !self.right_set.bag.contains_key(&self.key_buf) {
                 return Ok(Some(record));
             }
         }
@@ -258,6 +267,7 @@ impl DistinctStream {
             match self.source.next() {
                 Ok(Some(rec)) => write_candidate(&rec)?,
                 Ok(None) => break,
+                Err(StreamError::MemoryBudgetExceeded) => return Err(StreamError::MemoryBudgetExceeded),
                 Err(err) => {
                     pending_error = Some(err);
                     break;

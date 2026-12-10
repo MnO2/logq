@@ -188,11 +188,8 @@ impl Node {
         )
     }
 
-    pub(crate) fn required_json_projection(&self, variables: &Variables) -> Option<JsonProjection> {
-        crate::execution::field_analysis::extract_required_json_fields(self).map(|mut fields| {
-            fields.retain_roots(|name| !variables.contains_key(name));
-            fields
-        })
+    pub(crate) fn required_json_projection(&self, _variables: &Variables) -> Option<JsonProjection> {
+        crate::execution::field_analysis::extract_required_json_fields(self)
     }
 
     pub(crate) fn get_output_with_memory_limit(
@@ -603,7 +600,8 @@ impl Node {
                     registry,
                 )
                 .with_left_aliases(left_aliases)
-                .with_right_aliases(right_aliases);
+                .with_right_aliases(right_aliases)
+                .with_variables(variables);
                 // Build eagerly before streaming output starts, matching BatchHashJoinOperator,
                 // IntersectStream, ExceptStream and OrderBy so failing build inputs do not emit
                 // partial JSON (`[`).

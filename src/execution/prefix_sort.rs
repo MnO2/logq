@@ -255,8 +255,7 @@ pub(crate) struct BoundedTopN {
     orderings: Vec<Ordering>,
     next_ordinal: usize,
     peak_retained: usize,
-    estimated_bytes: usize,
-    memory: crate::execution::memory::MemoryTracker,
+    reservation: crate::execution::memory::MemoryReservation,
     /// Cached sort-key values of `heap[0]` for zero-lookup lazy rejection.
     /// Cleared whenever `heap` mutates.
     worst_keys: Vec<Value>,
@@ -295,8 +294,7 @@ impl BoundedTopN {
             orderings,
             next_ordinal: 0,
             peak_retained: 0,
-            estimated_bytes: 0,
-            memory,
+            reservation: crate::execution::memory::MemoryReservation::new(memory),
             worst_keys: Vec::new(),
         }
     }
@@ -308,33 +306,50 @@ impl BoundedTopN {
     }
 
     pub(crate) fn try_push(&mut self, record: Record) -> crate::execution::types::StreamResult<()> {
+        self.try_push_or_return(record).map_err(|(_, err)| err)
+    }
+
+    /// Push `record` into the bounded heap, returning ownership of `record` on
+    /// `MemoryBudgetExceeded` so callers can spill without pre-cloning every row.
+    pub(crate) fn try_push_or_return(
+        &mut self,
+        record: Record,
+    ) -> Result<(), (Record, crate::execution::types::StreamError)> {
         let estimated_bytes = crate::execution::memory::estimate_record(&record);
         let ranked = RankedRecord {
             record,
             ordinal: self.next_ordinal,
             estimated_bytes,
         };
-        self.next_ordinal += 1;
         if self.capacity == 0 {
+            self.next_ordinal += 1;
             return Ok(());
         }
 
         if self.heap.len() < self.capacity {
-            self.memory.add(estimated_bytes)?;
-            self.estimated_bytes = self.estimated_bytes.saturating_add(estimated_bytes);
+            if let Err(err) = self.reservation.add(estimated_bytes) {
+                return Err((ranked.record, err));
+            }
+            self.next_ordinal += 1;
             self.heap.push(ranked);
             self.sift_up(self.heap.len() - 1);
             self.peak_retained = self.peak_retained.max(self.heap.len());
             self.worst_keys.clear();
         } else if compare_ranked(&ranked, &self.heap[0], &self.sort_keys, &self.orderings).is_lt() {
-            self.memory.replace(self.heap[0].estimated_bytes, estimated_bytes)?;
-            self.estimated_bytes = self
-                .estimated_bytes
+            let new_total = self
+                .reservation
+                .bytes()
                 .saturating_sub(self.heap[0].estimated_bytes)
                 .saturating_add(estimated_bytes);
+            if let Err(err) = self.reservation.resize(new_total) {
+                return Err((ranked.record, err));
+            }
+            self.next_ordinal += 1;
             self.heap[0] = ranked;
             self.sift_down(0);
             self.worst_keys.clear();
+        } else {
+            self.next_ordinal += 1;
         }
         Ok(())
     }
@@ -414,13 +429,14 @@ impl BoundedTopN {
         Ok(accepted)
     }
 
-    /// Exact bytes currently charged to `self.memory`.
+    /// Exact bytes currently charged to `self.reservation`.
     pub(crate) fn tracked_bytes(&self) -> usize {
-        self.estimated_bytes
+        self.reservation.bytes()
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
-        self.estimated_bytes
+        self.reservation
+            .bytes()
             .saturating_add(self.heap.capacity() * std::mem::size_of::<RankedRecord>())
     }
 

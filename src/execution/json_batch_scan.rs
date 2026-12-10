@@ -408,7 +408,7 @@ pub(crate) fn typed_column(values: Vec<Value>) -> TypedColumn {
                 if let Value::String(value) = value {
                     data.extend_from_slice(value.as_bytes());
                 }
-                offsets.push(data.len() as u32);
+                offsets.push(u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB"));
             }
             TypedColumn::Utf8 {
                 data: data.seal(),

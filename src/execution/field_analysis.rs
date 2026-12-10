@@ -284,11 +284,6 @@ impl JsonProjection {
     pub(crate) fn fields(&self) -> &HashMap<String, JsonFieldProjection> {
         &self.fields
     }
-
-    pub(crate) fn retain_roots(&mut self, mut retain: impl FnMut(&str) -> bool) {
-        self.fields.retain(|name, _| retain(name));
-        self.names.retain(|name| self.fields.contains_key(name));
-    }
 }
 
 /// Reuse the same plan walk for fixed-schema roots and JSON object paths.
@@ -677,7 +672,7 @@ pub(crate) fn extract_required_json_fields(node: &Node) -> Option<JsonProjection
 pub(crate) fn star_scan_projection(
     filter: Option<&Formula>,
     sort_keys: &[PathExpr],
-    variables: &Variables,
+    _variables: &Variables,
 ) -> Option<JsonProjection> {
     let mut fields = JsonProjection::default();
     if let Some(formula) = filter {
@@ -692,7 +687,6 @@ pub(crate) fn star_scan_projection(
     if fields.all {
         return None;
     }
-    fields.retain_roots(|name| !variables.contains_key(name));
     fields.names.sort();
     Some(fields.with_line())
 }

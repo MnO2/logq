@@ -358,8 +358,34 @@ fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<
     file.read_exact_at(buf, offset)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_exact_at_offset(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+static FALLBACK_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(any(unix, windows)))]
 fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let _guard = FALLBACK_IO_LOCK.lock().unwrap();
     let mut f = file;
     f.seek(SeekFrom::Start(offset))?;
     f.read_exact(buf)
@@ -372,8 +398,26 @@ fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
     file.write_all_at(buf, offset)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn write_all_at_offset(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(n) => {
+                offset += n as u64;
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+    let _guard = FALLBACK_IO_LOCK.lock().unwrap();
     let mut f = file;
     f.seek(SeekFrom::Start(offset))?;
     f.write_all(buf)

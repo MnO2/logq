@@ -323,16 +323,17 @@ fn reserve_chunk_bytes(
         if used <= reservation.bytes() {
             return Err(StreamError::MemoryBudgetExceeded);
         }
-        if used < last_used {
+        if used != last_used {
             stagnant_polls = 0;
             last_used = used;
         } else {
             stagnant_polls += 1;
-            if stagnant_polls >= 100 {
+            // Allow up to ~2s of downstream spill / UDF work before declaring a true stall.
+            if stagnant_polls >= 400 {
                 return Err(StreamError::MemoryBudgetExceeded);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        memory.wait_for_release(std::time::Duration::from_millis(5));
     }
 }
 

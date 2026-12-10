@@ -256,7 +256,7 @@ impl TypedColumn {
                         let end = offsets[src + 1] as usize;
                         out_data.extend_from_slice(&data[start..end]);
                     }
-                    out_offsets.push(out_data.len() as u32);
+                    out_offsets.push(u32::try_from(out_data.len()).expect("column string buffer exceeds 4 GiB"));
                 }
                 TypedColumn::Utf8 {
                     data: out_data.seal(),
@@ -294,7 +294,7 @@ impl TypedColumn {
                             let end = dict_offsets[code + 1] as usize;
                             out_data.extend_from_slice(&dict_data[start..end]);
                         }
-                        out_offsets.push(out_data.len() as u32);
+                        out_offsets.push(u32::try_from(out_data.len()).expect("column string buffer exceeds 4 GiB"));
                     }
                     TypedColumn::Utf8 {
                         data: out_data.seal(),

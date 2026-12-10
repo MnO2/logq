@@ -547,9 +547,20 @@ impl InputSource<'_> {
         !matches!(self, Self::Expression(_) | Self::RecordCapture)
     }
 }
-fn resolve_name<'a>(name: &str, batch: &ColumnBatch, variables: &'a Variables) -> InputSource<'a> {
-    match batch.names.iter().rposition(|candidate| candidate == name) {
-        Some(index) => InputSource::Column(index),
+fn resolve_name<'a>(
+    name: &str,
+    batch: &ColumnBatch,
+    scopes: &[ColumnScope],
+    variables: &'a Variables,
+) -> InputSource<'a> {
+    match batch
+        .names
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(idx, candidate)| candidate == name && scopes.get(idx).is_none_or(ColumnScope::allows_bare))
+    {
+        Some((index, _)) => InputSource::Column(index),
         None => InputSource::Value(variables.get(name).unwrap_or(&Value::Missing)),
     }
 }
@@ -563,7 +574,7 @@ fn resolve_extraction<'a>(
         ExtractionStrategy::None => InputSource::None,
         ExtractionStrategy::Expression(Expression::Variable(path)) => {
             if let Some(name) = simple_name(path) {
-                resolve_name(name, batch, variables)
+                resolve_name(name, batch, scopes, variables)
             } else if let Some((index, next)) = resolve_column_path(&batch.names, scopes, path) {
                 if next >= path.path_segments.len() {
                     InputSource::Column(index)
@@ -581,7 +592,7 @@ fn resolve_extraction<'a>(
             }
         }
         ExtractionStrategy::Expression(expression) => InputSource::Expression(expression),
-        ExtractionStrategy::ColumnLookup(name) => resolve_name(name, batch, variables),
+        ExtractionStrategy::ColumnLookup(name) => resolve_name(name, batch, scopes, variables),
         ExtractionStrategy::RecordCapture => InputSource::RecordCapture,
     }
 }
@@ -598,7 +609,7 @@ fn resolve_key<'a>(
     variables: &'a Variables,
 ) -> KeySource<'a> {
     if let Some(name) = simple_name(path) {
-        match resolve_name(name, batch, variables) {
+        match resolve_name(name, batch, scopes, variables) {
             InputSource::Column(index) => KeySource::Column(index),
             InputSource::Value(value) => KeySource::Value(value),
             _ => unreachable!(),

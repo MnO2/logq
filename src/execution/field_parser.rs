@@ -106,7 +106,7 @@ pub(crate) fn parse_field_column_selected<L: AsRef<[u8]>, F: AsRef<[(usize, usiz
                 } else {
                     null_bm.unset(row);
                 }
-                offsets_builder.push(data_builder.len() as u32);
+                offsets_builder.push(u32::try_from(data_builder.len()).expect("column string buffer exceeds 4 GiB"));
             }
             try_dict_encode(TypedColumn::Utf8 {
                 data: data_builder.seal(),
@@ -372,7 +372,8 @@ pub(crate) fn try_dict_encode(col: TypedColumn) -> TypedColumn {
             dict_offsets_builder.push(0);
             for &(start, end) in &dict_spans {
                 dict_data_builder.extend_from_slice(&data[start..end]);
-                dict_offsets_builder.push(dict_data_builder.len() as u32);
+                dict_offsets_builder
+                    .push(u32::try_from(dict_data_builder.len()).expect("column string buffer exceeds 4 GiB"));
             }
             TypedColumn::DictUtf8 {
                 dict_data: dict_data_builder.seal(),

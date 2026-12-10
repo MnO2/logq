@@ -584,7 +584,7 @@ impl SpilledGroupOutputStream {
             }
         } else {
             use std::sync::Mutex;
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
             enum ParallelSlot {
                 Done(Option<SpillSegment>),
@@ -596,8 +596,8 @@ impl SpilledGroupOutputStream {
                 non_empty.into_iter().map(|s| Mutex::new(Some(s))).collect();
             let slots: Vec<Mutex<Option<ParallelSlot>>> = (0..num_tasks).map(|_| Mutex::new(None)).collect();
             let next_task = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
-            let first_error: Mutex<Option<StreamError>> = Mutex::new(None);
+            let error_cutoff = AtomicUsize::new(usize::MAX);
+            let first_error: Mutex<Option<(usize, StreamError)>> = Mutex::new(None);
             let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
 
             std::thread::scope(|scope| {
@@ -605,7 +605,7 @@ impl SpilledGroupOutputStream {
                     let tasks = &tasks;
                     let slots = &slots;
                     let next_task = &next_task;
-                    let failed = &failed;
+                    let error_cutoff = &error_cutoff;
                     let first_error = &first_error;
                     let schema = &schema;
                     let tracker = &tracker;
@@ -615,15 +615,15 @@ impl SpilledGroupOutputStream {
                             Err(e) => {
                                 let mut guard = first_error.lock().unwrap();
                                 if guard.is_none() {
-                                    *guard = Some(e);
+                                    *guard = Some((usize::MAX, e));
                                 }
-                                failed.store(true, Ordering::Release);
+                                error_cutoff.store(0, Ordering::Release);
                                 return;
                             }
                         };
-                        while !failed.load(Ordering::Acquire) {
+                        loop {
                             let idx = next_task.fetch_add(1, Ordering::Relaxed);
-                            if idx >= num_tasks {
+                            if idx >= num_tasks || idx >= error_cutoff.load(Ordering::Acquire) {
                                 break;
                             }
                             let Some(segs) = tasks[idx].lock().unwrap().take() else {
@@ -639,11 +639,11 @@ impl SpilledGroupOutputStream {
                                     *slots[idx].lock().unwrap() = Some(ParallelSlot::RetrySerial(segs));
                                 }
                                 Err(e) => {
+                                    error_cutoff.fetch_min(idx, Ordering::AcqRel);
                                     let mut guard = first_error.lock().unwrap();
-                                    if guard.is_none() {
-                                        *guard = Some(e);
+                                    if guard.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                                        *guard = Some((idx, e));
                                     }
-                                    failed.store(true, Ordering::Release);
                                     return;
                                 }
                             }
@@ -652,7 +652,7 @@ impl SpilledGroupOutputStream {
                 }
             });
 
-            if let Some(err) = first_error.into_inner().unwrap() {
+            if let Some((_, err)) = first_error.into_inner().unwrap() {
                 return Err(err);
             }
 

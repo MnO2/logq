@@ -639,20 +639,19 @@ pub(crate) fn top_n_records(
     );
     let mut overflow_record: Option<Record> = None;
     while let Some(record) = stream.next()? {
-        let spill_clone = can_spill.then(|| record.clone());
-        match top_n.try_push(record) {
+        match top_n.try_push_or_return(record) {
             Ok(()) => {}
-            Err(StreamError::MemoryBudgetExceeded) if can_spill => {
-                overflow_record = spill_clone;
+            Err((rec, StreamError::MemoryBudgetExceeded)) if can_spill => {
+                overflow_record = Some(rec);
                 break;
             }
-            Err(err) => return Err(err),
+            Err((_, err)) => return Err(err),
         }
     }
     let Some(first_overflow) = overflow_record else {
         let tracked = top_n.tracked_bytes();
+        // `top_n.finish()` consumes `top_n` and releases its RAII reservation on drop.
         let mut rows = top_n.finish();
-        memory.release(tracked);
         let drop_count = offset.min(rows.len());
         rows.drain(..drop_count);
         let mut retained = MemoryReservation::new(memory.clone());
@@ -664,11 +663,9 @@ pub(crate) fn top_n_records(
         }));
     };
 
-    // Spill the already-sorted `BoundedTopN` contents as run #0, release its exact tracked
-    // memory charge, and stream `first_overflow` + remaining rows through external merge sort.
-    let top_n_bytes = top_n.tracked_bytes();
+    // Spill the already-sorted `BoundedTopN` contents as run #0 (`finish()` releases its RAII
+    // reservation on drop), then stream `first_overflow` + remaining rows through external merge.
     let held = top_n.finish();
-    memory.release(top_n_bytes);
 
     let hook = SpillHook::from_env();
     let mut runs = SpilledRuns::create(hook)?;

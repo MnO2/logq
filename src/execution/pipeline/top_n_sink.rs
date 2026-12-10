@@ -247,6 +247,9 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<S
         }))
         .unwrap_or_else(|_| Err(StreamError::General("parallel top-N worker panicked".into())));
         if let Err(error) = result {
+            if morsel == 0 {
+                plan.cancelled.store(true, AtomicOrdering::Release);
+            }
             plan.first_error.record(morsel, error);
         }
     }

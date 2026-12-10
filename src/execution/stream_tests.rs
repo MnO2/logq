@@ -773,3 +773,268 @@ fn test_row_grace_hash_join_skew_upstream_errors_and_post_error_exhaustion() {
         "subsequent next() after draining error must return Ok(None) cleanly"
     );
 }
+
+#[test]
+fn memory_tracker_releases_to_zero_on_drop_and_error_across_row_operators() {
+    use crate::execution::memory::MemoryTracker;
+    use crate::execution::prefix_sort::BoundedTopN;
+    use crate::execution::stream::{
+        CrossJoinStream, DistinctStream, ExceptStream, GroupByStream, IntersectStream, LeftJoinStream,
+        build_setop_right_set,
+    };
+    use crate::execution::types::{Aggregate, CountAggregate, Formula, Named, NamedAggregate, Ordering, StreamError};
+    use std::io::Write;
+
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl = dir.path().join("r.jsonl");
+    {
+        let mut f = std::fs::File::create(&jsonl).unwrap();
+        for i in 0..20 {
+            writeln!(f, r#"{{"k":{i},"v":"payload-{i:04}"}}"#).unwrap();
+        }
+    }
+    let right_node = types::Node::DataSource(
+        common::types::DataSource::File(jsonl.clone(), "jsonl".to_string(), "r".to_string()),
+        vec![],
+    );
+
+    // 1. CrossJoinStream releases on drop and on OOM error.
+    let tracker = MemoryTracker::new(Some(64 * 1024));
+    {
+        let mut cj = CrossJoinStream::new_with_memory_tracker(
+            in_memory_stream(vec![record_from_pairs(vec![("a", Value::Int(1))])]),
+            right_node.clone(),
+            common::types::Variables::default(),
+            registry.clone(),
+            1,
+            tracker.clone(),
+        );
+        assert!(cj.next().unwrap().is_some());
+        assert!(tracker.used() > 0);
+    }
+    assert_eq!(tracker.used(), 0, "CrossJoinStream leaked memory on drop");
+
+    let tiny = MemoryTracker::new(Some(256));
+    {
+        let mut cj = CrossJoinStream::new_with_memory_tracker(
+            in_memory_stream(vec![record_from_pairs(vec![("a", Value::Int(1))])]),
+            right_node.clone(),
+            common::types::Variables::default(),
+            registry.clone(),
+            1,
+            tiny.clone(),
+        );
+        assert!(matches!(cj.next(), Err(StreamError::MemoryBudgetExceeded)));
+    }
+    assert_eq!(tiny.used(), 0, "CrossJoinStream leaked memory on OOM");
+
+    // 2. LeftJoinStream & FullJoinStream release on drop.
+    let tracker = MemoryTracker::new(Some(64 * 1024));
+    {
+        let mut lj = LeftJoinStream::new_full_with_memory_tracker(
+            in_memory_stream(vec![record_from_pairs(vec![("a", Value::Int(1))])]),
+            right_node.clone(),
+            common::types::Variables::default(),
+            Formula::Constant(true),
+            registry.clone(),
+            1,
+            tracker.clone(),
+        );
+        assert!(lj.next().unwrap().is_some());
+        assert!(tracker.used() > 0);
+    }
+    assert_eq!(tracker.used(), 0, "LeftJoinStream/Full leaked memory on drop");
+
+    // 3. GroupByStream releases on EOF and early drop.
+    let tracker = MemoryTracker::new(Some(64 * 1024));
+    {
+        let rows: Vec<Record> = (0..10)
+            .map(|i| record_from_pairs(vec![("k", Value::Int(i)), ("v", Value::Int(i))]))
+            .collect();
+        let mut gb = GroupByStream::new_with_memory_tracker(
+            vec![path("k")],
+            common::types::Variables::default(),
+            vec![NamedAggregate::new(
+                Aggregate::Count(CountAggregate::new(), Named::Star),
+                Some("c".into()),
+            )],
+            in_memory_stream(rows),
+            registry.clone(),
+            tracker.clone(),
+        );
+        assert!(gb.next().unwrap().is_some());
+        assert!(tracker.used() > 0);
+        // Drain to EOF
+        while gb.next().unwrap().is_some() {}
+        assert_eq!(tracker.used(), 0, "GroupByStream should release memory at EOF");
+    }
+    assert_eq!(tracker.used(), 0);
+
+    // 4. IntersectStream & ExceptStream release right-bag reservation on drop.
+    let tracker = MemoryTracker::new(Some(64 * 1024));
+    {
+        let right_rows: Vec<Record> = (0..10).map(|i| record_from_pairs(vec![("k", Value::Int(i))])).collect();
+        let right_bag = build_setop_right_set(in_memory_stream(right_rows), &tracker).unwrap();
+        assert!(tracker.used() > 0);
+        let mut inter = IntersectStream::from_right_set(
+            in_memory_stream(vec![record_from_pairs(vec![("k", Value::Int(1))])]),
+            right_bag,
+            false,
+        );
+        assert!(inter.next().unwrap().is_some());
+    }
+    assert_eq!(tracker.used(), 0, "IntersectStream leaked memory on drop");
+
+    let tracker = MemoryTracker::new(Some(64 * 1024));
+    {
+        let right_rows: Vec<Record> = (0..10).map(|i| record_from_pairs(vec![("k", Value::Int(i))])).collect();
+        let right_bag = build_setop_right_set(in_memory_stream(right_rows), &tracker).unwrap();
+        let mut exc = ExceptStream::from_right_set(
+            in_memory_stream(vec![record_from_pairs(vec![("k", Value::Int(99))])]),
+            right_bag,
+            false,
+        );
+        assert!(exc.next().unwrap().is_some());
+    }
+    assert_eq!(tracker.used(), 0, "ExceptStream leaked memory on drop");
+
+    // 5. BoundedTopN releases on drop and finish.
+    let tracker = MemoryTracker::new(Some(64 * 1024));
+    {
+        let mut top_n = BoundedTopN::new_with_memory_tracker(3, vec![path("k")], vec![Ordering::Asc], tracker.clone());
+        for i in 0..10 {
+            top_n.try_push(record_from_pairs(vec![("k", Value::Int(i))])).unwrap();
+        }
+        assert!(tracker.used() > 0);
+        let out = top_n.finish();
+        assert_eq!(out.len(), 3);
+    }
+    assert_eq!(tracker.used(), 0, "BoundedTopN leaked memory on finish/drop");
+
+    // 6. DistinctStream::transition_to_spill propagates MemoryBudgetExceeded immediately
+    //    instead of deferring it after spilled rows.
+    let pad = "p".repeat(1200);
+    let mut items = std::collections::VecDeque::new();
+    for i in 0..200 {
+        items.push_back(Ok(record_from_pairs(vec![
+            ("k", Value::Int(i)),
+            ("p", Value::String(pad.clone().into())),
+        ])));
+    }
+    items.push_back(Err(StreamError::MemoryBudgetExceeded));
+    let spill_tracker = MemoryTracker::new(Some(128 * 1024));
+    let mut distinct =
+        DistinctStream::new_with_memory_tracker(Box::new(FallibleRecordStream { items }), spill_tracker.clone());
+    let mut saw_oom = false;
+    loop {
+        match distinct.next() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(StreamError::MemoryBudgetExceeded) => {
+                saw_oom = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(saw_oom, "expected immediate MemoryBudgetExceeded from DistinctStream");
+    drop(distinct);
+    assert_eq!(spill_tracker.used(), 0);
+}
+
+#[test]
+fn hash_join_residual_reads_outer_variables_in_memory_and_spilled() {
+    use crate::execution::types::{Formula, Relation};
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let mut vars = common::types::Variables::default();
+    vars.insert("threshold".into(), Value::Int(5));
+
+    let residual = Formula::Predicate(
+        Relation::MoreThan,
+        Box::new(Expression::Variable(path("x"))),
+        Box::new(Expression::Variable(path("threshold"))),
+    );
+
+    let pad = "z".repeat(1200);
+    for (budget, expect_match_count) in [(512 * 1024 * 1024, 2usize), (128 * 1024, 2usize)] {
+        let left = vec![
+            record_from_pairs(vec![("k", Value::Int(1)), ("x", Value::Int(3))]),
+            record_from_pairs(vec![("k", Value::Int(2)), ("x", Value::Int(10))]),
+            record_from_pairs(vec![("k", Value::Int(3)), ("x", Value::Int(20))]),
+        ];
+        let mut right: Vec<Record> = (1..=160)
+            .map(|i| record_from_pairs(vec![("k", Value::Int(i)), ("pad", Value::String(pad.clone().into()))]))
+            .collect();
+        right.reverse();
+        let mut join = HashJoinStream::new(
+            in_memory_stream(left),
+            in_memory_stream(right),
+            RowHashJoinSpec {
+                left_key_fields: vec![path("k")],
+                right_key_fields: vec![path("k")],
+                residual: Some(residual.clone()),
+                join_type: types::LogicalJoinType::Inner,
+            },
+            budget,
+            registry.clone(),
+        )
+        .with_variables(vars.clone());
+        let mut matched_ks = Vec::new();
+        while let Some(r) = join.next().unwrap() {
+            matched_ks.push(r.get_field_value("k").cloned().unwrap());
+        }
+        assert_eq!(matched_ks.len(), expect_match_count, "budget={budget}");
+        assert_eq!(matched_ks, vec![Value::Int(2), Value::Int(3)]);
+    }
+}
+
+#[test]
+fn jsonl_row_column_shadows_outer_variable_and_missing_falls_back() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl = dir.path().join("shadow.jsonl");
+    {
+        let mut f = std::fs::File::create(&jsonl).unwrap();
+        writeln!(f, r#"{{"a":1,"x":10}}"#).unwrap();
+        writeln!(f, r#"{{"a":2}}"#).unwrap();
+    }
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let plan = types::Node::Map(
+        vec![
+            types::Named::Expression(Expression::Variable(path("a")), Some("a".into())),
+            types::Named::Expression(Expression::Variable(path("x")), Some("x".into())),
+        ],
+        Box::new(types::Node::DataSource(
+            common::types::DataSource::File(jsonl, "jsonl".into(), "t".into()),
+            vec![],
+        )),
+    );
+    let mut vars = common::types::Variables::default();
+    vars.insert("x".into(), Value::Int(42));
+
+    let mut out_stream = plan
+        .get_output_with_memory_limit(vars.clone(), registry.clone(), 1, None)
+        .unwrap()
+        .into_rows();
+    let mut out_rows = Vec::new();
+    while let Some(rec) = out_stream.next().unwrap() {
+        out_rows.push((
+            rec.get_field_value("a").cloned().unwrap(),
+            rec.get_field_value("x").cloned().unwrap(),
+        ));
+    }
+    let mut row_stream = plan.get(vars, registry, 1).unwrap();
+    let mut expected_rows = Vec::new();
+    while let Some(rec) = row_stream.next().unwrap() {
+        expected_rows.push((
+            rec.get_field_value("a").cloned().unwrap(),
+            rec.get_field_value("x").cloned().unwrap(),
+        ));
+    }
+    assert_eq!(
+        expected_rows,
+        vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(42)),]
+    );
+    assert_eq!(out_rows, expected_rows);
+}

@@ -19,7 +19,7 @@ pub struct GroupByStream {
     /// raises its error before yielding earlier rows, matching `BatchGroupByOperator` and Lean).
     group_iterator: Option<std::vec::IntoIter<Record>>,
     registry: Arc<FunctionRegistry>,
-    memory: crate::execution::memory::MemoryTracker,
+    reservation: crate::execution::memory::MemoryReservation,
 }
 
 impl GroupByStream {
@@ -57,7 +57,7 @@ impl GroupByStream {
             source,
             group_iterator: None,
             registry,
-            memory,
+            reservation: crate::execution::memory::MemoryReservation::new(memory),
         }
     }
 }
@@ -100,7 +100,7 @@ impl RecordStream for GroupByStream {
                         .as_deref()
                         .map(crate::execution::memory::estimate_values)
                         .unwrap_or(0);
-                    self.memory.add(
+                    self.reservation.add(
                         128usize
                             .saturating_add(key_size)
                             .saturating_add(self.aggregate_defs.len().saturating_mul(64)),
@@ -112,7 +112,7 @@ impl RecordStream for GroupByStream {
                 let (_, _, state) = groups
                     .entry_ref(&key_bytes)
                     .or_insert_with(|| (position, key, GroupState::new(&self.aggregate_defs)));
-                let charge_enabled = self.memory.limit().is_some();
+                let charge_enabled = self.reservation.is_enabled();
                 for (i, def) in self.aggregate_defs.iter().enumerate() {
                     let before = if charge_enabled {
                         crate::execution::batch_groupby::estimate_accumulator(&state.accumulators[i])
@@ -140,7 +140,7 @@ impl RecordStream for GroupByStream {
                     if charge_enabled {
                         let after = crate::execution::batch_groupby::estimate_accumulator(&state.accumulators[i]);
                         if after > before {
-                            self.memory.add(after - before)?;
+                            self.reservation.add(after - before)?;
                         }
                     }
                 }
@@ -190,8 +190,11 @@ impl RecordStream for GroupByStream {
             self.group_iterator = Some(records.into_iter());
         }
 
-        let iter = self.group_iterator.as_mut().unwrap();
-        Ok(iter.next())
+        let next = self.group_iterator.as_mut().unwrap().next();
+        if next.is_none() {
+            self.reservation.resize(0)?;
+        }
+        Ok(next)
     }
 
     fn close(&self) {

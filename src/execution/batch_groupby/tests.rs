@@ -2438,3 +2438,90 @@ fn test_groupby_single_key_int64_utf8_dict_fast_paths_preserve_order_and_spill()
     assert_eq!(actual, expected);
     assert_eq!(tracker.used(), 0);
 }
+
+#[test]
+fn batch_groupby_respects_column_scope_qualified_only_for_bare_names() {
+    use crate::execution::batch::ColumnScope;
+    use crate::execution::types::{Aggregate, Named, NamedAggregate, SumAggregate};
+    use crate::simd::padded_vec::PaddedVec;
+
+    let attr = |name: &str| PathExpr::new(vec![PathSegment::AttrName(name.into())]);
+
+    let schema = BatchSchema {
+        names: vec!["k".into(), "v".into(), "v".into()],
+        types: vec![ColumnType::Int64, ColumnType::Int64, ColumnType::Int64],
+    };
+    let batch = ColumnBatch {
+        len: 2,
+        columns: vec![
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![1, 1]),
+                null: Bitmap::all_set(2),
+                missing: Bitmap::all_set(2),
+            },
+            // Bare column `v` with values 10, 20 (sum = 30)
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![10, 20]),
+                null: Bitmap::all_set(2),
+                missing: Bitmap::all_set(2),
+            },
+            // Qualified-only column `r.v` with values 100, 200 (must NOT shadow bare `v`!)
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![100, 200]),
+                null: Bitmap::all_set(2),
+                missing: Bitmap::all_set(2),
+            },
+        ],
+        names: schema.names.clone(),
+        selection: SelectionVector::All,
+    };
+
+    struct ScopedBatchStream {
+        batch: Option<ColumnBatch>,
+        schema: BatchSchema,
+        scopes: Vec<ColumnScope>,
+    }
+    impl BatchStream for ScopedBatchStream {
+        fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+            Ok(self.batch.take())
+        }
+        fn schema(&self) -> &BatchSchema {
+            &self.schema
+        }
+        fn scopes(&self) -> &[ColumnScope] {
+            &self.scopes
+        }
+        fn close(&self) {}
+    }
+
+    let child = ScopedBatchStream {
+        batch: Some(batch),
+        schema,
+        scopes: vec![
+            ColumnScope::BareOnly,
+            ColumnScope::BareOnly,
+            ColumnScope::QualifiedOnly { alias: "r".into() },
+        ],
+    };
+    let mut op = BatchGroupByOperator::new(
+        Box::new(child),
+        vec![attr("k")],
+        vec![NamedAggregate::new(
+            Aggregate::Sum(
+                SumAggregate::new(),
+                Named::Expression(Expression::Variable(attr("v")), None),
+            ),
+            Some("s".into()),
+        )],
+        Variables::new(),
+        Arc::new(FunctionRegistry::new()),
+    );
+    let out = op.next_batch().unwrap().unwrap();
+    assert_eq!(out.len, 1);
+    assert_eq!(BatchToRowAdapter::extract_value(&out.columns[0], 0), Value::Int(1));
+    assert_eq!(
+        BatchToRowAdapter::extract_value(&out.columns[1], 0),
+        Value::Int(30),
+        "bare SUM(v) must ignore QualifiedOnly(\"r\") column `v`"
+    );
+}

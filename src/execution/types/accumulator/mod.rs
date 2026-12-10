@@ -188,12 +188,6 @@ impl ApproxPercentileState {
         self.buffer.push(val);
     }
 
-    #[inline]
-    pub(crate) fn clear_buffer(&mut self) {
-        self.buffer.clear();
-        self.buffer_payload_bytes = 0;
-    }
-
     /// Compress buffered numeric values into `self.digest` and release the buffer allocation.
     pub(crate) fn flush_buffer(&mut self) -> AggregateResult<()> {
         if self.buffer.is_empty() {
@@ -1157,16 +1151,7 @@ impl AccumulatorState {
                 }
                 state.push_buffered(val.clone());
                 if state.buffer.len() >= 10000 {
-                    let mut fvec = Vec::new();
-                    for v in state.buffer.iter() {
-                        match v {
-                            Value::Float(f) => fvec.push(f.into_inner()),
-                            Value::Int(i) => fvec.push(*i as f64),
-                            _ => return Err(AggregateError::InvalidType),
-                        }
-                    }
-                    state.digest = state.digest.merge_unsorted(fvec);
-                    state.clear_buffer();
+                    state.flush_buffer()?;
                 }
             }
             AccumulatorState::CountStar(_) => {

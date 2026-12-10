@@ -516,14 +516,14 @@ impl FromStr for ApplicationLoadBalancerLogField {
         match s {
             "type" => Ok(ApplicationLoadBalancerLogField::Type),
             "timestamp" => Ok(ApplicationLoadBalancerLogField::Timestamp),
-            "elbname" => Ok(ApplicationLoadBalancerLogField::Elbname),
+            "elb" => Ok(ApplicationLoadBalancerLogField::Elbname),
             "client_and_port" => Ok(ApplicationLoadBalancerLogField::ClientAndPort),
-            "backend_and_port" => Ok(ApplicationLoadBalancerLogField::TargetAndPort),
+            "target_and_port" => Ok(ApplicationLoadBalancerLogField::TargetAndPort),
             "request_processing_time" => Ok(ApplicationLoadBalancerLogField::RequestProcessingTime),
-            "backend_processing_time" => Ok(ApplicationLoadBalancerLogField::TargetProcessingTime),
+            "target_processing_time" => Ok(ApplicationLoadBalancerLogField::TargetProcessingTime),
             "response_processing_time" => Ok(ApplicationLoadBalancerLogField::ResponseProcessingTime),
             "elb_status_code" => Ok(ApplicationLoadBalancerLogField::ELBStatusCode),
-            "backend_status_code" => Ok(ApplicationLoadBalancerLogField::TargetStatusCode),
+            "target_status_code" => Ok(ApplicationLoadBalancerLogField::TargetStatusCode),
             "received_bytes" => Ok(ApplicationLoadBalancerLogField::ReceivedBytes),
             "sent_bytes" => Ok(ApplicationLoadBalancerLogField::SentBytes),
             "request" => Ok(ApplicationLoadBalancerLogField::Request),
@@ -889,10 +889,28 @@ fn detect_compression(path: &Path, magic: &[u8]) -> Compression {
     }
 }
 
+fn read_magic_prefix(reader: &mut impl Read) -> io::Result<([u8; 4], usize)> {
+    let mut magic = [0_u8; 4];
+    let mut filled = 0;
+    while filled < magic.len() {
+        match reader.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((magic, filled))
+}
+
 pub(crate) fn path_compression(path: &Path) -> io::Result<Compression> {
     let mut file = File::open(path)?;
-    let mut magic = [0_u8; 4];
-    let bytes_read = file.read(&mut magic)?;
+    // Non-regular files (FIFOs, named pipes, process substitutions) cannot be rewound and
+    // peeking bytes here would consume data or block writers before `open_path` reads them.
+    if !file.metadata()?.is_file() {
+        return Ok(extension_compression(path));
+    }
+    let (magic, bytes_read) = read_magic_prefix(&mut file)?;
     Ok(detect_compression(path, &magic[..bytes_read]))
 }
 
@@ -903,28 +921,29 @@ pub(crate) fn path_is_compressed(path: &Path) -> io::Result<bool> {
 pub(crate) fn open_path(path: &Path) -> ReaderResult<Box<dyn Read>> {
     let io_err = |err: io::Error| ReaderError::IoPath(path.to_path_buf(), err);
     let mut file = File::open(path).map_err(io_err)?;
-    let mut magic = [0_u8; 4];
-    let bytes_read = file.read(&mut magic).map_err(io_err)?;
-    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
-    match detect_compression(path, &magic[..bytes_read]) {
-        Compression::Gzip => Ok(Box::new(MultiGzDecoder::new(file))),
-        Compression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(file).map_err(io_err)?)),
-        Compression::None => Ok(Box::new(file)),
+    let is_regular = file.metadata().map_err(io_err)?.is_file();
+    let (magic, bytes_read) = read_magic_prefix(&mut file).map_err(io_err)?;
+    let compression = detect_compression(path, &magic[..bytes_read]);
+    if is_regular {
+        file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+        match compression {
+            Compression::Gzip => Ok(Box::new(MultiGzDecoder::new(file))),
+            Compression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(file).map_err(io_err)?)),
+            Compression::None => Ok(Box::new(file)),
+        }
+    } else {
+        let chained = io::Cursor::new(magic[..bytes_read].to_vec()).chain(file);
+        match compression {
+            Compression::Gzip => Ok(Box::new(MultiGzDecoder::new(chained))),
+            Compression::Zstd => Ok(Box::new(zstd::stream::read::Decoder::new(chained).map_err(io_err)?)),
+            Compression::None => Ok(Box::new(chained)),
+        }
     }
 }
 
 /// Open an arbitrary non-seekable reader and auto-detect gzip or zstd streams by magic bytes.
 pub(crate) fn open_reader_auto_decompress<R: Read + 'static>(mut rdr: R) -> ReaderResult<Box<dyn Read>> {
-    let mut magic = [0_u8; 4];
-    let mut filled = 0;
-    while filled < magic.len() {
-        match rdr.read(&mut magic[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(ReaderError::Io(e)),
-        }
-    }
+    let (magic, filled) = read_magic_prefix(&mut rdr).map_err(ReaderError::Io)?;
     let prefix = &magic[..filled];
     let chained = io::Cursor::new(prefix.to_vec()).chain(rdr);
     if is_zstd_magic(prefix) {
@@ -1653,6 +1672,61 @@ mod tests {
             let format_field_name = format!("{}", field_enum);
             assert_eq!(&format_field_name, field_name)
         }
+    }
+
+    #[test]
+    fn test_alb_field_from_str_matches_schema_names() {
+        for (idx, field_name) in ApplicationLoadBalancerLogField::field_names().iter().enumerate() {
+            let parsed = ApplicationLoadBalancerLogField::from_str(field_name)
+                .unwrap_or_else(|e| panic!("failed to parse ALB field `{field_name}`: {e}"));
+            assert_eq!(parsed as usize, idx, "index mismatch for `{field_name}`");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_path_and_compression_on_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("pipe.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should run on unix");
+        assert!(status.success(), "mkfifo failed");
+
+        let payload = "{\"a\":1}\n{\"a\":2}\n";
+        let writer_path = fifo_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = File::create(&writer_path).unwrap();
+            std::io::Write::write_all(&mut f, payload.as_bytes()).unwrap();
+        });
+
+        // `path_is_compressed` must not read bytes from the FIFO (or block waiting to rewind).
+        // Open directly via `open_path` while the writer feeds the pipe.
+        let mut rdr = open_path(&fifo_path).unwrap();
+        let mut got = String::new();
+        rdr.read_to_string(&mut got).unwrap();
+        writer.join().unwrap();
+        assert_eq!(got, payload);
+
+        // Also test a gzip-compressed payload streamed over a FIFO with no `.gz` extension.
+        let gz_fifo = dir.path().join("gz_pipe.jsonl");
+        let status = std::process::Command::new("mkfifo").arg(&gz_fifo).status().unwrap();
+        assert!(status.success());
+        let gz_writer_path = gz_fifo.clone();
+        let gz_writer = std::thread::spawn(move || {
+            use flate2::Compression as FlateCompression;
+            use flate2::write::GzEncoder;
+            let f = File::create(&gz_writer_path).unwrap();
+            let mut enc = GzEncoder::new(f, FlateCompression::fast());
+            std::io::Write::write_all(&mut enc, payload.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        });
+        let mut gz_rdr = open_path(&gz_fifo).unwrap();
+        let mut gz_got = String::new();
+        gz_rdr.read_to_string(&mut gz_got).unwrap();
+        gz_writer.join().unwrap();
+        assert_eq!(gz_got, payload);
     }
 }
 

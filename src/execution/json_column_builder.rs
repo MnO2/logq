@@ -45,7 +45,9 @@ impl JsonColumnBuilder {
         match &mut self.data {
             ColumnData::Int(data) => data.push(0),
             ColumnData::Float(data) => data.push(0.0),
-            ColumnData::Utf8 { data, offsets } => offsets.push(data.len() as u32),
+            ColumnData::Utf8 { data, offsets } => {
+                offsets.push(u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB"))
+            }
             ColumnData::Mixed(data) => data.push(Value::Missing),
             ColumnData::Empty | ColumnData::Boolean(_) => {}
         }
@@ -62,7 +64,7 @@ impl JsonColumnBuilder {
             ColumnData::Utf8 { data, offsets } => {
                 // A duplicate key replaces the current row's string in place.
                 data.truncate(offsets[row] as usize);
-                offsets[row + 1] = data.len() as u32;
+                offsets[row + 1] = u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB");
             }
             ColumnData::Mixed(data) => data[row] = Value::Null,
             _ => {}
@@ -79,7 +81,7 @@ impl JsonColumnBuilder {
         match &mut self.data {
             ColumnData::Utf8 { data, offsets } => {
                 data.truncate(offsets[row] as usize);
-                offsets[row + 1] = data.len() as u32;
+                offsets[row + 1] = u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB");
             }
             ColumnData::Mixed(data) => data[row] = Value::Missing,
             _ => {}
@@ -145,7 +147,7 @@ impl JsonColumnBuilder {
             let row = self.len - 1;
             data.truncate(offsets[row] as usize);
             data.extend_from_slice(value.as_bytes());
-            offsets[row + 1] = data.len() as u32;
+            offsets[row + 1] = u32::try_from(data.len()).expect("column string buffer exceeds 4 GiB");
             self.mark_present();
         } else {
             self.put_value(Value::String(value.into()));

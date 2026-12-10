@@ -104,10 +104,12 @@ fn duplicate_only_batches_do_not_accumulate_more_budget() {
     .with_memory_tracker(tracker.clone());
     let output = op.next_batch().unwrap().unwrap();
     let used = tracker.used();
-    assert!(used > 0);
+    let key_bytes = op.memory.bytes();
+    assert!(used > key_bytes && key_bytes > 0);
     drop(output);
     assert!(op.next_batch().unwrap().is_none());
-    assert_eq!(tracker.used(), used);
+    // Duplicate-only batches add no key budget, and EOF releases the previous output batch charge.
+    assert_eq!(tracker.used(), key_bytes);
     drop(op);
     assert_eq!(tracker.used(), 0);
 }
@@ -703,6 +705,53 @@ fn distinct_spills_under_tight_budget_and_keeps_exact_first_occurrence_order() {
     }
     assert!(op.spilled.is_some(), "expected DISTINCT to spill under 192 KiB budget");
     assert_eq!(actual, expected);
+    drop(op);
+    assert_eq!(tracker.used(), 0);
+}
+
+#[test]
+fn batch_distinct_replaces_output_batch_charge_instead_of_accumulating() {
+    // 40 batches of 16 small unique rows each. Each batch is ~1 KiB; if emitted batch bytes
+    // accumulated without release, 40 * ~1 KiB plus keys would exceed 24 KiB and OOM (below
+    // MIN_HASH_SPILL_BUDGET so it cannot spill). Replacing the output reservation keeps peak
+    // well below 24 KiB and releases output memory to 0 at EOF.
+    let schema = BatchSchema {
+        names: vec!["x".into()],
+        types: vec![ColumnType::Int64],
+    };
+    let mut batches = Vec::new();
+    for b in 0..40i64 {
+        let data: Vec<i64> = (0..16).map(|i| b * 16 + i).collect();
+        batches.push(ColumnBatch {
+            columns: vec![TypedColumn::Int64 {
+                data: PaddedVec::from_vec(data),
+                null: Bitmap::all_set(16),
+                missing: Bitmap::all_set(16),
+            }],
+            names: vec!["x".into()],
+            selection: SelectionVector::All,
+            len: 16,
+        });
+    }
+    let tracker = MemoryTracker::new(Some(60 * 1024));
+    let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
+        batches,
+        idx: 0,
+        schema,
+    }))
+    .with_memory_tracker(tracker.clone());
+
+    let mut total = 0usize;
+    while let Some(b) = op.next_batch().unwrap() {
+        for r in 0..b.len {
+            if b.selection.is_active(r, b.len) {
+                total += 1;
+            }
+        }
+    }
+    assert_eq!(total, 640);
+    assert!(op.spilled.is_none(), "expected in-memory distinct without spill");
+    assert_eq!(op.output_memory.bytes(), 0, "output_memory must be 0 at EOF");
     drop(op);
     assert_eq!(tracker.used(), 0);
 }

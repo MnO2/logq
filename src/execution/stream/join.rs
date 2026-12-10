@@ -96,6 +96,7 @@ pub(crate) struct CrossJoinStream {
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
+    right_reservation: MemoryReservation,
 }
 
 impl CrossJoinStream {
@@ -107,6 +108,7 @@ impl CrossJoinStream {
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
     ) -> Self {
+        let right_reservation = MemoryReservation::new(memory.clone());
         CrossJoinStream {
             left,
             right_node,
@@ -118,6 +120,7 @@ impl CrossJoinStream {
             registry,
             threads,
             memory,
+            right_reservation,
         }
     }
 
@@ -138,7 +141,8 @@ impl CrossJoinStream {
             .map_err(StreamError::Get)?;
         let mut rows = Vec::new();
         while let Some(record) = right_stream.next()? {
-            self.memory.add(crate::execution::memory::estimate_record(&record))?;
+            self.right_reservation
+                .add(crate::execution::memory::estimate_record(&record))?;
             rows.push(record);
         }
         self.right_rows = Some(rows);
@@ -205,6 +209,7 @@ pub(crate) struct LeftJoinStream {
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
+    right_reservation: MemoryReservation,
 }
 
 impl LeftJoinStream {
@@ -261,6 +266,7 @@ impl LeftJoinStream {
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
     ) -> Self {
+        let right_reservation = MemoryReservation::new(memory.clone());
         LeftJoinStream {
             left,
             right_node,
@@ -281,6 +287,7 @@ impl LeftJoinStream {
             registry,
             threads,
             memory,
+            right_reservation,
         }
     }
 
@@ -306,7 +313,8 @@ impl LeftJoinStream {
             .map_err(StreamError::Get)?;
         let mut rows = Vec::new();
         while let Some(record) = right_stream.next()? {
-            self.memory.add(crate::execution::memory::estimate_record(&record))?;
+            self.right_reservation
+                .add(crate::execution::memory::estimate_record(&record))?;
             rows.push(record);
         }
         // Populate right_field_names from first record if available
@@ -479,6 +487,7 @@ pub(crate) struct HashJoinStream {
     left_aliases: Vec<String>,
     right_aliases: Vec<String>,
     residual: Option<Formula>,
+    variables: Variables,
     registry: Arc<FunctionRegistry>,
     // Iteration state
     current_left: Option<Record>,
@@ -544,6 +553,7 @@ impl HashJoinStream {
             left_aliases: Vec::new(),
             right_aliases: Vec::new(),
             residual: spec.residual,
+            variables: Variables::default(),
             registry,
             current_left: None,
             current_match_indices: SmallVec::new(),
@@ -570,6 +580,11 @@ impl HashJoinStream {
 
     pub(crate) fn with_right_aliases(mut self, right_aliases: Vec<String>) -> Self {
         self.right_aliases = right_aliases;
+        self
+    }
+
+    pub(crate) fn with_variables(mut self, variables: Variables) -> Self {
+        self.variables = variables;
         self
     }
 
@@ -1042,7 +1057,8 @@ impl GraceBackend for RowGraceBackend<'_> {
                         if let Some(ref residual) = self.stream.residual {
                             let extra_scopes = self.stream.residual_scopes(&merged, &left_rec, right_rec);
                             let scopes_ref = extra_scopes.as_ref().or_else(|| merged.scopes());
-                            let env = EvalEnv::new(merged.to_variables(), scopes_ref, None);
+                            let outer = (!self.stream.variables.is_empty()).then_some(&self.stream.variables);
+                            let env = EvalEnv::new(merged.to_variables(), scopes_ref, outer);
                             match residual.evaluate_in_env(env, &self.stream.registry) {
                                 Ok(Some(true)) => {}
                                 Ok(_) => continue,
@@ -1186,7 +1202,8 @@ impl RecordStream for HashJoinStream {
                     if let Some(ref residual) = self.residual {
                         let extra_scopes = self.residual_scopes(&merged, left, right);
                         let scopes_ref = extra_scopes.as_ref().or_else(|| merged.scopes());
-                        let env = EvalEnv::new(merged.to_variables(), scopes_ref, None);
+                        let outer = (!self.variables.is_empty()).then_some(&self.variables);
+                        let env = EvalEnv::new(merged.to_variables(), scopes_ref, outer);
                         let predicate = residual.evaluate_in_env(env, &self.registry)?;
                         if predicate != Some(true) {
                             continue;

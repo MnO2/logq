@@ -5,8 +5,9 @@ use crate::common::types::Value;
 use crate::execution::stream::Record;
 use crate::execution::types::{StreamError, StreamResult};
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// Per-worker memory floor for parallel streaming pipelines (reorder and lookahead buffers).
 pub(crate) const STREAMING_WORKER_BUDGET: usize = 1024 * 1024;
@@ -35,6 +36,9 @@ pub(crate) fn budgeted_workers(requested: usize, memory: &MemoryTracker, per_wor
 struct MemoryState {
     limit: usize,
     used: AtomicUsize,
+    waiters: AtomicUsize,
+    release_lock: Mutex<()>,
+    release_cv: Condvar,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,6 +53,9 @@ impl MemoryTracker {
                 Arc::new(MemoryState {
                     limit,
                     used: AtomicUsize::new(0),
+                    waiters: AtomicUsize::new(0),
+                    release_lock: Mutex::new(()),
+                    release_cv: Condvar::new(),
                 })
             }),
         }
@@ -137,7 +144,23 @@ impl MemoryTracker {
             if prev < bytes {
                 state.used.store(0, Ordering::Relaxed);
             }
+            if state.waiters.load(Ordering::Acquire) > 0 {
+                let _guard = state.release_lock.lock().unwrap();
+                state.release_cv.notify_all();
+            }
         }
+    }
+
+    /// Block briefly until another thread releases memory or `timeout` elapses.
+    /// Zero-cost on the hot `release()` path when no thread is waiting.
+    pub(crate) fn wait_for_release(&self, timeout: Duration) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let guard = state.release_lock.lock().unwrap();
+        state.waiters.fetch_add(1, Ordering::Release);
+        let _ = state.release_cv.wait_timeout(guard, timeout);
+        state.waiters.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
