@@ -688,11 +688,15 @@ Because the Lean reference interpreter encodes logq's own specified semantics, S
 shared by both the engine and the Lean model require an independent external oracle.
 [`scripts/duckdb_diff_fuzz.py`](../scripts/duckdb_diff_fuzz.py) generates randomized multi-table
 JSONL schemas and SQL queries — covering single-table scans, unaliased/aliased table qualifiers,
-three-valued logic, `GROUP BY` (reordered output columns, duplicate group-key aliases, omitted
-group keys, self-shadowing aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`,
-`HAVING`), 2-table/3-table/self `INNER`/`LEFT`/`RIGHT` joins, CTEs, derived tables, `IN`/`NOT IN`/
-`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus PartiQL-specific
-4-pipeline parity shapes (`x.*`, `DISTINCT *`, `LEFT JOIN *`, `IS MISSING`, `approx_*`), and
+nested JSON objects (2- and 3-level paths, whole-object + leaf projections, nested `WHERE` /
+`GROUP BY` / `DISTINCT` / CTE / `JOIN`, and projected, aliased-by-raw-path, and unprojected
+nested-path `ORDER BY` + Top-N against DuckDB `STRUCT`s), three-valued logic, `GROUP BY`
+(reordered output columns, duplicate group-key aliases, omitted group keys, self-shadowing
+aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`),
+2-table/3-table/self `INNER`/`LEFT`/`RIGHT`/`FULL OUTER` joins, CTEs, derived tables,
+`IN`/`NOT IN`/`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus
+PartiQL-specific 4-pipeline parity shapes (schemaless/heterogeneous nested paths and nested
+`ORDER BY`, `x.*`, `DISTINCT *`, `LEFT`/`FULL JOIN *`, `IS MISSING`, `approx_*`), and
 verifies exact column order, column names, and values across `logq`'s `batch1`, `batch4`, `spill`,
 and `row` pipelines against DuckDB CLI (`TZ=UTC`).
 

@@ -2,12 +2,15 @@
 """Differential fuzzer comparing logq (across 4 execution pipelines) against DuckDB.
 
 Generates randomized SQL queries covering single-table scans, table-qualified
-references, expressions, three-valued NULL logic, GROUP BY (reordered columns,
-multi-aliased keys, omitted keys, self-shadowing aliases, HAVING, DISTINCT
-aggregates, PERCENTILE_DISC, compound aggregates), INNER/LEFT/RIGHT/FULL/3-table
-joins, CTEs (WITH), derived tables, IN/NOT IN/EXISTS/scalar subqueries, set
-operations (UNION/INTERSECT/EXCEPT), datetime/string functions, TIME_BUCKET,
-CAST(... AS TIMESTAMP), and ORDER BY / LIMIT / OFFSET.
+references, nested JSON objects (2- and 3-level paths, whole-object + leaf
+projections, nested WHERE/GROUP BY/JOIN, and projected/aliased/unprojected
+nested-path ORDER BY + Top-N), expressions, three-valued NULL logic, GROUP BY
+(reordered columns, multi-aliased keys, omitted keys, self-shadowing aliases,
+HAVING, DISTINCT aggregates, PERCENTILE_DISC, compound aggregates),
+INNER/LEFT/RIGHT/FULL/3-table joins, CTEs (WITH), derived tables,
+IN/NOT IN/EXISTS/scalar subqueries, set operations (UNION/INTERSECT/EXCEPT),
+datetime/string functions, TIME_BUCKET, CAST(... AS TIMESTAMP), and
+ORDER BY / LIMIT / OFFSET.
 
 Each DuckDB-comparable query is checked against DuckDB CLI (`-json`) AND strictly
 across 4 logq pipelines (preserving Int vs Float, -0.0 vs 0.0, and NaN parity):
@@ -111,18 +114,75 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
     w_path.write_text("\n".join(json.dumps(r) for r in w_rows) + "\n", encoding="utf-8")
     paths["w"] = w_path
 
-    # Nested/schemaless table `n`: for logq-only PartiQL 4-pipeline parity checks
+    # Structured nested JSON table `j`: 48 rows with 2- and 3-level nested objects,
+    # nullable inner/outer structs, NULL leaf values, and duplicates. Loaded into both
+    # DuckDB (as typed STRUCT columns) and logq for oracle + 4-pipeline parity.
+    j_rows = []
+    for i in range(1, 49):
+        if i == 1:
+            # Guarantee non-null values for every field on row 1 for schema inference.
+            j_rows.append({
+                "id": 1,
+                "req": {
+                    "status": 200,
+                    "method": "GET",
+                    "deep": {"code": 5, "tag": "x"},
+                },
+                "resp": {"latency": 1.5, "bytes": 100},
+                "client": {"region": "us", "vip": True},
+            })
+            continue
+        if rng.random() < 0.15:
+            req_val: Any = None
+        else:
+            if rng.random() < 0.2:
+                deep_val: Any = None
+            else:
+                deep_val = {
+                    "code": rng.choice([-5, 0, 1, 2, 5, 7, None]),
+                    "tag": rng.choice(["x", "y", "z", "X", None]),
+                }
+            req_val = {
+                "status": rng.choice([200, 201, 404, 500, None]),
+                "method": rng.choice(["GET", "POST", "PUT", None]),
+                "deep": deep_val,
+            }
+        if rng.random() < 0.15:
+            resp_val: Any = None
+        else:
+            resp_val = {
+                "latency": rng.choice([-1.5, 0.0, 1.25, 2.5, 10.0, None]),
+                "bytes": rng.choice([0, 100, 250, 1000, None]),
+            }
+        if rng.random() < 0.15:
+            client_val: Any = None
+        else:
+            client_val = {
+                "region": rng.choice(["us", "eu", "ap", None]),
+                "vip": rng.choice([True, False, None]),
+            }
+        j_rows.append({"id": i, "req": req_val, "resp": resp_val, "client": client_val})
+    j_path = tmpdir / "j.jsonl"
+    j_path.write_text("\n".join(json.dumps(r) for r in j_rows) + "\n", encoding="utf-8")
+    paths["j"] = j_path
+
+    # Nested/schemaless table `n`: heterogeneous shapes (2/3-level objects, scalar, array,
+    # null, missing) for logq-only PartiQL 4-pipeline parity checks.
     n_rows = []
     for i in range(1, 41):
-        kind = i % 4
+        kind = i % 5
         if kind == 0:
-            row: dict[str, Any] = {"id": i, "s": i * 3, "nested": {"a": i, "b": f"v{i % 5}"}}
+            deep = {"v": (i * 7) % 13 - 4} if (i % 10 != 0) else None
+            row: dict[str, Any] = {"id": i, "s": i * 3, "nested": {"a": i, "b": f"v{i % 5}", "deep": deep}}
         elif kind == 1:
             row = {"id": i, "s": 100 - i, "nested": i * 10}  # scalar nested for `_N` collision tests
         elif kind == 2:
             row = {"id": i, "s": i % 7, "nested": None}
-        else:
+        elif kind == 3:
             row = {"id": i, "s": i % 11}  # `nested` is MISSING
+        else:
+            # Object with missing `a` or scalar `deep` to stress schemaless nested paths
+            row = {"id": i, "s": i * 2, "nested": {"b": f"v{i % 3}", "deep": "not-an-obj"}}
         n_rows.append(row)
     n_path = tmpdir / "n.jsonl"
     n_path.write_text("\n".join(json.dumps(r) for r in n_rows) + "\n", encoding="utf-8")
@@ -144,7 +204,7 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
 
 
 def init_duckdb(duckdb_bin: str, db_path: Path, datasets: dict[str, Path]) -> None:
-    """Create a read-only DuckDB database holding `t`, `u`, `w` with matching types."""
+    """Create a read-only DuckDB database holding `t`, `u`, `w`, `j` with matching types."""
     ddl = f"""
     CREATE TABLE t AS
       SELECT CAST(id AS BIGINT) AS id,
@@ -169,6 +229,16 @@ def init_duckdb(duckdb_bin: str, db_path: Path, datasets: dict[str, Path]) -> No
              CAST(k AS VARCHAR) AS k,
              CAST(score AS BIGINT) AS score
       FROM read_json_auto('{datasets["w"].as_posix()}');
+    CREATE TABLE j AS
+      SELECT CAST(id AS BIGINT) AS id,
+             CAST(req AS STRUCT(
+                 status BIGINT,
+                 method VARCHAR,
+                 deep STRUCT(code BIGINT, tag VARCHAR)
+             )) AS req,
+             CAST(resp AS STRUCT(latency DOUBLE, bytes BIGINT)) AS resp,
+             CAST(client AS STRUCT(region VARCHAR, vip BOOLEAN)) AS client
+      FROM read_json_auto('{datasets["j"].as_posix()}');
     """
     duck_env = os.environ.copy()
     duck_env["TZ"] = "UTC"
@@ -271,6 +341,7 @@ def gen_single_table(idx: int, rng: random.Random) -> FuzzCase:
     exprs = [
         f"{dot}id AS id",
         f"{dot}k AS k",
+        f"{dot}x AS x_alias",
         f"{dot}x + 1 AS x1",
         f"COALESCE({dot}x, -99) AS cx",
         f"NULLIF({dot}g, 2) AS ng",
@@ -719,16 +790,273 @@ def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
     return FuzzCase(idx, "partiql_millisecond", sql, None, ("t",), True)
 
 
+def rand_nested_predicate(rng: random.Random, prefix: str = "") -> str:
+    p = f"{prefix}." if prefix else ""
+    kind = rng.randrange(9)
+    if kind == 0:
+        op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
+        return f"{p}req.status {op} {rng.choice([200, 201, 404, 500])}"
+    if kind == 1:
+        op = rng.choice(["<", ">=", "="])
+        return f"{p}resp.latency {op} {rng.choice([0.0, 1.25, 2.5, 5.0])}"
+    if kind == 2:
+        return f"{p}req.deep.code IS NULL" if rng.random() < 0.5 else f"{p}req.deep.code IS NOT NULL"
+    if kind == 3:
+        op = rng.choice(["=", "<>", ">"])
+        return f"{p}req.deep.code {op} {rng.choice([-5, 0, 1, 5])}"
+    if kind == 4:
+        val = rng.choice(["'us'", "'eu'", "'ap'"])
+        op = rng.choice(["=", "!="])
+        return f"{p}client.region {op} {val}"
+    if kind == 5:
+        vals = rng.sample([200, 201, 404, 500], rng.randint(1, 3))
+        neg = "NOT " if rng.random() < 0.35 else ""
+        return f"{p}req.status {neg}IN ({', '.join(str(v) for v in vals)})"
+    if kind == 6:
+        pat = rng.choice(["'G%'", "'P%'", "'%T'"])
+        op = rng.choice(["LIKE", "ILIKE"])
+        return f"{p}req.method {op} {pat}"
+    if kind == 7:
+        return f"{p}client.vip = true" if rng.random() < 0.5 else f"{p}client.vip = false"
+    return f"({p}req.status = 200 OR {p}client.region = 'eu')"
+
+
+def rand_nested_where(rng: random.Random, prefix: str = "") -> str:
+    n = rng.choice([0, 1, 1, 2])
+    if n == 0:
+        return ""
+    if n == 1:
+        pred = rand_nested_predicate(rng, prefix)
+        if rng.random() < 0.25:
+            pred = f"NOT ({pred})"
+        return f"WHERE {pred}"
+    comb = rng.choice(["AND", "OR"])
+    return f"WHERE ({rand_nested_predicate(rng, prefix)}) {comb} ({rand_nested_predicate(rng, prefix)})"
+
+
+def gen_nested_json(idx: int, rng: random.Random) -> FuzzCase:
+    """Nested JSON queries covering 2/3-level paths, whole+leaf projection, and nested ORDER BY."""
+    variant = rng.choice([
+        "order_unprojected",
+        "order_projected_unaliased",
+        "order_aliased_by_raw_path",
+        "whole_and_leaf",
+        "expr_order",
+        "groupby",
+        "distinct_order",
+        "cte_order",
+        "join_order",
+        "schemaless_order",
+        "schemaless_whole_and_leaf",
+        "schemaless_groupby",
+    ])
+
+    alias_mode = rng.choice(["none", "table_qual", "as_alias"])
+    if alias_mode == "none":
+        from_sql = "FROM j"
+        p = ""
+    elif alias_mode == "table_qual":
+        from_sql = "FROM j"
+        p = "j"
+    else:
+        from_sql = "FROM j AS q"
+        p = "q"
+    dot = f"{p}." if p else ""
+    where_sql = rand_nested_where(rng, p)
+
+    lim_sql = ""
+    if rng.random() < 0.5:
+        lim = rng.choice([0, 1, 5, 12, 25])
+        off = rng.choice([0, 0, 2, 4])
+        lim_sql = f"LIMIT {lim}" + (f" OFFSET {off}" if off else "")
+
+    if variant == "order_unprojected":
+        # ORDER BY nested path(s) NOT present in SELECT output (2- and 3-level paths).
+        sel = rng.choice([
+            f"{dot}id AS id",
+            f"{dot}id AS id, {dot}client.region AS reg",
+            f"{dot}id AS id, {dot}req.method AS m",
+        ])
+        sort_pool = [
+            f"{dot}resp.latency",
+            f"{dot}resp.bytes",
+            f"{dot}req.status",
+            f"{dot}req.deep.code",
+            f"{dot}req.deep.tag",
+        ]
+        k1, k2 = rng.sample(sort_pool, 2)
+        terms = [
+            (k1, rng.choice(["ASC", "DESC"])),
+            (k2, rng.choice(["ASC", "DESC"])),
+            (f"{dot}id", "ASC"),
+        ]
+        lq_ord, dk_ord = duck_order(terms)
+        lq = f"SELECT {sel} {from_sql} {where_sql} {lq_ord} {lim_sql}".strip()
+        dk = f"SELECT {sel} {from_sql} {where_sql} {dk_ord} {lim_sql}".strip()
+        return FuzzCase(idx, "nested_order_unproj", lq, dk, ("j",), True)
+
+    if variant == "order_projected_unaliased":
+        # Unaliased nested SELECT paths + ORDER BY the same or another nested path.
+        sel_pool = [
+            f"{dot}req.status",
+            f"{dot}req.deep.code",
+            f"{dot}resp.latency",
+            f"{dot}client.region",
+        ]
+        chosen = [f"{dot}id"] + rng.sample(sel_pool, rng.randint(2, 3))
+        order_col = rng.choice(sel_pool)
+        terms = [(order_col, rng.choice(["ASC", "DESC"])), (f"{dot}id", "ASC")]
+        lq_ord, dk_ord = duck_order(terms)
+        lq = f"SELECT {', '.join(chosen)} {from_sql} {where_sql} {lq_ord} {lim_sql}".strip()
+        dk = f"SELECT {', '.join(chosen)} {from_sql} {where_sql} {dk_ord} {lim_sql}".strip()
+        return FuzzCase(idx, "nested_order_proj", lq, dk, ("j",), True)
+
+    if variant == "order_aliased_by_raw_path":
+        # Projected nested paths given different aliases, ordered by raw nested paths!
+        sel = f"{dot}id AS id, {dot}req.status AS st, {dot}req.deep.code AS dc, {dot}resp.latency AS lat"
+        order_choice = rng.choice([
+            [(f"{dot}req.status", "DESC"), (f"{dot}req.deep.code", "ASC"), (f"{dot}id", "ASC")],
+            [(f"{dot}resp.latency", "DESC"), (f"{dot}req.status", "ASC"), (f"{dot}id", "ASC")],
+            [(f"{dot}req.deep.tag", "ASC"), (f"{dot}resp.bytes", "DESC"), (f"{dot}id", "ASC")],
+        ])
+        lq_ord, dk_ord = duck_order(order_choice)
+        lq = f"SELECT {sel} {from_sql} {where_sql} {lq_ord} {lim_sql}".strip()
+        dk = f"SELECT {sel} {from_sql} {where_sql} {dk_ord} {lim_sql}".strip()
+        return FuzzCase(idx, "nested_order_aliased_raw", lq, dk, ("j",), True)
+
+    if variant == "whole_and_leaf":
+        # Project whole nested object alongside its flattened leaves + nested ORDER BY.
+        sel = f"{dot}id AS id, {dot}req AS whole_req, {dot}req.status AS st, {dot}req.deep.code AS dc"
+        sort_key = rng.choice([f"{dot}req.status", f"{dot}req.deep.code", f"{dot}resp.latency"])
+        terms = [(sort_key, rng.choice(["ASC", "DESC"])), (f"{dot}id", "ASC")]
+        lq_ord, dk_ord = duck_order(terms)
+        lq = f"SELECT {sel} {from_sql} {where_sql} {lq_ord} {lim_sql}".strip()
+        dk = f"SELECT {sel} {from_sql} {where_sql} {dk_ord} {lim_sql}".strip()
+        return FuzzCase(idx, "nested_whole_leaf", lq, dk, ("j",), True)
+
+    if variant == "expr_order":
+        sel = (
+            f"{dot}id AS id, COALESCE({dot}req.deep.code, -1) AS dc, "
+            f"{dot}resp.latency * 2 AS lat2, UPPER({dot}client.region) AS ureg"
+        )
+        ord_expr = rng.choice([
+            f"COALESCE({dot}req.deep.code, 0) + {dot}id",
+            f"{dot}resp.bytes + {dot}id",
+            f"{dot}req.deep.tag",
+        ])
+        terms = [(ord_expr, rng.choice(["ASC", "DESC"])), (f"{dot}id", "ASC")]
+        lq_ord, dk_ord = duck_order(terms)
+        lq = f"SELECT {sel} {from_sql} {where_sql} {lq_ord} {lim_sql}".strip()
+        dk = f"SELECT {sel} {from_sql} {where_sql} {dk_ord} {lim_sql}".strip()
+        return FuzzCase(idx, "nested_expr_order", lq, dk, ("j",), True)
+
+    if variant == "groupby":
+        gb_style = rng.choice(["single", "deep", "two_keys", "omitted_key"])
+        having = rng.choice(["", "HAVING COUNT(*) >= 2", f"HAVING SUM({dot}resp.bytes) > 0"])
+        if gb_style == "single":
+            lq_ord, dk_ord = duck_order([("reg", "ASC")])
+            sel = (
+                f"{dot}client.region AS reg, COUNT(*) AS c, "
+                f"SUM({dot}resp.bytes) AS sb, COUNT(DISTINCT {dot}req.status) AS cds"
+            )
+            lq = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}client.region {having} {lq_ord}".strip()
+            dk = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}client.region {having} {dk_ord}".strip()
+        elif gb_style == "deep":
+            lq_ord, dk_ord = duck_order([("tag", "ASC")])
+            sel = (
+                f"{dot}req.deep.tag AS tag, COUNT(*) AS c, "
+                f"MIN({dot}req.deep.code) AS mc, AVG({dot}resp.latency) AS al"
+            )
+            lq = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}req.deep.tag {having} {lq_ord}".strip()
+            dk = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}req.deep.tag {having} {dk_ord}".strip()
+        elif gb_style == "two_keys":
+            lq_ord, dk_ord = duck_order([("st", "ASC"), ("reg", "ASC")])
+            sel = f"{dot}req.status AS st, {dot}client.region AS reg, COUNT(*) AS c, SUM({dot}resp.bytes) AS sb"
+            lq = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}req.status, {dot}client.region {having} {lq_ord}".strip()
+            dk = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}req.status, {dot}client.region {having} {dk_ord}".strip()
+        else:
+            lq_ord, dk_ord = duck_order([(f"{dot}client.region", "ASC")])
+            sel = f"COUNT(*) AS c, SUM({dot}resp.bytes) AS sb"
+            lq = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}client.region {having} {lq_ord}".strip()
+            dk = f"SELECT {sel} {from_sql} {where_sql} GROUP BY {dot}client.region {having} {dk_ord}".strip()
+        return FuzzCase(idx, "nested_groupby", lq, dk, ("j",), True)
+
+    if variant == "distinct_order":
+        sel = f"{dot}req.status AS st, {dot}client.region AS reg, {dot}req.deep.tag AS tag"
+        terms = [
+            ("st", rng.choice(["ASC", "DESC"])),
+            ("reg", rng.choice(["ASC", "DESC"])),
+            ("tag", "ASC"),
+        ]
+        lq_ord, dk_ord = duck_order(terms)
+        lq = f"SELECT DISTINCT {sel} {from_sql} {where_sql} {lq_ord} {lim_sql}".strip()
+        dk = f"SELECT DISTINCT {sel} {from_sql} {where_sql} {dk_ord} {lim_sql}".strip()
+        return FuzzCase(idx, "nested_distinct", lq, dk, ("j",), True)
+
+    if variant == "cte_order":
+        sort_key = rng.choice(["s.resp.latency", "s.req.deep.code", "s.req.status"])
+        terms = [(sort_key, rng.choice(["ASC", "DESC"])), ("s.id", "ASC")]
+        lq_ord, dk_ord = duck_order(terms)
+        lq = (
+            f"WITH s AS (SELECT id, req, resp FROM j WHERE id <= 36) "
+            f"SELECT s.id AS id, s.req.status AS st, s.req.deep.tag AS tag FROM s {lq_ord} {lim_sql}"
+        ).strip()
+        dk = (
+            f"WITH s AS (SELECT id, req, resp FROM j WHERE id <= 36) "
+            f"SELECT s.id AS id, s.req.status AS st, s.req.deep.tag AS tag FROM s {dk_ord} {lim_sql}"
+        ).strip()
+        return FuzzCase(idx, "nested_cte_order", lq, dk, ("j",), True)
+
+    if variant == "join_order":
+        jt = rng.choice(["INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL OUTER JOIN"])
+        sel = "j.id AS jid, u.uid AS uid, j.req.status AS st, j.req.deep.code AS dc, u.v AS uv"
+        sort_key = rng.choice(["j.resp.latency", "j.req.deep.code", "j.req.status"])
+        terms = [(sort_key, rng.choice(["ASC", "DESC"])), ("jid", "ASC"), ("uid", "ASC")]
+        lq_ord, dk_ord = duck_order(terms)
+        lim = f"LIMIT {rng.choice([0, 5, 20])}" if rng.random() < 0.5 else ""
+        lq = f"SELECT {sel} FROM j {jt} u ON j.id = u.id {lq_ord} {lim}".strip()
+        dk = f"SELECT {sel} FROM j {jt} u ON j.id = u.id {dk_ord} {lim}".strip()
+        return FuzzCase(idx, "nested_join_order", lq, dk, ("j", "u"), True)
+
+    if variant == "schemaless_order":
+        # Heterogeneous `n` (object/scalar/null/missing): unprojected & projected nested ORDER BY.
+        direction = rng.choice(["ASC", "DESC"])
+        sort_path = rng.choice(["nested.a", "nested.b", "nested.deep.v"])
+        sub = rng.choice(["unproj", "proj", "missing_pred"])
+        if sub == "unproj":
+            sql = f"SELECT id, s FROM n ORDER BY {sort_path} {direction}, id ASC {lim_sql}".strip()
+        elif sub == "proj":
+            sql = f"SELECT id, nested.a, nested.deep.v FROM n ORDER BY {sort_path} {direction}, id ASC {lim_sql}".strip()
+        else:
+            sql = (
+                f"SELECT id, nested.a AS a, nested.deep.v AS dv, nested.a IS MISSING AS am "
+                f"FROM n WHERE nested.a IS NOT NULL OR nested IS MISSING "
+                f"ORDER BY {sort_path} {direction}, id ASC {lim_sql}"
+            ).strip()
+        return FuzzCase(idx, "nested_schemaless_order", sql, None, ("n",), True)
+
+    if variant == "schemaless_whole_and_leaf":
+        direction = rng.choice(["ASC", "DESC"])
+        sort_path = rng.choice(["nested.a", "nested.deep.v"])
+        sql = f"SELECT id, nested AS whole, nested.a AS a, nested.deep.v AS dv FROM n ORDER BY {sort_path} {direction}, id ASC {lim_sql}".strip()
+        return FuzzCase(idx, "nested_schemaless_whole", sql, None, ("n",), True)
+
+    # schemaless_groupby
+    sql = "SELECT nested.b AS b, COUNT(*) AS c, SUM(nested.a) AS sa, COUNT(nested.deep.v) AS cdv FROM n GROUP BY nested.b ORDER BY b ASC"
+    return FuzzCase(idx, "nested_schemaless_groupby", sql, None, ("n",), True)
+
+
 def generate_cases(n: int, seed: int) -> list[FuzzCase]:
     rng = random.Random(seed)
     generators = [
-        (gen_single_table, 22),
-        (gen_groupby, 24),
-        (gen_join, 16),
-        (gen_derived_and_cte, 12),
-        (gen_subquery, 10),
-        (gen_setop, 6),
-        (gen_datetime_and_strings, 6),
+        (gen_single_table, 18),
+        (gen_groupby, 20),
+        (gen_join, 14),
+        (gen_nested_json, 16),
+        (gen_derived_and_cte, 10),
+        (gen_subquery, 8),
+        (gen_setop, 5),
+        (gen_datetime_and_strings, 5),
         (gen_logq_partiql_parity, 4),
     ]
     funcs = [f for f, _ in generators]
@@ -860,6 +1188,14 @@ def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool =
                 return True
         except ValueError:
             pass
+    if isinstance(a, dict) and isinstance(b, dict):
+        return list(a.keys()) == list(b.keys()) and all(
+            values_equal(a[k], b[k], approx=approx, allow_hugeint_str=allow_hugeint_str) for k in a
+        )
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(
+            values_equal(x, y, approx=approx, allow_hugeint_str=allow_hugeint_str) for x, y in zip(a, b)
+        )
     na, nb = norm_val(a), norm_val(b)
     if type(na) is bool or type(nb) is bool:
         return type(na) is type(nb) and na == nb
