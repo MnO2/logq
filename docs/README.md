@@ -35,7 +35,7 @@ Dated, answer-checked measurements. Each preserves the source revision, corpus, 
 
 | Document | Contents |
 | --- | --- |
-| [proposals/numeric-migration.md](proposals/numeric-migration.md) | Implemented `Int64`/`Float64` exact cross-type compatibility specification. |
+| [reference/numeric-migration.md](reference/numeric-migration.md) | Implemented (archived) `Int64`/`Float64` exact cross-type compatibility specification. |
 | [reference/PartiQL-Specification.pdf](reference/PartiQL-Specification.pdf) | PartiQL specification (August 1, 2019 draft), semantic ground truth for the supported subset. |
 | [../tests/conformance/README.md](../tests/conformance/README.md) | Executable PartiQL examples adapted from `partiql-tests`, with explicit skips. |
 

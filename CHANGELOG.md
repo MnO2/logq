@@ -1,5 +1,16 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased
+
+### Testing, Refactoring & Documentation
+
+- **Nested JSON & nested-path `ORDER BY` differential fuzzing (`scripts/duckdb_diff_fuzz.py`)**:
+  - Added a structured 2-/3-level nested JSONL dataset (`j`) loaded into DuckDB as typed `STRUCT`s and enriched the heterogeneous/schemaless nested dataset (`n`), covering nested `SELECT` (unaliased, aliased, whole-object + leaf), nested `WHERE`, `GROUP BY`, `DISTINCT`, CTEs, joins, and projected/aliased-by-raw-path/unprojected nested-path `ORDER BY` + Top-N across all four pipelines (`batch1`, `batch4`, `spill`, `row`).
+- **Modularized `src/execution/datasource/`**:
+  - Split the 2,117-line `src/execution/datasource.rs` monolith into focused submodules (`format.rs`, `timestamp.rs`, `schema_fields.rs`, `compression.rs`, `reader.rs`, `tests.rs`) while preserving all existing re-exports in `datasource/mod.rs`.
+- **Archived implemented numeric migration spec**:
+  - Moved `docs/proposals/numeric-migration.md` to [`docs/reference/numeric-migration.md`](docs/reference/numeric-migration.md) (removing empty `docs/proposals/`) and updated repository documentation links.
+
 ## 0.5.0 - 2026-12-10
 
 ### Breaking Changes
@@ -106,7 +117,7 @@
 
 ### Breaking Changes
 
-- **`Int64 / Float64` numeric migration ([numeric-migration.md](docs/proposals/numeric-migration.md))**:
+- **`Int64 / Float64` numeric migration ([numeric-migration.md](docs/reference/numeric-migration.md))**:
   - Widened runtime numeric values from `Int32 / Float32` to signed `Int64` and IEEE 754 binary64 `Float64` across the parser, logical planner, SIMD/bitmap kernels, functions, log readers, execution pipelines, and output formatters.
   - Unified cross-type numeric equality, hashing, canonical keys, and exact ordering: `Int64(n) == Float64(n as f64)` and `Int64(0) == Float64(0.0) == Float64(-0.0)` across `=`, `!=`, `IN`, `BETWEEN`, `DISTINCT`, `GROUP BY`, joins, `ORDER BY`, `array_sort`, and extrema, while preserving exact `cmp_i64_f64` ordering (`9007199254740993 > 9007199254740992.0`, `i64::MAX < 2^63`) and first-occurrence spellings.
   - Strictly validates JSON/input integers outside `i64::MIN..=i64::MAX` and non-finite floats (`1e309`) even inside pruned/ignored fields; enabled `serde_json`'s `float_roundtrip` for exact shortest binary64 round-tripping (`-0` parses as `Float64(-0.0)`).
@@ -198,7 +209,7 @@
 - Keep SQL constants out of the source-field namespace, apply FROM aliases to stdin consistently with files, and fix duplicate-alias full-sort/Top-N binding and a Top-N panic. Accept following clauses after IN, postfix and CAST expressions.
 - Add a same-engine fresh/reused-plan diagnostic and a bounded fixed-schema external-sort example with temporary-disk quotas and exact-output validation. Retain both as experiments: measurements do not justify a production session API, and production spilling still needs lossless dynamic-value storage and shared query accounting.
 - Add generated cross-path correctness checks and a generated conformance index checked in CI. Runtime numbers remain Int32/Float32.
-- Publish reproducible CLI, lifecycle, kernel and external-sort runners with independent answer checks, immutable manifests and archived source/binary identities. Record the completed plan, [measured adoption decisions](docs/performance/2026-09-06-execution.md), and a proposed [Int64/Float64 compatibility contract](docs/proposals/numeric-migration.md).
+- Publish reproducible CLI, lifecycle, kernel and external-sort runners with independent answer checks, immutable manifests and archived source/binary identities. Record the completed plan, [measured adoption decisions](docs/performance/2026-09-06-execution.md), and a proposed [Int64/Float64 compatibility contract](docs/reference/numeric-migration.md).
 
 ### correctness, performance, and documentation audit (2026-09-06)
 

@@ -33,7 +33,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `cardinality_tail.rs`, `planner.rs`) |
 | `src/execution/json_tokenizer.rs`, `json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | SIMD (`aarch64` NEON / `x86_64` SSE2) JSON scanning, predicted raw-key matching, zero-multiply number skipping, full validation, selective retention, direct column construction |
 | `src/execution/csv_batch_scan.rs` | Shared RFC 4180 CSV/TSV parser, dynamic cell typer, row reader, and columnar batch scanner with column pruning |
-| `src/execution/datasource.rs`, `regex_format.rs` | Readers, gzip/zstd compression detection, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
+| `src/execution/datasource/`, `regex_format.rs` | Readers, gzip/zstd compression detection, fixed-format schemas/timestamp parsers, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
 | `src/execution/regex_batch_scan.rs` | Batch scan of `clf`, `combined` and `--format-file` tables with adaptive `DictUtf8` encoding and `RegexPrefilter` `WHERE` pushdown: one match per line, typed columns for the captures a query reads |
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON/CSV/TSV projection, and per-alias scoped join projections |
 | `src/execution/parallel.rs` | Parallel-input eligibility, parallel framing `COUNT(*)` |
@@ -688,7 +688,7 @@ an error in both debug and release builds.
 Equality, hashing, grouping, joins, and ordered comparisons unify `Int64` and `Float64`
 without rounding `i64` through `f64` (`1 = 1.0` is true, `0 = 0.0 = -0.0` share one
 canonical key and hash, `9007199254740993 > 9007199254740992.0`, and `i64::MAX < 2^63`).
-See [the numeric migration specification](proposals/numeric-migration.md) for the
+See [the numeric migration specification](reference/numeric-migration.md) for the
 implemented contract.
 
 NULL means an unknown value; MISSING means an absent field. Both participate in

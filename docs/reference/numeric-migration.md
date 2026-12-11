@@ -1,6 +1,6 @@
-# Int64 / Float64 migration specification
+# Int64 / Float64 migration specification (Archived — Implemented)
 
-Status: **implemented** (with synchronized Lean 4 formal proofs in [`lean/`](../../lean),
+Status: **implemented (archived)** (with synchronized Lean 4 formal proofs in [`lean/`](../../lean),
 full adoption-gate matrix `int64_float64_adoption_gates_hold_across_all_pipelines_and_layouts`
 in [`tests/execution_matrix.rs`](../../tests/execution_matrix.rs), and 0-ULP bit-exact
 differential verification in [`tests/lean_differential.rs`](../../tests/lean_differential.rs)).

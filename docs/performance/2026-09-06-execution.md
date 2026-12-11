@@ -229,7 +229,7 @@ fixed-schema proof is retained without adding a partially supported `--spill`.
   whitespace after IN/postfix/CAST expressions no longer blocks later clauses.
 - Generated cross-path fixtures compare stdin, file, concatenated gzip and mixed
   shards at one/four threads with independent answers. Boundary fixtures pin
-  current Int32/Float32 behavior; [the migration contract](../proposals/numeric-migration.md)
+  current Int32/Float32 behavior; [the migration contract](../reference/numeric-migration.md)
   specifies a future wider runtime without changing precision in these kernels.
 - The conformance index is generated from 61 executable cases. Run
   `python3 scripts/render_conformance.py`; CI uses `--check` to reject drift.
