@@ -66,7 +66,12 @@ fn representative_failures_have_stable_diagnostic_categories() {
         ErrorCase {
             name: "limit_overflow",
             query: "select * from it limit 999999999999999999999",
-            expected: "error: unexpected input",
+            expected: "provide a LIMIT value between 0 and 18446744073709551615",
+        },
+        ErrorCase {
+            name: "offset_overflow",
+            query: "select * from it limit 1 offset 999999999999999999999",
+            expected: "provide an OFFSET value between 0 and 18446744073709551615",
         },
         ErrorCase {
             name: "trailing_input",

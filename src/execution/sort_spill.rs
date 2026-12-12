@@ -619,12 +619,12 @@ pub(crate) fn top_n_records(
     let Some(bound) = offset.checked_add(limit) else {
         let sorted = sort_records(stream, keys, orderings, memory, threads)?;
         let stream: Box<dyn RecordStream> = if offset > 0 {
-            Box::new(crate::execution::stream::OffsetStream::new(offset as u32, sorted))
+            Box::new(crate::execution::stream::OffsetStream::new(offset as u64, sorted))
         } else {
             sorted
         };
         return Ok(Box::new(crate::execution::stream::LimitStream::new(
-            limit as u32,
+            limit as u64,
             stream,
         )));
     };
@@ -736,12 +736,12 @@ pub(crate) fn top_n_records(
     )?;
     let merged: Box<dyn RecordStream> = Box::new(MergedRecords { merge });
     let merged: Box<dyn RecordStream> = if offset > 0 {
-        Box::new(crate::execution::stream::OffsetStream::new(offset as u32, merged))
+        Box::new(crate::execution::stream::OffsetStream::new(offset as u64, merged))
     } else {
         merged
     };
     Ok(Box::new(crate::execution::stream::LimitStream::new(
-        limit as u32,
+        limit as u64,
         merged,
     )))
 }

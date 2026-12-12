@@ -665,22 +665,22 @@ impl GroupByExpression {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct LimitExpression {
-    pub(crate) row_count: u32,
+    pub(crate) row_count: u64,
 }
 
 impl LimitExpression {
-    pub(crate) fn new(row_count: u32) -> Self {
+    pub(crate) fn new(row_count: u64) -> Self {
         LimitExpression { row_count }
     }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct OffsetExpression {
-    pub(crate) row_count: u32,
+    pub(crate) row_count: u64,
 }
 
 impl OffsetExpression {
-    pub(crate) fn new(row_count: u32) -> Self {
+    pub(crate) fn new(row_count: u64) -> Self {
         OffsetExpression { row_count }
     }
 }

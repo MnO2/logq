@@ -919,7 +919,7 @@ pub(crate) fn push_having_below_groupby(node: Node) -> Node {
 
 /// Cap a `UNION ALL` branch at `bound` rows, recursing into nested `UNION ALL` chains and
 /// tightening any existing `Limit` instead of double-wrapping.
-fn bound_union_branch(branch: Node, bound: u32) -> Node {
+fn bound_union_branch(branch: Node, bound: u64) -> Node {
     match branch {
         Node::Union(l, r) => Node::Union(
             Box::new(bound_union_branch(*l, bound)),
@@ -933,7 +933,7 @@ fn bound_union_branch(branch: Node, bound: u32) -> Node {
 /// Push a positive row bound (`k`, or `m + k` under `OFFSET m`) through strictly 1-to-1
 /// wrappers (`Map`, `Alias`) into any underlying `Node::Union` (`UNION ALL`). Never crosses
 /// `Distinct` (`UNION`), `Filter`, `GroupBy`, `OrderBy`, joins, `Intersect`, or `Except`.
-fn push_bound_into_union_all(node: Node, bound: u32) -> Node {
+fn push_bound_into_union_all(node: Node, bound: u64) -> Node {
     match node {
         Node::Union(l, r) => Node::Union(
             Box::new(bound_union_branch(*l, bound)),

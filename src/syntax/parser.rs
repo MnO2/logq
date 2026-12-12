@@ -935,7 +935,7 @@ fn limit_expression(i: &str) -> IResult<&str, ast::LimitExpression, nom::error::
             preceded(tuple((tag_no_case("limit"), ws1)), terminated(digit1, keyword_boundary)),
             ws0,
         ),
-        |limit: &str| limit.parse::<u32>().map(ast::LimitExpression::new),
+        |limit: &str| limit.parse::<u64>().map(ast::LimitExpression::new),
     )(i)
 }
 
@@ -949,7 +949,7 @@ fn offset_expression(i: &str) -> IResult<&str, ast::OffsetExpression, nom::error
             ),
             ws0,
         ),
-        |offset: &str| offset.parse::<u32>().map(ast::OffsetExpression::new),
+        |offset: &str| offset.parse::<u64>().map(ast::OffsetExpression::new),
     )(i)
 }
 

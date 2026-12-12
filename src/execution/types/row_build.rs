@@ -2,6 +2,7 @@
 //! in batches.
 
 use super::*;
+use crate::common::row_count;
 use crate::common::types::{DataSource, Variables};
 use crate::execution::datasource::{ErrorTracker, ReaderBuilder};
 use crate::execution::field_analysis::JsonProjection;
@@ -524,8 +525,8 @@ impl Node {
                     memory,
                 )))
             }
-            Node::Limit(row_count, source) => build_limit_rows(
-                *row_count,
+            Node::Limit(limit, source) => build_limit_rows(
+                *limit,
                 source,
                 variables,
                 registry,
@@ -948,7 +949,7 @@ fn build_data_source_rows(
 
 #[allow(clippy::too_many_arguments)]
 fn build_limit_rows(
-    row_count: u32,
+    limit: u64,
     source: &Node,
     variables: Variables,
     registry: Arc<FunctionRegistry>,
@@ -958,7 +959,7 @@ fn build_limit_rows(
     required_roots: Option<&JsonProjection>,
     scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
 ) -> CreateStreamResult<Box<dyn RecordStream>> {
-    if row_count == 0 {
+    if limit == 0 {
         // No row is needed, so none is read, built or evaluated (`Logq.runQuery_limit_zero`).
         return Ok(Box::new(InMemoryStream::new(std::collections::VecDeque::new())));
     }
@@ -976,7 +977,7 @@ fn build_limit_rows(
             record_stream,
             column_names,
             orderings,
-            row_count as usize,
+            row_count(limit),
             0,
             &memory,
             threads,
@@ -997,8 +998,8 @@ fn build_limit_rows(
                 record_stream,
                 column_names,
                 orderings,
-                row_count as usize,
-                *offset as usize,
+                row_count(limit),
+                row_count(*offset),
                 &memory,
                 threads,
             )?);
@@ -1013,7 +1014,7 @@ fn build_limit_rows(
         required_roots,
         scoped,
     )?;
-    Ok(Box::new(LimitStream::new(row_count, record_stream)))
+    Ok(Box::new(LimitStream::new(limit, record_stream)))
 }
 
 /// Collect every table alias binding defined anywhere beneath `node` so multi-way row joins can

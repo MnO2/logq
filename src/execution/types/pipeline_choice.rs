@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::common::types::{DataSource, Variables};
-use crate::common::unnamed_column;
+use crate::common::{row_count, unnamed_column};
 use crate::execution::batch::BatchStream;
 use crate::execution::batch_project::BatchExpressionOperator;
 use crate::execution::field_analysis::JsonProjection;
@@ -18,7 +18,7 @@ struct StarPlan<'a> {
     filter: Option<&'a Formula>,
     order: Option<(&'a [PathExpr], &'a [Ordering])>,
     limit: Option<usize>,
-    offset: Option<u32>,
+    offset: Option<usize>,
 }
 
 impl Node {
@@ -30,15 +30,15 @@ impl Node {
             Node::Limit(count, inner) => match inner.as_ref() {
                 Node::OrderBy(keys, orderings, map) if *count > 0 => (
                     Some((keys.as_slice(), orderings.as_slice())),
-                    Some(*count as usize),
+                    Some(row_count(*count)),
                     None,
                     map.as_ref(),
                 ),
                 Node::Offset(off, inner2) if *count > 0 => match inner2.as_ref() {
                     Node::OrderBy(keys, orderings, map) => (
                         Some((keys.as_slice(), orderings.as_slice())),
-                        Some(*count as usize),
-                        Some(*off),
+                        Some(row_count(*count)),
+                        Some(row_count(*off)),
                         map.as_ref(),
                     ),
                     _ => return None,
@@ -49,10 +49,10 @@ impl Node {
                 Node::OrderBy(keys, orderings, map) => (
                     Some((keys.as_slice(), orderings.as_slice())),
                     None,
-                    Some(*off),
+                    Some(row_count(*off)),
                     map.as_ref(),
                 ),
-                map @ Node::Map(..) => (None, None, Some(*off), map),
+                map @ Node::Map(..) => (None, None, Some(row_count(*off)), map),
                 _ => return None,
             },
             Node::OrderBy(keys, orderings, map) => {
@@ -150,7 +150,7 @@ impl Node {
             Ok(stream) => stream,
             Err(error) => return Some(Err(error)),
         };
-        let top_n = plan.limit.map(|k| k.saturating_add(plan.offset.unwrap_or(0) as usize));
+        let top_n = plan.limit.map(|k| k.saturating_add(plan.offset.unwrap_or(0)));
         let stream: Box<dyn BatchStream> = match (plan.order, top_n) {
             (Some((keys, orderings)), Some(limit)) => Box::new(
                 crate::execution::batch_orderby::BatchOrderByOperator::new_top_n(

@@ -2,6 +2,7 @@
 //! must run on rows.
 
 use super::*;
+use crate::common::row_count;
 use crate::common::types::{DataSource, Variables};
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
 use crate::execution::batch_filter::BatchFilterOperator;
@@ -456,7 +457,7 @@ impl Node {
 
     fn build_limit_batch(
         &self,
-        count: u32,
+        count: u64,
         source: &Node,
         row_limit: Option<usize>,
         ctx: BatchPlanCtx<'_>,
@@ -473,7 +474,8 @@ impl Node {
             );
             return Some(Ok(Box::new(empty) as Box<dyn BatchStream>));
         }
-        let child_limit = Some(count as usize);
+        let count = row_count(count);
+        let child_limit = Some(count);
         let effective_limit = match (row_limit, child_limit) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -486,7 +488,7 @@ impl Node {
             ctx.options,
         ) {
             Some(Ok(batch_stream)) => {
-                let limit = BatchLimitOperator::new(batch_stream, count as usize);
+                let limit = BatchLimitOperator::new(batch_stream, count);
                 Some(Ok(Box::new(limit) as Box<dyn BatchStream>))
             }
             Some(Err(e)) => Some(Err(e)),
@@ -496,14 +498,15 @@ impl Node {
 
     fn build_offset_batch(
         &self,
-        offset: u32,
+        offset: u64,
         source: &Node,
         row_limit: Option<usize>,
         ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         // Propagate `offset + limit` down so `ORDER BY ... LIMIT k OFFSET m` can
         // run bounded top-N of size `m + k` and drop the first `m` (`Sort.topN_offset_eq`).
-        let child_limit = row_limit.map(|k| k.saturating_add(offset as usize));
+        let offset = row_count(offset);
+        let child_limit = row_limit.map(|k| k.saturating_add(offset));
         match source.try_get_batch_limited(
             ctx.variables,
             ctx.registry,

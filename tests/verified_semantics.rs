@@ -8625,3 +8625,59 @@ fn unnamed_output_columns_are_numbered_by_select_position() {
         assert_jsonl_pipelines_match_expected(rows, sql, serde_json::from_str(expected).unwrap());
     }
 }
+
+/// LIMIT and OFFSET count rows in 64 bits on every path: a count past 2^32 used to be rejected,
+/// and one that only a sum of both reaches must not wrap around to a small one.
+#[test]
+fn limit_and_offset_beyond_32_bits() {
+    let rows = &[
+        r#"{"id":1,"o":{"k":3}}"#,
+        r#"{"id":2,"o":{"k":1}}"#,
+        r#"{"id":3,"o":{"k":2}}"#,
+        r#"{"id":4,"o":{"k":2}}"#,
+    ];
+    const MAX: &str = "18446744073709551615";
+    for (sql, expected) in [
+        ("select id from it limit 4294967296".to_string(), &[1, 2, 3, 4][..]),
+        (format!("select id from it limit {MAX}"), &[1, 2, 3, 4]),
+        (format!("select id from it limit {MAX} offset 1"), &[2, 3, 4]),
+        ("select id from it limit 4 offset 4294967297".to_string(), &[]),
+        // 2^32 + 1 is 1 in 32 bits.
+        (
+            "select id from it order by id desc limit 4294967297".to_string(),
+            &[4, 3, 2, 1],
+        ),
+        (
+            "select id from it order by o.k, id limit 4294967297 offset 1".to_string(),
+            &[3, 4, 1],
+        ),
+        (
+            format!("select id from it order by id desc limit {MAX} offset 1"),
+            &[3, 2, 1],
+        ),
+        (
+            format!("select id from it order by id desc limit {MAX} offset {MAX}"),
+            &[],
+        ),
+        (
+            format!("select id from it where id < 3 union all select id from it where id > 3 limit {MAX} offset 2"),
+            &[4],
+        ),
+    ] {
+        let expected: Vec<serde_json::Value> = expected.iter().map(|id| serde_json::json!({ "id": id })).collect();
+        assert_jsonl_pipelines_match_expected(rows, &sql, serde_json::Value::Array(expected));
+    }
+    // `SELECT *` sorts on the row pipeline or with late materialization, and keeps whole rows.
+    for sql in [
+        "select * from it order by o.k desc, id limit 4294967297 offset 3".to_string(),
+        format!("select * from it order by o.k desc, id limit {MAX} offset 3"),
+        "select * from it order by id limit 4294967297 offset 1".to_string(),
+    ] {
+        let expected = if sql.contains("o.k") {
+            serde_json::json!([{"id": 2, "o": {"k": 1}}])
+        } else {
+            serde_json::json!([{"id": 2, "o": {"k": 1}}, {"id": 3, "o": {"k": 2}}, {"id": 4, "o": {"k": 2}}])
+        };
+        assert_jsonl_pipelines_match_expected(rows, &sql, expected);
+    }
+}

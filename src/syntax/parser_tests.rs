@@ -507,8 +507,11 @@ fn test_select_statement_with_limit() {
 
 #[test]
 fn test_limit_overflow_is_a_parse_error() {
-    assert_full_parse(limit_expression("limit 4294967295"), "limit u32::MAX");
-    assert!(limit_expression("limit 4294967296").is_err());
+    assert_full_parse(limit_expression("limit 4294967296"), "limit u32::MAX + 1");
+    assert_full_parse(limit_expression("limit 18446744073709551615"), "limit u64::MAX");
+    assert_full_parse(offset_expression("offset 18446744073709551615"), "offset u64::MAX");
+    assert!(limit_expression("limit 18446744073709551616").is_err());
+    assert!(offset_expression("offset 18446744073709551616").is_err());
     assert!(limit_expression("limit 166666666666666666666666666666666666666").is_err());
 }
 

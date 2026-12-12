@@ -8,6 +8,11 @@ pub(crate) fn unnamed_column(position: usize) -> String {
     format!("_{}", position + 1)
 }
 
+/// A LIMIT or OFFSET as a number of rows in memory. One that does not fit exceeds any input.
+pub(crate) fn row_count(count: u64) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
 /// Return the indices of the last occurrence of each distinct key in `items`, preserving the
 /// relative order of those last occurrences in $O(N)$ time (matching `Record` / `LinkedHashMap`
 /// duplicate-column overwrite semantics).

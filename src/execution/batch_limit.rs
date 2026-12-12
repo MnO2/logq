@@ -86,14 +86,14 @@ pub(crate) struct BatchOffsetOperator {
 }
 
 impl BatchOffsetOperator {
-    pub fn new(child: Box<dyn BatchStream>, offset: u32) -> Self {
+    pub fn new(child: Box<dyn BatchStream>, offset: usize) -> Self {
         let schema = BatchSchema {
             names: child.schema().names.clone(),
             types: child.schema().types.clone(),
         };
         Self {
             child,
-            remaining: offset as usize,
+            remaining: offset,
             schema,
         }
     }

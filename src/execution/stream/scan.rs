@@ -198,13 +198,13 @@ impl RecordStream for MapStream {
 }
 
 pub struct LimitStream {
-    curr: u32,
-    row_count: u32,
+    curr: u64,
+    row_count: u64,
     source: Box<dyn RecordStream>,
 }
 
 impl LimitStream {
-    pub fn new(row_count: u32, source: Box<dyn RecordStream>) -> Self {
+    pub fn new(row_count: u64, source: Box<dyn RecordStream>) -> Self {
         LimitStream {
             curr: 0,
             row_count,
@@ -241,12 +241,12 @@ impl RecordStream for LimitStream {
 /// Drops the first `remaining` records from `source`, propagating any error encountered while
 /// skipping (`Logq.scanRows_offset_prefix`).
 pub struct OffsetStream {
-    remaining: u32,
+    remaining: u64,
     source: Box<dyn RecordStream>,
 }
 
 impl OffsetStream {
-    pub fn new(offset: u32, source: Box<dyn RecordStream>) -> Self {
+    pub fn new(offset: u64, source: Box<dyn RecordStream>) -> Self {
         OffsetStream {
             remaining: offset,
             source,

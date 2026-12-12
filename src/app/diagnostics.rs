@@ -97,7 +97,8 @@ fn syntax_hint(query: &str, offset: usize) -> Option<String> {
     match lowered_token.as_str() {
         "where" => return Some("add a boolean expression after `where`".to_string()),
         "order" | "by" => return Some("complete `order by` with a column or expression".to_string()),
-        "limit" => return Some("provide a LIMIT value between 0 and 4294967295".to_string()),
+        "limit" => return Some(format!("provide a LIMIT value between 0 and {}", u64::MAX)),
+        "offset" => return Some(format!("provide an OFFSET value between 0 and {}", u64::MAX)),
         "===" | "==" => return Some("use `=` for equality comparisons".to_string()),
         "!==" => return Some("use `!=` for inequality comparisons".to_string()),
         _ => {}

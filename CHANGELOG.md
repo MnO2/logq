@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+- **`LIMIT` and `OFFSET` count rows in 64 bits**: values from 2^32 up to 18446744073709551615 were rejected as `unexpected input`. A larger value is still an error, and `OFFSET` now has a hint like `LIMIT`.
 - **Unnamed `SELECT` columns no longer overwrite each other**:
   - `SELECT count(*), id + 1 FROM t GROUP BY id + 1` named both columns `_1` and returned only one. The same happened to `count(*) + 1` beside a grouped expression, to a grouped expression selected twice, and to an unnamed column beside an alias such as `AS _2`. Every item now gets its own name before planning (`src/logical/parser/select_names.rs`); a written alias keeps its name and the unnamed column beside it becomes `__2`.
 
