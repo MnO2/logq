@@ -5,6 +5,7 @@ use crate::common::types::Value;
 use crate::execution::batch::TypedColumn;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::BuiltinKernel;
+use crate::functions::string::substring_window;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
 use compact_str::CompactString;
@@ -51,10 +52,11 @@ pub(super) fn trim_into(kernel: BuiltinKernel, bytes: &[u8], out: &mut Vec<u8>) 
     }
 }
 
-/// `substring(s, start[, len])` with 0-based `start` and optional `take` character count.
-pub(super) fn substring_into(bytes: &[u8], start: usize, take: Option<usize>, out: &mut Vec<u8>) {
+/// `substring(s, start[, length])`: the characters of its [`substring_window`].
+pub(super) fn substring_into(bytes: &[u8], start: i64, length: Option<i64>, out: &mut Vec<u8>) {
     if bytes.is_ascii() {
-        let s = start.min(bytes.len());
+        let (skip, take) = substring_window(start, length, || bytes.len());
+        let s = skip.min(bytes.len());
         let e = match take {
             Some(n) => s.saturating_add(n).min(bytes.len()),
             None => bytes.len(),
@@ -63,8 +65,9 @@ pub(super) fn substring_into(bytes: &[u8], start: usize, take: Option<usize>, ou
         return;
     }
     let slice_utf8 = |text: &str, out: &mut Vec<u8>| {
+        let (skip, take) = substring_window(start, length, || text.chars().count());
         let mut iter = text.char_indices();
-        let Some((start_byte, _)) = iter.nth(start) else {
+        let Some((start_byte, _)) = iter.nth(skip) else {
             return;
         };
         match take {

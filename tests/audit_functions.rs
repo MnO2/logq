@@ -68,10 +68,10 @@ fn character_lengths_count_unicode_scalars() {
 #[test]
 fn string_positions_handle_full_integer_range() {
     let registry = register_all().unwrap();
-    for index in [i64::MIN, -1, 0] {
+    for (index, rest) in [(i64::MIN, "臺灣🦀"), (-1, "🦀"), (0, "臺灣🦀")] {
         assert_eq!(
             registry.call("substring", &[Value::String("臺灣🦀".into()), Value::Int(index)]),
-            Ok(Value::String("臺灣🦀".into()))
+            Ok(Value::String(rest.into()))
         );
         assert_eq!(
             registry.call(

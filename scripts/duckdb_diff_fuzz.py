@@ -779,7 +779,8 @@ def gen_datetime_and_strings(idx: int, rng: random.Random) -> FuzzCase:
         "LOWER(s) AS l",
         "TRIM(s) AS tr",
         "REPLACE(s, 'a', 'X') AS rep",
-        "SUBSTRING(s, 1, 3) AS sub",
+        f"SUBSTRING(s, {rng.randint(-8, 8)}, {rng.randint(0, 7)}) AS sub",
+        f"SUBSTRING(s, {rng.randint(-8, 8)}) AS rest",
         "CHAR_LENGTH(s) AS len",
     ]
     lq = f"SELECT {', '.join(sel)} FROM t {lq_ord}"

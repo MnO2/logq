@@ -349,18 +349,17 @@ impl BoundExpression {
                         map_strings(column, len, active, |bytes, out| trim_into(kernel, bytes, out))?
                     }
                     BuiltinKernel::Substring => {
-                        let (column, start, take) = match operands.as_slice() {
+                        let (column, start, length) = match operands.as_slice() {
                             [Operand::Column(column), Operand::Scalar(Value::Int(start))] => (column, *start, None),
                             [
                                 Operand::Column(column),
                                 Operand::Scalar(Value::Int(start)),
-                                Operand::Scalar(Value::Int(count)),
-                            ] => (column, *start, Some((*count).max(0) as usize)),
+                                Operand::Scalar(Value::Int(length)),
+                            ] => (column, *start, Some(*length)),
                             _ => return None,
                         };
-                        let start = start.saturating_sub(1).max(0) as usize;
                         map_strings(column, len, active, |bytes, out| {
-                            substring_into(bytes, start, take, out)
+                            substring_into(bytes, start, length, out)
                         })?
                     }
                     BuiltinKernel::CharLength => {

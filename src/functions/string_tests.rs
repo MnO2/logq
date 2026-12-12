@@ -65,6 +65,86 @@ fn test_substring_three_args() {
     );
 }
 
+/// `substring` with a start of zero or less, as DuckDB 2.0.1 answers it. The string's own
+/// positions start at 1, so the window of `(s, 0, 2)` has one character in it; a negative start
+/// counts from the end, and one before the string keeps only the part of the window inside.
+#[test]
+fn substring_windows_match_duckdb_for_every_start() {
+    // start, no length, then lengths 0, 1, 2, 3, 5, 6, 9
+    let expected: [(i64, [&str; 8]); 19] = [
+        (-9, ["hello", "", "", "", "", "h", "he", "hello"]),
+        (-8, ["hello", "", "", "", "", "he", "hel", "hello"]),
+        (-7, ["hello", "", "", "", "h", "hel", "hell", "hello"]),
+        (-6, ["hello", "", "", "h", "he", "hell", "hello", "hello"]),
+        (-5, ["hello", "", "h", "he", "hel", "hello", "hello", "hello"]),
+        (-4, ["ello", "", "e", "el", "ell", "ello", "ello", "ello"]),
+        (-3, ["llo", "", "l", "ll", "llo", "llo", "llo", "llo"]),
+        (-2, ["lo", "", "l", "lo", "lo", "lo", "lo", "lo"]),
+        (-1, ["o", "", "o", "o", "o", "o", "o", "o"]),
+        (0, ["hello", "", "", "h", "he", "hell", "hello", "hello"]),
+        (1, ["hello", "", "h", "he", "hel", "hello", "hello", "hello"]),
+        (2, ["ello", "", "e", "el", "ell", "ello", "ello", "ello"]),
+        (3, ["llo", "", "l", "ll", "llo", "llo", "llo", "llo"]),
+        (4, ["lo", "", "l", "lo", "lo", "lo", "lo", "lo"]),
+        (5, ["o", "", "o", "o", "o", "o", "o", "o"]),
+        (6, ["", "", "", "", "", "", "", ""]),
+        (7, ["", "", "", "", "", "", "", ""]),
+        (8, ["", "", "", "", "", "", "", ""]),
+        (9, ["", "", "", "", "", "", "", ""]),
+    ];
+    let r = make_registry();
+    // The same windows over characters of several bytes.
+    let wide = |text: &str| -> String {
+        text.chars()
+            .map(|c| match c {
+                'h' => '臺',
+                'e' => 'é',
+                'o' => '🦀',
+                other => other,
+            })
+            .collect()
+    };
+    for (start, answers) in expected {
+        for (length, answer) in [None, Some(0), Some(1), Some(2), Some(3), Some(5), Some(6), Some(9)]
+            .into_iter()
+            .zip(answers)
+        {
+            for (text, answer) in [("hello".to_string(), answer.to_string()), (wide("hello"), wide(answer))] {
+                let mut args = vec![Value::String(text.as_str().into()), Value::Int(start)];
+                args.extend(length.map(Value::Int));
+                assert_eq!(
+                    r.call("substring", &args),
+                    Ok(Value::String(answer.into())),
+                    "substring('{text}', {start}, {length:?})"
+                );
+            }
+        }
+    }
+    let call = |start, length| {
+        r.call(
+            "substring",
+            &[Value::String("hello".into()), Value::Int(start), Value::Int(length)],
+        )
+    };
+    for (start, length, answer) in [
+        // This window ends 4 characters into the string.
+        (i64::MIN, i64::MAX, "hell"),
+        (i64::MIN, 5, ""),
+        (i64::MAX, i64::MAX, ""),
+        (2, i64::MAX, "ello"),
+        (0, i64::MAX, "hello"),
+        (-3, i64::MAX, "llo"),
+        (-3, -1, ""),
+        (3, i64::MIN, ""),
+    ] {
+        assert_eq!(
+            call(start, length),
+            Ok(Value::String(answer.into())),
+            "({start}, {length})"
+        );
+    }
+}
+
 #[test]
 fn test_trim() {
     let r = make_registry();

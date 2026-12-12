@@ -4,6 +4,30 @@ use crate::common::types::Value;
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 
+/// The part of a string that `substring(s, start[, length])` returns, as the number of
+/// characters to skip and then to take (all the rest without a length).
+///
+/// `start` counts characters from 1, or back from the end of the string when it is negative. The
+/// window may open before the string, and only its part inside is returned: `('hello', 0, 2)` is
+/// `h` and `('hello', -3, 2)` is `ll`, as in DuckDB. A length below 1 takes nothing. `count` gives
+/// the string's length in characters and is called only when `start` needs it.
+pub(crate) fn substring_window(
+    start: i64,
+    length: Option<i64>,
+    count: impl FnOnce() -> usize,
+) -> (usize, Option<usize>) {
+    let characters = |n: i64| usize::try_from(n.max(0)).unwrap_or(usize::MAX);
+    // The window's first position counted from 0, negative before the string.
+    let first = if start < 0 {
+        start.saturating_add(i64::try_from(count()).unwrap_or(i64::MAX))
+    } else {
+        start - 1
+    };
+    let skip = first.max(0);
+    let take = length.map(|length| characters(first.saturating_add(length.max(0)).saturating_sub(skip)));
+    (characters(skip), take)
+}
+
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // Concat: binary string concatenation operator
     registry.register_builtin(
@@ -99,8 +123,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         },
     )?;
 
-    // substring & substr: SUBSTRING(str, start) or SUBSTRING(str, start, length)
-    // SQL SUBSTRING uses 1-based indexing
+    // substring & substr: SUBSTRING(str, start) or SUBSTRING(str, start, length); see `substring_window`
     for name in ["substring", "substr"] {
         registry.register_builtin(
             BuiltinKernel::Substring,
@@ -110,21 +133,15 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 null_handling: NullHandling::Propagate,
                 func: Box::new(|args| match &args[0] {
                     Value::String(s) => {
-                        let start = match &args[1] {
-                            Value::Int(i) => i.saturating_sub(1).max(0) as usize, // 1-based to 0-based
+                        let (start, length) = match args {
+                            [_, Value::Int(start)] => (*start, None),
+                            [_, Value::Int(start), Value::Int(length)] => (*start, Some(*length)),
                             _ => return Err(ExpressionError::InvalidArguments),
                         };
-                        if args.len() == 3 {
-                            let len = match &args[2] {
-                                Value::Int(i) => (*i).max(0) as usize,
-                                _ => return Err(ExpressionError::InvalidArguments),
-                            };
-                            let result: String = s.chars().skip(start).take(len).collect();
-                            Ok(Value::String(result.into()))
-                        } else {
-                            let result: String = s.chars().skip(start).collect();
-                            Ok(Value::String(result.into()))
-                        }
+                        let (skip, take) = substring_window(start, length, || s.chars().count());
+                        Ok(Value::String(
+                            s.chars().skip(skip).take(take.unwrap_or(usize::MAX)).collect(),
+                        ))
                     }
                     _ => Err(ExpressionError::InvalidArguments),
                 }),

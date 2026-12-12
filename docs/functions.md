@@ -57,7 +57,7 @@ The binary concatenation operator `||` concatenates two strings (propagating `NU
 | `upper(s)` | 1 | Convert string to uppercase (Unicode). |
 | `lower(s)` | 1 | Convert string to lowercase (Unicode). |
 | `char_length(s)` / `character_length(s)` / `length(s)` | 1 | Number of Unicode scalar values (`char`s) in `s`. |
-| `substring(s, start[, length])` / `substr(s, start[, length])` | 2–3 | 1-based character substring. |
+| `substring(s, start[, length])` / `substr(s, start[, length])` | 2–3 | `length` characters from position `start` (all the rest without a length). Positions count from 1; a negative `start` counts back from the end. Only the part inside the string is returned: `substring('hello', 0, 2)` is `h`, `substring('hello', -3, 2)` is `ll`. A `length` below 1 returns an empty string. |
 | `trim(s)` | 1 | Strip leading and trailing whitespace. |
 | `ltrim(s)` | 1 | Strip leading whitespace. |
 | `rtrim(s)` | 1 | Strip trailing whitespace. |
