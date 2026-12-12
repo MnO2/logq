@@ -8616,10 +8616,23 @@ fn unnamed_output_columns_are_numbered_by_select_position() {
             "select id+1 as _2, count(*) from it group by id+1",
             r#"[{"_2":2,"__2":2},{"_2":3,"__2":1}]"#,
         ),
-        // A key named in GROUP BY keeps that name.
+        // A key named in GROUP BY keeps that name, in the first item that selects it.
         (
             "select count(*), id+1 from it group by id+1 as k",
             r#"[{"_1":2,"k":2},{"_1":1,"k":3}]"#,
+        ),
+        (
+            "select id+1, id+1, count(*) from it group by id+1 as k",
+            r#"[{"k":2,"_2":2,"_3":2},{"k":3,"_2":3,"_3":1}]"#,
+        ),
+        (
+            "select k, id+1, count(*) from it group by id+1 as k",
+            r#"[{"k":2,"_2":2,"_3":2},{"k":3,"_2":3,"_3":1}]"#,
+        ),
+        // `GROUP BY 1` takes the alias of the item it names, which is that item's alone.
+        (
+            "select id+1 as k, id+1, count(*) from it group by 1",
+            r#"[{"k":2,"_2":2,"_3":2},{"k":3,"_2":3,"_3":1}]"#,
         ),
     ] {
         assert_jsonl_pipelines_match_expected(rows, sql, serde_json::from_str(expected).unwrap());

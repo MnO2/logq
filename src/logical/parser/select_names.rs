@@ -22,20 +22,25 @@ fn path_name(expression: &Expression) -> Option<&str> {
 /// This runs before any clause is planned, so GROUP BY, HAVING, ORDER BY and every pipeline see
 /// one name per item, whatever computes it, and no two unnamed items share one. A name the query
 /// writes is never taken: beside `AS _2`, an unnamed second item is `__2`. Left alone are stars,
-/// paths that end in an attribute, and an expression that GROUP BY names (`GROUP BY e AS k`).
+/// paths that end in an attribute, and the first item that selects an expression GROUP BY names
+/// (`GROUP BY e AS k`), which is called like the key.
 pub(super) fn name_select_items(query: &mut SelectStatement) {
     let SelectClause::SelectExpressions(items) = &mut query.select_clause else {
         return;
     };
     let group_by = query.group_by_exprs_opt.as_ref();
     let keys = group_by.map_or(&[][..], |group_by| group_by.exprs.as_slice());
-    let mut taken: HashSet<String> = keys.iter().filter_map(|key| key.as_clause.clone()).collect();
+    let mut selected: HashSet<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            SelectExpression::Expression(expression, alias) => alias.as_deref().or_else(|| path_name(expression)),
+            SelectExpression::Star => None,
+        })
+        .map(str::to_string)
+        .collect();
+    let mut taken = selected.clone();
+    taken.extend(keys.iter().filter_map(|key| key.as_clause.clone()));
     taken.extend(group_by.and_then(|group_by| group_by.group_as_clause.clone()));
-    for item in items.iter() {
-        if let SelectExpression::Expression(expression, alias) = item {
-            taken.extend(alias.as_deref().or_else(|| path_name(expression)).map(str::to_string));
-        }
-    }
     for (position, item) in items.iter_mut().enumerate() {
         if qualified_star_prefix(item).is_some() {
             continue;
@@ -43,10 +48,11 @@ pub(super) fn name_select_items(query: &mut SelectStatement) {
         let SelectExpression::Expression(expression, alias @ None) = item else {
             continue;
         };
-        let named_by_key = keys
+        let key_name = keys
             .iter()
-            .any(|key| key.as_clause.is_some() && key.column_expr == **expression);
-        if path_name(expression).is_some() || named_by_key {
+            .filter(|key| key.column_expr == **expression)
+            .find_map(|key| key.as_clause.as_ref());
+        if path_name(expression).is_some() || key_name.is_some_and(|name| selected.insert(name.clone())) {
             continue;
         }
         let mut name = unnamed_column(position);

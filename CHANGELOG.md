@@ -19,7 +19,6 @@
 - **`LIMIT` and `OFFSET` count rows in 64 bits**: values from 2^32 up to 18446744073709551615 were rejected as `unexpected input`. A larger value is still an error, and `OFFSET` now has a hint like `LIMIT`.
 - **Unnamed `SELECT` columns no longer overwrite each other**:
   - `SELECT count(*), id + 1 FROM t GROUP BY id + 1` named both columns `_1` and returned only one. The same happened to `count(*) + 1` beside a grouped expression, to a grouped expression selected twice, and to an unnamed column beside an alias such as `AS _2`. Every item now gets its own name before planning (`src/logical/parser/select_names.rs`); a written alias keeps its name and the unnamed column beside it becomes `__2`.
-
 - **`--max-memory` no longer fails a Top-N or aggregation because more workers were admitted**:
   - A computed column (which a sort key inside a projected object is, as in `SELECT id, o ... ORDER BY o.k LIMIT 50`) made every scan worker reserve its whole output batch with no way to wait or spill. With 12 threads such queries failed at budgets from 512 KiB to several MiB that one thread managed, at random near the limit; `GROUP BY` over computed or whole-object inputs (`first(o)`) failed the same way. Projections in workers are now accounted for by the sink that holds their batches, which waits or spills.
   - On one thread, a computed batch wider than the budget (long strings, nested objects) passes to the operators above it, which spill, instead of failing the query. The former `384 KiB` floor for Top-N over nested sort keys is gone: every budget from `128 KiB` works.
@@ -30,7 +29,6 @@
 - **The DuckDB fuzzer now reaches the parallel scan and tight budgets (`scripts/duckdb_diff_fuzz.py`)**:
   - Its tables are far below the 16 MiB at which files are scanned in parallel, so `batch4` ran the plan of `batch1`. The test hook `LOGQ_PARALLEL_SCAN_MIN_BYTES` puts files of any size on the parallel scan, and `batch4` sets it. A fifth pipeline, `budget`, runs parallel scans under budgets at which a worker is admitted or refused, and a 12,000-row table of strings and nested objects (`b`) makes those budgets bind.
   - Unnamed output columns are compared as well: DuckDB is given the `_N` names explicitly.
-
 - **Nested JSON & nested-path `ORDER BY` differential fuzzing (`scripts/duckdb_diff_fuzz.py`)**:
   - Added a structured 2-/3-level nested JSONL dataset (`j`) loaded into DuckDB as typed `STRUCT`s and enriched the heterogeneous/schemaless nested dataset (`n`), covering nested `SELECT` (unaliased, aliased, whole-object + leaf), nested `WHERE`, `GROUP BY`, `DISTINCT`, CTEs, joins, and projected/aliased-by-raw-path/unprojected nested-path `ORDER BY` + Top-N across all four pipelines (`batch1`, `batch4`, `spill`, `row`).
 - **Modularized `src/execution/datasource/`**:
