@@ -298,7 +298,7 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
                         }
                         Named::QualifiedStar(_) => unreachable!(),
                         Named::Expression(_, Some(name)) => cols.push(name.clone()),
-                        Named::Expression(_, None) => cols.push(format!("_{i}")),
+                        Named::Expression(_, None) => cols.push(common::unnamed_column(i)),
                     }
                 }
                 return Some(dedup_last_occurrence(cols));
@@ -309,7 +309,7 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
                     .enumerate()
                     .map(|(i, n)| match n {
                         Named::Expression(_, Some(name)) => name.clone(),
-                        Named::Expression(_, None) => format!("_{i}"),
+                        Named::Expression(_, None) => common::unnamed_column(i),
                         Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
                     })
                     .collect(),
@@ -321,14 +321,14 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
                 .enumerate()
                 .map(|(pos, p)| match p.path_segments.last() {
                     Some(syntax::ast::PathSegment::AttrName(name)) => name.clone(),
-                    _ => format!("_{}", pos + 1),
+                    _ => common::unnamed_column(pos),
                 })
                 .collect();
             for (i, agg) in aggs.iter().enumerate() {
                 cols.push(
                     agg.name_opt
                         .clone()
-                        .unwrap_or_else(|| format!("_{}", fields.len() + i + 1)),
+                        .unwrap_or_else(|| common::unnamed_column(fields.len() + i)),
                 );
             }
             Some(dedup_last_occurrence(cols))

@@ -160,6 +160,8 @@ group by service
 order by err_count desc
 ```
 
+A column without an alias takes the last name of its path (`select n.x` returns `x`). Any other expression is named by its position in the `SELECT` list: `select upper(service), count(*)` returns `_1` and `_2`.
+
 ### Filtering and Predicates
 
 ```sql

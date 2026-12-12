@@ -8,6 +8,7 @@ mod expr;
 mod from;
 mod group_by;
 mod post_select;
+mod select_names;
 
 pub use error::{ParseError, ParseResult};
 pub(super) use expr::is_aggregate_name;
@@ -442,6 +443,7 @@ fn parse_query_with_ctes(
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
     expand_group_by_ordinals(&mut query)?;
+    select_names::name_select_items(&mut query);
     let include_table_scopes = single_table_scope_needed(&query);
     let fixed_schema = fixed_schema_for_query(&query, &data_sources, ctes);
     let compound_select = super::having::rewrite_compound_select(&mut query, fixed_schema.as_ref())?;

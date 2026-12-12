@@ -361,7 +361,7 @@ fn test_parse_query_with_group_by() {
             types::Expression::Variable(path_expr_a),
             Some("a".to_string()),
         )),
-        Some("__logq_agg_1".to_string()),
+        Some("_1".to_string()),
     )];
 
     let fields = vec![path_expr_b.clone()];
@@ -369,7 +369,7 @@ fn test_parse_query_with_group_by() {
     let expected = types::Node::Map(
         vec![
             types::Named::Expression(
-                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("__logq_agg_1".to_string())])),
+                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName("_1".to_string())])),
                 Some("_1".to_string()),
             ),
             types::Named::Expression(types::Expression::Variable(path_expr_b), Some("b".to_string())),

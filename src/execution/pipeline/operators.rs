@@ -1,6 +1,7 @@
 //! Composable worker-local pipeline operators executed on each morsel inside worker threads.
 
 use crate::common::types::Variables;
+use crate::common::unnamed_column;
 use crate::execution::batch::{
     BatchSchema, BatchStream, ColumnScope, ColumnType, ScopedBatchStream, resolve_column_path,
 };
@@ -139,7 +140,7 @@ impl WorkerOp {
                     let Named::Expression(_, alias) = named else {
                         unreachable!("supported expression map");
                     };
-                    let output = alias.clone().unwrap_or_else(|| format!("_{position}"));
+                    let output = alias.clone().unwrap_or_else(|| unnamed_column(position));
                     if let Some(pos) = names.iter().position(|existing| existing == &output) {
                         names.remove(pos);
                     }

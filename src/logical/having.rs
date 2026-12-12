@@ -2,6 +2,7 @@
 
 use super::parser::{ParseError, ParseResult, is_aggregate_name};
 use super::types;
+use crate::common::unnamed_column;
 use crate::syntax::ast::{self, Expression, PathExpr, PathSegment, SelectExpression};
 use hashbrown::{HashMap, HashSet};
 
@@ -502,7 +503,9 @@ fn resolve_ast_group_keys(
                         .map(|(_, alias)| (*alias).to_string())
                 })
                 .or_else(|| raw_name.clone())
-                .unwrap_or_else(|| format!("_{}", pos + 1));
+                // Selected expressions have names by now (`select_names.rs`): this key is not
+                // selected, so its name must not be one that a selected column can have.
+                .unwrap_or_else(|| format!("__logq_gk_{}", pos + 1));
             group_keys.push(GroupKeyInfo {
                 effective_expr,
                 key_name,
@@ -771,7 +774,7 @@ pub(super) fn rewrite_compound_select(
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| format!("_{}", pos + 1));
+            .unwrap_or_else(|| unnamed_column(pos));
         let post_expr = binder.rewrite_expr(*expr, alias_opt.as_deref())?;
         items.push(PostSelectItem {
             expr: post_expr,
@@ -881,7 +884,7 @@ pub(super) fn rewrite(
             if aggregate_call_parts(expression).is_some() {
                 let name = alias
                     .clone()
-                    .unwrap_or_else(|| format!("_{}", group_count + agg_slot_count + 1));
+                    .unwrap_or_else(|| unnamed_column(group_count + agg_slot_count));
                 agg_slot_count += 1;
                 *output_counts.entry(name.clone()).or_default() += 1;
                 bindings.push((canonical_aggregate(expression), name));
@@ -968,7 +971,7 @@ pub(super) fn visible_output(group: &types::Node, hidden: &[String]) -> Vec<type
             aggregate
                 .name_opt
                 .clone()
-                .unwrap_or_else(|| format!("_{}", fields.len() + index + 1))
+                .unwrap_or_else(|| unnamed_column(fields.len() + index))
         }));
     names
         .filter(|name| !hidden.contains(name))

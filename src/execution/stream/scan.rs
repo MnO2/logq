@@ -31,7 +31,7 @@ impl MapStream {
             .iter()
             .enumerate()
             .map(|(idx, named)| match named {
-                Named::Expression(_, name_opt) => Some(name_opt.clone().unwrap_or_else(|| format!("_{}", idx))),
+                Named::Expression(_, name_opt) => Some(name_opt.clone().unwrap_or_else(|| common::unnamed_column(idx))),
                 Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
             })
             .collect();

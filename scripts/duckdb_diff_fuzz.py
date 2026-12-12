@@ -10,8 +10,8 @@ HAVING, DISTINCT aggregates, PERCENTILE_DISC, compound aggregates),
 INNER/LEFT/RIGHT/FULL/3-table joins, CTEs (WITH), derived tables,
 IN/NOT IN/EXISTS/scalar subqueries, set operations (UNION/INTERSECT/EXCEPT),
 datetime/string functions, TIME_BUCKET, CAST(... AS TIMESTAMP), computed and
-nested columns over a larger table (wide batches beside a tight budget), and
-ORDER BY / LIMIT / OFFSET.
+nested columns over a larger table (wide batches beside a tight budget), unnamed
+output columns, and ORDER BY / LIMIT / OFFSET.
 
 Each DuckDB-comparable query is checked against DuckDB CLI (`-json`) AND strictly
 across 5 logq pipelines (preserving Int vs Float, -0.0 vs 0.0, and NaN parity):
@@ -1127,6 +1127,35 @@ def gen_wide_batches(idx: int, rng: random.Random) -> FuzzCase:
     return FuzzCase(idx, f"wide_{variant}", f"{head} {lq_ord} {limit_sql}", f"{head} {dk_ord} {limit_sql}", ("b",), True)
 
 
+def gen_unnamed_columns(idx: int, rng: random.Random) -> FuzzCase:
+    """Columns without an alias: logq calls the N-th SELECT item `_N`, and DuckDB is told to."""
+
+    def select_lists(items: list[str]) -> tuple[str, str]:
+        named = [item if item.isidentifier() else f'{item} AS "_{n}"' for n, item in enumerate(items, 1)]
+        return ", ".join(items), ", ".join(named)
+
+    where_sql = rand_where(rng)
+    if rng.random() < 0.3:
+        pool = ["x + 1", "UPPER(s)", "COALESCE(x, 0)", "f * 2", "k", "CASE WHEN x > 2 THEN 'hi' ELSE 'lo' END"]
+        lq, dk = select_lists(rng.sample(pool, rng.randint(1, 4)) + ["id"])
+        return FuzzCase(idx, "unnamed_scalar", f"SELECT {lq} FROM t {where_sql} ORDER BY id", f"SELECT {dk} FROM t {where_sql} ORDER BY id", ("t",), True)
+
+    keys = rng.sample(["g + 1", "UPPER(k)", "x % 3", "s", "CASE WHEN x > 2 THEN 'hi' ELSE 'lo' END"], rng.randint(1, 3))
+    aggregates = rng.sample(["COUNT(*)", "SUM(x)", "COUNT(*) + 1", "MAX(UPPER(s))", "MIN(f)", "COUNT(DISTINCT k)"], rng.randint(1, 3))
+    selected = keys if rng.random() < 0.7 else rng.sample(keys, rng.randint(0, len(keys)))
+    items = selected + aggregates
+    if rng.random() < 0.6:
+        rng.shuffle(items)
+    lq, dk = select_lists(items)
+    tail = f"FROM t {where_sql} GROUP BY {', '.join(rng.sample(keys, len(keys)))}"
+    ordered = len(selected) == len(keys)
+    lq_ord = dk_ord = ""
+    if ordered:
+        # Every key is selected, so ordering by their positions is total.
+        lq_ord, dk_ord = duck_order([(str(items.index(key) + 1), rng.choice(["ASC", "DESC"])) for key in keys])
+    return FuzzCase(idx, "unnamed_groupby", f"SELECT {lq} {tail} {lq_ord}".strip(), f"SELECT {dk} {tail} {dk_ord}".strip(), ("t",), ordered)
+
+
 def generate_cases(n: int, seed: int) -> list[FuzzCase]:
     rng = random.Random(seed)
     generators = [
@@ -1140,6 +1169,7 @@ def generate_cases(n: int, seed: int) -> list[FuzzCase]:
         (gen_datetime_and_strings, 5),
         (gen_logq_partiql_parity, 4),
         (gen_wide_batches, 8),
+        (gen_unnamed_columns, 6),
     ]
     funcs = [f for f, _ in generators]
     weights = [w for _, w in generators]

@@ -13,6 +13,7 @@
 // are encoded from columns directly, so dictionary strings and existing groups
 // do not require a row map or a cloned Value tuple.
 use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
+use crate::common::unnamed_column;
 use crate::execution::batch::{
     BatchSchema, BatchStream, BatchToRowAdapter, ColumnBatch, ColumnScope, ColumnType, TypedColumn, resolve_column_path,
 };
@@ -514,7 +515,7 @@ pub(crate) fn output_names(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> 
     for key in keys {
         names.push(match key.path_segments.last() {
             Some(PathSegment::AttrName(name)) => name.clone(),
-            _ => format!("_{}", names.len() + 1),
+            _ => unnamed_column(names.len()),
         });
     }
     for aggregate in aggregates {
@@ -522,7 +523,7 @@ pub(crate) fn output_names(keys: &[PathExpr], aggregates: &[NamedAggregate]) -> 
             aggregate
                 .name_opt
                 .clone()
-                .unwrap_or_else(|| format!("_{}", names.len() + 1)),
+                .unwrap_or_else(|| unnamed_column(names.len())),
         );
     }
     names

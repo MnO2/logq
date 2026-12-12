@@ -11,6 +11,7 @@
 //! - Deduplication of identical pure column projections in `Map` nodes feeding `GroupBy`.
 //! - Conjunct utilities (`extract_conjuncts`, `rebuild_conjunction`, `predicate_cost`).
 
+use crate::common::unnamed_column;
 use crate::logical::types::{
     Aggregate, Expression, Formula, LogicInfixOp, LogicPrefixOp, LogicalJoinType, Named, NamedAggregate, Node, Relation,
 };
@@ -431,10 +432,10 @@ pub(crate) fn dedup_groupby_map_projections(node: Node) -> Node {
                             }
                         }
                         if dropped_any {
-                            // Preserve the pre-dedup positional `_i` slot name so dropping earlier
+                            // Preserve the pre-dedup positional slot name so dropping earlier
                             // duplicates never shifts later anonymous projections onto user columns.
                             if let Named::Expression(expr, None) = item {
-                                deduped.push(Named::Expression(expr.clone(), Some(format!("_{i}"))));
+                                deduped.push(Named::Expression(expr.clone(), Some(unnamed_column(i))));
                                 continue;
                             }
                         }
@@ -732,10 +733,7 @@ fn build_groupby_key_map(
     // Aggregate outputs appear after group keys in the emitted record and would shadow a key
     // of the same name in HAVING.
     for (idx, agg) in aggs.iter().enumerate() {
-        let agg_name = agg
-            .name_opt
-            .clone()
-            .unwrap_or_else(|| format!("_{}", keys.len() + idx + 1));
+        let agg_name = agg.name_opt.clone().unwrap_or_else(|| unnamed_column(keys.len() + idx));
         if seen_keys.contains(&agg_name) {
             return None;
         }
@@ -800,10 +798,7 @@ fn attach_pure_filter(source: Node, pushed: Formula) -> Node {
 fn collect_guaranteed_int_agg_cols(keys: &[PathExpr], aggs: &[NamedAggregate]) -> HashSet<String> {
     let mut cols = HashSet::new();
     for (idx, agg) in aggs.iter().enumerate() {
-        let out_name = agg
-            .name_opt
-            .clone()
-            .unwrap_or_else(|| format!("_{}", keys.len() + idx + 1));
+        let out_name = agg.name_opt.clone().unwrap_or_else(|| unnamed_column(keys.len() + idx));
         if matches!(agg.aggregate, Aggregate::Count(_) | Aggregate::CountDistinct(_)) {
             cols.insert(out_name);
         } else {

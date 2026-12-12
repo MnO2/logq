@@ -8,6 +8,7 @@ use super::binder::{
 use super::error::{ParseError, ParseResult};
 use super::expr::{parse_ordering, parse_value_expression_ctx};
 use super::group_by::SelectPlanState;
+use crate::common::unnamed_column;
 use crate::execution::log_schema::LogSchema;
 use crate::logical::{order_by, types};
 use crate::syntax::ast::{self, PathExpr, PathSegment};
@@ -79,7 +80,7 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
                     .enumerate()
                     .map(|(position, named)| match named {
                         types::Named::Expression(_, name) => {
-                            let col_name = name.clone().unwrap_or_else(|| format!("_{position}"));
+                            let col_name = name.clone().unwrap_or_else(|| unnamed_column(position));
                             let path = PathExpr::new(vec![PathSegment::AttrName(col_name.clone())]);
                             order_by::OutputColumn {
                                 name: col_name,
@@ -111,7 +112,7 @@ pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
                 let name = aggregate
                     .name_opt
                     .clone()
-                    .unwrap_or_else(|| format!("_{}", fields.len() + index + 1));
+                    .unwrap_or_else(|| unnamed_column(fields.len() + index));
                 let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
                 cols.push(order_by::OutputColumn {
                     name,
@@ -163,7 +164,7 @@ pub(super) fn build_output_columns(
                         name: aggregate
                             .name_opt
                             .clone()
-                            .unwrap_or_else(|| format!("_{}", state.resolved_group_by.len() + index + 1)),
+                            .unwrap_or_else(|| unnamed_column(state.resolved_group_by.len() + index)),
                         path: None,
                         expr: None,
                     });
@@ -176,9 +177,10 @@ pub(super) fn build_output_columns(
                 .iter()
                 .enumerate()
                 .map(|(position, named)| match named {
-                    types::Named::Expression(expression, name) => {
-                        order_by::OutputColumn::new(name.clone().unwrap_or_else(|| format!("_{position}")), expression)
-                    }
+                    types::Named::Expression(expression, name) => order_by::OutputColumn::new(
+                        name.clone().unwrap_or_else(|| unnamed_column(position)),
+                        expression,
+                    ),
                     types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
                         unreachable!("a SELECT list without `*`")
                     }
@@ -236,7 +238,7 @@ impl DynamicStarScope {
                         }
                     }
                     types::Named::Expression(expr, name_opt) => {
-                        let name = name_opt.clone().unwrap_or_else(|| format!("_{pos}"));
+                        let name = name_opt.clone().unwrap_or_else(|| unnamed_column(pos));
                         explicit_outputs.push(order_by::OutputColumn::new(name, expr));
                     }
                     types::Named::Star | types::Named::StarExcept(_) => {}

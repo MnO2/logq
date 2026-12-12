@@ -24,7 +24,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
@@ -92,6 +92,12 @@ aggregate inputs from scalar projection, and builds an operator tree. Filters
 implement WHERE and HAVING at their respective stages. Projection, grouping,
 deduplication, ordering, and limits are placed according to query semantics;
 they are not interchangeable passes.
+
+Before any clause is planned, `select_names.rs` gives every SELECT item without a name the
+name `_N`, its position in the list counted from 1. GROUP BY, HAVING, ORDER BY, and both
+pipelines therefore see one name per item, whichever operator computes it. Nodes built without
+names (aggregate inputs, library plans) fall back to the same numbering
+(`common::unnamed_column`).
 
 Plans include `DataSource`, `Filter`, `Map`, `GroupBy`, `Distinct`, `OrderBy`,
 `Offset`, `Limit`, `Alias` (for scoped/aliased CTEs), cross/outer/hash joins, and

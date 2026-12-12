@@ -5,6 +5,7 @@
 //! is raised.
 
 use crate::common::types::{Value, Variables, get_value_by_path_expr_scoped};
+use crate::common::unnamed_column;
 use crate::execution::batch::*;
 use crate::execution::batch_expression::BoundExpression;
 use crate::execution::batch_kernels::{Frontier, KernelInput};
@@ -55,7 +56,7 @@ impl BatchExpressionOperator {
             let Named::Expression(expression, alias) = named else {
                 unreachable!("supported expression map");
             };
-            let output = alias.clone().unwrap_or_else(|| format!("_{position}"));
+            let output = alias.clone().unwrap_or_else(|| unnamed_column(position));
             if let Some(position) = names.iter().position(|name| name == &output) {
                 names.remove(position);
             }

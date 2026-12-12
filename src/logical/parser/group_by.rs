@@ -3,6 +3,7 @@
 use super::PlanCtx;
 use super::error::{ParseError, ParseResult};
 use super::expr::{parse_aggregate_ctx, parse_expression_ctx, parse_logic_ctx, parse_value_expression_ctx};
+use crate::common::unnamed_column;
 use crate::execution;
 use crate::logical::types::Named;
 use crate::logical::{aggregate_input, having, types};
@@ -171,10 +172,10 @@ pub(super) fn resolve_group_by_keys(
                 types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
                     PathSegment::AttrName(s) => s.clone(),
                     PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
-                        format!("_{}", position + 1)
+                        unnamed_column(position)
                     }
                 },
-                _ => format!("_{}", position + 1),
+                _ => unnamed_column(position),
             }
         };
 
@@ -188,7 +189,6 @@ pub(super) fn resolve_group_by_keys(
 
 fn bind_aggregate_projection(
     mut named_aggregate: types::NamedAggregate,
-    offset: usize,
     aggregate_inputs: &mut aggregate_input::InputSlots,
     state: &mut SelectPlanState,
 ) -> ParseResult<()> {
@@ -206,11 +206,13 @@ fn bind_aggregate_projection(
                 state.named_list.push(named.clone());
             }
         }
+        // `bind_projection` has bound every path but a name, so the argument is read by its name.
         types::Aggregate::Avg(named)
         | types::Aggregate::First(named)
         | types::Aggregate::Last(named)
         | types::Aggregate::Max(named)
         | types::Aggregate::Min(named)
+        | types::Aggregate::Sum(named)
         | types::Aggregate::ApproxCountDistinct(named)
         | types::Aggregate::CountDistinct(named)
         | types::Aggregate::SumDistinct(named)
@@ -222,6 +224,7 @@ fn bind_aggregate_projection(
                     types::Aggregate::Last(_) => "last",
                     types::Aggregate::Max(_) => "max",
                     types::Aggregate::Min(_) => "min",
+                    types::Aggregate::Sum(_) => "sum",
                     types::Aggregate::ApproxCountDistinct(_) => "approx_count_distinct",
                     _ => "distinct aggregate",
                 };
@@ -229,33 +232,6 @@ fn bind_aggregate_projection(
             }
             state.named_aggregates.push(named_aggregate.clone());
             state.named_list.push(named.clone());
-        }
-        types::Aggregate::Sum(named) => {
-            let nnn = named.clone();
-            match &named {
-                types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
-                    return Err(ParseError::InvalidArguments("sum".to_string()));
-                }
-                types::Named::Expression(expr, opt_name) => match expr {
-                    types::Expression::Variable(path_expr) => {
-                        let l = path_expr.path_segments.last().unwrap();
-                        let p = match l {
-                            PathSegment::AttrName(_) => PathExpr::new(vec![l.clone()]),
-                            PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
-                                PathExpr::new(vec![PathSegment::AttrName(format!("_{offset}"))])
-                            }
-                        };
-                        let n = types::Named::Expression(types::Expression::Variable(p), opt_name.clone());
-                        named_aggregate.aggregate = types::Aggregate::Sum(n);
-                        state.named_aggregates.push(named_aggregate);
-                        state.named_list.push(nnn);
-                    }
-                    _ => {
-                        state.named_aggregates.push(named_aggregate.clone());
-                        state.named_list.push(named.clone());
-                    }
-                },
-            }
         }
         types::Aggregate::PercentileDisc(_, column_name, _) | types::Aggregate::ApproxPercentile(_, column_name, _) => {
             state.named_aggregates.push(named_aggregate.clone());
@@ -281,7 +257,7 @@ pub(super) fn bind_select_clause(
             if select_exprs.is_empty() {
                 return Ok(root);
             }
-            for (offset, select_expr) in select_exprs.iter().enumerate() {
+            for select_expr in &select_exprs {
                 let aggregate = match parse_aggregate_ctx(plan_ctx, select_expr) {
                     Ok(aggregate) => Some(aggregate),
                     Err(ParseError::NotAggregateFunction | ParseError::TypeMismatch) => None,
@@ -289,9 +265,9 @@ pub(super) fn bind_select_clause(
                 };
                 if let Some(named_aggregate) = aggregate {
                     let out_name = named_aggregate.name_opt.clone().unwrap_or_else(|| {
-                        format!("_{}", state.resolved_group_by.len() + state.named_aggregates.len() + 1)
+                        unnamed_column(state.resolved_group_by.len() + state.named_aggregates.len())
                     });
-                    bind_aggregate_projection(named_aggregate, offset, aggregate_inputs, state)?;
+                    bind_aggregate_projection(named_aggregate, aggregate_inputs, state)?;
                     state.select_output_names.push(out_name);
                 } else {
                     let named = if let Some(prefix) = super::qualified_star_prefix(select_expr) {
@@ -364,9 +340,9 @@ pub(super) fn bind_select_clause(
                         let name = match &*e {
                             types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
                                 ast::PathSegment::AttrName(s) => Some(s.clone()),
-                                _ => Some(format!("_{idx}")),
+                                _ => Some(unnamed_column(idx)),
                             },
-                            _ => Some(format!("_{idx}")),
+                            _ => Some(unnamed_column(idx)),
                         };
                         state.named_list.push(types::Named::Expression(*e, name));
                     }

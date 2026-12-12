@@ -163,7 +163,7 @@ impl RecordStream for GroupByStream {
                         ast::PathSegment::AttrName(s) => fields.push(s.clone()),
                         ast::PathSegment::ArrayIndex(_, _)
                         | ast::PathSegment::Wildcard
-                        | ast::PathSegment::WildcardAttr => fields.push(format!("_{}", position_idx + 1)),
+                        | ast::PathSegment::WildcardAttr => fields.push(common::unnamed_column(position_idx)),
                     }
                 }
             }
@@ -171,8 +171,7 @@ impl RecordStream for GroupByStream {
                 if let Some(ref field_name) = def.name {
                     fields.push(field_name.clone());
                 } else {
-                    let idx = fields.len() + 1;
-                    fields.push(format!("_{}", idx));
+                    fields.push(common::unnamed_column(fields.len()));
                 }
             }
 

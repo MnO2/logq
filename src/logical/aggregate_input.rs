@@ -1,6 +1,7 @@
 //! Bind aggregates to their projected arguments without overwriting grouping keys.
 
 use super::types::{Aggregate, Expression, Named};
+use crate::common::unnamed_column;
 use crate::syntax::ast::{PathExpr, PathSegment, SelectStatement};
 use hashbrown::HashSet;
 
@@ -38,12 +39,12 @@ impl InputSlots {
             }
             _ => return None,
         };
-        let output = alias.unwrap_or_else(|| format!("_{}", projections.len()));
+        let output = alias.unwrap_or_else(|| unnamed_column(projections.len()));
         let collision = projections.iter().enumerate().any(|(index, previous)| {
             let Named::Expression(previous, alias) = previous else {
                 return false;
             };
-            let previous_output = alias.clone().unwrap_or_else(|| format!("_{index}"));
+            let previous_output = alias.clone().unwrap_or_else(|| unnamed_column(index));
             previous_output == output && (previous != &expression || !matches!(expression, Expression::Variable(_)))
         });
         let needs_variable_binding = matches!(&expression, Expression::Variable(path)

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::common::types::{DataSource, Variables};
+use crate::common::unnamed_column;
 use crate::execution::batch::BatchStream;
 use crate::execution::batch_project::BatchExpressionOperator;
 use crate::execution::field_analysis::JsonProjection;
@@ -512,9 +513,9 @@ impl Node {
                         Named::Expression(_, Some(alias)) => alias.clone(),
                         Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
                             Some(PathSegment::AttrName(name)) => name.clone(),
-                            _ => format!("_{idx}"),
+                            _ => unnamed_column(idx),
                         },
-                        Named::Expression(_, None) => format!("_{idx}"),
+                        Named::Expression(_, None) => unnamed_column(idx),
                         Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
                     })
                     .collect();
@@ -532,7 +533,7 @@ impl Node {
                     names.push(
                         agg.name_opt
                             .clone()
-                            .unwrap_or_else(|| format!("_{}", fields.len() + idx + 1)),
+                            .unwrap_or_else(|| unnamed_column(fields.len() + idx)),
                     );
                 }
                 Some(names)

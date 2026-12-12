@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::common::types::{DataSource, Value, Variables};
+use crate::common::unnamed_column;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
 use crate::execution::batch_scan::BatchScanOperator;
 use crate::execution::log_schema::LogSchema;
@@ -69,7 +70,7 @@ impl Node {
             .iter()
             .enumerate()
             .map(|(index, projection)| match projection {
-                Named::Expression(_, alias) => Some(alias.clone().unwrap_or_else(|| format!("_{index}"))),
+                Named::Expression(_, alias) => Some(alias.clone().unwrap_or_else(|| unnamed_column(index))),
                 Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
             })
             .collect();

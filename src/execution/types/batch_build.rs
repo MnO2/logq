@@ -615,10 +615,11 @@ impl Node {
             if !crate::execution::pipeline::planner::is_simple_projection(named_list, ctx.options.scoped_projections));
         if keys.is_empty() && aggregates.len() == 1 && !computed {
             if let Some(scan_agg) = Self::detect_scan_aggregation(&aggregates[0]) {
+                let names = crate::execution::batch_groupby::output_names(keys, aggregates);
                 if let Some(scan_result) = Self::try_build_scan_with_aggregation(
                     source,
                     &scan_agg,
-                    aggregates[0].name_opt.as_deref().unwrap_or("_1"),
+                    &names[0],
                     ctx.variables,
                     ctx.registry,
                     ctx.options.threads,

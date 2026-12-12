@@ -3550,7 +3550,7 @@ fn order_by_sorts_by_input_columns_outside_the_select_list() {
         ),
         (
             "select id, v + 1 from it order by k desc, v",
-            r#"[{"id":"b","_1":4},{"id":"a","_1":2},{"id":"c","_1":3}]"#,
+            r#"[{"id":"b","_2":4},{"id":"a","_2":2},{"id":"c","_2":3}]"#,
         ),
         // An output name shadows the input column of the same name only as a whole name: the
         // path `n.x` is the input's `n.x`, not the selected `m.x` (DuckDB and PostgreSQL agree).
@@ -4321,7 +4321,7 @@ fn batch_a_correctness_and_safety_regressions() {
     assert_jsonl_pipelines_match_expected(
         rows,
         "select value [coalesce(null, a)] from it",
-        serde_json::json!([{"_0": 1}, {"_0": 3}, {"_0": 2}]),
+        serde_json::json!([{"_1": 1}, {"_1": 3}, {"_1": 2}]),
     );
 
     // 3. format_number keeps exact i64 precision and rejects huge decimal places without OOM.
@@ -8550,5 +8550,78 @@ fn verified_optimizer_having_count_pushdown_and_join_semifilter() {
             !res.status.success(),
             "semi-filter on {join_kw} suppressed UNKNOWN AND error"
         );
+    }
+}
+
+/// An output column the query does not name is `_N`, where N is its position in the SELECT list,
+/// whatever computes it: a scalar projection, a GROUP BY key, or an aggregate. Keys used to be
+/// numbered by their position in GROUP BY and scalars from zero, so `SELECT count(*), id + 1 ...
+/// GROUP BY id + 1` called both columns `_1` and returned only one.
+#[test]
+fn unnamed_output_columns_are_numbered_by_select_position() {
+    let rows = &[r#"{"id":1,"s":"a"}"#, r#"{"id":1,"s":"b"}"#, r#"{"id":2,"s":"a"}"#];
+    for (sql, expected) in [
+        // No column is lost, and a key is named by where it is selected.
+        (
+            "select count(*), id+1 from it group by id+1",
+            r#"[{"_1":2,"_2":2},{"_1":1,"_2":3}]"#,
+        ),
+        (
+            "select id+1, count(*) from it group by id+1 order by 1",
+            r#"[{"_1":2,"_2":2},{"_1":3,"_2":1}]"#,
+        ),
+        (
+            "select count(*) + 1, id+1 from it group by id+1",
+            r#"[{"_1":3,"_2":2},{"_1":2,"_2":3}]"#,
+        ),
+        (
+            "select id+1, count(*) + 1, upper(s) from it group by upper(s), id+1",
+            r#"[{"_1":2,"_2":2,"_3":"A"},{"_1":2,"_2":2,"_3":"B"},{"_1":3,"_2":2,"_3":"A"}]"#,
+        ),
+        (
+            "select id+1, s, count(*) from it group by s, id+1",
+            r#"[{"_1":2,"s":"a","_3":1},{"_1":2,"s":"b","_3":1},{"_1":3,"s":"a","_3":1}]"#,
+        ),
+        (
+            "select id+1, count(*), id+1 from it group by id+1",
+            r#"[{"_1":2,"_2":2,"_3":2},{"_1":3,"_2":1,"_3":3}]"#,
+        ),
+        ("select count(*), sum(id) from it", r#"[{"_1":3,"_2":4}]"#),
+        // A key that is not selected takes no visible name, so `_1` is the count.
+        ("select count(*) from it group by id+1 having _1 > 1", r#"[{"_1":2}]"#),
+        // Scalars count the same way.
+        (
+            "select id+1, s, id*2 from it",
+            r#"[{"_1":2,"s":"a","_3":2},{"_1":2,"s":"b","_3":2},{"_1":3,"s":"a","_3":4}]"#,
+        ),
+        ("select *, id+1 from it where id = 2", r#"[{"id":2,"s":"a","_2":3}]"#),
+        ("select value [id, id+1] from it where id = 2", r#"[{"id":2,"_2":3}]"#),
+        ("select (select max(id) from it) from it limit 1", r#"[{"_1":2}]"#),
+        // The names are columns of the output like any other.
+        (
+            "select _1, _2 from (select id+1, upper(s) from it) q order by _2 desc, _1 desc",
+            r#"[{"_1":2,"_2":"B"},{"_1":3,"_2":"A"},{"_1":2,"_2":"A"}]"#,
+        ),
+        (
+            "select id+1, s from it union select id+2, s from it order by _1, s",
+            r#"[{"_1":2,"s":"a"},{"_1":2,"s":"b"},{"_1":3,"s":"a"},{"_1":3,"s":"b"},{"_1":4,"s":"a"}]"#,
+        ),
+        (
+            "select count(*), id+1 from it group by id+1 order by 2 desc",
+            r#"[{"_1":1,"_2":3},{"_1":2,"_2":2}]"#,
+        ),
+        // A written name stays: the unnamed column beside it gives way.
+        ("select id as _2, id+1 from it where id = 2", r#"[{"_2":2,"__2":3}]"#),
+        (
+            "select id+1 as _2, count(*) from it group by id+1",
+            r#"[{"_2":2,"__2":2},{"_2":3,"__2":1}]"#,
+        ),
+        // A key named in GROUP BY keeps that name.
+        (
+            "select count(*), id+1 from it group by id+1 as k",
+            r#"[{"_1":2,"k":2},{"_1":1,"k":3}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(rows, sql, serde_json::from_str(expected).unwrap());
     }
 }
