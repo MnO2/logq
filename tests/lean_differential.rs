@@ -2007,11 +2007,15 @@ fn same_multiset(model: &[Vec<M>], columns: &[String], actual: &[Json]) -> bool 
 /// The model's name (`showError` in `lean/Main.lean`) for the error the CLI reported. A runtime
 /// error's diagnostic starts with `error: MESSAGE`, where MESSAGE is the Display text of the
 /// `ExpressionError` (`src/execution/types/error.rs`) or `AggregateError`
-/// (`src/execution/types/aggregate.rs`). Any other message, such as `Aggregate Error` or `Key Not Found`, has no model kind and never matches.
+/// (`src/execution/types/aggregate.rs`). Rejected arguments are followed by the call they were
+/// passed to, which the model does not name. Any other message, such as `Aggregate Error` or `Key Not Found`, has no model kind and never matches.
 fn error_kind(stderr: &str) -> Option<&'static str> {
-    match stderr.lines().next()?.strip_prefix("error: ")? {
+    let message = stderr.lines().next()?.strip_prefix("error: ")?;
+    if message.starts_with("Invalid Arguments: ") {
+        return Some("invalid-arguments");
+    }
+    match message {
         "Type Mismatch" => Some("type-mismatch"),
-        "Invalid Arguments" => Some("invalid-arguments"),
         "Numeric result exceeds the 64-bit integer range" => Some("numeric-overflow"),
         "Invalid Type" => Some("invalid-type"),
         "scalar subquery returned more than one row" => Some("subquery-rows"),

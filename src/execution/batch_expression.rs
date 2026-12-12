@@ -191,7 +191,7 @@ impl BoundExpression {
                 let result = function
                     .as_ref()
                     .ok_or(ExpressionError::UnknownFunction)
-                    .and_then(|function| function.call(values));
+                    .and_then(|function| function.evaluate(values));
                 // Keep allocation capacity, but not the last row's owned
                 // string/object arguments when a later branch skips this call.
                 values.clear();
@@ -810,7 +810,8 @@ mod tests {
             let expression = arithmetic(name, variable("x"), float_literal(0.5));
             let mut bound = BoundExpression::bind(&expression, &schema, &Variables::new(), &registry);
             assert!(bound.float_arithmetic_column(&batch).is_none());
-            assert_eq!(bound.evaluate(&batch, 0), Err(ExpressionError::TypeMismatch));
+            let error = bound.evaluate(&batch, 0).unwrap_err();
+            assert_eq!(error.cause(), &ExpressionError::TypeMismatch);
         }
         let registry = crate::functions::register_all().unwrap();
         for expression in [

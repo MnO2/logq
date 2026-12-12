@@ -145,8 +145,7 @@ impl Expression {
                     }
                 }
 
-                let return_value: Value = registry.call(name, &values)?;
-                Ok(return_value)
+                registry.evaluate(name, &values)
             }
             Expression::Branch(branches, else_expr) => {
                 for (formula, then_expr) in branches {

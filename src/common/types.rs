@@ -106,6 +106,25 @@ pub enum Value {
     Array(Vec<Value>),
 }
 
+impl Value {
+    /// The name of this value's type, as the `typeof` function gives it.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            Value::Int(_) => "integer",
+            Value::Float(_) => "float",
+            Value::String(_) => "string",
+            Value::Boolean(_) => "boolean",
+            Value::Null => "null",
+            Value::Missing => "missing",
+            Value::DateTime(_) => "datetime",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            Value::HttpRequest(_) => "http_request",
+            Value::Host(_) => "host",
+        }
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {

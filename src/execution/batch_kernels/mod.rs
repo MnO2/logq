@@ -17,13 +17,15 @@
 //! kernel that finds a failing row moves the frontier there. Whatever is evaluated afterwards
 //! only looks at earlier rows, so the frontier ends on the first row that fails, holding the
 //! error of the first subexpression that fails on that row: the pair the row evaluator stops
-//! at. `lean/Logq/Kernel.lean` proves this (`frontier_eq_rowMajor`), and that the conditions
+//! at. A function's kernel reports only which row fails: the error is the one the function
+//! itself raises on that row's arguments, which names the call.
+//! `lean/Logq/Kernel.lean` proves this (`frontier_eq_rowMajor`), and that the conditions
 //! (`truthColumn_spec`), `CASE` on selection masks (`caseColumn_spec`) and the checked `Int64`
 //! kernel (`arithColumn_spec`) keep it. The other kernels are tested against the bound row
 //! evaluator on every value kind (the tests of this module).
 
 use crate::common::types::{Value, Variables};
-use crate::execution::batch::{ColumnBatch, ColumnScope, TypedColumn};
+use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ColumnScope, TypedColumn};
 use crate::execution::batch_expression::{BoundExpression, BoundFormula};
 use crate::execution::types::{ExpressionError, Formula};
 use crate::functions::FunctionRegistry;
@@ -100,6 +102,14 @@ pub(crate) enum Operand<'a> {
 }
 
 impl Operand<'_> {
+    /// This operand's value on `row`, which must be active and before the frontier.
+    fn value(&self, row: usize) -> Value {
+        match self {
+            Operand::Scalar(value) => value.clone(),
+            Operand::Column(column) => BatchToRowAdapter::extract_value(column, row),
+        }
+    }
+
     /// The output column of a projection: this operand on the active rows, MISSING elsewhere
     /// (what the row evaluator leaves in the rows it does not evaluate).
     pub(crate) fn into_output(self, len: usize, active: &Bitmap) -> TypedColumn {
@@ -273,7 +283,7 @@ impl BoundExpression {
                             Operand::Column(_) => unreachable!("all operands are scalars"),
                         })
                         .collect();
-                    return Some(Operand::Scalar(match function.call(&values) {
+                    return Some(Operand::Scalar(match function.evaluate(&values) {
                         Ok(value) => value,
                         Err(error) => {
                             if let Some(row) = first_set_below(active, frontier.limit()) {
@@ -283,6 +293,7 @@ impl BoundExpression {
                         }
                     }));
                 }
+                let evaluated = frontier.limit();
                 let column = match kernel {
                     BuiltinKernel::Lower | BuiltinKernel::Upper => {
                         let [Operand::Column(column)] = operands.as_slice() else {
@@ -476,6 +487,13 @@ impl BoundExpression {
                         date_component_column(kernel, column, len, active, frontier)?
                     }
                 };
+                if frontier.limit() < evaluated {
+                    let row = frontier.limit();
+                    let values: Vec<Value> = operands.iter().map(|operand| operand.value(row)).collect();
+                    let error = function.evaluate(&values).err();
+                    debug_assert!(error.is_some(), "{kernel:?} fails on {values:?}, its function does not");
+                    frontier.error = error.or(frontier.error.take());
+                }
                 Some(Operand::Column(Cow::Owned(column)))
             }
             Self::Cast(inner, kind) => {

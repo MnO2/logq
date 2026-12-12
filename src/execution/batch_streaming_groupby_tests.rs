@@ -76,24 +76,20 @@ fn streaming_invalid_interval_is_lazy_for_empty_null_and_missing_input() {
         assert_eq!(BatchToRowAdapter::extract_value(&batch.columns[0], 0), Value::Null);
     }
     let mut wrong_type = make_operator(vec![Value::Int(1)], "invalid");
-    assert!(matches!(
-        wrong_type.next_batch(),
-        Err(StreamError::Expression(
-            crate::execution::types::ExpressionError::InvalidArguments
-        ))
-    ));
+    assert_eq!(
+        wrong_type.next_batch().err().unwrap().to_string(),
+        "Invalid Arguments: time_bucket('invalid', 1)"
+    );
     let mut invalid_interval = make_operator(
         vec![Value::DateTime(
             chrono::DateTime::parse_from_rfc3339("2026-04-07T10:01:00Z").unwrap(),
         )],
         "0s",
     );
-    assert!(matches!(
-        invalid_interval.next_batch(),
-        Err(StreamError::Expression(
-            crate::execution::types::ExpressionError::TimeIntervalZero
-        ))
-    ));
+    assert_eq!(
+        invalid_interval.next_batch().err().unwrap().to_string(),
+        "Zero TimeInterval"
+    );
 }
 
 #[test]
@@ -300,7 +296,7 @@ fn rows_before_a_failing_bucket_are_grouped_before_its_error() {
     );
     assert_eq!(
         error(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
-        "Invalid Arguments"
+        "Invalid Arguments: time_bucket('5 minutes', 'bad')"
     );
 }
 

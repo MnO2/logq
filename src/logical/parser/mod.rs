@@ -404,6 +404,34 @@ fn fixed_schema_for_query(
     binder::fixed_schema_for_sources(data_sources, uses_cte_or_sub)
 }
 
+/// The first function the SELECT list calls that does not exist or takes another number of
+/// arguments.
+fn invalid_call_in_select(query: &ast::SelectStatement, registry: &FunctionRegistry) -> Option<ParseError> {
+    fn find(expression: &ast::Expression, registry: &FunctionRegistry) -> Option<ParseError> {
+        if let ast::Expression::FuncCall(name, arguments, _) = expression {
+            if !is_aggregate_name(name) {
+                if let Err(error) = registry.validate(name, arguments.len()) {
+                    return Some(ParseError::from(error));
+                }
+            }
+        }
+        let mut found = None;
+        expression.for_each_child(|child| {
+            if found.is_none() {
+                found = find(child, registry);
+            }
+        });
+        found
+    }
+    let ast::SelectClause::SelectExpressions(items) = &query.select_clause else {
+        return None;
+    };
+    items.iter().find_map(|item| match item {
+        ast::SelectExpression::Expression(expression, _) => find(expression, registry),
+        ast::SelectExpression::Star => None,
+    })
+}
+
 fn order_expr_may_reference_key(expr: &ast::Expression, key_name: &str, raw_attr: Option<&str>) -> bool {
     if let ast::Expression::Column(path) = expr {
         if path.path_segments.iter().any(|seg| match seg {
@@ -446,7 +474,13 @@ fn parse_query_with_ctes(
     select_names::name_select_items(&mut query);
     let include_table_scopes = single_table_scope_needed(&query);
     let fixed_schema = fixed_schema_for_query(&query, &data_sources, ctes);
-    let compound_select = super::having::rewrite_compound_select(&mut query, fixed_schema.as_ref())?;
+    let compound_select = match super::having::rewrite_compound_select(&mut query, fixed_schema.as_ref()) {
+        // An expression can also miss the GROUP BY keys because it calls no such function.
+        Err(ParseError::GroupByFieldsMismatch) => {
+            return Err(invalid_call_in_select(&query, &registry).unwrap_or(ParseError::GroupByFieldsMismatch));
+        }
+        rewritten => rewritten?,
+    };
     let having_rewrite = super::having::rewrite(&mut query, fixed_schema.as_ref())?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 

@@ -78,7 +78,10 @@ fn failing_row_passes_the_rows_before_it_and_raises_its_error_next() {
     assert_eq!(rows, [0]);
     assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 0), Value::Int(2));
     // The child has no more batches: the error must not need another pull.
-    assert_eq!(operator.next_batch().err().unwrap().to_string(), "Invalid Arguments");
+    assert_eq!(
+        operator.next_batch().err().unwrap().to_string(),
+        "Invalid Arguments: 'a' + 1"
+    );
 
     // An earlier SELECT-list column of the same row fails first.
     let cast = Named::Expression(Expression::Cast(Box::new(field("x")), CastType::Int), Some("c".into()));
@@ -159,7 +162,10 @@ fn kernel_failures_keep_row_then_select_list_order_with_row_evaluated_expression
         ],
         registry.clone(),
     );
-    assert_eq!(operator.next_batch().err().unwrap().to_string(), "Invalid Arguments");
+    assert_eq!(
+        operator.next_batch().err().unwrap().to_string(),
+        "Invalid Arguments: lower(3)"
+    );
     assert_eq!(
         std::mem::take(&mut *calls.lock().unwrap()),
         vec![(Value::Int(0), Value::String("one".into()))]

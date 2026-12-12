@@ -111,6 +111,9 @@ pub enum ReaderError {
     ParseHttpRequest(#[from] common::types::ParseHttpRequestError),
     #[error("{0}")]
     ParseJson(#[from] serde_json::Error),
+    /// A JSONL line that holds another JSON value than an object (`json_reader::line_error`).
+    #[error("{0}")]
+    JsonRecord(&'static str),
     #[error("{0}")]
     CsvParse(String),
     #[error("{0}")]
@@ -156,7 +159,8 @@ impl ReaderError {
             ReaderError::ParseUrl(err) => err.to_string(),
             ReaderError::ParseHost(_) => "invalid host field".to_string(),
             ReaderError::ParseHttpRequest(_) => "invalid HTTP request field".to_string(),
-            ReaderError::ParseJson(_) => "invalid JSON input".to_string(),
+            ReaderError::ParseJson(_) => json_reader::INVALID_JSON.to_string(),
+            ReaderError::JsonRecord(detail) => detail.to_string(),
             ReaderError::CsvParse(_) => "invalid CSV/TSV input".to_string(),
             ReaderError::RegexFormat(err) => match err {
                 RegexFormatError::LineMismatch
@@ -524,7 +528,13 @@ impl<R: io::Read> RecordRead for Reader<R> {
                     Err(_) if self.error_tracker.is_skip() => {
                         self.error_tracker.record_skipped();
                     }
-                    Err(e) => return Err(self.wrap_line_err(e.into())),
+                    Err(e) => {
+                        let error = match json_reader::line_error(&self.buf) {
+                            json_reader::INVALID_JSON => ReaderError::ParseJson(e),
+                            detail => ReaderError::JsonRecord(detail),
+                        };
+                        return Err(self.wrap_line_err(error));
+                    }
                 }
             }
         }

@@ -586,3 +586,241 @@ fn diagnostics_handle_nested_oom_multiline_from_comment_agg_and_cte_bomb() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("plan size limit"), "{stderr:#?}");
 }
+
+/// Runs `sql` over the JSONL `rows` on one thread, on the parallel scan and on the row pipeline,
+/// which must report the same error, and returns it.
+fn runtime_error(rows: &str, sql: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.jsonl");
+    std::fs::write(&path, rows).unwrap();
+    let run = |source: &str, args: &[&str], env: (&str, &str)| {
+        let stdin = std::fs::File::open(&path).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "ndjson", "--table", &format!("it:jsonl={source}")])
+            .args(args)
+            .arg(sql)
+            .env(env.0, env.1)
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{sql} must fail");
+        String::from_utf8(output.stderr).unwrap().replace(source, "SOURCE")
+    };
+    let file = path.display().to_string();
+    let one = run(&file, &["--threads", "1"], ("LOGQ_UNUSED", "1"));
+    let parallel = run(&file, &["--threads", "3"], ("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1"));
+    let row = run("stdin", &["--threads", "1"], ("LOGQ_STDIN_ROW_READER", "1"));
+    assert_eq!(parallel, one, "{sql}: the parallel scan reports another error");
+    assert_eq!(row, one, "{sql}: the row pipeline reports another error");
+    one
+}
+
+/// The line under the query that carries the caret, as the text of the query it marks.
+fn marked(error: &str, sql: &str) -> String {
+    let caret = error.lines().find(|line| line.contains('^')).expect("a caret");
+    let source = error.lines().find(|line| line.contains(sql)).expect("the query");
+    let column = caret.chars().position(|c| c == '^').unwrap();
+    let length = caret.chars().skip(column).take_while(|c| "^~".contains(*c)).count();
+    source.chars().skip(column).take(length).collect()
+}
+
+/// A function or operator that rejects its arguments is shown with them, and the caret is under
+/// its call. Only `cast` and the first operator of the query were ever marked, so most
+/// functions were blamed on the `select` in column 1.
+#[test]
+fn rejected_calls_name_the_function_and_mark_it() {
+    let rows = "{\"id\":1,\"s\":\"x\",\"ts\":\"2024-01-15T08:15:30Z\",\"o\":{\"k\":1},\"big\":9223372036854775807}\n";
+    for (sql, message, at) in [
+        ("select id, abs(s) from it", "Invalid Arguments: abs('x')", "abs"),
+        (
+            "select id - 1, substring(id, 2, 'x') from it",
+            "Invalid Arguments: substring(1, 2, 'x')",
+            "substring",
+        ),
+        (
+            "select id, regexp_like(s, '(') from it",
+            "Invalid Arguments: regexp_like('x', '(')",
+            "regexp_like",
+        ),
+        (
+            "select id from it where ceil(s) > 1",
+            "Invalid Arguments: ceil('x')",
+            "ceil",
+        ),
+        (
+            "select id from it order by abs(o)",
+            "Invalid Arguments: abs(object)",
+            "abs",
+        ),
+        ("select max(abs(s)) from it", "Invalid Arguments: abs('x')", "abs"),
+        (
+            "select id, time_bucket('5x', ts) from it",
+            "Unknown Time Unit",
+            "time_bucket",
+        ),
+        (
+            "select id, date_add('bogus', 1, ts) from it",
+            "Invalid Arguments: date_add('bogus', 1, '2024-01-15T08:15:30Z')",
+            "date_add",
+        ),
+        (
+            "select id, date_trunc('day', s) from it",
+            "Invalid Arguments: date_trunc('day', 'x')",
+            "date_trunc",
+        ),
+        // An operator is written as in the query, and is found beside others.
+        ("select id - 1, s + 1 from it", "Invalid Arguments: 'x' + 1", "+"),
+        ("select id * 2, id || s from it", "Invalid Arguments: 1 || 'x'", "||"),
+        ("select id - 1, -s from it", "Invalid Arguments: -'x'", "-"),
+        (
+            "select id + 1, big * 2 from it",
+            "Numeric result exceeds the 64-bit integer range",
+            "*",
+        ),
+        // A column that shares the function's name is not the call.
+        ("select s as abs, abs(s) from it", "Invalid Arguments: abs('x')", "abs"),
+    ] {
+        let error = runtime_error(rows, sql);
+        assert_eq!(
+            error.lines().next(),
+            Some(format!("error: {message}").as_str()),
+            "{sql}"
+        );
+        assert_eq!(marked(&error, sql), at, "{sql}: {error}");
+        assert!(!error.contains("--> query:1:1\n"), "{sql}: {error}");
+    }
+    for (sql, column) in [
+        ("select s as abs, abs(s) from it", 18),
+        // A sign is no subtraction, and the sign of an exponent is no operator.
+        ("select id - 1, -s from it", 16),
+        ("select -id, s - 1 from it", 15),
+        ("select id * 1e-5, s - 1 from it", 21),
+        // Nor is anything in a string or a comment.
+        ("select 'a - b' as t, s - 1 from it -- s - 1", 24),
+    ] {
+        let error = runtime_error(rows, sql);
+        assert!(error.contains(&format!("--> query:1:{column}\n")), "{sql}: {error}");
+    }
+}
+
+/// The arguments shown are the failing row's, so every pipeline must write a log field alike.
+#[test]
+fn rejected_log_fields_are_shown_alike_on_every_pipeline() {
+    for (sql, call) in [
+        (
+            "select abs(timestamp) from it",
+            "abs(timestamp '2019-06-07T18:45:33.559871+00:00')",
+        ),
+        (
+            "select lower(client_and_port) from it",
+            "lower(host '78.168.134.92:4586')",
+        ),
+        (
+            "select elbname, upper(request) from it",
+            "upper(http_request 'GET https://example.com:443/ HTTP/1.1')",
+        ),
+        // Long text is cut.
+        (
+            "select abs(user_agent) from it",
+            "abs('Mozilla/5.0 (Windows NT 5.1) AppleWebKit/537.36 (KHTML, like…')",
+        ),
+    ] {
+        for (source, env) in [
+            ("data/AWSELB.log", ("LOGQ_UNUSED", "1")),
+            ("data/AWSELB.log", ("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1")),
+            ("stdin", ("LOGQ_STDIN_ROW_READER", "1")),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_logq"))
+                .args(["query", "--threads", "3", "--table", &format!("it:elb={source}"), sql])
+                .env(env.0, env.1)
+                .stdin(std::fs::File::open("data/AWSELB.log").unwrap())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr.lines().next(),
+                Some(format!("error: Invalid Arguments: {call}").as_str()),
+                "{sql} ({env:?})"
+            );
+        }
+    }
+}
+
+/// A grouped query that calls an unknown function, or one with the wrong number of arguments,
+/// was told that its SELECT list does not match GROUP BY.
+#[test]
+fn grouped_queries_report_the_wrong_function_first() {
+    for (sql, message, at) in [
+        (
+            "select a, nosuchfn(b) from it group by a",
+            "Unknown function 'nosuchfn'",
+            "nosuchfn",
+        ),
+        (
+            "select a, count(*), round(nosuchfn(b)) from it group by a",
+            "Unknown function 'nosuchfn'",
+            "nosuchfn",
+        ),
+        (
+            "select nosuchfn(b), count(*) from it group by a",
+            "Unknown function 'nosuchfn'",
+            "nosuchfn",
+        ),
+        (
+            "select nosuchfn(a), b from it group by a",
+            "Unknown function 'nosuchfn'",
+            "nosuchfn",
+        ),
+        (
+            "select a, upper(b, 1) from it group by a",
+            "Invalid Arguments: upper expects 1 argument(s), got 2",
+            "upper",
+        ),
+    ] {
+        let error = run_query(sql);
+        assert_eq!(
+            error.lines().next(),
+            Some(format!("error: {message}").as_str()),
+            "{sql}"
+        );
+        assert_eq!(marked(&error, sql), at, "{sql}: {error}");
+    }
+    // With its functions in order, the mismatch is the error.
+    let error = run_query("select a, upper(b) from it group by a");
+    assert!(error.contains("Group By statement mismatch"), "{error}");
+}
+
+/// A line that is JSON, but not an object, is not called invalid JSON.
+#[test]
+fn json_lines_that_are_not_objects_say_what_they_are() {
+    for (line, found) in [
+        ("[1,2]", "an array"),
+        ("  [ {\"a\":1} ]", "an array"),
+        ("\"text\"", "a string"),
+        ("-12.5", "a number"),
+        ("true", "a boolean"),
+        ("null", "null"),
+    ] {
+        for sql in [
+            "select a from it",
+            "select * from it",
+            "select count(*) from it",
+            "select a from it limit 5",
+        ] {
+            let error = runtime_error(&format!("{{\"a\":1}}\n{line}\n{{\"a\":2}}\n"), sql);
+            assert_eq!(
+                error.trim_end(),
+                format!("error: Reader Error: SOURCE:2: expected a JSON object, found {found}"),
+                "{line}: {sql}"
+            );
+        }
+    }
+    for line in ["[1,2", "{\"a\":}", "{\"a\":1} {\"a\":2}", "nul", "{\"a\":1e999}"] {
+        let error = runtime_error(&format!("{line}\n"), "select a from it");
+        assert_eq!(
+            error.trim_end(),
+            "error: Reader Error: SOURCE:1: invalid JSON input",
+            "{line}"
+        );
+    }
+}

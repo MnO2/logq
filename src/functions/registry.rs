@@ -40,24 +40,27 @@ pub struct FunctionDef {
 }
 
 impl FunctionDef {
+    /// Apply the NULL policy, then the function.
     fn call(&self, args: &[Value]) -> ExpressionResult<Value> {
-        match self.null_handling {
-            NullHandling::Propagate => {
-                let mut has_null = false;
-                for arg in args {
-                    match arg {
-                        Value::Missing => return Ok(Value::Missing),
-                        Value::Null => has_null = true,
-                        _ => {}
-                    }
+        if self.null_handling == NullHandling::Propagate {
+            let mut has_null = false;
+            for arg in args {
+                match arg {
+                    Value::Missing => return Ok(Value::Missing),
+                    Value::Null => has_null = true,
+                    _ => {}
                 }
-                if has_null {
-                    return Ok(Value::Null);
-                }
-                (self.func)(args)
             }
-            NullHandling::Custom => (self.func)(args),
+            if has_null {
+                return Ok(Value::Null);
+            }
         }
+        (self.func)(args)
+    }
+
+    /// [`Self::call`] as part of a query's expression: its error shows this call.
+    fn evaluate(&self, args: &[Value]) -> ExpressionResult<Value> {
+        self.call(args).map_err(|error| error.in_call(&self.name, args))
     }
 }
 
@@ -114,8 +117,9 @@ pub(crate) enum BuiltinKernel {
 pub(crate) struct ResolvedFunction(Arc<RegisteredFunction>);
 
 impl ResolvedFunction {
-    pub(crate) fn call(&self, args: &[Value]) -> ExpressionResult<Value> {
-        self.0.definition.call(args)
+    /// Evaluate a call of a query's expression; an error shows the call ([`ExpressionError::Call`]).
+    pub(crate) fn evaluate(&self, args: &[Value]) -> ExpressionResult<Value> {
+        self.0.definition.evaluate(args)
     }
 
     pub(crate) fn is_builtin_plus(&self) -> bool {
@@ -245,6 +249,15 @@ impl FunctionRegistry {
         definition.call(args)
     }
 
+    /// [`Self::call`] for a query's expression; an error shows the call ([`ExpressionError::Call`]).
+    pub(crate) fn evaluate(&self, name: &str, args: &[Value]) -> ExpressionResult<Value> {
+        let definition = &self.lookup(name).ok_or(ExpressionError::UnknownFunction)?.definition;
+        if !definition.arity.accepts(args.len()) {
+            return Err(ExpressionError::InvalidArguments.in_call(&definition.name, args));
+        }
+        definition.evaluate(args)
+    }
+
     pub(crate) fn resolve(&self, name: &str) -> Option<ResolvedFunction> {
         self.lookup(name).cloned().map(ResolvedFunction)
     }
@@ -287,10 +300,19 @@ mod tests {
         assert!(first.resolve("unknown").is_none());
         drop(first);
         drop(second);
-        assert_eq!(first_handle.call(&[Value::Null, Value::Missing]), Ok(Value::Int(11)));
-        assert_eq!(second_handle.call(&[Value::Null, Value::Missing]), Ok(Value::Missing));
-        assert_eq!(second_handle.call(&[Value::Null, Value::Int(1)]), Ok(Value::Null));
-        assert_eq!(second_handle.call(&[Value::Int(1), Value::Int(2)]), Ok(Value::Int(22)));
+        assert_eq!(
+            first_handle.evaluate(&[Value::Null, Value::Missing]),
+            Ok(Value::Int(11))
+        );
+        assert_eq!(
+            second_handle.evaluate(&[Value::Null, Value::Missing]),
+            Ok(Value::Missing)
+        );
+        assert_eq!(second_handle.evaluate(&[Value::Null, Value::Int(1)]), Ok(Value::Null));
+        assert_eq!(
+            second_handle.evaluate(&[Value::Int(1), Value::Int(2)]),
+            Ok(Value::Int(22))
+        );
     }
     #[test]
     fn test_register_and_call() {

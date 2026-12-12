@@ -9,6 +9,10 @@
 
 ### Bug Fixes
 
+- **Errors name the function and the input that caused them**:
+  - A function or operator that rejects its arguments is shown with the failing row's values, and the caret is under its call: `Invalid Arguments: regexp_like('x', '(')`, `Invalid Arguments: 'x' + 1`. The caret used to be under the `select` in column 1 unless the query held a `cast` or an operator. Every pipeline reports the same text.
+  - A grouped query that calls an unknown function, or one with the wrong number of arguments, says so instead of `Group By statement mismatch`.
+  - A JSONL line that is JSON but not an object, such as `[1,2]`, is `expected a JSON object, found an array` instead of `invalid JSON input`.
 - **`substring` with a start of zero or less follows DuckDB**: the window opens where `start` says and keeps its part inside the string, so `substring('hello', 0, 2)` is `h` (was `he`), and a negative `start` counts from the end, so `substring('hello', -3, 2)` is `ll` and `substring('hello', -3)` is `llo`. Both pipelines share the rule (`substring_window`).
 - **`LIMIT` and `OFFSET` count rows in 64 bits**: values from 2^32 up to 18446744073709551615 were rejected as `unexpected input`. A larger value is still an error, and `OFFSET` now has a hint like `LIMIT`.
 - **Unnamed `SELECT` columns no longer overwrite each other**:

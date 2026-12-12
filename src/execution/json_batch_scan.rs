@@ -9,7 +9,7 @@ use crate::execution::datasource::{ErrorTracker, InputOrigin};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_column_builder::JsonColumnBuilder;
 use crate::execution::json_reader::{
-    CompiledTarget, KeyResolver, parse_targeted_columns_framed, parse_targeted_columns_window,
+    CompiledTarget, KeyResolver, line_error, parse_targeted_columns_framed, parse_targeted_columns_window,
 };
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -248,21 +248,17 @@ fn scan_line(
                 reader.consume(end + 1);
                 return Ok(ScanLineOutcome::Blank);
             }
-            let utf8 = std::str::from_utf8(&window[..=end]);
-            let is_utf8 = utf8.is_ok();
-            let parsed = utf8
-                .ok()
-                .map(|line| parse_targeted_columns_framed(line, keys, targets, columns).is_ok());
-            let kept = match (parsed, lines.as_deref_mut()) {
-                (Some(true), Some(lines)) => lines.push(&window[..=end]).map_err(ScanLineError::Other),
-                _ => Ok(()),
+            let parsed = match std::str::from_utf8(&window[..=end]) {
+                Err(_) => Err("stream did not contain valid UTF-8"),
+                Ok(line) => parse_targeted_columns_framed(line, keys, targets, columns).map_err(|_| line_error(line)),
+            };
+            let outcome = match (parsed, lines.as_deref_mut()) {
+                (Err(detail), _) => Err(ScanLineError::Line(detail)),
+                (Ok(()), Some(lines)) => lines.push(&window[..=end]).map_err(ScanLineError::Other),
+                (Ok(()), None) => Ok(()),
             };
             reader.consume(end + 1);
-            return match (is_utf8, parsed) {
-                (true, Some(true)) => kept.map(|()| ScanLineOutcome::Row),
-                (false, _) => Err(ScanLineError::Line("stream did not contain valid UTF-8")),
-                _ => Err(ScanLineError::Line("invalid JSON input")),
-            };
+            return outcome.map(|()| ScanLineOutcome::Row);
         }
     }
     spill.clear();
@@ -332,7 +328,7 @@ fn scan_line(
             None => Ok(ScanLineOutcome::Row),
         }
     } else {
-        Err(ScanLineError::Line("invalid JSON input"))
+        Err(ScanLineError::Line(line_error(line)))
     }
 }
 

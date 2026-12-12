@@ -150,6 +150,26 @@ pub(crate) struct RecordDecoder {
     roots: Option<(KeyResolver, Vec<JsonFieldProjection>)>,
 }
 
+pub(crate) const INVALID_JSON: &str = "invalid JSON input";
+
+/// Why the decoders refused `line`: it is not JSON, or it is a JSON value other than the object
+/// a record is. Only a failing or skipped line gets here.
+#[cold]
+pub(crate) fn line_error(line: &str) -> &'static str {
+    if serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
+        return INVALID_JSON;
+    }
+    match line.trim_start().bytes().next() {
+        Some(b'[') => "expected a JSON object, found an array",
+        Some(b'"') => "expected a JSON object, found a string",
+        Some(b't' | b'f') => "expected a JSON object, found a boolean",
+        Some(b'n') => "expected a JSON object, found null",
+        Some(b'-' | b'0'..=b'9') => "expected a JSON object, found a number",
+        // An object with a value the engine does not take, such as an integer beyond 64 bits.
+        _ => INVALID_JSON,
+    }
+}
+
 impl RecordDecoder {
     pub(crate) fn new(required_fields: Option<&JsonProjection>) -> Self {
         Self {

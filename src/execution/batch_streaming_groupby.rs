@@ -12,7 +12,7 @@ use crate::execution::batch::{
 };
 use crate::execution::batch_groupby::BatchGroupByOperator;
 use crate::execution::memory::MemoryTracker;
-use crate::execution::types::{ExpressionError, NamedAggregate, StreamError, StreamResult};
+use crate::execution::types::{ExpressionError, ExpressionResult, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::functions::datetime::{CompiledTimeBucket, parse_timestamp_str};
 use crate::simd::bitmap::Bitmap;
@@ -106,25 +106,28 @@ struct TimeBucketProjection {
 
 impl TimeBucketProjection {
     fn bucket(&mut self, timestamp: &Value) -> StreamResult<Value> {
-        match timestamp {
-            Value::Null => Ok(Value::Null),
-            Value::Missing => Ok(Value::Missing),
-            // A timestamp, or timestamp text (ALB's `request_creation_time`), read as the
-            // `time_bucket` function reads it: text first, then the interval.
-            other => {
-                let timestamp = match other {
-                    Value::DateTime(timestamp) => *timestamp,
-                    Value::String(text) => parse_timestamp_str(text)?,
-                    _ => return Err(StreamError::Expression(ExpressionError::InvalidArguments)),
-                };
-                // Scalar null propagation never evaluates an invalid interval
-                // for NULL/MISSING timestamps, or on an empty input stream.
-                if self.compiled.is_none() {
-                    self.compiled = Some(CompiledTimeBucket::parse(&self.interval)?);
-                }
-                Ok(Value::DateTime(self.compiled.as_ref().unwrap().apply(&timestamp)?))
-            }
+        self.evaluate_bucket(timestamp).map_err(|error| {
+            let interval = Value::String(self.interval.as_str().into());
+            StreamError::Expression(error.in_call("time_bucket", &[interval, timestamp.clone()]))
+        })
+    }
+
+    fn evaluate_bucket(&mut self, timestamp: &Value) -> ExpressionResult<Value> {
+        // A timestamp, or timestamp text (ALB's `request_creation_time`), read as the
+        // `time_bucket` function reads it: text first, then the interval.
+        let timestamp = match timestamp {
+            Value::Null => return Ok(Value::Null),
+            Value::Missing => return Ok(Value::Missing),
+            Value::DateTime(timestamp) => *timestamp,
+            Value::String(text) => parse_timestamp_str(text)?,
+            _ => return Err(ExpressionError::InvalidArguments),
+        };
+        // Scalar null propagation never evaluates an invalid interval
+        // for NULL/MISSING timestamps, or on an empty input stream.
+        if self.compiled.is_none() {
+            self.compiled = Some(CompiledTimeBucket::parse(&self.interval)?);
         }
+        Ok(Value::DateTime(self.compiled.as_ref().unwrap().apply(&timestamp)?))
     }
 }
 

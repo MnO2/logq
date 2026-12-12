@@ -3,7 +3,7 @@
 use super::*;
 use crate::common;
 use crate::execution::datasource::ReaderError;
-use std::{io, result};
+use std::{fmt, io, result};
 
 pub type EvaluateResult<T> = result::Result<T, EvaluateError>;
 
@@ -117,6 +117,94 @@ pub enum ExpressionError {
     /// A scalar subquery row (`SELECT *`) had several fields (SQL requires exactly one column).
     #[error("scalar subquery must return exactly one column")]
     SubqueryColumns,
+    /// What a function or operator raised, with the call that raised it.
+    #[error("{0}")]
+    Call(Box<CallError>),
+}
+
+/// An error of one function or operator call.
+#[derive(PartialEq, Eq, Debug)]
+pub struct CallError {
+    /// The function's registered name, `Plus` for `+` ([`Self::operator`]).
+    pub function: String,
+    /// The arguments it was called with, written as SQL literals ([`describe_argument`]).
+    pub arguments: Vec<String>,
+    pub cause: ExpressionError,
+}
+
+impl CallError {
+    /// How a query writes this call, when it is an operator's.
+    pub(crate) fn operator(&self) -> Option<&'static str> {
+        Some(match self.function.as_str() {
+            "Plus" | "UnaryPlus" => "+",
+            "Minus" | "Negate" => "-",
+            "Times" => "*",
+            "Divide" => "/",
+            "Modulo" => "%",
+            "Concat" => "||",
+            _ => return None,
+        })
+    }
+}
+
+/// An argument as the error shows it: a literal, so that its type can be read off it, and cut
+/// short when it is long. The text is the same for a row read by any pipeline.
+fn describe_argument(value: &common::types::Value) -> String {
+    use common::types::Value;
+    const MAX_CHARS: usize = 60;
+    let quoted = |text: &str| {
+        let mut shown: String = text.chars().take(MAX_CHARS).collect();
+        if shown.len() < text.len() {
+            shown.push('…');
+        }
+        format!("'{}'", shown.replace('\'', "''"))
+    };
+    match value {
+        Value::Int(number) => number.to_string(),
+        Value::Float(number) => number.to_string(),
+        Value::Boolean(value) => value.to_string(),
+        Value::String(text) => quoted(text),
+        Value::DateTime(instant) => format!("timestamp '{}'", instant.to_utc().to_rfc3339()),
+        Value::Host(host) => format!("host {}", quoted(&host.to_string())),
+        Value::HttpRequest(request) => format!("http_request {}", quoted(&request.to_string())),
+        Value::Null | Value::Missing | Value::Object(_) | Value::Array(_) => value.type_name().to_string(),
+    }
+}
+
+/// Rejected arguments are shown in their call (`Invalid Arguments: abs('x')`); any other cause
+/// says what is wrong by itself.
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.cause != ExpressionError::InvalidArguments {
+            return self.cause.fmt(f);
+        }
+        write!(f, "{}: ", self.cause)?;
+        match (self.operator(), self.arguments.as_slice()) {
+            (Some(operator), [operand]) => write!(f, "{operator}{operand}"),
+            (Some(operator), [left, right]) => write!(f, "{left} {operator} {right}"),
+            _ => write!(f, "{}({})", self.function, self.arguments.join(", ")),
+        }
+    }
+}
+
+impl ExpressionError {
+    /// This error as raised by a call of `function` with `arguments`. Only a failing query builds it.
+    #[cold]
+    pub(crate) fn in_call(self, function: &str, arguments: &[common::types::Value]) -> Self {
+        ExpressionError::Call(Box::new(CallError {
+            function: function.to_string(),
+            arguments: arguments.iter().map(describe_argument).collect(),
+            cause: self,
+        }))
+    }
+
+    /// What went wrong, whichever call it happened in.
+    pub fn cause(&self) -> &ExpressionError {
+        match self {
+            ExpressionError::Call(call) => &call.cause,
+            error => error,
+        }
+    }
 }
 
 /// A predicate evaluated as a value (`Expression::Logic`, a CASE condition) keeps its error, as

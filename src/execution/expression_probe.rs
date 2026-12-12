@@ -222,7 +222,7 @@ fn profile_float_arithmetic(config: ExpressionProbeConfig) -> ProbeResult<Expres
                         } else {
                             Value::Float(OrderedFloat(0.5))
                         };
-                        value = function.call(&[value, right])?;
+                        value = function.evaluate(&[value, right])?;
                     }
                     value
                 };
@@ -319,7 +319,7 @@ fn run_kernel(
             "registered_scalar" => {
                 let mut value = BatchToRowAdapter::extract_value(&batch.columns[0], row);
                 for _ in 0..chain {
-                    value = scalar.call(&[value, Value::Float(OrderedFloat(0.5))])?;
+                    value = scalar.evaluate(&[value, Value::Float(OrderedFloat(0.5))])?;
                 }
                 value
             }

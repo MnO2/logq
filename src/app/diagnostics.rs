@@ -230,6 +230,26 @@ fn find_identifier(query: &str, identifier: &str) -> usize {
     fallback.unwrap_or(0)
 }
 
+/// Where `name` is called: the first `name(`, else the first use of the word.
+fn function_offset(query: &str, name: &str) -> usize {
+    called_offset(query, name).unwrap_or_else(|| find_identifier(query, name))
+}
+
+fn called_offset(query: &str, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let lowered_name = name.to_ascii_lowercase();
+    sql_code_spans(query).into_iter().find_map(|(start, end)| {
+        query[start..end]
+            .to_ascii_lowercase()
+            .match_indices(&lowered_name)
+            .map(|(rel, _)| (start + rel, start + rel + name.len()))
+            .find(|&(at, after)| is_word_boundary(query, at, after) && query[after..].trim_start().starts_with('('))
+            .map(|(at, _)| at)
+    })
+}
+
 pub(super) fn render_planning_error(
     query: &str,
     error: &logical::parser::ParseError,
@@ -242,7 +262,7 @@ pub(super) fn render_planning_error(
         ParseError::UnknownFunction(name) => {
             let hint = crate::diagnostic::suggestion(name, registry.function_names())
                 .map(|candidate| format!("did you mean `{candidate}`?"));
-            (find_identifier(query, name), "unknown function", hint)
+            (function_offset(query, name), "unknown function", hint)
         }
         ParseError::UnknownTable(name, _) => {
             let hint = crate::diagnostic::suggestion(name, table_names.iter().map(String::as_str))
@@ -299,7 +319,7 @@ pub(super) fn render_planning_error(
         ParseError::InvalidArguments(details) => {
             let name = details.split_whitespace().next().unwrap_or("");
             (
-                find_identifier(query, name),
+                function_offset(query, name),
                 "invalid function arguments",
                 Some("check the function's argument count and types".to_string()),
             )
@@ -416,38 +436,80 @@ fn expression_offset(query: &str) -> usize {
             }
         }
     }
-    let mut best: Option<usize> = None;
-    for &(start, end) in &spans {
-        let slice = &query[start..end];
-        for operator in ["||", "+", "-", "*", "/", "%"] {
-            for (rel, _) in slice.match_indices(operator) {
-                let abs = start + rel;
-                if operator == "*" {
-                    // Skip wildcard `*` in `SELECT *`, `table.*`, and `COUNT(*)`.
-                    let before = query[..abs].trim_end();
-                    let after = query[abs + 1..].trim_start();
-                    let prev_word: String = before
-                        .chars()
-                        .rev()
-                        .take_while(|c| is_ident_char(*c))
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect();
-                    let is_wildcard = before.ends_with('.')
-                        || before.ends_with('(')
+    ["||", "+", "-", "*", "/", "%"]
+        .into_iter()
+        .filter_map(|operator| operator_offsets(query, operator).into_iter().next())
+        .min()
+        .unwrap_or(0)
+}
+
+/// Where the query uses `operator`, leaving out the `*` of `SELECT *`, `table.*` and `COUNT(*)`
+/// and the sign of an exponent (`1e-5`).
+fn operator_offsets(query: &str, operator: &str) -> Vec<usize> {
+    sql_code_spans(query)
+        .into_iter()
+        .flat_map(|(start, end)| {
+            query[start..end]
+                .match_indices(operator)
+                .map(move |(rel, _)| start + rel)
+        })
+        .filter(|&at| {
+            let before = query[..at].trim_end();
+            match operator {
+                "*" => {
+                    let after = query[at + 1..].trim_start();
+                    !(before.ends_with(['.', '('])
                         || after.starts_with(')')
-                        || prev_word.eq_ignore_ascii_case("select")
-                        || prev_word.eq_ignore_ascii_case("distinct");
-                    if is_wildcard {
-                        continue;
-                    }
+                        || matches!(last_word(before).to_ascii_lowercase().as_str(), "select" | "distinct"))
                 }
-                best = Some(best.map_or(abs, |cur| cur.min(abs)));
+                "+" | "-" => {
+                    let word = last_word(&query[..at]);
+                    !(word.starts_with(|c: char| c.is_ascii_digit()) && word.ends_with(['e', 'E']))
+                }
+                _ => true,
             }
+        })
+        .collect()
+}
+
+/// The identifier characters `text` ends with.
+fn last_word(text: &str) -> &str {
+    &text[text.trim_end_matches(is_ident_char).len()..]
+}
+
+/// Whether the operator at `at` has a left operand: `a - 1`, not `select -1` or `(-1`.
+fn follows_operand(query: &str, at: usize) -> bool {
+    const BEFORE_OPERAND: [&str; 20] = [
+        "select", "distinct", "where", "and", "or", "not", "by", "on", "when", "then", "else", "case", "in", "like",
+        "ilike", "between", "having", "value", "limit", "offset",
+    ];
+    let before = query[..at].trim_end();
+    match before.chars().next_back() {
+        Some(')' | ']' | '\'' | '"') => true,
+        Some(c) if is_ident_char(c) => {
+            let word = last_word(before).to_ascii_lowercase();
+            !BEFORE_OPERAND.contains(&word.as_str())
         }
+        _ => false,
     }
-    best.unwrap_or(0)
+}
+
+/// Where a failing call is written. The plan keeps no positions, so this is the first call of the
+/// function, or the first use of the operator with as many operands.
+fn call_offset(query: &str, call: &execution::types::CallError) -> usize {
+    let offset = match call.operator() {
+        Some(operator) => {
+            let offsets = operator_offsets(query, operator);
+            let binary = call.arguments.len() == 2;
+            offsets
+                .iter()
+                .find(|&&at| follows_operand(query, at) == binary)
+                .or(offsets.first())
+                .copied()
+        }
+        None => called_offset(query, &call.function),
+    };
+    offset.unwrap_or_else(|| expression_offset(query))
 }
 
 /// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`),
@@ -497,32 +559,35 @@ pub(super) fn render_runtime_error(query: &str, error: execution::types::StreamE
             Some("SUM, AVG and approx_percentile take numeric arguments"),
         ));
     }
-    let (offset, label, hint) = match expression_error(&error) {
-        Some(ExpressionError::InvalidArguments) => (
-            expression_offset(query),
+    let expression = expression_error(&error);
+    let offset = match expression {
+        Some(ExpressionError::Call(call)) => call_offset(query, call),
+        _ => expression_offset(query),
+    };
+    let (offset, label, hint) = match expression.map(ExpressionError::cause) {
+        Some(
+            ExpressionError::InvalidArguments
+            | ExpressionError::ParseTimeInterval(_)
+            | ExpressionError::TimeIntervalNotSupported
+            | ExpressionError::TimeIntervalZero
+            | ExpressionError::ParseDatePart(_),
+        ) => (
+            offset,
             "invalid expression arguments",
             Some("check the operand and function argument types"),
         ),
         Some(ExpressionError::TypeMismatch) => (
-            expression_offset(query),
+            offset,
             "expression type mismatch",
             Some("check the value and target types"),
         ),
         Some(ExpressionError::NumericOverflow) => (
-            expression_offset(query),
+            offset,
             "integer overflow",
             Some("integer results must fit in the signed 64-bit range"),
         ),
-        Some(ExpressionError::UnknownFunction) => (
-            expression_offset(query),
-            "unknown function",
-            Some("check the function name"),
-        ),
-        Some(ExpressionError::KeyNotFound) => (
-            expression_offset(query),
-            "unknown column",
-            Some("check the column name"),
-        ),
+        Some(ExpressionError::UnknownFunction) => (offset, "unknown function", Some("check the function name")),
+        Some(ExpressionError::KeyNotFound) => (offset, "unknown column", Some("check the column name")),
         Some(ExpressionError::SubqueryMultipleRows | ExpressionError::SubqueryColumns) => (
             subquery_offset(query),
             "scalar subquery",

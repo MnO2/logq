@@ -13,19 +13,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "typeof".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Custom,
-        func: Box::new(|args| match &args[0] {
-            Value::Int(_) => Ok(Value::String("integer".into())),
-            Value::Float(_) => Ok(Value::String("float".into())),
-            Value::String(_) => Ok(Value::String("string".into())),
-            Value::Boolean(_) => Ok(Value::String("boolean".into())),
-            Value::Null => Ok(Value::String("null".into())),
-            Value::Missing => Ok(Value::String("missing".into())),
-            Value::DateTime(_) => Ok(Value::String("datetime".into())),
-            Value::Array(_) => Ok(Value::String("array".into())),
-            Value::Object(_) => Ok(Value::String("object".into())),
-            Value::HttpRequest(_) => Ok(Value::String("http_request".into())),
-            Value::Host(_) => Ok(Value::String("host".into())),
-        }),
+        func: Box::new(|args| Ok(Value::String(args[0].type_name().into()))),
     })?;
 
     // try_cast(value, type_name) → value or Null on conversion failure; errors on unknown type_name.
