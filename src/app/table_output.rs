@@ -1,6 +1,7 @@
-//! Dependency-free ASCII table renderer for `--output table` and `logq schema`.
+//! ASCII table renderer for `--output table` and `logq schema`.
 //!
 //! Aligns every row to the full column union (fixing column shifting on heterogeneous JSONL),
+//! pads cells by the terminal columns their text takes (two for a CJK character or an emoji),
 //! renders a header row, runs natively over `ExecutionStream::Batches` / `StarLines` / `Rows`,
 //! and spills buffered formatted rows to LZ4-compressed temporary storage when results exceed
 //! the memory cap so `--max-memory` stays bounded.
@@ -17,19 +18,39 @@ use crate::execution::types::ExecutionStream;
 use crate::simd::selection::SelectionVector;
 use hashbrown::HashMap;
 use std::io::{self, BufWriter, Write};
+use unicode_width::UnicodeWidthStr;
 
 const NULL_CELL: &str = "<null>";
 
-/// Visual width of a single cell string (maximum character count across its lines).
+/// The lines of a cell, without their line endings.
+fn cell_lines(cell: &str) -> impl Iterator<Item = &str> {
+    cell.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+/// How many terminal columns a line of text takes.
 #[inline]
-fn cell_visual_width(s: &str) -> usize {
-    if !s.contains('\n') {
-        return s.strip_suffix('\r').unwrap_or(s).chars().count();
+fn line_width(line: &str) -> usize {
+    if line.is_ascii() {
+        line.len()
+    } else {
+        UnicodeWidthStr::width(line)
     }
-    s.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).chars().count())
-        .max()
-        .unwrap_or(0)
+}
+
+/// The width of a cell: that of its widest line.
+#[inline]
+fn cell_visual_width(cell: &str) -> usize {
+    cell_lines(cell).map(line_width).max().unwrap_or(0)
+}
+
+/// Write one line of a cell, padded to the column's width.
+fn write_padded<W: Write>(writer: &mut W, line: &str, width: usize) -> io::Result<()> {
+    writer.write_all(b" ")?;
+    writer.write_all(line.as_bytes())?;
+    for _ in line_width(line)..width {
+        writer.write_all(b" ")?;
+    }
+    writer.write_all(b" |")
 }
 
 fn write_border<W: Write>(writer: &mut W, widths: &[usize]) -> io::Result<()> {
@@ -47,38 +68,21 @@ fn write_visual_row<W: Write, S: AsRef<str>>(writer: &mut W, cells: &[S], widths
     let multiline = cells.iter().any(|c| c.as_ref().contains('\n'));
     if !multiline {
         writer.write_all(b"|")?;
-        for (idx, &w) in widths.iter().enumerate() {
+        for (idx, &width) in widths.iter().enumerate() {
             let text = cells.get(idx).map(AsRef::as_ref).unwrap_or(NULL_CELL);
-            let text = text.strip_suffix('\r').unwrap_or(text);
-            let char_len = text.chars().count();
-            writer.write_all(b" ")?;
-            writer.write_all(text.as_bytes())?;
-            for _ in 0..w.saturating_sub(char_len) {
-                writer.write_all(b" ")?;
-            }
-            writer.write_all(b" |")?;
+            write_padded(writer, text.strip_suffix('\r').unwrap_or(text), width)?;
         }
         return writer.write_all(b"\n");
     }
 
     let split: Vec<Vec<&str>> = (0..widths.len())
-        .map(|idx| {
-            let text = cells.get(idx).map(AsRef::as_ref).unwrap_or(NULL_CELL);
-            text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
-        })
+        .map(|idx| cell_lines(cells.get(idx).map(AsRef::as_ref).unwrap_or(NULL_CELL)).collect())
         .collect();
     let max_lines = split.iter().map(Vec::len).max().unwrap_or(1);
     for line_idx in 0..max_lines {
         writer.write_all(b"|")?;
-        for (col_idx, &w) in widths.iter().enumerate() {
-            let text = split[col_idx].get(line_idx).copied().unwrap_or("");
-            let char_len = text.chars().count();
-            writer.write_all(b" ")?;
-            writer.write_all(text.as_bytes())?;
-            for _ in 0..w.saturating_sub(char_len) {
-                writer.write_all(b" ")?;
-            }
-            writer.write_all(b" |")?;
+        for (col_idx, &width) in widths.iter().enumerate() {
+            write_padded(writer, split[col_idx].get(line_idx).copied().unwrap_or(""), width)?;
         }
         writer.write_all(b"\n")?;
     }
@@ -430,4 +434,68 @@ pub(super) fn write_table_stream<W: Write>(
     }
 
     collector.render(writer, query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(headers: &[&str], rows: &[&[&str]]) -> String {
+        let rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.to_string()).collect())
+            .collect();
+        let mut out = Vec::new();
+        write_ascii_table(&mut out, headers, &rows).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A terminal gives a CJK character or an emoji two columns and a combining mark none, so
+    /// padding by the number of characters pushes the borders out of line.
+    #[test]
+    fn cells_are_padded_by_the_columns_they_take_on_screen() {
+        assert_eq!(
+            table(
+                &["名稱", "n"],
+                &[
+                    &["中文字", "1"],
+                    &["日本語テキスト", "22"],
+                    &["한국어", "3"],
+                    &["ｆｕｌｌ", "4"],
+                    &["🦀 crab", "5"],
+                    &["e\u{301}te\u{301}", "6"],
+                    &["plain", "7"],
+                ],
+            ),
+            "\
++----------------+----+
+| 名稱           | n  |
++----------------+----+
+| 中文字         | 1  |
+| 日本語テキスト | 22 |
+| 한국어         | 3  |
+| ｆｕｌｌ       | 4  |
+| 🦀 crab        | 5  |
+| e\u{301}te\u{301}            | 6  |
+| plain          | 7  |
++----------------+----+
+"
+        );
+    }
+
+    #[test]
+    fn every_line_of_a_multiline_cell_is_padded_by_its_width() {
+        assert_eq!(
+            table(&["text", "n"], &[&["臺灣\r\nabc", "1"], &["x", "2"]]),
+            "\
++------+---+
+| text | n |
++------+---+
+| 臺灣 | 1 |
+| abc  |   |
+| x    | 2 |
++------+---+
+"
+        );
+    }
 }

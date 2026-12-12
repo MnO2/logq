@@ -44,6 +44,7 @@ linked-hash-map = "0.5"
 lru = "0.18"
 rayon = "1.10"
 smallvec = "1"
+unicode-width = { version = "0.2", default-features = false }
 memchr = "2"
 compact_str = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
