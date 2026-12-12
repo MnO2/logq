@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+- **`--output table`, the default, no longer fails on large results**: once the formatted rows passed 16 MiB (or half of `--max-memory`) they were spilled with a type tag that the reader did not expect, and the query ended in `corrupt spill data (length)` without printing a row.
 - **Errors name the function and the input that caused them**:
   - A function or operator that rejects its arguments is shown with the failing row's values, and the caret is under its call: `Invalid Arguments: regexp_like('x', '(')`, `Invalid Arguments: 'x' + 1`. The caret used to be under the `select` in column 1 unless the query held a `cast` or an operator. Every pipeline reports the same text.
   - A grouped query that calls an unknown function, or one with the wrong number of arguments, says so instead of `Group By statement mismatch`.

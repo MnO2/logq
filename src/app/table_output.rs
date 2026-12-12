@@ -10,7 +10,7 @@ use super::output::{JsonValue, dedup_last_occurrence, json_output_columns, write
 use super::{AppError, AppResult};
 use crate::common::types::Value;
 use crate::execution::batch::{ColumnBatch, ColumnValueRef, TypedColumn};
-use crate::execution::spill::{SpillBlockReader, SpillBlockWriter, put_len, put_string, spill_io_error};
+use crate::execution::spill::{SpillBlockReader, SpillBlockWriter, put_bytes, put_len, spill_io_error};
 use crate::execution::star_scan;
 use crate::execution::stream::Record;
 use crate::execution::types::ExecutionStream;
@@ -203,7 +203,7 @@ fn format_column_cell(col: &TypedColumn, row: usize) -> String {
 fn encode_table_row(row: &[String], out: &mut Vec<u8>) {
     put_len(out, row.len());
     for cell in row {
-        put_string(out, cell);
+        put_bytes(out, cell.as_bytes());
     }
 }
 

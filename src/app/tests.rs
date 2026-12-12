@@ -3565,7 +3565,8 @@ fn table_output_batch_row_and_spill_match_byte_for_byte() {
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("many.jsonl");
     let mut content = String::new();
-    for i in 0..400 {
+    // The collector holds at least 64 KiB of cells before it spills, which these rows pass.
+    for i in 0..4_000 {
         if i % 3 == 0 {
             content.push_str(&format!("{{\"id\":{i},\"msg\":\"row-{i:04}-padding-text\"}}\n"));
         } else {
