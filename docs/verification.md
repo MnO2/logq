@@ -695,10 +695,16 @@ nested-path `ORDER BY` + Top-N against DuckDB `STRUCT`s), three-valued logic, `G
 aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`),
 2-table/3-table/self `INNER`/`LEFT`/`RIGHT`/`FULL OUTER` joins, CTEs, derived tables,
 `IN`/`NOT IN`/`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus
-PartiQL-specific 4-pipeline parity shapes (schemaless/heterogeneous nested paths and nested
+PartiQL-specific pipeline parity shapes (schemaless/heterogeneous nested paths and nested
 `ORDER BY`, `x.*`, `DISTINCT *`, `LEFT`/`FULL JOIN *`, `IS MISSING`, `approx_*`), and
 verifies exact column order, column names, and values across `logq`'s `batch1`, `batch4`, `spill`,
-and `row` pipelines against DuckDB CLI (`TZ=UTC`).
+`budget`, and `row` pipelines against DuckDB CLI (`TZ=UTC`).
+
+Its tables are small, and a plain file below 16 MiB is scanned on one thread whatever `--threads`
+says, so `batch4` and `budget` set the test hook `LOGQ_PARALLEL_SCAN_MIN_BYTES=1`. `budget` takes
+its `--threads` and `--max-memory` from a list on both sides of the budgets at which one more
+worker is admitted, and the 12,000-row table `b` holds strings and nested objects whose batches
+are several hundred KiB, so those budgets bind.
 
 ## 6. Defects found and fixed
 

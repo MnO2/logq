@@ -701,3 +701,108 @@ fn parallel_top_n_is_monotonic_across_memory_budgets() {
         );
     }
 }
+
+/// Runs `sql` over `table`, a plain JSONL file of any size, with the parallel scan on.
+fn parallel_scan(command: &str, table: &Path, sql: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_logq"))
+        .arg(command)
+        .args(args)
+        .args(["--table", &format!("it:jsonl={}", table.display()), sql])
+        .env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Columns the scan workers compute — a sort key inside a projected object is one — are batches
+/// in flight, not retained rows: a budget one thread manages must not fail with more workers,
+/// and a larger budget, which admits more workers, must not fail where a smaller one succeeds.
+#[test]
+fn computed_top_n_columns_fit_the_same_budgets_at_every_thread_count() {
+    let mut rng = Rng(23);
+    let mut lines = String::new();
+    for id in 0..40_000 {
+        let (k, v) = (rng.below(5_000), rng.below(1_000_000_000));
+        lines.push_str(&format!(
+            "{{\"id\":{id},\"msg\":\"payload-{v:09}-{}\",\"o\":{{\"k\":{k},\"v\":\"val-{v}\"}}}}\n",
+            "x".repeat(rng.below(40) as usize),
+        ));
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let table = directory.path().join("nested.jsonl");
+    std::fs::write(&table, lines).unwrap();
+
+    for sql in [
+        "select id, o from it order by o.k, id limit 50",
+        "select id * 2 as d, upper(msg) as m, lower(msg) as l, o from it order by d desc limit 50",
+        "select id, upper(msg) as m from it order by m, id limit 2000",
+    ] {
+        let plan = parallel_scan(
+            "explain",
+            &table,
+            sql,
+            &["--analyze", "--threads", "4", "--max-memory", "4MiB"],
+        );
+        let plan = String::from_utf8_lossy(&plan.stdout).into_owned();
+        assert!(
+            plan.contains("MorselTopNStream [source FileJson, 4 workers") && plan.contains("ExpressionProject"),
+            "{sql} must run on parallel heaps: {plan}"
+        );
+
+        let reference = rows(
+            &parallel_scan("query", &table, sql, &["--output", "ndjson", "--threads", "1"]),
+            sql,
+        );
+        for budget in ["128KiB", "384KiB", "512KiB", "1MiB", "2MiB", "3MiB", "8MiB"] {
+            for threads in ["1", "2", "12"] {
+                let context = format!("{sql} (--threads {threads} --max-memory {budget})");
+                let output = parallel_scan(
+                    "query",
+                    &table,
+                    sql,
+                    &["--output", "ndjson", "--threads", threads, "--max-memory", budget],
+                );
+                assert_eq!(rows(&output, &context), reference, "{context}");
+            }
+        }
+    }
+}
+
+/// The rows a top-N kept within the budget are its answer: building the output from them must
+/// not need a second, larger share of it. NULL-heavy rows cost more as columns than as rows, so
+/// a result that just fit its heap failed, while smaller budgets spilled and succeeded.
+#[test]
+fn top_n_rows_that_fit_the_budget_are_emitted() {
+    let directory = tempfile::tempdir().unwrap();
+    let table = directory.path().join("sparse.jsonl");
+    let lines: String = (0..30_000).map(|id| format!("{{\"id\":{id}}}\n")).collect();
+    std::fs::write(&table, lines).unwrap();
+    let absent: Vec<String> = (0..20).map(|index| format!("absent{index} as n{index}")).collect();
+
+    for limit in [500, 1500, 4000, 6000, 8000, 16_000, 24_000] {
+        let sql = format!(
+            "select id, {} from it order by id desc limit {limit}",
+            absent.join(", ")
+        );
+        let expected: Vec<i64> = (30_000 - limit..30_000).rev().collect();
+        for budget in ["512KiB", "1MiB", "4MiB"] {
+            for threads in ["1", "4", "12"] {
+                let context = format!("limit {limit} (--threads {threads} --max-memory {budget})");
+                let output = parallel_scan(
+                    "query",
+                    &table,
+                    &sql,
+                    &["--output", "ndjson", "--threads", threads, "--max-memory", budget],
+                );
+                let ids: Vec<i64> = rows(&output, &context)
+                    .iter()
+                    .map(|row| {
+                        let row: serde_json::Value = serde_json::from_str(row).unwrap();
+                        row["id"].as_i64().unwrap()
+                    })
+                    .collect();
+                assert_eq!(ids, expected, "{context}");
+            }
+        }
+    }
+}

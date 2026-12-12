@@ -15,9 +15,8 @@
 //! every earlier morsel is read to its end, so an earlier failure is never hidden.
 
 use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch};
-use crate::execution::batch_orderby::mixed_batches;
 use crate::execution::columnar_sort::SortKey;
-use crate::execution::columnar_top_n::{ColumnTopN, HeldRow, held_rows_to_columns};
+use crate::execution::columnar_top_n::{ColumnTopN, HeldRow, held_bytes, held_rows_to_batch, next_held_batch};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::pipeline::chunked::{
     ChunkReceiver, ChunkedStreamSource, chunk_params, max_chunk_bytes, spawn_chunked_feeder,
@@ -30,7 +29,6 @@ use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::syntax::ast::{PathExpr, PathSegment};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -259,7 +257,8 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<S
 }
 
 enum TopNConsumed {
-    InMemory(Vec<HeldRow>),
+    /// The sorted rows, with their charge.
+    InMemory(Vec<HeldRow>, MemoryReservation),
     Spilled(RunMerge<HeldRow>),
 }
 
@@ -273,8 +272,10 @@ pub(crate) struct MorselTopNStream {
     threads: usize,
     memory: MemoryTracker,
     schema: BatchSchema,
-    output: VecDeque<ColumnBatch>,
-    output_memory: MemoryReservation,
+    /// The sorted rows still to emit. All of them stay charged until the stream is dropped, as
+    /// the sequential operator's do.
+    rows: std::vec::IntoIter<HeldRow>,
+    rows_memory: MemoryReservation,
     merged: Option<(RunMerge<HeldRow>, usize)>,
     consumed: bool,
     /// What the stream was built with, for `explain --analyze` (the source is consumed).
@@ -326,8 +327,8 @@ impl MorselTopNStream {
             threads,
             memory,
             schema,
-            output: VecDeque::new(),
-            output_memory: MemoryReservation::default(),
+            rows: Vec::new().into_iter(),
+            rows_memory: MemoryReservation::default(),
             merged: None,
             consumed: false,
             plan,
@@ -375,8 +376,9 @@ impl MorselTopNStream {
         let source = self.source.take().expect("top-N source consumed once");
         let leaf_schema = source.schema();
         let leaf_scopes = source.scopes();
+        let no_rows = || TopNConsumed::InMemory(Vec::new(), MemoryReservation::default());
         if self.limit == 0 {
-            return Ok(TopNConsumed::InMemory(Vec::new()));
+            return Ok(no_rows());
         }
         let (workers, total_morsels, morsel_bytes) = source.plan_morsels(self.threads, MorselSplit::WorkerRanges);
         if workers == 0 || total_morsels == 0 {
@@ -400,10 +402,9 @@ impl MorselTopNStream {
                     )?;
                     return Ok(TopNConsumed::Spilled(merge));
                 }
-                drop(reservation);
-                return Ok(TopNConsumed::InMemory(rows));
+                return Ok(TopNConsumed::InMemory(rows, reservation));
             }
-            return Ok(TopNConsumed::InMemory(Vec::new()));
+            return Ok(no_rows());
         }
         let plan = Arc::new(WorkerPlan {
             ops: std::mem::take(&mut self.ops),
@@ -502,15 +503,16 @@ impl MorselTopNStream {
         }
         let total_reserved: usize = reservations.iter().map(MemoryReservation::bytes).sum();
         let can_spill = self.memory.limit().is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET);
-        let need_spill_merge = !worker_spills.is_empty()
-            || (can_spill
-                && self.memory.limit().is_some_and(|b| {
-                    total_reserved > b / 4 || self.memory.available().is_some_and(|avail| avail < total_reserved)
-                }));
+        // Large heaps leave memory for the operators above; the merge then reads them back.
+        let need_spill_merge =
+            !worker_spills.is_empty() || (can_spill && self.memory.limit().is_some_and(|b| total_reserved > b / 4));
         if !need_spill_merge {
             let rows = ColumnTopN::merge(self.limit, &self.keys, parts);
-            drop(reservations);
-            return Ok(TopNConsumed::InMemory(rows));
+            // The rows kept are among those the workers charged, so this charge only shrinks.
+            let mut charge = MemoryReservation::new(self.memory.clone());
+            reservations.into_iter().for_each(|held| charge.absorb(held));
+            charge.resize(held_bytes(&rows).min(total_reserved))?;
+            return Ok(TopNConsumed::InMemory(rows, charge));
         }
 
         let mut combined = SpilledRuns::create(SpillHook::from_env())?;
@@ -548,20 +550,9 @@ impl BatchStream for MorselTopNStream {
         if !self.consumed {
             self.consumed = true;
             match self.consume()? {
-                TopNConsumed::InMemory(rows) => {
-                    let total_rows = rows.len();
-                    let batches = mixed_batches(
-                        held_rows_to_columns(rows, &self.schema.names),
-                        total_rows,
-                        &self.schema.names,
-                    );
-                    if self.memory.limit().is_some() {
-                        // The result stays charged until the stream is dropped, as the sequential
-                        // operator's does.
-                        self.output_memory = MemoryReservation::new(self.memory.clone());
-                        self.output_memory.add(batches.iter().map(estimate_batch).sum())?;
-                    }
-                    self.output = batches.into();
+                TopNConsumed::InMemory(rows, charge) => {
+                    self.rows = rows.into_iter();
+                    self.rows_memory = charge;
                 }
                 TopNConsumed::Spilled(merge) => {
                     self.merged = Some((merge, self.limit));
@@ -590,11 +581,9 @@ impl BatchStream for MorselTopNStream {
                 return Ok(None);
             }
             *remaining -= rows.len();
-            let len = rows.len();
-            let mut batches = mixed_batches(held_rows_to_columns(rows, &self.schema.names), len, &self.schema.names);
-            return Ok(batches.pop());
+            return Ok(Some(held_rows_to_batch(rows, &self.schema.names)));
         }
-        Ok(self.output.pop_front())
+        Ok(next_held_batch(&mut self.rows, &self.schema.names))
     }
 
     fn schema(&self) -> &BatchSchema {

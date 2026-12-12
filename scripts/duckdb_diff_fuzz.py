@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential fuzzer comparing logq (across 4 execution pipelines) against DuckDB.
+"""Differential fuzzer comparing logq (across 5 execution pipelines) against DuckDB.
 
 Generates randomized SQL queries covering single-table scans, table-qualified
 references, nested JSON objects (2- and 3-level paths, whole-object + leaf
@@ -9,19 +9,23 @@ nested-path ORDER BY + Top-N), expressions, three-valued NULL logic, GROUP BY
 HAVING, DISTINCT aggregates, PERCENTILE_DISC, compound aggregates),
 INNER/LEFT/RIGHT/FULL/3-table joins, CTEs (WITH), derived tables,
 IN/NOT IN/EXISTS/scalar subqueries, set operations (UNION/INTERSECT/EXCEPT),
-datetime/string functions, TIME_BUCKET, CAST(... AS TIMESTAMP), and
+datetime/string functions, TIME_BUCKET, CAST(... AS TIMESTAMP), computed and
+nested columns over a larger table (wide batches beside a tight budget), and
 ORDER BY / LIMIT / OFFSET.
 
 Each DuckDB-comparable query is checked against DuckDB CLI (`-json`) AND strictly
-across 4 logq pipelines (preserving Int vs Float, -0.0 vs 0.0, and NaN parity):
+across 5 logq pipelines (preserving Int vs Float, -0.0 vs 0.0, and NaN parity):
   1. batch1: `--threads 1`
-  2. batch4: `--threads 4`
+  2. batch4: `--threads 4` on the parallel scan, whatever the size of the table
+             (`LOGQ_PARALLEL_SCAN_MIN_BYTES=1`)
   3. spill:  `--threads 2 --max-memory 256KiB` with low spill thresholds
-  4. row:    `LOGQ_STDIN_ROW_READER=1` (via stdin on table 0 across all families)
+  4. budget: as batch4, under a `--max-memory` at which a worker is admitted or
+             refused (`BUDGETS`, rotating with the case), without spill thresholds
+  5. row:    `LOGQ_STDIN_ROW_READER=1` (via stdin on table 0 across all families)
 
 Additionally generates PartiQL-specific queries (`x.*`, `IS MISSING`, `GROUP AS`,
 `SELECT DISTINCT *` over duplicate rows, unmatched `LEFT`/`FULL JOIN SELECT *`,
-`TIME_BUCKET`, `CAST(... AS TIMESTAMP)`) and checks strict 4-pipeline parity
+`TIME_BUCKET`, `CAST(... AS TIMESTAMP)`) and checks strict 5-pipeline parity
 within logq.
 
 Requires stdlib Python 3.10+ plus `logq` and `duckdb` CLI binaries.
@@ -47,13 +51,25 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# `(--threads, --max-memory)` of the `budget` pipeline. logq admits one worker per 256 KiB (Top-N),
+# 512 KiB (aggregation) or 1 MiB (streaming) of budget, so these sit on both sides of a step.
+BUDGETS = (
+    ("4", "128KiB"),
+    ("2", "512KiB"),
+    ("4", "560KiB"),
+    ("3", "768KiB"),
+    ("4", "1MiB"),
+    ("12", "2MiB"),
+    ("12", "3MiB"),
+)
+
 
 @dataclass(frozen=True)
 class FuzzCase:
     idx: int
     family: str
     logq_sql: str
-    duckdb_sql: str | None  # None => logq 4-pipeline parity only
+    duckdb_sql: str | None  # None => logq parity across its pipelines only
     tables: tuple[str, ...]
     ordered: bool  # True if row order is deterministic (total ORDER BY)
     check_col_names: bool = True
@@ -116,7 +132,7 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
 
     # Structured nested JSON table `j`: 48 rows with 2- and 3-level nested objects,
     # nullable inner/outer structs, NULL leaf values, and duplicates. Loaded into both
-    # DuckDB (as typed STRUCT columns) and logq for oracle + 4-pipeline parity.
+    # DuckDB (as typed STRUCT columns) and logq for oracle + pipeline parity.
     j_rows = []
     for i in range(1, 49):
         if i == 1:
@@ -167,7 +183,7 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
     paths["j"] = j_path
 
     # Nested/schemaless table `n`: heterogeneous shapes (2/3-level objects, scalar, array,
-    # null, missing) for logq-only PartiQL 4-pipeline parity checks.
+    # null, missing) for logq-only PartiQL pipeline parity checks.
     n_rows = []
     for i in range(1, 41):
         kind = i % 5
@@ -200,11 +216,31 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
     d_path.write_text("\n".join(json.dumps(r) for r in d_rows) + "\n", encoding="utf-8")
     paths["d"] = d_path
 
+    # Larger table `b`: every worker of a parallel scan reads full batches of strings and nested
+    # objects, each several hundred KiB, so the `budget` pipeline's budgets bind.
+    b_rows = []
+    for i in range(1, 12_001):
+        b_rows.append({
+            "id": i,
+            "g": rng.randrange(8),
+            "s": rng.choice(["north", "south", "east", None]),
+            "f": rng.randrange(-400, 4000) / 4,
+            "msg": f"payload-{rng.randrange(10**8):08d}-" + "x" * rng.randrange(40),
+            "o": {
+                "k": rng.randrange(2000),
+                "v": f"val-{rng.randrange(10**9)}",
+                "d": {"x": rng.choice([rng.randrange(50), None]), "y": f"deep-{i % 97}"},
+            },
+        })
+    b_path = tmpdir / "b.jsonl"
+    b_path.write_text("\n".join(json.dumps(r) for r in b_rows) + "\n", encoding="utf-8")
+    paths["b"] = b_path
+
     return paths
 
 
 def init_duckdb(duckdb_bin: str, db_path: Path, datasets: dict[str, Path]) -> None:
-    """Create a read-only DuckDB database holding `t`, `u`, `w`, `j` with matching types."""
+    """Create a read-only DuckDB database holding `t`, `u`, `w`, `j`, `b` with matching types."""
     ddl = f"""
     CREATE TABLE t AS
       SELECT CAST(id AS BIGINT) AS id,
@@ -239,6 +275,14 @@ def init_duckdb(duckdb_bin: str, db_path: Path, datasets: dict[str, Path]) -> No
              CAST(resp AS STRUCT(latency DOUBLE, bytes BIGINT)) AS resp,
              CAST(client AS STRUCT(region VARCHAR, vip BOOLEAN)) AS client
       FROM read_json_auto('{datasets["j"].as_posix()}');
+    CREATE TABLE b AS
+      SELECT CAST(id AS BIGINT) AS id,
+             CAST(g AS BIGINT) AS g,
+             CAST(s AS VARCHAR) AS s,
+             CAST(f AS DOUBLE) AS f,
+             CAST(msg AS VARCHAR) AS msg,
+             CAST(o AS STRUCT(k BIGINT, v VARCHAR, d STRUCT(x BIGINT, y VARCHAR))) AS o
+      FROM read_json_auto('{datasets["b"].as_posix()}');
     """
     duck_env = os.environ.copy()
     duck_env["TZ"] = "UTC"
@@ -744,7 +788,7 @@ def gen_datetime_and_strings(idx: int, rng: random.Random) -> FuzzCase:
 
 
 def gen_logq_partiql_parity(idx: int, rng: random.Random) -> FuzzCase:
-    """PartiQL-specific queries verified across all 4 logq pipelines (not DuckDB)."""
+    """PartiQL-specific queries verified across all logq pipelines (not DuckDB)."""
     kind = rng.choice([
         "qstar_order_limit",
         "qstar_collision",
@@ -1046,6 +1090,43 @@ def gen_nested_json(idx: int, rng: random.Random) -> FuzzCase:
     return FuzzCase(idx, "nested_schemaless_groupby", sql, None, ("n",), True)
 
 
+def gen_wide_batches(idx: int, rng: random.Random) -> FuzzCase:
+    """Computed and nested columns over `b`, whose batches are large beside a tight budget."""
+    variant = rng.choice(["topn_nested", "topn_computed", "full_sort", "groupby", "ungrouped", "distinct", "filter"])
+    where_sql = rng.choice(["", "", f"WHERE g < {rng.randint(1, 7)}", f"WHERE o.d.x > {rng.randint(0, 45)}"])
+    direction = rng.choice(["ASC", "DESC"])
+    limit_sql = f"LIMIT {rng.choice([1, 20, 300, 2500])}" + rng.choice(["", "", f" OFFSET {rng.choice([3, 700])}"])
+    if variant == "topn_nested":
+        sel = rng.choice(["id, o", "id, o, msg", "id, g, o, f"])
+        terms = [(rng.choice(["o.k", "o.v", "o.d.x"]), direction), ("id", "ASC")]
+    elif variant == "topn_computed":
+        sel = "id, id * 2 AS twice, UPPER(msg) AS up, o"
+        terms = [(rng.choice(["up", "twice", "f", "o.d.y", "f + id"]), direction), ("id", "ASC")]
+    elif variant == "full_sort":
+        sel, limit_sql = "id, LOWER(msg) AS low, o", ""
+        terms = [(rng.choice(["low", "o.k", "f"]), direction), ("id", "ASC")]
+    elif variant == "filter":
+        sel, limit_sql = "id, o, UPPER(msg) AS up, f * 2 AS f2", ""
+        terms = [("id", "ASC")]
+    elif variant == "distinct":
+        sel, limit_sql = "DISTINCT UPPER(s) AS us, g, o.d.y AS y", rng.choice(["", "LIMIT 50"])
+        terms = [("us", direction), ("g", "ASC"), ("y", "ASC")]
+    else:
+        aggs = "COUNT(*) AS c, MAX(UPPER(msg)) AS mu, MIN(o.v) AS mv, SUM(f) AS sf, COUNT(DISTINCT o.k) AS dk"
+        if variant == "ungrouped":
+            sql = f"SELECT {aggs} FROM b {where_sql}".strip()
+            return FuzzCase(idx, "wide_ungrouped", sql, sql, ("b",), True)
+        buckets = rng.choice([5, 900, 6000])
+        having = rng.choice(["", "HAVING COUNT(*) > 1"])
+        limit_sql = rng.choice(["", limit_sql])
+        lq_ord, dk_ord = duck_order([(rng.choice(["c", "sf", "bucket"]), direction), ("bucket", "ASC")])
+        head = f"SELECT id % {buckets} AS bucket, {aggs} FROM b {where_sql} GROUP BY id % {buckets} {having}"
+        return FuzzCase(idx, "wide_groupby", f"{head} {lq_ord} {limit_sql}", f"{head} {dk_ord} {limit_sql}", ("b",), True)
+    lq_ord, dk_ord = duck_order(terms)
+    head = f"SELECT {sel} FROM b {where_sql}"
+    return FuzzCase(idx, f"wide_{variant}", f"{head} {lq_ord} {limit_sql}", f"{head} {dk_ord} {limit_sql}", ("b",), True)
+
+
 def generate_cases(n: int, seed: int) -> list[FuzzCase]:
     rng = random.Random(seed)
     generators = [
@@ -1058,6 +1139,7 @@ def generate_cases(n: int, seed: int) -> list[FuzzCase]:
         (gen_setop, 5),
         (gen_datetime_and_strings, 5),
         (gen_logq_partiql_parity, 4),
+        (gen_wide_batches, 8),
     ]
     funcs = [f for f, _ in generators]
     weights = [w for _, w in generators]
@@ -1100,6 +1182,11 @@ def run_logq(
         args += ["--threads", "1"]
     elif pipeline == "batch4":
         args += ["--threads", "4"]
+        env["LOGQ_PARALLEL_SCAN_MIN_BYTES"] = "1"
+    elif pipeline == "budget":
+        threads, budget = BUDGETS[case.idx % len(BUDGETS)]
+        args += ["--threads", threads, "--max-memory", budget]
+        env["LOGQ_PARALLEL_SCAN_MIN_BYTES"] = "1"
     elif pipeline == "spill":
         args += ["--threads", "2", "--max-memory", "256KiB"]
         env["LOGQ_SPILL_GROUP_ROWS"] = "4"
@@ -1317,8 +1404,8 @@ def main() -> int:
     parser.add_argument(
         "--pipelines",
         type=str,
-        default="batch1,batch4,spill,row",
-        help="Comma-separated logq pipelines (batch1,batch4,spill,row)",
+        default="batch1,batch4,spill,budget,row",
+        help="Comma-separated logq pipelines (batch1,batch4,spill,budget,row)",
     )
     args = parser.parse_args()
 

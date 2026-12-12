@@ -774,7 +774,6 @@ fn extract_pipeline(
                         named_list: named_list.to_vec(),
                         scope: variables.clone(),
                         registry: registry.clone(),
-                        memory: memory.clone(),
                     }
                 }
             }

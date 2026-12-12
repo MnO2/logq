@@ -51,11 +51,14 @@ pub(crate) enum WorkerOp {
         projection: Vec<(PathExpr, String)>,
         scope: Variables,
     },
+    /// Computed columns. The batch they make is in flight, not retained, and the workers run
+    /// this stage side by side, so it charges nothing against `--max-memory`: the sinks account
+    /// for the batches they queue or hold, waiting or spilling when those do not fit. A charge
+    /// here could only fail, and did, on budgets that one thread manages.
     ExpressionProject {
         named_list: Vec<Named>,
         scope: Variables,
         registry: Arc<FunctionRegistry>,
-        memory: MemoryTracker,
     },
     TopN {
         sort_columns: Vec<PathExpr>,
@@ -211,11 +214,12 @@ impl WorkerOp {
                 named_list,
                 scope,
                 registry,
-                memory,
-            } => Box::new(
-                BatchExpressionOperator::new(child, named_list, scope.clone(), registry.clone())
-                    .with_memory_tracker(memory.clone()),
-            ),
+            } => Box::new(BatchExpressionOperator::new(
+                child,
+                named_list,
+                scope.clone(),
+                registry.clone(),
+            )),
             WorkerOp::TopN {
                 sort_columns,
                 orderings,

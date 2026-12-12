@@ -289,3 +289,64 @@ fn parallel_count_star_over_a_fixed_format_matches_one_thread_and_the_row_reader
         assert_eq!(output.stderr, sequential.stderr, "{threads} threads");
     }
 }
+
+/// Columns the scan workers compute for an aggregation are batches in flight, as scanned ones
+/// are: a budget one thread manages must not fail with more workers.
+#[test]
+fn computed_aggregate_inputs_fit_the_same_budgets_at_every_thread_count() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("objects.jsonl");
+    {
+        let mut w = BufWriter::new(File::create(&path).unwrap());
+        for id in 0..20_000usize {
+            writeln!(
+                w,
+                "{{\"id\":{id},\"g\":{},\"o\":{{\"k\":{},\"v\":\"val-{id}\",\"t\":[\"x{id}\",\"y\",\"z\"],\"u\":{{\"a\":{id}.5,\"b\":\"bbbbbbbbbbbbbbbbbbbb{id}\"}}}}}}",
+                id % 10,
+                (id * 7) % 5_000
+            )
+            .unwrap();
+        }
+    }
+    let table = format!("it:jsonl={}", path.display());
+    let run = |command: &str, sql: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_logq"))
+            .arg(command)
+            .args(args)
+            .args(["--table", &table, sql])
+            .env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1")
+            .output()
+            .unwrap()
+    };
+    for sql in [
+        "select id % 10 as g, count(*) as n, first(o) as f, last(o) as l from it group by id % 10 order by g",
+        "select g, first(o) as f, sum(id + 1) as s from it group by g order by g",
+        "select first(o) as f, last(o) as l, sum(id + 1) as s from it",
+    ] {
+        let plan = run("explain", sql, &["--analyze", "--threads", "4", "--max-memory", "8MiB"]);
+        let plan = String::from_utf8_lossy(&plan.stdout).into_owned();
+        assert!(
+            plan.contains("MorselAggregateStream [source FileJson, 4 workers") && plan.contains("ExpressionProject"),
+            "{sql} must aggregate in parallel: {plan}"
+        );
+
+        let reference = run("query", sql, &["--output", "ndjson", "--threads", "1"]);
+        assert!(reference.status.success());
+        for budget in ["128KiB", "512KiB", "1MiB", "2MiB", "4MiB", "6MiB"] {
+            for threads in ["1", "4", "12"] {
+                let context = format!("{sql} (--threads {threads} --max-memory {budget})");
+                let output = run(
+                    "query",
+                    sql,
+                    &["--output", "ndjson", "--threads", threads, "--max-memory", budget],
+                );
+                assert!(
+                    output.status.success(),
+                    "{context}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(output.stdout, reference.stdout, "{context}");
+            }
+        }
+    }
+}

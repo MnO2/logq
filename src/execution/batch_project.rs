@@ -9,8 +9,8 @@ use crate::execution::batch::*;
 use crate::execution::batch_expression::BoundExpression;
 use crate::execution::batch_kernels::{Frontier, KernelInput};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
-use crate::execution::types::StreamResult;
-use crate::execution::types::{Expression, ExpressionError, Named};
+use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
+use crate::execution::types::{Expression, ExpressionError, Named, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 #[cfg(test)]
@@ -94,6 +94,21 @@ impl BatchExpressionOperator {
     pub(crate) fn with_memory_tracker(mut self, memory: MemoryTracker) -> Self {
         self.output_memory = MemoryReservation::new(memory);
         self
+    }
+
+    /// Charge the output batch until the next call. It is in flight, not retained: where the
+    /// operators above can spill what they keep, a batch that does not fit beside their state
+    /// passes uncharged, as a scanned batch does, instead of failing the query.
+    fn charge_output(&mut self, bytes: usize) -> StreamResult<()> {
+        let can_spill = self
+            .output_memory
+            .tracker()
+            .limit()
+            .is_some_and(|budget| budget >= MIN_HASH_SPILL_BUDGET);
+        match self.output_memory.resize(bytes) {
+            Err(StreamError::MemoryBudgetExceeded) if can_spill => Ok(()),
+            charged => charged,
+        }
     }
 }
 
@@ -269,7 +284,7 @@ impl BatchStream for BatchExpressionOperator {
             len: batch.len,
         };
         if self.output_memory.is_enabled() {
-            self.output_memory.resize(estimate_batch(&output))?;
+            self.charge_output(estimate_batch(&output))?;
         }
         match failure {
             Some((_, _, error)) => self.failed.defer(output, error.into()),

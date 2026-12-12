@@ -246,6 +246,13 @@ impl MemoryReservation {
         }
     }
 
+    /// Take over what `other` holds, on the same tracker: the total does not change, so a
+    /// later [`Self::resize`] to less than both cannot fail.
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        self.bytes = self.bytes.saturating_add(std::mem::take(&mut other.bytes));
+        self.reserved = self.reserved.saturating_add(std::mem::take(&mut other.reserved));
+    }
+
     pub(crate) fn resize(&mut self, bytes: usize) -> StreamResult<()> {
         // Fixed-size accumulators do not allocate as their values change.
         // Avoid touching the shared atomic counter (or discarding buffered headroom) for no-ops.
@@ -368,6 +375,21 @@ mod tests {
         reservation.add(0).unwrap();
         assert_eq!(tracker.used(), 30);
         drop(reservation);
+        assert_eq!(tracker.used(), 0);
+    }
+
+    #[test]
+    fn absorbed_reservations_keep_the_total_and_then_shrink() {
+        let tracker = MemoryTracker::new(Some(100));
+        let mut first = MemoryReservation::new(tracker.clone());
+        let mut second = MemoryReservation::new(tracker.clone());
+        first.add(30).unwrap();
+        second.add(70).unwrap();
+        first.absorb(second);
+        assert_eq!((first.bytes(), tracker.used()), (100, 100));
+        first.resize(60).unwrap();
+        assert_eq!(tracker.used(), 60);
+        drop(first);
         assert_eq!(tracker.used(), 0);
     }
 

@@ -640,6 +640,16 @@ hash structures, candidate rows, and materialized batches. When `--max-memory` i
 LZ4-compressed temporary files (above); smaller budgets or unspillable operators return
 `MemoryBudgetExceeded`.
 
+A batch moving between operators is in flight, not retained, and never fails a query that can
+spill. The sinks of parallel workers account for the batches they hold: the reorder buffer of
+`MorselStreamingStream` waits for room, a `MorselTopNStream` worker spills its heap and then
+offers the batch row by row. The projection stage of a worker (`WorkerOp::ExpressionProject`)
+therefore charges nothing itself, and on one thread a computed batch that does not fit beside
+the operators above it passes uncharged, as a scanned batch does. More threads, or a larger
+budget that admits more workers, must not fail where one thread or a smaller budget succeeds.
+Likewise the rows a top-N has kept are its answer: they are cut into batches as they are asked
+for and stay charged as rows, without a second reservation for the output.
+
 A hash join's tables are charged to the budget, or to a 512 MiB build ceiling when no
 budget is set. Built on the right input, a join retains every right row with a present
 key. Built on the left input, it retains the left rows and only the right rows that

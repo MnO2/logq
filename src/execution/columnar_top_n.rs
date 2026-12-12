@@ -12,11 +12,13 @@
 //! heaps merge by `(keys, position)` into the sequential answer (`topN_worker_heaps`).
 
 use crate::common::types::Value;
-use crate::execution::batch::{ColumnBatch, ColumnValueRef, TypedColumn};
+use crate::execution::batch::{BATCH_SIZE, ColumnBatch, ColumnValueRef, TypedColumn};
 use crate::execution::columnar_sort::SortKey;
 use crate::execution::memory::{MemoryReservation, estimate_values};
 use crate::execution::prefix_sort::{compare_value_with_str_ordered, compare_values_ordered};
 use crate::execution::types::{Ordering, StreamError, StreamResult};
+use crate::simd::bitmap::Bitmap;
+use crate::simd::selection::SelectionVector;
 use std::cmp::Ordering as CmpOrdering;
 
 /// A row's place in the input: the chunk (morsel) it was read in and its index there. Pairs
@@ -342,15 +344,31 @@ impl crate::execution::sort_spill::SpillRow for HeldRow {
     }
 }
 
-/// The rows' values as output columns. A name that several columns share holds its last
+/// What `rows` are charged while they are held: their values and their slots.
+pub(crate) fn held_bytes(rows: &[HeldRow]) -> usize {
+    rows.iter()
+        .map(|row| row.bytes.saturating_add(std::mem::size_of::<HeldRow>()))
+        .sum()
+}
+
+/// The next batch of a top-N's held rows. They are cut into batches as they are asked for and
+/// stay charged as rows, so a result that fits the budget never needs room for a second copy of
+/// itself as columns.
+pub(crate) fn next_held_batch(rows: &mut std::vec::IntoIter<HeldRow>, names: &[String]) -> Option<ColumnBatch> {
+    let chunk: Vec<HeldRow> = rows.by_ref().take(BATCH_SIZE).collect();
+    (!chunk.is_empty()).then(|| held_rows_to_batch(chunk, names))
+}
+
+/// The rows' values as one output batch. A name that several columns share holds its last
 /// column's value in each of them, as a row (`Record`) holds one value per name.
-pub(crate) fn held_rows_to_columns(rows: Vec<HeldRow>, names: &[String]) -> Vec<Vec<Value>> {
+pub(crate) fn held_rows_to_batch(rows: Vec<HeldRow>, names: &[String]) -> ColumnBatch {
     let source: Vec<usize> = names
         .iter()
         .enumerate()
         .map(|(index, name)| names.iter().rposition(|other| other == name).unwrap_or(index))
         .collect();
-    let mut columns = vec![Vec::with_capacity(rows.len()); names.len()];
+    let len = rows.len();
+    let mut columns = vec![Vec::with_capacity(len); names.len()];
     for row in rows {
         let mut values = row.values;
         values.resize(names.len(), Value::Missing);
@@ -365,7 +383,19 @@ pub(crate) fn held_rows_to_columns(rows: Vec<HeldRow>, names: &[String]) -> Vec<
             }
         }
     }
-    columns
+    ColumnBatch {
+        columns: columns
+            .into_iter()
+            .map(|data| TypedColumn::Mixed {
+                data,
+                null: Bitmap::all_set(len),
+                missing: Bitmap::all_set(len),
+            })
+            .collect(),
+        names: names.to_vec(),
+        selection: SelectionVector::All,
+        len,
+    }
 }
 
 #[cfg(test)]
@@ -373,8 +403,6 @@ mod tests {
     use super::*;
     use crate::execution::json_batch_scan::typed_column;
     use crate::execution::memory::MemoryTracker;
-    use crate::simd::bitmap::Bitmap;
-    use crate::simd::selection::SelectionVector;
     use ordered_float::OrderedFloat;
 
     /// SplitMix64.

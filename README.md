@@ -303,7 +303,7 @@ When `--max-memory` is at least `128 KiB` (use at least `256 KiB` for mixed-type
 - **`HashJoin` (`INNER`/`LEFT`/`RIGHT`/`FULL OUTER`, with or without `LIMIT`)** — unified Grace Hash Join (`grace_join.rs`) for both batch and row pipelines using single-file multiplexed spill writers, preserving `(left_seq, match_idx)` order, unmatched right-row arrival order, and earliest residual error
 - **`INTERSECT` / `EXCEPT`** — hash-partitioned spill preserving exact left order, `EXCEPT`/`INTERSECT` deduplication, and `ALL` multiset counts
 
-Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, Top-N projecting nested objects with nested sort paths below `384 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and non-equi joins stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large streaming outputs because `table` must inspect all rows to compute aligned column widths.
+Streaming queries whose per-batch footprint fits in memory still run under budgets below `128 KiB`; stateful operators that need to spill below `128 KiB`, single join keys whose matching build rows alone exceed `--max-memory`, and non-equi joins stop cleanly with `query exceeded memory budget (--max-memory)`. Prefer `--output ndjson` or `csv` for large streaming outputs because `table` must inspect all rows to compute aligned column widths.
 
 ## Other Commands
 

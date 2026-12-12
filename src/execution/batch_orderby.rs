@@ -7,7 +7,7 @@
 use crate::common::types::Value;
 use crate::execution::batch::*;
 use crate::execution::columnar_sort::{RowStore, SortKey};
-use crate::execution::columnar_top_n::{ColumnTopN, held_rows_to_columns};
+use crate::execution::columnar_top_n::{ColumnTopN, HeldRow, next_held_batch};
 use crate::execution::json_batch_scan::typed_column;
 use crate::execution::memory::{
     MemoryReservation, MemoryTracker, STREAMING_WORKER_BUDGET, budgeted_workers, estimate_batch,
@@ -49,7 +49,9 @@ pub(crate) struct BatchOrderByOperator {
     orderings: Vec<Ordering>,
     schema: BatchSchema,
     consumed: bool,
-    /// Output of the bounded top-N.
+    /// Output of the bounded top-N on column keys, charged to `memory` until the drop.
+    top_rows: std::vec::IntoIter<HeldRow>,
+    /// Output of the bounded top-N on nested keys.
     result_batches: Vec<ColumnBatch>,
     emit_idx: usize,
     /// Output of the full sort held in memory.
@@ -97,6 +99,7 @@ impl BatchOrderByOperator {
             orderings,
             schema,
             consumed: false,
+            top_rows: Vec::new().into_iter(),
             result_batches: Vec::new(),
             emit_idx: 0,
             sorted: None,
@@ -552,9 +555,8 @@ impl BatchOrderByOperator {
         {
             self.peak_retained_rows = top_n.peak_rows();
         }
-        let rows = top_n.finish();
-        let total_rows = rows.len();
-        self.emit_sorted_values(held_rows_to_columns(rows, &self.schema.names), total_rows)
+        self.top_rows = top_n.finish().into_iter();
+        Ok(())
     }
 
     fn emit_sorted_values(&mut self, sorted_values: Vec<Vec<Value>>, total_rows: usize) -> StreamResult<()> {
@@ -580,7 +582,7 @@ impl BatchOrderByOperator {
 }
 
 /// Sorted output columns cut into batches of `BATCH_SIZE` rows, each column `Mixed`.
-pub(crate) fn mixed_batches(sorted_values: Vec<Vec<Value>>, total_rows: usize, names: &[String]) -> Vec<ColumnBatch> {
+fn mixed_batches(sorted_values: Vec<Vec<Value>>, total_rows: usize, names: &[String]) -> Vec<ColumnBatch> {
     let mut values: Vec<_> = sorted_values.into_iter().map(Vec::into_iter).collect();
     let mut batches = Vec::with_capacity(total_rows.div_ceil(BATCH_SIZE));
     let mut offset = 0;
@@ -644,6 +646,9 @@ impl BatchStream for BatchOrderByOperator {
                 };
             }
             None => {}
+        }
+        if let Some(batch) = next_held_batch(&mut self.top_rows, &self.schema.names) {
+            return Ok(Some(batch));
         }
         if self.emit_idx < self.result_batches.len() {
             let idx = self.emit_idx;

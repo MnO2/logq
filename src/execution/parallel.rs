@@ -1,6 +1,6 @@
 //! Plain-file parallel inputs, and the parallel `COUNT(*)` of fixed-format logs.
 //!
-//! A plain (not gzip) regular file of at least [`PARALLEL_THRESHOLD`] bytes is a parallel
+//! A plain (not gzip) regular file of at least [`parallel_threshold`] bytes is a parallel
 //! input ([`open_parallel_input`]): workers read it at file offsets through
 //! [`FileRangeReader`]s, and the morsel pipeline (`pipeline/`) schedules the parallel plans
 //! over it. One plan needs no columns and stays here: an ungrouped `COUNT(*)` over a fixed
@@ -26,15 +26,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Plain files at least this large are scanned in parallel; smaller ones sequentially.
 pub(crate) const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024;
 
+/// [`PARALLEL_THRESHOLD`], or the value of `LOGQ_PARALLEL_SCAN_MIN_BYTES`: a test hook that puts
+/// small inputs on the parallel scan. Not a tuning interface.
+fn parallel_threshold() -> u64 {
+    std::env::var("LOGQ_PARALLEL_SCAN_MIN_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(PARALLEL_THRESHOLD)
+}
+
 /// The file as a parallel scan input: a plain (uncompressed) regular file of at least
-/// [`PARALLEL_THRESHOLD`] bytes. Anything else is scanned sequentially (or via a chunked
+/// [`parallel_threshold`] bytes. Anything else is scanned sequentially (or via a chunked
 /// stream source).
 pub(crate) fn open_parallel_input(path: &Path) -> Option<Arc<FileInput>> {
     if crate::execution::datasource::path_is_compressed(path).unwrap_or(true) {
         return None;
     }
     let input = FileInput::open(path).ok()?;
-    ((input.len() as u64) >= PARALLEL_THRESHOLD).then(|| Arc::new(input))
+    ((input.len() as u64) >= parallel_threshold()).then(|| Arc::new(input))
 }
 
 /// Ungrouped `COUNT(*)` of a fixed-format file, with an optional pushed WHERE, counted in

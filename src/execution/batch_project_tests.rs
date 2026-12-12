@@ -580,6 +580,28 @@ fn mixed_projection_budget_drops_inactive_payload() {
     assert_eq!(BatchToRowAdapter::extract_value(&output.columns[0], 1), Value::Missing);
 }
 
+/// A projected batch is in flight, not retained. Where the operators above can spill what they
+/// keep, one that does not fit beside their state passes uncharged; below that budget it fails.
+#[test]
+fn a_projected_batch_without_room_fails_only_where_nothing_can_spill() {
+    use crate::execution::memory::MemoryReservation;
+    use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
+    for (limit, passes) in [(MIN_HASH_SPILL_BUDGET, true), (MIN_HASH_SPILL_BUDGET - 1, false)] {
+        let tracker = MemoryTracker::new(Some(limit));
+        let mut retained = MemoryReservation::new(tracker.clone());
+        retained.add(limit - 64).unwrap();
+        let mut operator = expression_operator(
+            float_batch(),
+            vec![Named::Expression(float_chain(field("v"), &[0.5]), Some("n".into()))],
+            Arc::new(crate::functions::register_all().unwrap()),
+        )
+        .with_memory_tracker(tracker.clone());
+        let output = operator.next_batch();
+        assert_eq!(output.is_ok(), passes, "budget {limit}");
+        assert_eq!(tracker.used(), limit - 64, "only the retained state is charged");
+    }
+}
+
 #[test]
 fn test_project_selects_columns() {
     let col_a = TypedColumn::Int64 {
