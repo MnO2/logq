@@ -660,6 +660,7 @@ mod tests {
     use super::*;
     use crate::execution::batch::BatchToRowAdapter;
     use crate::execution::csv_batch_scan::{CsvRowReader, read_csv_header};
+    use crate::execution::pipeline::test_support::{PATIENCE, within_patience};
 
     struct TrickleReader<'a> {
         data: &'a [u8],
@@ -795,54 +796,61 @@ mod tests {
     /// whole budget as well.
     #[test]
     fn chunks_pass_one_at_a_time_while_the_budget_is_full() {
-        const BUDGET: usize = 256 * 1024;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("rows.jsonl");
-        let mut text = String::new();
-        for id in 0..2_000 {
-            text.push_str(&format!("{{\"id\":{id},\"pad\":\"{}\"}}\n", "x".repeat(60)));
-        }
-        text.push_str(&format!("{{\"id\":2000,\"pad\":\"{}\"}}\n", "y".repeat(2 * BUDGET)));
-        text.push_str("{\"id\":2001}\n");
-        std::fs::write(&path, &text).unwrap();
-
-        let memory = MemoryTracker::new(Some(BUDGET));
-        let mut state = MemoryReservation::new(memory.clone());
-        state.resize(BUDGET).unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let target = 32 * 1024;
-        let (receiver, framer) = spawn_chunked_feeder(
-            ChunkedStreamSource {
-                input: ChunkInput::Path(path),
-                format: ChunkFormat::Json {
-                    projection: JsonProjection::from_roots(vec!["id".into()]),
-                    error_tracker: ErrorTracker::default(),
-                },
-            },
-            target,
-            target,
-            4,
-            memory.clone(),
-            cancelled,
-            Box::new(|_| {}),
-        )
-        .unwrap();
-        let receiver = receiver.lock().unwrap();
-        let mut read = String::new();
-        let mut chunks = 0;
-        while let Ok((id, chunk)) = receiver.recv() {
-            let chunk = chunk.unwrap_or_else(|error| panic!("chunk {id}: {error}"));
-            assert_eq!(id, chunks);
-            if chunks < 3 {
-                // The worker is still scanning this one.
-                assert!(receiver.recv_timeout(Duration::from_millis(30)).is_err(), "chunk {id}");
+        within_patience(|| {
+            const BUDGET: usize = 256 * 1024;
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("rows.jsonl");
+            let mut text = String::new();
+            for id in 0..2_000 {
+                text.push_str(&format!("{{\"id\":{id},\"pad\":\"{}\"}}\n", "x".repeat(60)));
             }
-            read.push_str(std::str::from_utf8(&chunk.data).unwrap());
-            chunks += 1;
-        }
-        assert!(read == text && chunks > 4, "{} of {} bytes", read.len(), text.len());
-        framer.join().unwrap();
-        assert_eq!(memory.used(), state.bytes());
+            text.push_str(&format!("{{\"id\":2000,\"pad\":\"{}\"}}\n", "y".repeat(2 * BUDGET)));
+            text.push_str("{\"id\":2001}\n");
+            std::fs::write(&path, &text).unwrap();
+
+            let memory = MemoryTracker::new(Some(BUDGET));
+            let mut state = MemoryReservation::new(memory.clone());
+            state.resize(BUDGET).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let target = 32 * 1024;
+            let (receiver, framer) = spawn_chunked_feeder(
+                ChunkedStreamSource {
+                    input: ChunkInput::Path(path),
+                    format: ChunkFormat::Json {
+                        projection: JsonProjection::from_roots(vec!["id".into()]),
+                        error_tracker: ErrorTracker::default(),
+                    },
+                },
+                target,
+                target,
+                4,
+                memory.clone(),
+                cancelled,
+                Box::new(|_| {}),
+            )
+            .unwrap();
+            let receiver = receiver.lock().unwrap();
+            let mut read = String::new();
+            let mut chunks = 0;
+            loop {
+                let (id, chunk) = match receiver.recv_timeout(PATIENCE / 4) {
+                    Ok(next) => next,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => panic!("the framer passed {chunks} chunks on and no more"),
+                };
+                let chunk = chunk.unwrap_or_else(|error| panic!("chunk {id}: {error}"));
+                assert_eq!(id, chunks);
+                if chunks < 3 {
+                    // The worker is still scanning this one.
+                    assert!(receiver.recv_timeout(Duration::from_millis(30)).is_err(), "chunk {id}");
+                }
+                read.push_str(std::str::from_utf8(&chunk.data).unwrap());
+                chunks += 1;
+            }
+            assert!(read == text && chunks > 4, "{} of {} bytes", read.len(), text.len());
+            framer.join().unwrap();
+            assert_eq!(memory.used(), state.bytes());
+        });
     }
 }
 

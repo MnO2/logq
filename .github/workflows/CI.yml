@@ -31,9 +31,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
+  # The test jobs take about 13 minutes. A query that deadlocks would hold its job for the six
+  # hours GitHub allows by default, so each job is given a limit; the log names the test that
+  # was still running.
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +51,7 @@ jobs:
   default-features:
     name: Default features (clippy + test + python)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -56,6 +61,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - run: python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   msrv:
     name: MSRV (Rust 1.85)
@@ -90,6 +96,7 @@ jobs:
   verified-model:
     name: Lean proofs and differential test
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - name: Install elan and the pinned Lean toolchain

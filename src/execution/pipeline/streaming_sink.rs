@@ -778,72 +778,75 @@ mod tests {
     use super::*;
     use crate::execution::field_analysis::JsonProjection;
     use crate::execution::pipeline::source::{FileInput, MorselSplit, PipelineSource};
+    use crate::execution::pipeline::test_support::{PATIENCE, within_patience};
     use std::io::Write;
 
     #[test]
     fn morsel_streaming_tiny_budget_fails_without_deadlock_and_tight_budget_backpressures() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stream.jsonl");
-        {
-            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
-            for i in 0..4_000usize {
-                writeln!(file, "{{\"id\":{i},\"msg\":\"payload-{i:06}-0123456789abcdef\"}}").unwrap();
+        within_patience(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stream.jsonl");
+            {
+                let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+                for i in 0..4_000usize {
+                    writeln!(file, "{{\"id\":{i},\"msg\":\"payload-{i:06}-0123456789abcdef\"}}").unwrap();
+                }
             }
-        }
 
-        let proj = JsonProjection::from_roots(vec!["id".into(), "msg".into()]);
-        let input = Arc::new(FileInput::open(&path).expect("temp file opens"));
+            let proj = JsonProjection::from_roots(vec!["id".into(), "msg".into()]);
+            let input = Arc::new(FileInput::open(&path).expect("temp file opens"));
 
-        // A budget smaller than a single batch must fail cleanly with MemoryBudgetExceeded (no deadlock).
-        let tiny_mem = MemoryTracker::new(Some(1024));
-        let mut tiny_stream = MorselStreamingStream::new(
-            PipelineSource::FileJson {
-                input: input.clone(),
-                projection: proj.clone(),
-                error_tracker: crate::execution::datasource::ErrorTracker::default(),
-            },
-            Vec::new(),
-            4,
-            MorselSplit::DynamicStreaming,
-            None,
-            tiny_mem.clone(),
-        );
-        let mut saw_budget_err = false;
-        while let Some(res) = match tiny_stream.next_batch() {
-            Ok(Some(b)) => Some(Ok(b)),
-            Ok(None) => None,
-            Err(e) => Some(Err(e)),
-        } {
-            if let Err(StreamError::MemoryBudgetExceeded) = res {
-                saw_budget_err = true;
-                break;
+            // A budget smaller than a single batch must fail cleanly with MemoryBudgetExceeded (no deadlock).
+            let tiny_mem = MemoryTracker::new(Some(1024));
+            let mut tiny_stream = MorselStreamingStream::new(
+                PipelineSource::FileJson {
+                    input: input.clone(),
+                    projection: proj.clone(),
+                    error_tracker: crate::execution::datasource::ErrorTracker::default(),
+                },
+                Vec::new(),
+                4,
+                MorselSplit::DynamicStreaming,
+                None,
+                tiny_mem.clone(),
+            );
+            let mut saw_budget_err = false;
+            while let Some(res) = match tiny_stream.next_batch() {
+                Ok(Some(b)) => Some(Ok(b)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            } {
+                if let Err(StreamError::MemoryBudgetExceeded) = res {
+                    saw_budget_err = true;
+                    break;
+                }
             }
-        }
-        assert!(saw_budget_err, "tiny budget must fail with MemoryBudgetExceeded");
-        drop(tiny_stream);
-        assert_eq!(tiny_mem.used(), 0);
+            assert!(saw_budget_err, "tiny budget must fail with MemoryBudgetExceeded");
+            drop(tiny_stream);
+            assert_eq!(tiny_mem.used(), 0);
 
-        // A tight budget that fits >= 2 batches must backpressure and succeed without failing.
-        let tight_mem = MemoryTracker::new(Some(512 * 1024));
-        let mut ok_stream = MorselStreamingStream::new(
-            PipelineSource::FileJson {
-                input,
-                projection: proj,
-                error_tracker: crate::execution::datasource::ErrorTracker::default(),
-            },
-            Vec::new(),
-            4,
-            MorselSplit::DynamicStreaming,
-            None,
-            tight_mem.clone(),
-        );
-        let mut rows = 0usize;
-        while let Some(batch) = ok_stream.next_batch().unwrap() {
-            rows += batch.selection.count_active(batch.len);
-        }
-        assert_eq!(rows, 4_000);
-        drop(ok_stream);
-        assert_eq!(tight_mem.used(), 0);
+            // A tight budget that fits >= 2 batches must backpressure and succeed without failing.
+            let tight_mem = MemoryTracker::new(Some(512 * 1024));
+            let mut ok_stream = MorselStreamingStream::new(
+                PipelineSource::FileJson {
+                    input,
+                    projection: proj,
+                    error_tracker: crate::execution::datasource::ErrorTracker::default(),
+                },
+                Vec::new(),
+                4,
+                MorselSplit::DynamicStreaming,
+                None,
+                tight_mem.clone(),
+            );
+            let mut rows = 0usize;
+            while let Some(batch) = ok_stream.next_batch().unwrap() {
+                rows += batch.selection.count_active(batch.len);
+            }
+            assert_eq!(rows, 4_000);
+            drop(ok_stream);
+            assert_eq!(tight_mem.used(), 0);
+        });
     }
 
     const ROWS: usize = 12_000;
@@ -885,34 +888,36 @@ mod tests {
     /// batch passes uncharged, and below that budget the query fails.
     #[test]
     fn a_batch_that_does_not_fit_passes_where_the_operators_above_can_spill() {
-        let directory = tempfile::tempdir().unwrap();
-        let (input, largest) = scan_input(directory.path());
-        for (budget, passes) in [(MIN_HASH_SPILL_BUDGET, true), (MIN_HASH_SPILL_BUDGET - 1, false)] {
-            for state_bytes in [budget - largest / 2, budget] {
-                let memory = MemoryTracker::new(Some(budget));
-                let mut state = MemoryReservation::new(memory.clone());
-                state.resize(state_bytes).unwrap();
-                let mut stream = scan(&input, &memory);
-                let mut rows = 0;
-                let outcome = loop {
-                    match stream.next_batch() {
-                        Ok(Some(batch)) => rows += batch.selection.count_active(batch.len),
-                        Ok(None) => break Ok(()),
-                        Err(error) => break Err(error),
+        within_patience(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let (input, largest) = scan_input(directory.path());
+            for (budget, passes) in [(MIN_HASH_SPILL_BUDGET, true), (MIN_HASH_SPILL_BUDGET - 1, false)] {
+                for state_bytes in [budget - largest / 2, budget] {
+                    let memory = MemoryTracker::new(Some(budget));
+                    let mut state = MemoryReservation::new(memory.clone());
+                    state.resize(state_bytes).unwrap();
+                    let mut stream = scan(&input, &memory);
+                    let mut rows = 0;
+                    let outcome = loop {
+                        match stream.next_batch() {
+                            Ok(Some(batch)) => rows += batch.selection.count_active(batch.len),
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
+                        assert!(memory.used() <= budget);
+                    };
+                    match outcome {
+                        Ok(()) => assert!(passes && rows == ROWS, "{state_bytes} of {budget}: {rows} rows"),
+                        Err(error) => assert!(
+                            !passes && matches!(error, StreamError::MemoryBudgetExceeded),
+                            "{state_bytes} of {budget}: {error:?} after {rows} rows"
+                        ),
                     }
-                    assert!(memory.used() <= budget);
-                };
-                match outcome {
-                    Ok(()) => assert!(passes && rows == ROWS, "{state_bytes} of {budget}: {rows} rows"),
-                    Err(error) => assert!(
-                        !passes && matches!(error, StreamError::MemoryBudgetExceeded),
-                        "{state_bytes} of {budget}: {error:?} after {rows} rows"
-                    ),
+                    drop(stream);
+                    assert_eq!(memory.used(), state.bytes());
                 }
-                drop(stream);
-                assert_eq!(memory.used(), state.bytes());
             }
-        }
+        });
     }
 
     /// The consumer wakes one waiting worker for each morsel it emits, so that has to be the
@@ -921,89 +926,92 @@ mod tests {
     /// never ended.
     #[test]
     fn only_the_worker_with_the_next_chunk_waits_for_the_window() {
-        use crate::execution::pipeline::chunked::{ChunkCharge, ChunkFormat, ChunkInput, StreamChunk};
-        use std::sync::mpsc;
-        use std::time::{Duration, Instant};
+        within_patience(|| {
+            use crate::execution::pipeline::chunked::{ChunkCharge, ChunkFormat, ChunkInput, StreamChunk};
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
 
-        let source = ChunkedStreamSource {
-            input: ChunkInput::Stdin,
-            format: ChunkFormat::Json {
-                projection: JsonProjection::from_roots(vec!["id".into()]),
-                error_tracker: crate::execution::datasource::ErrorTracker::default(),
-            },
-        };
-        // A framer and three workers: three morsels may be ahead of the consumer. Only the
-        // window is used; the stream itself is never started.
-        let stream = MorselStreamingStream::new(
-            PipelineSource::ChunkedStream(source.clone()),
-            Vec::new(),
-            4,
-            MorselSplit::DynamicStreaming,
-            None,
-            MemoryTracker::new(Some(8 * 1024 * 1024)),
-        );
-        let shared = stream.shared.clone();
-        let window = shared.state.lock().unwrap().window;
-        assert_eq!(window, 3);
-
-        const CHUNKS: usize = 9;
-        let (chunks, receiver) = mpsc::sync_channel(CHUNKS);
-        for id in 0..CHUNKS {
-            let chunk = StreamChunk {
-                data: format!("{{\"id\":{id}}}\n").into_bytes(),
-                charge: ChunkCharge::new(&MemoryTracker::default(), &Arc::default()),
-                terminal_read_error: None,
-                csv_headers: None,
-                source_label: "stdin".into(),
-                start_line: id + 1,
+            let source = ChunkedStreamSource {
+                input: ChunkInput::Stdin,
+                format: ChunkFormat::Json {
+                    projection: JsonProjection::from_roots(vec!["id".into()]),
+                    error_tracker: crate::execution::datasource::ErrorTracker::default(),
+                },
             };
-            chunks.send((id, Ok(chunk))).unwrap();
-        }
-        let feeder = StreamingFeeder::Chunked {
-            source,
-            rx: Arc::new(Mutex::new(receiver)),
-        };
-        let (claimed, admitted) = mpsc::channel();
-        let workers: Vec<_> = (0..CHUNKS)
-            .map(|_| {
-                let (shared, feeder, claimed) = (shared.clone(), feeder.clone(), claimed.clone());
-                std::thread::spawn(move || {
-                    let (morsel, _) = feeder.next_morsel(&shared).expect("a chunk is queued for every worker");
-                    claimed.send(morsel).unwrap();
-                })
-            })
-            .collect();
-        let next = || {
-            admitted
-                .recv_timeout(Duration::from_secs(20))
-                .expect("no worker went on")
-        };
-        let mut first: Vec<usize> = (0..window).map(|_| next()).collect();
-        first.sort_unstable();
-        assert_eq!(first, [0, 1, 2]);
+            // A framer and three workers: three morsels may be ahead of the consumer. Only the
+            // window is used; the stream itself is never started.
+            let stream = MorselStreamingStream::new(
+                PipelineSource::ChunkedStream(source.clone()),
+                Vec::new(),
+                4,
+                MorselSplit::DynamicStreaming,
+                None,
+                MemoryTracker::new(Some(8 * 1024 * 1024)),
+            );
+            let shared = stream.shared.clone();
+            let window = shared.state.lock().unwrap().window;
+            assert_eq!(window, 3);
 
-        // Every other worker is started and has nothing to do but wait.
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(50) || shared.state.lock().unwrap().claim_waiters == 0 {
-            std::thread::yield_now();
-        }
-        assert_eq!(shared.state.lock().unwrap().claim_waiters, 1);
-
-        // The consumer emits one morsel at a time, and each wake-up lets the next chunk in.
-        for expected in window..CHUNKS {
-            let wake = {
-                let mut state = shared.state.lock().unwrap();
-                state.slots.pop_front();
-                state.next_emit += 1;
-                state.claim_waiters > 0
-            };
-            if wake {
-                shared.claim_cv.notify_one();
+            const CHUNKS: usize = 9;
+            let (chunks, receiver) = mpsc::sync_channel(CHUNKS);
+            for id in 0..CHUNKS {
+                let chunk = StreamChunk {
+                    data: format!("{{\"id\":{id}}}\n").into_bytes(),
+                    charge: ChunkCharge::new(&MemoryTracker::default(), &Arc::default()),
+                    terminal_read_error: None,
+                    csv_headers: None,
+                    source_label: "stdin".into(),
+                    start_line: id + 1,
+                };
+                chunks.send((id, Ok(chunk))).unwrap();
             }
-            assert_eq!(next(), expected);
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
+            let feeder = StreamingFeeder::Chunked {
+                source,
+                rx: Arc::new(Mutex::new(receiver)),
+            };
+            let (claimed, admitted) = mpsc::channel();
+            let workers: Vec<_> = (0..CHUNKS)
+                .map(|_| {
+                    let (shared, feeder, claimed) = (shared.clone(), feeder.clone(), claimed.clone());
+                    std::thread::spawn(move || {
+                        let (morsel, _) = feeder.next_morsel(&shared).expect("a chunk is queued for every worker");
+                        claimed.send(morsel).unwrap();
+                    })
+                })
+                .collect();
+            let next = || {
+                admitted
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("no worker went on")
+            };
+            let mut first: Vec<usize> = (0..window).map(|_| next()).collect();
+            first.sort_unstable();
+            assert_eq!(first, [0, 1, 2]);
+
+            // Every other worker is started and has nothing to do but wait.
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(50) || shared.state.lock().unwrap().claim_waiters == 0 {
+                assert!(started.elapsed() < PATIENCE / 4, "no worker waits for the window");
+                std::thread::yield_now();
+            }
+            assert_eq!(shared.state.lock().unwrap().claim_waiters, 1);
+
+            // The consumer emits one morsel at a time, and each wake-up lets the next chunk in.
+            for expected in window..CHUNKS {
+                let wake = {
+                    let mut state = shared.state.lock().unwrap();
+                    state.slots.pop_front();
+                    state.next_emit += 1;
+                    state.claim_waiters > 0
+                };
+                if wake {
+                    shared.claim_cv.notify_one();
+                }
+                assert_eq!(next(), expected);
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
     }
 }
