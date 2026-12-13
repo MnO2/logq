@@ -160,7 +160,7 @@ group by service
 order by err_count desc
 ```
 
-A column without an alias takes the last name of its path (`select n.x` returns `x`). Any other expression is named by its position in the `SELECT` list: `select upper(service), count(*)` returns `_1` and `_2`.
+A column without an alias takes the last name of its path (`select n.x` returns `x`). Any other expression is named by its position in the `SELECT` list: `select upper(service), count(*)` returns `_1` and `_2`. Of several columns with one name, a row holds the last: `select a.id, b.id` returns only `b.id`, and `select a.id as a_id, b.id` returns both.
 
 ### Filtering and Predicates
 
@@ -209,7 +209,7 @@ select percentile_disc(0.95) within group (order by latency) as p95,
 from it
 ```
 
-`HAVING` supports aggregate aliases and aggregate calls — including aggregates omitted from `SELECT` (e.g., `select category from it group by category having sum(score) > 25`). See [tests/conformance/README.md](tests/conformance/README.md) for executable PartiQL examples.
+`HAVING` supports aggregate aliases and aggregate calls — including aggregates omitted from `SELECT` (e.g., `select category from it group by category having sum(score) > 25`). Outside an aggregate, a name in `HAVING` is a `GROUP BY` key first and an output column second; any other column is an error, because a group has no single value for it. `SELECT`, `HAVING`, and `ORDER BY` recognize a `GROUP BY` expression whatever the case of its function names, and with or without the table before its columns (`group by upper(host) having UPPER(it.host) != 'DB'`). See [tests/conformance/README.md](tests/conformance/README.md) for executable PartiQL examples.
 
 ### ORDER BY, LIMIT, and OFFSET
 
@@ -218,9 +218,14 @@ from it
 -- arbitrary expressions, and aggregates are supported
 select service, latency from it order by service, latency desc nulls last limit 20 offset 40
 select service, sum(bytes) as total from it group by service order by count(*) desc limit 10
+
+-- An expression of GROUP BY
+select time_bucket('5m', timestamp), count(*) from it
+group by time_bucket('5m', timestamp)
+order by time_bucket('5m', timestamp)
 ```
 
-`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`, `order by s * 2`) resolve input columns first and fall back to `SELECT` aliases, as in DuckDB; under `DISTINCT` or an aggregate, column references must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns (accepting left-branch names or 1-based ordinals). `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker, batch, and row top-N heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
+`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`, `order by s * 2`) resolve input columns first and fall back to `SELECT` aliases, as in DuckDB. A grouped query also sorts by the expressions of `GROUP BY`, alone or inside a larger one (`group by upper(host) order by upper(host) || ':'`), selected or not. Inside an expression, a `GROUP BY` key comes before an output column of the same name. `SELECT DISTINCT` sorts by what it returns: its columns, and its expressions alone or inside larger ones (`select distinct lower(host) from it order by lower(host) || ':'`). In a grouped query it can use other keys and aggregates only if it returns every `GROUP BY` key. Any other column reference under `DISTINCT` or an aggregate must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns (accepting left-branch names or 1-based ordinals). `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker, batch, and row top-N heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
 ### JOINs, Subqueries, and Set Operations
 
@@ -333,12 +338,12 @@ logq schema regex --format-file examples/formats/nginx-combined.toml
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **366 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation (including error-preserving constant folding and short-circuit/two-valued splitting), batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown (including `COUNT(*)`/`COUNT(expr)` vs numeric constants), `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`), parallel `FULL OUTER JOIN` probe, and Grace Hash Join, join pure-prefix semi-filter pushdown with fallible residuals, `ColumnScope` / unmatched `LEFT`/`RIGHT`/`FULL` JOIN shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **367 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation (including error-preserving constant folding and short-circuit/two-valued splitting), batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown (including `COUNT(*)`/`COUNT(expr)` vs numeric constants), `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`), parallel `FULL OUTER JOIN` probe, and Grace Hash Join, join pure-prefix semi-filter pushdown with fallible residuals, `ColumnScope` / unmatched `LEFT`/`RIGHT`/`FULL` JOIN shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
 The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table (including `ILIKE`, unary `-`, `%`, `NULLS FIRST`/`NULLS LAST`, `ORDER BY` expressions/aliases & 1-based ordinals, `FROM it [AS] t` aliases, compound aggregates with `HAVING` aliases, and `SELECT VALUE ... ORDER BY`), `HAVING`, `SELECT * [FROM it [AS] t]` (mixed clean/dirty JSONL, byte-exact against the row oracle), fixed-format file/stdin/shards parity, 2- and 3-table chained join (including bare-column `RIGHT JOIN` and `FULL OUTER JOIN`), CTE, subquery, and heterogeneous-column set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. In addition, [`scripts/duckdb_diff_fuzz.py`](scripts/duckdb_diff_fuzz.py) runs randomized SQL differential fuzzing directly against DuckDB across row, batch, parallel, and spill pipelines. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (366 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (367 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

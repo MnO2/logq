@@ -75,7 +75,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Value`](../lean/Logq/Value.lean) | Int (i64), Float (f64 bits), Bool, String, NULL, MISSING; unified numeric equality; exact comparison; ORDER BY order; arithmetic; O(1) Rust helpers | `Value` (`src/common/types.rs`), `cmp_i64_f64`, `f64_to_exact_i64`, `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
 | [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, exact `COUNT`/`SUM`/`AVG(DISTINCT)`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types/accumulator/`, `src/execution/batch_groupby/`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, fused lazy top-N, partitioned external hash-spill grouping (including recursive skew repartitioning & first-occurrence order restoration), and verified `HAVING` group-key pushdown for total aggregates | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `GroupSpillPartitions`, `SpilledGroupOutputStream`, `MorselAggregateStream`, `push_having_below_groupby` |
-| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order, and partitioned external hash-spill DISTINCT | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`) |
+| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order, partitioned external hash-spill DISTINCT, and DISTINCT over a grouping that returns its keys | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`), `rewrite_distinct_order` (`src/logical/having.rs`) |
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); left-side bucketed build (`INNER` and `LEFT`) and the swapped join as a permutation (with order and `FIRST` counterexamples); batch semi-join / anti-join (`IN`/`NOT IN (SELECT …)`) with NULL/MISSING counterexample and `EXISTS` `LIMIT 1`; external Grace Hash Join spill with `(left_seq, match_idx)` order & earliest-error restoration; `ColumnScope` scoped column resolution and pipelined 3-table chained hash joins | `HashJoinTable`, `BatchHashJoinOperator`, `GraceHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `resolve_column_path` (`src/execution/batch.rs`), `SemiJoinSet` (`src/execution/semi_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution, multiset multiplicities, partitioned hash-spill execution, and verified `LIMIT [OFFSET]` pushdown into `UNION ALL` (with unsound `UNION` distinct counterexample) | `BatchUnionOperator`, `RightRowBag`, `RightRowIndex::Spilled`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`), `push_limit_into_union_all` (`src/logical/optimizer.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
@@ -100,7 +100,7 @@ operations Rust uses; the theorems never depend on the values of scalar float ar
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 366 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 367 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -378,6 +378,9 @@ found so far (the frontier).
   external hash-partitioned `DISTINCT` spill — partitioning already-emitted seen keys and
   remaining rows by hash, deduplicating each partition independently, and k-way merging
   survivors by sequence number — returns exact sequential `dedup` (`BatchDistinctOperator`).
+  `dedup_groups_of_returned_keys`: DISTINCT does nothing to the rows of a grouping, filtered by
+  HAVING or not, when each row holds its group's keys. The planner drops such a DISTINCT
+  (`rewrite_distinct_order`), so that ORDER BY can use every key and aggregate of a group.
 * `gkey_eq_iff` & `Value.gkey_coerceMissingToNull`: two values fall into the same group/set-op
   equivalence class exactly when canonical PartiQL §11.1.1 equality (`eqv` / `gkey`) says they
   are equal (`NULL` and `MISSING` unify to `GKey.null`, `GROUP BY` coerces `MISSING` group keys
@@ -531,7 +534,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 366 headline theorems depends on anything other than Lean's three standard
+build if any of the 367 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -541,7 +544,7 @@ info: Logq/Audit.lean: 17 theorems checked: standard axioms only    -- predicate
 info: Logq/Audit.lean: 32 theorems checked: standard axioms only    -- values, exact Int64/Float64 comparison, MISSING→NULL coercion, unary neg, % modulo, NULLS FIRST/LAST & O(1) helpers
 info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- aggregation, exact i128 & Kulisch ExactSum, DISTINCT aggregates & family-partitioned MIN/MAX
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel grouping & verified HAVING group-key pushdown
-info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- parallel DISTINCT & partitioned hash-spill DISTINCT
+info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- parallel DISTINCT, partitioned hash-spill DISTINCT & DISTINCT over returned GROUP BY keys
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- hash join, morsel probing, pure filter & pure-prefix semi-filter pushdown
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
 info: Logq/Audit.lean: 22 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT/FULL JOIN, FULL OUTER JOIN & 3-table chained joins
@@ -692,7 +695,9 @@ nested JSON objects (2- and 3-level paths, whole-object + leaf projections, nest
 `GROUP BY` / `DISTINCT` / CTE / `JOIN`, and projected, aliased-by-raw-path, and unprojected
 nested-path `ORDER BY` + Top-N against DuckDB `STRUCT`s), three-valued logic, `GROUP BY`
 (reordered output columns, duplicate group-key aliases, omitted group keys, self-shadowing
-aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`),
+aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`, and the grouped
+expressions in `SELECT [DISTINCT]`, `HAVING` and `ORDER BY`, in other spellings and beside output
+columns named like a key or its inputs),
 2-table/3-table/self `INNER`/`LEFT`/`RIGHT`/`FULL OUTER` joins, CTEs, derived tables,
 `IN`/`NOT IN`/`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus
 PartiQL-specific pipeline parity shapes (schemaless/heterogeneous nested paths and nested
@@ -1045,6 +1050,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |
+| `rewrite_distinct_order` (`logical/having.rs`) | `dedup`, `dedup_groups_of_returned_keys` |
 | `rewrite_count_distinct`, `push_having_below_groupby` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup`, `groupAcc_filter_keyPred`, `finalize_count_isInt`, `compareRel_int_numeric_ok` |
 | `PartialAggregateState::finish_distinct_counts`, `MorselAggregateStream::with_distinct_counts` | `countDistinct_eq_sum_partition_counts`, `countDistinct_eq_count_of_dedup` |
 | `DistinctKeySet::parallel_count_union`, `DistinctNumState::parallel_sum_int_only`, `PartialAggregateState::merge_states_parallel_distinct` | `countDistinct_partitioned_merge`, `sumDistinct_intOnly_partitioned_merge` |

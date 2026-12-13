@@ -501,17 +501,6 @@ impl<'a> OrderByBinder<'a> {
     }
 
     fn resolve_post_scope_expr(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
-        // For SELECT DISTINCT, allow ordering by an expression that identically matches a
-        // selected output expression (e.g. `SELECT DISTINCT a + 1 AS x ... ORDER BY a + 1`).
-        if self.distinct && !self.aggregate {
-            if let Some(path) = self.output_columns.and_then(|columns| {
-                parse_value_expression_ctx(self.plan_ctx, &expr)
-                    .ok()
-                    .and_then(|lowered| order_by::resolve_expression(columns, &lowered))
-            }) {
-                return Ok(path);
-            }
-        }
         let rewritten = map_order_expr_columns(&expr, &mut |path| {
             if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
                 if self.order_agg_hidden.iter().any(|h| h == name) {

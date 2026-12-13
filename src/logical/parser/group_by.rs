@@ -61,7 +61,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
                     "GROUP BY position {pos} is out of range (1..={count})"
                 )));
             }
-            let ast::SelectExpression::Expression(expr, alias_opt) = &select_exprs[(pos as usize) - 1] else {
+            let ast::SelectExpression::Expression(expr, _) = &select_exprs[(pos as usize) - 1] else {
                 unreachable!("checked no Star above");
             };
             if having::has_aggregate(expr) {
@@ -70,9 +70,6 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
                 )));
             }
             r.column_expr = (**expr).clone();
-            if r.as_clause.is_none() && alias_opt.is_some() {
-                r.as_clause = alias_opt.clone();
-            }
         }
     }
     Ok(())

@@ -12,6 +12,7 @@ mod select_names;
 
 pub use error::{ParseError, ParseResult};
 pub(super) use expr::is_aggregate_name;
+pub(super) use select_names::path_name;
 
 use self::binder::{QueryScope, align_setop_right_columns, derive_plan_ctx, parsing_with_aliases};
 #[cfg(test)]
@@ -481,7 +482,12 @@ fn parse_query_with_ctes(
         }
         rewritten => rewritten?,
     };
-    let having_rewrite = super::having::rewrite(&mut query, fixed_schema.as_ref())?;
+    if query.distinct {
+        super::having::rewrite_distinct_order(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
+    }
+    let hidden_order_columns =
+        super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), fixed_schema.as_ref());
+    let having_rewrite = super::having::rewrite(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
     check_env(&data_sources, ctes, &query.from_clause)?;
@@ -566,6 +572,7 @@ fn parse_query_with_ctes(
                     order_agg_hidden.push(name.clone());
                 }
             }
+            order_agg_hidden.extend(hidden_order_columns.iter().map(|hidden| hidden.name.clone()));
             let mut order_hidden_keys = Vec::new();
             if !query.distinct {
                 if let Some(ref order_by) = query.order_by_expr_opt {
@@ -649,6 +656,9 @@ fn parse_query_with_ctes(
         state,
         &file_format,
     )?;
+    if let Some(column) = having_rewrite.ungrouped {
+        return Err(ParseError::HavingNotGrouped(column));
+    }
 
     if let Some(compound) = compound_select {
         let mut post_aliases = plan_ctx.parsing.query_aliases.clone();
@@ -666,10 +676,11 @@ fn parse_query_with_ctes(
             post_map_items.push(types::Named::Expression(expr, Some(item.name.clone())));
         }
         for name in &order_agg_hidden {
-            post_map_items.push(types::Named::Expression(
-                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
-                Some(name.clone()),
-            ));
+            let expr = match hidden_order_columns.iter().find(|hidden| &hidden.name == name) {
+                Some(hidden) => *parse_value_expression_ctx(&post_ctx, &hidden.expr)?,
+                None => types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
+            };
+            post_map_items.push(types::Named::Expression(expr, Some(name.clone())));
         }
         root = types::Node::Map(post_map_items, Box::new(root));
     }

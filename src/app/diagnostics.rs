@@ -364,15 +364,20 @@ pub(super) fn render_planning_error(
             "scalar subquery with several columns",
             Some("select a single expression in the subquery".to_string()),
         ),
-        ParseError::OrderByNotInDistinct(_) => (
+        ParseError::OrderByNotInDistinct(_) | ParseError::OrderByKeyNotInDistinct(_) => (
             find_identifier(query, "order"),
             "ORDER BY outside the SELECT DISTINCT list",
-            Some("select the ORDER BY path too, or drop DISTINCT".to_string()),
+            Some("select it too, or drop DISTINCT".to_string()),
         ),
         ParseError::OrderByNotGrouped(_) => (
             find_identifier(query, "order"),
             "ORDER BY outside the grouped output",
             Some("order by a GROUP BY key or an aggregate's output name".to_string()),
+        ),
+        ParseError::HavingNotGrouped(_) => (
+            find_identifier(query, "having"),
+            "HAVING outside the grouped output",
+            Some("filter rows by this column in `where`, or add it to `group by`".to_string()),
         ),
         ParseError::OrderByNotInOutput(_) => (
             find_identifier(query, "order"),

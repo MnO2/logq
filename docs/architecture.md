@@ -24,7 +24,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names}.rs`), `HAVING` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names}.rs`), `HAVING`, grouped `ORDER BY` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
@@ -133,12 +133,30 @@ bypassing spooling under `LIMIT 0` or single-read queries, and cleaning up on dr
 Comma-join chains of 2 or more tables extract equi-join predicates directly into left-deep
 `HashJoin` trees across all aliases accumulated on the left side.
 
-`logical/having.rs` binds aggregate calls in HAVING to aggregate outputs before
-ordinary planning. It reuses unambiguous SELECT aggregates or adds collision-free
-hidden aggregates, then removes hidden outputs after HAVING and before
-DISTINCT/ORDER/LIMIT. Nested aggregate calls are rejected. HAVING-only aggregates
-require explicit GROUP BY when SELECT contains no aggregate, matching the current
-grouped-projection subset rather than silently discarding SELECT expressions.
+`logical/having.rs` binds HAVING to the columns of the grouping before ordinary planning. It walks
+HAVING once from the top and looks up each part as the query writes it (`HavingBinder`), because
+the column that takes its place can have the name of something else (`count(*)` becomes `id` under
+`SELECT id AS x, count(*) AS id ... GROUP BY id`, and `id` becomes `x`):
+
+1. An aggregate call reads a selected aggregate, or a hidden one that is added under a collision-free
+   name and removed after HAVING and before DISTINCT/ORDER/LIMIT. Nested aggregate calls are
+   rejected. HAVING-only aggregates require explicit GROUP BY when SELECT contains no aggregate,
+   matching the current grouped-projection subset rather than silently discarding SELECT expressions.
+2. A name that `GROUP BY ... AS` gives, an expression that GROUP BY names, or a path into one reads
+   the key (`find_group_key`, which SELECT and ORDER BY share). Expressions are the same whatever
+   the case of their function names and whether or not their columns come with the table
+   (`same_expression`); with several tables, `a.k` and `b.k` differ.
+3. The GROUP AS variable reads its column, which is added like a hidden aggregate if it is not
+   selected.
+4. Any other name is an output column, the last one if several have it, or else the implicit name of
+   a path (`p` for `GROUP BY o.p`).
+
+What is left is a planning error (`HavingNotGrouped`): above the grouping such a column would be
+MISSING in every group. No two columns of a grouping have one name; a SELECT list that repeats a name
+is computed by a projection above it (`rewrite_compound_select`). The projection also gives the
+columns their names, which are those of the SELECT list: under `GROUP BY a.id, b.id` the grouping
+calls its keys `id` and `__logq_gk_1`, and `SELECT b.id` returns `id`. A row holds the last of several
+columns with one name, as in a query without GROUP BY.
 
 `logical/order_by.rs` resolves ORDER BY keys against the query block's output as SQL scopes
 them (DuckDB and PostgreSQL agree): a single name is an output column when the SELECT list
@@ -149,6 +167,22 @@ hidden column after the SELECT list (a name no output column has); `OrderBy` sor
 final `Map` above `Limit` keeps the visible columns, so `LIMIT` over `ORDER BY` stays one top-N
 operator and the parallel scan projects the key (`runQuery_orderInput`). Under DISTINCT or an
 aggregate such a key is a planning error (`OrderByNotInDistinct`, `OrderByNotGrouped`).
+
+In a grouped query, `having.rs` first rewrites every expression that GROUP BY names, alone or
+inside a larger ORDER BY expression, into the column that holds the key
+(`rewrite_order_group_keys`): the output column that returns it, or a hidden column that the
+projection above the grouping passes on, under another name if an output column has the key's.
+Such a hidden column also holds what a position means if a later column replaces the one that stands
+there (`SELECT a.id, b.id ... GROUP BY a.id, b.id ORDER BY 1`).
+This precedes the binding of aggregates to their output names, because such a name can be a key's
+column too (`SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`).
+
+Under DISTINCT only the returned rows are left to sort, and one of them can stand for many groups.
+`rewrite_distinct_order` rewrites each expression of the SELECT list in ORDER BY, alone or inside a
+larger one, into the column that returns it. A key or an aggregate that is not returned is a planning
+error (`OrderByKeyNotInDistinct`, `OrderByNotInDistinct`), because a hidden column would be compared by
+DISTINCT. If the SELECT list returns every GROUP BY key, its rows are distinct already: DISTINCT is
+dropped (`dedup_groups_of_returned_keys`), and ORDER BY can use whatever a group has.
 
 `logical/optimizer.rs` runs five semantics-preserving logical passes (`optimize_plan`)
 after logical planning:

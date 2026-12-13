@@ -82,9 +82,9 @@ assert_standard_axioms groupAcc_append groupAcc_chunks groupAcc_chunks_cons grou
   Acc.step_total Group.stepAll_total Group.insertRow_total
   Group.insertRow_filter_keyPred_false Group.insertRow_filter_keyPred_true groupAcc_filter_keyPred
 
--- Parallel DISTINCT and partitioned hash-spill DISTINCT.
-assert_standard_axioms dedup_eq_groupAcc dedup_chunks dedupAfterKeys_filter_comm
-  spillDistinct_eq_dedup
+-- Parallel DISTINCT, partitioned hash-spill DISTINCT, and DISTINCT over a grouping that returns its keys.
+assert_standard_axioms dedup_eq_groupAcc dedup_groups_of_returned_keys dedup_chunks
+  dedupAfterKeys_filter_comm spillDistinct_eq_dedup
 
 -- Hash join, morsel-parallel probing, and optimizer filter pushdown.
 assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
