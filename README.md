@@ -209,7 +209,7 @@ select percentile_disc(0.95) within group (order by latency) as p95,
 from it
 ```
 
-`HAVING` supports aggregate aliases and aggregate calls — including aggregates omitted from `SELECT` (e.g., `select category from it group by category having sum(score) > 25`). See [tests/conformance/README.md](tests/conformance/README.md) for executable PartiQL examples.
+`HAVING` supports aggregate aliases and aggregate calls — including aggregates omitted from `SELECT` (e.g., `select category from it group by category having sum(score) > 25`). Outside an aggregate, a name in `HAVING` is a `GROUP BY` key first and an output column second; any other column is an error, because a group has no single value for it. `SELECT`, `HAVING`, and `ORDER BY` recognize a `GROUP BY` expression whatever the case of its function names, and with or without the table before its columns (`group by upper(host) having UPPER(it.host) != 'DB'`). See [tests/conformance/README.md](tests/conformance/README.md) for executable PartiQL examples.
 
 ### ORDER BY, LIMIT, and OFFSET
 
@@ -219,13 +219,13 @@ from it
 select service, latency from it order by service, latency desc nulls last limit 20 offset 40
 select service, sum(bytes) as total from it group by service order by count(*) desc limit 10
 
--- An expression as GROUP BY writes it
+-- An expression of GROUP BY
 select time_bucket('5m', timestamp), count(*) from it
 group by time_bucket('5m', timestamp)
 order by time_bucket('5m', timestamp)
 ```
 
-`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`, `order by s * 2`) resolve input columns first and fall back to `SELECT` aliases, as in DuckDB. A grouped query also sorts by an expression as `GROUP BY` writes it, alone or inside a larger one (`group by upper(host) order by upper(host) || ':'`); except under `DISTINCT`, it need not be selected. Inside an expression, a `GROUP BY` key comes before an output column of the same name. Any other column reference under `DISTINCT` or an aggregate must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns (accepting left-branch names or 1-based ordinals). `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker, batch, and row top-N heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
+`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`, `order by s * 2`) resolve input columns first and fall back to `SELECT` aliases, as in DuckDB. A grouped query also sorts by the expressions of `GROUP BY`, alone or inside a larger one (`group by upper(host) order by upper(host) || ':'`); except under `DISTINCT`, it need not be selected. Inside an expression, a `GROUP BY` key comes before an output column of the same name. Any other column reference under `DISTINCT` or an aggregate must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns (accepting left-branch names or 1-based ordinals). `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker, batch, and row top-N heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
 ### JOINs, Subqueries, and Set Operations
 

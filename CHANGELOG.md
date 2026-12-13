@@ -6,9 +6,19 @@
 
 - **Output columns without a name are `_N`, their position in the `SELECT` list counted from 1**:
   - `SELECT id + 1, upper(s)` returns `_1` and `_2`. Scalar projections and `SELECT VALUE [...]` used to count from 0 (`_0`, `_1`), aggregates counted from 1, and a `GROUP BY` expression was numbered by its place in `GROUP BY`. Queries that read `_0`, or a grouped column by its `GROUP BY` position, need the new name or an alias.
+- **`HAVING` rejects a column that a group does not have**:
+  - `SELECT k, count(*) FROM t GROUP BY k HAVING v > 1`, or a misspelled name, read `v` as `MISSING` in every group: the query returned no rows, or every group for `v IS NULL`. It is now an error, as in SQL: ``HAVING `v` must name an output column or a GROUP BY key, or be inside an aggregate``.
 
 ### Bug Fixes
 
+- **`HAVING` reads the columns that it names**. These queries returned the wrong groups without an error, or failed with `Type Mismatch`:
+  - An aggregate whose output column is called like a key was mistaken for the key: `SELECT id AS x, count(*) AS id ... GROUP BY id HAVING count(*) >= 2` filtered on `id >= 2`.
+  - A key was confused with another column of the same name: in `SELECT id + 1 AS v, v AS w ... GROUP BY id + 1, v HAVING v = 5`, `v` was `id + 1`, and in `SELECT o.p AS q, count(*) AS p ... GROUP BY o.p HAVING p > 2`, `p` was `o.p`. A name is now a `GROUP BY` key first and an output column second, and a name that several output columns have is the last one.
+  - An expression was not found among the keys if its function names were in another case or its columns came with the table: `GROUP BY upper(s) HAVING UPPER(s) = 'B'` returned nothing. `SELECT` and `ORDER BY` rejected such expressions and now accept them too. An element of a key was not found either if the key was returned under another name (`SELECT items AS x ... GROUP BY items HAVING items[0] = 1`).
+  - The `GROUP AS` variable had to be selected: `GROUP BY k GROUP AS g HAVING cardinality(g) > 2` returned nothing otherwise.
+- **Grouped queries with ambiguous column names return the right columns**:
+  - `SELECT id + 1 AS v, v AS w, count(*) * 2 FROM t GROUP BY id + 1, v` returned `id + 1` as `w` too, because `v` was taken for the first key.
+  - `SELECT DISTINCT k AS a, count(*) AS a ... GROUP BY k` compared the overwritten `a` on all pipelines but the row pipeline, and `EXCEPT` and `INTERSECT` did too. A key that is overwritten this way can still be used in `ORDER BY`.
 - **`ORDER BY` accepts the expressions of `GROUP BY`**:
   - `SELECT upper(s), count(*) FROM t GROUP BY upper(s) ORDER BY upper(s)` was rejected with `ORDER BY s must name an output column or a GROUP BY key`, because each column of the expression was looked up by itself. An expression that `GROUP BY` names now reads its key, as in DuckDB and PostgreSQL, alone or inside a larger one (`ORDER BY upper(s) || 'x'`). Except under `DISTINCT`, it need not be selected (`having::rewrite_order_group_keys`).
   - Inside an `ORDER BY` expression, a `GROUP BY` key comes before an output column of the same name. `SELECT 0 - id AS id ... GROUP BY 0 - id ORDER BY 0 - id` returned the reverse order, because it negated the output column again, and `SELECT id AS x, sum(v) AS id ... GROUP BY id ORDER BY 0 - id` sorted by the sum. A name that stands alone is still the output column.
@@ -32,7 +42,7 @@
 - **The DuckDB fuzzer now reaches the parallel scan and tight budgets (`scripts/duckdb_diff_fuzz.py`)**:
   - Its tables are far below the 16 MiB at which files are scanned in parallel, so `batch4` ran the plan of `batch1`. The test hook `LOGQ_PARALLEL_SCAN_MIN_BYTES` puts files of any size on the parallel scan, and `batch4` sets it. A fifth pipeline, `budget`, runs parallel scans under budgets at which a worker is admitted or refused, and a 12,000-row table of strings and nested objects (`b`) makes those budgets bind.
   - Unnamed output columns are compared as well: DuckDB is given the `_N` names explicitly.
-  - A new family, `groupby_order_expr`, sorts grouped queries by the expressions of `GROUP BY`, beside output columns that have the name of a column inside them.
+  - A new family, `groupby_expr`, uses the expressions of `GROUP BY` in `SELECT`, `HAVING` and `ORDER BY`, in other spellings and beside output columns that have the name of a key or of a column inside one.
 - **Nested JSON & nested-path `ORDER BY` differential fuzzing (`scripts/duckdb_diff_fuzz.py`)**:
   - Added a structured 2-/3-level nested JSONL dataset (`j`) loaded into DuckDB as typed `STRUCT`s and enriched the heterogeneous/schemaless nested dataset (`n`), covering nested `SELECT` (unaliased, aliased, whole-object + leaf), nested `WHERE`, `GROUP BY`, `DISTINCT`, CTEs, joins, and projected/aliased-by-raw-path/unprojected nested-path `ORDER BY` + Top-N across all four pipelines (`batch1`, `batch4`, `spill`, `row`).
 - **Modularized `src/execution/datasource/`**:

@@ -3644,15 +3644,15 @@ fn order_by_outside_distinct_or_grouped_output_is_an_error() {
             "n.x",
         ),
         ("select count(*) as c from it order by v + 1", "v"),
-        // A repeated output name is its last column: the key is not there to be read.
-        (
-            "select upper(id) as x, count(*) as x from it group by upper(id) order by upper(id)",
-            "id",
-        ),
-        // DISTINCT compares the rows before they are sorted, so a key cannot be passed along.
+        // DISTINCT compares the rows before they are sorted, so a key that is not returned cannot be
+        // passed along. Nor is it returned when a later column has its name.
         (
             "select distinct count(*) as c from it group by v + 1 order by v + 1",
             "v",
+        ),
+        (
+            "select distinct upper(id) as x, count(*) as x from it group by upper(id) order by upper(id)",
+            "id",
         ),
     ] {
         let message =
@@ -8942,5 +8942,414 @@ fn order_by_expressions_read_keys_before_output_columns_of_the_same_name() {
         ),
     ] {
         assert_jsonl_pipelines_match_expected(&GROUP_KEY_ROWS, sql, serde_json::from_str(expected).unwrap());
+    }
+}
+
+/// HAVING, SELECT and ORDER BY recognise an expression that GROUP BY names however it is written:
+/// function names ignore case, and a column can come with its table or without. HAVING used to read
+/// `UPPER(s)` under `GROUP BY upper(s)` as a function of a column that is gone after grouping, which
+/// is MISSING in every group, so it returned no rows, or all of them. The expected rows are DuckDB's.
+#[test]
+fn a_group_by_expression_is_recognised_however_it_is_written() {
+    for (sql, expected) in [
+        // Function names ignore case.
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having UPPER(s) = 'B'",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        (
+            "select UPPER(s) as u, count(*) as n from it group by UPPER(s) having upper(s) is null",
+            r#"[{"u":null,"n":2}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having coalesce(UPPER(s), 'none') = 'none'",
+            r#"[{"u":null,"n":2}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having not (UPPER(s) = 'B') order by u",
+            r#"[{"u":"A","n":1},{"u":"C","n":2}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having UPPER(s) like 'B%' or UPPER(s) in ('C') order by u",
+            r#"[{"u":"B","n":3},{"u":"C","n":2}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having UPPER(s) between 'A' and 'B' order by u",
+            r#"[{"u":"A","n":1},{"u":"B","n":3}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by 1 having UPPER(s) = 'B'",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by u having UPPER(s) = 'B'",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having UPPER(s) in (select upper(s) from it where id = 4)",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        // A column can come with its table.
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) having upper(it.s) = 'B'",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        (
+            "select upper(q.s) as u, count(*) as n from it as q group by upper(q.s) having upper(s) = 'B'",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        (
+            "select id + 1 as i, sum(v) as t from it group by id + 1 having it.id + 1 > 3 order by i",
+            r#"[{"i":4,"t":12},{"i":5,"t":9},{"i":6,"t":2}]"#,
+        ),
+        (
+            "select v > 4 as big, count(*) as n from it group by v > 4 having it.v > 4",
+            r#"[{"big":true,"n":4}]"#,
+        ),
+        (
+            "select case when v > 4 then 'hi' else 'lo' end as size, count(*) as n from it group by case when v > 4 then 'hi' else 'lo' end having case when it.v > 4 then 'hi' else 'lo' end = 'hi'",
+            r#"[{"size":"hi","n":4}]"#,
+        ),
+        (
+            "select o.p as p, count(*) as n from it group by o.p having it.o.p = 2",
+            r#"[{"p":2,"n":3}]"#,
+        ),
+        (
+            "select o as q, count(*) as n from it group by o having it.o.p = 2",
+            r#"[{"q":{"p":2},"n":3}]"#,
+        ),
+        // The key is not selected, or only as a part of something else.
+        (
+            "select sum(v) as t from it group by upper(s) having UPPER(it.s) = 'B'",
+            r#"[{"t":17}]"#,
+        ),
+        (
+            "select sum(v) * 2 as t, lower(upper(s)) as l from it group by upper(s), k having UPPER(it.s) = 'B' and it.k = 'x'",
+            r#"[{"t":16,"l":"b"}]"#,
+        ),
+        // SELECT and ORDER BY recognise a key in the same way.
+        (
+            "select UPPER(it.s) as u, count(*) as n from it group by upper(s) order by u",
+            r#"[{"u":"A","n":1},{"u":"B","n":3},{"u":"C","n":2},{"u":null,"n":2}]"#,
+        ),
+        (
+            "select it.k, count(*) as n from it group by k order by k",
+            r#"[{"k":"x","n":3},{"k":"y","n":2},{"k":"z","n":3}]"#,
+        ),
+        (
+            "select count(*) as n, lower(UPPER(it.s)) as l from it group by upper(s) order by l",
+            r#"[{"n":1,"l":"a"},{"n":3,"l":"b"},{"n":2,"l":"c"},{"n":2,"l":null}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by UPPER(it.s) desc",
+            r#"[{"u":null,"n":2},{"u":"C","n":2},{"u":"B","n":3},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select k as x, count(*) as n from it group by k order by it.k desc",
+            r#"[{"x":"z","n":3},{"x":"y","n":2},{"x":"x","n":3}]"#,
+        ),
+        (
+            "select it.k as x, count(*) as n from it group by it.k order by k desc",
+            r#"[{"x":"z","n":3},{"x":"y","n":2},{"x":"x","n":3}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&GROUP_KEY_ROWS, sql, serde_json::from_str(expected).unwrap());
+    }
+}
+
+/// A name in HAVING is a GROUP BY key first and an output column second, and an aggregate is
+/// neither, whatever its column is called. Where two of them had one name, HAVING used to read the
+/// wrong one: most of these queries returned other rows, and some failed on the type of a column
+/// that they do not mention. The expected rows are DuckDB's.
+#[test]
+fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
+    for (sql, expected) in [
+        // `id` is the key, `count(*)` the output column that is called `id`.
+        (
+            "select id as x, count(*) as id from it group by id having count(*) >= 2 order by x",
+            r#"[{"x":1,"id":2},{"x":2,"id":2},{"x":3,"id":2}]"#,
+        ),
+        (
+            "select id as x, count(*) as id from it group by id having id >= 3 order by x",
+            r#"[{"x":3,"id":2},{"x":4,"id":1},{"x":5,"id":1}]"#,
+        ),
+        (
+            "select id as x, count(*) as id from it group by id having count(*) >= 2 and id >= 3",
+            r#"[{"x":3,"id":2}]"#,
+        ),
+        (
+            "select id as x, count(*) as id from it group by 1 having count(*) >= 2 order by x",
+            r#"[{"x":1,"id":2},{"x":2,"id":2},{"x":3,"id":2}]"#,
+        ),
+        (
+            "select count(*) as id, id as x from it group by id having count(*) >= 2 and id >= 3",
+            r#"[{"id":2,"x":3}]"#,
+        ),
+        (
+            "select k as x, sum(v) as k from it group by k having sum(v) > 11 order by x",
+            r#"[{"x":"x","k":12},{"x":"z","k":17}]"#,
+        ),
+        (
+            "select k as x, s as y, count(*) as k, sum(v) as s from it group by k, s having count(*) > 1 and sum(v) > 5 order by x",
+            r#"[{"x":"x","y":"b","k":2,"s":8},{"x":"z","y":null,"k":2,"s":10}]"#,
+        ),
+        (
+            "select k as x, count(*) as k from it group by k having count(*) in (select id from it where id = 2) order by x",
+            r#"[{"x":"y","k":2}]"#,
+        ),
+        // `v` is the second key, not the first one, which is returned as `v`.
+        (
+            "select id + 1 as v, v as w, count(*) as n from it group by id + 1, v having v = 5",
+            r#"[{"v":2,"w":5,"n":1}]"#,
+        ),
+        (
+            "select id + 1 as v, v as w, count(*) as n from it group by 1, 2 having v = 5",
+            r#"[{"v":2,"w":5,"n":1}]"#,
+        ),
+        (
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v having v = 5",
+            r#"[{"v":2,"w":5,"n":2}]"#,
+        ),
+        (
+            "select upper(s) as s, s as w, count(*) as n from it group by upper(s), s having s = 'b'",
+            r#"[{"s":"B","w":"b","n":2}]"#,
+        ),
+        (
+            "select o as q, count(*) as o from it group by o having o.p = 2",
+            r#"[{"q":{"p":2},"o":3}]"#,
+        ),
+        // A name that is no key is an output column: `p` is not `o.p`.
+        (
+            "select o.p as q, count(*) as p from it group by o.p having p > 2",
+            r#"[{"q":2,"p":3}]"#,
+        ),
+        (
+            "select o.p as q, count(*) * 2 as p from it group by o.p having p > 4",
+            r#"[{"q":2,"p":6}]"#,
+        ),
+        (
+            "select o.p as q, count(*) as p from it group by o.p having o.p > 2",
+            r#"[{"q":3,"p":2}]"#,
+        ),
+        // Two output columns with one name are its last one. The key can still be read.
+        (
+            "select upper(k) as a, count(*) as a from it group by upper(k) having upper(k) = 'X'",
+            r#"[{"a":3}]"#,
+        ),
+        (
+            "select k, count(*) as k from it group by k having k = 'x'",
+            r#"[{"k":3}]"#,
+        ),
+        (
+            "select k, sum(v) * 2 as a, count(*) as a from it group by k having a = 2",
+            r#"[{"k":"y","a":2}]"#,
+        ),
+        (
+            "select upper(k) as a, sum(v) * 2 as a from it group by upper(k) having a = 24",
+            r#"[{"a":24}]"#,
+        ),
+        (
+            "select k as a, upper(k) as a, count(*) as n from it group by k having a = 'X'",
+            r#"[{"a":"X","n":3}]"#,
+        ),
+        (
+            "select upper(k) as a, count(*) as a from it group by upper(k) order by upper(k) desc",
+            r#"[{"a":3},{"a":2},{"a":3}]"#,
+        ),
+        (
+            "select k, count(*) as n, sum(v) as n from it group by k except select 'x', 3, 12 from it order by k",
+            r#"[{"k":"y","n":10},{"k":"z","n":17}]"#,
+        ),
+        // The SELECT list had the same mistake: `w` is the key `v`, and `e` is made from the key `s`.
+        (
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v order by w",
+            r#"[{"v":3,"w":1,"n":2},{"v":6,"w":2,"n":2},{"v":3,"w":3,"n":2},{"v":4,"w":4,"n":2},{"v":2,"w":5,"n":2},{"v":2,"w":7,"n":2},{"v":4,"w":8,"n":2},{"v":5,"w":9,"n":2}]"#,
+        ),
+        (
+            "select count(*) as n, upper(s) as s, s || '!' as e from it group by upper(s), s order by s, e",
+            r#"[{"n":1,"s":"A","e":"a!"},{"n":1,"s":"B","e":"B!"},{"n":2,"s":"B","e":"b!"},{"n":1,"s":"C","e":"C!"},{"n":1,"s":"C","e":"c!"},{"n":2,"s":null,"e":null}]"#,
+        ),
+        // In an ORDER BY expression, `v` is the key too.
+        (
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v order by v * 10 desc",
+            r#"[{"v":5,"w":9,"n":2},{"v":4,"w":8,"n":2},{"v":2,"w":7,"n":2},{"v":2,"w":5,"n":2},{"v":4,"w":4,"n":2},{"v":3,"w":3,"n":2},{"v":6,"w":2,"n":2},{"v":3,"w":1,"n":2}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&GROUP_KEY_ROWS, sql, serde_json::from_str(expected).unwrap());
+    }
+}
+
+/// PartiQL's `GROUP BY ... AS` and `GROUP AS` name what a group has. These names hide the input's:
+/// after `GROUP BY id + 1 AS v`, `v` is the key, and the input's `v` can be read only as another
+/// key. DuckDB has neither clause.
+#[test]
+fn having_reads_the_names_that_group_by_gives() {
+    for (sql, expected) in [
+        (
+            "select v, w, count(*) as n from it group by v as w, id + 1 as v having v = 5",
+            r#"[{"v":5,"w":9,"n":1}]"#,
+        ),
+        (
+            "select v, w, count(*) * 2 as n from it group by v as w, id + 1 as v having v = 5",
+            r#"[{"v":5,"w":9,"n":2}]"#,
+        ),
+        (
+            "select lower(u) as u, count(*) as n from it group by upper(s) as u having u = 'B'",
+            r#"[{"u":"b","n":3}]"#,
+        ),
+        (
+            "select u, count(*) as n from it group by upper(s) as u having UPPER(it.s) = 'B'",
+            r#"[{"u":"B","n":3}]"#,
+        ),
+        // A path names its key when nothing else does.
+        (
+            "select o.p as q, count(*) as n from it group by o.p having p = 3",
+            r#"[{"q":3,"n":2}]"#,
+        ),
+        // The GROUP AS variable need not be selected.
+        (
+            "select k, count(*) as n from it group by k group as g having cardinality(g) > 2 order by k",
+            r#"[{"k":"x","n":3},{"k":"z","n":3}]"#,
+        ),
+        (
+            "select k from it group by k group as g having cardinality(g) = 2",
+            r#"[{"k":"y"}]"#,
+        ),
+        (
+            "select count(*) * 10 as n, k from it group by k group as g having cardinality(g) = 2",
+            r#"[{"n":20,"k":"y"}]"#,
+        ),
+        // ORDER BY reads the same `v`, inside an expression too.
+        (
+            "select w, count(*) as n from it group by id + 1 as v, v as w order by 0 - v, w",
+            r#"[{"w":2,"n":1},{"w":9,"n":1},{"w":4,"n":1},{"w":8,"n":1},{"w":1,"n":1},{"w":3,"n":1},{"w":5,"n":1},{"w":7,"n":1}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&GROUP_KEY_ROWS, sql, serde_json::from_str(expected).unwrap());
+    }
+}
+
+/// A path that leads into a key is read from the key's column, whatever it is called. `items[0]` of a
+/// key that is returned as `x` used to be MISSING.
+#[test]
+fn having_reads_paths_into_a_key() {
+    let rows = [
+        r#"{"items":[1,2],"a":{"b":{"c":1}}}"#,
+        r#"{"items":[1,2],"a":{"b":{"c":2}}}"#,
+        r#"{"items":[3],"a":{"b":{"c":1}}}"#,
+    ];
+    for (sql, expected) in [
+        (
+            "select items as x, count(*) as n from it group by items having items[0] = 1",
+            serde_json::json!([{"x": [1, 2], "n": 2}]),
+        ),
+        (
+            "select count(*) as items, items as x from it group by items having it.items[0] = 1",
+            serde_json::json!([{"items": 2, "x": [1, 2]}]),
+        ),
+        (
+            "select count(*) as n, a.b as x from it group by a.b having it.a.b.c = 1",
+            serde_json::json!([{"n": 2, "x": {"c": 1}}]),
+        ),
+        // The path can start with the name of an output column too.
+        (
+            "select count(*) as n, a.b as x from it group by a.b having x.c = 2",
+            serde_json::json!([{"n": 1, "x": {"c": 2}}]),
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&rows, sql, expected);
+    }
+}
+
+/// DISTINCT compares the rows that are returned, where a repeated name is its last column. Grouped
+/// queries used to compare the overwritten column too, except on the row pipeline.
+#[test]
+fn distinct_ignores_an_overwritten_group_by_key() {
+    assert_jsonl_pipelines_match_expected(
+        &GROUP_KEY_ROWS,
+        "select distinct k as a, count(*) as a from it group by k order by a",
+        serde_json::json!([{"a": 2}, {"a": 3}]),
+    );
+}
+
+/// With several tables, a column keeps its table: `a.k` and `b.k` are different keys.
+#[test]
+fn having_tells_the_keys_of_joined_tables_apart() {
+    let rows_a = [r#"{"id":1,"k":"x"}"#, r#"{"id":2,"k":"y"}"#, r#"{"id":3,"k":"x"}"#];
+    let rows_b = [r#"{"id":1,"k":"y"}"#, r#"{"id":2,"k":"y"}"#, r#"{"id":3,"k":"z"}"#];
+    for (sql, expected) in [
+        (
+            "select upper(a.k) as p, upper(b.k) as q, count(*) as n from a join b on a.id = b.id group by upper(a.k), upper(b.k) having UPPER(b.k) = 'Z'",
+            serde_json::json!([{"p": "X", "q": "Z", "n": 1}]),
+        ),
+        (
+            "select upper(a.k) as p, upper(b.k) as q, count(*) as n from a join b on a.id = b.id group by upper(a.k), upper(b.k) having UPPER(a.k) = 'X' and Upper(b.k) = 'Y'",
+            serde_json::json!([{"p": "X", "q": "Y", "n": 1}]),
+        ),
+        (
+            "select a.k as p, count(*) as k from a join b on a.id = b.id group by a.k having count(*) > 1",
+            serde_json::json!([{"p": "x", "k": 2}]),
+        ),
+    ] {
+        assert_two_table_pipelines_match_expected(&rows_a, &rows_b, sql, expected);
+    }
+}
+
+/// Two keys that end in one name are two columns: neither takes the other's place. The second one has
+/// a private name, so only the values are compared.
+#[test]
+fn grouped_keys_that_end_in_one_name_are_both_returned() {
+    let (a, b) = ("{\"id\":1,\"k\":\"x\"}\n", "{\"id\":1,\"k\":\"z\"}\n");
+    for sql in [
+        "select a.k, b.k, count(*) as n from a join b on a.id = b.id group by a.k, b.k",
+        "select a.k, b.k, count(*) * 1 as n from a join b on a.id = b.id group by a.k, b.k having a.k = 'x' and b.k = 'z'",
+    ] {
+        for threads in [1, 4] {
+            let output = query_tables(&[("a", a, false), ("b", b, false)], sql, threads, "query");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "`{sql}`: {stderr}");
+            let rows: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(&output.stdout).unwrap();
+            let mut values: Vec<String> = rows[0].values().map(ToString::to_string).collect();
+            values.sort();
+            assert_eq!(values, ["\"x\"", "\"z\"", "1"], "`{sql}`");
+        }
+    }
+}
+
+/// A column that is neither a GROUP BY key nor an output column has no value in a group. HAVING used
+/// to read it as MISSING, so a misspelt name returned no rows without a word. The message names the
+/// column as the query writes it.
+#[test]
+fn having_outside_the_grouped_output_is_an_error() {
+    for (sql, column) in [
+        ("select k, count(*) as c from it group by k having v > 1", "v"),
+        ("select k, count(*) as c from it group by k having v is null", "v"),
+        (
+            "select k, count(*) as c from it group by k having count(*) > 1 or v > 1",
+            "v",
+        ),
+        ("select k, count(*) as c from it group by k having total > 1", "total"),
+        ("select k, count(*) as c from it group by k having n.x = 5", "n.x"),
+        ("select k, count(*) as c from it group by k having it.c > 1", "it.c"),
+        ("select count(*) as it, k from it group by k having it.v > 1", "it.v"),
+        ("select count(*) * 2 as c from it group by k having v > 1", "v"),
+        ("select count(*) as c from it having v > 1", "v"),
+        ("select sum(v) * 2 as s from it having k is null", "k"),
+        // A column inside a GROUP BY expression is not a key by itself.
+        (
+            "select upper(id) as u, count(*) as c from it group by upper(id) having id = 'a'",
+            "id",
+        ),
+        (
+            "select v + 1 as w, count(*) as c from it group by v + 1 having v + 2 > 3",
+            "v",
+        ),
+        (
+            "select n.x as x, count(*) as c from it group by n.x having n.y = 1",
+            "n.y",
+        ),
+    ] {
+        let message = format!("HAVING `{column}` must name an output column or a GROUP BY key");
+        assert_all_fail(ORDER_INPUT, sql, &message);
     }
 }

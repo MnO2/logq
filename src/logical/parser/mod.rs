@@ -483,7 +483,7 @@ fn parse_query_with_ctes(
     };
     let renamed_keys =
         super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), fixed_schema.as_ref());
-    let having_rewrite = super::having::rewrite(&mut query, fixed_schema.as_ref())?;
+    let having_rewrite = super::having::rewrite(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
     check_env(&data_sources, ctes, &query.from_clause)?;
@@ -652,6 +652,9 @@ fn parse_query_with_ctes(
         state,
         &file_format,
     )?;
+    if let Some(column) = having_rewrite.ungrouped {
+        return Err(ParseError::HavingNotGrouped(column));
+    }
 
     if let Some(compound) = compound_select {
         let mut post_aliases = plan_ctx.parsing.query_aliases.clone();

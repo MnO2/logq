@@ -374,6 +374,11 @@ pub(super) fn render_planning_error(
             "ORDER BY outside the grouped output",
             Some("order by a GROUP BY key or an aggregate's output name".to_string()),
         ),
+        ParseError::HavingNotGrouped(_) => (
+            find_identifier(query, "having"),
+            "HAVING outside the grouped output",
+            Some("filter rows by this column in `where`, or add it to `group by`".to_string()),
+        ),
         ParseError::OrderByNotInOutput(_) => (
             find_identifier(query, "order"),
             "ORDER BY outside the query output",
