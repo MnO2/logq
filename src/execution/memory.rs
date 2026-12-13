@@ -66,7 +66,7 @@ impl MemoryTracker {
         self.state.as_ref().map(|state| state.limit)
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn used(&self) -> usize {
         self.state
             .as_ref()
@@ -144,6 +144,14 @@ impl MemoryTracker {
             if prev < bytes {
                 state.used.store(0, Ordering::Relaxed);
             }
+            self.notify_waiters();
+        }
+    }
+
+    /// Wake the threads in [`Self::wait_for_release`] to look again.
+    #[inline]
+    pub(crate) fn notify_waiters(&self) {
+        if let Some(state) = &self.state {
             if state.waiters.load(Ordering::Acquire) > 0 {
                 let _guard = state.release_lock.lock().unwrap();
                 state.release_cv.notify_all();

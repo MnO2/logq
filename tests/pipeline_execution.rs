@@ -349,6 +349,72 @@ fn joined_batches_fit_the_same_budgets_at_every_thread_count() {
     }
 }
 
+/// The chunks a framer cuts from compressed or CSV input are in flight as well. A join's table
+/// fills the budget to within less than one chunk: the framer used to wait two seconds for room
+/// that never came and then failed the query, which one thread answers.
+#[test]
+fn chunked_input_is_read_beside_a_join_that_fills_the_budget() {
+    let dir = tempdir().unwrap();
+    let right = dir.path().join("right.jsonl");
+    let rows: String = (0..2_500)
+        .map(|k| format!("{{\"k\":{k},\"pad\":\"{}\"}}\n", "r".repeat(900)))
+        .collect();
+    fs::write(&right, rows).unwrap();
+    let right = format!("r:jsonl={}", right.display());
+
+    let (mut jsonl, mut csv) = (String::new(), String::from("id,h\n"));
+    for id in 0..12_000 {
+        let h = id * 7919 % 5_000;
+        jsonl.push_str(&format!("{{\"id\":{id},\"h\":{h}}}\n"));
+        csv.push_str(&format!("{id},{h}\n"));
+    }
+
+    let sql = "select l.id, length(r.pad) as n from l join r on l.h = r.k";
+    for (format, text) in [("jsonl", jsonl), ("csv", csv)] {
+        let path = dir.path().join(format!("left.{format}.gz"));
+        let mut encoder = flate2::write::GzEncoder::new(File::create(&path).unwrap(), flate2::Compression::fast());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+        let left = format!("l:{format}={}", path.display());
+        let run = |command: &str, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_logq"))
+                .arg(command)
+                .args(args)
+                .args(["--table", &left, "--table", &right, sql])
+                .env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1")
+                .env("LOGQ_CHUNKED_STREAM_MIN_BYTES", "1")
+                .output()
+                .unwrap()
+        };
+        let plan = run("explain", &["--analyze", "--threads", "4", "--max-memory", "8MiB"]);
+        let plan = String::from_utf8_lossy(&plan.stdout).into_owned();
+        assert!(
+            plan.contains("source ChunkedStream") && plan.contains("HashJoinProbe"),
+            "{left} must be read in chunks: {plan}"
+        );
+
+        let reference = run("query", &["--output", "ndjson", "--threads", "1"]);
+        assert!(reference.status.success());
+        // Chunks are at least 32 KiB, so one of these budgets leaves less room than one.
+        for budget in (2_048..=2_816).step_by(32) {
+            for threads in ["2", "4"] {
+                let context = format!("{left} --threads {threads} --max-memory {budget}KiB");
+                let budget = format!("{budget}KiB");
+                let output = run(
+                    "query",
+                    &["--output", "ndjson", "--threads", threads, "--max-memory", &budget],
+                );
+                assert!(
+                    output.status.success(),
+                    "{context}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.stdout == reference.stdout, "{context}: different rows");
+            }
+        }
+    }
+}
+
 /// Columns the scan workers compute for an aggregation are batches in flight, as scanned ones
 /// are: a budget one thread manages must not fail with more workers.
 #[test]

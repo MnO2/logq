@@ -22,9 +22,10 @@ use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamRes
 use crate::functions::FunctionRegistry;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Minimum memory budget required to enable parallel chunked streaming; tighter budgets
 /// fall back to single-thread streaming so the entire budget remains available to stateful
@@ -116,7 +117,7 @@ impl ChunkFormat {
         let origin = Some(InputOrigin::known(chunk.source_label, chunk.start_line));
         let reader = ChunkReader {
             cursor: io::Cursor::new(chunk.data),
-            _reservation: chunk.reservation,
+            _charge: chunk.charge,
             cancelled,
             terminal_read_error: chunk.terminal_read_error,
         };
@@ -205,7 +206,7 @@ impl ChunkedStreamSource {
 /// One record-aligned byte chunk produced by the background framer thread.
 pub(crate) struct StreamChunk {
     pub(crate) data: Vec<u8>,
-    pub(crate) reservation: MemoryReservation,
+    pub(crate) charge: ChunkCharge,
     /// When `Some(msg)`, an underlying I/O or decompression error occurred immediately after
     /// `data`; the scanner processes every valid record in `data` first, then raises
     /// `StreamError::Reader(msg)`.
@@ -220,7 +221,7 @@ pub(crate) type ChunkReceiver = Arc<Mutex<mpsc::Receiver<(usize, StreamResult<St
 
 struct ChunkReader {
     cursor: io::Cursor<Vec<u8>>,
-    _reservation: MemoryReservation,
+    _charge: ChunkCharge,
     cancelled: Arc<AtomicBool>,
     terminal_read_error: Option<String>,
 }
@@ -304,77 +305,74 @@ pub(crate) fn chunk_params(base_bytes: usize, workers: usize, memory: &MemoryTra
     }
 }
 
-type FramedChunk = (Vec<u8>, MemoryReservation, Option<String>);
+/// What a chunk is charged to `--max-memory`, from the start of its framing until a worker has
+/// scanned it.
+pub(crate) struct ChunkCharge {
+    reservation: MemoryReservation,
+    /// The chunks of this input that are being framed, queued or scanned, this one included.
+    live: Arc<AtomicUsize>,
+}
 
-/// Reserve `next_len` bytes for a chunk being framed, yielding briefly when other pipeline
-/// stages (workers or consumers) temporarily hold the shared memory budget. Fails immediately
-/// if this single chunk alone exceeds the entire budget or if no headroom frees up.
-fn reserve_chunk_bytes(
-    reservation: &mut MemoryReservation,
-    next_len: usize,
-    memory: &MemoryTracker,
-    cancelled: &AtomicBool,
-) -> StreamResult<bool> {
-    if !reservation.is_enabled() {
-        return Ok(true);
-    }
-    let Some(budget) = memory.limit() else {
-        return Ok(true);
-    };
-    if next_len > budget {
-        return Err(StreamError::MemoryBudgetExceeded);
-    }
-    if reservation.resize(next_len).is_ok() {
-        return Ok(true);
-    }
-    let mut stagnant_polls = 0u32;
-    let mut last_used = memory.used();
-    loop {
-        if cancelled.load(AtomicOrdering::Relaxed) {
-            return Ok(false);
+impl ChunkCharge {
+    pub(crate) fn new(memory: &MemoryTracker, live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, AtomicOrdering::Relaxed);
+        Self {
+            reservation: MemoryReservation::new(memory.clone()),
+            live: live.clone(),
         }
-        if reservation.resize(next_len).is_ok() {
-            return Ok(true);
-        }
-        let used = memory.used();
-        if used <= reservation.bytes() {
-            return Err(StreamError::MemoryBudgetExceeded);
-        }
-        if used != last_used {
-            stagnant_polls = 0;
-            last_used = used;
-        } else {
-            stagnant_polls += 1;
-            // Allow up to ~2s of downstream spill / UDF work before declaring a true stall.
-            if stagnant_polls >= 400 {
-                return Err(StreamError::MemoryBudgetExceeded);
+    }
+
+    /// Charge `bytes` in all for the chunk being framed. While an earlier chunk is still queued
+    /// or scanned, reading ahead waits for room: what that chunk holds comes back. With none left
+    /// the workers wait for this very chunk, and the operators above them keep their state
+    /// meanwhile, so it passes with what it has been charged so far. It is in flight, not
+    /// retained, and a single thread charges nothing for the line or block it reads.
+    /// Returns `false` if the stream was cancelled.
+    fn grow(&mut self, bytes: usize, cancelled: &AtomicBool) -> bool {
+        while self.reservation.resize(bytes).is_err() {
+            if cancelled.load(AtomicOrdering::Relaxed) {
+                return false;
             }
+            if self.live.load(AtomicOrdering::Acquire) == 1 {
+                break;
+            }
+            self.reservation.tracker().wait_for_release(Duration::from_millis(5));
         }
-        memory.wait_for_release(std::time::Duration::from_millis(5));
+        true
     }
 }
+
+impl Drop for ChunkCharge {
+    fn drop(&mut self) {
+        let _ = self.reservation.resize(0);
+        self.live.fetch_sub(1, AtomicOrdering::Release);
+        // A framer that waits may now go on, also when this chunk had passed uncharged.
+        self.reservation.tracker().notify_waiters();
+    }
+}
+
+type FramedChunk = (Vec<u8>, ChunkCharge, Option<String>);
 
 /// Read complete `\n`-terminated lines into a chunk of at least `target_bytes`.
 fn read_line_chunk(
     reader: &mut dyn BufRead,
     target_bytes: usize,
-    memory: &MemoryTracker,
+    mut charge: ChunkCharge,
     cancelled: &AtomicBool,
-) -> StreamResult<Option<FramedChunk>> {
+) -> Option<FramedChunk> {
     let mut data = Vec::new();
-    let mut reservation = MemoryReservation::new(memory.clone());
 
     loop {
         if cancelled.load(AtomicOrdering::Relaxed) {
-            return Ok(None);
+            return None;
         }
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Ok(Some((data, reservation, Some(err.to_string())))),
+            Err(err) => return Some((data, charge, Some(err.to_string()))),
         };
         if buf.is_empty() {
-            return Ok((!data.is_empty()).then_some((data, reservation, None)));
+            return (!data.is_empty()).then_some((data, charge, None));
         }
 
         let (take, finished) = if data.len() >= target_bytes {
@@ -396,14 +394,14 @@ fn read_line_chunk(
             data.reserve(target_bytes.min(64 * 1024));
         }
         let next_len = data.len().saturating_add(take);
-        if !reserve_chunk_bytes(&mut reservation, next_len, memory, cancelled)? {
-            return Ok(None);
+        if !charge.grow(next_len, cancelled) {
+            return None;
         }
         data.extend_from_slice(&buf[..take]);
         reader.consume(take);
 
         if finished {
-            return Ok(Some((data, reservation, None)));
+            return Some((data, charge, None));
         }
     }
 }
@@ -422,24 +420,23 @@ fn read_csv_chunk(
     reader: &mut dyn BufRead,
     delimiter: u8,
     target_bytes: usize,
-    memory: &MemoryTracker,
+    mut charge: ChunkCharge,
     cancelled: &AtomicBool,
-) -> StreamResult<Option<FramedChunk>> {
+) -> Option<FramedChunk> {
     let mut data = Vec::new();
-    let mut reservation = MemoryReservation::new(memory.clone());
     let mut state = QuoteState::Unquoted { field_start: true };
 
     loop {
         if cancelled.load(AtomicOrdering::Relaxed) {
-            return Ok(None);
+            return None;
         }
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Ok(Some((data, reservation, Some(err.to_string())))),
+            Err(err) => return Some((data, charge, Some(err.to_string()))),
         };
         if buf.is_empty() {
-            return Ok((!data.is_empty()).then_some((data, reservation, None)));
+            return (!data.is_empty()).then_some((data, charge, None));
         }
 
         let mut cursor = 0usize;
@@ -511,14 +508,14 @@ fn read_csv_chunk(
             data.reserve(target_bytes.min(64 * 1024));
         }
         let next_len = data.len().saturating_add(cursor);
-        if !reserve_chunk_bytes(&mut reservation, next_len, memory, cancelled)? {
-            return Ok(None);
+        if !charge.grow(next_len, cancelled) {
+            return None;
         }
         data.extend_from_slice(&buf[..cursor]);
         reader.consume(cursor);
 
         if finished {
-            return Ok(Some((data, reservation, None)));
+            return Some((data, charge, None));
         }
     }
 }
@@ -603,46 +600,39 @@ pub(crate) fn spawn_chunked_feeder(
                     _ => (None, None),
                 };
 
+                let live = Arc::new(AtomicUsize::new(0));
                 loop {
                     if cancelled.load(AtomicOrdering::Relaxed) {
                         break;
                     }
                     let target = ramped_chunk_bytes(target_chunk_bytes, max_chunk_bytes, guard.produced);
+                    let charge = ChunkCharge::new(&memory, &live);
                     let next = match csv_delim {
-                        Some(delim) => read_csv_chunk(&mut reader, delim, target, &memory, &cancelled),
-                        None => read_line_chunk(&mut reader, target, &memory, &cancelled),
+                        Some(delim) => read_csv_chunk(&mut reader, delim, target, charge, &cancelled),
+                        None => read_line_chunk(&mut reader, target, charge, &cancelled),
                     };
-                    match next {
-                        Ok(Some((data, reservation, terminal_read_error))) => {
-                            let id = guard.produced;
-                            let start_line = current_line;
-                            current_line += memchr::memchr_iter(b'\n', &data).count();
-                            let had_error = terminal_read_error.is_some();
-                            let terminal_read_error = terminal_read_error.map(|msg| format!("{source_label}: {msg}"));
-                            let chunk = StreamChunk {
-                                data,
-                                reservation,
-                                terminal_read_error,
-                                csv_headers: csv_headers.clone(),
-                                source_label: source_label.clone(),
-                                start_line,
-                            };
-                            if tx.send((id, Ok(chunk))).is_err() {
-                                break;
-                            }
-                            guard.produced += 1;
-                            if had_error {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            let id = guard.produced;
-                            if tx.send((id, Err(err))).is_ok() {
-                                guard.produced += 1;
-                            }
-                            break;
-                        }
+                    let Some((data, charge, terminal_read_error)) = next else {
+                        break;
+                    };
+                    let id = guard.produced;
+                    let start_line = current_line;
+                    current_line += memchr::memchr_iter(b'\n', &data).count();
+                    let had_error = terminal_read_error.is_some();
+                    let terminal_read_error = terminal_read_error.map(|msg| format!("{source_label}: {msg}"));
+                    let chunk = StreamChunk {
+                        data,
+                        charge,
+                        terminal_read_error,
+                        csv_headers: csv_headers.clone(),
+                        source_label: source_label.clone(),
+                        start_line,
+                    };
+                    if tx.send((id, Ok(chunk))).is_err() {
+                        break;
+                    }
+                    guard.produced += 1;
+                    if had_error {
+                        break;
                     }
                 }
             }));
@@ -713,7 +703,7 @@ mod tests {
         }
         assert_eq!(oracle_rows.len(), 4);
 
-        let memory = MemoryTracker::new(None);
+        let (memory, live) = (MemoryTracker::new(None), Arc::default());
         let cancelled = AtomicBool::new(false);
         let proj = JsonProjection::from_roots(vec!["id".into(), "a".into(), "b".into(), "c".into()]);
 
@@ -730,14 +720,14 @@ mod tests {
                 );
                 let headers = Arc::new(read_csv_header(&mut rdr, b',').unwrap().unwrap());
                 let mut decoded = Vec::new();
-                while let Some((chunk_bytes, res, terminal)) =
-                    read_csv_chunk(&mut rdr, b',', target, &memory, &cancelled).unwrap()
+                while let Some((chunk_bytes, charge, terminal)) =
+                    read_csv_chunk(&mut rdr, b',', target, ChunkCharge::new(&memory, &live), &cancelled)
                 {
                     assert!(terminal.is_none());
                     let mut scan = CsvBatchScanOperator::new_projected_with_headers(
                         Box::new(ChunkReader {
                             cursor: io::Cursor::new(chunk_bytes),
-                            _reservation: res,
+                            _charge: charge,
                             cancelled: Arc::new(AtomicBool::new(false)),
                             terminal_read_error: None,
                         }),
@@ -771,7 +761,7 @@ mod tests {
     #[test]
     fn line_and_csv_framers_preserve_valid_prefix_before_io_error() {
         let data = b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
-        let memory = MemoryTracker::new(None);
+        let charge = ChunkCharge::new(&MemoryTracker::new(None), &Arc::default());
         let cancelled = AtomicBool::new(false);
         // Inject error mid-line 3: lines 1 and 2 must be decoded before error fires.
         let mut rdr = BufReader::with_capacity(
@@ -783,12 +773,12 @@ mod tests {
                 fail_at: Some(20),
             },
         );
-        let (chunk_bytes, res, terminal) = read_line_chunk(&mut rdr, 1024, &memory, &cancelled).unwrap().unwrap();
+        let (chunk_bytes, charge, terminal) = read_line_chunk(&mut rdr, 1024, charge, &cancelled).unwrap();
         assert!(terminal.is_some());
         let mut scan = JsonBatchScanOperator::new_projected(
             Box::new(ChunkReader {
                 cursor: io::Cursor::new(chunk_bytes),
-                _reservation: res,
+                _charge: charge,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 terminal_read_error: terminal,
             }),
@@ -797,6 +787,62 @@ mod tests {
         let batch = scan.next_batch().unwrap().unwrap();
         assert_eq!(batch.len, 2);
         assert!(scan.next_batch().is_err());
+    }
+
+    /// The operators above keep the budget full while the workers wait for input. One thread
+    /// reads on without charging its buffer, so the framer must too: one chunk at a time, the
+    /// next one only when a worker is done with the one before, and a record larger than the
+    /// whole budget as well.
+    #[test]
+    fn chunks_pass_one_at_a_time_while_the_budget_is_full() {
+        const BUDGET: usize = 256 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rows.jsonl");
+        let mut text = String::new();
+        for id in 0..2_000 {
+            text.push_str(&format!("{{\"id\":{id},\"pad\":\"{}\"}}\n", "x".repeat(60)));
+        }
+        text.push_str(&format!("{{\"id\":2000,\"pad\":\"{}\"}}\n", "y".repeat(2 * BUDGET)));
+        text.push_str("{\"id\":2001}\n");
+        std::fs::write(&path, &text).unwrap();
+
+        let memory = MemoryTracker::new(Some(BUDGET));
+        let mut state = MemoryReservation::new(memory.clone());
+        state.resize(BUDGET).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let target = 32 * 1024;
+        let (receiver, framer) = spawn_chunked_feeder(
+            ChunkedStreamSource {
+                input: ChunkInput::Path(path),
+                format: ChunkFormat::Json {
+                    projection: JsonProjection::from_roots(vec!["id".into()]),
+                    error_tracker: ErrorTracker::default(),
+                },
+            },
+            target,
+            target,
+            4,
+            memory.clone(),
+            cancelled,
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let receiver = receiver.lock().unwrap();
+        let mut read = String::new();
+        let mut chunks = 0;
+        while let Ok((id, chunk)) = receiver.recv() {
+            let chunk = chunk.unwrap_or_else(|error| panic!("chunk {id}: {error}"));
+            assert_eq!(id, chunks);
+            if chunks < 3 {
+                // The worker is still scanning this one.
+                assert!(receiver.recv_timeout(Duration::from_millis(30)).is_err(), "chunk {id}");
+            }
+            read.push_str(std::str::from_utf8(&chunk.data).unwrap());
+            chunks += 1;
+        }
+        assert!(read == text && chunks > 4, "{} of {} bytes", read.len(), text.len());
+        framer.join().unwrap();
+        assert_eq!(memory.used(), state.bytes());
     }
 }
 

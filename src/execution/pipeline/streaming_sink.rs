@@ -921,7 +921,7 @@ mod tests {
     /// never ended.
     #[test]
     fn only_the_worker_with_the_next_chunk_waits_for_the_window() {
-        use crate::execution::pipeline::chunked::{ChunkFormat, ChunkInput, StreamChunk};
+        use crate::execution::pipeline::chunked::{ChunkCharge, ChunkFormat, ChunkInput, StreamChunk};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
@@ -951,7 +951,7 @@ mod tests {
         for id in 0..CHUNKS {
             let chunk = StreamChunk {
                 data: format!("{{\"id\":{id}}}\n").into_bytes(),
-                reservation: MemoryReservation::default(),
+                charge: ChunkCharge::new(&MemoryTracker::default(), &Arc::default()),
                 terminal_read_error: None,
                 csv_headers: None,
                 source_label: "stdin".into(),

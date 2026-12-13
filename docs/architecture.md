@@ -653,14 +653,17 @@ A batch moving between operators is in flight, not retained, and never fails a q
 spill. The sinks of parallel workers account for the batches they hold. In the reorder buffer
 of `MorselStreamingStream`, batches read ahead wait for room, and so does a second batch of
 the morsel whose turn it is; that morsel's next batch is the one the consumer is waiting for,
-so it passes uncharged when it does not fit beside what the operators above keep. A
-`MorselTopNStream` worker spills its heap and then offers the batch row by row. The projection
-stage of a worker (`WorkerOp::ExpressionProject`) therefore charges nothing itself, and on one
-thread a computed batch that does not fit beside the operators above it passes uncharged, as a
-scanned batch does. More threads, or a larger budget that admits more workers, must not fail
-where one thread or a smaller budget succeeds.
-Likewise the rows a top-N has kept are its answer: they are cut into batches as they are asked
-for and stay charged as rows, without a second reservation for the output.
+so it passes uncharged when it does not fit beside what the operators above keep. The framer
+of a `ChunkedStream` likewise waits for room while a chunk cut earlier is still queued or
+scanned (`ChunkCharge`); with none left the workers wait for the chunk being cut, and it
+passes, even if it is a single record larger than the budget. A `MorselTopNStream` worker
+spills its heap and then offers the batch row by row. The projection stage of a worker
+(`WorkerOp::ExpressionProject`) therefore charges nothing itself, and on one thread a computed
+batch that does not fit beside the operators above it passes uncharged, as a scanned batch
+does. More threads, or a larger budget that admits more workers, must not fail where one
+thread or a smaller budget succeeds. Likewise the rows a top-N has kept are its answer: they
+are cut into batches as they are asked for and stay charged as rows, without a second
+reservation for the output.
 
 A hash join's tables are charged to the budget, or to a 512 MiB build ceiling when no
 budget is set. Built on the right input, a join retains every right row with a present
