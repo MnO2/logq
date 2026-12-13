@@ -485,7 +485,7 @@ fn parse_query_with_ctes(
     if query.distinct {
         super::having::rewrite_distinct_order(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
     }
-    let renamed_keys =
+    let hidden_order_columns =
         super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), fixed_schema.as_ref());
     let having_rewrite = super::having::rewrite(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
@@ -572,7 +572,7 @@ fn parse_query_with_ctes(
                     order_agg_hidden.push(name.clone());
                 }
             }
-            order_agg_hidden.extend(renamed_keys.iter().map(|renamed| renamed.name.clone()));
+            order_agg_hidden.extend(hidden_order_columns.iter().map(|hidden| hidden.name.clone()));
             let mut order_hidden_keys = Vec::new();
             if !query.distinct {
                 if let Some(ref order_by) = query.order_by_expr_opt {
@@ -676,12 +676,11 @@ fn parse_query_with_ctes(
             post_map_items.push(types::Named::Expression(expr, Some(item.name.clone())));
         }
         for name in &order_agg_hidden {
-            let renamed = renamed_keys.iter().find(|renamed| &renamed.name == name);
-            let column = renamed.map_or(name, |renamed| &renamed.key);
-            post_map_items.push(types::Named::Expression(
-                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(column.clone())])),
-                Some(name.clone()),
-            ));
+            let expr = match hidden_order_columns.iter().find(|hidden| &hidden.name == name) {
+                Some(hidden) => *parse_value_expression_ctx(&post_ctx, &hidden.expr)?,
+                None => types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
+            };
+            post_map_items.push(types::Named::Expression(expr, Some(name.clone())));
         }
         root = types::Node::Map(post_map_items, Box::new(root));
     }

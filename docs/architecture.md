@@ -153,7 +153,10 @@ the column that takes its place can have the name of something else (`count(*)` 
 
 What is left is a planning error (`HavingNotGrouped`): above the grouping such a column would be
 MISSING in every group. No two columns of a grouping have one name; a SELECT list that repeats a name
-is computed by a projection above it (`rewrite_compound_select`).
+is computed by a projection above it (`rewrite_compound_select`). The projection also gives the
+columns their names, which are those of the SELECT list: under `GROUP BY a.id, b.id` the grouping
+calls its keys `id` and `__logq_gk_1`, and `SELECT b.id` returns `id`. A row holds the last of several
+columns with one name, as in a query without GROUP BY.
 
 `logical/order_by.rs` resolves ORDER BY keys against the query block's output as SQL scopes
 them (DuckDB and PostgreSQL agree): a single name is an output column when the SELECT list
@@ -169,6 +172,8 @@ In a grouped query, `having.rs` first rewrites every expression that GROUP BY na
 inside a larger ORDER BY expression, into the column that holds the key
 (`rewrite_order_group_keys`): the output column that returns it, or a hidden column that the
 projection above the grouping passes on, under another name if an output column has the key's.
+Such a hidden column also holds what a position means if a later column replaces the one that stands
+there (`SELECT a.id, b.id ... GROUP BY a.id, b.id ORDER BY 1`).
 This precedes the binding of aggregates to their output names, because such a name can be a key's
 column too (`SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`).
 

@@ -9353,24 +9353,163 @@ fn having_tells_the_keys_of_joined_tables_apart() {
     }
 }
 
-/// Two keys that end in one name are two columns: neither takes the other's place. The second one has
-/// a private name, so only the values are compared.
+/// A grouped column without an alias is called like its path, as without GROUP BY, whatever the
+/// grouping calls it inside. `b.id` used to be returned as `__logq_gk_1` if another key ends in `id`
+/// too, so `id` was NULL in a query around it, and ORDER BY `id` sorted by the other key.
 #[test]
-fn grouped_keys_that_end_in_one_name_are_both_returned() {
-    let (a, b) = ("{\"id\":1,\"k\":\"x\"}\n", "{\"id\":1,\"k\":\"z\"}\n");
-    for sql in [
-        "select a.k, b.k, count(*) as n from a join b on a.id = b.id group by a.k, b.k",
-        "select a.k, b.k, count(*) * 1 as n from a join b on a.id = b.id group by a.k, b.k having a.k = 'x' and b.k = 'z'",
+fn a_grouped_column_is_called_like_its_path() {
+    let rows = [
+        r#"{"a":{"id":1},"b":{"id":2}}"#,
+        r#"{"a":{"id":1},"b":{"id":3}}"#,
+        r#"{"a":{"id":0},"b":{"id":9}}"#,
+    ];
+    let grouped = "select b.id, count(*) from it group by a.id, b.id";
+    for (sql, expected) in [
+        (
+            grouped.to_string(),
+            r#"[{"id":2,"_2":1},{"id":3,"_2":1},{"id":9,"_2":1}]"#,
+        ),
+        // The second key by its path, by its name and by its position, and the first key, which is
+        // not returned.
+        (
+            format!("{grouped} having b.id > 2"),
+            r#"[{"id":3,"_2":1},{"id":9,"_2":1}]"#,
+        ),
+        (format!("{grouped} having id > 2 and a.id = 1"), r#"[{"id":3,"_2":1}]"#),
+        (
+            format!("{grouped} order by b.id desc"),
+            r#"[{"id":9,"_2":1},{"id":3,"_2":1},{"id":2,"_2":1}]"#,
+        ),
+        (format!("{grouped} order by id desc limit 1"), r#"[{"id":9,"_2":1}]"#),
+        (format!("{grouped} order by 1 desc limit 1"), r#"[{"id":9,"_2":1}]"#),
+        (
+            format!("{grouped} order by a.id desc, id desc"),
+            r#"[{"id":3,"_2":1},{"id":2,"_2":1},{"id":9,"_2":1}]"#,
+        ),
+        // In a derived table, in a CTE and in a set operation.
+        (
+            format!("select s.id from ({grouped}) as s"),
+            r#"[{"id":2},{"id":3},{"id":9}]"#,
+        ),
+        (
+            format!("with s as ({grouped} order by a.id) select * from s where id < 9"),
+            r#"[{"id":2,"_2":1},{"id":3,"_2":1}]"#,
+        ),
+        (
+            format!("select id, count(*) as n from ({grouped}) as s group by id order by id desc limit 2"),
+            r#"[{"id":9,"n":1},{"id":3,"n":1}]"#,
+        ),
+        (
+            format!("{grouped} union select 7, 7 from it order by id desc"),
+            r#"[{"id":9,"_2":1},{"id":7,"_2":7},{"id":3,"_2":1},{"id":2,"_2":1}]"#,
+        ),
+        (
+            "select distinct b.id from it group by a.id, b.id order by b.id desc".to_string(),
+            r#"[{"id":9},{"id":3},{"id":2}]"#,
+        ),
+        // However the query writes the keys, and with the names that GROUP BY gives.
+        (
+            "select b.id, a.id as x from it group by it.a.id, it.b.id".to_string(),
+            r#"[{"id":2,"x":1},{"id":3,"x":1},{"id":9,"x":0}]"#,
+        ),
+        (
+            "select b.id, a.id from it group by a.id as x, b.id as y order by x, y".to_string(),
+            r#"[{"y":9,"x":0},{"y":2,"x":1},{"y":3,"x":1}]"#,
+        ),
+        (
+            "select b.id from it group by a.id as id, b.id order by id desc".to_string(),
+            r#"[{"id":9},{"id":3},{"id":2}]"#,
+        ),
     ] {
-        for threads in [1, 4] {
-            let output = query_tables(&[("a", a, false), ("b", b, false)], sql, threads, "query");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "`{sql}`: {stderr}");
-            let rows: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(&output.stdout).unwrap();
-            let mut values: Vec<String> = rows[0].values().map(ToString::to_string).collect();
-            values.sort();
-            assert_eq!(values, ["\"x\"", "\"z\"", "1"], "`{sql}`");
-        }
+        assert_jsonl_pipelines_match_expected(&rows, &sql, serde_json::from_str(expected).unwrap());
+    }
+    assert_two_table_pipelines_match_expected(
+        &[r#"{"id":1,"k":"x"}"#],
+        &[r#"{"id":1,"k":"z"}"#],
+        "select b.k, count(*) as n from a join b on a.id = b.id group by a.k, b.k",
+        serde_json::json!([{"k": "z", "n": 1}]),
+    );
+}
+
+/// Two output columns with one name are its last one, with GROUP BY as without. Both can still be
+/// sorted by: a position means the column that stands there. Grouped queries used to read the name
+/// that it has, which was the last column's.
+#[test]
+fn order_by_a_position_reads_a_column_that_another_one_replaces() {
+    let rows = [
+        r#"{"a":{"id":1},"b":{"id":9},"v":5}"#,
+        r#"{"a":{"id":2},"b":{"id":7},"v":7}"#,
+        r#"{"a":{"id":3},"b":{"id":8},"v":1}"#,
+        r#"{"a":{"id":1},"b":{"id":6},"v":2}"#,
+    ];
+    for (sql, expected) in [
+        (
+            "select a.id, b.id from it order by 1, 2",
+            r#"[{"id":6},{"id":9},{"id":7},{"id":8}]"#,
+        ),
+        (
+            "select a.id, b.id from it group by a.id, b.id order by 1, 2",
+            r#"[{"id":6},{"id":9},{"id":7},{"id":8}]"#,
+        ),
+        (
+            "select a.id, b.id from it group by a.id, b.id order by a.id, b.id desc",
+            r#"[{"id":9},{"id":6},{"id":7},{"id":8}]"#,
+        ),
+        (
+            "select a.id as x, b.id as x, count(*) as n from it group by 1, 2 order by 1 desc, 2",
+            r#"[{"x":8,"n":1},{"x":7,"n":1},{"x":6,"n":1},{"x":9,"n":1}]"#,
+        ),
+        (
+            "select a.id as n, b.id as n, v as n from it group by a.id, b.id, v order by 1, 2",
+            r#"[{"n":2},{"n":5},{"n":7},{"n":1}]"#,
+        ),
+        // Aggregates, and expressions over them.
+        (
+            "select count(*) as n, sum(v) as n from it group by a.id order by 1 desc, 2",
+            r#"[{"n":7},{"n":1},{"n":7}]"#,
+        ),
+        (
+            "select 0 - max(v) as n, a.id as n from it group by a.id order by 1",
+            r#"[{"n":2},{"n":1},{"n":3}]"#,
+        ),
+        // A path into a key takes the name of the sum. ORDER BY used to read that name for the sum.
+        (
+            "select sum(v) as id, b.id from it group by b order by 1",
+            r#"[{"id":8},{"id":6},{"id":9},{"id":7}]"#,
+        ),
+        (
+            "select sum(v) as id, b.id from it group by b having sum(v) > 1 order by sum(v) desc",
+            r#"[{"id":7},{"id":9},{"id":6}]"#,
+        ),
+        // The key `v` is not the output column `v`.
+        (
+            "select v, count(*) as v, b.id as i from it group by v, b.id order by 1",
+            r#"[{"v":1,"i":8},{"v":1,"i":6},{"v":1,"i":9},{"v":1,"i":7}]"#,
+        ),
+        (
+            "select (v + 1) % 2 as v, count(*) as v from it group by (v + 1) % 2 order by 1",
+            r#"[{"v":3},{"v":1}]"#,
+        ),
+        // Whatever SELECT can compute, even if an ORDER BY expression cannot.
+        (
+            "select cardinality(g) as n, a.id as n from it group by a.id group as g order by 1, 2",
+            r#"[{"n":2},{"n":3},{"n":1}]"#,
+        ),
+        (
+            "select (select max(v) from it) - v as n, b.id as n from it group by v, b.id order by 1",
+            r#"[{"n":7},{"n":9},{"n":6},{"n":8}]"#,
+        ),
+        // A constant sorts nothing, so the second position does.
+        (
+            "select 5 as n, v, 0 - v as n from it order by 1, 2",
+            r#"[{"v":1,"n":-1},{"v":2,"n":-2},{"v":5,"n":-5},{"v":7,"n":-7}]"#,
+        ),
+        (
+            "select 5 as n, v, 0 - v as n from it group by v order by 1, 2",
+            r#"[{"v":1,"n":-1},{"v":2,"n":-2},{"v":5,"n":-5},{"v":7,"n":-7}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&rows, sql, serde_json::from_str(expected).unwrap());
     }
 }
 

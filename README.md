@@ -160,7 +160,7 @@ group by service
 order by err_count desc
 ```
 
-A column without an alias takes the last name of its path (`select n.x` returns `x`). Any other expression is named by its position in the `SELECT` list: `select upper(service), count(*)` returns `_1` and `_2`.
+A column without an alias takes the last name of its path (`select n.x` returns `x`). Any other expression is named by its position in the `SELECT` list: `select upper(service), count(*)` returns `_1` and `_2`. Of several columns with one name, a row holds the last: `select a.id, b.id` returns only `b.id`, and `select a.id as a_id, b.id` returns both.
 
 ### Filtering and Predicates
 

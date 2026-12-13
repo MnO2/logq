@@ -406,6 +406,16 @@ impl CompoundSelectRewrite {
         indices.into_iter().map(|index| &self.items[index])
     }
 
+    /// The column at `position` if a later one takes its name, so that the rows do not hold it.
+    fn replaced_column_at(&self, position: &Expression) -> Option<&PostSelectItem> {
+        let Expression::Value(ast::Value::Integral(position)) = position else {
+            return None;
+        };
+        let index = usize::try_from(*position).ok()?.checked_sub(1)?;
+        let (item, later) = self.items.get(index..)?.split_first()?;
+        later.iter().any(|later| later.name == item.name).then_some(item)
+    }
+
     /// The column that returns `key` unchanged.
     fn column_of(&self, key: &GroupKeyInfo) -> Option<&PostSelectItem> {
         self.columns()
@@ -809,17 +819,18 @@ pub(super) fn rewrite_distinct_order(
     Ok(())
 }
 
-/// A GROUP BY key that ORDER BY reads while an output column has its name: the projection above the
-/// grouping passes the grouping's column `key` on as `name`.
-pub(super) struct RenamedGroupKey {
-    pub key: String,
+/// What ORDER BY reads while an output column has its name: a GROUP BY key, or a column of the SELECT
+/// list that a later one replaces. The projection above the grouping computes it as `name`.
+pub(super) struct HiddenOrderColumn {
+    pub expr: Expression,
     pub name: String,
 }
 
 /// Rewrite every expression in ORDER BY that GROUP BY names, alone or inside a larger one, into the
 /// column that holds the key: under `SELECT upper(s) AS u ... GROUP BY upper(s)`, `upper(s) || 'x'`
 /// becomes `u || 'x'`. Above the grouping the columns inside such an expression are gone, and an
-/// output column can have the name of one.
+/// output column can have the name of one. A position becomes the column that stands there if a later
+/// one takes its name. Returns the columns that ORDER BY reads under names of their own.
 ///
 /// Must run before [`rewrite`] replaces aggregates by their output names, because such a name can
 /// be a key's column too: `SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`.
@@ -830,7 +841,7 @@ pub(super) fn rewrite_order_group_keys(
     query: &mut ast::SelectStatement,
     compound: Option<&CompoundSelectRewrite>,
     fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
-) -> Vec<RenamedGroupKey> {
+) -> Vec<HiddenOrderColumn> {
     /// `find` returns the column that ORDER BY reads a GROUP BY expression from.
     fn bind(expr: Expression, find: &impl Fn(&Expression) -> Option<Expression>) -> Expression {
         // The arguments of an aggregate are evaluated on input rows, not on groups.
@@ -872,7 +883,18 @@ pub(super) fn rewrite_order_group_keys(
     // Where ORDER BY reads each key.
     let mut reserved = reserved_names(query);
     reserved.extend(columns.iter().map(|(name, _)| name.to_string()));
-    let mut renamed: Vec<RenamedGroupKey> = Vec::new();
+    let mut hidden: Vec<HiddenOrderColumn> = Vec::new();
+    let mut hide = |expr: Expression| {
+        let mut numbered = (1..).map(|index| format!("__logq_order_key_{index}"));
+        let name = numbered
+            .find(|name| reserved.insert(name.clone()))
+            .expect("an unused name");
+        hidden.push(HiddenOrderColumn {
+            expr,
+            name: name.clone(),
+        });
+        name
+    };
     let mut key_columns: HashMap<&str, Expression> = HashMap::new();
     for key in group_keys {
         let key_name = key.key_name.as_str();
@@ -881,15 +903,7 @@ pub(super) fn rewrite_order_group_keys(
         } else if columns.iter().all(|(name, _)| *name != key_name) {
             key_name.to_string()
         } else {
-            let mut numbered = (1..).map(|index| format!("__logq_order_key_{index}"));
-            let name = numbered
-                .find(|name| reserved.insert(name.clone()))
-                .expect("an unused name");
-            renamed.push(RenamedGroupKey {
-                key: key_name.to_string(),
-                name: name.clone(),
-            });
-            name
+            hide(column(key_name))
         };
         key_columns.insert(key_name, column(&read_as));
     }
@@ -899,17 +913,19 @@ pub(super) fn rewrite_order_group_keys(
     };
 
     for term in &mut order.ordering_terms {
-        if !is_output_name(&term.expr, columns.iter().map(|(name, _)| *name)) {
+        if let Some(replaced) = compound.and_then(|compound| compound.replaced_column_at(&term.expr)) {
+            term.expr = column(&hide(replaced.expr.clone()));
+        } else if !is_output_name(&term.expr, columns.iter().map(|(name, _)| *name)) {
             let expr = std::mem::replace(&mut term.expr, Expression::Value(ast::Value::Null));
             term.expr = bind(expr, &find);
         }
     }
-    renamed.retain(|key| {
+    hidden.retain(|column| {
         let mut terms = order.ordering_terms.iter();
-        terms.any(|term| expr_references_bare_outside_agg(&term.expr, &key.name))
+        terms.any(|term| expr_references_bare_outside_agg(&term.expr, &column.name))
     });
     query.order_by_expr_opt = Some(order);
-    renamed
+    hidden
 }
 
 /// Detect and rewrite grouped/aggregate `SELECT` lists whose output shape does not match the
@@ -1024,22 +1040,16 @@ pub(super) fn rewrite_compound_select(
 
     // An aggregate keeps its alias in the grouping if nothing else has that name, so that ORDER BY
     // finds it among the output columns.
-    let mut alias_counts: HashMap<String, usize> = HashMap::new();
-    for key in &group_keys {
-        *alias_counts.entry(key.key_name.clone()).or_default() += 1;
-    }
-    if let Some(ga) = group_as {
-        *alias_counts.entry(ga.to_string()).or_default() += 1;
-    }
-    for se in select_exprs {
-        if let SelectExpression::Expression(_, Some(alias)) = se {
-            *alias_counts.entry(alias.clone()).or_default() += 1;
-        }
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let key_names = group_keys.iter().map(|key| key.key_name.as_str());
+    let item_names = select_exprs.iter().filter_map(item_name);
+    for name in key_names.chain(group_as).chain(item_names) {
+        *name_counts.entry(name.to_string()).or_default() += 1;
     }
     let mut preferred_agg_aliases: HashMap<String, Option<String>> = HashMap::new();
     for se in select_exprs {
         if let SelectExpression::Expression(expr, Some(alias)) = se {
-            if aggregate_call_parts(expr).is_some() && alias_counts.get(alias) == Some(&1) {
+            if aggregate_call_parts(expr).is_some() && name_counts.get(alias) == Some(&1) {
                 // Allow reusing this user alias as the inner aggregate output name.
                 reserved.remove(alias);
                 preferred_agg_aliases.insert(alias.clone(), Some(alias.clone()));
@@ -1082,15 +1092,13 @@ pub(super) fn rewrite_compound_select(
         };
         let key = binder.find_key(&expr);
         let passthrough_key = key.as_ref().and_then(single_name).map(str::to_string);
+        let mut keys = group_keys.iter();
+        let key = keys.find(|key| Some(&key.key_name) == passthrough_key.as_ref());
+        // Never the name of the key's column in the grouping, because that one can be private.
         let final_name = alias_opt
             .clone()
-            .or_else(|| passthrough_key.clone())
-            .or_else(|| match expr.as_ref() {
-                Expression::Column(path) if matches!(path.path_segments.last(), Some(PathSegment::AttrName(_))) => {
-                    Some(path.unwrap_last())
-                }
-                _ => None,
-            })
+            .or_else(|| key.and_then(|key| key.as_name.clone()))
+            .or_else(|| path_name(&expr).map(str::to_string))
             .unwrap_or_else(|| unnamed_column(pos));
         let source = (*expr).clone();
         let post_expr = binder.rewrite_expr(*expr, alias_opt.as_deref())?;
@@ -1359,10 +1367,11 @@ mod tests {
     }
 
     /// The output column `id` is not the key `id`: ORDER BY reads the key by the name it is returned
-    /// under, or else by a private one, which DISTINCT leaves no room for.
+    /// under, or else by a private one, which DISTINCT leaves no room for. It reads a column by such a
+    /// name too if a later column takes its own.
     #[test]
-    fn order_by_reads_a_key_whose_name_is_taken_from_another_column() {
-        for (selected, order, expected, renamed) in [
+    fn order_by_reads_what_another_column_takes_the_name_of() {
+        for (selected, order, expected, hidden) in [
             (
                 "id + 1 as id, count(*) as n",
                 "0 - id",
@@ -1373,17 +1382,25 @@ mod tests {
             ("id as x, count(*) as id", "0 - id", "0 - x", &[]),
             ("id + 1 as id, count(*) as n", "id, n * 2", "id, n * 2", &[]),
             ("distinct id + 1 as id, count(*) as n", "0 - id", "0 - id", &[]),
+            // The rows hold only the second column `n`.
+            (
+                "count(*) as n, max(v) as n",
+                "1, 2",
+                "__logq_order_key_1, 2",
+                &["__logq_agg_1"],
+            ),
         ] {
             let mut query = select(&format!("select {selected} from it group by id order by {order}"));
             let compound = rewrite_compound_select(&mut query, None).unwrap();
-            let keys = rewrite_order_group_keys(&mut query, compound.as_ref(), None);
+            let columns = rewrite_order_group_keys(&mut query, compound.as_ref(), None);
             let expected = select(&format!("select n from it order by {expected}"));
             assert_eq!(
                 query.order_by_expr_opt, expected.order_by_expr_opt,
                 "{selected}: {order}"
             );
-            let keys: Vec<_> = keys.iter().map(|renamed| renamed.key.as_str()).collect();
-            assert_eq!(keys, renamed, "{selected}: {order}");
+            let columns: Vec<_> = columns.into_iter().map(|column| column.expr).collect();
+            let hidden: Vec<_> = hidden.iter().map(|name| column(name)).collect();
+            assert_eq!(columns, hidden, "{selected}: {order}");
         }
     }
 

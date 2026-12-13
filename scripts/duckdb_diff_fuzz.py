@@ -232,7 +232,7 @@ def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
             "o": {
                 "k": rng.randrange(2000),
                 "v": f"val-{rng.randrange(10**9)}",
-                "d": {"x": rng.choice([rng.randrange(50), None]), "y": f"deep-{i % 97}"},
+                "d": {"x": rng.choice([rng.randrange(50), None]), "y": f"deep-{i % 97}", "k": i % 11},
             },
         })
     b_path = tmpdir / "b.jsonl"
@@ -284,7 +284,7 @@ def init_duckdb(duckdb_bin: str, db_path: Path, datasets: dict[str, Path]) -> No
              CAST(s AS VARCHAR) AS s,
              CAST(f AS DOUBLE) AS f,
              CAST(msg AS VARCHAR) AS msg,
-             CAST(o AS STRUCT(k BIGINT, v VARCHAR, d STRUCT(x BIGINT, y VARCHAR))) AS o
+             CAST(o AS STRUCT(k BIGINT, v VARCHAR, d STRUCT(x BIGINT, y VARCHAR, k BIGINT))) AS o
       FROM read_json_auto('{datasets["b"].as_posix()}');
     """
     duck_env = os.environ.copy()
@@ -1178,6 +1178,7 @@ GROUP_EXPRESSIONS = {
         ("g", "int"),
         ("id % 900", "int"),
         ("o.k", "int"),
+        ("o.d.k", "int"),
         ("o.k % 50", "int"),
         ("UPPER(s)", "text"),
         ("LOWER(o.d.y)", "text"),
@@ -1239,11 +1240,16 @@ def spell(expr: str, table: str, rng: random.Random | None = None) -> str:
 def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     """GROUP BY expressions in SELECT, HAVING and ORDER BY: alone and inside larger ones, selected or
     not, written in other ways than in GROUP BY, and beside output columns that are called like a
-    key or like a column inside one. SELECT DISTINCT is also used without GROUP BY."""
+    key or like a column inside one. SELECT DISTINCT is also used without GROUP BY, and some queries
+    stand inside another one."""
     table = rng.choice(["t", "t", "t", "b"])
     keys = rng.sample(GROUP_EXPRESSIONS[table], rng.randint(1, 3 if table == "t" else 2))
+    if table == "b" and rng.random() < 0.4:
+        keys = rng.sample([("o.k", "int"), ("o.d.k", "int")], 2)
     columns = [expr for expr, _ in keys if expr.isidentifier()]
     distinct = rng.random() < 0.3
+    # Of two columns with one name, logq returns the last, and DISTINCT compares only that one.
+    may_repeat = not distinct and rng.random() < 0.3
     grouped = not distinct or rng.random() < 0.7
     selected = keys if rng.random() < 0.5 else rng.sample(keys, rng.randint(int(distinct), len(keys)))
     own_columns = [expr for expr, _ in selected if expr in columns]
@@ -1261,21 +1267,24 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     names = [name for name in rng.sample(inputs, len(inputs)) if name not in columns]
     names += own_columns
     items = [(expr, kind, rng.choice([None, f"key{n}", names.pop()])) for n, (expr, kind) in enumerate(selected)]
-    taken = [name for _, _, name in items]
+    taken = [name or expr.split(".")[-1] for expr, _, name in items]
     items = [
-        (expr, kind, f"own{n}" if name == expr or name is None and expr.split(".")[-1] in taken else name)
-        for n, (expr, kind, name) in enumerate(items)
+        (expr, kind, f"own{n}" if name == expr or name is None and taken.count(implied) > 1 and not may_repeat else name)
+        for n, ((expr, kind, name), implied) in enumerate(zip(items, taken))
     ]
     if grouped:
         taken = [name or expr.split(".")[-1] for expr, _, name in items]
         names = [name for name in names + columns if name not in taken]
+        repeatable = [name for name in taken if may_repeat and name.isidentifier()]
         for n, (expr, kind) in enumerate(rng.sample(AGGREGATES, rng.randint(int(not selected), 2))):
-            items.append((expr, kind, rng.choice([None, f"agg{n}", names.pop()])))
+            items.append((expr, kind, rng.choice([None, f"agg{n}", names.pop(), *repeatable])))
         if rng.random() < 0.5:
             rng.shuffle(items)
-    repeated = not distinct and len(items) > 1 and rng.random() < 0.1
-    if repeated:
+    if may_repeat and rng.random() < 0.3:
         items[:2] = [(expr, kind, "twice") for expr, kind, _ in items[:2]]
+    paths = [expr.split(".")[-1] if expr.replace(".", "").isidentifier() else None for expr, _, _ in items]
+    output = [name or path or f"_{n}" for n, ((_, _, name), path) in enumerate(zip(items, paths), 1)]
+    repeated = [name for name in output if output.count(name) > 1]
     lq_items = [spell(expr, table, rng) + (f" AS {name}" if name else "") for expr, _, name in items]
     dk_items = [
         f"{expr} AS {name}" if name else expr if expr.replace(".", "").isidentifier() else f'{expr} AS "_{n}"'
@@ -1285,17 +1294,23 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     # Each key is a term by itself, so the order is total. DISTINCT sorts by what it returns, unless
     # it returns every key, which makes a row of every group.
     whole_groups = grouped and (not distinct or all(key in selected for key in keys))
+    positions = {expr: str(n) for n, (expr, _, _) in enumerate(items, 1)}
     terms = []
     for expr, kind in keys if whole_groups else [(expr, kind) for expr, kind, _ in items]:
         if rng.random() < 0.4:
             scalar, with_aggregate = KEY_IN_EXPRESSION[kind]
             terms.append(rng.choice(scalar + with_aggregate if whole_groups else scalar).format(expr))
-        if expr in [name for _, _, name in items]:
+        if expr in positions and rng.random() < 0.2:
+            expr = positions[expr]
+        elif expr in [name for _, _, name in items]:
             # By itself, this name is the output column, which is not the key.
             expr = f"{expr} || ''" if kind == "text" else f"{expr} + 0"
         terms.append(expr)
     terms = [(spell(term, table, rng), term) for term in terms]
-    aliases = [name for _, _, name in items if name and not repeated]
+    if rng.random() < 0.2:
+        # Any column by its position, even if a later one has its name.
+        terms.insert(rng.randint(0, len(terms)), (str(rng.randint(1, len(items))),) * 2)
+    aliases = [name for _, _, name in items if name and name not in repeated]
     if aliases and rng.random() < 0.3:
         # An output column by its name, even if that is a key's.
         terms.insert(rng.randint(0, len(terms)), (rng.choice(aliases),) * 2)
@@ -1309,7 +1324,8 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     for expr, kind in rng.sample(keys + AGGREGATES, rng.randint(0, 2) if grouped else 0):
         condition = rng.choice(CONDITIONS[kind]).format("({})")
         conditions.append((condition.format(spell(expr, table, rng)), condition.format(spell(expr, table))))
-    outputs = {name: kind for _, kind, name in items if name and name not in columns}
+    implied = [path for (_, _, name), path in zip(items, paths) if not name]
+    outputs = {name: kind for _, kind, name in items if name and name not in columns + implied}
     if grouped and outputs and rng.random() < 0.3:
         name, kind = rng.choice(list(outputs.items()))
         conditions.append((rng.choice(OUTPUT_CONDITIONS[kind]).format(name),) * 2)
@@ -1319,7 +1335,6 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
         for side in (0, 1)
     )
 
-    positions = {expr: str(n) for n, (expr, _, _) in enumerate(items, 1)}
     group_by = [
         (positions[expr],) * 2 if expr in positions and rng.random() < 0.2 else (spell(expr, table, rng), expr)
         for expr, _ in rng.sample(keys, len(keys))
@@ -1332,8 +1347,20 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     head = "SELECT DISTINCT" if distinct else "SELECT"
     lq = f"{head} {', '.join(lq_items)} FROM {table} {where_sql} {lq_group} {lq_having} {lq_ord} {limit_sql}"
     dk = f"{head} {', '.join(dk_items)} FROM {table} {where_sql} {dk_group} {dk_having} {dk_ord} {limit_sql}"
-    # Python keeps a repeated name where it first stands, logq where it last does.
-    return FuzzCase(idx, "groupby_expr", lq, dk, (table,), True, check_col_order=not repeated)
+    if rng.random() < 0.75:
+        # Python keeps a repeated name where it first stands, logq where it last does.
+        return FuzzCase(idx, "groupby_expr", lq, dk, (table,), True, check_col_order=not repeated)
+    # A query around it sees the same names. DuckDB numbers the columns instead.
+    last = sorted({name: n for n, name in enumerate(output, 1)}.items(), key=lambda column: column[1])
+    numbered = ", ".join(f"c{n}" for n in range(1, len(items) + 1))
+    lq = rng.choice([
+        f"SELECT * FROM ({lq}) AS inside",
+        f"SELECT {', '.join(f'inside.{name}' for name, _ in last)} FROM ({lq}) AS inside",
+        f"WITH inside AS ({lq}) SELECT {', '.join(name for name, _ in last)} FROM inside",
+    ])
+    dk_items = ", ".join(f'inside.c{n} AS "{name}"' for name, n in last)
+    dk = f"SELECT {dk_items} FROM ({dk}) AS inside({numbered})"
+    return FuzzCase(idx, "groupby_expr_inside", lq, dk, (table,), False)
 
 
 def generate_cases(n: int, seed: int) -> list[FuzzCase]:
