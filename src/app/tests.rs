@@ -3560,6 +3560,53 @@ fn table_output_formats_extreme_floats_multiline_cells_and_empty_results() {
     assert_eq!(empty_dynamic, "");
 }
 
+/// The records of a `SELECT *` and the columns of a batch reach the table by two routes, and
+/// both show a control character as its escape: the text that is measured is the text that is
+/// written, so the borders stay in line whatever a string holds.
+#[test]
+fn table_output_shows_control_characters_as_escapes_on_every_path() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("control.jsonl");
+    std::fs::write(
+        &file_path,
+        concat!(
+            "{\"s\":\"a\\tb\",\"n\":1,\"o\":{\"k\":\"x\\ty\"}}\n",
+            "{\"s\":\"xy\",\"n\":2,\"o\":null}\n",
+            "{\"s\":\"c\\rd \\u001b[31mred\",\"n\":3,\"o\":[\"\\u007f\"]}\n",
+        ),
+    )
+    .unwrap();
+    let data_sources: common::types::DataSourceRegistry = vec![(
+        "it".to_string(),
+        common::types::DataSource::File(file_path, "jsonl".to_string(), "it".to_string()),
+    )]
+    .into_iter()
+    .collect();
+    let expected = concat!(
+        "+--------------------+---+--------------+\n",
+        "| s                  | n | o            |\n",
+        "+--------------------+---+--------------+\n",
+        "| a\\tb               | 1 | {\"k\":\"x\\ty\"} |\n",
+        "| xy                 | 2 | <null>       |\n",
+        "| c\\rd \\u001b[31mred | 3 | [\"\\u007f\"]   |\n",
+        "+--------------------+---+--------------+\n",
+    );
+    for query in [
+        "select * from it",
+        "select s, n, o from it",
+        "select s, n, o from it order by n",
+    ] {
+        for threads in [1, 4] {
+            let rendered = run_to_bytes(query, data_sources.clone(), OutputMode::Table, threads).unwrap();
+            assert_eq!(
+                String::from_utf8(rendered).unwrap(),
+                expected,
+                "{query} on {threads} threads"
+            );
+        }
+    }
+}
+
 #[test]
 fn table_output_batch_row_and_spill_match_byte_for_byte() {
     let dir = tempdir().unwrap();

@@ -2,6 +2,7 @@
 //!
 //! Aligns every row to the full column union (fixing column shifting on heterogeneous JSONL),
 //! pads cells by the terminal columns their text takes (two for a CJK character or an emoji),
+//! shows control characters as their escapes (`display_text`),
 //! renders a header row, runs natively over `ExecutionStream::Batches` / `StarLines` / `Rows`,
 //! and spills buffered formatted rows to LZ4-compressed temporary storage when results exceed
 //! the memory cap so `--max-memory` stays bounded.
@@ -17,14 +18,51 @@ use crate::execution::stream::Record;
 use crate::execution::types::ExecutionStream;
 use crate::simd::selection::SelectionVector;
 use hashbrown::HashMap;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, BufWriter, Write};
 use unicode_width::UnicodeWidthStr;
 
 const NULL_CELL: &str = "<null>";
 
-/// The lines of a cell, without their line endings.
+/// The text of a cell as the table shows it, which is the text that is measured and the text
+/// that is written.
+///
+/// A terminal acts on a control character instead of showing it: a tab jumps to a column that
+/// depends on where the cell starts, a carriage return goes back to the start of the line, an
+/// escape sequence recolours or moves what follows. So each one is written as JSON writes it
+/// inside a string (`\t`, `\r`, `\u001b`), which is also how it looks inside an object or an
+/// array of another cell. A line feed stays, as the end of a line of the cell, and takes the
+/// carriage return before it along; so does the end of the cell.
+fn display_text(cell: &str) -> Cow<'_, str> {
+    // `0xc2` starts U+0080 to U+009F, the control characters that are not ASCII.
+    let may_have_control = |byte: u8| (byte < 0x20 && byte != b'\n') || byte == 0x7f || byte == 0xc2;
+    if !cell.bytes().any(may_have_control) || !cell.chars().any(|c| c.is_control() && c != '\n') {
+        return Cow::Borrowed(cell);
+    }
+    let mut shown = String::with_capacity(cell.len() + 8);
+    let mut chars = cell.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => shown.push('\n'),
+            '\r' if matches!(chars.peek(), None | Some('\n')) => {}
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            '\u{8}' => shown.push_str("\\b"),
+            '\u{c}' => shown.push_str("\\f"),
+            c if c.is_control() => {
+                // Writing to a String cannot fail.
+                let _ = write!(shown, "\\u{:04x}", u32::from(c));
+            }
+            c => shown.push(c),
+        }
+    }
+    Cow::Owned(shown)
+}
+
+/// The lines of a cell's [`display_text`].
 fn cell_lines(cell: &str) -> impl Iterator<Item = &str> {
-    cell.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line))
+    cell.split('\n')
 }
 
 /// How many terminal columns a line of text takes.
@@ -69,8 +107,7 @@ fn write_visual_row<W: Write, S: AsRef<str>>(writer: &mut W, cells: &[S], widths
     if !multiline {
         writer.write_all(b"|")?;
         for (idx, &width) in widths.iter().enumerate() {
-            let text = cells.get(idx).map(AsRef::as_ref).unwrap_or(NULL_CELL);
-            write_padded(writer, text.strip_suffix('\r').unwrap_or(text), width)?;
+            write_padded(writer, cells.get(idx).map(AsRef::as_ref).unwrap_or(NULL_CELL), width)?;
         }
         return writer.write_all(b"\n");
     }
@@ -94,8 +131,13 @@ pub fn write_ascii_table<W: Write>(writer: &mut W, headers: &[&str], rows: &[Vec
     if headers.is_empty() {
         return Ok(());
     }
+    let headers: Vec<Cow<'_, str>> = headers.iter().map(|header| display_text(header)).collect();
+    let rows: Vec<Vec<Cow<'_, str>>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| display_text(cell)).collect())
+        .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| cell_visual_width(h)).collect();
-    for row in rows {
+    for row in &rows {
         for (idx, cell) in row.iter().enumerate() {
             if let Some(w) = widths.get_mut(idx) {
                 *w = (*w).max(cell_visual_width(cell));
@@ -104,10 +146,10 @@ pub fn write_ascii_table<W: Write>(writer: &mut W, headers: &[&str], rows: &[Vec
     }
     let mut buffered = BufWriter::new(writer);
     write_border(&mut buffered, &widths)?;
-    write_visual_row(&mut buffered, headers, &widths)?;
+    write_visual_row(&mut buffered, &headers, &widths)?;
     write_border(&mut buffered, &widths)?;
     if !rows.is_empty() {
-        for row in rows {
+        for row in &rows {
             write_visual_row(&mut buffered, row, &widths)?;
         }
         write_border(&mut buffered, &widths)?;
@@ -257,7 +299,7 @@ impl TableCollector {
             return idx;
         }
         let idx = self.columns.len();
-        let mut width = cell_visual_width(name);
+        let mut width = cell_visual_width(&display_text(name));
         // Any previously recorded rows lacked this newly discovered column and will display `<null>`.
         if self.row_count > 0 {
             width = width.max(NULL_CELL.len());
@@ -268,10 +310,14 @@ impl TableCollector {
         idx
     }
 
-    fn push_cells(&mut self, row: Vec<String>, query: &str) -> AppResult<()> {
+    /// Keeps a row of cells, each as its [`display_text`].
+    fn push_cells(&mut self, mut row: Vec<String>, query: &str) -> AppResult<()> {
         debug_assert_eq!(row.len(), self.columns.len());
         let mut row_bytes = std::mem::size_of::<Vec<String>>() + row.len() * std::mem::size_of::<String>();
-        for (idx, cell) in row.iter().enumerate() {
+        for (idx, cell) in row.iter_mut().enumerate() {
+            if let Cow::Owned(shown) = display_text(cell) {
+                *cell = shown;
+            }
             self.widths[idx] = self.widths[idx].max(cell_visual_width(cell));
             row_bytes = row_bytes.saturating_add(cell.len());
         }
@@ -362,8 +408,9 @@ impl TableCollector {
             return Ok(());
         }
         let mut out = BufWriter::new(writer);
+        let headers: Vec<Cow<'_, str>> = self.columns.iter().map(|name| display_text(name)).collect();
         write_border(&mut out, &self.widths)?;
-        write_visual_row(&mut out, &self.columns, &self.widths)?;
+        write_visual_row(&mut out, &headers, &self.widths)?;
         write_border(&mut out, &self.widths)?;
 
         if self.row_count > 0 {
@@ -481,6 +528,63 @@ mod tests {
 +----------------+----+
 "
         );
+    }
+
+    /// A terminal acts on a control character instead of showing it: a tab jumps to a column that
+    /// depends on where the cell starts, a carriage return goes back to the start of the line, an
+    /// escape sequence recolours what follows. Each was counted as one column, or as none, and
+    /// the borders after it were out of line.
+    #[test]
+    fn control_characters_are_shown_as_their_escapes() {
+        assert_eq!(
+            table(
+                &["te\txt", "n"],
+                &[
+                    &["a\tb", "1"],
+                    &["xy", "2"],
+                    &["c\rd", "3"],
+                    &["\u{1b}[31mred\u{1b}[0m", "4"],
+                    &["bell\u{7} del\u{7f} csi\u{9b}[1m", "5"],
+                    &["l1\r\nl2\tx\r", "6"],
+                    &["nbsp\u{a0}\u{e9}", "7"],
+                    &["\u{8}\u{c}\0\u{b}", "8"],
+                ],
+            ),
+            "\
++-----------------------------------+---+
+| te\\txt                            | n |
++-----------------------------------+---+
+| a\\tb                              | 1 |
+| xy                                | 2 |
+| c\\rd                              | 3 |
+| \\u001b[31mred\\u001b[0m            | 4 |
+| bell\\u0007 del\\u007f csi\\u009b[1m | 5 |
+| l1                                | 6 |
+| l2\\tx                             |   |
+| nbsp\u{a0}é                            | 7 |
+| \\b\\f\\u0000\\u000b                  | 8 |
++-----------------------------------+---+
+"
+        );
+    }
+
+    #[test]
+    fn text_without_control_characters_is_shown_as_it_is() {
+        for text in [
+            "",
+            "plain",
+            "line\nfeed",
+            "tab-less \u{a0}\u{e9}\u{4e2d}\u{1f980}",
+            "back\\slash \\t",
+        ] {
+            assert!(
+                matches!(display_text(text), Cow::Borrowed(shown) if shown == text),
+                "{text:?}"
+            );
+        }
+        assert_eq!(display_text("a\r\nb\r"), "a\nb");
+        assert_eq!(display_text("\r"), "");
+        assert_eq!(display_text("\r\rx"), "\\r\\rx");
     }
 
     #[test]

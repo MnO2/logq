@@ -281,7 +281,7 @@ select cast(ts as timestamp) as t, try_cast(ts, 'timestamp') as maybe from it
 
 Select output mode with `--output`:
 
-- **`table`** (default) — aligned ASCII table with column headers and heterogeneous column union (spills buffered rows to temporary files under `--max-memory`)
+- **`table`** (default) — aligned ASCII table with column headers and heterogeneous column union (spills buffered rows to temporary files under `--max-memory`); control characters in a value are shown as escapes (`\t`, `\u001b`), a line feed as a new line of the cell
 - **`csv`** — RFC 4180 comma-separated values without header row by default (pass `--header` to emit a column-name header row, which changes nothing else; `NULL`/`MISSING` serialize as empty fields and nested objects/arrays as compact JSON). Streamed when the query names its columns. When the columns come from the data (`SELECT *` over JSON), every row has one field per column of the whole result, in the order the names first appear, so the rows are written once the last one is read (spilling to temporary files past 16 MiB, or half of `--max-memory`)
 - **`json`** — JSON array of objects (written incrementally)
 - **`ndjson`** — one JSON object per line (streamed)

@@ -803,7 +803,7 @@ A prefix LIMIT can stop before later lines are consumed.
 
 `app::run_with_options` consumes the result and formats output:
 
-- **Table:** Custom aligned ASCII table writer (`src/app/table_output.rs`) with column headers, heterogeneous column-name union, compact JSON for nested values, compact scientific notation for extreme floats, batch/star/row streaming, and `--max-memory`-aware temporary file spill.
+- **Table:** Custom aligned ASCII table writer (`src/app/table_output.rs`) with column headers, heterogeneous column-name union, compact JSON for nested values, compact scientific notation for extreme floats, batch/star/row streaming, and `--max-memory`-aware temporary file spill. A cell is measured and written as its `display_text`: control characters as JSON escapes (`\t`, `\r`, `\u001b`), so that a terminal shows them instead of acting on them, and a line feed as a new line of the cell.
 - **CSV:** RFC 4180 CSV writer (without a header by default; pass `--header` to emit one), serializing `NULL`/`MISSING` as empty fields, nested objects/arrays as compact JSON strings, and extreme floats in compact scientific notation. A plan that names its columns (`static_plan_columns`) is streamed. When each record brings its own fields (`SELECT *` over JSON, `t.*`), the columns are the names of all of them in the order they first appear, and every row has one field per column: the rows wait for the last one, in memory up to 16 MiB (half of `--max-memory`) and in a temporary file past it, and a query that fails writes none of them. `--header` adds the line of names and changes nothing else.
 - **JSON:** writes one array incrementally, deferring `[` until the first row is emitted (so row-0 errors leave stdout clean).
 - **NDJSON:** writes one object per line.
