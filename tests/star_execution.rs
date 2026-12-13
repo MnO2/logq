@@ -252,12 +252,19 @@ fn select_star_matches_the_row_pipeline_on_every_layout_and_thread_count() {
     assert_eq!(all.stdout.iter().filter(|&&byte| byte == b'\n').count(), lines.len());
     assert_same_everywhere(&layouts, "select * from it where k < 2", "json", &[]);
 
-    // CSV: rows of one shape; and rows of different shapes, which the CSV writer refuses on
-    // every pipeline at the same row.
+    // CSV: rows of one shape; and rows of different shapes, which have one field per column of
+    // the result on every pipeline, the same fields as under the names of `--header`.
     let csv = assert_same_everywhere(&layouts, "select * from it where pad is not missing", "csv", &[]);
     assert!(csv.status.success() && !csv.stdout.is_empty());
     let mixed = assert_same_everywhere(&layouts, "select * from it where k >= 0", "csv", &[]);
-    assert!(!mixed.status.success(), "records of different widths are not CSV");
+    assert!(mixed.status.success(), "{}", String::from_utf8_lossy(&mixed.stderr));
+    let named = assert_same_everywhere(&layouts, "select * from it where k >= 0", "csv", &["--header"]);
+    let names = named.stdout.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    assert_eq!(
+        String::from_utf8_lossy(&named.stdout[..names]),
+        "id,k,m,s,f,t,nested,extra,dup,pad\n"
+    );
+    assert!(named.stdout[names..] == mixed.stdout, "the rows differ under the names");
 }
 
 #[test]

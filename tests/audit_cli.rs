@@ -490,3 +490,216 @@ fn csv_header_aligns_heterogeneous_select_star_columns() {
         "a,b,c\n1,2,\n10,20,\n30,,\n,40,99\n"
     );
 }
+
+/// Runs `sql` with CSV output over `input`, read from a file (`stdin: None`) or from stdin on
+/// the row reader (`Some(true)`) or the batch reader (`Some(false)`).
+fn csv_output(input: &str, stdin: Option<bool>, flags: &[&str], sql: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("it.jsonl");
+    std::fs::write(&path, input).unwrap();
+    let table = match stdin {
+        None => format!("it:jsonl={}", path.display()),
+        Some(_) => "it:jsonl=stdin".to_string(),
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_logq"));
+    command
+        .args(["query", "--output", "csv", "--table", &table])
+        .args(flags)
+        .arg(sql)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match stdin {
+        Some(true) => command.env("LOGQ_STDIN_ROW_READER", "1"),
+        _ => command.env_remove("LOGQ_STDIN_ROW_READER"),
+    };
+    let mut child = command.spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    if stdin.is_some() {
+        pipe.write_all(input.as_bytes()).unwrap();
+    }
+    drop(pipe);
+    child.wait_with_output().unwrap()
+}
+
+fn csv_text(input: &str, stdin: Option<bool>, flags: &[&str], sql: &str) -> String {
+    let out = csv_output(input, stdin, flags, sql);
+    assert!(
+        out.status.success(),
+        "{sql} {flags:?} (stdin: {stdin:?}): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `--header` decides whether the names are written, and nothing else: the rows have one field
+/// per column of the result, in the order of the header, whatever order a record keeps its own
+/// fields in and whichever of them it lacks. Without `--header` the fields of a `SELECT *` used
+/// to follow each record, so a column held `a` in one row and `b` in the next, and a record
+/// with fewer fields ended the output with an error after the rows before it.
+#[test]
+fn csv_rows_have_the_columns_of_the_header_without_it_too() {
+    let reordered = "{\"a\":1,\"b\":2}\n{\"b\":3,\"a\":4}\n";
+    let ragged = "{\"a\":1,\"b\":2}\n{\"b\":20,\"a\":10}\n{\"a\":30}\n{\"b\":40,\"c\":99}\n{}\n";
+    for stdin in [None, Some(true), Some(false)] {
+        assert_eq!(
+            csv_text(reordered, stdin, &[], "select * from it"),
+            "1,2\n4,3\n",
+            "{stdin:?}"
+        );
+        assert_eq!(
+            csv_text(ragged, stdin, &[], "select * from it"),
+            "1,2,\n10,20,\n30,,\n,40,99\n,,\n",
+            "{stdin:?}"
+        );
+        for input in [reordered, ragged] {
+            for sql in [
+                "select * from it",
+                "select it.* from it",
+                "select t.* from it as t",
+                "select distinct * from it",
+                "select * from it order by b desc",
+                "select * from it where a is not missing",
+                "select * from it limit 3",
+                "select * from it limit 2 offset 1",
+                "select *, 7 as z from it",
+                "select b, it.* from it",
+                "select * from (select * from it) as s",
+                "with s as (select * from it) select * from s",
+                "select * from it union all select * from it",
+                "select x.*, y.b as yb from it as x left join it as y on x.a = y.a",
+                "select a, b from it",
+                "select b, a, b as b2 from it order by a",
+                "select a, count(*) as n from it group by a",
+                "select count(*) from it",
+                "select * from it where a > 1000",
+            ] {
+                let with_header = csv_text(input, stdin, &["--header"], sql);
+                let rows = with_header.split_once('\n').map_or("", |(_, rows)| rows);
+                assert_eq!(
+                    csv_text(input, stdin, &[], sql),
+                    rows,
+                    "{sql} (stdin: {stdin:?}) over {input:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A plan that names its columns writes each row as it comes, and those rows are the same with
+/// and without the header as well: here the 17 fields of an ELB log line.
+#[test]
+fn csv_rows_of_named_columns_are_the_same_with_and_without_the_header() {
+    let line = r#"2019-06-07T18:45:33.559871Z my-elb 192.168.1.1:12345 10.0.0.1:80 0.001 0.002 0.003 200 200 100 250 "GET http://example.com:80/ HTTP/1.1" "curl/7.64" ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("elb.log");
+    std::fs::write(&path, format!("{line}\n{line}\n")).unwrap();
+    let table = format!("it:elb={}", path.display());
+    let run = |flags: &[&str], sql: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--output", "csv", "--table", &table])
+            .args(flags)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for sql in [
+        "select * from it",
+        "select * from it limit 1",
+        "select sent_bytes, elb_status_code from it",
+        "select *, 1 as one from it",
+        "select distinct * from it",
+        "with sub as (select elb_status_code as code from it) select * from sub",
+        "select elb_status_code, count(*) from it group by elb_status_code",
+    ] {
+        let with_header = run(&["--header"], sql);
+        let (names, rows) = with_header.split_once('\n').unwrap();
+        assert!(!names.is_empty() && !rows.is_empty(), "{sql}: {with_header}");
+        assert_eq!(run(&[], sql), rows, "{sql}");
+    }
+    let all = run(&["--header"], "select * from it");
+    assert_eq!(all.lines().next().unwrap().split(',').count(), 17, "{all}");
+}
+
+/// The rows are kept until the last one has named its columns, in memory up to a cap and in a
+/// temporary file past it (half of `--max-memory` here): a column that only the last row has
+/// is the last field of every row.
+#[test]
+fn csv_rows_wait_for_a_column_that_the_last_row_adds() {
+    let mut input = String::new();
+    let mut expected = String::new();
+    for id in 0..6_000 {
+        if id % 2 == 0 {
+            input.push_str(&format!("{{\"id\":{id},\"s\":\"row-{id}\"}}\n"));
+        } else {
+            input.push_str(&format!("{{\"s\":\"row-{id}\",\"id\":{id}}}\n"));
+        }
+        expected.push_str(&format!("{id},row-{id},\n"));
+    }
+    input.push_str("{\"late\":true}\n");
+    expected.push_str(",,true\n");
+    for stdin in [None, Some(true), Some(false)] {
+        for budget in [&[][..], &["--max-memory", "128KiB"][..]] {
+            assert!(
+                csv_text(&input, stdin, budget, "select * from it") == expected,
+                "rows (stdin: {stdin:?}, {budget:?})"
+            );
+            let flags = [budget, &["--header"][..]].concat();
+            assert!(
+                csv_text(&input, stdin, &flags, "select * from it") == format!("id,s,late\n{expected}"),
+                "header and rows (stdin: {stdin:?}, {budget:?})"
+            );
+        }
+    }
+}
+
+/// A record without fields is a row all the same: one empty field, as the batch writer writes
+/// a row without columns. With `--header` such rows were left out when no row had a column.
+#[test]
+fn csv_rows_without_columns_are_written() {
+    for stdin in [None, Some(true), Some(false)] {
+        for flags in [&[][..], &["--header"][..]] {
+            assert_eq!(
+                csv_text("{}\n{}\n", stdin, flags, "select * from it"),
+                "\"\"\n\"\"\n",
+                "{stdin:?} {flags:?}"
+            );
+            assert_eq!(
+                csv_text("", stdin, flags, "select * from it"),
+                "",
+                "{stdin:?} {flags:?}"
+            );
+        }
+        assert_eq!(
+            csv_text("{}\n{\"a\":1}\n", stdin, &[], "select * from it"),
+            "\"\"\n1\n",
+            "{stdin:?}"
+        );
+        assert_eq!(
+            csv_text("{}\n{\"a\":1}\n", stdin, &["--header"], "select * from it"),
+            "a\n\"\"\n1\n",
+            "{stdin:?}"
+        );
+    }
+}
+
+/// A row that fails ends the query before anything is written, as it does with `--header` and
+/// in a table: the rows before it are not a result.
+#[test]
+fn csv_rows_of_a_failed_query_are_not_written() {
+    let input = "{\"a\":1}\n{\"a\":2}\nnot json\n";
+    for stdin in [None, Some(true), Some(false)] {
+        for flags in [&[][..], &["--header"][..]] {
+            let out = csv_output(input, stdin, flags, "select * from it");
+            assert!(!out.status.success(), "{stdin:?} {flags:?}");
+            assert!(
+                out.stdout.is_empty(),
+                "{stdin:?} {flags:?}: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(!out.stderr.is_empty(), "{stdin:?} {flags:?}");
+        }
+    }
+}

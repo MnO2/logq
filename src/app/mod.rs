@@ -334,7 +334,9 @@ pub fn run_with_on_error(
             )
         }
         OutputMode::Csv => {
-            let static_cols = csv_header.then(|| static_plan_columns(&physical_plan)).flatten();
+            // Without `--header` too: the writer keeps the rows of a result whose columns the plan
+            // does not name until it has seen them all.
+            let static_cols = static_plan_columns(&physical_plan);
             let stream = physical_plan
                 .get_output_with_options(variables, registry, threads, max_memory, error_tracker.clone())
                 .map_err(creation_error)?;

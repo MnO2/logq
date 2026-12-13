@@ -370,13 +370,16 @@ pub(super) fn write_csv_stream<W: Write>(
             batch_output::write_batches(&mut writer, batches, format, threads, query)?;
             writer.flush()?;
         }
-        // Records, also those of a `SELECT *`: with `--header` and dynamic schema (`static_columns`
-        // is `None`), collect the full union of columns in first-seen order (spilling buffered rows
-        // to disk when needed) so fields introduced after row 0 are never silently dropped.
+        // Records, also those of a `SELECT *`. When the plan does not name the columns
+        // (`static_columns` is `None`) every record brings its own fields, in its own order: the
+        // columns are the names of all of them, in the order they first appear, and each row has
+        // one field per column. So the rows are kept until the last one is read (in a temporary
+        // file once they are large), with `--header` and without it: the header is one more line
+        // and changes nothing else.
         rows => {
             let mut rows = rows.into_rows();
             let mut writer = Writer::from_writer(writer);
-            if include_header && static_columns.is_none() {
+            if static_columns.is_none() {
                 use execution::memory::estimate_record;
                 use execution::sort_spill::SpillRow;
                 use execution::spill::{SpillBlockReader, SpillBlockWriter, spill_io_error};
@@ -415,52 +418,46 @@ pub(super) fn write_csv_stream<W: Write>(
                         buffered.push(record);
                     }
                 }
-                if !columns.is_empty() {
+                if include_header && !columns.is_empty() {
                     writer.write_record(&columns)?;
-                    if let Some(sp) = spilled {
-                        if let Some(seg) = sp.finish().map_err(|error| render_runtime_error(query, error))? {
-                            let mut reader = SpillBlockReader::open(seg);
-                            while !reader.is_exhausted() {
-                                let record = Record::decode(&mut reader)
-                                    .map_err(spill_io_error)
-                                    .map_err(|error| render_runtime_error(query, error))?;
-                                writer.write_record(record.to_csv_record_for_columns(&columns))?;
-                            }
-                        }
-                    } else {
-                        for record in buffered {
+                }
+                // A row without columns is one empty field, as in `batch_output`.
+                if let Some(sp) = spilled {
+                    if let Some(seg) = sp.finish().map_err(|error| render_runtime_error(query, error))? {
+                        let mut reader = SpillBlockReader::open(seg);
+                        while !reader.is_exhausted() {
+                            let record = Record::decode(&mut reader)
+                                .map_err(spill_io_error)
+                                .map_err(|error| render_runtime_error(query, error))?;
                             writer.write_record(record.to_csv_record_for_columns(&columns))?;
                         }
+                    }
+                } else {
+                    for record in buffered {
+                        writer.write_record(record.to_csv_record_for_columns(&columns))?;
                     }
                 }
                 writer.flush()?;
                 return Ok(());
             }
 
-            let mut header_columns: Option<&[String]> = None;
+            // The plan names the columns, and its records have them all, in that order.
+            let header = static_columns.filter(|columns| include_header && !columns.is_empty());
             let mut wrote_header = false;
             while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
-                if include_header && !wrote_header {
-                    if let Some(cols) = static_columns {
-                        if !cols.is_empty() {
-                            writer.write_record(cols)?;
-                            header_columns = Some(cols);
+                match header {
+                    Some(columns) => {
+                        if !wrote_header {
+                            writer.write_record(columns)?;
+                            wrote_header = true;
                         }
+                        writer.write_record(record.to_csv_record_for_columns(columns))?;
                     }
-                    wrote_header = true;
-                }
-                if let Some(cols) = header_columns {
-                    writer.write_record(record.to_csv_record_for_columns(cols))?;
-                } else {
-                    writer.write_record(record.to_csv_record())?;
+                    None => writer.write_record(record.to_csv_record())?,
                 }
             }
-            if include_header && !wrote_header {
-                if let Some(cols) = static_columns {
-                    if !cols.is_empty() {
-                        writer.write_record(cols)?;
-                    }
-                }
+            if let (Some(columns), false) = (header, wrote_header) {
+                writer.write_record(columns)?;
             }
             writer.flush()?;
         }
