@@ -4,15 +4,15 @@
 //! pads cells by the terminal columns their text takes (two for a CJK character or an emoji),
 //! shows control characters as their escapes (`display_text`),
 //! renders a header row, runs natively over `ExecutionStream::Batches` / `StarLines` / `Rows`,
-//! and spills buffered formatted rows to LZ4-compressed temporary storage when results exceed
-//! the memory cap so `--max-memory` stays bounded.
+//! and keeps the formatted rows in a [`RowBuffer`], which moves them to LZ4-compressed
+//! temporary storage when results exceed the memory cap so `--max-memory` stays bounded.
 
 use super::diagnostics::render_runtime_error;
 use super::output::{JsonValue, dedup_last_occurrence, json_output_columns, write_compact_float};
+use super::row_buffer::{Cells, RowBuffer, cells_bytes};
 use super::{AppError, AppResult};
 use crate::common::types::Value;
 use crate::execution::batch::{ColumnBatch, ColumnValueRef, TypedColumn};
-use crate::execution::spill::{SpillBlockReader, SpillBlockWriter, put_bytes, put_len, spill_io_error};
 use crate::execution::star_scan;
 use crate::execution::stream::Record;
 use crate::execution::types::ExecutionStream;
@@ -246,45 +246,21 @@ fn format_column_cell(col: &TypedColumn, row: usize) -> String {
     }
 }
 
-fn encode_table_row(row: &[String], out: &mut Vec<u8>) {
-    put_len(out, row.len());
-    for cell in row {
-        put_bytes(out, cell.as_bytes());
-    }
-}
-
-fn decode_table_row(reader: &mut SpillBlockReader) -> io::Result<Vec<String>> {
-    let count = reader.len()?;
-    let mut row = Vec::with_capacity(count);
-    for _ in 0..count {
-        row.push(reader.string()?);
-    }
-    Ok(row)
-}
-
 struct TableCollector {
     columns: Vec<String>,
     col_index: HashMap<String, usize>,
     widths: Vec<usize>,
-    buffered: Vec<Vec<String>>,
-    buffered_bytes: usize,
-    mem_cap: usize,
-    spilled: Option<SpillBlockWriter>,
-    row_count: usize,
+    /// The rows, each as the [`display_text`] of its cells.
+    rows: RowBuffer<Cells>,
 }
 
 impl TableCollector {
     fn new(static_columns: Option<&[String]>, max_memory: Option<usize>) -> Self {
-        let mem_cap = max_memory.map(|b| (b / 2).max(64 * 1024)).unwrap_or(16 * 1024 * 1024);
         let mut collector = Self {
             columns: Vec::new(),
             col_index: HashMap::new(),
             widths: Vec::new(),
-            buffered: Vec::new(),
-            buffered_bytes: 0,
-            mem_cap,
-            spilled: None,
-            row_count: 0,
+            rows: RowBuffer::new(max_memory),
         };
         if let Some(cols) = static_columns {
             for col in cols {
@@ -301,7 +277,7 @@ impl TableCollector {
         let idx = self.columns.len();
         let mut width = cell_visual_width(&display_text(name));
         // Any previously recorded rows lacked this newly discovered column and will display `<null>`.
-        if self.row_count > 0 {
+        if !self.rows.is_empty() {
             width = width.max(NULL_CELL.len());
         }
         self.columns.push(name.to_string());
@@ -313,33 +289,16 @@ impl TableCollector {
     /// Keeps a row of cells, each as its [`display_text`].
     fn push_cells(&mut self, mut row: Vec<String>, query: &str) -> AppResult<()> {
         debug_assert_eq!(row.len(), self.columns.len());
-        let mut row_bytes = std::mem::size_of::<Vec<String>>() + row.len() * std::mem::size_of::<String>();
         for (idx, cell) in row.iter_mut().enumerate() {
             if let Cow::Owned(shown) = display_text(cell) {
                 *cell = shown;
             }
             self.widths[idx] = self.widths[idx].max(cell_visual_width(cell));
-            row_bytes = row_bytes.saturating_add(cell.len());
         }
-        self.row_count += 1;
-        if let Some(sp) = self.spilled.as_mut() {
-            encode_table_row(&row, sp.buf());
-            sp.maybe_flush().map_err(|e| render_runtime_error(query, e))?;
-        } else if self.buffered_bytes.saturating_add(row_bytes) > self.mem_cap && !self.buffered.is_empty() {
-            let mut sp = SpillBlockWriter::create(64 * 1024).map_err(|e| render_runtime_error(query, e))?;
-            for prev in self.buffered.drain(..) {
-                encode_table_row(&prev, sp.buf());
-                sp.maybe_flush().map_err(|e| render_runtime_error(query, e))?;
-            }
-            self.buffered_bytes = 0;
-            encode_table_row(&row, sp.buf());
-            sp.maybe_flush().map_err(|e| render_runtime_error(query, e))?;
-            self.spilled = Some(sp);
-        } else {
-            self.buffered_bytes = self.buffered_bytes.saturating_add(row_bytes);
-            self.buffered.push(row);
-        }
-        Ok(())
+        let row_bytes = cells_bytes(&row);
+        self.rows
+            .push(row, row_bytes)
+            .map_err(|e| render_runtime_error(query, e))
     }
 
     fn push_record(&mut self, record: &Record, query: &str) -> AppResult<()> {
@@ -413,21 +372,10 @@ impl TableCollector {
         write_visual_row(&mut out, &headers, &self.widths)?;
         write_border(&mut out, &self.widths)?;
 
-        if self.row_count > 0 {
-            if let Some(sp) = self.spilled {
-                if let Some(seg) = sp.finish().map_err(|e| render_runtime_error(query, e))? {
-                    let mut reader = SpillBlockReader::open(seg);
-                    while !reader.is_exhausted() {
-                        let row = decode_table_row(&mut reader)
-                            .map_err(spill_io_error)
-                            .map_err(|e| render_runtime_error(query, e))?;
-                        write_visual_row(&mut out, &row, &self.widths)?;
-                    }
-                }
-            } else {
-                for row in &self.buffered {
-                    write_visual_row(&mut out, row, &self.widths)?;
-                }
+        if !self.rows.is_empty() {
+            for row in self.rows.into_rows().map_err(|e| render_runtime_error(query, e))? {
+                let row = row.map_err(|e| render_runtime_error(query, e))?;
+                write_visual_row(&mut out, &row, &self.widths)?;
             }
             write_border(&mut out, &self.widths)?;
         }

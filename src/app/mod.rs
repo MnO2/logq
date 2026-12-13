@@ -16,6 +16,7 @@ mod diagnostics;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod lifecycle_probe;
 mod output;
+mod row_buffer;
 mod table_output;
 
 pub use execution::datasource::OnError;

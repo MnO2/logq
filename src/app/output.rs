@@ -4,6 +4,7 @@
 use super::AppResult;
 use super::batch_output;
 use super::diagnostics::render_runtime_error;
+use super::row_buffer::{Cells, RowBuffer, cells_bytes};
 use crate::common;
 use crate::execution;
 use crate::syntax;
@@ -350,6 +351,41 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
     }
 }
 
+/// The columns of a result whose records bring their own fields: every name, in the order the
+/// names first appear.
+#[derive(Default)]
+struct RecordColumns {
+    names: Vec<String>,
+    index: hashbrown::HashMap<String, usize>,
+}
+
+impl RecordColumns {
+    /// The CSV fields of `record`, each at the place of its column, up to its last one: a
+    /// column that the record lacks before that is an empty field. A name that no record had
+    /// yet becomes the next column.
+    fn csv_cells(&mut self, record: &execution::stream::Record) -> Cells {
+        let fields = record.to_variables();
+        let mut cells = Cells::with_capacity(self.names.len().max(fields.len()));
+        for (position, (name, value)) in fields.iter().enumerate() {
+            // Most records have the fields of the one before them, in the same order.
+            let column = if self.names.get(position) == Some(name) {
+                position
+            } else if let Some(&column) = self.index.get(name) {
+                column
+            } else {
+                self.names.push(name.clone());
+                self.index.insert(name.clone(), self.names.len() - 1);
+                self.names.len() - 1
+            };
+            if cells.len() <= column {
+                cells.resize(column + 1, String::new());
+            }
+            cells[column] = execution::stream::Record::value_to_csv_field(value);
+        }
+        cells
+    }
+}
+
 pub(super) fn write_csv_stream<W: Write>(
     writer: W,
     stream: execution::types::ExecutionStream,
@@ -380,62 +416,23 @@ pub(super) fn write_csv_stream<W: Write>(
             let mut rows = rows.into_rows();
             let mut writer = Writer::from_writer(writer);
             if static_columns.is_none() {
-                use execution::memory::estimate_record;
-                use execution::sort_spill::SpillRow;
-                use execution::spill::{SpillBlockReader, SpillBlockWriter, spill_io_error};
-                use execution::stream::Record;
-
-                let mem_cap = max_memory.map(|b| (b / 2).max(64 * 1024)).unwrap_or(16 * 1024 * 1024);
-                let mut columns: Vec<String> = Vec::new();
-                let mut seen: hashbrown::HashSet<String> = hashbrown::HashSet::new();
-                let mut buffered: Vec<Record> = Vec::new();
-                let mut buffered_bytes = 0usize;
-                let mut spilled: Option<SpillBlockWriter> = None;
-
-                while let Some(record) = rows.next().map_err(|error| render_runtime_error(query, error))? {
-                    for key in record.to_variables().keys() {
-                        if seen.insert(key.clone()) {
-                            columns.push(key.clone());
-                        }
-                    }
-                    let rec_bytes = estimate_record(&record);
-                    if let Some(sp) = spilled.as_mut() {
-                        record.encode(sp.buf());
-                        sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
-                    } else if buffered_bytes.saturating_add(rec_bytes) > mem_cap && !buffered.is_empty() {
-                        let mut sp =
-                            SpillBlockWriter::create(64 * 1024).map_err(|error| render_runtime_error(query, error))?;
-                        for prev in buffered.drain(..) {
-                            prev.encode(sp.buf());
-                            sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
-                        }
-                        buffered_bytes = 0;
-                        record.encode(sp.buf());
-                        sp.maybe_flush().map_err(|error| render_runtime_error(query, error))?;
-                        spilled = Some(sp);
-                    } else {
-                        buffered_bytes = buffered_bytes.saturating_add(rec_bytes);
-                        buffered.push(record);
-                    }
+                let render = |error| render_runtime_error(query, error);
+                let mut columns = RecordColumns::default();
+                let mut kept: RowBuffer<Cells> = RowBuffer::new(max_memory);
+                while let Some(record) = rows.next().map_err(render)? {
+                    let cells = columns.csv_cells(&record);
+                    let bytes = cells_bytes(&cells);
+                    kept.push(cells, bytes).map_err(render)?;
                 }
-                if include_header && !columns.is_empty() {
-                    writer.write_record(&columns)?;
+                if include_header && !columns.names.is_empty() {
+                    writer.write_record(&columns.names)?;
                 }
-                // A row without columns is one empty field, as in `batch_output`.
-                if let Some(sp) = spilled {
-                    if let Some(seg) = sp.finish().map_err(|error| render_runtime_error(query, error))? {
-                        let mut reader = SpillBlockReader::open(seg);
-                        while !reader.is_exhausted() {
-                            let record = Record::decode(&mut reader)
-                                .map_err(spill_io_error)
-                                .map_err(|error| render_runtime_error(query, error))?;
-                            writer.write_record(record.to_csv_record_for_columns(&columns))?;
-                        }
-                    }
-                } else {
-                    for record in buffered {
-                        writer.write_record(record.to_csv_record_for_columns(&columns))?;
-                    }
+                for cells in kept.into_rows().map_err(render)? {
+                    let cells = cells.map_err(render)?;
+                    // The columns that were named after this row was read are empty in it. A row
+                    // without columns is one empty field, as in `batch_output`.
+                    let unnamed = columns.names.len().saturating_sub(cells.len());
+                    writer.write_record(cells.iter().map(String::as_str).chain(std::iter::repeat_n("", unnamed)))?;
                 }
                 writer.flush()?;
                 return Ok(());

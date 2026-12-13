@@ -194,7 +194,7 @@ impl Record {
         }
     }
 
-    fn value_to_csv_field(val: &Value) -> String {
+    pub(crate) fn value_to_csv_field(val: &Value) -> String {
         match val {
             Value::String(s) => s.to_string(),
             Value::Int(i) => i.to_string(),
