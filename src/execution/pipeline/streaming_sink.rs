@@ -150,17 +150,15 @@ impl StreamingFeeder {
                 Some((morsel, Ok(leaf)))
             }
             StreamingFeeder::Chunked { source, rx } => {
+                // The receiver stays locked until the chunk is inside the window. Chunks arrive in
+                // order, so one worker waits here at most, and it is the one that is due next: the
+                // consumer wakes a single waiter per morsel it emits, and no other can take that
+                // wake-up while the one that is due sleeps on.
+                let receiver = rx.lock().unwrap_or_else(|e| e.into_inner());
                 if shared.cancelled_atomic.load(AtomicOrdering::Relaxed) {
                     return None;
                 }
-                let received = {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                    if shared.cancelled_atomic.load(AtomicOrdering::Relaxed) {
-                        return None;
-                    }
-                    guard.recv()
-                };
-                let Ok((morsel, chunk_res)) = received else {
+                let Ok((morsel, chunk_res)) = receiver.recv() else {
                     return None;
                 };
                 {
@@ -182,6 +180,7 @@ impl StreamingFeeder {
                         st.claim_waiters -= 1;
                     }
                 }
+                drop(receiver);
                 let stream = chunk_res.map(|chunk| source.format.open_chunk(chunk, shared.cancelled_atomic.clone()));
                 Some((morsel, stream))
             }
@@ -913,6 +912,98 @@ mod tests {
                 drop(stream);
                 assert_eq!(memory.used(), state.bytes());
             }
+        }
+    }
+
+    /// The consumer wakes one waiting worker for each morsel it emits, so that has to be the
+    /// worker that is due. Workers that each held a chunk of their own waited for different
+    /// morsels: one that was not due could take the wake-up, the due one slept on, and the query
+    /// never ended.
+    #[test]
+    fn only_the_worker_with_the_next_chunk_waits_for_the_window() {
+        use crate::execution::pipeline::chunked::{ChunkFormat, ChunkInput, StreamChunk};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let source = ChunkedStreamSource {
+            input: ChunkInput::Stdin,
+            format: ChunkFormat::Json {
+                projection: JsonProjection::from_roots(vec!["id".into()]),
+                error_tracker: crate::execution::datasource::ErrorTracker::default(),
+            },
+        };
+        // A framer and three workers: three morsels may be ahead of the consumer. Only the
+        // window is used; the stream itself is never started.
+        let stream = MorselStreamingStream::new(
+            PipelineSource::ChunkedStream(source.clone()),
+            Vec::new(),
+            4,
+            MorselSplit::DynamicStreaming,
+            None,
+            MemoryTracker::new(Some(8 * 1024 * 1024)),
+        );
+        let shared = stream.shared.clone();
+        let window = shared.state.lock().unwrap().window;
+        assert_eq!(window, 3);
+
+        const CHUNKS: usize = 9;
+        let (chunks, receiver) = mpsc::sync_channel(CHUNKS);
+        for id in 0..CHUNKS {
+            let chunk = StreamChunk {
+                data: format!("{{\"id\":{id}}}\n").into_bytes(),
+                reservation: MemoryReservation::default(),
+                terminal_read_error: None,
+                csv_headers: None,
+                source_label: "stdin".into(),
+                start_line: id + 1,
+            };
+            chunks.send((id, Ok(chunk))).unwrap();
+        }
+        let feeder = StreamingFeeder::Chunked {
+            source,
+            rx: Arc::new(Mutex::new(receiver)),
+        };
+        let (claimed, admitted) = mpsc::channel();
+        let workers: Vec<_> = (0..CHUNKS)
+            .map(|_| {
+                let (shared, feeder, claimed) = (shared.clone(), feeder.clone(), claimed.clone());
+                std::thread::spawn(move || {
+                    let (morsel, _) = feeder.next_morsel(&shared).expect("a chunk is queued for every worker");
+                    claimed.send(morsel).unwrap();
+                })
+            })
+            .collect();
+        let next = || {
+            admitted
+                .recv_timeout(Duration::from_secs(20))
+                .expect("no worker went on")
+        };
+        let mut first: Vec<usize> = (0..window).map(|_| next()).collect();
+        first.sort_unstable();
+        assert_eq!(first, [0, 1, 2]);
+
+        // Every other worker is started and has nothing to do but wait.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(50) || shared.state.lock().unwrap().claim_waiters == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(shared.state.lock().unwrap().claim_waiters, 1);
+
+        // The consumer emits one morsel at a time, and each wake-up lets the next chunk in.
+        for expected in window..CHUNKS {
+            let wake = {
+                let mut state = shared.state.lock().unwrap();
+                state.slots.pop_front();
+                state.next_emit += 1;
+                state.claim_waiters > 0
+            };
+            if wake {
+                shared.claim_cv.notify_one();
+            }
+            assert_eq!(next(), expected);
+        }
+        for worker in workers {
+            worker.join().unwrap();
         }
     }
 }

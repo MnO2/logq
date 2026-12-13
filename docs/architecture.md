@@ -430,7 +430,10 @@ scan operator:
   first-failing-row error cutoff, demand-driven `LIMIT` cancellation, and shared
   `--max-memory` tracking. Filters, simple/expression projections, and hash-join
   probing all execute inside workers without serializing intermediate batches onto
-  the consumer thread.
+  the consumer thread. The consumer wakes one waiting worker per morsel it emits. Any
+  worker can claim the next file morsel, but a chunk already received belongs to one: a
+  worker keeps a `ChunkedStream`'s receiver locked until its chunk is inside the window,
+  so the only worker waiting there is the one that is due.
 - **Parallel Batch Hash Join** (`batch_hash_join/` + `WorkerOp::HashJoinProbe`):
   builds a read-only `Arc<HashJoinTable>` once from the right-hand batch stream
   (using specialized `Empty`, `DenseInt64` L1 array lookup, `SparseInt64`,

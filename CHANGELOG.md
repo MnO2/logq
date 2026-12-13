@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+- **Queries over CSV, `.gz`, `.zst` or stdin input no longer hang now and then**: scan workers each took a chunk of the input and then waited for its place in the output order, while the consumer woke one of them per chunk it emitted. When that was not the worker that was due, the due one slept on and the query never ended: about once in 6,000 runs of an `ORDER BY` with 12 threads at `--max-memory 8MiB` on macOS, since 0.4.0. A worker now keeps the next one from taking a chunk until its own is inside the window, so only the worker that is due waits.
 - **`--output table`, the default, no longer fails on large results**: once the formatted rows passed 16 MiB (or half of `--max-memory`) they were spilled with a type tag that the reader did not expect, and the query ended in `corrupt spill data (length)` without printing a row.
 - **`--output table` stays aligned with CJK text, full-width forms and emoji**: cells are padded by the terminal columns their text takes instead of its number of characters (new dependency: `unicode-width`, which has none of its own).
 - **Errors name the function and the input that caused them**:
