@@ -15,6 +15,8 @@ rows are the groups' representative key values (`PartialAggregateState::finish`)
 
 * `dedup_eq_groupAcc`: DISTINCT is the representatives of grouping by the whole row with no
   aggregates, in order, for any accumulator arithmetic.
+* `dedup_groups_of_returned_keys`: DISTINCT does nothing to the rows of a grouping when each of them
+  holds the group's keys, so the planner drops it (`SELECT DISTINCT k, count(*) ... GROUP BY k`).
 * `dedup_chunks`: for any split of the input into consecutive chunks, merging the chunk
   groupings in task order and taking the representatives is DISTINCT of the whole input. This is
   `groupAcc_chunks` with no aggregates, whose hypotheses then hold trivially: there is no SUM or
@@ -129,6 +131,43 @@ theorem dedup_eq_groupAcc {σ : Type} (ops : SumOps σ) (rows : List (List Value
   rw [dedup_eq_foldl]
   exact foldlM_insertRow_dedup ops rows [] ([], [])
     ⟨distinct_nil, by simp, rfl, rfl⟩
+
+/-- `dedup` keeps every row whose key is new. -/
+private theorem foldl_dedupStep_of_new (rows : List (List Value)) :
+    ∀ acc : List (List Value) × List (List GKey),
+      rows.Pairwise (fun a b => rowKey a ≠ rowKey b) → (∀ r ∈ rows, rowKey r ∉ acc.2) →
+      rows.foldl dedupStep acc = (acc.1 ++ rows, acc.2 ++ rows.map rowKey) := by
+  induction rows with
+  | nil => intro acc _ _; simp
+  | cons r rows ih =>
+    intro acc hp hn
+    obtain ⟨hr, hp'⟩ := List.pairwise_cons.1 hp
+    have hs : dedupStep acc r = (acc.1 ++ [r], acc.2 ++ [rowKey r]) := by
+      simp [dedupStep, hn r List.mem_cons_self]
+    rw [List.foldl_cons, hs, ih _ hp' ?_]
+    · simp
+    · intro x hx hm
+      rcases List.mem_append.1 hm with hm | hm
+      · exact hn x (List.mem_cons_of_mem _ hx) hm
+      · exact hr x hx (List.mem_singleton.1 hm).symm
+
+/-- **DISTINCT does nothing to the rows of a grouping that hold every key.** `row` is what the SELECT
+list makes of a group, `pick` reads the group's key back from it, and `kept` are the groups that
+HAVING keeps. Justifies `rewrite_distinct_order` (`src/logical/having.rs`), which drops DISTINCT
+from such a query, so that ORDER BY can use whatever a group has. -/
+theorem dedup_groups_of_returned_keys {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
+    (rows : List (List Value × List Value)) (gs kept : List (Group σ))
+    (h : Group.groupAcc ops kinds rows = .ok gs) (hk : kept.Sublist gs)
+    (row : Group σ → List Value) (pick : List GKey → List GKey)
+    (hpick : ∀ g ∈ kept, pick (rowKey (row g)) = g.key) :
+    dedup (kept.map row) = kept.map row := by
+  have hd : kept.Pairwise fun a b => a.key ≠ b.key := (groupAcc_distinct ops kinds rows gs h).sublist hk
+  rw [dedup_eq_foldl, foldl_dedupStep_of_new]
+  · simp
+  · rw [List.pairwise_map]
+    refine List.Pairwise.imp_of_mem (fun ha hb hne he => hne ?_) hd
+    rw [← hpick _ ha, ← hpick _ hb, he]
+  · simp
 
 private theorem except_map_map' {ε α β γ : Type} (f : α → β) (g : β → γ) (x : Except ε α) :
     (x.map f).map g = x.map (g ∘ f) := by

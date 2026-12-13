@@ -12,6 +12,7 @@ mod select_names;
 
 pub use error::{ParseError, ParseResult};
 pub(super) use expr::is_aggregate_name;
+pub(super) use select_names::path_name;
 
 use self::binder::{QueryScope, align_setop_right_columns, derive_plan_ctx, parsing_with_aliases};
 #[cfg(test)]
@@ -481,6 +482,9 @@ fn parse_query_with_ctes(
         }
         rewritten => rewritten?,
     };
+    if query.distinct {
+        super::having::rewrite_distinct_order(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
+    }
     let renamed_keys =
         super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), fixed_schema.as_ref());
     let having_rewrite = super::having::rewrite(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;

@@ -1,8 +1,8 @@
-//! Bind the aggregates and GROUP BY expressions of HAVING and ORDER BY to GroupBy outputs before
-//! ordinary expression planning.
+//! Bind the aggregates and GROUP BY expressions of HAVING and ORDER BY to GroupBy outputs, and the
+//! sort keys of SELECT DISTINCT to the columns that it returns, before ordinary expression planning.
 
 use super::order_by::{self, single_name};
-use super::parser::{ParseError, ParseResult, is_aggregate_name};
+use super::parser::{ParseError, ParseResult, is_aggregate_name, path_name, qualified_star_prefix};
 use super::types;
 use crate::common::{last_occurrence_indices, unnamed_column};
 use crate::syntax::ast::{self, Expression, PathExpr, PathSegment, SelectExpression};
@@ -119,14 +119,7 @@ fn aggregate_call_parts(expression: &Expression) -> Option<(&str, &[SelectExpres
 /// The name a SELECT item has: its alias, or the attribute that its path ends in.
 fn item_name(item: &SelectExpression) -> Option<&str> {
     match item {
-        SelectExpression::Expression(_, Some(alias)) => Some(alias),
-        SelectExpression::Expression(expression, None) => match expression.as_ref() {
-            Expression::Column(path) => match path.path_segments.last() {
-                Some(PathSegment::AttrName(name)) => Some(name),
-                _ => None,
-            },
-            _ => None,
-        },
+        SelectExpression::Expression(expression, alias) => alias.as_deref().or_else(|| path_name(expression)),
         SelectExpression::Star => None,
     }
 }
@@ -213,6 +206,8 @@ pub(super) struct HavingRewrite {
 pub(super) struct PostSelectItem {
     pub expr: Expression,
     pub name: String,
+    /// The expression as the query writes it.
+    source: Expression,
     /// When the user wrote a bare pass-through `GROUP BY` key column, retain its name path
     /// so `ORDER BY` resolves it identically to a bare grouped query.
     pub passthrough_key: Option<String>,
@@ -316,7 +311,8 @@ fn same_expression(left: &Expression, right: &Expression, tables: &HashSet<Strin
         (Column(left), Column(right)) => {
             return without_table(left, right, tables).is_some_and(|(left, right)| left == right);
         }
-        (FuncCall(left, _, None), FuncCall(right, _, None)) => left.eq_ignore_ascii_case(right),
+        (FuncCall(left, _, None), FuncCall(right, _, None))
+        | (DistinctFuncCall(left, _), DistinctFuncCall(right, _)) => left.eq_ignore_ascii_case(right),
         (BinaryOperator(left, ..), BinaryOperator(right, ..)) => left == right,
         (UnaryOperator(left, _), UnaryOperator(right, _)) => left == right,
         (Cast(_, left), Cast(_, right)) => left == right,
@@ -363,26 +359,30 @@ fn read_from(name: &str, held: &[PathSegment], path: &[PathSegment]) -> Option<P
     Some(PathExpr::new(path_segments))
 }
 
-/// Where the grouping holds `expr`: the column of the GROUP BY key that it is, or a path into the
-/// column of the key that it leads into.
-fn find_group_key(expr: &Expression, keys: &[GroupKeyInfo], tables: &HashSet<String>) -> Option<PathExpr> {
+/// The GROUP BY key that `expr` is or leads into, and where the grouping holds `expr`: the key's
+/// column, or a path into it.
+fn find_group_key<'a>(
+    expr: &Expression,
+    keys: &'a [GroupKeyInfo],
+    tables: &HashSet<String>,
+) -> Option<(&'a GroupKeyInfo, PathExpr)> {
     if let Expression::Column(path) = expr {
         // After `GROUP BY k + 1 AS v`, `v` is no longer the input's `v`.
         let named = |name| keys.iter().find(|key| key.as_name.as_deref() == Some(name));
         if let Some(key) = root(path, tables).and_then(named) {
-            return Some(with_root(path, &key.key_name));
+            return Some((key, with_root(path, &key.key_name)));
         }
     }
     if let Some(key) = keys
         .iter()
         .find(|key| same_expression(expr, &key.effective_expr, tables))
     {
-        return Some(PathExpr::new(vec![PathSegment::AttrName(key.key_name.clone())]));
+        return Some((key, PathExpr::new(vec![PathSegment::AttrName(key.key_name.clone())])));
     }
     keys.iter().find_map(|key| match (expr, &key.effective_expr) {
         (Expression::Column(path), Expression::Column(held)) => {
             let (path, held) = without_table(path, held, tables)?;
-            read_from(&key.key_name, held, path)
+            Some((key, read_from(&key.key_name, held, path)?))
         }
         _ => None,
     })
@@ -399,17 +399,34 @@ struct CompoundBinder<'a> {
     inner_select: Vec<SelectExpression>,
 }
 
+impl CompoundSelectRewrite {
+    /// The columns that a row holds: a repeated name is its last column.
+    fn columns(&self) -> impl Iterator<Item = &PostSelectItem> {
+        let indices = last_occurrence_indices(&self.items, |item| &item.name);
+        indices.into_iter().map(|index| &self.items[index])
+    }
+
+    /// The column that returns `key` unchanged.
+    fn column_of(&self, key: &GroupKeyInfo) -> Option<&PostSelectItem> {
+        self.columns()
+            .find(|item| item.passthrough_key.as_ref() == Some(&key.key_name))
+    }
+}
+
 impl CompoundBinder<'_> {
     /// Where the grouping holds `expr`. A key also goes by the name of its column, as `u` does in
     /// `SELECT upper(s) AS u, u || '!' ... GROUP BY upper(s)`.
     fn find_key(&self, expr: &Expression) -> Option<PathExpr> {
-        find_group_key(expr, self.keys, self.local_aliases).or_else(|| match expr {
+        if let Some((_, path)) = find_group_key(expr, self.keys, self.local_aliases) {
+            return Some(path);
+        }
+        match expr {
             Expression::Column(path) => {
                 let name = root(path, self.local_aliases)?;
                 self.keys.iter().any(|key| key.key_name == name).then(|| path.clone())
             }
             _ => None,
-        })
+        }
     }
 
     fn alloc_agg_name(&mut self, preferred: Option<&str>) -> String {
@@ -612,8 +629,8 @@ impl HavingBinder<'_> {
 
     /// What `expr` is in a group: a GROUP BY key, the GROUP AS variable or an output column.
     fn find(&mut self, expr: &Expression) -> Option<Expression> {
-        if let Some(key) = find_group_key(expr, self.keys, self.tables) {
-            return Some(Expression::Column(key));
+        if let Some((_, path)) = find_group_key(expr, self.keys, self.tables) {
+            return Some(Expression::Column(path));
         }
         let Expression::Column(path) = expr else {
             return None;
@@ -637,6 +654,161 @@ impl HavingBinder<'_> {
     }
 }
 
+/// Whether an ORDER BY term is the name of one of the output columns, which SQL looks at before the
+/// input's columns.
+fn is_output_name<'a>(term: &Expression, mut names: impl Iterator<Item = &'a str>) -> bool {
+    match term {
+        Expression::Column(path) => single_name(path).is_some_and(|term| names.any(|name| name == term)),
+        _ => false,
+    }
+}
+
+/// The output columns, each with the expression that the query writes for it, if no `*` returns
+/// others. A repeated name is its last column.
+fn written_columns(select: &ast::SelectClause) -> Option<Vec<(String, &Expression)>> {
+    let columns: Vec<(String, &Expression)> = match select {
+        ast::SelectClause::SelectExpressions(items) => items
+            .iter()
+            .map(|item| match item {
+                SelectExpression::Expression(expr, _) if qualified_star_prefix(item).is_none() => {
+                    Some((item_name(item)?.to_string(), expr.as_ref()))
+                }
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        ast::SelectClause::ValueConstructor(ast::ValueConstructor::Expression(expr)) => {
+            vec![(path_name(expr).unwrap_or("_value").to_string(), expr)]
+        }
+        ast::SelectClause::ValueConstructor(ast::ValueConstructor::TupleConstructor(tuple)) => tuple
+            .key_values
+            .iter()
+            .map(|(name, expr)| (name.clone(), expr))
+            .collect(),
+        ast::SelectClause::ValueConstructor(ast::ValueConstructor::ArrayConstructor(array)) => {
+            let names = array.values.iter().map(path_name).enumerate();
+            let names = names.map(|(index, name)| name.map_or_else(|| unnamed_column(index), str::to_string));
+            names.zip(&array.values).collect()
+        }
+    };
+    let last = last_occurrence_indices(&columns, |(name, _)| name);
+    Some(last.into_iter().map(|index| columns[index].clone()).collect())
+}
+
+/// Points the sort keys of SELECT DISTINCT at the columns that it returns.
+struct DistinctBinder<'a> {
+    /// The output columns, each with the expression that the query writes for it.
+    columns: Vec<(String, &'a Expression)>,
+    tables: &'a HashSet<String>,
+    /// The grouping below, if there is one.
+    compound: Option<&'a CompoundSelectRewrite>,
+}
+
+impl DistinctBinder<'_> {
+    fn bind(&self, expr: Expression) -> ParseResult<Expression> {
+        if matches!(expr, Expression::Value(_)) {
+            return Ok(expr);
+        }
+        let mut columns = self.columns.iter();
+        if let Some((name, _)) = columns.find(|(_, selected)| same_expression(&expr, selected, self.tables)) {
+            return Ok(column(name));
+        }
+        if let Some(compound) = self.compound {
+            if aggregate_call_parts(&expr).is_some() {
+                return Err(ParseError::OrderByNotInDistinct(describe(&expr)));
+            }
+            if let Some((key, path)) = find_group_key(&expr, &compound.keys, self.tables) {
+                return match compound.column_of(key) {
+                    Some(item) if single_name(&path).is_some() => Ok(column(&item.name)),
+                    // `order_by.rs` resolves a path into a key that is returned.
+                    Some(_) => Ok(expr),
+                    None => Err(ParseError::OrderByKeyNotInDistinct(describe(&expr))),
+                };
+            }
+        }
+        expr.try_map_children(|child| self.bind(child))
+    }
+}
+
+/// What an error calls `expr`: an aggregate by its call, anything else by its first column.
+fn describe(expr: &Expression) -> String {
+    if let Some((name, args)) = aggregate_call_parts(expr) {
+        let argument = match args {
+            [SelectExpression::Star] => "*".to_string(),
+            [SelectExpression::Expression(argument, _)] => match argument.as_ref() {
+                Expression::Column(path) => order_by::display(path),
+                _ => "...".to_string(),
+            },
+            _ => "...".to_string(),
+        };
+        let distinct = if matches!(expr, Expression::DistinctFuncCall(..)) {
+            "distinct "
+        } else {
+            ""
+        };
+        return format!("{name}({distinct}{argument})");
+    }
+    let mut first = None;
+    visit(expr, &mut |expr| {
+        if let Expression::Column(path) = expr {
+            first.get_or_insert_with(|| order_by::display(path));
+        }
+    });
+    first.unwrap_or_default()
+}
+
+/// Rewrite the expressions of the SELECT DISTINCT list in ORDER BY, alone or inside larger ones, into
+/// the columns that return them. Only the returned rows are left after DISTINCT, and one row can stand
+/// for many groups, so a key or an aggregate that is not returned is an error. `order_by.rs` resolves
+/// the columns that are left.
+///
+/// Rows that hold every GROUP BY key are distinct already (`dedup_groups_of_returned_keys`). There
+/// DISTINCT is dropped, and ORDER BY can use whatever a group has.
+pub(super) fn rewrite_distinct_order(
+    query: &mut ast::SelectStatement,
+    compound: Option<&CompoundSelectRewrite>,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+) -> ParseResult<()> {
+    let returns_every_key = match (compound, &query.select_clause) {
+        (Some(compound), _) => compound.keys.iter().all(|key| compound.column_of(key).is_some()),
+        // Without a projection above it, a grouping returns its keys.
+        (None, ast::SelectClause::SelectExpressions(items)) => {
+            let is_aggregate =
+                |item: &SelectExpression| matches!(item, SelectExpression::Expression(expr, _) if has_aggregate(expr));
+            query.group_by_exprs_opt.is_some() || items.iter().any(is_aggregate)
+        }
+        (None, ast::SelectClause::ValueConstructor(_)) => false,
+    };
+    if returns_every_key {
+        query.distinct = false;
+        return Ok(());
+    }
+    let columns = match compound {
+        Some(compound) => {
+            let columns = compound.columns();
+            Some(columns.map(|item| (item.name.clone(), &item.source)).collect())
+        }
+        None => written_columns(&query.select_clause),
+    };
+    let (Some(order), Some(columns)) = (&query.order_by_expr_opt, columns) else {
+        return Ok(());
+    };
+    let (_, tables) = resolve_ast_group_keys(query, fixed_schema);
+    let binder = DistinctBinder {
+        columns,
+        tables: &tables,
+        compound,
+    };
+    let mut order = order.clone();
+    for term in &mut order.ordering_terms {
+        if !is_output_name(&term.expr, binder.columns.iter().map(|(name, _)| name.as_str())) {
+            let expr = std::mem::replace(&mut term.expr, Expression::Value(ast::Value::Null));
+            term.expr = binder.bind(expr)?;
+        }
+    }
+    query.order_by_expr_opt = Some(order);
+    Ok(())
+}
+
 /// A GROUP BY key that ORDER BY reads while an output column has its name: the projection above the
 /// grouping passes the grouping's column `key` on as `name`.
 pub(super) struct RenamedGroupKey {
@@ -652,8 +824,8 @@ pub(super) struct RenamedGroupKey {
 /// Must run before [`rewrite`] replaces aggregates by their output names, because such a name can
 /// be a key's column too: `SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`.
 ///
-/// `order_by.rs` resolves what is left: the names of output columns, paths into a key, and a key that
-/// cannot be read, because SELECT DISTINCT does not return it.
+/// `order_by.rs` resolves what is left: the names of output columns and paths into a key. Under
+/// SELECT DISTINCT nothing is left to do: [`rewrite_distinct_order`] has bound the keys.
 pub(super) fn rewrite_order_group_keys(
     query: &mut ast::SelectStatement,
     compound: Option<&CompoundSelectRewrite>,
@@ -668,10 +840,11 @@ pub(super) fn rewrite_order_group_keys(
         find(&expr).unwrap_or_else(|| expr.map_children(|child| bind(child, find)))
     }
 
-    let (Some(_), Some(order), ast::SelectClause::SelectExpressions(selected)) = (
+    let (Some(_), Some(order), ast::SelectClause::SelectExpressions(selected), false) = (
         &query.group_by_exprs_opt,
         &query.order_by_expr_opt,
         &query.select_clause,
+        query.distinct,
     ) else {
         return Vec::new();
     };
@@ -682,9 +855,8 @@ pub(super) fn rewrite_order_group_keys(
     // The output columns, each with the key that it returns unchanged. A repeated name is its last
     // column.
     let columns: Vec<(&str, Option<&str>)> = match compound {
-        Some(compound) => last_occurrence_indices(&compound.items, |item| &item.name)
-            .into_iter()
-            .map(|index| &compound.items[index])
+        Some(compound) => compound
+            .columns()
             .map(|item| (item.name.as_str(), item.passthrough_key.as_deref()))
             .collect(),
         // The grouping returns its keys, then what else is selected.
@@ -706,9 +878,6 @@ pub(super) fn rewrite_order_group_keys(
         let key_name = key.key_name.as_str();
         let read_as = if let Some((name, _)) = columns.iter().find(|(_, returned)| *returned == Some(key_name)) {
             name.to_string()
-        } else if query.distinct {
-            // DISTINCT would compare a key that the projection passes on.
-            continue;
         } else if columns.iter().all(|(name, _)| *name != key_name) {
             key_name.to_string()
         } else {
@@ -725,17 +894,12 @@ pub(super) fn rewrite_order_group_keys(
         key_columns.insert(key_name, column(&read_as));
     }
     let find = |expr: &Expression| {
-        let key = find_group_key(expr, group_keys, &tables)?;
-        key_columns.get(single_name(&key)?).cloned()
+        let (_, path) = find_group_key(expr, group_keys, &tables)?;
+        key_columns.get(single_name(&path)?).cloned()
     };
 
     for term in &mut order.ordering_terms {
-        // A term that is a single name is the output column, if there is one.
-        let name = match &term.expr {
-            Expression::Column(path) => single_name(path),
-            _ => None,
-        };
-        if columns.iter().all(|(output, _)| Some(*output) != name) {
+        if !is_output_name(&term.expr, columns.iter().map(|(name, _)| *name)) {
             let expr = std::mem::replace(&mut term.expr, Expression::Value(ast::Value::Null));
             term.expr = bind(expr, &find);
         }
@@ -928,10 +1092,12 @@ pub(super) fn rewrite_compound_select(
                 _ => None,
             })
             .unwrap_or_else(|| unnamed_column(pos));
+        let source = (*expr).clone();
         let post_expr = binder.rewrite_expr(*expr, alias_opt.as_deref())?;
         items.push(PostSelectItem {
             expr: post_expr,
             name: final_name,
+            source,
             passthrough_key,
         });
     }

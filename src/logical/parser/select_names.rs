@@ -6,7 +6,7 @@ use crate::syntax::ast::{Expression, PathSegment, SelectClause, SelectExpression
 use hashbrown::HashSet;
 
 /// The name an expression gives itself: a path ending in an attribute is called like it.
-fn path_name(expression: &Expression) -> Option<&str> {
+pub(in crate::logical) fn path_name(expression: &Expression) -> Option<&str> {
     match expression {
         Expression::Column(path) => match path.path_segments.last() {
             Some(PathSegment::AttrName(name)) => Some(name),

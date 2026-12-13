@@ -52,6 +52,8 @@ pub enum ParseError {
     ScalarSubqueryColumns(usize),
     #[error("ORDER BY `{0}` must name a column of the SELECT DISTINCT list")]
     OrderByNotInDistinct(String),
+    #[error("ORDER BY `{0}` needs a GROUP BY key that the SELECT DISTINCT list does not return")]
+    OrderByKeyNotInDistinct(String),
     #[error("ORDER BY `{0}` must name an output column or a GROUP BY key of the aggregate query")]
     OrderByNotGrouped(String),
     #[error("HAVING `{0}` must name an output column or a GROUP BY key, or be inside an aggregate")]

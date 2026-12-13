@@ -172,6 +172,13 @@ projection above the grouping passes on, under another name if an output column 
 This precedes the binding of aggregates to their output names, because such a name can be a key's
 column too (`SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`).
 
+Under DISTINCT only the returned rows are left to sort, and one of them can stand for many groups.
+`rewrite_distinct_order` rewrites each expression of the SELECT list in ORDER BY, alone or inside a
+larger one, into the column that returns it. A key or an aggregate that is not returned is a planning
+error (`OrderByKeyNotInDistinct`, `OrderByNotInDistinct`), because a hidden column would be compared by
+DISTINCT. If the SELECT list returns every GROUP BY key, its rows are distinct already: DISTINCT is
+dropped (`dedup_groups_of_returned_keys`), and ORDER BY can use whatever a group has.
+
 `logical/optimizer.rs` runs five semantics-preserving logical passes (`optimize_plan`)
 after logical planning:
 1. **Redundant star-projection elimination** (`eliminate_redundant_star_maps`): strips

@@ -1191,6 +1191,13 @@ KEY_IN_EXPRESSION = {
     "bool": (["NOT ({})", "({}) IS NULL", "CASE WHEN {} THEN 0 ELSE 1 END"], []),
 }
 
+# What SELECT DISTINCT can return in the place of a key, with its type.
+MADE_OF_KEY = {
+    "text": [("({}) || 'z'", "text"), ("CASE WHEN ({}) = 'A' THEN 0 ELSE 1 END", "int")],
+    "int": [("({}) * -1", "int"), ("({}) % 2", "int")],
+    "bool": [("NOT ({})", "bool")],
+}
+
 # Aggregates over `t` and `b`, with their types.
 AGGREGATES = [
     ("COUNT(*)", "int"),
@@ -1232,26 +1239,34 @@ def spell(expr: str, table: str, rng: random.Random | None = None) -> str:
 def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     """GROUP BY expressions in SELECT, HAVING and ORDER BY: alone and inside larger ones, selected or
     not, written in other ways than in GROUP BY, and beside output columns that are called like a
-    key or like a column inside one."""
+    key or like a column inside one. SELECT DISTINCT is also used without GROUP BY."""
     table = rng.choice(["t", "t", "t", "b"])
     keys = rng.sample(GROUP_EXPRESSIONS[table], rng.randint(1, 3 if table == "t" else 2))
     columns = [expr for expr, _ in keys if expr.isidentifier()]
-    distinct = rng.random() < 0.2
+    distinct = rng.random() < 0.3
+    grouped = not distinct or rng.random() < 0.7
     selected = keys if rng.random() < 0.5 else rng.sample(keys, rng.randint(int(distinct), len(keys)))
+    own_columns = [expr for expr, _ in selected if expr in columns]
+    if distinct:
+        made = [rng.choice(MADE_OF_KEY[kind]) for _, kind in selected]
+        selected = [
+            (form.format(expr), made_kind) if rng.random() < 0.4 else (expr, kind)
+            for (expr, kind), (form, made_kind) in zip(selected, made)
+        ]
 
     # SELECT items as (expression, type, name or None), some named like an input column. A selected
-    # expression is named like a key only if that key is selected too, under another name: without a
+    # expression is named like a key only if the list uses that key too, under another name: without a
     # schema, `GROUP BY k` would mean the expression.
     inputs = ["id", "k", "g", "x", "f", "s", "b"] if table == "t" else ["id", "k", "g", "s", "f", "msg", "o"]
     names = [name for name in rng.sample(inputs, len(inputs)) if name not in columns]
-    names += [name for name, _ in selected if name in columns]
+    names += own_columns
     items = [(expr, kind, rng.choice([None, f"key{n}", names.pop()])) for n, (expr, kind) in enumerate(selected)]
     taken = [name for _, _, name in items]
     items = [
         (expr, kind, f"own{n}" if name == expr or name is None and expr.split(".")[-1] in taken else name)
         for n, (expr, kind, name) in enumerate(items)
     ]
-    if not distinct:
+    if grouped:
         taken = [name or expr.split(".")[-1] for expr, _, name in items]
         names = [name for name in names + columns if name not in taken]
         for n, (expr, kind) in enumerate(rng.sample(AGGREGATES, rng.randint(int(not selected), 2))):
@@ -1267,12 +1282,14 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
         for n, (expr, _, name) in enumerate(items, 1)
     ]
 
-    # Each key is a term by itself, so the order is total. DISTINCT sorts by selected keys only.
+    # Each key is a term by itself, so the order is total. DISTINCT sorts by what it returns, unless
+    # it returns every key, which makes a row of every group.
+    whole_groups = grouped and (not distinct or all(key in selected for key in keys))
     terms = []
-    for expr, kind in selected if distinct else keys:
+    for expr, kind in keys if whole_groups else [(expr, kind) for expr, kind, _ in items]:
         if rng.random() < 0.4:
             scalar, with_aggregate = KEY_IN_EXPRESSION[kind]
-            terms.append(rng.choice(scalar if distinct else scalar + with_aggregate).format(expr))
+            terms.append(rng.choice(scalar + with_aggregate if whole_groups else scalar).format(expr))
         if expr in [name for _, _, name in items]:
             # By itself, this name is the output column, which is not the key.
             expr = f"{expr} || ''" if kind == "text" else f"{expr} + 0"
@@ -1289,11 +1306,11 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
     # An output column by its name, unless that is a key's. DuckDB reads any other name as the output
     # column, even inside a GROUP BY expression, so there a key's columns come with their table.
     conditions = []
-    for expr, kind in rng.sample(keys + AGGREGATES, rng.randint(0, 2)):
+    for expr, kind in rng.sample(keys + AGGREGATES, rng.randint(0, 2) if grouped else 0):
         condition = rng.choice(CONDITIONS[kind]).format("({})")
         conditions.append((condition.format(spell(expr, table, rng)), condition.format(spell(expr, table))))
     outputs = {name: kind for _, kind, name in items if name and name not in columns}
-    if outputs and rng.random() < 0.3:
+    if grouped and outputs and rng.random() < 0.3:
         name, kind = rng.choice(list(outputs.items()))
         conditions.append((rng.choice(OUTPUT_CONDITIONS[kind]).format(name),) * 2)
     connective = rng.choice([" AND ", " OR "])
@@ -1307,13 +1324,14 @@ def gen_group_by_expressions(idx: int, rng: random.Random) -> FuzzCase:
         (positions[expr],) * 2 if expr in positions and rng.random() < 0.2 else (spell(expr, table, rng), expr)
         for expr, _ in rng.sample(keys, len(keys))
     ]
+    lq_group, dk_group = (
+        "GROUP BY " + ", ".join(key[side] for key in group_by) if grouped else "" for side in (0, 1)
+    )
     where_sql = rand_where(rng) if table == "t" else rng.choice(["", f"WHERE g < {rng.randint(1, 7)}"])
     limit_sql = rng.choice(["", f"LIMIT {rng.choice([1, 3, 10, 200])}"]) + rng.choice(["", f" OFFSET {rng.choice([1, 5])}"])
-    lq, dk = (
-        f"SELECT {'DISTINCT ' if distinct else ''}{', '.join(selection)} FROM {table} {where_sql} "
-        f"GROUP BY {', '.join(key[side] for key in group_by)} {having} {order} {limit_sql}"
-        for side, (selection, having, order) in enumerate([(lq_items, lq_having, lq_ord), (dk_items, dk_having, dk_ord)])
-    )
+    head = "SELECT DISTINCT" if distinct else "SELECT"
+    lq = f"{head} {', '.join(lq_items)} FROM {table} {where_sql} {lq_group} {lq_having} {lq_ord} {limit_sql}"
+    dk = f"{head} {', '.join(dk_items)} FROM {table} {where_sql} {dk_group} {dk_having} {dk_ord} {limit_sql}"
     # Python keeps a repeated name where it first stands, logq where it last does.
     return FuzzCase(idx, "groupby_expr", lq, dk, (table,), True, check_col_order=not repeated)
 
