@@ -1262,14 +1262,15 @@ def run_logq(
 
 
 def norm_val(v: Any) -> Any:
-    if v is None or isinstance(v, bool):
+    """One form for the values that DuckDB and logq spell differently: an integral double is the
+    integer it holds. Integers stay integers: as doubles they would lose their last digits."""
+    if v is None or isinstance(v, (bool, int)):
         return v
-    if isinstance(v, (int, float)):
-        if isinstance(v, float) and math.isnan(v):
+    if isinstance(v, float):
+        if math.isnan(v):
             return ("NaN",)
-        if isinstance(v, float) and v.is_integer() and abs(v) < 2**53:
+        if v.is_integer() and abs(v) < 2**53:
             return int(v)
-        return float(v)
     return v
 
 
@@ -1298,11 +1299,42 @@ def strict_values_equal(a: Any, b: Any, approx: bool = False) -> bool:
     return a == b
 
 
+# Up to this magnitude every integer is a binary64 value.
+EXACT_DOUBLE_INT = 2**53
+
+
+def is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_number(v: Any) -> bool:
+    return is_int(v) or (isinstance(v, float) and not math.isnan(v))
+
+
+def numbers_equal(a: int | float, b: int | float, approx: bool = False) -> bool:
+    """Compare a number of DuckDB with a number of logq.
+
+    Integers are exact on both sides (BIGINT and HUGEINT there, Int64 here), so two of them are
+    equal or they are not: under a tolerance a COUNT or SUM that is one off passes from 10**9 up.
+    A double that holds an integer of up to 2**53 is that integer, whichever side returned it
+    (`round` is DOUBLE in DuckDB). Only what a double may have rounded keeps a tolerance.
+    """
+    if approx:
+        return math.isclose(a, b, rel_tol=1e-2, abs_tol=1e-2)
+    if is_int(a) and is_int(b):
+        return a == b
+    if is_int(a) or is_int(b):
+        integral = all(is_int(v) or v.is_integer() for v in (a, b))
+        if integral and abs(a) <= EXACT_DOUBLE_INT and abs(b) <= EXACT_DOUBLE_INT:
+            return a == b
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+
+
 def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool = False) -> bool:
     # DuckDB `-json` serializes HUGEINT (e.g. SUM(BIGINT)) as a decimal string.
-    if allow_hugeint_str and isinstance(a, str) and isinstance(b, int) and not isinstance(b, bool):
+    if allow_hugeint_str and isinstance(a, str) and is_int(b):
         try:
-            if int(a) == b:
+            if numbers_equal(int(a), b, approx):
                 return True
         except ValueError:
             pass
@@ -1314,12 +1346,11 @@ def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool =
         return len(a) == len(b) and all(
             values_equal(x, y, approx=approx, allow_hugeint_str=allow_hugeint_str) for x, y in zip(a, b)
         )
+    if is_number(a) and is_number(b):
+        return numbers_equal(a, b, approx)
     na, nb = norm_val(a), norm_val(b)
     if type(na) is bool or type(nb) is bool:
         return type(na) is type(nb) and na == nb
-    if isinstance(na, (int, float)) and isinstance(nb, (int, float)):
-        tol = 1e-2 if approx else 1e-9
-        return math.isclose(float(na), float(nb), rel_tol=tol, abs_tol=tol)
     return na == nb
 
 
@@ -1327,7 +1358,7 @@ def row_sort_key(row: dict[str, Any], from_duckdb: bool = False) -> tuple[Any, .
     def key_item(v: Any) -> tuple[int, Any]:
         if from_duckdb and isinstance(v, str):
             try:
-                return (2, float(int(v)))
+                return (2, int(v))
             except ValueError:
                 pass
         nv = norm_val(v)
@@ -1336,7 +1367,9 @@ def row_sort_key(row: dict[str, Any], from_duckdb: bool = False) -> tuple[Any, .
         if isinstance(nv, bool):
             return (1, int(nv))
         if isinstance(nv, (int, float)):
-            return (2, float(nv))
+            # Python orders an integer and a double by their exact values: as doubles, two large
+            # integers would tie and pair the rows by the order they came in.
+            return (2, nv)
         if isinstance(nv, str):
             return (3, nv)
         return (4, json.dumps(nv, sort_keys=True))
