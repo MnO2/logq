@@ -785,7 +785,14 @@ fn top_n_rows_that_fit_the_budget_are_emitted() {
             absent.join(", ")
         );
         let expected: Vec<i64> = (30_000 - limit..30_000).rev().collect();
-        for budget in ["512KiB", "1MiB", "4MiB"] {
+        // Past 16,384 rows (`PARALLEL_TOP_N_MAX_LIMIT`) one heap reads a parallel scan, from 2 MiB
+        // on: the heap and the batch it works on must not shut out the scan's next batch.
+        let budgets: &[&str] = if limit > 16_384 {
+            &["512KiB", "2MiB", "3MiB", "4MiB"]
+        } else {
+            &["512KiB", "1MiB", "4MiB"]
+        };
+        for budget in budgets {
             for threads in ["1", "4", "12"] {
                 let context = format!("limit {limit} (--threads {threads} --max-memory {budget})");
                 let output = parallel_scan(

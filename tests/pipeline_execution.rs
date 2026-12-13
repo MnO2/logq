@@ -290,6 +290,65 @@ fn parallel_count_star_over_a_fixed_format_matches_one_thread_and_the_row_reader
     }
 }
 
+/// The batch a parallel scan hands on next is in flight, not retained. A join's tables fill most
+/// of the budget and its output batch does not fit beside them: one thread never charged that
+/// batch, and with more of them the query failed instead of passing it on.
+#[test]
+fn joined_batches_fit_the_same_budgets_at_every_thread_count() {
+    let dir = tempdir().unwrap();
+    let (left, right) = (dir.path().join("keys.jsonl"), dir.path().join("rows.jsonl"));
+    let keys: String = (0..500).map(|k| format!("{{\"k\":{k}}}\n")).collect();
+    fs::write(&left, keys).unwrap();
+    let rows: String = (0..2_000)
+        .map(|id| {
+            format!(
+                "{{\"id\":{id},\"h\":{},\"pad\":\"{}\"}}\n",
+                id * 7919 % 500,
+                "p".repeat(1_000)
+            )
+        })
+        .collect();
+    fs::write(&right, rows).unwrap();
+    let (left, right) = (
+        format!("d:jsonl={}", left.display()),
+        format!("t:jsonl={}", right.display()),
+    );
+    let sql = "select d.k, t.id, t.pad from d join t on t.h = d.k";
+    let run = |command: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_logq"))
+            .arg(command)
+            .args(args)
+            .args(["--table", &left, "--table", &right, sql])
+            .env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1")
+            .output()
+            .unwrap()
+    };
+    let plan = run("explain", &["--analyze", "--threads", "4", "--max-memory", "8MiB"]);
+    let plan = String::from_utf8_lossy(&plan.stdout).into_owned();
+    assert!(
+        plan.contains("MorselStreamingStream [source BucketJoin"),
+        "the join must run in parallel: {plan}"
+    );
+
+    let reference = run("query", &["--output", "ndjson", "--threads", "1"]);
+    assert!(reference.status.success());
+    for budget in ["2MiB", "2304KiB", "2560KiB", "3MiB", "4MiB", "8MiB"] {
+        for threads in ["1", "2", "4", "12"] {
+            let context = format!("--threads {threads} --max-memory {budget}");
+            let output = run(
+                "query",
+                &["--output", "ndjson", "--threads", threads, "--max-memory", budget],
+            );
+            assert!(
+                output.status.success(),
+                "{context}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stdout == reference.stdout, "{context}: different rows");
+        }
+    }
+}
+
 /// Columns the scan workers compute for an aggregation are batches in flight, as scanned ones
 /// are: a budget one thread manages must not fail with more workers.
 #[test]

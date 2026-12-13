@@ -647,12 +647,15 @@ LZ4-compressed temporary files (above); smaller budgets or unspillable operators
 `MemoryBudgetExceeded`.
 
 A batch moving between operators is in flight, not retained, and never fails a query that can
-spill. The sinks of parallel workers account for the batches they hold: the reorder buffer of
-`MorselStreamingStream` waits for room, a `MorselTopNStream` worker spills its heap and then
-offers the batch row by row. The projection stage of a worker (`WorkerOp::ExpressionProject`)
-therefore charges nothing itself, and on one thread a computed batch that does not fit beside
-the operators above it passes uncharged, as a scanned batch does. More threads, or a larger
-budget that admits more workers, must not fail where one thread or a smaller budget succeeds.
+spill. The sinks of parallel workers account for the batches they hold. In the reorder buffer
+of `MorselStreamingStream`, batches read ahead wait for room, and so does a second batch of
+the morsel whose turn it is; that morsel's next batch is the one the consumer is waiting for,
+so it passes uncharged when it does not fit beside what the operators above keep. A
+`MorselTopNStream` worker spills its heap and then offers the batch row by row. The projection
+stage of a worker (`WorkerOp::ExpressionProject`) therefore charges nothing itself, and on one
+thread a computed batch that does not fit beside the operators above it passes uncharged, as a
+scanned batch does. More threads, or a larger budget that admits more workers, must not fail
+where one thread or a smaller budget succeeds.
 Likewise the rows a top-N has kept are its answer: they are cut into batches as they are asked
 for and stay charged as rows, without a second reservation for the output.
 

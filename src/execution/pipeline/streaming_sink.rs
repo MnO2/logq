@@ -9,6 +9,7 @@ use crate::execution::pipeline::operators::{
     WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, has_parallel_full_join, wrap_chain_for_morsel,
 };
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
@@ -461,9 +462,14 @@ impl MorselStreamingStream {
 
     /// Reserve `bytes` for a batch on `morsel` with deadlock-free memory backpressure.
     ///
-    /// Lookahead morsels (`morsel > next_emit`) leave at least half of `--max-memory` free for
-    /// the head morsel and downstream stateful operators; if headroom is temporarily tight,
-    /// they wait on `mem_cv` until the consumer drains earlier batches or advances `next_emit`.
+    /// Lookahead morsels (`morsel > next_emit`) leave at least three quarters of `--max-memory`
+    /// free for the head morsel and downstream stateful operators; if headroom is temporarily
+    /// tight, they wait on `mem_cv` until the consumer drains earlier batches or advances
+    /// `next_emit`. The head waits only while a batch of its own is queued: the consumer comes
+    /// back for that one. With none queued the consumer waits for this very batch, or will once
+    /// it is done with the one before, and keeps its state meanwhile. The batch is in flight, not
+    /// retained, so where the operators above can spill what they keep it passes uncharged, as
+    /// the batch a single thread scans does; below that budget the query fails.
     /// Returns `Ok(false)` if the stream was cancelled or cut off by an earlier error.
     fn reserve_with_backpressure(
         shared: &StreamingShared,
@@ -492,6 +498,7 @@ impl MorselStreamingStream {
                 Err(StreamError::MemoryBudgetExceeded) if ahead_of_head || head_queued => {
                     st = shared.mem_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
+                Err(StreamError::MemoryBudgetExceeded) if limit >= MIN_HASH_SPILL_BUDGET => return Ok(true),
                 Err(err) => return Err(err),
             }
         }
@@ -838,5 +845,74 @@ mod tests {
         assert_eq!(rows, 4_000);
         drop(ok_stream);
         assert_eq!(tight_mem.used(), 0);
+    }
+
+    const ROWS: usize = 12_000;
+
+    /// `ROWS` lines read by four workers under `memory`.
+    fn scan(input: &Arc<FileInput>, memory: &MemoryTracker) -> MorselStreamingStream {
+        MorselStreamingStream::new(
+            PipelineSource::FileJson {
+                input: input.clone(),
+                projection: JsonProjection::from_roots(vec!["id".into(), "msg".into()]),
+                error_tracker: crate::execution::datasource::ErrorTracker::default(),
+            },
+            Vec::new(),
+            4,
+            MorselSplit::DynamicStreaming,
+            None,
+            memory.clone(),
+        )
+    }
+
+    /// The input of [`scan`] and the bytes of its largest batch.
+    fn scan_input(directory: &std::path::Path) -> (Arc<FileInput>, usize) {
+        let path = directory.join("rows.jsonl");
+        let lines: String = (0..ROWS)
+            .map(|id| format!("{{\"id\":{id},\"msg\":\"payload-{id:06}-0123456789abcdef\"}}\n"))
+            .collect();
+        std::fs::write(&path, lines).unwrap();
+        let input = Arc::new(FileInput::open(&path).expect("temp file opens"));
+        let mut stream = scan(&input, &MemoryTracker::new(None));
+        let mut largest = 0;
+        while let Some(batch) = stream.next_batch().unwrap() {
+            largest = largest.max(estimate_batch(&batch));
+        }
+        (input, largest)
+    }
+
+    /// The operators above keep most of the budget, or all of it, while they ask for the next
+    /// batch. One thread never charges a scanned batch, so where those operators can spill the
+    /// batch passes uncharged, and below that budget the query fails.
+    #[test]
+    fn a_batch_that_does_not_fit_passes_where_the_operators_above_can_spill() {
+        let directory = tempfile::tempdir().unwrap();
+        let (input, largest) = scan_input(directory.path());
+        for (budget, passes) in [(MIN_HASH_SPILL_BUDGET, true), (MIN_HASH_SPILL_BUDGET - 1, false)] {
+            for state_bytes in [budget - largest / 2, budget] {
+                let memory = MemoryTracker::new(Some(budget));
+                let mut state = MemoryReservation::new(memory.clone());
+                state.resize(state_bytes).unwrap();
+                let mut stream = scan(&input, &memory);
+                let mut rows = 0;
+                let outcome = loop {
+                    match stream.next_batch() {
+                        Ok(Some(batch)) => rows += batch.selection.count_active(batch.len),
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(error),
+                    }
+                    assert!(memory.used() <= budget);
+                };
+                match outcome {
+                    Ok(()) => assert!(passes && rows == ROWS, "{state_bytes} of {budget}: {rows} rows"),
+                    Err(error) => assert!(
+                        !passes && matches!(error, StreamError::MemoryBudgetExceeded),
+                        "{state_bytes} of {budget}: {error:?} after {rows} rows"
+                    ),
+                }
+                drop(stream);
+                assert_eq!(memory.used(), state.bytes());
+            }
+        }
     }
 }
