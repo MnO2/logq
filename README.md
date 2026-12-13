@@ -218,9 +218,14 @@ from it
 -- arbitrary expressions, and aggregates are supported
 select service, latency from it order by service, latency desc nulls last limit 20 offset 40
 select service, sum(bytes) as total from it group by service order by count(*) desc limit 10
+
+-- An expression as GROUP BY writes it
+select time_bucket('5m', timestamp), count(*) from it
+group by time_bucket('5m', timestamp)
+order by time_bucket('5m', timestamp)
 ```
 
-`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`, `order by s * 2`) resolve input columns first and fall back to `SELECT` aliases, as in DuckDB; under `DISTINCT` or an aggregate, column references must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns (accepting left-branch names or 1-based ordinals). `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker, batch, and row top-N heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
+`ORDER BY` accepts columns, output aliases, 1-based ordinals, and arbitrary expressions (including aggregates such as `ORDER BY count(*) DESC` and `ORDER BY a + b`). A bare column name resolves to an output column when the `SELECT` list has one by that name and otherwise to an input column (`select service from it order by latency desc`), while non-aggregate, non-`DISTINCT` expressions (`order by a + 0`, `order by s * 2`) resolve input columns first and fall back to `SELECT` aliases, as in DuckDB. A grouped query also sorts by an expression as `GROUP BY` writes it, alone or inside a larger one (`group by upper(host) order by upper(host) || ':'`); except under `DISTINCT`, it need not be selected. Inside an expression, a `GROUP BY` key comes before an output column of the same name. Any other column reference under `DISTINCT` or an aggregate must resolve to an output column, a `GROUP BY` key, or an aggregate, and `ORDER BY` over set operations or parenthesized queries validates keys against the branch output columns (accepting left-branch names or 1-based ordinals). `ORDER BY ... LIMIT k [OFFSET m]` uses a bounded top-N heap (`k + m` candidates, parallelized per worker for `k + m <= 16,384`, spilling worker, batch, and row top-N heaps to external merge sort if `--max-memory` fills). `LIMIT k OFFSET m` without `ORDER BY` stays demand-driven and stops scanning after `m + k` rows.
 
 ### JOINs, Subqueries, and Set Operations
 

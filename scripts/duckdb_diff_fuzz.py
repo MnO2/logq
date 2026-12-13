@@ -6,7 +6,8 @@ references, nested JSON objects (2- and 3-level paths, whole-object + leaf
 projections, nested WHERE/GROUP BY/JOIN, and projected/aliased/unprojected
 nested-path ORDER BY + Top-N), expressions, three-valued NULL logic, GROUP BY
 (reordered columns, multi-aliased keys, omitted keys, self-shadowing aliases,
-HAVING, DISTINCT aggregates, PERCENTILE_DISC, compound aggregates),
+HAVING, DISTINCT aggregates, PERCENTILE_DISC, compound aggregates, ORDER BY the
+grouped expressions),
 INNER/LEFT/RIGHT/FULL/3-table joins, CTEs (WITH), derived tables,
 IN/NOT IN/EXISTS/scalar subqueries, set operations (UNION/INTERSECT/EXCEPT),
 datetime/string functions, TIME_BUCKET, CAST(... AS TIMESTAMP), computed and
@@ -1157,6 +1158,84 @@ def gen_unnamed_columns(idx: int, rng: random.Random) -> FuzzCase:
     return FuzzCase(idx, "unnamed_groupby", f"SELECT {lq} {tail} {lq_ord}".strip(), f"SELECT {dk} {tail} {dk_ord}".strip(), ("t",), ordered)
 
 
+# GROUP BY expressions over `t` and `b`, with their types.
+GROUP_EXPRESSIONS = {
+    "t": [
+        ("k", "text"),
+        ("UPPER(k)", "text"),
+        ("s || '-'", "text"),
+        ("CASE WHEN x > 2 THEN 'hi' ELSE 'lo' END", "text"),
+        ("g", "int"),
+        ("g + 1", "int"),
+        ("0 - x", "int"),
+        ("COALESCE(x, 0)", "int"),
+        ("x BETWEEN 0 AND 5", "bool"),
+        ("f IS NULL", "bool"),
+    ],
+    "b": [("g", "int"), ("id % 900", "int"), ("o.k % 50", "int"), ("UPPER(s)", "text"), ("LOWER(o.d.y)", "text")],
+}
+
+# Larger expressions over a key, without and with an aggregate.
+KEY_IN_EXPRESSION = {
+    "text": (["({}) || 'z'", "COALESCE({}, 'M')", "CASE WHEN ({}) = 'A' THEN 0 ELSE 1 END"], ["MAX({})"]),
+    "int": (["({}) * -1", "COALESCE({}, 1)", "({}) % 2"], ["MIN({})", "COUNT(*) * 5 - ({})", "SUM(f) + ({})"]),
+    "bool": (["NOT ({})", "({}) IS NULL", "CASE WHEN {} THEN 0 ELSE 1 END"], []),
+}
+
+
+def gen_order_by_group_expression(idx: int, rng: random.Random) -> FuzzCase:
+    """ORDER BY the expressions that GROUP BY names, alone and inside larger ones, selected or not,
+    beside output columns that are called like a column inside them."""
+    table = rng.choice(["t", "t", "t", "b"])
+    keys = rng.sample(GROUP_EXPRESSIONS[table], rng.randint(1, 3 if table == "t" else 2))
+    columns = [expr for expr, _ in keys if expr.isidentifier()]
+    distinct = rng.random() < 0.2
+    selected = keys if rng.random() < 0.5 else rng.sample(keys, rng.randint(int(distinct), len(keys)))
+
+    # SELECT items as (expression, name or None), some named like an input column. A selected
+    # expression is not named like a key: without a schema, `GROUP BY k` would mean that expression.
+    inputs = ["id", "k", "g", "x", "f", "s", "b"] if table == "t" else ["id", "g", "s", "f", "msg", "o"]
+    names = [name for name in rng.sample(inputs, len(inputs)) if name not in columns]
+    items = [(expr, rng.choice([None, f"key{n}", names.pop()])) for n, (expr, _) in enumerate(selected)]
+    if not distinct:
+        names += [name for name in columns if (name, None) not in items]
+        aggregates = ["COUNT(*)", "COUNT(*) + 1", "SUM(f)", "MAX(UPPER(s))", "MIN(f) * 2", "COUNT(DISTINCT g)"]
+        chosen = rng.sample(aggregates, rng.randint(int(not selected), 2))
+        items += [(expr, rng.choice([None, f"agg{n}", names.pop()])) for n, expr in enumerate(chosen)]
+        if rng.random() < 0.5:
+            rng.shuffle(items)
+    lq_items = [f"{expr} AS {name}" if name else expr for expr, name in items]
+    dk_items = [
+        item if name or expr.isidentifier() else f'{expr} AS "_{n}"'
+        for n, (item, (expr, name)) in enumerate(zip(lq_items, items), 1)
+    ]
+
+    # Each key is a term by itself, so the order is total. DISTINCT sorts by selected keys only.
+    terms = []
+    for expr, kind in selected if distinct else keys:
+        if rng.random() < 0.4:
+            scalar, with_aggregate = KEY_IN_EXPRESSION[kind]
+            terms.append(rng.choice(scalar if distinct else scalar + with_aggregate).format(expr))
+        if expr in [name for _, name in items]:
+            # By itself, this name is the output column, which is not the key.
+            expr = f"{expr} || ''" if kind == "text" else f"{expr} + 0"
+        terms.append(expr)
+    lq_ord, dk_ord = duck_order([(term, rng.choice(["ASC", "DESC"])) for term in terms])
+
+    positions = {expr: str(n) for n, (expr, _) in enumerate(items, 1)}
+    group_by = [positions.get(expr, expr) if rng.random() < 0.2 else expr for expr, _ in rng.sample(keys, len(keys))]
+    where_sql = rand_where(rng) if table == "t" else rng.choice(["", f"WHERE g < {rng.randint(1, 7)}"])
+    having = rng.choice(["", "", "HAVING COUNT(*) >= 2", "HAVING SUM(f) > 0"])
+    if any(name in columns for _, name in items):
+        having = ""  # HAVING mistakes an aggregate that is called like a key for that key.
+    limit_sql = rng.choice(["", f"LIMIT {rng.choice([1, 3, 10, 200])}"]) + rng.choice(["", f" OFFSET {rng.choice([1, 5])}"])
+    head = "SELECT DISTINCT" if distinct else "SELECT"
+    tail = f"FROM {table} {where_sql} GROUP BY {', '.join(group_by)} {having}"
+    lq = f"{head} {', '.join(lq_items)} {tail} {lq_ord} {limit_sql}"
+    dk = f"{head} {', '.join(dk_items)} {tail} {dk_ord} {limit_sql}"
+    return FuzzCase(idx, "groupby_order_expr", lq, dk, (table,), True)
+
+
 def generate_cases(n: int, seed: int) -> list[FuzzCase]:
     rng = random.Random(seed)
     generators = [
@@ -1171,6 +1250,7 @@ def generate_cases(n: int, seed: int) -> list[FuzzCase]:
         (gen_logq_partiql_parity, 4),
         (gen_wide_batches, 8),
         (gen_unnamed_columns, 6),
+        (gen_order_by_group_expression, 8),
     ]
     funcs = [f for f, _ in generators]
     weights = [w for _, w in generators]

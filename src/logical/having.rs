@@ -1,8 +1,10 @@
-//! Bind HAVING aggregates to GroupBy outputs before ordinary expression planning.
+//! Bind the aggregates and GROUP BY expressions of HAVING and ORDER BY to GroupBy outputs before
+//! ordinary expression planning.
 
+use super::order_by::single_name;
 use super::parser::{ParseError, ParseResult, is_aggregate_name};
 use super::types;
-use crate::common::unnamed_column;
+use crate::common::{last_occurrence_indices, unnamed_column};
 use crate::syntax::ast::{self, Expression, PathExpr, PathSegment, SelectExpression};
 use hashbrown::{HashMap, HashSet};
 
@@ -111,6 +113,21 @@ fn aggregate_call_parts(expression: &Expression) -> Option<(&str, &[SelectExpres
             Some((name.as_str(), args.as_slice()))
         }
         _ => None,
+    }
+}
+
+/// The name a SELECT item has: its alias, or the attribute that its path ends in.
+fn item_name(item: &SelectExpression) -> Option<&str> {
+    match item {
+        SelectExpression::Expression(_, Some(alias)) => Some(alias),
+        SelectExpression::Expression(expression, None) => match expression.as_ref() {
+            Expression::Column(path) => match path.path_segments.last() {
+                Some(PathSegment::AttrName(name)) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        },
+        SelectExpression::Star => None,
     }
 }
 
@@ -589,6 +606,116 @@ fn rewrite_having_group_keys(
     }
 }
 
+/// A GROUP BY key that ORDER BY reads while an output column has its name: the projection above the
+/// grouping passes the grouping's column `key` on as `name`.
+pub(super) struct RenamedGroupKey {
+    pub key: String,
+    pub name: String,
+}
+
+/// Rewrite every expression in ORDER BY that GROUP BY names, alone or inside a larger one, into the
+/// column that holds the key: under `SELECT upper(s) AS u ... GROUP BY upper(s)`, `upper(s) || 'x'`
+/// becomes `u || 'x'`. Above the grouping the columns inside such an expression are gone, and an
+/// output column can have the name of one.
+///
+/// Must run before [`rewrite`] replaces aggregates by their output names, because such a name can
+/// be a key's column too: `SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`.
+///
+/// `order_by.rs` resolves what is left: a term that is a single name, which SQL looks up among the
+/// output columns first, and a key that cannot be read, because a later column has taken its output
+/// name or SELECT DISTINCT does not return it.
+pub(super) fn rewrite_order_group_keys(
+    query: &mut ast::SelectStatement,
+    compound: Option<&CompoundSelectRewrite>,
+    fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
+) -> Vec<RenamedGroupKey> {
+    fn bind(expr: Expression, keys: &[(Expression, String)]) -> Expression {
+        // The arguments of an aggregate are evaluated on input rows, not on groups.
+        if matches!(expr, Expression::Value(_)) || aggregate_call_parts(&expr).is_some() {
+            return expr;
+        }
+        match keys.iter().find(|(key, _)| key == &expr) {
+            Some((_, column)) => Expression::Column(PathExpr::new(vec![PathSegment::AttrName(column.clone())])),
+            None => expr.map_children(|child| bind(child, keys)),
+        }
+    }
+
+    let (Some(_), Some(order), ast::SelectClause::SelectExpressions(selected)) = (
+        &query.group_by_exprs_opt,
+        &query.order_by_expr_opt,
+        &query.select_clause,
+    ) else {
+        return Vec::new();
+    };
+    let mut order = order.clone();
+    let (group_keys, _) = resolve_ast_group_keys(query, fixed_schema);
+
+    // The output columns, each with the key that it returns unchanged.
+    let columns: Vec<(&str, Option<&str>)> = match compound {
+        Some(compound) => compound
+            .items
+            .iter()
+            .map(|item| (item.name.as_str(), item.passthrough_key.as_deref()))
+            .collect(),
+        // The grouping's own output: its keys, then its aggregates.
+        None => {
+            let names = group_keys.iter().map(|key| key.key_name.as_str());
+            let aggregates = selected.iter().skip(group_keys.len()).filter_map(item_name);
+            names
+                .map(|name| (name, Some(name)))
+                .chain(aggregates.map(|name| (name, None)))
+                .collect()
+        }
+    };
+    // A repeated name is its last column.
+    let columns: Vec<(&str, Option<&str>)> = last_occurrence_indices(&columns, |(name, _)| name)
+        .into_iter()
+        .map(|index| columns[index])
+        .collect();
+
+    // Where ORDER BY reads each key.
+    let mut reserved = reserved_names(query);
+    reserved.extend(columns.iter().map(|(name, _)| name.to_string()));
+    let mut renamed: Vec<RenamedGroupKey> = Vec::new();
+    let mut keys = Vec::with_capacity(group_keys.len());
+    for key in &group_keys {
+        let key_name = key.key_name.as_str();
+        let column = if let Some((name, _)) = columns.iter().find(|(_, returned)| *returned == Some(key_name)) {
+            name.to_string()
+        } else if compound.is_none() || query.distinct {
+            // Nothing above the grouping can pass the key on, or DISTINCT would compare it.
+            continue;
+        } else if columns.iter().all(|(name, _)| *name != key_name) {
+            key_name.to_string()
+        } else {
+            let mut numbered = (1..).map(|index| format!("__logq_order_key_{index}"));
+            let name = numbered
+                .find(|name| reserved.insert(name.clone()))
+                .expect("an unused name");
+            renamed.push(RenamedGroupKey {
+                key: key_name.to_string(),
+                name: name.clone(),
+            });
+            name
+        };
+        keys.push((key.effective_expr.clone(), column));
+    }
+
+    for term in &mut order.ordering_terms {
+        let is_name = matches!(&term.expr, Expression::Column(path) if single_name(path).is_some());
+        if !is_name {
+            let expr = std::mem::replace(&mut term.expr, Expression::Value(ast::Value::Null));
+            term.expr = bind(expr, &keys);
+        }
+    }
+    renamed.retain(|key| {
+        let mut terms = order.ordering_terms.iter();
+        terms.any(|term| expr_references_bare_outside_agg(&term.expr, &key.name))
+    });
+    query.order_by_expr_opt = Some(order);
+    renamed
+}
+
 pub(super) fn rewrite_compound_select(
     query: &mut ast::SelectStatement,
     fixed_schema: Option<&crate::execution::log_schema::LogSchema>,
@@ -630,7 +757,7 @@ pub(super) fn rewrite_compound_select(
             })
         });
         let prefix_matches = group_keys.iter().zip(select_exprs.iter()).all(|(key, se)| {
-            let SelectExpression::Expression(expr, alias) = se else {
+            let SelectExpression::Expression(expr, _) = se else {
                 return false;
             };
             if aggregate_call_parts(expr).is_some() || has_aggregate(expr) {
@@ -639,17 +766,7 @@ pub(super) fn rewrite_compound_select(
             if match_group_key_exact(expr, std::slice::from_ref(key), &local_aliases).is_none() {
                 return false;
             }
-            let out_name = alias
-                .as_deref()
-                .or_else(|| match expr.as_ref() {
-                    Expression::Column(path) => match path.path_segments.last() {
-                        Some(PathSegment::AttrName(s)) => Some(s.as_str()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .unwrap_or(key.key_name.as_str());
-            out_name == key.key_name
+            item_name(se).unwrap_or(key.key_name.as_str()) == key.key_name
         });
         let suffix_matches = select_exprs[group_keys.len()..].iter().all(|se| {
             let SelectExpression::Expression(expr, _) = se else {
@@ -1012,6 +1129,35 @@ mod tests {
             3,
             "selected SUM and repeated COUNT must not add duplicate states"
         );
+    }
+
+    /// The output column `id` is not the key `id`: ORDER BY reads the key by the name it is returned
+    /// under, or else by a private one, which DISTINCT leaves no room for.
+    #[test]
+    fn order_by_reads_a_key_whose_name_is_taken_from_another_column() {
+        for (selected, order, expected, renamed) in [
+            (
+                "id + 1 as id, count(*) as n",
+                "0 - id",
+                "0 - __logq_order_key_1",
+                &["id"][..],
+            ),
+            ("id + 1 as id, count(*) as n, id as x", "0 - id", "0 - x", &[]),
+            ("id as x, count(*) as id", "0 - id", "0 - x", &[]),
+            ("id + 1 as id, count(*) as n", "id, n * 2", "id, n * 2", &[]),
+            ("distinct id + 1 as id, count(*) as n", "0 - id", "0 - id", &[]),
+        ] {
+            let mut query = select(&format!("select {selected} from it group by id order by {order}"));
+            let compound = rewrite_compound_select(&mut query, None).unwrap();
+            let keys = rewrite_order_group_keys(&mut query, compound.as_ref(), None);
+            let expected = select(&format!("select n from it order by {expected}"));
+            assert_eq!(
+                query.order_by_expr_opt, expected.order_by_expr_opt,
+                "{selected}: {order}"
+            );
+            let keys: Vec<_> = keys.iter().map(|renamed| renamed.key.as_str()).collect();
+            assert_eq!(keys, renamed, "{selected}: {order}");
+        }
     }
 
     #[test]

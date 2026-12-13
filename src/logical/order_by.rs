@@ -11,6 +11,7 @@
 //! keys are read from the output instead, which gives the same value and also works for
 //! `SELECT DISTINCT` and grouped queries: a key equal to a selected path (or GROUP BY key), and
 //! a path that starts with a column selected under its own name (`SELECT n … ORDER BY n.x`).
+//! Expressions that GROUP BY names read their keys already (`having::rewrite_order_group_keys`).
 
 use super::types::{Expression, Named};
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -52,7 +53,8 @@ fn column<'a>(columns: &'a [OutputColumn], name: &str) -> Option<&'a OutputColum
     columns.iter().rev().find(|column| column.name == name)
 }
 
-fn single_name(path: &PathExpr) -> Option<&str> {
+/// The name that a path is, if it is one name.
+pub(super) fn single_name(path: &PathExpr) -> Option<&str> {
     match path.path_segments.as_slice() {
         [PathSegment::AttrName(name)] => Some(name),
         _ => None,

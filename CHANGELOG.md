@@ -9,6 +9,9 @@
 
 ### Bug Fixes
 
+- **`ORDER BY` accepts the expressions of `GROUP BY`**:
+  - `SELECT upper(s), count(*) FROM t GROUP BY upper(s) ORDER BY upper(s)` was rejected with `ORDER BY s must name an output column or a GROUP BY key`, because each column of the expression was looked up by itself. An expression that `GROUP BY` names now reads its key, as in DuckDB and PostgreSQL, alone or inside a larger one (`ORDER BY upper(s) || 'x'`). Except under `DISTINCT`, it need not be selected (`having::rewrite_order_group_keys`).
+  - Inside an `ORDER BY` expression, a `GROUP BY` key comes before an output column of the same name. `SELECT 0 - id AS id ... GROUP BY 0 - id ORDER BY 0 - id` returned the reverse order, because it negated the output column again, and `SELECT id AS x, sum(v) AS id ... GROUP BY id ORDER BY 0 - id` sorted by the sum. A name that stands alone is still the output column.
 - **`--output table`, the default, no longer fails on large results**: once the formatted rows passed 16 MiB (or half of `--max-memory`) they were spilled with a type tag that the reader did not expect, and the query ended in `corrupt spill data (length)` without printing a row.
 - **`--output table` stays aligned with CJK text, full-width forms and emoji**: cells are padded by the terminal columns their text takes instead of its number of characters (new dependency: `unicode-width`, which has none of its own).
 - **Errors name the function and the input that caused them**:
@@ -29,6 +32,7 @@
 - **The DuckDB fuzzer now reaches the parallel scan and tight budgets (`scripts/duckdb_diff_fuzz.py`)**:
   - Its tables are far below the 16 MiB at which files are scanned in parallel, so `batch4` ran the plan of `batch1`. The test hook `LOGQ_PARALLEL_SCAN_MIN_BYTES` puts files of any size on the parallel scan, and `batch4` sets it. A fifth pipeline, `budget`, runs parallel scans under budgets at which a worker is admitted or refused, and a 12,000-row table of strings and nested objects (`b`) makes those budgets bind.
   - Unnamed output columns are compared as well: DuckDB is given the `_N` names explicitly.
+  - A new family, `groupby_order_expr`, sorts grouped queries by the expressions of `GROUP BY`, beside output columns that have the name of a column inside them.
 - **Nested JSON & nested-path `ORDER BY` differential fuzzing (`scripts/duckdb_diff_fuzz.py`)**:
   - Added a structured 2-/3-level nested JSONL dataset (`j`) loaded into DuckDB as typed `STRUCT`s and enriched the heterogeneous/schemaless nested dataset (`n`), covering nested `SELECT` (unaliased, aliased, whole-object + leaf), nested `WHERE`, `GROUP BY`, `DISTINCT`, CTEs, joins, and projected/aliased-by-raw-path/unprojected nested-path `ORDER BY` + Top-N across all four pipelines (`batch1`, `batch4`, `spill`, `row`).
 - **Modularized `src/execution/datasource/`**:

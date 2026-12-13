@@ -692,7 +692,8 @@ nested JSON objects (2- and 3-level paths, whole-object + leaf projections, nest
 `GROUP BY` / `DISTINCT` / CTE / `JOIN`, and projected, aliased-by-raw-path, and unprojected
 nested-path `ORDER BY` + Top-N against DuckDB `STRUCT`s), three-valued logic, `GROUP BY`
 (reordered output columns, duplicate group-key aliases, omitted group keys, self-shadowing
-aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`),
+aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`, `ORDER BY` the
+grouped expressions beside output columns named like their inputs),
 2-table/3-table/self `INNER`/`LEFT`/`RIGHT`/`FULL OUTER` joins, CTEs, derived tables,
 `IN`/`NOT IN`/`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus
 PartiQL-specific pipeline parity shapes (schemaless/heterogeneous nested paths and nested

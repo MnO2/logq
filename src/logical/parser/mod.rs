@@ -481,6 +481,8 @@ fn parse_query_with_ctes(
         }
         rewritten => rewritten?,
     };
+    let renamed_keys =
+        super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), fixed_schema.as_ref());
     let having_rewrite = super::having::rewrite(&mut query, fixed_schema.as_ref())?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
@@ -566,6 +568,7 @@ fn parse_query_with_ctes(
                     order_agg_hidden.push(name.clone());
                 }
             }
+            order_agg_hidden.extend(renamed_keys.iter().map(|renamed| renamed.name.clone()));
             let mut order_hidden_keys = Vec::new();
             if !query.distinct {
                 if let Some(ref order_by) = query.order_by_expr_opt {
@@ -666,8 +669,10 @@ fn parse_query_with_ctes(
             post_map_items.push(types::Named::Expression(expr, Some(item.name.clone())));
         }
         for name in &order_agg_hidden {
+            let renamed = renamed_keys.iter().find(|renamed| &renamed.name == name);
+            let column = renamed.map_or(name, |renamed| &renamed.key);
             post_map_items.push(types::Named::Expression(
-                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
+                types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(column.clone())])),
                 Some(name.clone()),
             ));
         }

@@ -3623,6 +3623,42 @@ fn order_by_outside_distinct_or_grouped_output_is_an_error() {
     ] {
         assert_all_fail(ORDER_INPUT, sql, "must name an output column or a GROUP BY key");
     }
+    // A column inside a GROUP BY expression is not a key by itself. The message names the column
+    // that cannot be read: `k` in `upper(id) || k`, not `id`.
+    for (sql, column) in [
+        (
+            "select upper(id) as u, count(*) as c from it group by upper(id) order by id",
+            "id",
+        ),
+        (
+            "select upper(id) as u, count(*) as c from it group by upper(id) order by lower(id)",
+            "id",
+        ),
+        (
+            "select upper(id) as u, count(*) as c from it group by upper(id) order by upper(id) || k",
+            "k",
+        ),
+        ("select count(*) as c from it group by v + 1 order by v + 2", "v"),
+        (
+            "select count(*) as c from it group by v + 1 order by (v + 1) * n.x",
+            "n.x",
+        ),
+        ("select count(*) as c from it order by v + 1", "v"),
+        // A repeated output name is its last column: the key is not there to be read.
+        (
+            "select upper(id) as x, count(*) as x from it group by upper(id) order by upper(id)",
+            "id",
+        ),
+        // DISTINCT compares the rows before they are sorted, so a key cannot be passed along.
+        (
+            "select distinct count(*) as c from it group by v + 1 order by v + 1",
+            "v",
+        ),
+    ] {
+        let message =
+            format!("ORDER BY `{column}` must name an output column or a GROUP BY key of the aggregate query");
+        assert_all_fail(ORDER_INPUT, sql, &message);
+    }
 }
 
 /// Correlated subquery references (`outer_alias.col` inside a subquery whose `FROM` does not bind
@@ -8692,5 +8728,219 @@ fn limit_and_offset_beyond_32_bits() {
             serde_json::json!([{"id": 2, "o": {"k": 1}}, {"id": 3, "o": {"k": 2}}, {"id": 4, "o": {"k": 2}}])
         };
         assert_jsonl_pipelines_match_expected(rows, &sql, expected);
+    }
+}
+
+/// Rows for grouping by expressions: keys repeat, and `s` is NULL in one row and absent in another.
+const GROUP_KEY_ROWS: [&str; 8] = [
+    r#"{"id":1,"s":"b","k":"x","v":5,"o":{"p":3}}"#,
+    r#"{"id":2,"s":"C","k":"y","v":1,"o":{"p":1}}"#,
+    r#"{"id":3,"s":"a","k":"x","v":4,"o":{"p":2}}"#,
+    r#"{"id":4,"s":"B","k":"y","v":9,"o":{"p":3}}"#,
+    r#"{"id":5,"k":"z","v":2,"o":{"p":1}}"#,
+    r#"{"id":1,"s":"c","k":"z","v":7,"o":{"p":2}}"#,
+    r#"{"id":2,"s":"b","k":"x","v":3,"o":null}"#,
+    r#"{"id":3,"s":null,"k":"z","v":8,"o":{"p":2}}"#,
+];
+
+/// ORDER BY accepts an expression as GROUP BY names it, alone or inside a larger one, whether or not
+/// it is selected: it reads the key. `GROUP BY upper(s) ORDER BY upper(s)` used to be rejected,
+/// because the columns of the expression were looked up one by one and `s` is gone after grouping.
+/// The expected rows are DuckDB's.
+#[test]
+fn order_by_reads_a_group_by_expression_from_its_key() {
+    for (sql, expected) in [
+        // The key is selected, with and without an alias.
+        (
+            "select upper(s), count(*) from it group by upper(s) order by upper(s)",
+            r#"[{"_1":"A","_2":1},{"_1":"B","_2":3},{"_1":"C","_2":2},{"_1":null,"_2":2}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by upper(s) desc",
+            r#"[{"u":null,"n":2},{"u":"C","n":2},{"u":"B","n":3},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by u order by upper(s) desc",
+            r#"[{"u":null,"n":2},{"u":"C","n":2},{"u":"B","n":3},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by 1 order by upper(s) desc",
+            r#"[{"u":null,"n":2},{"u":"C","n":2},{"u":"B","n":3},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select id + 1 as i, upper(s) as u, sum(v) as t from it group by upper(s), id + 1 order by id + 1 desc, upper(s)",
+            r#"[{"i":6,"u":null,"t":2},{"i":5,"u":"B","t":9},{"i":4,"u":"A","t":4},{"i":4,"u":null,"t":8},{"i":3,"u":"B","t":3},{"i":3,"u":"C","t":1},{"i":2,"u":"B","t":5},{"i":2,"u":"C","t":7}]"#,
+        ),
+        (
+            "select upper(q.s) as u, count(*) as n from it as q group by upper(q.s) order by upper(q.s) desc",
+            r#"[{"u":null,"n":2},{"u":"C","n":2},{"u":"B","n":3},{"u":"A","n":1}]"#,
+        ),
+        // The key is not selected.
+        (
+            "select sum(v) from it group by id + 1 order by id + 1 desc",
+            r#"[{"_1":2},{"_1":9},{"_1":12},{"_1":4},{"_1":12}]"#,
+        ),
+        (
+            "select k, sum(v) as t from it group by k, upper(s) order by upper(s) desc, k",
+            r#"[{"k":"z","t":10},{"k":"y","t":1},{"k":"z","t":7},{"k":"x","t":8},{"k":"y","t":9},{"k":"x","t":4}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by id + 1 as z order by id + 1 desc",
+            r#"[{"t":2},{"t":9},{"t":12},{"t":4},{"t":12}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by case when v > 4 then 'hi' else 'lo' end order by case when v > 4 then 'hi' else 'lo' end desc",
+            r#"[{"t":10},{"t":29}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by v between 2 and 5 order by v between 2 and 5 desc",
+            r#"[{"t":14},{"t":25}]"#,
+        ),
+        // The key is part of a larger expression.
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by upper(s) || 'x' desc",
+            r#"[{"u":null,"n":2},{"u":"C","n":2},{"u":"B","n":3},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by coalesce(upper(s), 'AZ')",
+            r#"[{"u":"A","n":1},{"u":null,"n":2},{"u":"B","n":3},{"u":"C","n":2}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by case when upper(s) = 'B' then 0 else 1 end, upper(s) desc",
+            r#"[{"u":"B","n":3},{"u":null,"n":2},{"u":"C","n":2},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by count(*) desc, upper(s)",
+            r#"[{"u":"B","n":3},{"u":"C","n":2},{"u":null,"n":2},{"u":"A","n":1}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by id + 1 order by (id + 1) * -1",
+            r#"[{"t":2},{"t":9},{"t":12},{"t":4},{"t":12}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by upper(s), id order by coalesce(upper(s), 'AZ') || cast(id as varchar)",
+            r#"[{"t":4},{"t":8},{"t":2},{"t":5},{"t":3},{"t":9},{"t":7},{"t":1}]"#,
+        ),
+        // An aggregate's argument is an expression over input rows.
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by count(upper(s)) desc, upper(s)",
+            r#"[{"u":"B","n":3},{"u":"C","n":2},{"u":"A","n":1},{"u":null,"n":2}]"#,
+        ),
+        // Compound selects, HAVING, DISTINCT and LIMIT.
+        (
+            "select count(*) + 1, upper(s) from it group by upper(s) order by upper(s) desc",
+            r#"[{"_1":3,"_2":null},{"_1":3,"_2":"C"},{"_1":4,"_2":"B"},{"_1":2,"_2":"A"}]"#,
+        ),
+        (
+            "select sum(v) * 2 as t from it group by upper(s) order by upper(s) desc",
+            r#"[{"t":20},{"t":16},{"t":34},{"t":8}]"#,
+        ),
+        (
+            "select lower(upper(s)) as l, upper(s) || '!' as e from it group by upper(s) order by upper(s) || '!' desc",
+            r#"[{"l":null,"e":null},{"l":"c","e":"C!"},{"l":"b","e":"B!"},{"l":"a","e":"A!"}]"#,
+        ),
+        (
+            "select upper(s) as u from it group by upper(s) having count(*) > 1 order by upper(s) desc",
+            r#"[{"u":null},{"u":"C"},{"u":"B"}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by upper(s) having upper(s) is not null and sum(v) > 4 order by upper(s) desc",
+            r#"[{"t":8},{"t":17}]"#,
+        ),
+        (
+            "select distinct upper(s) as u from it group by upper(s), k order by upper(s) desc",
+            r#"[{"u":null},{"u":"C"},{"u":"B"},{"u":"A"}]"#,
+        ),
+        (
+            "select distinct count(*) + 1 as m, upper(s) as u from it group by upper(s) order by upper(s) || 'x' desc",
+            r#"[{"m":3,"u":null},{"m":3,"u":"C"},{"m":4,"u":"B"},{"m":2,"u":"A"}]"#,
+        ),
+        (
+            "select upper(s) as u, count(*) as n from it group by upper(s) order by upper(s) desc limit 2",
+            r#"[{"u":null,"n":2},{"u":"C","n":2}]"#,
+        ),
+        (
+            "select sum(v) as t from it group by id + 1 order by (id + 1) * -1 limit 2 offset 1",
+            r#"[{"t":9},{"t":12}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&GROUP_KEY_ROWS, sql, serde_json::from_str(expected).unwrap());
+    }
+}
+
+/// Inside an ORDER BY expression a GROUP BY key comes before an output column of the same name, as in
+/// DuckDB and PostgreSQL; only a name that stands alone is the output column. These queries used to
+/// compute the sort key from the output column: most returned the wrong order, and some failed on
+/// its type. The expected rows are DuckDB's.
+#[test]
+fn order_by_expressions_read_keys_before_output_columns_of_the_same_name() {
+    for (sql, expected) in [
+        // The output column `id` is `0 - id`, which is the key itself.
+        (
+            "select 0 - id as id, sum(v) as t from it group by 0 - id order by 0 - id",
+            r#"[{"id":-5,"t":2},{"id":-4,"t":9},{"id":-3,"t":12},{"id":-2,"t":4},{"id":-1,"t":12}]"#,
+        ),
+        (
+            "select distinct 0 - id as id from it group by 0 - id order by (0 - id) * 2",
+            r#"[{"id":-5},{"id":-4},{"id":-3},{"id":-2},{"id":-1}]"#,
+        ),
+        // Or computed from the key `id`, or another column altogether.
+        (
+            "select 0 - id as id, sum(v) as t from it group by id order by 0 - id",
+            r#"[{"id":-5,"t":2},{"id":-4,"t":9},{"id":-3,"t":12},{"id":-2,"t":4},{"id":-1,"t":12}]"#,
+        ),
+        (
+            "select 0 - id as id, sum(v) as t from it group by id order by id * 2",
+            r#"[{"id":-1,"t":12},{"id":-2,"t":4},{"id":-3,"t":12},{"id":-4,"t":9},{"id":-5,"t":2}]"#,
+        ),
+        (
+            "select count(*) as s, upper(s) as u from it group by upper(s) order by upper(s) desc",
+            r#"[{"s":2,"u":null},{"s":2,"u":"C"},{"s":3,"u":"B"},{"s":1,"u":"A"}]"#,
+        ),
+        (
+            "select sum(v) as id from it group by id + 1 order by id + 1 desc",
+            r#"[{"id":2},{"id":9},{"id":12},{"id":4},{"id":12}]"#,
+        ),
+        (
+            "select sum(v) as id from it group by 0 - id order by (0 - id) * 2",
+            r#"[{"id":2},{"id":9},{"id":12},{"id":4},{"id":12}]"#,
+        ),
+        // A key that is a column: `k` is the sum only where it stands alone.
+        (
+            "select k as x, sum(v) as k from it group by k order by k || 'x' desc",
+            r#"[{"x":"z","k":17},{"x":"y","k":10},{"x":"x","k":12}]"#,
+        ),
+        (
+            "select sum(v) as k from it group by k order by k || 'x' desc",
+            r#"[{"k":17},{"k":10},{"k":12}]"#,
+        ),
+        (
+            "select k as x, sum(v) as k from it group by k order by k",
+            r#"[{"x":"y","k":10},{"x":"x","k":12},{"x":"z","k":17}]"#,
+        ),
+        // Both in one expression: the sum is called `id`, which is also the name of the key's column.
+        (
+            "select id as x, sum(v) as id from it group by id order by sum(v) * 10 - id",
+            r#"[{"x":5,"id":2},{"x":2,"id":4},{"x":4,"id":9},{"x":3,"id":12},{"x":1,"id":12}]"#,
+        ),
+        (
+            "select sum(v) as id, id as x from it group by id order by sum(v) * 10 - id",
+            r#"[{"id":2,"x":5},{"id":4,"x":2},{"id":9,"x":4},{"id":12,"x":3},{"id":12,"x":1}]"#,
+        ),
+        (
+            "select sum(v) as id from it group by id order by (sum(v) - 8) * id",
+            r#"[{"id":2},{"id":4},{"id":12},{"id":9},{"id":12}]"#,
+        ),
+        // A path is always the input's.
+        (
+            "select sum(v) as p from it group by o.p order by o.p desc",
+            r#"[{"p":3},{"p":14},{"p":19},{"p":3}]"#,
+        ),
+        (
+            "select sum(q.v) as id from it as q group by q.id order by q.id desc",
+            r#"[{"id":2},{"id":9},{"id":12},{"id":4},{"id":12}]"#,
+        ),
+    ] {
+        assert_jsonl_pipelines_match_expected(&GROUP_KEY_ROWS, sql, serde_json::from_str(expected).unwrap());
     }
 }
