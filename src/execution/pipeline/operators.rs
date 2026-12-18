@@ -28,6 +28,7 @@ pub(crate) enum WorkerOp {
     HashJoinProbe {
         table: Arc<HashJoinTable>,
         left_key_fields: Vec<PathExpr>,
+        absent_key_right_fields: Option<Vec<PathExpr>>,
         residual: Option<Formula>,
         join_type: LogicalJoinType,
         projections: Option<Arc<ScopedProjections>>,
@@ -164,6 +165,7 @@ impl WorkerOp {
             WorkerOp::HashJoinProbe {
                 table,
                 left_key_fields,
+                absent_key_right_fields,
                 residual,
                 join_type,
                 projections,
@@ -171,7 +173,7 @@ impl WorkerOp {
                 registry,
                 full_state,
             } => {
-                let op = BatchHashJoinOperator::new(
+                let mut op = BatchHashJoinOperator::new(
                     child,
                     table.clone(),
                     crate::execution::batch_hash_join::JoinProbeSpec {
@@ -183,6 +185,9 @@ impl WorkerOp {
                         registry: registry.clone(),
                     },
                 );
+                if let Some(right_keys) = absent_key_right_fields {
+                    op = op.with_absent_key_check(right_keys.clone());
+                }
                 match full_state {
                     Some(state) => Box::new(op.with_parallel_full(state.clone(), morsel_id)),
                     None => Box::new(op),

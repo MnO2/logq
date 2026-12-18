@@ -209,6 +209,12 @@ impl MemoryReservation {
         self.tracker.clone()
     }
 
+    /// Borrow the underlying tracker without cloning its `Arc` on hot admission paths.
+    #[inline]
+    pub(crate) fn tracker_ref(&self) -> &MemoryTracker {
+        &self.tracker
+    }
+
     pub(crate) fn add(&mut self, bytes: usize) -> StreamResult<()> {
         self.resize(self.bytes.saturating_add(bytes))
     }
@@ -345,7 +351,18 @@ pub(crate) fn estimate_record(record: &Record) -> usize {
                 .sum(),
         )
     });
-    64usize.saturating_add(vars_bytes).saturating_add(scopes_bytes)
+    let hidden_bytes: usize = record.hidden().map_or(0, |hidden| {
+        64usize.saturating_add(
+            hidden
+                .iter()
+                .map(|(key, value)| 48usize.saturating_add(key.len()).saturating_add(estimate_value(value)))
+                .sum(),
+        )
+    });
+    64usize
+        .saturating_add(vars_bytes)
+        .saturating_add(scopes_bytes)
+        .saturating_add(hidden_bytes)
 }
 
 pub(crate) fn estimate_values(values: &[Value]) -> usize {

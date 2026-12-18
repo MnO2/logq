@@ -383,3 +383,68 @@ fn queries_zstd_inputs_single_multiframe_magic_mixed_globs_and_corrupt() {
         r#"[{"elbname":"elb-1","elb_status_code":"200","sent_bytes":512}]"#
     );
 }
+
+#[test]
+fn fixed_format_schema_validation_ignores_unrelated_registered_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl = dir.path().join("extra.jsonl");
+    std::fs::write(&jsonl, "{\"id\":1,\"x\":2}\n").unwrap();
+    let jsonl_arg = format!("b:jsonl={}", jsonl.display());
+    let elb_arg = "it:elb=data/AWSELB.log";
+
+    let run_multi = |tables: &[&str], sql: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args(["query", "--output", "json", "--threads", "1"]);
+        for t in tables {
+            cmd.args(["--table", t]);
+        }
+        cmd.arg(sql).output().unwrap()
+    };
+
+    // Unrelated JSONL table must not suppress ELB schema validation (including inside subqueries,
+    // UNION branches, and ELB self-joins).
+    for (tables, sql) in [
+        (&[elb_arg][..], "SELECT count(*) FROM it WHERE sent_byte > 0"),
+        (
+            &[elb_arg, &jsonl_arg][..],
+            "SELECT count(*) FROM it WHERE sent_byte > 0",
+        ),
+        (
+            &[elb_arg, &jsonl_arg][..],
+            "SELECT count(*) FROM b WHERE id IN (SELECT sent_byte FROM it)",
+        ),
+        (
+            &[elb_arg, &jsonl_arg][..],
+            "SELECT count(*) FROM it WHERE sent_byte IN (SELECT id FROM b)",
+        ),
+        (
+            &[elb_arg, &jsonl_arg][..],
+            "SELECT count(*) FROM it WHERE sent_byte > 0 UNION ALL SELECT count(*) FROM b",
+        ),
+        (
+            &[elb_arg, &jsonl_arg][..],
+            "SELECT count(*) FROM it a JOIN it c ON a.sent_bytes = c.sent_bytes WHERE sent_byte > 0",
+        ),
+    ] {
+        let out = run_multi(tables, sql);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("unknown column"),
+            "expected unknown column for `{sql}` tables={tables:?}, stdout={}, stderr={stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Valid subqueries and ELB-joined-with-JSONL queries referencing dynamic JSONL columns succeed.
+    for sql in [
+        "SELECT count(*) FROM it WHERE sent_bytes IN (SELECT id FROM b)",
+        "SELECT count(*) FROM it a JOIN b ON a.sent_bytes = b.id WHERE x > 0",
+    ] {
+        let out = run_multi(&[elb_arg, &jsonl_arg], sql);
+        assert!(
+            out.status.success(),
+            "expected success for `{sql}`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

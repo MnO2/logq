@@ -95,9 +95,11 @@ fn duplicate_only_batches_do_not_accumulate_more_budget() {
     let first = source.next_batch().unwrap().unwrap();
     let mut source = mixed_source(vec![Value::Int(1); 200]);
     let repeated = source.next_batch().unwrap().unwrap();
+    let mut source = mixed_source(vec![Value::Int(2)]);
+    let second = source.next_batch().unwrap().unwrap();
     let tracker = MemoryTracker::new(Some(4096));
     let mut op = BatchDistinctOperator::new(Box::new(MultiBatch {
-        batches: vec![first, repeated],
+        batches: vec![first, repeated, second],
         idx: 0,
         schema: source.schema().clone(),
     }))
@@ -107,9 +109,15 @@ fn duplicate_only_batches_do_not_accumulate_more_budget() {
     let key_bytes = op.memory.bytes();
     assert!(used > key_bytes && key_bytes > 0);
     drop(output);
+    // The 200-row duplicate batch is skipped with zero key-budget growth; only `second` charges
+    // one additional key (and replaces the previous output-batch reservation).
+    let output = op.next_batch().unwrap().unwrap();
+    assert_eq!(op.memory.bytes(), key_bytes * 2);
+    assert_eq!(tracker.used(), used + key_bytes);
+    drop(output);
     assert!(op.next_batch().unwrap().is_none());
-    // Duplicate-only batches add no key budget, and EOF releases the previous output batch charge.
-    assert_eq!(tracker.used(), key_bytes);
+    // EOF eagerly releases both the seen-key table and the last output-batch charge.
+    assert_eq!(tracker.used(), 0);
     drop(op);
     assert_eq!(tracker.used(), 0);
 }
@@ -696,14 +704,18 @@ fn distinct_spills_under_tight_budget_and_keeps_exact_first_occurrence_order() {
     .with_memory_tracker(tracker.clone());
 
     let mut actual = Vec::new();
+    let mut did_spill = false;
     while let Some(b) = op.next_batch().unwrap() {
+        did_spill |= op.spilled.is_some();
         for r in 0..b.len {
             if b.selection.is_active(r, b.len) {
                 actual.push(vec![BatchToRowAdapter::extract_value(&b.columns[0], r)]);
             }
         }
     }
-    assert!(op.spilled.is_some(), "expected DISTINCT to spill under 192 KiB budget");
+    assert!(did_spill, "expected DISTINCT to spill under 192 KiB budget");
+    assert!(op.spilled.is_none(), "EOF should eagerly release spilled drain state");
+    assert_eq!(tracker.used(), 0);
     assert_eq!(actual, expected);
     drop(op);
     assert_eq!(tracker.used(), 0);

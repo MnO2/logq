@@ -1065,3 +1065,503 @@ fn parallel_full_outer_join_probe_matches_row_oracle_across_sinks() {
         }
     }
 }
+
+#[test]
+fn three_table_using_rejects_ambiguity_and_preserves_chained_using() {
+    let dir = tempdir().unwrap();
+    let it = dir.path().join("it.jsonl");
+    let a_full = dir.path().join("af.jsonl");
+    let b_full = dir.path().join("bf.jsonl");
+    let c_full = dir.path().join("cf.jsonl");
+    let it_bytes = b"{\"id\":2,\"k\":1}\n{\"id\":1,\"k\":2}\n";
+    let af_bytes = b"{\"id\":1,\"av\":\"a1\"}\n{\"id\":2,\"av\":\"a2\"}\n";
+    let bf_bytes = b"{\"id\":2,\"bv\":\"b2\"}\n{\"id\":3,\"bv\":\"b3\"}\n";
+    let cf_bytes = b"{\"id\":1,\"cv\":\"c1\"}\n{\"id\":3,\"cv\":\"c3\"}\n{\"id\":4,\"cv\":\"c4\"}\n";
+    fs::write(&it, it_bytes).unwrap();
+    fs::write(&a_full, af_bytes).unwrap();
+    fs::write(&b_full, bf_bytes).unwrap();
+    fs::write(&c_full, cf_bytes).unwrap();
+    let it_arg = format!("it:jsonl={}", it.display());
+
+    // Ambiguous three-table `USING` after `ON` or a different `USING` column fails regardless of alias spelling.
+    for sql in [
+        "select a.id as l, z.id as r, c.id as matched from it a join it z on a.id <> z.id join it c using (id)",
+        "select z.id as l, a.id as r, c.id as matched from it z join it a on z.id <> a.id join it c using (id)",
+        "select c.id from it a join it z using (k) join it c using (id)",
+        "select c.id from it a cross join it z join it c using (id)",
+    ] {
+        let out = run_cli(&["query", "--output", "json", "--table", &it_arg, sql], None);
+        assert!(
+            !out.status.success(),
+            "expected ambiguous USING error for `{sql}`, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("ambiguous"),
+            "expected `ambiguous` in `{sql}`: {stderr}"
+        );
+    }
+
+    // Chained `INNER JOIN USING` and `FULL OUTER JOIN USING` succeed and stay invariant under alias renaming.
+    for (q1, q2) in [
+        (
+            "select a.id as l, z.id as r, c.id as m from it a join it z using (id) join it c using (id) order by m asc",
+            "select z.id as l, a.id as r, c.id as m from it z join it a using (id) join it c using (id) order by m asc",
+        ),
+        (
+            "select a.id as l, z.id as r, c.id as m from it a left join it z using (id, k) join it c using (id) order by m asc",
+            "select z.id as l, a.id as r, c.id as m from it z left join it a using (id, k) join it c using (id) order by m asc",
+        ),
+    ] {
+        let r1 = run_join_files(&[("it", &it)], q1, 1, "json");
+        let r2 = run_join_files(&[("it", &it)], q2, 1, "json");
+        assert!(r1.status.success(), "{}", String::from_utf8_lossy(&r1.stderr));
+        assert!(r2.status.success(), "{}", String::from_utf8_lossy(&r2.stderr));
+        assert_eq!(r1.stdout, r2.stdout);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&r1.stdout).unwrap(),
+            serde_json::json!([{"l": 1, "r": 1, "m": 1}, {"l": 2, "r": 2, "m": 2}])
+        );
+    }
+
+    let full_q1 = "select coalesce(a.id, z.id, c.id) as k, a.av, z.bv, c.cv from af a full outer join bf z using (id) full outer join cf c using (id) order by k asc";
+    let full_q2 = "select coalesce(z.id, a.id, c.id) as k, z.av, a.bv, c.cv from af z full outer join bf a using (id) full outer join cf c using (id) order by k asc";
+    let fr1 = run_join_files(&[("af", &a_full), ("bf", &b_full), ("cf", &c_full)], full_q1, 1, "json");
+    let fr2 = run_join_files(&[("af", &a_full), ("bf", &b_full), ("cf", &c_full)], full_q2, 1, "json");
+    let fro = run_join_row_oracle("af", af_bytes, &[("bf", &b_full), ("cf", &c_full)], full_q1, "json");
+    assert!(fr1.status.success(), "{}", String::from_utf8_lossy(&fr1.stderr));
+    assert_eq!(fr1.stdout, fr2.stdout);
+    assert_eq!(fr1.stdout, fro.stdout);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fr1.stdout).unwrap(),
+        serde_json::json!([
+            {"k": 1, "av": "a1", "bv": null, "cv": "c1"},
+            {"k": 2, "av": "a2", "bv": "b2", "cv": null},
+            {"k": 3, "av": null, "bv": "b3", "cv": "c3"},
+            {"k": 4, "av": null, "bv": null, "cv": "c4"},
+        ])
+    );
+}
+
+#[test]
+fn hash_join_null_key_preserves_trailing_residual_errors_and_short_circuits_false() {
+    let dir = tempdir().unwrap();
+    let it = dir.path().join("it.jsonl");
+    let bad_null = dir.path().join("bad_null.jsonl");
+    let bad_miss = dir.path().join("bad_miss.jsonl");
+    let bad_false = dir.path().join("bad_false.jsonl");
+    let it_bytes = b"{\"id\":2}\n{\"id\":1}\n";
+    fs::write(&it, it_bytes).unwrap();
+    fs::write(&bad_null, b"{\"id\":null,\"s\":\"invalid\"}\n").unwrap();
+    fs::write(&bad_miss, b"{\"s\":\"invalid\"}\n").unwrap();
+    fs::write(&bad_false, b"{\"id\":999,\"s\":\"invalid\"}\n").unwrap();
+
+    // `NULL`/`MISSING` join key produces UNKNOWN, so trailing `CAST(bad.s AS int) = 1` must raise Type Mismatch
+    // identically to `(it.id = bad.id OR FALSE) AND CAST(bad.s AS int) = 1`.
+    for bad in [&bad_null, &bad_miss] {
+        for sql in [
+            "select it.id from it join bad on it.id = bad.id and cast(bad.s as int) = 1",
+            "select it.id from it join bad on (it.id = bad.id or false) and cast(bad.s as int) = 1",
+            "select it.id from it left join bad on it.id = bad.id and cast(bad.s as int) = 1",
+            "select it.id from it right join bad on it.id = bad.id and cast(bad.s as int) = 1",
+            "select it.id from it full outer join bad on it.id = bad.id and cast(bad.s as int) = 1",
+            "select it.id from it, bad where it.id = bad.id and cast(bad.s as int) = 1",
+        ] {
+            for threads in [1, 4] {
+                let out = run_join_files(&[("it", &it), ("bad", bad)], sql, threads, "json");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && stderr.contains("Type Mismatch"),
+                    "expected Type Mismatch for `{sql}` threads={threads}, stdout={}, stderr={stderr}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            let oracle = run_join_row_oracle("it", it_bytes, &[("bad", bad)], sql, "json");
+            let oracle_err = String::from_utf8_lossy(&oracle.stderr);
+            assert!(
+                !oracle.status.success() && oracle_err.contains("Type Mismatch"),
+                "oracle expected Type Mismatch for `{sql}`, stderr={oracle_err}"
+            );
+        }
+    }
+
+    // Definite non-null mismatch (`1 = 999` -> FALSE) still short-circuits and returns empty cleanly.
+    let false_sql = "select it.id from it join bad on it.id = bad.id and cast(bad.s as int) = 1";
+    for threads in [1, 4] {
+        let out = run_join_files(&[("it", &it), ("bad", &bad_false)], false_sql, threads, "json");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.trim_ascii(), b"[]");
+    }
+    let oracle = run_join_row_oracle("it", it_bytes, &[("bad", &bad_false)], false_sql, "json");
+    assert!(oracle.status.success());
+    assert_eq!(oracle.stdout.trim_ascii(), b"[]");
+
+    // Explicit `IS NOT NULL` on both join keys keeps `HashJoin` and short-circuits NULL keys cleanly.
+    let guarded_sql = "select it.id from it join bad on it.id = bad.id and it.id is not null and bad.id is not null and cast(bad.s as int) = 1";
+    let explain = run_cli(
+        &[
+            "explain",
+            "--table",
+            &format!("it:jsonl={}", it.display()),
+            "--table",
+            &format!("bad:jsonl={}", bad_null.display()),
+            guarded_sql,
+        ],
+        None,
+    );
+    assert!(explain.status.success());
+    assert!(
+        String::from_utf8_lossy(&explain.stdout).contains("HashJoin"),
+        "expected guarded join to keep HashJoin:\n{}",
+        String::from_utf8_lossy(&explain.stdout)
+    );
+    for bad in [&bad_null, &bad_miss] {
+        let out = run_join_files(&[("it", &it), ("bad", bad)], guarded_sql, 1, "json");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.trim_ascii(), b"[]");
+    }
+}
+
+#[test]
+fn join_using_rejects_duplicate_table_name_or_alias() {
+    let dir = tempdir().unwrap();
+    let it = dir.path().join("it.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let c = dir.path().join("c.jsonl");
+    fs::write(&it, b"{\"id\":2}\n{\"id\":1}\n").unwrap();
+    fs::write(&b, b"{\"id\":1}\n{\"id\":3}\n").unwrap();
+    fs::write(&c, b"{\"id\":1}\n{\"id\":2}\n").unwrap();
+
+    for sql in [
+        "select count(*) as n from it join it using(id)",
+        "select count(*) as n from it left join it using(id)",
+        "select id from it x join b x using(id)",
+        "select id from it a join b c using(id) join b a using(id)",
+        "select id from it join (select id from it) it using(id)",
+    ] {
+        let out = run_join_files(&[("it", &it), ("b", &b), ("c", &c)], sql, 1, "json");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("specified more than once"),
+            "expected duplicate alias error for `{sql}`, stdout={}, stderr={stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Distinct aliases and chained USING keep matching accurately (including duplicates and NULLs).
+    let out = run_join_files(
+        &[("it", &it), ("b", &b)],
+        "select count(*) as n from it a join it b using(id)",
+        1,
+        "json",
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout.trim_ascii(), br#"[{"n":2}]"#);
+
+    let out = run_join_files(
+        &[("it", &it), ("b", &b), ("c", &c)],
+        "select id from it a join b d using(id) join c e using(id) order by id",
+        1,
+        "json",
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout.trim_ascii(), br#"[{"id":1}]"#);
+}
+
+#[test]
+fn unguarded_hash_join_keeps_hash_algorithm_spill_and_absent_key_semantics() {
+    let dir = tempdir().unwrap();
+    let it = dir.path().join("it.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let mut rows = String::new();
+    for i in 0..1_000 {
+        rows.push_str(&format!("{{\"id\":{i},\"v\":{}}}\n", i + 1));
+    }
+    fs::write(&it, &rows).unwrap();
+    fs::write(&b, &rows).unwrap();
+    let it_arg = format!("it:jsonl={}", it.display());
+    let b_arg = format!("b:jsonl={}", b.display());
+
+    // Both explicit JOIN ... ON and 2-table comma join with fallible residuals stay HashJoin
+    // (not CrossJoin) and succeed under a tight 256 KiB budget via Grace spill.
+    for sql in [
+        "select count(*) as n from it a join b d on a.id = d.id and a.v >= d.v",
+        "select count(*) as n from it a, b d where a.id = d.id and a.v >= d.v",
+    ] {
+        let explain = run_cli(&["explain", "--table", &it_arg, "--table", &b_arg, sql], None);
+        assert!(explain.status.success(), "{}", String::from_utf8_lossy(&explain.stderr));
+        let plan = String::from_utf8_lossy(&explain.stdout);
+        assert!(
+            plan.contains("HashJoin") && !plan.contains("CrossJoin"),
+            "{sql}:\n{plan}"
+        );
+
+        let analyze = run_cli(
+            &[
+                "explain",
+                "--analyze",
+                "--threads",
+                "1",
+                "--table",
+                &it_arg,
+                "--table",
+                &b_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(analyze.status.success(), "{}", String::from_utf8_lossy(&analyze.stderr));
+        let analyze_out = String::from_utf8_lossy(&analyze.stdout);
+        assert!(
+            analyze_out.contains("BatchHashJoinOperator"),
+            "expected BatchHashJoinOperator for `{sql}`:\n{analyze_out}"
+        );
+
+        let budgeted = run_cli(
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--max-memory",
+                "256KiB",
+                "--table",
+                &it_arg,
+                "--table",
+                &b_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            budgeted.status.success(),
+            "256KiB failed for `{sql}`: {}",
+            String::from_utf8_lossy(&budgeted.stderr)
+        );
+        assert_eq!(budgeted.stdout.trim_ascii(), br#"[{"n":1000}]"#);
+    }
+
+    // Absent-key error checks under forced Grace spill (both batch and row, 1 and 4 threads)
+    // plus multi-key `UNKNOWN AND FALSE = FALSE` short-circuit and `LIMIT 1` error ordering.
+    let small_l = dir.path().join("small_l.jsonl");
+    let bad_after = dir.path().join("bad_after.jsonl");
+    let bad_before = dir.path().join("bad_before.jsonl");
+    let short_l = dir.path().join("short_l.jsonl");
+    let short_r = dir.path().join("short_r.jsonl");
+    fs::write(&small_l, b"{\"id\":1}\n").unwrap();
+    fs::write(&bad_after, b"{\"id\":1,\"s\":\"1\"}\n{\"id\":null,\"s\":\"invalid\"}\n").unwrap();
+    fs::write(
+        &bad_before,
+        b"{\"id\":null,\"s\":\"invalid\"}\n{\"id\":1,\"s\":\"1\"}\n",
+    )
+    .unwrap();
+    fs::write(&short_l, b"{\"k\":1,\"m\":1}\n").unwrap();
+    fs::write(&short_r, b"{\"k\":null,\"m\":2,\"s\":\"invalid\"}\n").unwrap();
+
+    for spill in [false, true] {
+        for use_star in [false, true] {
+            let proj = if use_star { "*" } else { "a.id" };
+            for join_kw in ["join", "left join", "right join", "full outer join"] {
+                let sql = format!("select {proj} from a {join_kw} d on a.id = d.id and cast(d.s as int) = 1");
+                for threads in [1usize, 4] {
+                    let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+                    if spill {
+                        cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+                    } else {
+                        cmd.env_remove("LOGQ_SPILL_JOIN_ROWS");
+                    }
+                    let out = cmd
+                        .args([
+                            "query",
+                            "--output",
+                            "json",
+                            "--threads",
+                            &threads.to_string(),
+                            "--table",
+                            &format!("a:jsonl={}", small_l.display()),
+                            "--table",
+                            &format!("d:jsonl={}", bad_after.display()),
+                            &sql,
+                        ])
+                        .output()
+                        .unwrap();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        !out.status.success() && stderr.contains("Type Mismatch"),
+                        "expected Type Mismatch (spill={spill}, star={use_star}, threads={threads}) `{sql}`, stderr={stderr}"
+                    );
+                }
+            }
+
+            // `LIMIT 1`: matching row before failing NULL row succeeds; failing NULL row first errors.
+            let limit_sql = format!("select {proj} from a join d on a.id = d.id and cast(d.s as int) = 1 limit 1");
+            for (rpath, expect_ok) in [(&bad_after, true), (&bad_before, false)] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+                if spill {
+                    cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+                } else {
+                    cmd.env_remove("LOGQ_SPILL_JOIN_ROWS");
+                }
+                let out = cmd
+                    .args([
+                        "query",
+                        "--output",
+                        "json",
+                        "--threads",
+                        "1",
+                        "--table",
+                        &format!("a:jsonl={}", small_l.display()),
+                        "--table",
+                        &format!("d:jsonl={}", rpath.display()),
+                        &limit_sql,
+                    ])
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if expect_ok {
+                    assert!(
+                        out.status.success(),
+                        "expected LIMIT 1 success (spill={spill}, star={use_star}) `{limit_sql}`, stderr={stderr}"
+                    );
+                    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(parsed.as_array().unwrap().len(), 1);
+                } else {
+                    assert!(
+                        !out.status.success() && stderr.contains("Type Mismatch"),
+                        "expected LIMIT 1 Type Mismatch (spill={spill}, star={use_star}) `{limit_sql}`, stderr={stderr}"
+                    );
+                }
+            }
+
+            // Multi-key: `a.k = d.k` is UNKNOWN, `a.m = d.m` is FALSE -> short-circuits cleanly.
+            let sc_sql = format!("select {proj} from a join d on a.k = d.k and a.m = d.m and cast(d.s as int) = 1");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            if spill {
+                cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+            } else {
+                cmd.env_remove("LOGQ_SPILL_JOIN_ROWS");
+            }
+            let out = cmd
+                .args([
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    "1",
+                    "--table",
+                    &format!("a:jsonl={}", short_l.display()),
+                    "--table",
+                    &format!("d:jsonl={}", short_r.display()),
+                    &sc_sql,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && out.stdout.trim_ascii() == b"[]",
+                "expected short-circuit empty (spill={spill}, star={use_star}) `{sc_sql}`, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+/// Heterogeneous / mixed-width `UNION ALL` inputs feeding a `JOIN`, aliased derived table, or CTE
+/// must fall back to row execution instead of freezing batch `HashJoin` or `ScopedBatchStream`
+/// metadata to the left branch's width/order (preventing panics, wrong join pairs, and miscomputed
+/// qualified aggregates across default, parallel, and `--max-memory` runs).
+#[test]
+fn heterogeneous_union_in_join_and_qualified_aggregation_matches_row_oracle() {
+    let dir = tempdir().unwrap();
+    let it = dir.path().join("it.jsonl");
+    let raw = b"{\"id\":1,\"x\":3,\"v\":[1,2]}\n{\"id\":2,\"x\":1,\"v\":[5]}\n";
+    fs::write(&it, raw).unwrap();
+    let it_arg = format!("it:jsonl={}", it.display());
+
+    let union = "select * from (select id from it) t union all select x, id from it";
+    let empty_left = "select * from (select id from it where false) t union all select x, id from it";
+    let reordered = "select * from (select id, x from it) t union all select x, id from it";
+
+    let queries = [
+        format!("select u.id as a, b.id as b from it b join ({union}) u on u.id = b.id"),
+        format!("select u.id as a, b.id as b from ({union}) u join it b on u.id = b.id"),
+        format!("select u.id as a, b.id as b from it b left join ({union}) u on u.id = b.id"),
+        format!("select u.id as a, b.id as b from it b right join ({union}) u on u.id = b.id"),
+        format!("select u.id as a, b.id as b from it b full outer join ({union}) u on u.id = b.id"),
+        format!("select u.id as a, b.id as b from ({reordered}) u join it b on u.id = b.id"),
+        format!("select sum(id) as s, sum(u.id) as q from ({union}) u"),
+        format!("select sum(id) as s, sum(u.id) as q from ({empty_left}) u"),
+        format!("with u as ({union}) select sum(id) as s, sum(u.id) as q from u"),
+        format!("with u as ({union}) select u.id from u where u.id = 1"),
+        format!("select sum(u.id) as q from (({union}) intersect select id, x from it) u"),
+        format!("select id, x from ({union}) u"),
+        format!("select sum(id) as s, sum(x) as sx, count(*) as c from ({union}) u"),
+    ];
+
+    for sql in &queries {
+        let mut oracle_cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        oracle_cmd.env("LOGQ_STDIN_ROW_READER", "1");
+        let oracle = run_cli_with_cmd(
+            oracle_cmd,
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                "it:jsonl=stdin",
+                sql,
+            ],
+            Some(raw),
+        );
+        assert!(
+            oracle.status.success(),
+            "row oracle failed for `{sql}`: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        let mut exp: Vec<serde_json::Value> = serde_json::from_slice(&oracle.stdout).unwrap();
+        exp.sort_by_cached_key(|v| serde_json::to_string(v).unwrap());
+
+        for threads in [1usize, 4] {
+            for budget in [None, Some("256KiB")] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+                cmd.env_remove("LOGQ_STDIN_ROW_READER");
+                let t = threads.to_string();
+                let mut args = vec!["query", "--output", "json", "--threads", &t];
+                if let Some(mem) = budget {
+                    args.extend(["--max-memory", mem]);
+                }
+                args.extend(["--table", &it_arg, sql]);
+                let out = run_cli_with_cmd(cmd, &args, None);
+                assert!(
+                    out.status.success(),
+                    "failed (threads={threads}, budget={budget:?}) `{sql}`: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let mut got: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+                got.sort_by_cached_key(|v| serde_json::to_string(v).unwrap());
+                assert_eq!(got, exp, "mismatch (threads={threads}, budget={budget:?}) `{sql}`");
+            }
+        }
+    }
+}
+
+fn run_cli_with_cmd(mut cmd: Command, args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
+    cmd.args(args);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn logq");
+    if let Some(input) = stdin_bytes {
+        let mut stdin = child.stdin.take().unwrap();
+        let data = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    child.wait_with_output().expect("wait for logq")
+}

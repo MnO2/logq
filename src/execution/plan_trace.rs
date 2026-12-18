@@ -38,6 +38,22 @@ impl CapturedPlan {
     }
 }
 
+/// Build the `plan_children` list for a binary join operator whose left input is live (or
+/// captured) and whose right input was captured once actually materialized/drained.
+pub(crate) fn join_plan_children<'a>(
+    left: Option<PlanChild<'a>>,
+    right_plan: Option<&'a CapturedPlan>,
+) -> Vec<PlanChild<'a>> {
+    let mut children = Vec::with_capacity(usize::from(left.is_some()) + usize::from(right_plan.is_some()));
+    if let Some(left) = left {
+        children.push(left);
+    }
+    if let Some(right) = right_plan {
+        children.push(PlanChild::Captured(right));
+    }
+    children
+}
+
 /// A stream an operator reads: a batch stream, a row stream, or a captured subtree.
 pub enum PlanChild<'a> {
     Batch(&'a dyn BatchStream),
@@ -86,10 +102,6 @@ pub(crate) fn render_physical_plan(root: &Node, variables: &Variables) -> Vec<St
     lines
 }
 
-fn sanitize_internal_name(name: &str) -> &str {
-    name.trim_start_matches('\u{0}')
-}
-
 fn format_path(path: &PathExpr) -> String {
     let mut out = String::new();
     for (i, seg) in path.path_segments.iter().enumerate() {
@@ -98,17 +110,23 @@ fn format_path(path: &PathExpr) -> String {
                 if i > 0 {
                     out.push('.');
                 }
-                out.push_str(sanitize_internal_name(name));
+                out.push_str(name);
             }
             PathSegment::ArrayIndex(name, idx) => {
                 if i > 0 && !name.is_empty() {
                     out.push('.');
                 }
-                out.push_str(sanitize_internal_name(name));
+                out.push_str(name);
                 out.push_str(&format!("[{idx}]"));
             }
             PathSegment::Wildcard => out.push_str("[*]"),
             PathSegment::WildcardAttr => out.push_str(".*"),
+            PathSegment::Hidden(name) => {
+                if i > 0 {
+                    out.push('.');
+                }
+                out.push_str(&format!("hidden({name})"));
+            }
         }
     }
     out
@@ -216,6 +234,7 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
         Formula::IsNotNull(e) => format!("{} IS NOT NULL", format_expr(e, vars)),
         Formula::IsMissing(e) => format!("{} IS MISSING", format_expr(e, vars)),
         Formula::IsNotMissing(e) => format!("{} IS NOT MISSING", format_expr(e, vars)),
+        Formula::SlotGroupIs(gid) => format!("slot_group = g{}", gid.get()),
         Formula::ExpressionPredicate(e) => format_expr(e, vars),
         Formula::Like(e, p) => format!("{} LIKE {}", format_expr(e, vars), format_expr(p, vars)),
         Formula::NotLike(e, p) => format!("{} NOT LIKE {}", format_expr(e, vars), format_expr(p, vars)),
@@ -258,21 +277,23 @@ fn format_named(named: &Named, vars: &Variables) -> String {
     match named {
         Named::Star => "*".to_string(),
         Named::QualifiedStar(path) => format!("{}.*", format_path(path)),
-        Named::StarExcept(excluded) => format!(
-            "* EXCEPT ({})",
-            excluded
+        Named::Hidden(expr, name) => format!("hidden({} AS {name})", format_expr(expr, vars)),
+        Named::DropHidden(names) => format!("drop_hidden({})", names.join(", ")),
+        Named::TagSlotGroup(group_id) => format!("tag_slots(g{})", group_id.get()),
+        Named::CollapseSlots(rules) => format!(
+            "collapse_slots({})",
+            rules
                 .iter()
-                .map(|n| sanitize_internal_name(n))
+                .map(|rule| format!("g{}:[{}]", rule.group_id.get(), rule.logical_names.join(", ")))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join("; ")
         ),
         Named::Expression(expr, Some(alias)) => {
-            let clean_alias = sanitize_internal_name(alias);
             let rendered = format_expr(expr, vars);
-            if rendered == clean_alias {
+            if rendered == *alias {
                 rendered
             } else {
-                format!("{rendered} AS {clean_alias}")
+                format!("{rendered} AS {alias}")
             }
         }
         Named::Expression(expr, None) => format_expr(expr, vars),
@@ -411,17 +432,21 @@ fn walk_plan(node: &Node, vars: &Variables, first: &str, rest: &str, lines: &mut
                 vec![left.as_ref(), right.as_ref()],
             )
         }
-        Node::Union(l, r) => ("Union".to_string(), vec![l.as_ref(), r.as_ref()]),
-        Node::Intersect(l, r, all) => (
+        Node::Union(l, r, _) => ("Union".to_string(), vec![l.as_ref(), r.as_ref()]),
+        Node::Intersect(l, r, all, _) => (
             if *all { "IntersectAll" } else { "Intersect" }.to_string(),
             vec![l.as_ref(), r.as_ref()],
         ),
-        Node::Except(l, r, all) => (
+        Node::Except(l, r, all, _) => (
             if *all { "ExceptAll" } else { "Except" }.to_string(),
             vec![l.as_ref(), r.as_ref()],
         ),
-        Node::Alias(name, preserve_bare, child) => (
-            format!("Alias({name}{})", if *preserve_bare { ", bare" } else { "" }),
+        Node::Alias(name, preserve_bare, allow_bare, child) => (
+            format!(
+                "Alias({name}{}{})",
+                if *preserve_bare { ", bare" } else { "" },
+                if *allow_bare { "" } else { ", qualifier_only" }
+            ),
             vec![child.as_ref()],
         ),
         Node::Unnest {

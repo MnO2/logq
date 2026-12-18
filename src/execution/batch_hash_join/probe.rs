@@ -9,7 +9,9 @@ use crate::execution::batch::{
 };
 use crate::execution::batch_predicate::evaluate_batch_predicate_in_row_order_scoped;
 use crate::execution::field_analysis::ScopedProjections;
-use crate::execution::types::{Formula, LogicalJoinType, StreamError, StreamResult};
+use crate::execution::grace_join::GraceErrorState;
+use crate::execution::plan_trace::{CapturedPlan, PlanChild, join_plan_children};
+use crate::execution::types::{Formula, LogicalJoinType, Relation, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::PathExpr;
@@ -217,8 +219,18 @@ pub(crate) struct BatchHashJoinOperator {
     left_meta_fixed: bool,
     /// Optional hidden column index carrying global `left_seq` during Grace Hash Join probing.
     grace_seq_col: Option<usize>,
-    /// Global `left_seq` of the probe row whose residual predicate failed (Grace Hash Join).
+    /// Optional hidden column index carrying global `right_seq` inside `self.table.columns`.
+    grace_right_table_col: Option<usize>,
+    /// Global `(left_seq, right_seq)` of the probe pair whose residual predicate failed (Grace Hash Join).
     last_failed_left_seq: Option<u64>,
+    last_failed_right_seq: Option<u32>,
+    /// When true, retain and evaluate `residual` on absent-key (`UNKNOWN`) pairs whose remaining
+    /// equi-keys are not definitely `FALSE`, preserving `UNKNOWN AND err` without emitting matches.
+    check_absent_key_errors: bool,
+    right_key_fields: Vec<PathExpr>,
+    resolved_right_keys: Vec<Option<ResolvedColumn>>,
+    /// Captured execution plan of the drained build-side stream for `EXPLAIN --analyze`.
+    right_plan: Option<CapturedPlan>,
 }
 
 /// Shared probe specification for [`BatchHashJoinOperator`], [`BucketJoinSource`], and
@@ -260,6 +272,10 @@ impl BatchHashJoinOperator {
         } else {
             Vec::new()
         };
+        let grace_right_table_col = table
+            .names
+            .iter()
+            .rposition(|n| n == super::grace_spill::GRACE_RIGHT_SEQ_COLUMN);
         Self {
             left,
             table,
@@ -284,8 +300,37 @@ impl BatchHashJoinOperator {
             left_first_row_present,
             left_meta_fixed: false,
             grace_seq_col: None,
+            grace_right_table_col,
             last_failed_left_seq: None,
+            last_failed_right_seq: None,
+            check_absent_key_errors: false,
+            right_key_fields: Vec::new(),
+            resolved_right_keys: Vec::new(),
+            right_plan: None,
         }
+    }
+
+    /// Attach the captured build-side execution plan for `EXPLAIN --analyze`.
+    pub(crate) fn with_right_plan(mut self, right_plan: CapturedPlan) -> Self {
+        self.right_plan = Some(right_plan);
+        self
+    }
+
+    /// Enable `UNKNOWN AND err` residual error checking for pairs with `NULL`/`MISSING` equi-keys.
+    pub(crate) fn with_absent_key_check(mut self, right_key_fields: Vec<PathExpr>) -> Self {
+        if self.residual.is_some() {
+            self.check_absent_key_errors = true;
+            self.resolved_right_keys = if right_key_fields.len() > 1 {
+                right_key_fields
+                    .iter()
+                    .map(|p| resolve_column_path_detail(&self.table.names, &self.table.scopes, p))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.right_key_fields = right_key_fields;
+        }
+        self
     }
 
     /// Attach shared match-tracking state for a morsel-parallel `FULL OUTER JOIN` probe worker:
@@ -361,6 +406,86 @@ impl BatchHashJoinOperator {
     /// Global `left_seq` of the probe row that triggered a residual error, if recorded.
     pub(super) fn last_failed_left_seq(&self) -> Option<u64> {
         self.last_failed_left_seq
+    }
+
+    /// Global `right_seq` of the build row that triggered a residual error, if recorded.
+    pub(super) fn last_failed_right_seq(&self) -> Option<u32> {
+        self.last_failed_right_seq
+    }
+
+    #[inline]
+    fn row_equi_key_absent(&self, batch: &ColumnBatch, row: usize) -> bool {
+        for (k_idx, key_path) in self.left_key_fields.iter().enumerate() {
+            let Some(res) = self.resolved_left_keys[k_idx] else {
+                return true;
+            };
+            if res.is_direct(key_path) {
+                if is_column_absent(&batch.columns[res.index], row) {
+                    return true;
+                }
+            } else if matches!(
+                extract_path_value(batch, row, key_path, res),
+                Value::Null | Value::Missing
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn batch_has_any_absent_key(&self, batch: &ColumnBatch) -> bool {
+        if self.left_key_fields.len() == 1 {
+            if let Some(res) = self.resolved_left_keys[0] {
+                if res.is_direct(&self.left_key_fields[0])
+                    && matches!(batch.selection, SelectionVector::All)
+                    && batch.columns[res.index].all_present(batch.len)
+                {
+                    return false;
+                }
+            }
+        }
+        (0..batch.len).any(|row| batch.selection.is_active(row, batch.len) && self.row_equi_key_absent(batch, row))
+    }
+
+    /// Whether no equi-key pair on `(left_row, right_row)` evaluates to definite `FALSE`
+    /// (two non-null, non-missing unequal values), which short-circuits trailing residual errors.
+    fn equi_keys_not_false(&self, left_batch: &ColumnBatch, left_row: usize, right_row: usize) -> bool {
+        if self.left_key_fields.len() <= 1 {
+            return true;
+        }
+        for k_idx in 0..self.left_key_fields.len() {
+            let (Some(l_res), Some(r_res)) = (self.resolved_left_keys[k_idx], self.resolved_right_keys[k_idx]) else {
+                continue;
+            };
+            let lv = extract_path_value(left_batch, left_row, &self.left_key_fields[k_idx], l_res);
+            if matches!(lv, Value::Null | Value::Missing) {
+                continue;
+            }
+            let r_root = self.table.columns[r_res.index].extract_value(right_row);
+            let r_path = &self.right_key_fields[k_idx];
+            let rv = if r_res.is_direct(r_path) {
+                r_root
+            } else {
+                eval_resolved_column(r_path, r_res, &r_root)
+            };
+            if matches!(rv, Value::Null | Value::Missing) {
+                continue;
+            }
+            if matches!(Relation::Equal.compare_ref(&lv, &rv), Ok(Some(false))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn right_row_seq(&self, right_row: u32) -> Option<u32> {
+        let col = self.grace_right_table_col?;
+        match self.table.columns[col].extract_value(right_row as usize) {
+            Value::Int(v) => Some(v as u32),
+            _ => None,
+        }
     }
 
     /// The position in the left table of the first row `left` yields, for a join built on
@@ -681,6 +806,12 @@ impl BatchHashJoinOperator {
     /// Probe one input batch with a residual predicate, preserving exact row-by-row error
     /// order and LEFT JOIN unmatched fallback when all candidates fail the residual.
     fn probe_batch_with_residual(&mut self, mut left_batch: ColumnBatch) -> StreamResult<Option<ColumnBatch>> {
+        if self.check_absent_key_errors
+            && self.table.rows > 0
+            && (self.table.has_absent_keys() || self.batch_has_any_absent_key(&left_batch))
+        {
+            return self.probe_batch_with_residual_absent(left_batch);
+        }
         let residual = self.residual.clone().expect("residual present");
         let is_left_join = matches!(
             self.join_type,
@@ -781,6 +912,7 @@ impl BatchHashJoinOperator {
                             if let TypedColumn::Int64 { data, .. } = &left_batch.columns[seq_col] {
                                 self.last_failed_left_seq = Some(data[fail_left_row] as u64);
                             }
+                            self.last_failed_right_seq = self.right_row_seq(cand_right[fail_global]);
                         }
                         for &(row, s, e) in &probe_spans[chunk_span_start..span_cursor] {
                             if e <= fail_global {
@@ -816,13 +948,23 @@ impl BatchHashJoinOperator {
             }
         }
 
+        self.finish_residual_output(&mut left_batch, &final_left, &final_right, residual_error)
+    }
+
+    fn finish_residual_output(
+        &mut self,
+        left_batch: &mut ColumnBatch,
+        final_left: &[u32],
+        final_right: &[u32],
+        residual_error: Option<StreamError>,
+    ) -> StreamResult<Option<ColumnBatch>> {
         let total = final_left.len();
         if total > 0 {
             let mut offset = 0;
             while offset < total {
                 let end = (offset + BATCH_SIZE).min(total);
                 let chunk = self.materialize_output(
-                    &mut left_batch,
+                    left_batch,
                     &final_left[offset..end],
                     &final_right[offset..end],
                     false,
@@ -855,11 +997,272 @@ impl BatchHashJoinOperator {
 
         Ok(self.pending.pop_front())
     }
+
+    /// Bounded-memory residual probe used only when `check_absent_key_errors` is active AND at
+    /// least one side contains a `NULL`/`MISSING` equi-key. Merges hash-matched candidates with
+    /// absent-key (`UNKNOWN`) candidates in ascending build-row order so errors surface at the
+    /// exact nested-loop position while absent-key candidates never emit matches.
+    fn probe_batch_with_residual_absent(&mut self, mut left_batch: ColumnBatch) -> StreamResult<Option<ColumnBatch>> {
+        let residual = self.residual.clone().expect("residual present");
+        let is_left_join = matches!(
+            self.join_type,
+            LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+        );
+        let is_full = self.join_type == LogicalJoinType::Full;
+        let table_rows = self.table.rows as u32;
+
+        let mut final_left: Vec<u32> = Vec::new();
+        let mut final_right: Vec<u32> = Vec::new();
+        let mut cand_left: Vec<u32> = Vec::with_capacity(BATCH_SIZE.min(table_rows as usize));
+        let mut cand_right: Vec<u32> = Vec::with_capacity(BATCH_SIZE.min(table_rows as usize));
+        let mut cand_absent: Vec<bool> = Vec::with_capacity(BATCH_SIZE.min(table_rows as usize));
+        let mut tmp_left: Vec<u32> = Vec::new();
+        let mut bucket: Vec<u32> = Vec::new();
+        let mut residual_error: Option<StreamError> = None;
+
+        'rows: for row in 0..left_batch.len {
+            if !left_batch.selection.is_active(row, left_batch.len) {
+                continue;
+            }
+            self.record_first_left_row(&left_batch, row);
+            let row_u32 = row as u32;
+            let left_absent = self.row_equi_key_absent(&left_batch, row);
+            let mut any_passed = false;
+            cand_left.clear();
+            cand_right.clear();
+            cand_absent.clear();
+
+            let flush = |this: &mut Self,
+                         left_batch: &ColumnBatch,
+                         cand_left: &mut Vec<u32>,
+                         cand_right: &mut Vec<u32>,
+                         cand_absent: &mut Vec<bool>,
+                         final_left: &mut Vec<u32>,
+                         final_right: &mut Vec<u32>,
+                         any_passed: &mut bool,
+                         residual_error: &mut Option<StreamError>|
+             -> bool {
+                if cand_left.is_empty() {
+                    return true;
+                }
+                let cand_batch = this.materialize_residual_candidates(left_batch, cand_left, cand_right);
+                let ok = match evaluate_batch_predicate_in_row_order_scoped(
+                    &residual,
+                    &cand_batch,
+                    &this.plan.residual_scopes,
+                    &this.variables,
+                    &this.registry,
+                ) {
+                    Ok(passed) => {
+                        for c in 0..cand_left.len() {
+                            if !cand_absent[c] && passed.is_set(c) {
+                                let r_idx = cand_right[c];
+                                if is_full {
+                                    this.mark_right_matched(r_idx as usize);
+                                }
+                                final_left.push(cand_left[c]);
+                                final_right.push(r_idx);
+                                *any_passed = true;
+                            }
+                        }
+                        true
+                    }
+                    Err(failure) => {
+                        if let Some(seq_col) = this.grace_seq_col {
+                            if let TypedColumn::Int64 { data, .. } = &left_batch.columns[seq_col] {
+                                this.last_failed_left_seq = Some(data[cand_left[failure.failed_row] as usize] as u64);
+                            }
+                            this.last_failed_right_seq = this.right_row_seq(cand_right[failure.failed_row]);
+                        }
+                        for c in 0..failure.failed_row {
+                            if !cand_absent[c] && failure.passed.is_set(c) {
+                                final_left.push(cand_left[c]);
+                                final_right.push(cand_right[c]);
+                            }
+                        }
+                        *residual_error = Some(failure.error);
+                        false
+                    }
+                };
+                cand_left.clear();
+                cand_right.clear();
+                cand_absent.clear();
+                ok
+            };
+
+            if left_absent {
+                for r in 0..table_rows {
+                    if !self.equi_keys_not_false(&left_batch, row, r as usize) {
+                        continue;
+                    }
+                    cand_left.push(row_u32);
+                    cand_right.push(r);
+                    cand_absent.push(true);
+                    if cand_left.len() >= BATCH_SIZE
+                        && !flush(
+                            self,
+                            &left_batch,
+                            &mut cand_left,
+                            &mut cand_right,
+                            &mut cand_absent,
+                            &mut final_left,
+                            &mut final_right,
+                            &mut any_passed,
+                            &mut residual_error,
+                        )
+                    {
+                        break 'rows;
+                    }
+                }
+            } else {
+                tmp_left.clear();
+                bucket.clear();
+                self.probe_row(&left_batch, row, &mut tmp_left, &mut bucket);
+                let mut bi = 0usize;
+                let mut ai = 0usize;
+                let absent_len = self.table.absent_rows.len();
+                while bi < bucket.len() || ai < absent_len {
+                    let take_bucket = match (bucket.get(bi), self.table.absent_rows.get(ai)) {
+                        (Some(&b), Some(&a)) => b < a,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => unreachable!(),
+                    };
+                    if take_bucket {
+                        cand_left.push(row_u32);
+                        cand_right.push(bucket[bi]);
+                        cand_absent.push(false);
+                        bi += 1;
+                    } else {
+                        let a = self.table.absent_rows[ai];
+                        ai += 1;
+                        if !self.equi_keys_not_false(&left_batch, row, a as usize) {
+                            continue;
+                        }
+                        cand_left.push(row_u32);
+                        cand_right.push(a);
+                        cand_absent.push(true);
+                    }
+                    if cand_left.len() >= BATCH_SIZE
+                        && !flush(
+                            self,
+                            &left_batch,
+                            &mut cand_left,
+                            &mut cand_right,
+                            &mut cand_absent,
+                            &mut final_left,
+                            &mut final_right,
+                            &mut any_passed,
+                            &mut residual_error,
+                        )
+                    {
+                        break 'rows;
+                    }
+                }
+            }
+
+            if !flush(
+                self,
+                &left_batch,
+                &mut cand_left,
+                &mut cand_right,
+                &mut cand_absent,
+                &mut final_left,
+                &mut final_right,
+                &mut any_passed,
+                &mut residual_error,
+            ) {
+                break 'rows;
+            }
+            if !any_passed && is_left_join {
+                final_left.push(row_u32);
+                final_right.push(NO_ROW);
+            }
+        }
+
+        self.finish_residual_output(&mut left_batch, &final_left, &final_right, residual_error)
+    }
+
+    /// Evaluate `residual` across `(left_batch × self.table)` absent-key candidate pairs in small
+    /// bounded chunks for Grace Hash Join, recording the earliest failing `(left_seq, right_seq)`
+    /// into `error_state` without emitting any rows.
+    pub(super) fn check_grace_absent_batch_errors(
+        &self,
+        left_batch: &ColumnBatch,
+        left_seq_col: usize,
+        error_state: &mut GraceErrorState,
+    ) {
+        const CHUNK: usize = 256;
+        let Some(residual) = self.residual.as_ref() else {
+            return;
+        };
+        let TypedColumn::Int64 { data: lseq_data, .. } = &left_batch.columns[left_seq_col] else {
+            unreachable!("grace left sequence column is always Int64");
+        };
+        let mut cand_left: Vec<u32> = Vec::with_capacity(CHUNK);
+        let mut cand_right: Vec<u32> = Vec::with_capacity(CHUNK);
+        let mut cand_rseq: Vec<u32> = Vec::with_capacity(CHUNK);
+
+        for row in 0..left_batch.len {
+            if !left_batch.selection.is_active(row, left_batch.len) {
+                continue;
+            }
+            let left_seq = lseq_data[row] as u64;
+            if error_state.exceeds_cutoff_at(left_seq, 0) {
+                break;
+            }
+            cand_left.clear();
+            cand_right.clear();
+            cand_rseq.clear();
+            let mut failed = false;
+            for r in 0..self.table.rows as u32 {
+                let rseq = self.right_row_seq(r).unwrap_or(r);
+                if error_state.exceeds_cutoff_at(left_seq, rseq) {
+                    continue;
+                }
+                if !self.equi_keys_not_false(left_batch, row, r as usize) {
+                    continue;
+                }
+                cand_left.push(row as u32);
+                cand_right.push(r);
+                cand_rseq.push(rseq);
+                if cand_left.len() >= CHUNK {
+                    let cand_batch = self.materialize_residual_candidates(left_batch, &cand_left, &cand_right);
+                    if let Err(failure) = evaluate_batch_predicate_in_row_order_scoped(
+                        residual,
+                        &cand_batch,
+                        &self.plan.residual_scopes,
+                        &self.variables,
+                        &self.registry,
+                    ) {
+                        error_state.record_at(left_seq, cand_rseq[failure.failed_row], failure.error);
+                        failed = true;
+                        break;
+                    }
+                    cand_left.clear();
+                    cand_right.clear();
+                    cand_rseq.clear();
+                }
+            }
+            if !failed && !cand_left.is_empty() {
+                let cand_batch = self.materialize_residual_candidates(left_batch, &cand_left, &cand_right);
+                if let Err(failure) = evaluate_batch_predicate_in_row_order_scoped(
+                    residual,
+                    &cand_batch,
+                    &self.plan.residual_scopes,
+                    &self.variables,
+                    &self.registry,
+                ) {
+                    error_state.record_at(left_seq, cand_rseq[failure.failed_row], failure.error);
+                }
+            }
+        }
+    }
 }
 
 impl BatchStream for BatchHashJoinOperator {
-    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
-        vec![crate::execution::plan_trace::PlanChild::Batch(self.left.as_ref())]
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        join_plan_children(Some(PlanChild::Batch(self.left.as_ref())), self.right_plan.as_ref())
     }
 
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {

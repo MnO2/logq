@@ -350,7 +350,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // shuffle: Fisher-Yates shuffle using the shared thread-local SplitMix64 PRNG.
-    registry.register(FunctionDef {
+    registry.register_volatile(FunctionDef {
         name: "shuffle".to_string(),
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
@@ -568,9 +568,27 @@ mod tests {
     #[test]
     fn test_slice_out_of_bounds() {
         let r = make_registry();
+        let arr = int_array(&[10, 20, 30]);
         assert_eq!(
-            r.call("slice", &[int_array(&[10, 20, 30]), Value::Int(2), Value::Int(10)]),
+            r.call("slice", &[arr.clone(), Value::Int(2), Value::Int(10)]),
             Ok(int_array(&[20, 30]))
+        );
+        // `start < 1` and `length <= 0` return empty arrays (negative `start` does not count from end).
+        assert_eq!(
+            r.call("slice", &[arr.clone(), Value::Int(-1), Value::Int(1)]),
+            Ok(Value::Array(vec![]))
+        );
+        assert_eq!(
+            r.call("slice", &[arr.clone(), Value::Int(0), Value::Int(2)]),
+            Ok(Value::Array(vec![]))
+        );
+        assert_eq!(
+            r.call("slice", &[arr.clone(), Value::Int(1), Value::Int(0)]),
+            Ok(Value::Array(vec![]))
+        );
+        assert_eq!(
+            r.call("slice", &[arr, Value::Int(1), Value::Int(-2)]),
+            Ok(Value::Array(vec![]))
         );
     }
 

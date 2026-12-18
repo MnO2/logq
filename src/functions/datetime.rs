@@ -815,7 +815,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // now: returns current DateTime
-    registry.register(FunctionDef {
+    registry.register_volatile(FunctionDef {
         name: "now".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,

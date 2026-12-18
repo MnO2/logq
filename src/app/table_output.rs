@@ -8,8 +8,8 @@
 //! temporary storage when results exceed the memory cap so `--max-memory` stays bounded.
 
 use super::diagnostics::render_runtime_error;
-use super::output::{JsonValue, dedup_last_occurrence, json_output_columns, write_compact_float};
-use super::row_buffer::{Cells, RowBuffer, cells_bytes};
+use super::output::{JsonValue, json_output_columns, write_compact_float};
+use super::row_buffer::{Cells, RowBuffer};
 use super::{AppError, AppResult};
 use crate::common::types::Value;
 use crate::execution::batch::{ColumnBatch, ColumnValueRef, TypedColumn};
@@ -295,10 +295,7 @@ impl TableCollector {
             }
             self.widths[idx] = self.widths[idx].max(cell_visual_width(cell));
         }
-        let row_bytes = cells_bytes(&row);
-        self.rows
-            .push(row, row_bytes)
-            .map_err(|e| render_runtime_error(query, e))
+        self.rows.push(row).map_err(|e| render_runtime_error(query, e))
     }
 
     fn push_record(&mut self, record: &Record, query: &str) -> AppResult<()> {
@@ -397,12 +394,6 @@ pub(super) fn write_table_stream<W: Write>(
 
     match stream {
         ExecutionStream::Batches(mut batches) => {
-            if collector.columns.is_empty() {
-                let schema_names = dedup_last_occurrence(batches.schema().names.clone());
-                for name in schema_names {
-                    collector.ensure_column(&name);
-                }
-            }
             while let Some(batch) = batches.next_batch().map_err(|e| render_runtime_error(query, e))? {
                 collector.push_batch(&batch, query)?;
             }

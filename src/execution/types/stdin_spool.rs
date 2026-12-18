@@ -20,8 +20,12 @@ impl Node {
     pub(crate) fn stdin_reads(&self) -> usize {
         fn named(n: &Named) -> usize {
             match n {
-                Named::Expression(e, _) => expression(e),
-                Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => 0,
+                Named::Expression(e, _) | Named::Hidden(e, _) => expression(e),
+                Named::Star
+                | Named::DropHidden(_)
+                | Named::QualifiedStar(_)
+                | Named::TagSlotGroup(_)
+                | Named::CollapseSlots(_) => 0,
             }
         }
         fn expression(e: &Expression) -> usize {
@@ -41,7 +45,7 @@ impl Node {
         }
         fn formula(f: &Formula) -> usize {
             match f {
-                Formula::Constant(_) => 0,
+                Formula::Constant(_) | Formula::SlotGroupIs(_) => 0,
                 Formula::And(l, r) | Formula::Or(l, r) => formula(l) + formula(r),
                 Formula::Not(inner) => formula(inner),
                 Formula::Predicate(_, l, r)
@@ -91,8 +95,8 @@ impl Node {
             | Node::Offset(_, child)
             | Node::OrderBy(_, _, child)
             | Node::Distinct(child)
-            | Node::Alias(_, _, child) => child.stdin_reads(),
-            Node::CrossJoin(l, r) | Node::Union(l, r) | Node::Intersect(l, r, _) | Node::Except(l, r, _) => {
+            | Node::Alias(_, _, _, child) => child.stdin_reads(),
+            Node::CrossJoin(l, r) | Node::Union(l, r, _) | Node::Intersect(l, r, _, _) | Node::Except(l, r, _, _) => {
                 l.stdin_reads() + r.stdin_reads()
             }
             Node::LeftJoin(l, r, on) | Node::RightJoin(l, r, on) | Node::FullJoin(l, r, on) => {
@@ -111,7 +115,12 @@ impl Node {
         fn rewrite_named(n: &Named, path: &Path) -> Named {
             match n {
                 Named::Expression(e, name) => Named::Expression(rewrite_expr(e, path), name.clone()),
-                Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => n.clone(),
+                Named::Hidden(e, name) => Named::Hidden(rewrite_expr(e, path), name.clone()),
+                Named::Star
+                | Named::DropHidden(_)
+                | Named::QualifiedStar(_)
+                | Named::TagSlotGroup(_)
+                | Named::CollapseSlots(_) => n.clone(),
             }
         }
         fn rewrite_expr(e: &Expression, path: &Path) -> Expression {
@@ -141,6 +150,7 @@ impl Node {
         fn rewrite_formula(f: &Formula, path: &Path) -> Formula {
             match f {
                 Formula::Constant(b) => Formula::Constant(*b),
+                Formula::SlotGroupIs(gid) => Formula::SlotGroupIs(*gid),
                 Formula::And(l, r) => {
                     Formula::And(Box::new(rewrite_formula(l, path)), Box::new(rewrite_formula(r, path)))
                 }
@@ -255,9 +265,10 @@ impl Node {
                 Box::new(child.with_stdin_rewritten_to_file(path)),
             ),
             Node::Distinct(child) => Node::Distinct(Box::new(child.with_stdin_rewritten_to_file(path))),
-            Node::Alias(alias, preserve, child) => Node::Alias(
+            Node::Alias(alias, preserve, allow_bare, child) => Node::Alias(
                 alias.clone(),
                 *preserve,
+                *allow_bare,
                 Box::new(child.with_stdin_rewritten_to_file(path)),
             ),
             Node::Unnest {
@@ -307,19 +318,22 @@ impl Node {
                 residual: residual.as_deref().map(|f| Box::new(rewrite_formula(f, path))),
                 join_type: *join_type,
             },
-            Node::Union(l, r) => Node::Union(
+            Node::Union(l, r, align) => Node::Union(
                 Box::new(l.with_stdin_rewritten_to_file(path)),
                 Box::new(r.with_stdin_rewritten_to_file(path)),
+                align.clone(),
             ),
-            Node::Intersect(l, r, all) => Node::Intersect(
+            Node::Intersect(l, r, all, align) => Node::Intersect(
                 Box::new(l.with_stdin_rewritten_to_file(path)),
                 Box::new(r.with_stdin_rewritten_to_file(path)),
                 *all,
+                align.clone(),
             ),
-            Node::Except(l, r, all) => Node::Except(
+            Node::Except(l, r, all, align) => Node::Except(
                 Box::new(l.with_stdin_rewritten_to_file(path)),
                 Box::new(r.with_stdin_rewritten_to_file(path)),
                 *all,
+                align.clone(),
             ),
         }
     }

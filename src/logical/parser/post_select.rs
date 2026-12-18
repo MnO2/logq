@@ -2,12 +2,14 @@
 
 use super::PlanCtx;
 use super::binder::{
-    check_not_correlated, derive_plan_ctx, fixed_schema_for_ctx, map_order_expr_columns, parsing_with_aliases,
-    push_hidden_expr, rewrite_scan_order_expr_for_post, scan_order_expr_needs_post, validate_input_column,
+    check_not_correlated, derive_plan_ctx, fixed_schema_for_ctx, input_first_path_fallback, map_order_expr_columns,
+    parsing_with_aliases, push_hidden_expr, rewrite_scan_order_expr_for_post, scan_order_expr_needs_post,
+    validate_input_column,
 };
 use super::error::{ParseError, ParseResult};
 use super::expr::{parse_ordering, parse_value_expression_ctx};
 use super::group_by::SelectPlanState;
+use crate::common::types::SlotCollapseRule;
 use crate::common::unnamed_column;
 use crate::execution::log_schema::LogSchema;
 use crate::logical::{order_by, types};
@@ -23,21 +25,25 @@ pub(super) struct PostSelectClauses<'a> {
     /// True for `Query::Ordered` (set operations / parenthesized queries) where `ORDER BY`
     /// evaluates strictly on the child query's output rows rather than raw table inputs.
     pub(super) post_only_scope: bool,
+    /// Pending internal slot-group collapse rules for an enclosing set operation's dynamic
+    /// `Query::Ordered` child, rewritten using `Formula::SlotGroupIs` so sorting resolves tagged
+    /// rows by provenance without touching untagged user columns.
+    pub(super) pending_collapse_rules: &'a [SlotCollapseRule],
     /// Hidden aggregate or unselected `GROUP BY` columns kept alive through `HAVING` for
     /// `ORDER BY` expressions.
     pub(super) order_agg_hidden: Vec<String>,
-    /// Output-column metadata for unselected `GROUP BY` keys carried in `order_agg_hidden`,
-    /// enabling qualified `ORDER BY a.k` resolution without leaking them into visible output.
-    pub(super) order_hidden_keys: Vec<order_by::OutputColumn>,
     /// Output column names in `SELECT` clause order for aggregate queries, so positional
     /// `ORDER BY 1, 2` follows `SELECT` order even when aggregates precede `GROUP BY` keys.
     pub(super) positional_names: Option<Vec<String>>,
+    /// Distinct internal slot names 1-to-1 with `output_columns` when a set-operation branch has
+    /// duplicate aliases and must preserve every positional column through `DISTINCT` / `ORDER BY`
+    /// / `LIMIT` before outer alignment.
+    pub(super) slot_names: Option<&'a [String]>,
     /// Local `FROM` table aliases of this query block (disambiguates `table_alias.col` vs
     /// `computed_alias.sub` in `ORDER BY`).
     pub(super) table_aliases: &'a HashSet<String>,
-    /// Input column names statically referenced in `WHERE`, `SELECT`, or `JOIN ON`, used to
-    /// distinguish known input columns from newly introduced `SELECT` aliases on dynamic schemas.
-    pub(super) referenced_input_columns: &'a HashSet<String>,
+    /// Sole table alias when `FROM` is a single simple table, allowing `t.col` == `col`.
+    pub(super) bare_table: Option<&'a str>,
 }
 
 /// The number of columns a plan returns when its SELECT list fixes it (no `*`), as
@@ -45,7 +51,7 @@ pub(super) struct PostSelectClauses<'a> {
 pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     match node {
         types::Node::Map(named_list, _) => {
-            (!named_list.iter().any(types::Named::is_wildcard)).then_some(named_list.len())
+            (!named_list.iter().any(types::Named::is_non_expression)).then_some(named_list.len())
         }
         types::Node::GroupBy(keys, aggregates, _) => Some(keys.len() + aggregates.len()),
         types::Node::Filter(_, child)
@@ -53,92 +59,11 @@ pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
         | types::Node::Offset(_, child)
         | types::Node::OrderBy(_, _, child)
         | types::Node::Distinct(child) => output_arity(child),
-        types::Node::Union(left, _) | types::Node::Intersect(left, _, _) | types::Node::Except(left, _, _) => {
-            output_arity(left)
+        types::Node::Union(left, right, _) => {
+            crate::common::union_single_column_arity(output_arity(left), output_arity(right))
         }
+        types::Node::Intersect(left, _, _, _) | types::Node::Except(left, _, _, _) => output_arity(left),
         _ => None,
-    }
-}
-
-/// Static output column shape of a query node for outer `ORDER BY` and set-op alignment.
-pub(super) enum NodeOutputColumns {
-    /// Uniform known column list across all emitted rows.
-    Uniform(Vec<order_by::OutputColumn>),
-    /// Dynamic schema (e.g. `SELECT *`).
-    Dynamic,
-}
-
-pub(super) fn output_columns_of_node(node: &types::Node) -> NodeOutputColumns {
-    match node {
-        types::Node::Map(named_list, _) => {
-            if named_list.is_empty() || named_list.iter().any(types::Named::is_wildcard) {
-                return NodeOutputColumns::Dynamic;
-            }
-            NodeOutputColumns::Uniform(
-                named_list
-                    .iter()
-                    .enumerate()
-                    .map(|(position, named)| match named {
-                        types::Named::Expression(_, name) => {
-                            let col_name = name.clone().unwrap_or_else(|| unnamed_column(position));
-                            let path = PathExpr::new(vec![PathSegment::AttrName(col_name.clone())]);
-                            order_by::OutputColumn {
-                                name: col_name,
-                                path: Some(path),
-                                expr: None,
-                            }
-                        }
-                        types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
-                            unreachable!()
-                        }
-                    })
-                    .collect(),
-            )
-        }
-        types::Node::GroupBy(fields, aggregates, _) => {
-            let mut cols: Vec<order_by::OutputColumn> = fields
-                .iter()
-                .map(|field| {
-                    let name = field.unwrap_last();
-                    let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
-                    order_by::OutputColumn {
-                        name,
-                        path: Some(path),
-                        expr: None,
-                    }
-                })
-                .collect();
-            for (index, aggregate) in aggregates.iter().enumerate() {
-                let name = aggregate
-                    .name_opt
-                    .clone()
-                    .unwrap_or_else(|| unnamed_column(fields.len() + index));
-                let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
-                cols.push(order_by::OutputColumn {
-                    name,
-                    path: Some(path),
-                    expr: None,
-                });
-            }
-            NodeOutputColumns::Uniform(cols)
-        }
-        types::Node::Filter(_, child)
-        | types::Node::Distinct(child)
-        | types::Node::Limit(_, child)
-        | types::Node::Offset(_, child)
-        | types::Node::OrderBy(_, _, child) => output_columns_of_node(child),
-        types::Node::Union(left, right)
-        | types::Node::Intersect(left, right, _)
-        | types::Node::Except(left, right, _) => match (output_columns_of_node(left), output_columns_of_node(right)) {
-            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Uniform(_)) => NodeOutputColumns::Uniform(lcols),
-            (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Dynamic)
-                if !matches!(node, types::Node::Union(..)) =>
-            {
-                NodeOutputColumns::Uniform(lcols)
-            }
-            _ => NodeOutputColumns::Dynamic,
-        },
-        _ => NodeOutputColumns::Dynamic,
     }
 }
 
@@ -154,7 +79,7 @@ pub(super) fn build_output_columns(
             let keys = state
                 .resolved_group_by
                 .iter()
-                .map(|(name, expression)| order_by::OutputColumn::new(name.clone(), expression));
+                .map(|key| order_by::OutputColumn::new(key.name.clone(), &key.expr));
             let aggregates =
                 state
                     .named_aggregates
@@ -181,7 +106,12 @@ pub(super) fn build_output_columns(
                         name.clone().unwrap_or_else(|| unnamed_column(position)),
                         expression,
                     ),
-                    types::Named::Star | types::Named::StarExcept(_) | types::Named::QualifiedStar(_) => {
+                    types::Named::Star
+                    | types::Named::Hidden(_, _)
+                    | types::Named::DropHidden(_)
+                    | types::Named::QualifiedStar(_)
+                    | types::Named::TagSlotGroup(_)
+                    | types::Named::CollapseSlots(_) => {
                         unreachable!("a SELECT list without `*`")
                     }
                 })
@@ -241,7 +171,11 @@ impl DynamicStarScope {
                         let name = name_opt.clone().unwrap_or_else(|| unnamed_column(pos));
                         explicit_outputs.push(order_by::OutputColumn::new(name, expr));
                     }
-                    types::Named::Star | types::Named::StarExcept(_) => {}
+                    types::Named::Star
+                    | types::Named::Hidden(_, _)
+                    | types::Named::DropHidden(_)
+                    | types::Named::TagSlotGroup(_)
+                    | types::Named::CollapseSlots(_) => {}
                 }
             }
             Self::QualifiedStarOnly {
@@ -266,16 +200,17 @@ impl DynamicStarScope {
 struct OrderByBinder<'a> {
     plan_ctx: &'a PlanCtx<'a>,
     output_columns: Option<&'a [order_by::OutputColumn]>,
+    column_index: Option<order_by::ColumnIndex<'a>>,
     positional_names: &'a Option<Vec<String>>,
+    slot_names: Option<&'a [String]>,
     order_agg_hidden: &'a [String],
-    order_hidden_keys: &'a [order_by::OutputColumn],
     table_aliases: &'a HashSet<String>,
-    referenced_input_columns: &'a HashSet<String>,
+    bare_table: Option<&'a str>,
     fixed_schema: Option<LogSchema>,
     distinct: bool,
     aggregate: bool,
-    post_only_scope: bool,
     post_scope_only: bool,
+    pending_collapse_rewriter: super::setop::PendingCollapseRewriter,
     star_scope: DynamicStarScope,
     /// Input expressions projected as hidden columns inside the SELECT `Map`.
     select_hidden: Vec<(types::Expression, String)>,
@@ -283,12 +218,59 @@ struct OrderByBinder<'a> {
     post_hidden: Vec<(types::Expression, String)>,
     /// Augmented aliases visible when parsing post-output expressions.
     post_aliases: std::collections::HashSet<String>,
-    /// Hidden column names to strip via `StarExcept` when output schema is dynamic.
-    star_excluded: Vec<String>,
+    /// Out-of-band hidden key names to remove via `Named::DropHidden` when output schema is dynamic.
+    dynamic_hidden_names: Vec<String>,
 }
 
 impl<'a> OrderByBinder<'a> {
+    fn map_output_path(&self, path: PathExpr) -> PathExpr {
+        let (Some(slots), Some(columns)) = (self.slot_names, self.output_columns) else {
+            return path;
+        };
+        let first = match path.path_segments.first() {
+            Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) => name.as_str(),
+            _ => return path,
+        };
+        let idx = self
+            .column_index
+            .as_ref()
+            .and_then(|ci| ci.last(first))
+            .or_else(|| columns.iter().rposition(|c| c.name == first));
+        match idx {
+            Some(idx) => super::super::expr_match::with_root(&path, &slots[idx]),
+            None => path,
+        }
+    }
+
+    /// Under `DISTINCT` / `GROUP BY` / `Query::Ordered`, raw input columns are no longer in scope.
+    /// An array-indexed alias path (`SELECT v AS z ... ORDER BY z[0]`) cannot name a table
+    /// qualifier, so resolve it against the matching output column (matching DuckDB and computed
+    /// aliases like `split(s, ',') AS z`), while keeping dotted `m AS n ... ORDER BY n.x` rejected.
+    fn resolve_post_scope_array_alias(&self, key: &PathExpr) -> Option<PathExpr> {
+        let PathSegment::ArrayIndex(first, _) = key.path_segments.first()? else {
+            return None;
+        };
+        let columns = self.output_columns?;
+        let idx = self.column_index.as_ref()?.last(first)?;
+        let target = self
+            .slot_names
+            .filter(|s| s.len() == columns.len())
+            .map_or(columns[idx].name.as_str(), |s| s[idx].as_str());
+        Some(super::super::expr_match::with_root(key, target))
+    }
+
     fn resolve_positional_term(&mut self, pos: i64) -> ParseResult<PathExpr> {
+        if let Some(slots) = self.slot_names {
+            if pos < 1 || (pos as usize) > slots.len() {
+                return Err(ParseError::InvalidOrderBy(format!(
+                    "ORDER BY position {pos} is out of range (1..={})",
+                    slots.len()
+                )));
+            }
+            return Ok(PathExpr::new(vec![PathSegment::AttrName(
+                slots[(pos as usize) - 1].clone(),
+            )]));
+        }
         if let Some(names) = self.positional_names {
             if pos < 1 || (pos as usize) > names.len() {
                 return Err(ParseError::InvalidOrderBy(format!(
@@ -317,32 +299,40 @@ impl<'a> OrderByBinder<'a> {
         if is_effective || self.post_scope_only {
             Ok(PathExpr::new(vec![PathSegment::AttrName(target.name.clone())]))
         } else if let Some(ref expr) = target.expr {
+            let deduplicate = expr.is_deterministic(&self.plan_ctx.parsing.registry);
             Ok(push_hidden_expr(
                 &mut self.select_hidden,
                 expr.clone(),
                 columns,
                 self.order_agg_hidden,
                 "__order_",
+                deduplicate,
             ))
         } else {
             Ok(PathExpr::new(vec![PathSegment::AttrName(target.name.clone())]))
         }
     }
 
-    fn project_star_input(&mut self, path: &PathExpr) -> PathExpr {
-        let hidden = push_hidden_expr(
-            &mut self.select_hidden,
-            types::Expression::Variable(path.clone()),
-            &[],
-            self.order_agg_hidden,
-            "\u{0}__logq_order_in_",
-        );
-        let name = hidden.unwrap_last();
-        self.post_aliases.insert(name.clone());
-        if !self.star_excluded.contains(&name) {
-            self.star_excluded.push(name);
+    /// Store a hidden sort expression in `Record::hidden` (out-of-band from user `variables`) and
+    /// return a [`PathSegment::Hidden`] path targeting it so arbitrary JSON keys (including
+    /// `\u0000`) are never overwritten or deleted.
+    fn push_dynamic_hidden(&mut self, in_select: bool, expr: types::Expression, prefix: &str) -> PathExpr {
+        let target = if in_select {
+            &mut self.select_hidden
+        } else {
+            &mut self.post_hidden
+        };
+        let deduplicate = expr.is_deterministic(&self.plan_ctx.parsing.registry);
+        let path = push_hidden_expr(target, expr, &[], &self.dynamic_hidden_names, prefix, deduplicate);
+        let name = path.unwrap_last();
+        if !self.dynamic_hidden_names.contains(&name) {
+            self.dynamic_hidden_names.push(name.clone());
         }
-        hidden
+        PathExpr::new(vec![PathSegment::Hidden(name)])
+    }
+
+    fn project_star_input(&mut self, path: &PathExpr) -> PathExpr {
+        self.push_dynamic_hidden(true, types::Expression::Variable(path.clone()), "__order_in_")
     }
 
     fn rewrite_qualified_star_order_expr(
@@ -363,9 +353,9 @@ impl<'a> OrderByBinder<'a> {
                     return Ok(ast::Expression::Column(hidden));
                 }
                 validate_input_column(self.plan_ctx, path)?;
-                let hidden = self.project_star_input(path);
                 let is_bare = matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
                 if output_first_bare && is_bare {
+                    let hidden = self.project_star_input(path);
                     Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
                         operand: None,
                         branches: vec![(
@@ -375,14 +365,7 @@ impl<'a> OrderByBinder<'a> {
                         else_expr: Some(Box::new(ast::Expression::Column(hidden))),
                     }))
                 } else {
-                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
-                        operand: None,
-                        branches: vec![(
-                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
-                            ast::Expression::Column(hidden),
-                        )],
-                        else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
-                    }))
+                    Ok(input_first_path_fallback(path, &mut |p| self.project_star_input(p)))
                 }
             }
             other => other
@@ -394,19 +377,10 @@ impl<'a> OrderByBinder<'a> {
     fn push_star_post_expr(&mut self, rewritten: &ast::Expression) -> ParseResult<PathExpr> {
         let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
         let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
-        let logical_expr = *parse_value_expression_ctx(&post_ctx, rewritten)?;
-        let path = push_hidden_expr(
-            &mut self.post_hidden,
-            logical_expr,
-            &[],
-            self.order_agg_hidden,
-            "\u{0}__logq_order_post_",
-        );
-        let name = path.unwrap_last();
-        if !self.star_excluded.contains(&name) {
-            self.star_excluded.push(name);
-        }
-        Ok(path)
+        let logical_expr = self
+            .pending_collapse_rewriter
+            .rewrite_expr(*parse_value_expression_ctx(&post_ctx, rewritten)?);
+        Ok(self.push_dynamic_hidden(false, logical_expr, "__order_post_"))
     }
 
     fn resolve_distinct_star_path(&self, path: &PathExpr) -> ParseResult<PathExpr> {
@@ -424,9 +398,12 @@ impl<'a> OrderByBinder<'a> {
                         } => {
                             if expanded_aliases.contains(alias) {
                                 Ok(PathExpr::new(path.path_segments[1..].to_vec()))
-                            } else if let order_by::OrderKey::Output(resolved) =
-                                order_by::resolve_with_aliases(explicit_outputs, path, self.table_aliases)
-                            {
+                            } else if let order_by::OrderKey::Output(resolved) = order_by::resolve_with_aliases(
+                                explicit_outputs,
+                                path,
+                                self.table_aliases,
+                                self.bare_table,
+                            ) {
                                 Ok(resolved)
                             } else {
                                 Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
@@ -441,92 +418,126 @@ impl<'a> OrderByBinder<'a> {
         Ok(path.clone())
     }
 
+    fn is_hidden_order_path(&self, path: &PathExpr) -> bool {
+        let Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) = path.path_segments.first() else {
+            return false;
+        };
+        if self.order_agg_hidden.iter().any(|h| h == name) {
+            return true;
+        }
+        if let (Some(slots), Some(columns)) = (self.slot_names, self.output_columns) {
+            return slots
+                .iter()
+                .zip(columns.iter())
+                .any(|(slot, col)| slot != &col.name && slot == name);
+        }
+        false
+    }
+
     fn resolve_column_term(&mut self, key: PathExpr) -> ParseResult<PathExpr> {
-        let is_hidden_agg = matches!(
-            key.path_segments.as_slice(),
-            [PathSegment::AttrName(name)] if self.order_agg_hidden.iter().any(|h| h == name)
-        );
-        if is_hidden_agg {
+        if self.is_hidden_order_path(&key) {
             return Ok(key);
         }
         let Some(columns) = self.output_columns else {
             if self.distinct {
                 return self.resolve_distinct_star_path(&key);
             }
-            if self.star_scope.is_qualified_star_only() {
-                check_not_correlated(self.plan_ctx, &key)?;
+            if self.star_scope.is_qualified_star_only()
+                || (matches!(self.star_scope, DynamicStarScope::StarWithExtras)
+                    && !matches!(key.path_segments.as_slice(), [PathSegment::AttrName(_)]))
+            {
                 let is_table_qualified = key.path_segments.len() >= 2
                     && matches!(
                         key.path_segments.first(),
                         Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
                     );
-                if is_table_qualified {
-                    return Ok(self.project_star_input(&key));
+                if self.star_scope.is_qualified_star_only() {
+                    check_not_correlated(self.plan_ctx, &key)?;
+                    if is_table_qualified {
+                        return Ok(self.project_star_input(&key));
+                    }
+                    let rewritten = self.rewrite_qualified_star_order_expr(&ast::Expression::Column(key), true)?;
+                    return self.push_star_post_expr(&rewritten);
                 }
-                let rewritten = self.rewrite_qualified_star_order_expr(&ast::Expression::Column(key), true)?;
-                return self.push_star_post_expr(&rewritten);
+                if !is_table_qualified {
+                    let rewritten = self.rewrite_qualified_star_order_expr(&ast::Expression::Column(key), true)?;
+                    return self.push_star_post_expr(&rewritten);
+                }
             }
             validate_input_column(self.plan_ctx, &key)?;
+            if self.pending_collapse_rewriter.matches_path(&key) {
+                let logical_expr = self
+                    .pending_collapse_rewriter
+                    .rewrite_expr(types::Expression::Variable(key));
+                return Ok(self.push_dynamic_hidden(false, logical_expr, "__order_post_"));
+            }
             return Ok(key);
         };
-        match order_by::resolve_with_aliases(columns, &key, self.table_aliases) {
+        let index = self
+            .column_index
+            .as_ref()
+            .expect("column_index built whenever output_columns is Some");
+        match order_by::resolve_with_index(
+            columns,
+            index,
+            &key,
+            self.table_aliases,
+            self.bare_table,
+            self.slot_names,
+        ) {
             order_by::OrderKey::Output(path) => Ok(path),
-            order_by::OrderKey::Input if self.aggregate => {
-                if let order_by::OrderKey::Output(path) =
-                    order_by::resolve_with_aliases(self.order_hidden_keys, &key, self.table_aliases)
-                {
-                    Ok(path)
-                } else {
+            order_by::OrderKey::Input if self.post_scope_only => {
+                if let Some(resolved) = self.resolve_post_scope_array_alias(&key) {
+                    return Ok(resolved);
+                }
+                if self.aggregate {
                     Err(ParseError::OrderByNotGrouped(order_by::display(&key)))
+                } else if self.distinct {
+                    Err(ParseError::OrderByNotInDistinct(order_by::display(&key)))
+                } else {
+                    check_not_correlated(self.plan_ctx, &key)?;
+                    Err(ParseError::OrderByNotInOutput(order_by::display(&key)))
                 }
             }
-            order_by::OrderKey::Input if self.distinct => {
-                Err(ParseError::OrderByNotInDistinct(order_by::display(&key)))
-            }
-            order_by::OrderKey::Input if self.post_only_scope => {
-                check_not_correlated(self.plan_ctx, &key)?;
-                Err(ParseError::OrderByNotInOutput(order_by::display(&key)))
-            }
-            order_by::OrderKey::Input => {
-                validate_input_column(self.plan_ctx, &key)?;
-                Ok(push_hidden_expr(
-                    &mut self.select_hidden,
-                    types::Expression::Variable(key),
-                    columns,
-                    self.order_agg_hidden,
-                    "__order_",
-                ))
-            }
+            order_by::OrderKey::Input => self.resolve_scan_expr(ast::Expression::Column(key)),
         }
     }
 
     fn resolve_post_scope_expr(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
         let rewritten = map_order_expr_columns(&expr, &mut |path| {
-            if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
-                if self.order_agg_hidden.iter().any(|h| h == name) {
-                    return Ok(path.clone());
-                }
+            if self.is_hidden_order_path(path) {
+                return Ok(path.clone());
             }
             match self.output_columns {
-                Some(columns) => match order_by::resolve_with_aliases(columns, path, self.table_aliases) {
-                    order_by::OrderKey::Output(resolved) => Ok(resolved),
-                    order_by::OrderKey::Input if self.aggregate => {
-                        if let order_by::OrderKey::Output(resolved) =
-                            order_by::resolve_with_aliases(self.order_hidden_keys, path, self.table_aliases)
-                        {
-                            Ok(resolved)
-                        } else {
-                            Err(ParseError::OrderByNotGrouped(order_by::display(path)))
+                Some(columns) => {
+                    let index = self
+                        .column_index
+                        .as_ref()
+                        .expect("column_index built whenever output_columns is Some");
+                    match order_by::resolve_with_index(
+                        columns,
+                        index,
+                        path,
+                        self.table_aliases,
+                        self.bare_table,
+                        self.slot_names,
+                    ) {
+                        order_by::OrderKey::Output(resolved) => Ok(resolved),
+                        order_by::OrderKey::Input => {
+                            if let Some(resolved) = self.resolve_post_scope_array_alias(path) {
+                                return Ok(resolved);
+                            }
+                            if self.aggregate {
+                                Err(ParseError::OrderByNotGrouped(order_by::display(path)))
+                            } else if self.distinct {
+                                Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
+                            } else {
+                                check_not_correlated(self.plan_ctx, path)?;
+                                Err(ParseError::OrderByNotInOutput(order_by::display(path)))
+                            }
                         }
                     }
-                    order_by::OrderKey::Input if self.distinct => {
-                        Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
-                    }
-                    order_by::OrderKey::Input => {
-                        check_not_correlated(self.plan_ctx, path)?;
-                        Err(ParseError::OrderByNotInOutput(order_by::display(path)))
-                    }
-                },
+                }
                 None => {
                     if self.distinct {
                         self.resolve_distinct_star_path(path)
@@ -539,18 +550,22 @@ impl<'a> OrderByBinder<'a> {
         })?;
         let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
         let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
-        let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
-        let prefix = if self.output_columns.is_none() {
-            "\u{0}__logq_order_post_"
+        let logical_expr = self
+            .pending_collapse_rewriter
+            .rewrite_expr(*parse_value_expression_ctx(&post_ctx, &rewritten)?);
+        if let Some(cols) = self.output_columns {
+            let deduplicate = logical_expr.is_deterministic(&self.plan_ctx.parsing.registry);
+            Ok(push_hidden_expr(
+                &mut self.post_hidden,
+                logical_expr,
+                cols,
+                self.order_agg_hidden,
+                "__order_post_",
+                deduplicate,
+            ))
         } else {
-            "__order_post_"
-        };
-        let cols = self.output_columns.unwrap_or(&[]);
-        let path = push_hidden_expr(&mut self.post_hidden, logical_expr, cols, self.order_agg_hidden, prefix);
-        if self.output_columns.is_none() {
-            self.star_excluded.push(path.unwrap_last());
+            Ok(self.push_dynamic_hidden(false, logical_expr, "__order_post_"))
         }
-        Ok(path)
     }
 
     fn resolve_scan_expr(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
@@ -567,26 +582,10 @@ impl<'a> OrderByBinder<'a> {
             }
             let input_parsing = parsing_with_aliases(self.plan_ctx, std::collections::HashSet::new());
             let input_ctx = derive_plan_ctx(self.plan_ctx, &input_parsing);
-            let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
-            // `SELECT * ... ORDER BY <expr>`: NUL-prefixed hidden column name cannot collide
-            // with any user JSON field (e.g. `__order_post_0`).
-            let target = if self.star_scope.is_pure_star() {
-                &mut self.select_hidden
-            } else {
-                &mut self.post_hidden
-            };
-            let path = push_hidden_expr(
-                target,
-                logical_expr,
-                &[],
-                self.order_agg_hidden,
-                "\u{0}__logq_order_post_",
-            );
-            let name = path.unwrap_last();
-            if !self.star_excluded.contains(&name) {
-                self.star_excluded.push(name);
-            }
-            return Ok(path);
+            let logical_expr = self
+                .pending_collapse_rewriter
+                .rewrite_expr(*parse_value_expression_ctx(&input_ctx, &expr)?);
+            return Ok(self.push_dynamic_hidden(self.star_scope.is_pure_star(), logical_expr, "__order_post_"));
         };
 
         let mut needs_post = false;
@@ -596,7 +595,6 @@ impl<'a> OrderByBinder<'a> {
             self.fixed_schema.as_ref(),
             columns,
             self.table_aliases,
-            self.referenced_input_columns,
             &mut needs_post,
         )?;
         if needs_post {
@@ -605,36 +603,51 @@ impl<'a> OrderByBinder<'a> {
                 self.fixed_schema.as_ref(),
                 columns,
                 self.table_aliases,
-                self.referenced_input_columns,
                 self.order_agg_hidden,
                 &mut self.select_hidden,
                 &mut self.post_aliases,
             )?;
+            let rewritten = if self.slot_names.is_some() {
+                map_order_expr_columns(&rewritten, &mut |path| Ok(self.map_output_path(path.clone())))?
+            } else {
+                rewritten
+            };
             let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
             let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
             let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
+            let deduplicate = logical_expr.is_deterministic(&self.plan_ctx.parsing.registry);
             Ok(push_hidden_expr(
                 &mut self.post_hidden,
                 logical_expr,
                 columns,
                 self.order_agg_hidden,
                 "__order_post_",
+                deduplicate,
             ))
         } else {
             let input_parsing = parsing_with_aliases(self.plan_ctx, std::collections::HashSet::new());
             let input_ctx = derive_plan_ctx(self.plan_ctx, &input_parsing);
             let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
-            if let Some(existing) = order_by::resolve_expression(columns, &logical_expr) {
-                Ok(existing)
-            } else {
-                Ok(push_hidden_expr(
-                    &mut self.select_hidden,
-                    logical_expr,
-                    columns,
-                    self.order_agg_hidden,
-                    "__order_",
-                ))
+            let index = self
+                .column_index
+                .as_ref()
+                .expect("column_index built whenever output_columns is Some");
+            let deterministic = logical_expr.is_deterministic(&self.plan_ctx.parsing.registry);
+            if deterministic {
+                if let Some(existing) =
+                    order_by::resolve_expression_with_index(columns, index, &logical_expr, self.slot_names)
+                {
+                    return Ok(existing);
+                }
             }
+            Ok(push_hidden_expr(
+                &mut self.select_hidden,
+                logical_expr,
+                columns,
+                self.order_agg_hidden,
+                "__order_",
+                deterministic,
+            ))
         }
     }
 
@@ -642,37 +655,35 @@ impl<'a> OrderByBinder<'a> {
     /// column so `BatchOrderByOperator`, `MorselTopNStream`, and external sort spill handle them
     /// natively.
     fn flatten_sort_path(&mut self, sort_path: PathExpr) -> PathExpr {
-        if matches!(sort_path.path_segments.as_slice(), [PathSegment::AttrName(_)]) {
+        if matches!(
+            sort_path.path_segments.as_slice(),
+            [PathSegment::AttrName(_) | PathSegment::Hidden(_)]
+        ) {
             return sort_path;
         }
-        let prefix = if self.output_columns.is_none() {
-            "\u{0}__logq_order_path_"
-        } else {
-            "__order_path_"
-        };
-        let cols = self.output_columns.unwrap_or(&[]);
         let is_table_qualified = matches!(
             sort_path.path_segments.first(),
             Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
         );
-        let target = if (!self.post_scope_only && self.star_scope.is_pure_star())
-            || (!self.post_scope_only && self.output_columns.is_none() && is_table_qualified)
-        {
-            &mut self.select_hidden
+        let in_select = (!self.post_scope_only && self.star_scope.is_pure_star())
+            || (!self.post_scope_only && self.output_columns.is_none() && is_table_qualified);
+        if let Some(cols) = self.output_columns {
+            let target = if in_select {
+                &mut self.select_hidden
+            } else {
+                &mut self.post_hidden
+            };
+            push_hidden_expr(
+                target,
+                types::Expression::Variable(sort_path),
+                cols,
+                self.order_agg_hidden,
+                "__order_path_",
+                true,
+            )
         } else {
-            &mut self.post_hidden
-        };
-        let path = push_hidden_expr(
-            target,
-            types::Expression::Variable(sort_path),
-            cols,
-            self.order_agg_hidden,
-            prefix,
-        );
-        if self.output_columns.is_none() {
-            self.star_excluded.push(path.unwrap_last());
+            self.push_dynamic_hidden(in_select, types::Expression::Variable(sort_path), "__order_path_")
         }
-        path
     }
 
     fn resolve_term(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
@@ -696,22 +707,24 @@ impl<'a> OrderByBinder<'a> {
         column_names: &[PathExpr],
         need_strip_visible: &mut bool,
     ) -> (types::Node, Vec<String>) {
+        let is_dynamic_output = self.output_columns.is_none();
         let select_hidden_names: Vec<String> = self.select_hidden.iter().map(|(_, n)| n.clone()).collect();
         if !self.select_hidden.is_empty() {
             let types::Node::Map(named_list, _) = &mut root else {
                 unreachable!("a SELECT list without aggregates or DISTINCT is the plan's top Map");
             };
-            named_list.extend(
-                self.select_hidden
-                    .into_iter()
-                    .map(|(expr, name)| types::Named::Expression(expr, Some(name))),
-            );
+            named_list.extend(self.select_hidden.into_iter().map(|(expr, name)| {
+                if is_dynamic_output {
+                    types::Named::Hidden(expr, name)
+                } else {
+                    types::Named::Expression(expr, Some(name))
+                }
+            }));
             *need_strip_visible = true;
         }
         if !self.post_hidden.is_empty() {
-            let mut map_items = match self.output_columns {
-                Some(columns) => {
-                    let mut items = order_by::visible(columns);
+            let mut map_items = match visible_projection(self.slot_names, self.output_columns) {
+                Some(mut items) => {
                     for name in self.order_agg_hidden.iter().chain(select_hidden_names.iter()) {
                         let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
                         if column_names.contains(&path) {
@@ -725,15 +738,40 @@ impl<'a> OrderByBinder<'a> {
                 }
                 None => vec![types::Named::Star],
             };
-            map_items.extend(
-                self.post_hidden
-                    .into_iter()
-                    .map(|(expr, name)| types::Named::Expression(expr, Some(name))),
-            );
+            map_items.extend(self.post_hidden.into_iter().map(|(expr, name)| {
+                if is_dynamic_output {
+                    types::Named::Hidden(expr, name)
+                } else {
+                    types::Named::Expression(expr, Some(name))
+                }
+            }));
             root = types::Node::Map(map_items, Box::new(root));
             *need_strip_visible = true;
         }
-        (root, self.star_excluded)
+        (root, self.dynamic_hidden_names)
+    }
+}
+
+/// Build the projection preserving visible output columns (either distinct set-op physical slots
+/// or deduplicated `order_by::visible` columns), returning `None` for dynamic (`*`) schemas.
+fn visible_projection(
+    slot_names: Option<&[String]>,
+    output_columns: Option<&[order_by::OutputColumn]>,
+) -> Option<Vec<types::Named>> {
+    if let Some(slots) = slot_names {
+        Some(
+            slots
+                .iter()
+                .map(|name| {
+                    types::Named::Expression(
+                        types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
+                        Some(name.clone()),
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        output_columns.map(order_by::visible)
     }
 }
 
@@ -748,12 +786,15 @@ pub(super) fn apply_order_offset_limit(
     }
 
     let mut need_strip_visible = !clauses.order_agg_hidden.is_empty();
-    let mut star_excluded: Vec<String> = clauses.order_agg_hidden.clone();
+    let mut dynamic_hidden_names: Vec<String> = Vec::new();
 
     if let Some(order_by_expr) = clauses.order_by {
         let mut post_aliases = plan_ctx.parsing.query_aliases.clone();
         for col in output_columns.unwrap_or(&[]) {
             post_aliases.insert(col.name.clone());
+        }
+        for name in clauses.slot_names.unwrap_or(&[]) {
+            post_aliases.insert(name.clone());
         }
         for name in &clauses.order_agg_hidden {
             post_aliases.insert(name.clone());
@@ -768,21 +809,24 @@ pub(super) fn apply_order_offset_limit(
         let mut binder = OrderByBinder {
             plan_ctx,
             output_columns,
+            column_index: output_columns.map(order_by::ColumnIndex::new),
             positional_names: &clauses.positional_names,
+            slot_names: clauses.slot_names,
             order_agg_hidden: &clauses.order_agg_hidden,
-            order_hidden_keys: &clauses.order_hidden_keys,
             table_aliases: clauses.table_aliases,
-            referenced_input_columns: clauses.referenced_input_columns,
+            bare_table: clauses.bare_table,
             fixed_schema: fixed_schema_for_ctx(plan_ctx),
             distinct: clauses.distinct,
             aggregate: clauses.aggregate,
-            post_only_scope: clauses.post_only_scope,
             post_scope_only,
+            pending_collapse_rewriter: super::setop::PendingCollapseRewriter::from_rules(
+                clauses.pending_collapse_rules,
+            ),
             star_scope,
             select_hidden: Vec::new(),
             post_hidden: Vec::new(),
             post_aliases,
-            star_excluded,
+            dynamic_hidden_names,
         };
 
         let mut column_names = Vec::with_capacity(order_by_expr.ordering_terms.len());
@@ -792,9 +836,9 @@ pub(super) fn apply_order_offset_limit(
             column_names.push(binder.resolve_term(ordering_term.expr)?);
         }
 
-        let (next_root, updated_excluded) =
+        let (next_root, updated_hidden) =
             binder.attach_hidden_projections(root, &column_names, &mut need_strip_visible);
-        star_excluded = updated_excluded;
+        dynamic_hidden_names = updated_hidden;
         root = types::Node::OrderBy(column_names, orderings, Box::new(next_root));
     }
 
@@ -810,10 +854,10 @@ pub(super) fn apply_order_offset_limit(
 
     // Above LIMIT, so `LIMIT` over `ORDER BY` stays one top-N operator.
     if need_strip_visible {
-        if let Some(columns) = output_columns {
-            root = types::Node::Map(order_by::visible(columns), Box::new(root));
-        } else if !star_excluded.is_empty() {
-            root = types::Node::Map(vec![types::Named::StarExcept(star_excluded)], Box::new(root));
+        if let Some(visible_items) = visible_projection(clauses.slot_names, output_columns) {
+            root = types::Node::Map(visible_items, Box::new(root));
+        } else if !dynamic_hidden_names.is_empty() {
+            root = types::Node::Map(vec![types::Named::DropHidden(dynamic_hidden_names)], Box::new(root));
         }
     }
     Ok(root)

@@ -9,6 +9,7 @@ use crate::execution::batch::{
     resolve_column_path_detail,
 };
 use crate::execution::field_analysis::ScopedProjections;
+use crate::execution::plan_trace::{CapturedPlan, PlanChild};
 use crate::execution::types::{Formula, LogicalJoinType, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::simd::bitmap::Bitmap;
@@ -162,6 +163,7 @@ pub(crate) struct TableReplayStream {
     /// by the join's output rather than by rows ([`Self::with_pair_counts`]).
     pairs_before: Option<Arc<Vec<u64>>>,
     indices: Vec<u32>,
+    source_plan: Option<CapturedPlan>,
 }
 
 /// Candidate pairs after which [`TableReplayStream`] ends a batch of left rows. The probe
@@ -188,6 +190,7 @@ impl TableReplayStream {
             end_row: rows.end,
             pairs_before: None,
             indices: Vec::with_capacity(BATCH_SIZE),
+            source_plan: None,
         }
     }
 
@@ -199,9 +202,17 @@ impl TableReplayStream {
         self.pairs_before = Some(pairs_before);
         self
     }
+
+    fn with_source_plan(mut self, plan: CapturedPlan) -> Self {
+        self.source_plan = Some(plan);
+        self
+    }
 }
 
 impl BatchStream for TableReplayStream {
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        self.source_plan.iter().map(PlanChild::Captured).collect()
+    }
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
         if self.next_row >= self.end_row {
             return Ok(None);
@@ -278,6 +289,8 @@ pub(crate) struct BucketJoinSource {
     /// before row `i`; one entry more than there are rows.
     pub(super) pairs_before: Arc<Vec<u64>>,
     plan: JoinOutputPlan,
+    left_plan: Option<CapturedPlan>,
+    right_plan: Option<CapturedPlan>,
 }
 
 impl BucketJoinSource {
@@ -331,7 +344,17 @@ impl BucketJoinSource {
             registry,
             pairs_before: Arc::new(pairs_before),
             plan,
+            left_plan: None,
+            right_plan: None,
         }
+    }
+
+    /// Attach the captured execution plans of the materialized left and right inputs so
+    /// `explain --analyze` retains both sides when replaying a left-built join.
+    pub(crate) fn with_plans(mut self, left_plan: CapturedPlan, right_plan: CapturedPlan) -> Self {
+        self.left_plan = Some(left_plan);
+        self.right_plan = Some(right_plan);
+        self
     }
 
     pub(crate) fn schema(&self) -> &BatchSchema {
@@ -386,20 +409,26 @@ impl BucketJoinSource {
 
     fn open_rows(&self, rows: std::ops::Range<usize>) -> Box<dyn BatchStream> {
         let base = rows.start;
-        Box::new(
-            BatchHashJoinOperator::new(
-                Box::new(TableReplayStream::range(self.left.clone(), rows).with_pair_counts(self.pairs_before.clone())),
-                self.right.clone(),
-                JoinProbeSpec {
-                    left_key_fields: self.left_keys.clone(),
-                    residual: self.residual.clone(),
-                    join_type: self.join_type,
-                    projections: self.projections.as_deref(),
-                    variables: self.variables.clone(),
-                    registry: self.registry.clone(),
-                },
-            )
-            .with_probe_base(base),
+        let mut replay = TableReplayStream::range(self.left.clone(), rows).with_pair_counts(self.pairs_before.clone());
+        if let Some(left_plan) = &self.left_plan {
+            replay = replay.with_source_plan(left_plan.clone());
+        }
+        let mut op = BatchHashJoinOperator::new(
+            Box::new(replay),
+            self.right.clone(),
+            JoinProbeSpec {
+                left_key_fields: self.left_keys.clone(),
+                residual: self.residual.clone(),
+                join_type: self.join_type,
+                projections: self.projections.as_deref(),
+                variables: self.variables.clone(),
+                registry: self.registry.clone(),
+            },
         )
+        .with_probe_base(base);
+        if let Some(right_plan) = &self.right_plan {
+            op = op.with_right_plan(right_plan.clone());
+        }
+        Box::new(op)
     }
 }

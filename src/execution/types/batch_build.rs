@@ -59,10 +59,14 @@ impl Node {
                 residual,
                 join_type,
             } => self.build_hash_join_batch(left, right, equi_keys, residual.as_deref(), *join_type, row_limit, ctx),
-            Node::Union(left, right) => self.build_union_batch(left, right, row_limit, ctx),
-            Node::Intersect(left, right, all) => self.build_set_filter_batch(left, right, true, *all, ctx),
-            Node::Except(left, right, all) => self.build_set_filter_batch(left, right, false, *all, ctx),
-            Node::Alias(alias, preserve_bare, child) => {
+            Node::Union(left, right, alignment) => self.build_union_batch(left, right, alignment, row_limit, ctx),
+            Node::Intersect(left, right, all, alignment) => {
+                self.build_set_filter_batch(left, right, true, *all, alignment, ctx)
+            }
+            Node::Except(left, right, all, alignment) => {
+                self.build_set_filter_batch(left, right, false, *all, alignment, ctx)
+            }
+            Node::Alias(alias, preserve_bare, _, child) => {
                 self.build_alias_batch(alias, *preserve_bare, child, row_limit, ctx)
             }
             _ => None,
@@ -541,7 +545,12 @@ impl Node {
         }
         // SELECT * over a bare DataSource gains nothing from batch —
         // columnar parse + BatchToRowAdapter is pure overhead.
-        if named_list.iter().any(Named::is_wildcard) && matches!(source, Node::DataSource(..)) {
+        if named_list.iter().any(Named::is_non_expression) && matches!(source, Node::DataSource(..)) {
+            return None;
+        }
+        // Wildcard projection (`*`) over a UNION whose branch schemas are not statically identical
+        // cannot freeze output columns to the left branch's `BatchSchema`; fall back to row Map.
+        if named_list.iter().any(Named::is_non_expression) && source.has_varying_batch_schema() {
             return None;
         }
         if let Some(stream) = crate::execution::pipeline::planner::try_build_parallel_streaming(self, row_limit, ctx) {
@@ -550,11 +559,12 @@ impl Node {
         match source.try_get_batch_limited(ctx.variables, ctx.registry, ctx.required_fields, row_limit, ctx.options) {
             Some(Ok(batch_stream)) => {
                 let is_simple_for_stream = is_simple
-                    || crate::execution::pipeline::planner::is_simple_projection_for_schema(
-                        named_list,
-                        batch_stream.schema(),
-                        batch_stream.scopes(),
-                    );
+                    || (!source.has_varying_batch_schema()
+                        && crate::execution::pipeline::planner::is_simple_projection_for_schema(
+                            named_list,
+                            batch_stream.schema(),
+                            batch_stream.scopes(),
+                        ));
                 if !is_simple_for_stream {
                     // A row Map below LIMIT is evaluated only for the
                     // requested active rows. Scan limits are hints and
@@ -694,6 +704,9 @@ impl Node {
         row_limit: Option<usize>,
         ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
+        if source.has_varying_batch_schema() {
+            return None;
+        }
         if let Some(result) = Self::try_build_parallel_top_n(sort_columns, orderings, row_limit, source, ctx) {
             return Some(result);
         }
@@ -767,7 +780,11 @@ impl Node {
             join_build,
             ..
         } = ctx.options;
-        if equi_keys.is_empty() || scoped_projections.is_none() {
+        if equi_keys.is_empty()
+            || scoped_projections.is_none()
+            || left.has_varying_batch_schema()
+            || right.has_varying_batch_schema()
+        {
             return None;
         }
         if residual.is_some_and(|r| !crate::execution::batch_expression::BoundFormula::supports(r)) {
@@ -780,7 +797,9 @@ impl Node {
         // discarded, and this join and those below it run as they are written, which
         // reads the inputs again and reproduces the rows and the error of the
         // right-side build.
+        let check_absent = crate::execution::types::hash_join_needs_absent_key_check(equi_keys, residual);
         if threads <= 1
+            && !check_absent
             && join_build == crate::execution::join_build::JoinBuild::Choose
             && crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_none()
             && crate::execution::join_build::planned_build_side(left, right, join_type)
@@ -844,17 +863,14 @@ impl Node {
             Some(Err(e)) => return Some(Err(e)),
             None => return None,
         };
-        let right_plan = crate::execution::plan_trace::CapturedPlan::capture(
-            crate::execution::plan_trace::PlanChild::Batch(right_stream.as_ref()),
-        );
         let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
         let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-        let built = match crate::execution::batch_hash_join::HashJoinTable::build_or_spill_with_options(
+        let (built, right_plan) = match crate::execution::batch_hash_join::HashJoinTable::build_or_spill_with_options(
             right_stream,
             &right_keys,
             memory.clone(),
             join_side_options.threads,
-            join_type == LogicalJoinType::Full,
+            join_type == LogicalJoinType::Full || check_absent,
         ) {
             Ok(t) => t,
             Err(e) => return Some(Err(CreateStreamError::from(e))),
@@ -881,16 +897,24 @@ impl Node {
         };
         match built {
             crate::execution::batch_hash_join::JoinBuildResult::InMemory(table) => {
-                let op = crate::execution::batch_hash_join::BatchHashJoinOperator::new(left_stream, table, probe_spec);
+                let mut op =
+                    crate::execution::batch_hash_join::BatchHashJoinOperator::new(left_stream, table, probe_spec)
+                        .with_right_plan(right_plan);
+                if check_absent {
+                    op = op.with_absent_key_check(right_keys);
+                }
                 Some(Ok(Box::new(op) as Box<dyn BatchStream>))
             }
             crate::execution::batch_hash_join::JoinBuildResult::Spilled(spilled_right) => {
-                let op = crate::execution::batch_hash_join::GraceHashJoinOperator::new(
+                let mut op = crate::execution::batch_hash_join::GraceHashJoinOperator::new(
                     left_stream,
                     spilled_right,
                     probe_spec,
                 )
                 .with_right_plan(right_plan);
+                if check_absent {
+                    op = op.with_absent_key_check(true);
+                }
                 Some(Ok(Box::new(op) as Box<dyn BatchStream>))
             }
         }
@@ -900,6 +924,7 @@ impl Node {
         &self,
         left: &Node,
         right: &Node,
+        alignment: &crate::common::types::SetOpAlignment,
         row_limit: Option<usize>,
         ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
@@ -915,10 +940,15 @@ impl Node {
         let right_json = right.required_json_projection(ctx.variables);
         let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
         if left
-            .batch_support(left_json.is_some(), left_scoped.as_ref(), ctx.variables)
+            .batch_support_with_memory(left_json.is_some(), left_scoped.as_ref(), ctx.variables, memory.limit())
             .is_err()
             || right
-                .batch_support(right_json.is_some(), right_scoped.as_ref(), ctx.variables)
+                .batch_support_with_memory(
+                    right_json.is_some(),
+                    right_scoped.as_ref(),
+                    ctx.variables,
+                    memory.limit(),
+                )
                 .is_err()
         {
             return None;
@@ -948,13 +978,21 @@ impl Node {
         let right_memory = memory.clone();
         let right_error_tracker = error_tracker.clone();
         let right_fields = right.compute_required_fields_for_batch();
+        // Do not push an outer `row_limit` into a dynamic `DynamicPositional` right branch:
+        // `BatchUniformProbe` must inspect the full right stream (until EOF or a disagreeing
+        // schema) before deciding whether positional renaming applies.
+        let right_limit = if alignment.allows_right_limit_pushdown() {
+            row_limit
+        } else {
+            None
+        };
         let make_right = Box::new(move || -> StreamResult<Box<dyn BatchStream>> {
             right_node
                 .try_get_batch_limited(
                     &right_vars,
                     &right_registry,
                     right_fields.as_deref(),
-                    row_limit,
+                    right_limit,
                     BatchOptions {
                         threads,
                         json_fields: right_json.as_ref(),
@@ -971,7 +1009,12 @@ impl Node {
                 })
                 .map_err(StreamError::from)
         });
-        let op = crate::execution::batch_setop::BatchUnionOperator::new_lazy(left_stream, make_right);
+        let op = crate::execution::batch_setop::BatchUnionOperator::new_lazy(
+            left_stream,
+            make_right,
+            alignment.clone(),
+            memory.clone(),
+        );
         Some(Ok(Box::new(op) as Box<dyn BatchStream>))
     }
 
@@ -981,6 +1024,7 @@ impl Node {
         right: &Node,
         intersect: bool,
         all: bool,
+        alignment: &crate::common::types::SetOpAlignment,
         ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         let BatchOptions {
@@ -995,10 +1039,15 @@ impl Node {
         let right_json = right.required_json_projection(ctx.variables);
         let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
         if left
-            .batch_support(left_json.is_some(), left_scoped.as_ref(), ctx.variables)
+            .batch_support_with_memory(left_json.is_some(), left_scoped.as_ref(), ctx.variables, memory.limit())
             .is_err()
             || right
-                .batch_support(right_json.is_some(), right_scoped.as_ref(), ctx.variables)
+                .batch_support_with_memory(
+                    right_json.is_some(),
+                    right_scoped.as_ref(),
+                    ctx.variables,
+                    memory.limit(),
+                )
                 .is_err()
         {
             return None;
@@ -1022,13 +1071,11 @@ impl Node {
             Some(Err(e)) => return Some(Err(e)),
             None => return None,
         };
-        let right_plan = crate::execution::plan_trace::CapturedPlan::capture(
-            crate::execution::plan_trace::PlanChild::Batch(right_stream.as_ref()),
-        );
-        let bag = match crate::execution::batch_setop::RightRowBag::build_or_spill(right_stream, memory.clone()) {
-            Ok(bag) => bag,
-            Err(e) => return Some(Err(CreateStreamError::from(e))),
-        };
+        let (bag, right_plan) =
+            match crate::execution::batch_setop::RightRowBag::build_or_spill(right_stream, memory.clone()) {
+                Ok(built) => built,
+                Err(e) => return Some(Err(CreateStreamError::from(e))),
+            };
         let left_fields = left.compute_required_fields_for_batch();
         let left_stream = match left.try_get_batch_limited(
             ctx.variables,
@@ -1049,9 +1096,21 @@ impl Node {
             None => return None,
         };
         let op = if intersect {
-            crate::execution::batch_setop::BatchSetFilterOperator::new_intersect(left_stream, bag, all)
+            crate::execution::batch_setop::BatchSetFilterOperator::new_intersect(
+                left_stream,
+                bag,
+                all,
+                alignment.clone(),
+                memory.clone(),
+            )
         } else {
-            crate::execution::batch_setop::BatchSetFilterOperator::new_except(left_stream, bag, all)
+            crate::execution::batch_setop::BatchSetFilterOperator::new_except(
+                left_stream,
+                bag,
+                all,
+                alignment.clone(),
+                memory.clone(),
+            )
         }
         .with_right_plan(right_plan);
         let stream: Box<dyn BatchStream> = Box::new(op);
@@ -1080,9 +1139,15 @@ impl Node {
         } = ctx.options;
         let child_json = child.required_json_projection(ctx.variables);
         let child_scoped = crate::execution::field_analysis::extract_scoped_projections(child);
-        if child
-            .batch_support(child_json.is_some(), child_scoped.as_ref(), ctx.variables)
-            .is_err()
+        if child.has_varying_batch_schema()
+            || child
+                .batch_support_with_memory(
+                    child_json.is_some(),
+                    child_scoped.as_ref(),
+                    ctx.variables,
+                    memory.limit(),
+                )
+                .is_err()
         {
             return None;
         }

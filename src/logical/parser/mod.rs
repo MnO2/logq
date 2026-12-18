@@ -5,16 +5,17 @@
 pub(super) mod binder;
 mod error;
 mod expr;
-mod from;
+pub(in crate::logical) mod from;
 mod group_by;
 mod post_select;
 mod select_names;
+mod setop;
 
 pub use error::{ParseError, ParseResult};
-pub(super) use expr::is_aggregate_name;
-pub(super) use select_names::path_name;
+pub(super) use expr::{is_aggregate_name, is_special_form_func};
+pub(super) use select_names::{array_constructor_names, path_name};
 
-use self::binder::{QueryScope, align_setop_right_columns, derive_plan_ctx, parsing_with_aliases};
+use self::binder::{QueryScope, derive_plan_ctx, parsing_with_aliases};
 #[cfg(test)]
 use self::expr::{parse_aggregate, parse_condition, parse_logic, parse_logic_expression, parse_value_expression};
 use self::expr::{parse_logic_ctx, parse_value_expression_ctx};
@@ -24,8 +25,9 @@ use self::from::{
 use self::group_by::{
     SelectPlanState, apply_group_by_and_having, bind_select_clause, expand_group_by_ordinals, resolve_group_by_keys,
 };
-use self::post_select::{
-    NodeOutputColumns, PostSelectClauses, apply_order_offset_limit, build_output_columns, output_columns_of_node,
+use self::post_select::{PostSelectClauses, apply_order_offset_limit, build_output_columns};
+use self::setop::{
+    AlignedPlan, DerivedSchema, OutputLayout, SelectSlotPlan, SetOpContext, SlotAllocator, combine_setop,
 };
 
 use super::types;
@@ -37,10 +39,18 @@ use crate::syntax::ast::{self, PathExpr, PathSegment};
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Clone)]
+pub(in crate::logical::parser) struct CteBinding {
+    pub(in crate::logical::parser) node: types::Node,
+    pub(in crate::logical::parser) derived_schema: DerivedSchema,
+}
+
 struct PlanCtx<'a> {
     parsing: &'a common::ParsingContext,
-    ctes: &'a HashMap<String, types::Node>,
-    uses_cte_source: bool,
+    ctes: &'a HashMap<String, CteBinding>,
+    /// Shared static fixed-format name (`elb`, `alb`, `s3`, `squid`) when every table referenced
+    /// by this block's own `FROM` clause is a non-CTE source of that format; `None` otherwise.
+    fixed_format: Option<&'a str>,
     /// Enclosing queries' `FROM` aliases strictly outside the current `SELECT` block.
     outer_aliases: &'a HashSet<String>,
     /// Enclosing query `FROM` aliases not bound in this subquery's own `FROM` clause.
@@ -85,6 +95,7 @@ fn apply_where_clause(
         if let Some(aliases) = comma_join_aliases {
             let tables = flatten_cross_join_chain(root);
             if tables.len() == aliases.len() && tables.len() >= 2 {
+                let last_idx = tables.len() - 2;
                 let mut iter = tables.into_iter().zip(aliases);
                 let (first_node, first_alias) = iter.next().unwrap();
                 let mut left_aliases: HashSet<String> = HashSet::new();
@@ -93,23 +104,32 @@ fn apply_where_clause(
                 let mut remaining_where: Option<ast::Expression> = Some(where_expr.expr);
                 let mut any_hash = false;
 
-                for (right_node, right_alias) in iter {
-                    let equi_keys = if let Some(ref expr) = remaining_where {
-                        let (keys, residual) = extract_equi_predicates_from_ast(expr, &left_aliases, &right_alias);
+                for (step_idx, (right_node, right_alias)) in iter.enumerate() {
+                    let is_last = step_idx == last_idx;
+                    let (equi_keys, inline_residual) = if let Some(ref expr) = remaining_where {
+                        let (keys, residual, needs_absent_check) =
+                            extract_equi_predicates_from_ast(expr, &left_aliases, &right_alias, is_last);
                         if !keys.is_empty() {
-                            remaining_where = residual;
                             any_hash = true;
+                            if needs_absent_check {
+                                remaining_where = None;
+                                (keys, residual.map(|r| parse_logic_ctx(plan_ctx, &r)).transpose()?)
+                            } else {
+                                remaining_where = residual;
+                                (keys, None)
+                            }
+                        } else {
+                            (keys, None)
                         }
-                        keys
                     } else {
-                        Vec::new()
+                        (Vec::new(), None)
                     };
                     if !equi_keys.is_empty() {
                         current = types::Node::HashJoin {
                             left: Box::new(current),
                             right: Box::new(right_node),
                             equi_keys,
-                            residual: None,
+                            residual: inline_residual,
                             join_type: types::LogicalJoinType::Inner,
                         };
                     } else {
@@ -157,13 +177,77 @@ pub(crate) fn parse_query_top(
     parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases)
 }
 
-pub(super) fn parse_query_top_with_ctes(
+pub(in crate::logical::parser) fn parse_query_top_finalized(
     q: ast::Query,
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
-    outer_ctes: &HashMap<String, types::Node>,
+    outer_ctes: &HashMap<String, CteBinding>,
+    outer_aliases: &HashSet<String>,
+) -> ParseResult<(types::Node, DerivedSchema)> {
+    parse_query_top_finalized_with_arity(q, data_sources, registry, outer_ctes, outer_aliases)
+        .map(|(node, schema, _)| (node, schema))
+}
+
+pub(in crate::logical::parser) fn parse_query_top_finalized_with_arity(
+    q: ast::Query,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    outer_ctes: &HashMap<String, CteBinding>,
+    outer_aliases: &HashSet<String>,
+) -> ParseResult<(types::Node, DerivedSchema, Option<usize>)> {
+    let mut slot_allocator = SlotAllocator::for_query(&q);
+    let plan = parse_query_top_aligned(
+        q,
+        data_sources,
+        registry,
+        outer_ctes,
+        outer_aliases,
+        SetOpContext::NONE,
+        &mut slot_allocator,
+    )?;
+    // Capture pre-finalization positional column count BEFORE `finalize_slots` collapses duplicate
+    // set-operation aliases, including any branch of a mixed-width `Flexible` `UNION` whose
+    // positional arity is `!= 1`, so scalar and `IN` subqueries reject multi-column outputs.
+    let positional_arity = plan
+        .layout
+        .single_column_violation()
+        .or_else(|| plan.layout.positional_arity());
+    let (node, derived_schema) = setop::finalize_slots(plan);
+    let optimized = super::optimizer::optimize_plan(node);
+    let arity = positional_arity.or_else(|| post_select::output_arity(&optimized));
+    Ok((optimized, derived_schema, arity))
+}
+
+pub(in crate::logical::parser) fn parse_query_top_with_arity(
+    q: ast::Query,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    outer_ctes: &HashMap<String, CteBinding>,
+    outer_aliases: &HashSet<String>,
+) -> ParseResult<(types::Node, Option<usize>)> {
+    parse_query_top_finalized_with_arity(q, data_sources, registry, outer_ctes, outer_aliases)
+        .map(|(node, _, arity)| (node, arity))
+}
+
+pub(in crate::logical::parser) fn parse_query_top_with_ctes(
+    q: ast::Query,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
+    parse_query_top_finalized(q, data_sources, registry, outer_ctes, outer_aliases).map(|(node, _)| node)
+}
+
+fn parse_query_top_aligned(
+    q: ast::Query,
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    outer_ctes: &HashMap<String, CteBinding>,
+    outer_aliases: &HashSet<String>,
+    setop_ctx: SetOpContext,
+    slot_allocator: &mut SlotAllocator,
+) -> ParseResult<AlignedPlan> {
     match q {
         ast::Query::With { ctes, body } => {
             let mut scoped_ctes = outer_ctes.clone();
@@ -172,7 +256,7 @@ pub(super) fn parse_query_top_with_ctes(
                 if !local_names.insert(cte.name.clone()) {
                     return Err(ParseError::DuplicateCte(cte.name));
                 }
-                let cte_node = parse_query_top_with_ctes(
+                let (cte_node, derived_schema) = parse_query_top_finalized(
                     *cte.query,
                     data_sources.clone(),
                     registry.clone(),
@@ -182,48 +266,57 @@ pub(super) fn parse_query_top_with_ctes(
                 if cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
                     return Err(ParseError::PlanSizeLimitExceeded);
                 }
-                scoped_ctes.insert(cte.name, cte_node);
+                scoped_ctes.insert(
+                    cte.name,
+                    CteBinding {
+                        node: cte_node,
+                        derived_schema,
+                    },
+                );
             }
-            let body_node = parse_query_top_with_ctes(*body, data_sources, registry, &scoped_ctes, outer_aliases)?;
-            if body_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
+            let body_plan = parse_query_top_aligned(
+                *body,
+                data_sources,
+                registry,
+                &scoped_ctes,
+                outer_aliases,
+                setop_ctx,
+                slot_allocator,
+            )?;
+            if body_plan.node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
                 return Err(ParseError::PlanSizeLimitExceeded);
             }
-            Ok(body_node)
+            Ok(body_plan)
         }
-        ast::Query::Select(stmt) => parse_query_with_ctes(*stmt, data_sources, registry, outer_ctes, outer_aliases),
+        ast::Query::Select(stmt) => parse_query_with_ctes_aligned(
+            *stmt,
+            data_sources,
+            registry,
+            outer_ctes,
+            outer_aliases,
+            setop_ctx,
+            slot_allocator,
+        ),
         ast::Query::SetOp { op, all, left, right } => {
-            let left_node =
-                parse_query_top_with_ctes(*left, data_sources.clone(), registry.clone(), outer_ctes, outer_aliases)?;
-            let mut right_node = parse_query_top_with_ctes(*right, data_sources, registry, outer_ctes, outer_aliases)?;
-            if let (NodeOutputColumns::Uniform(lcols), NodeOutputColumns::Uniform(rcols)) =
-                (output_columns_of_node(&left_node), output_columns_of_node(&right_node))
-            {
-                if lcols.len() != rcols.len() {
-                    return Err(ParseError::InvalidSetOperation(format!(
-                        "set operation branches must have the same number of columns (left has {}, right has {})",
-                        lcols.len(),
-                        rcols.len()
-                    )));
-                }
-                let same_names = lcols.iter().zip(rcols.iter()).all(|(l, r)| l.name == r.name);
-                if !same_names {
-                    right_node = align_setop_right_columns(right_node, &lcols, &rcols);
-                }
-            }
-            match op {
-                ast::SetOperator::Union => {
-                    let union_node = types::Node::Union(Box::new(left_node), Box::new(right_node));
-                    if all {
-                        Ok(union_node)
-                    } else {
-                        Ok(types::Node::Distinct(Box::new(union_node)))
-                    }
-                }
-                ast::SetOperator::Intersect => {
-                    Ok(types::Node::Intersect(Box::new(left_node), Box::new(right_node), all))
-                }
-                ast::SetOperator::Except => Ok(types::Node::Except(Box::new(left_node), Box::new(right_node), all)),
-            }
+            let left_plan = parse_query_top_aligned(
+                *left,
+                data_sources.clone(),
+                registry.clone(),
+                outer_ctes,
+                outer_aliases,
+                SetOpContext::PRESERVE,
+                slot_allocator,
+            )?;
+            let right_plan = parse_query_top_aligned(
+                *right,
+                data_sources,
+                registry,
+                outer_ctes,
+                outer_aliases,
+                SetOpContext::PRESERVE,
+                slot_allocator,
+            )?;
+            combine_setop(op, all, left_plan, right_plan)
         }
         ast::Query::Ordered {
             query,
@@ -231,16 +324,50 @@ pub(super) fn parse_query_top_with_ctes(
             limit,
             offset,
         } => {
-            let mut root = parse_query_top_with_ctes(
+            let mut inner_plan = parse_query_top_aligned(
                 *query,
                 data_sources.clone(),
                 registry.clone(),
                 outer_ctes,
                 outer_aliases,
+                setop_ctx,
+                slot_allocator,
             )?;
-            let output_columns = match output_columns_of_node(&root) {
-                NodeOutputColumns::Uniform(cols) => Some(cols),
-                NodeOutputColumns::Dynamic => None,
+            let mut root = inner_plan.node;
+            let mut pending_collapse_rules = Vec::new();
+            if inner_plan.layout.certainty == setop::SchemaCertainty::Dynamic {
+                let collapse_rules = inner_plan.layout.collect_collapse_rules();
+                if order_by.is_some() && !collapse_rules.is_empty() {
+                    if !setop_ctx.preserve_positions {
+                        inner_plan.layout.pending_collapses.clear();
+                        inner_plan.layout.slot_group = None;
+                        if let Some(ref mut slots) = inner_plan.layout.slots {
+                            for slot in slots {
+                                slot.physical_name = slot.logical_name.clone();
+                            }
+                        }
+                        root = setop::wrap_collapse_slots(root, collapse_rules);
+                    } else {
+                        pending_collapse_rules = collapse_rules;
+                    }
+                }
+            }
+            let slots_to_cols = |slots: &[setop::OutputSlot]| -> Vec<super::order_by::OutputColumn> {
+                slots
+                    .iter()
+                    .map(|slot| super::order_by::OutputColumn {
+                        name: slot.logical_name.clone(),
+                        path: Some(PathExpr::new(vec![PathSegment::AttrName(slot.logical_name.clone())])),
+                        expr: None,
+                    })
+                    .collect()
+            };
+            let (output_columns, slot_names) = match inner_plan.layout.certainty {
+                setop::SchemaCertainty::Static | setop::SchemaCertainty::Inferred => (
+                    inner_plan.layout.slots().map(slots_to_cols),
+                    inner_plan.layout.distinct_slot_names(),
+                ),
+                setop::SchemaCertainty::Dynamic => (None, None),
             };
             let scope = QueryScope::for_ordered(output_columns.as_deref(), outer_aliases);
             let parsing_context = common::ParsingContext {
@@ -251,7 +378,7 @@ pub(super) fn parse_query_top_with_ctes(
             let plan_ctx = PlanCtx {
                 parsing: &parsing_context,
                 ctes: outer_ctes,
-                uses_cte_source: scope.uses_cte_source,
+                fixed_format: None,
                 outer_aliases,
                 forbidden_outer_aliases: &scope.forbidden_outer_aliases,
                 enclosing_aliases: &scope.enclosing_aliases,
@@ -268,14 +395,18 @@ pub(super) fn parse_query_top_with_ctes(
                     distinct: false,
                     aggregate: false,
                     post_only_scope: true,
+                    pending_collapse_rules: &pending_collapse_rules,
                     order_agg_hidden: Vec::new(),
-                    order_hidden_keys: Vec::new(),
                     positional_names: None,
+                    slot_names: slot_names.as_deref(),
                     table_aliases: &scope.local_aliases,
-                    referenced_input_columns: &scope.referenced_input_columns,
+                    bare_table: scope.bare_table.as_deref(),
                 },
             )?;
-            Ok(super::optimizer::optimize_plan(root))
+            Ok(AlignedPlan {
+                node: super::optimizer::optimize_plan(root),
+                layout: inner_plan.layout,
+            })
         }
     }
 }
@@ -316,18 +447,24 @@ fn expr_references_single_table_alias(expr: &ast::Expression, alias: &str, has_e
     found
 }
 
-/// Whether a single-table `SELECT` references its table name or `AS` alias as a qualifier
-/// (`u.id`, `u.*`, `s.k`) or as an explicit whole-row alias (`SELECT x FROM it AS x`).
-/// Multi-table `FROM` clauses always bind table scopes inside `build_from_node`.
-fn single_table_scope_needed(query: &ast::SelectStatement) -> bool {
+/// How a single-table `SELECT` should bind its table scope:
+/// - `TableScopeMode::None` when no qualifier (or explicit `AS` alias) is referenced.
+/// - `TableScopeMode::QualifierOnly` when an unaliased table (`FROM it`) is used as a qualifier
+///   (`it.id`, `it.*`), keeping bare `it` strictly a column lookup (matching the Lean model and
+///   ensuring adding or removing `it.id` never changes how bare `it` resolves elsewhere).
+/// - `TableScopeMode::Full` when an explicit `AS` alias (`FROM it AS x`) is referenced, either
+///   qualified or bare (`SELECT x FROM it AS x`).
+///
+/// Multi-table `FROM` clauses always bind full table scopes inside `build_from_node`.
+fn single_table_scope_mode(query: &ast::SelectStatement) -> from::TableScopeMode {
     let ast::FromClause::Tables(refs) = &query.from_clause else {
-        return false;
+        return from::TableScopeMode::None;
     };
     if refs.len() != 1 {
-        return false;
+        return from::TableScopeMode::None;
     }
     let Some(alias) = get_alias_for_ref(&refs[0]) else {
-        return false;
+        return from::TableScopeMode::None;
     };
     let has_explicit_alias = refs[0].as_clause.is_some();
     let in_select = match &query.select_clause {
@@ -351,58 +488,32 @@ fn single_table_scope_needed(query: &ast::SelectStatement) -> bool {
                 .any(|expr| expr_references_single_table_alias(expr, &alias, has_explicit_alias)),
         },
     };
-    if in_select {
-        return true;
+    let referenced = in_select
+        || query
+            .where_expr_opt
+            .as_ref()
+            .is_some_and(|w| expr_references_single_table_alias(&w.expr, &alias, has_explicit_alias))
+        || query.group_by_exprs_opt.as_ref().is_some_and(|gb| {
+            gb.exprs
+                .iter()
+                .any(|r| expr_references_single_table_alias(&r.column_expr, &alias, has_explicit_alias))
+        })
+        || query
+            .having_expr_opt
+            .as_ref()
+            .is_some_and(|h| expr_references_single_table_alias(&h.expr, &alias, has_explicit_alias))
+        || query.order_by_expr_opt.as_ref().is_some_and(|o| {
+            o.ordering_terms
+                .iter()
+                .any(|t| expr_references_single_table_alias(&t.expr, &alias, has_explicit_alias))
+        });
+    if !referenced {
+        from::TableScopeMode::None
+    } else if has_explicit_alias {
+        from::TableScopeMode::Full
+    } else {
+        from::TableScopeMode::QualifierOnly
     }
-    if query
-        .where_expr_opt
-        .as_ref()
-        .is_some_and(|w| expr_references_single_table_alias(&w.expr, &alias, has_explicit_alias))
-    {
-        return true;
-    }
-    if query.group_by_exprs_opt.as_ref().is_some_and(|gb| {
-        gb.exprs
-            .iter()
-            .any(|r| expr_references_single_table_alias(&r.column_expr, &alias, has_explicit_alias))
-    }) {
-        return true;
-    }
-    if query
-        .having_expr_opt
-        .as_ref()
-        .is_some_and(|h| expr_references_single_table_alias(&h.expr, &alias, has_explicit_alias))
-    {
-        return true;
-    }
-    if query.order_by_expr_opt.as_ref().is_some_and(|o| {
-        o.ordering_terms
-            .iter()
-            .any(|t| expr_references_single_table_alias(&t.expr, &alias, has_explicit_alias))
-    }) {
-        return true;
-    }
-    false
-}
-
-fn fixed_schema_for_query(
-    query: &ast::SelectStatement,
-    data_sources: &common::DataSourceRegistry,
-    ctes: &HashMap<String, types::Node>,
-) -> Option<crate::execution::log_schema::LogSchema> {
-    let uses_cte_or_sub =
-        query
-            .from_clause
-            .collect_table_references()
-            .iter()
-            .any(|table_ref| match &table_ref.source {
-                ast::TableSource::Subquery(_) => true,
-                ast::TableSource::Path(path_expr) => matches!(
-                    path_expr.path_segments.first(),
-                    Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
-                ),
-            });
-    binder::fixed_schema_for_sources(data_sources, uses_cte_or_sub)
 }
 
 /// The first function the SELECT list calls that does not exist or takes another number of
@@ -433,26 +544,6 @@ fn invalid_call_in_select(query: &ast::SelectStatement, registry: &FunctionRegis
     })
 }
 
-fn order_expr_may_reference_key(expr: &ast::Expression, key_name: &str, raw_attr: Option<&str>) -> bool {
-    if let ast::Expression::Column(path) = expr {
-        if path.path_segments.iter().any(|seg| match seg {
-            PathSegment::AttrName(n) | PathSegment::ArrayIndex(n, _) => {
-                n == key_name || raw_attr.is_some_and(|raw| n == raw)
-            }
-            _ => false,
-        }) {
-            return true;
-        }
-    }
-    let mut found = false;
-    expr.for_each_child(|child| {
-        if !found && order_expr_may_reference_key(child, key_name, raw_attr) {
-            found = true;
-        }
-    });
-    found
-}
-
 #[cfg(test)]
 pub(crate) fn parse_query(
     query: ast::SelectStatement,
@@ -461,39 +552,81 @@ pub(crate) fn parse_query(
 ) -> ParseResult<types::Node> {
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
-    parse_query_with_ctes(query, data_sources, registry, &empty_ctes, &empty_aliases)
+    let mut slot_allocator = SlotAllocator::for_select(&query);
+    parse_query_with_ctes_aligned(
+        query,
+        data_sources,
+        registry,
+        &empty_ctes,
+        &empty_aliases,
+        SetOpContext::NONE,
+        &mut slot_allocator,
+    )
+    .map(|p| p.node)
 }
 
-fn parse_query_with_ctes(
+fn parse_query_with_ctes_aligned(
     mut query: ast::SelectStatement,
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
-    ctes: &HashMap<String, types::Node>,
+    ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
-) -> ParseResult<types::Node> {
+    setop_ctx: SetOpContext,
+    slot_allocator: &mut SlotAllocator,
+) -> ParseResult<AlignedPlan> {
     expand_group_by_ordinals(&mut query)?;
-    select_names::name_select_items(&mut query);
-    let include_table_scopes = single_table_scope_needed(&query);
-    let fixed_schema = fixed_schema_for_query(&query, &data_sources, ctes);
-    let compound_select = match super::having::rewrite_compound_select(&mut query, fixed_schema.as_ref()) {
-        // An expression can also miss the GROUP BY keys because it calls no such function.
-        Err(ParseError::GroupByFieldsMismatch) => {
-            return Err(invalid_call_in_select(&query, &registry).unwrap_or(ParseError::GroupByFieldsMismatch));
-        }
-        rewritten => rewritten?,
-    };
+    let table_scope = super::expr_match::TableScope::from_query(&query);
+    select_names::name_select_items(&mut query, &table_scope);
+    let table_scope_mode = single_table_scope_mode(&query);
+    let fixed_format = binder::fixed_format_for_from(&query.from_clause, &data_sources, ctes).map(str::to_string);
+    let fixed_schema = fixed_format
+        .as_deref()
+        .map(crate::execution::log_schema::LogSchema::from_format);
+    let natural_keys = super::expr_match::resolve_ast_group_keys(
+        &query,
+        &table_scope,
+        fixed_schema.as_ref(),
+        super::having::has_aggregate,
+    );
+    let compound_select =
+        match super::having::rewrite_compound_select(&mut query, &natural_keys, &table_scope, &registry) {
+            // An expression can also miss the GROUP BY keys because it calls no such function.
+            Err(ParseError::GroupByFieldsMismatch) => {
+                return Err(invalid_call_in_select(&query, &registry).unwrap_or(ParseError::GroupByFieldsMismatch));
+            }
+            rewritten => rewritten?,
+        };
+    let slot_plan = SelectSlotPlan::for_select(
+        &query,
+        compound_select.as_ref(),
+        &natural_keys,
+        setop_ctx,
+        slot_allocator,
+    );
     if query.distinct {
-        super::having::rewrite_distinct_order(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
+        super::having::rewrite_distinct_order(
+            &mut query,
+            compound_select.as_ref(),
+            &table_scope,
+            &registry,
+            slot_plan.renamed_physical(),
+        )?;
     }
     let hidden_order_columns =
-        super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), fixed_schema.as_ref());
-    let having_rewrite = super::having::rewrite(&mut query, compound_select.as_ref(), fixed_schema.as_ref())?;
+        super::having::rewrite_order_group_keys(&mut query, compound_select.as_ref(), &natural_keys, &table_scope);
+    let having_rewrite = super::having::rewrite(
+        &mut query,
+        compound_select.as_ref(),
+        &natural_keys,
+        &table_scope,
+        &registry,
+    )?;
     let mut aggregate_inputs = super::aggregate_input::InputSlots::new(&query);
 
     check_env(&data_sources, ctes, &query.from_clause)?;
 
     let file_format = primary_file_format(&query.from_clause, &data_sources, ctes)?;
-    let scope = QueryScope::for_select(&query, ctes, outer_aliases, having_rewrite.referenced);
+    let scope = QueryScope::for_select(&query, table_scope, outer_aliases, having_rewrite.referenced);
 
     let parsing_context = common::ParsingContext {
         data_sources,
@@ -503,7 +636,7 @@ fn parse_query_with_ctes(
     let plan_ctx = PlanCtx {
         parsing: &parsing_context,
         ctes,
-        uses_cte_source: scope.uses_cte_source,
+        fixed_format: fixed_format.as_deref(),
         outer_aliases,
         forbidden_outer_aliases: &scope.forbidden_outer_aliases,
         enclosing_aliases: &scope.enclosing_aliases,
@@ -520,7 +653,20 @@ fn parse_query_with_ctes(
         }
         _ => None,
     };
-    let mut root = build_from_node(&plan_ctx, query.from_clause, include_table_scopes)?;
+    let (mut root, derived_source_schema) = build_from_node(&plan_ctx, query.from_clause, table_scope_mode)?;
+    let is_pure_star = match &query.select_clause {
+        ast::SelectClause::SelectExpressions(items) => match items.as_slice() {
+            [ast::SelectExpression::Star] => true,
+            [item] => qualified_star_prefix(item).is_some_and(|prefix| {
+                matches!(
+                    prefix.path_segments.as_slice(),
+                    [PathSegment::AttrName(alias)] if scope.bare_table.as_deref() == Some(alias.as_str())
+                )
+            }),
+            _ => false,
+        },
+        ast::SelectClause::ValueConstructor(_) => false,
+    };
     let mut state = SelectPlanState {
         named_aggregates: Vec::new(),
         named_list: Vec::new(),
@@ -535,112 +681,72 @@ fn parse_query_with_ctes(
             &query.select_clause,
             group_by,
             &scope.referenced_input_columns,
+            &scope.local_aliases,
+            scope.bare_table.as_deref(),
             &mut state,
         )?;
     }
 
     root = apply_where_clause(&plan_ctx, root, comma_join_aliases, query.where_expr_opt)?;
 
-    // ORDER BY keys resolve against the columns of a SELECT list without `*` or `x.*` (`order_by.rs`),
-    // including `SELECT VALUE ...` constructors.
-    let select_columns = match &query.select_clause {
-        ast::SelectClause::SelectExpressions(expressions) => {
-            !expressions.is_empty()
-                && !expressions.iter().any(|expression| {
-                    matches!(expression, ast::SelectExpression::Star) || qualified_star_prefix(expression).is_some()
-                })
-        }
-        ast::SelectClause::ValueConstructor(_) => true,
-    };
+    let select_columns = slot_plan.is_static();
 
     root = bind_select_clause(
         &plan_ctx,
         root,
         query.select_clause,
         query.group_by_exprs_opt.as_ref(),
+        scope.bare_table.as_deref(),
         &mut aggregate_inputs,
         &mut state,
     )?;
 
     let aggregate = !state.named_aggregates.is_empty() || query.group_by_exprs_opt.is_some();
-    let (output_columns, positional_names, order_agg_hidden, order_hidden_keys) =
-        if let Some(ref compound) = compound_select {
-            let visible_names: HashSet<&str> = compound.items.iter().map(|item| item.name.as_str()).collect();
-            let mut order_agg_hidden = having_rewrite.order_hidden;
-            for name in &having_rewrite.order_referenced {
-                if !visible_names.contains(name.as_str()) && !order_agg_hidden.contains(name) {
-                    order_agg_hidden.push(name.clone());
-                }
+    let (output_columns, positional_names, order_agg_hidden) = if let Some(ref compound) = compound_select {
+        let visible_names: HashSet<&str> = compound.items.iter().map(|item| item.name.as_str()).collect();
+        let mut order_agg_hidden = having_rewrite.order_hidden;
+        for name in &having_rewrite.order_referenced {
+            if !visible_names.contains(name.as_str()) && !order_agg_hidden.contains(name) {
+                order_agg_hidden.push(name.clone());
             }
-            order_agg_hidden.extend(hidden_order_columns.iter().map(|hidden| hidden.name.clone()));
-            let mut order_hidden_keys = Vec::new();
-            if !query.distinct {
-                if let Some(ref order_by) = query.order_by_expr_opt {
-                    for (key_name, key_expr) in &state.resolved_group_by {
-                        if visible_names.contains(key_name.as_str()) {
-                            continue;
-                        }
-                        let raw_attr = match key_expr {
-                            types::Expression::Variable(path) => match path.path_segments.last() {
-                                Some(PathSegment::AttrName(s)) => Some(s.as_str()),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if order_by
-                            .ordering_terms
-                            .iter()
-                            .any(|t| order_expr_may_reference_key(&t.expr, key_name, raw_attr))
-                        {
-                            if !order_agg_hidden.contains(key_name) {
-                                order_agg_hidden.push(key_name.clone());
-                            }
-                            order_hidden_keys.push(super::order_by::OutputColumn::new(key_name.clone(), key_expr));
-                        }
+        }
+        order_agg_hidden.extend(hidden_order_columns.iter().map(|hidden| hidden.name.clone()));
+        let cols: Vec<super::order_by::OutputColumn> = compound
+            .items
+            .iter()
+            .map(|item| {
+                if let Some(ref key_name) = item.passthrough_key {
+                    if let Some(key) = state.resolved_group_by.iter().find(|k| &k.name == key_name) {
+                        return super::order_by::OutputColumn::new(item.name.clone(), &key.expr);
                     }
                 }
-            }
-            let cols: Vec<super::order_by::OutputColumn> = compound
-                .items
+                super::order_by::OutputColumn {
+                    name: item.name.clone(),
+                    path: None,
+                    expr: None,
+                }
+            })
+            .collect();
+        let pos_names: Vec<String> = compound.items.iter().map(|item| item.name.clone()).collect();
+        (Some(cols), Some(pos_names), order_agg_hidden)
+    } else {
+        let output_columns = build_output_columns(
+            select_columns,
+            aggregate,
+            &state,
+            &having_rewrite.hidden,
+            &having_rewrite.order_hidden,
+        );
+        let positional_names = (select_columns && aggregate).then(|| {
+            state
+                .select_output_names
                 .iter()
-                .map(|item| {
-                    if let Some(ref key_name) = item.passthrough_key {
-                        if let Some((_, key_expr)) = state.resolved_group_by.iter().find(|(k, _)| k == key_name) {
-                            return super::order_by::OutputColumn::new(item.name.clone(), key_expr);
-                        }
-                    }
-                    super::order_by::OutputColumn {
-                        name: item.name.clone(),
-                        path: None,
-                        expr: None,
-                    }
-                })
-                .collect();
-            let pos_names: Vec<String> = compound.items.iter().map(|item| item.name.clone()).collect();
-            (Some(cols), Some(pos_names), order_agg_hidden, order_hidden_keys)
-        } else {
-            let output_columns = build_output_columns(
-                select_columns,
-                aggregate,
-                &state,
-                &having_rewrite.hidden,
-                &having_rewrite.order_hidden,
-            );
-            let positional_names = (select_columns && aggregate).then(|| {
-                state
-                    .select_output_names
-                    .iter()
-                    .filter(|name| !having_rewrite.hidden.contains(name) && !having_rewrite.order_hidden.contains(name))
-                    .cloned()
-                    .collect()
-            });
-            (
-                output_columns,
-                positional_names,
-                having_rewrite.order_hidden,
-                Vec::new(),
-            )
-        };
+                .filter(|name| !having_rewrite.hidden.contains(name) && !having_rewrite.order_hidden.contains(name))
+                .cloned()
+                .collect()
+        });
+        (output_columns, positional_names, having_rewrite.order_hidden)
+    };
 
     let strip_having_hidden: &[String] = if compound_select.is_some() {
         &[]
@@ -685,6 +791,8 @@ fn parse_query_with_ctes(
         root = types::Node::Map(post_map_items, Box::new(root));
     }
 
+    let applied_slots = slot_plan.apply_to_map(&mut root);
+
     root = apply_order_offset_limit(
         &plan_ctx,
         root,
@@ -696,15 +804,44 @@ fn parse_query_with_ctes(
             distinct: query.distinct,
             aggregate,
             post_only_scope: false,
+            pending_collapse_rules: &[],
             order_agg_hidden,
-            order_hidden_keys,
             positional_names,
+            slot_names: applied_slots,
             table_aliases: &scope.local_aliases,
-            referenced_input_columns: &scope.referenced_input_columns,
+            bare_table: scope.bare_table.as_deref(),
         },
     )?;
 
-    Ok(super::optimizer::optimize_plan(root))
+    let layout = if !slot_plan.is_static() && !aggregate && is_pure_star {
+        match derived_source_schema {
+            DerivedSchema::Uniform(cols) if !cols.is_empty() => {
+                OutputLayout::inferred_slots(cols.into_iter().map(setop::OutputSlot::identity).collect())
+            }
+            DerivedSchema::DynamicWithTargets(cols) if !cols.is_empty() => {
+                OutputLayout::dynamic_with_target_slots(cols.into_iter().map(setop::OutputSlot::identity).collect())
+            }
+            _ => slot_plan.into_layout(),
+        }
+    } else {
+        slot_plan.into_layout()
+    };
+    if layout.certainty == setop::SchemaCertainty::Static {
+        debug_assert_eq!(
+            layout
+                .slots()
+                .map(|slots| slots.iter().map(|s| s.logical_name.as_str()).collect::<Vec<_>>()),
+            output_columns
+                .as_deref()
+                .map(|cols| cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()),
+            "SelectSlotPlan logical names must stay in sync with output_columns"
+        );
+    }
+
+    Ok(AlignedPlan {
+        node: super::optimizer::optimize_plan(root),
+        layout,
+    })
 }
 
 #[cfg(test)]

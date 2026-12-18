@@ -33,6 +33,7 @@ fn aliased_source(alias: &str) -> Box<Node> {
             name: alias.into(),
             idx_name: None,
             preserve_source: true,
+            allow_bare_alias: true,
         }],
     ))
 }
@@ -487,11 +488,19 @@ fn push_having_below_groupby_refuses_unsound_cases() {
 
 #[test]
 fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_filter() {
+    use crate::common::types::SetOpAlignment;
     // 1. Direct `Limit(5, Union(a, b))` pushes `Limit(5)` into both branches.
-    let direct = Node::Limit(5, Box::new(Node::Union(aliased_source("a"), aliased_source("b"))));
+    let direct = Node::Limit(
+        5,
+        Box::new(Node::Union(
+            aliased_source("a"),
+            aliased_source("b"),
+            SetOpAlignment::ExactNames,
+        )),
+    );
     match push_limit_into_union_all(direct) {
         Node::Limit(5, child) => match *child {
-            Node::Union(l, r) => {
+            Node::Union(l, r, _) => {
                 assert!(matches!(*l, Node::Limit(5, _)));
                 assert!(matches!(*r, Node::Limit(5, _)));
             }
@@ -511,6 +520,7 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
                 Box::new(Node::Union(
                     Box::new(Node::Limit(2, aliased_source("a"))),
                     Box::new(Node::Limit(10, aliased_source("b"))),
+                    SetOpAlignment::ExactNames,
                 )),
             )),
         )),
@@ -519,7 +529,7 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
         Node::Limit(5, off) => match *off {
             Node::Offset(3, map) => match *map {
                 Node::Map(_, u) => match *u {
-                    Node::Union(l, r) => {
+                    Node::Union(l, r, _) => {
                         assert!(matches!(*l, Node::Limit(2, _)));
                         assert!(matches!(*r, Node::Limit(8, _)));
                     }
@@ -538,12 +548,13 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
         Box::new(Node::Distinct(Box::new(Node::Union(
             aliased_source("a"),
             aliased_source("b"),
+            SetOpAlignment::ExactNames,
         )))),
     );
     match push_limit_into_union_all(union_distinct) {
         Node::Limit(2, d) => match *d {
             Node::Distinct(u) => match *u {
-                Node::Union(l, r) => {
+                Node::Union(l, r, _) => {
                     assert!(matches!(*l, Node::DataSource(..)));
                     assert!(matches!(*r, Node::DataSource(..)));
                 }
@@ -559,13 +570,17 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
         3,
         Box::new(Node::Filter(
             Box::new(Formula::Predicate(Relation::Equal, var("x"), int_const(1))),
-            Box::new(Node::Union(aliased_source("a"), aliased_source("b"))),
+            Box::new(Node::Union(
+                aliased_source("a"),
+                aliased_source("b"),
+                SetOpAlignment::ExactNames,
+            )),
         )),
     );
     match push_limit_into_union_all(filtered) {
         Node::Limit(3, f) => match *f {
             Node::Filter(_, u) => match *u {
-                Node::Union(l, r) => {
+                Node::Union(l, r, _) => {
                     assert!(matches!(*l, Node::DataSource(..)));
                     assert!(matches!(*r, Node::DataSource(..)));
                 }
@@ -577,16 +592,74 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
     }
 
     // 5. `LIMIT 0` stays untouched without wrapping branches.
-    let zero = Node::Limit(0, Box::new(Node::Union(aliased_source("a"), aliased_source("b"))));
+    let zero = Node::Limit(
+        0,
+        Box::new(Node::Union(
+            aliased_source("a"),
+            aliased_source("b"),
+            SetOpAlignment::ExactNames,
+        )),
+    );
     match push_limit_into_union_all(zero) {
         Node::Limit(0, u) => match *u {
-            Node::Union(l, r) => {
+            Node::Union(l, r, _) => {
                 assert!(matches!(*l, Node::DataSource(..)));
                 assert!(matches!(*r, Node::DataSource(..)));
             }
             other => panic!("expected Union, got {other:?}"),
         },
         other => panic!("expected Limit(0), got {other:?}"),
+    }
+
+    // 6. `DynamicPositional` with `right_uniform: false` MUST NOT truncate the right branch
+    //    (so `UniformProbe` observes the full right stream), while still bounding left and
+    //    allowing pushdown when `right_uniform: true`.
+    let dyn_right = Node::Limit(
+        2,
+        Box::new(Node::Union(
+            aliased_source("a"),
+            Box::new(Node::Limit(100, aliased_source("b"))),
+            SetOpAlignment::DynamicPositional {
+                left_uniform: true,
+                right_uniform: false,
+                static_left_targets: Some(vec!["a".into()]),
+                static_left_slot_group: None,
+            },
+        )),
+    );
+    match push_limit_into_union_all(dyn_right) {
+        Node::Limit(2, u) => match *u {
+            Node::Union(l, r, _) => {
+                assert!(matches!(*l, Node::Limit(2, _)));
+                assert!(matches!(*r, Node::Limit(100, _)));
+            }
+            other => panic!("expected Union, got {other:?}"),
+        },
+        other => panic!("expected Limit(2), got {other:?}"),
+    }
+
+    let static_right = Node::Limit(
+        2,
+        Box::new(Node::Union(
+            aliased_source("a"),
+            aliased_source("b"),
+            SetOpAlignment::DynamicPositional {
+                left_uniform: false,
+                right_uniform: true,
+                static_left_targets: None,
+                static_left_slot_group: None,
+            },
+        )),
+    );
+    match push_limit_into_union_all(static_right) {
+        Node::Limit(2, u) => match *u {
+            Node::Union(l, r, _) => {
+                assert!(matches!(*l, Node::Limit(2, _)));
+                assert!(matches!(*r, Node::Limit(2, _)));
+            }
+            other => panic!("expected Union, got {other:?}"),
+        },
+        other => panic!("expected Limit(2), got {other:?}"),
     }
 }
 

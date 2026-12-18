@@ -66,11 +66,11 @@ The binary concatenation operator `||` concatenates two strings (propagating `NU
 | `repeat(s, n)` | 2 | Repeat `s` `n` times (capped at 16 MiB). |
 | `lpad(s, size[, pad])` | 2–3 | Left-pad `s` to `size` chars (default space; capped at 16 MiB). |
 | `rpad(s, size[, pad])` | 2–3 | Right-pad `s` to `size` chars (default space; capped at 16 MiB). |
-| `position(sub, s)` / `strpos(s, sub)` | 2 | 1-based character index of first occurrence (`0` if absent). Note argument order: `position(needle, haystack)` vs `strpos(haystack, needle)`. |
+| `position(s, sub)` / `strpos(s, sub)` | 2 | 1-based character index of first occurrence of `sub` in `s` (`0` if absent). Both take `(haystack, needle)` argument order. |
 | `starts_with(s, prefix)` | 2 | `true` if `s` starts with `prefix`. |
 | `ends_with(s, suffix)` | 2 | `true` if `s` ends with `suffix`. |
 | `split(s, delim)` | 2 | Split `s` on `delim` into an array of strings. |
-| `split_part(s, delim, index)` | 3 | 1-based field after splitting `s` on `delim` (`NULL` if out of range). |
+| `split_part(s, delim, index)` | 3 | 1-based field after splitting `s` on `delim` (`""` if `index <= 0` or out of range). |
 | `concat_ws(sep, s1, ...)` | 2+ | Join non-null string arguments with `sep`. |
 | `chr(code)` | 1 | Unicode character for integer codepoint `code`. |
 | `codepoint(s)` | 1 | Integer Unicode codepoint of a single-character string. |
@@ -151,7 +151,7 @@ URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column
 | `array_union(a, b)` | 2 | Distinct elements present in either array. |
 | `array_except(a, b)` | 2 | Distinct elements in `a` not in `b`. |
 | `array_remove(arr, elem)` | 2 | Remove all occurrences equal to `elem`. |
-| `slice(arr, start, length)` | 3 | 1-based subarray slice (negative `start` counts from end). |
+| `slice(arr, start, length)` | 3 | 1-based subarray slice (`[]` if `start < 1`, `start` is past the end, or `length <= 0`; negative `start` does not count from the end). |
 | `shuffle(arr)` | 1 | Return a randomly shuffled copy of `arr`. |
 
 ## Map / Object
@@ -160,21 +160,21 @@ URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column
 | --- | --- | --- |
 | `map_keys(obj)` | 1 | Array of keys of an object/tuple. |
 | `map_values(obj)` | 1 | Array of values of an object/tuple. |
-| `map_entries(obj)` | 1 | Array of `{"key": k, "value": v}` objects. |
-| `element_at(container, key)` | 2 | 1-based array lookup (negative counts from end) or object field lookup (`NULL` if absent). |
+| `map_entries(obj)` | 1 | Array of `[key, value]` two-element arrays. |
+| `element_at(container, key)` | 2 | 1-based array lookup (`NULL` if index `<= 0` or out of range; negative indices do not count from the end) or object field lookup (`NULL` if absent). |
 | `map_concat(a, b)` | 2 | Merge two objects (`b` overrides colliding keys from `a`). |
-| `map_from_entries(arr)` | 1 | Build an object from an array of `[k, v]` or `{"key": k, "value": v}` entries. |
+| `map_from_entries(arr)` | 1 | Build an object from an array of `[key, value]` two-element arrays (string keys; object entries are rejected). |
 
 ## JSON
 
 | Function | Arity | Description |
 | --- | --- | --- |
-| `json_parse(s)` | 1 | Parse a JSON text string into a native `Value`. |
+| `json_parse(s)` | 1 | Validate that `s` is valid JSON text and return `s` unchanged as a string (errors on invalid JSON). |
 | `json_format(v)` | 1 | Serialize any `Value` to JSON text. |
 | `json_extract(doc, path)` | 2 | Extract JSON value at JSONPath `path` (`$.a.b[0]`). |
 | `json_extract_scalar(doc, path)` | 2 | Extract scalar at JSONPath `path` as a string (non-scalars return `NULL`). |
 | `json_array_length(doc)` | 1 | Length of a JSON array (`NULL` for non-arrays). |
-| `json_array_contains(doc, val)` | 2 | `true` if JSON array contains `val`. |
+| `json_array_contains(doc, val)` | 2 | `true` if JSON array `doc` contains `val` (integer tokens compare with exact precision against `Int` and `Float`; decimal/exponent tokens compare as `Float`). |
 | `json_size(doc, path)` | 2 | Size of JSON array/object at `path` (`0` for scalars). |
 | `is_json_scalar(doc)` | 1 | `true` if `doc` is a JSON scalar (not object or array). |
 

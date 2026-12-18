@@ -4,14 +4,13 @@
 //! `ORDER BY`, set operations, and non-correlated subqueries:
 //! - static correlated-subquery rejection (`check_not_correlated`),
 //! - fixed-format schema column validation (`fixed_schema_for_ctx`, `validate_fixed_schema_column`),
-//! - per-block scope construction (`QueryScope`),
-//! - positional column-name alignment for set operations (`align_setop_right_columns`), and
+//! - per-block scope construction (`QueryScope`), and
 //! - input-first / SELECT-alias-second resolution for `ORDER BY` expressions
 //!   (`scan_order_expr_needs_post`, `rewrite_scan_order_expr_for_post`).
 
-use super::PlanCtx;
 use super::error::{ParseError, ParseResult};
 use super::from::get_alias_for_ref;
+use super::{CteBinding, PlanCtx};
 use crate::common::types as common;
 use crate::execution;
 use crate::logical::{order_by, types};
@@ -20,9 +19,9 @@ use hashbrown::{HashMap, HashSet};
 
 /// Lexical scope of one `SELECT` block, computed once before lowering `FROM`/`WHERE`/`SELECT`/`ORDER BY`.
 pub(super) struct QueryScope {
-    pub(super) uses_cte_source: bool,
     pub(super) query_aliases: std::collections::HashSet<String>,
     pub(super) local_aliases: HashSet<String>,
+    pub(super) bare_table: Option<String>,
     pub(super) local_alias_counts: HashMap<String, usize>,
     pub(super) referenced_input_columns: HashSet<String>,
     pub(super) forbidden_outer_aliases: HashSet<String>,
@@ -33,29 +32,19 @@ impl QueryScope {
     /// Build the lexical scope for a `SELECT` query block.
     pub(super) fn for_select(
         query: &ast::SelectStatement,
-        ctes: &HashMap<String, types::Node>,
+        table_scope: crate::logical::expr_match::TableScope,
         outer_aliases: &HashSet<String>,
         having_referenced: impl IntoIterator<Item = String>,
     ) -> Self {
         let table_refs = query.from_clause.collect_table_references();
-        let uses_cte_source = table_refs.iter().any(|table_ref| match &table_ref.source {
-            ast::TableSource::Subquery(_) => true,
-            ast::TableSource::Path(path_expr) => matches!(
-                path_expr.path_segments.first(),
-                Some(PathSegment::AttrName(name)) if ctes.contains_key(name)
-            ),
-        });
-        let mut local_aliases = HashSet::new();
         let mut local_alias_counts: HashMap<String, usize> = HashMap::new();
         for table_ref in table_refs {
             if let Some(alias) = get_alias_for_ref(table_ref) {
-                *local_alias_counts.entry(alias.clone()).or_default() += 1;
-                local_aliases.insert(alias);
-            }
-            if let Some(idx_name) = &table_ref.at_clause {
-                local_aliases.insert(idx_name.clone());
+                *local_alias_counts.entry(alias).or_default() += 1;
             }
         }
+        let local_aliases = table_scope.tables;
+        let bare_table = table_scope.bare_table;
         let query_aliases = collect_query_aliases(query, having_referenced);
         let referenced_input_columns = collect_referenced_input_columns(query, &local_aliases);
         let forbidden_outer_aliases: HashSet<String> = outer_aliases
@@ -65,9 +54,9 @@ impl QueryScope {
             .collect();
         let enclosing_aliases: HashSet<String> = outer_aliases.union(&local_aliases).cloned().collect();
         Self {
-            uses_cte_source,
             query_aliases,
             local_aliases,
+            bare_table,
             local_alias_counts,
             referenced_input_columns,
             forbidden_outer_aliases,
@@ -93,9 +82,9 @@ impl QueryScope {
             .cloned()
             .collect();
         Self {
-            uses_cte_source: true,
             query_aliases,
             local_aliases: HashSet::new(),
+            bare_table: None,
             local_alias_counts: HashMap::new(),
             referenced_input_columns: HashSet::new(),
             forbidden_outer_aliases,
@@ -123,7 +112,7 @@ pub(super) fn derive_plan_ctx<'a>(base: &PlanCtx<'a>, parsing: &'a common::Parsi
     PlanCtx {
         parsing,
         ctes: base.ctes,
-        uses_cte_source: base.uses_cte_source,
+        fixed_format: base.fixed_format,
         outer_aliases: base.outer_aliases,
         forbidden_outer_aliases: base.forbidden_outer_aliases,
         enclosing_aliases: base.enclosing_aliases,
@@ -146,34 +135,64 @@ pub(super) fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> P
     Ok(())
 }
 
-/// Return the static fixed-format schema (`elb`, `alb`, `s3`, `squid`) when `data_sources`
-/// contains a single non-CTE fixed-format data source.
-pub(super) fn fixed_schema_for_sources(
-    data_sources: &common::DataSourceRegistry,
-    uses_cte_source: bool,
-) -> Option<execution::log_schema::LogSchema> {
-    if uses_cte_source {
-        return None;
-    }
-    let data_source = (data_sources.len() == 1)
-        .then(|| data_sources.values().next())
-        .flatten()?;
+fn fixed_format_of_source(data_source: &common::DataSource) -> Option<&str> {
     let format = match data_source {
         common::DataSource::File(_, format, _)
         | common::DataSource::Files(_, format, _)
-        | common::DataSource::Stdin(format, _) => format,
+        | common::DataSource::Stdin(format, _) => format.as_str(),
     };
-    if execution::datasource::is_dynamic_format(format) {
-        // JSONL, CSV/TSV, and user regex formats do not expose a static planner schema.
-        return None;
-    }
-    Some(execution::log_schema::LogSchema::from_format(format))
+    // JSONL, CSV/TSV, and user regex formats do not expose a static planner schema.
+    (!execution::datasource::is_dynamic_format(format)).then_some(format)
 }
 
-/// Return the static fixed-format schema (`elb`, `alb`, `s3`, `squid`) when the current block
-/// queries a single non-CTE fixed-format data source.
+/// Return the shared static fixed-format name (`elb`, `alb`, `s3`, `squid`) when every table
+/// referenced by `from_clause` is a non-CTE, non-subquery, non-unnest source of that single fixed
+/// format. Unreferenced tables registered in `data_sources` do not disable validation.
+pub(super) fn fixed_format_for_from<'a>(
+    from_clause: &ast::FromClause,
+    data_sources: &'a common::DataSourceRegistry,
+    ctes: &HashMap<String, CteBinding>,
+) -> Option<&'a str> {
+    let table_refs = from_clause.collect_table_references();
+    if table_refs.is_empty() {
+        return None;
+    }
+    let mut format_opt: Option<&'a str> = None;
+    for table_ref in table_refs {
+        if table_ref.at_clause.is_some() {
+            return None;
+        }
+        let ast::TableSource::Path(path_expr) = &table_ref.source else {
+            return None;
+        };
+        let [PathSegment::AttrName(name)] = path_expr.path_segments.as_slice() else {
+            return None;
+        };
+        if ctes.contains_key(name) {
+            return None;
+        }
+        let format = fixed_format_of_source(data_sources.get(name)?)?;
+        match format_opt {
+            None => format_opt = Some(format),
+            Some(prev) if prev != format => return None,
+            Some(_) => {}
+        }
+    }
+    format_opt
+}
+
+#[cfg(test)]
+pub(super) fn single_source_fixed_format(data_sources: &common::DataSourceRegistry) -> Option<&str> {
+    let data_source = (data_sources.len() == 1)
+        .then(|| data_sources.values().next())
+        .flatten()?;
+    fixed_format_of_source(data_source)
+}
+
+/// Return the static fixed-format schema (`elb`, `alb`, `s3`, `squid`) for the current block's
+/// referenced `FROM` sources.
 pub(super) fn fixed_schema_for_ctx(ctx: &PlanCtx<'_>) -> Option<execution::log_schema::LogSchema> {
-    fixed_schema_for_sources(&ctx.parsing.data_sources, ctx.uses_cte_source)
+    ctx.fixed_format.map(execution::log_schema::LogSchema::from_format)
 }
 
 /// Validate a bare column identifier against a single-table fixed-format schema, skipping
@@ -314,56 +333,6 @@ fn collect_from_input_columns(
     }
 }
 
-/// Align `right_node`'s output column names positionally to `left_cols` (SQL/DuckDB semantics
-/// for `UNION`, `INTERSECT`, and `EXCEPT`).
-pub(super) fn align_setop_right_columns(
-    right_node: types::Node,
-    left_cols: &[order_by::OutputColumn],
-    right_cols: &[order_by::OutputColumn],
-) -> types::Node {
-    fn try_rename_in_place(node: types::Node, target_names: &[&str]) -> Result<types::Node, types::Node> {
-        match node {
-            types::Node::Map(mut named_list, child)
-                if named_list.len() == target_names.len() && !named_list.iter().any(types::Named::is_wildcard) =>
-            {
-                for (named, &target) in named_list.iter_mut().zip(target_names.iter()) {
-                    if let types::Named::Expression(_, name_opt) = named {
-                        *name_opt = Some(target.to_string());
-                    }
-                }
-                Ok(types::Node::Map(named_list, child))
-            }
-            types::Node::Limit(n, inner) => match try_rename_in_place(*inner, target_names) {
-                Ok(renamed) => Ok(types::Node::Limit(n, Box::new(renamed))),
-                Err(orig) => Err(types::Node::Limit(n, Box::new(orig))),
-            },
-            types::Node::Offset(n, inner) => match try_rename_in_place(*inner, target_names) {
-                Ok(renamed) => Ok(types::Node::Offset(n, Box::new(renamed))),
-                Err(orig) => Err(types::Node::Offset(n, Box::new(orig))),
-            },
-            other => Err(other),
-        }
-    }
-
-    let target_names: Vec<&str> = left_cols.iter().map(|c| c.name.as_str()).collect();
-    match try_rename_in_place(right_node, &target_names) {
-        Ok(renamed) => renamed,
-        Err(orig) => {
-            let rename_items: Vec<types::Named> = right_cols
-                .iter()
-                .zip(left_cols.iter())
-                .map(|(r, l)| {
-                    types::Named::Expression(
-                        types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(r.name.clone())])),
-                        Some(l.name.clone()),
-                    )
-                })
-                .collect();
-            types::Node::Map(rename_items, Box::new(orig))
-        }
-    }
-}
-
 /// Apply `f` to every `ast::Expression::Column` leaf inside `expr`.
 pub(super) fn map_order_expr_columns(
     expr: &ast::Expression,
@@ -381,15 +350,20 @@ pub(super) fn map_order_expr_columns(
     walk(expr.clone(), f)
 }
 
-/// Allocate or deduplicate a hidden projection column inside `list` and return its single-segment path.
+/// Allocate a hidden projection column inside `list` (reusing an existing identical expression when
+/// `deduplicate` is `true`, i.e. when the expression is deterministic) and return its single-segment path.
 pub(super) fn push_hidden_expr(
     list: &mut Vec<(types::Expression, String)>,
     expr: types::Expression,
     columns: &[order_by::OutputColumn],
     extra_reserved: &[String],
     prefix: &str,
+    deduplicate: bool,
 ) -> PathExpr {
-    let name = match list.iter().find(|(existing, _)| existing == &expr) {
+    let existing = deduplicate
+        .then(|| list.iter().find(|(existing, _)| existing == &expr))
+        .flatten();
+    let name = match existing {
         Some((_, name)) => name.clone(),
         None => {
             let name = order_by::hidden_name_with_prefix(columns, extra_reserved, prefix, list.len());
@@ -412,6 +386,36 @@ fn has_output_alias(columns: &[order_by::OutputColumn], name: &str) -> bool {
     columns.iter().any(|c| c.name == name)
 }
 
+/// Build `CASE WHEN <input_root> IS NOT MISSING THEN <input_path> ELSE <path> END` so dynamic-schema
+/// `ORDER BY` expressions read raw input whenever the root attribute exists on the row (including
+/// `NULL`, `[]`, and `{}`), falling back to the `SELECT` output alias only when the root attribute
+/// itself is `MISSING`.
+pub(super) fn input_first_path_fallback(
+    path: &PathExpr,
+    project_input: &mut impl FnMut(&PathExpr) -> PathExpr,
+) -> ast::Expression {
+    let (hidden_check, hidden_val) = match path.path_segments.as_slice() {
+        [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..]
+            if !matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]) =>
+        {
+            let root = PathExpr::new(vec![PathSegment::AttrName(first.clone())]);
+            (project_input(&root), project_input(path))
+        }
+        _ => {
+            let hidden = project_input(path);
+            (hidden.clone(), hidden)
+        }
+    };
+    ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+        operand: None,
+        branches: vec![(
+            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden_check))),
+            ast::Expression::Column(hidden_val),
+        )],
+        else_expr: Some(Box::new(ast::Expression::Column(path.clone()))),
+    })
+}
+
 /// Decide whether a non-aggregate, non-`DISTINCT` `ORDER BY` expression references any `SELECT`
 /// alias (requiring post-SELECT evaluation rather than pure pre-projection evaluation) while
 /// validating non-correlation and fixed-format column existence.
@@ -421,40 +425,52 @@ pub(super) fn scan_order_expr_needs_post(
     fixed_schema: Option<&execution::log_schema::LogSchema>,
     columns: &[order_by::OutputColumn],
     table_aliases: &HashSet<String>,
-    referenced_input_columns: &HashSet<String>,
     needs_post: &mut bool,
 ) -> ParseResult<()> {
     match expr {
         ast::Expression::Column(path) => {
             check_not_correlated(plan_ctx, path)?;
+            let is_table_qualifier = matches!(
+                path.path_segments.as_slice(),
+                [PathSegment::AttrName(alias), _, ..] if table_aliases.contains(alias)
+            );
             if let Some(schema) = fixed_schema {
-                if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
-                    if schema.field_index(name).is_none() {
-                        if has_output_alias(columns, name) {
-                            *needs_post = true;
-                        } else {
-                            return Err(ParseError::UnknownColumn(
-                                name.clone(),
-                                schema.field_names().collect::<Vec<_>>().join(", "),
-                            ));
-                        }
-                    }
-                }
-            } else {
                 match path.path_segments.as_slice() {
                     [PathSegment::AttrName(name)] => {
-                        if has_output_alias(columns, name)
-                            && !is_direct_passthrough(columns, name)
-                            && !referenced_input_columns.contains(name)
-                        {
+                        if schema.field_index(name).is_none() {
+                            if has_output_alias(columns, name) {
+                                *needs_post = true;
+                            } else {
+                                return Err(ParseError::UnknownColumn(
+                                    name.clone(),
+                                    schema.field_names().collect::<Vec<_>>().join(", "),
+                                ));
+                            }
+                        }
+                    }
+                    [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..]
+                        if !is_table_qualifier
+                            && schema.field_index(first).is_none()
+                            && has_output_alias(columns, first) =>
+                    {
+                        *needs_post = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                // On dynamic schemas, mentioning a column name in `WHERE`/`SELECT` does not prove
+                // every row contains it (e.g. `WHERE true OR z = 0`), so always check root presence
+                // per row whenever a non-passthrough `SELECT` alias shares that root name.
+                match path.path_segments.as_slice() {
+                    [PathSegment::AttrName(name)] => {
+                        if has_output_alias(columns, name) && !is_direct_passthrough(columns, name) {
                             *needs_post = true;
                         }
                     }
-                    [PathSegment::AttrName(first), ..]
-                        if !table_aliases.contains(first)
+                    [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..]
+                        if !is_table_qualifier
                             && has_output_alias(columns, first)
-                            && !is_direct_passthrough(columns, first)
-                            && !referenced_input_columns.contains(first) =>
+                            && !is_direct_passthrough(columns, first) =>
                     {
                         *needs_post = true;
                     }
@@ -464,15 +480,7 @@ pub(super) fn scan_order_expr_needs_post(
             Ok(())
         }
         other => other.try_for_each_child(|child| {
-            scan_order_expr_needs_post(
-                child,
-                plan_ctx,
-                fixed_schema,
-                columns,
-                table_aliases,
-                referenced_input_columns,
-                needs_post,
-            )
+            scan_order_expr_needs_post(child, plan_ctx, fixed_schema, columns, table_aliases, needs_post)
         }),
     }
 }
@@ -480,14 +488,13 @@ pub(super) fn scan_order_expr_needs_post(
 /// Rewrite a non-aggregate, non-`DISTINCT` `ORDER BY` expression that references at least one
 /// `SELECT` alias so it evaluates above `SELECT`: raw input columns are projected as hidden
 /// pass-throughs (`__order_in_*`), and ambiguous dynamic-schema identifiers prefer raw input
-/// (`CASE WHEN __order_in_k IS NOT MISSING THEN __order_in_k ELSE k END`).
+/// (`CASE WHEN __order_in_root IS NOT MISSING THEN __order_in_path ELSE path END`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rewrite_scan_order_expr_for_post(
     expr: &ast::Expression,
     fixed_schema: Option<&execution::log_schema::LogSchema>,
     columns: &[order_by::OutputColumn],
     table_aliases: &HashSet<String>,
-    referenced_input_columns: &HashSet<String>,
     order_agg_hidden: &[String],
     select_hidden: &mut Vec<(types::Expression, String)>,
     post_aliases: &mut std::collections::HashSet<String>,
@@ -499,18 +506,12 @@ pub(super) fn rewrite_scan_order_expr_for_post(
             columns,
             order_agg_hidden,
             "__order_in_",
+            true,
         );
         post_aliases.insert(hidden.unwrap_last());
         hidden
     };
-    rewrite_scan_order_expr_for_post_inner(
-        expr.clone(),
-        fixed_schema,
-        columns,
-        table_aliases,
-        referenced_input_columns,
-        &mut project_input,
-    )
+    rewrite_scan_order_expr_for_post_inner(expr.clone(), fixed_schema, columns, table_aliases, &mut project_input)
 }
 
 fn rewrite_scan_order_expr_for_post_inner(
@@ -518,64 +519,57 @@ fn rewrite_scan_order_expr_for_post_inner(
     fixed_schema: Option<&execution::log_schema::LogSchema>,
     columns: &[order_by::OutputColumn],
     table_aliases: &HashSet<String>,
-    referenced_input_columns: &HashSet<String>,
     project_input: &mut impl FnMut(&PathExpr) -> PathExpr,
 ) -> ParseResult<ast::Expression> {
     match expr {
         ast::Expression::Column(path) => {
+            let is_table_qualifier = matches!(
+                path.path_segments.as_slice(),
+                [PathSegment::AttrName(alias), _, ..] if table_aliases.contains(alias)
+            );
             if let Some(schema) = fixed_schema {
-                if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
-                    if schema.field_index(name).is_some() {
-                        if is_direct_passthrough(columns, name) {
-                            return Ok(ast::Expression::Column(path));
+                match path.path_segments.as_slice() {
+                    [PathSegment::AttrName(name)] => {
+                        if schema.field_index(name).is_some() {
+                            if is_direct_passthrough(columns, name) {
+                                return Ok(ast::Expression::Column(path));
+                            }
+                            let hidden = project_input(&path);
+                            return Ok(ast::Expression::Column(hidden));
                         }
+                        // Validated as a SELECT alias in `scan_order_expr_needs_post`.
+                        return Ok(ast::Expression::Column(path));
+                    }
+                    [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..]
+                        if !is_table_qualifier
+                            && schema.field_index(first).is_none()
+                            && has_output_alias(columns, first) =>
+                    {
+                        return Ok(ast::Expression::Column(path));
+                    }
+                    _ => {
                         let hidden = project_input(&path);
                         return Ok(ast::Expression::Column(hidden));
                     }
-                    // Validated as a SELECT alias in `scan_order_expr_needs_post`.
-                    return Ok(ast::Expression::Column(path));
                 }
-                let hidden = project_input(&path);
-                return Ok(ast::Expression::Column(hidden));
             }
             match path.path_segments.as_slice() {
                 [PathSegment::AttrName(name)] => {
                     if is_direct_passthrough(columns, name) {
                         Ok(ast::Expression::Column(path))
-                    } else if has_output_alias(columns, name) && !referenced_input_columns.contains(name) {
-                        // Input-first, SELECT-alias-second on dynamic schemas: read raw input
-                        // when present on the row, otherwise fall back to the computed alias.
-                        let hidden = project_input(&path);
-                        Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
-                            operand: None,
-                            branches: vec![(
-                                ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden.clone()))),
-                                ast::Expression::Column(hidden),
-                            )],
-                            else_expr: Some(Box::new(ast::Expression::Column(path))),
-                        }))
+                    } else if has_output_alias(columns, name) {
+                        Ok(input_first_path_fallback(&path, project_input))
                     } else {
                         let hidden = project_input(&path);
                         Ok(ast::Expression::Column(hidden))
                     }
                 }
-                [PathSegment::AttrName(first), ..]
-                    if !table_aliases.contains(first)
+                [PathSegment::AttrName(first), ..] | [PathSegment::ArrayIndex(first, _), ..]
+                    if !is_table_qualifier
                         && has_output_alias(columns, first)
-                        && !is_direct_passthrough(columns, first)
-                        && !referenced_input_columns.contains(first) =>
+                        && !is_direct_passthrough(columns, first) =>
                 {
-                    let root_path = PathExpr::new(vec![PathSegment::AttrName(first.clone())]);
-                    let hidden_root = project_input(&root_path);
-                    let hidden_full = project_input(&path);
-                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
-                        operand: None,
-                        branches: vec![(
-                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(hidden_root))),
-                            ast::Expression::Column(hidden_full),
-                        )],
-                        else_expr: Some(Box::new(ast::Expression::Column(path))),
-                    }))
+                    Ok(input_first_path_fallback(&path, project_input))
                 }
                 _ => {
                     let hidden = project_input(&path);
@@ -584,14 +578,7 @@ fn rewrite_scan_order_expr_for_post_inner(
             }
         }
         other => other.try_map_children(|child| {
-            rewrite_scan_order_expr_for_post_inner(
-                child,
-                fixed_schema,
-                columns,
-                table_aliases,
-                referenced_input_columns,
-                project_input,
-            )
+            rewrite_scan_order_expr_for_post_inner(child, fixed_schema, columns, table_aliases, project_input)
         }),
     }
 }

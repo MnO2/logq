@@ -69,25 +69,95 @@ pub(super) fn resolve_with_aliases(
     columns: &[OutputColumn],
     key: &PathExpr,
     table_aliases: &hashbrown::HashSet<String>,
+    bare_table: Option<&str>,
 ) -> OrderKey {
+    resolve_with_slots(columns, key, table_aliases, bare_table, None)
+}
+
+/// Resolve an `ORDER BY` path against `columns`, mapping output references to pairwise-distinct
+/// physical `slot_names` (1-to-1 with `columns`) when a set-operation branch preserves duplicate
+/// aliases across `DISTINCT` / `ORDER BY` / `LIMIT`.
+/// Precomputed `name -> last_position` index over an `OutputColumn` slice, avoiding repeated
+/// $O(N)$ `rposition` scans when resolving `ORDER BY` keys over wide `SELECT` lists.
+pub(super) struct ColumnIndex<'a> {
+    last_pos: hashbrown::HashMap<&'a str, usize>,
+}
+
+impl<'a> ColumnIndex<'a> {
+    pub(super) fn new(columns: &'a [OutputColumn]) -> Self {
+        let mut last_pos = hashbrown::HashMap::with_capacity(columns.len());
+        for (idx, col) in columns.iter().enumerate() {
+            last_pos.insert(col.name.as_str(), idx);
+        }
+        Self { last_pos }
+    }
+
+    #[inline]
+    pub(super) fn last(&self, name: &str) -> Option<usize> {
+        self.last_pos.get(name).copied()
+    }
+}
+
+pub(super) fn resolve_with_slots(
+    columns: &[OutputColumn],
+    key: &PathExpr,
+    table_aliases: &hashbrown::HashSet<String>,
+    bare_table: Option<&str>,
+    slot_names: Option<&[String]>,
+) -> OrderKey {
+    let index = ColumnIndex::new(columns);
+    resolve_with_index(columns, &index, key, table_aliases, bare_table, slot_names)
+}
+
+pub(super) fn resolve_with_index(
+    columns: &[OutputColumn],
+    index: &ColumnIndex<'_>,
+    key: &PathExpr,
+    table_aliases: &hashbrown::HashSet<String>,
+    bare_table: Option<&str>,
+    slot_names: Option<&[String]>,
+) -> OrderKey {
+    let slots = slot_names.filter(|s| s.len() == columns.len());
+    let slot_name = |idx: usize| -> &str { slots.map_or(columns[idx].name.as_str(), |s| s[idx].as_str()) };
+
     if let Some(name) = single_name(key) {
-        if column(columns, name).is_some() {
-            return OrderKey::Output(key.clone());
+        if let Some(idx) = index.last(name) {
+            return OrderKey::Output(output_path(slot_name(idx)));
         }
     }
-    let selected = columns.iter().enumerate().find(|(position, candidate)| {
-        candidate.path.as_ref() == Some(key)
-            && columns.iter().rposition(|other| other.name == candidate.name) == Some(*position)
+    let key_stripped = super::expr_match::strip_bare_table(key, bare_table);
+    let selected = columns.iter().enumerate().rev().find(|(position, candidate)| {
+        candidate
+            .path
+            .as_ref()
+            .is_some_and(|path| super::expr_match::strip_bare_table(path, bare_table) == key_stripped)
+            && (slots.is_some() || index.last(&candidate.name) == Some(*position))
     });
-    if let Some((_, selected)) = selected {
-        return OrderKey::Output(output_path(&selected.name));
+    if let Some((position, _)) = selected {
+        return OrderKey::Output(output_path(slot_name(position)));
+    }
+    let nested = columns.iter().enumerate().rev().find_map(|(position, candidate)| {
+        if slots.is_none() && index.last(&candidate.name) != Some(position) {
+            return None;
+        }
+        let held = candidate.path.as_ref()?;
+        super::expr_match::read_from_scoped(slot_name(position), held, key, bare_table)
+    });
+    if let Some(rewritten) = nested {
+        return OrderKey::Output(rewritten);
     }
     if let Some(PathSegment::AttrName(first) | PathSegment::ArrayIndex(first, _)) = key.path_segments.first() {
-        if let Some(col) = column(columns, first) {
-            if col.path.as_ref().and_then(single_name) == Some(first)
-                || (col.path.is_none() && !table_aliases.contains(first))
-            {
-                return OrderKey::Output(key.clone());
+        if let Some(idx) = index.last(first) {
+            let col = &columns[idx];
+            let is_table_qualifier = key.path_segments.len() > 1
+                && matches!(key.path_segments.first(), Some(PathSegment::AttrName(_)))
+                && table_aliases.contains(first);
+            if !is_table_qualifier && (col.path.as_ref().and_then(single_name) == Some(first) || col.path.is_none()) {
+                let rewritten = match slots {
+                    Some(slots) => super::expr_match::with_root(key, &slots[idx]),
+                    None => key.clone(),
+                };
+                return OrderKey::Output(rewritten);
             }
         }
     }
@@ -96,19 +166,29 @@ pub(super) fn resolve_with_aliases(
 
 #[cfg(test)]
 pub(super) fn resolve(columns: &[OutputColumn], key: &PathExpr) -> OrderKey {
-    resolve_with_aliases(columns, key, &hashbrown::HashSet::new())
+    resolve_with_aliases(columns, key, &hashbrown::HashSet::new(), None)
 }
 
-/// Find a non-overwritten output column whose defining expression equals `expr`.
-pub(super) fn resolve_expression(columns: &[OutputColumn], expr: &Expression) -> Option<PathExpr> {
+/// Find an output column whose defining expression equals `expr`. When `slot_names` is `Some`,
+/// earlier columns overwritten by duplicate logical names remain reachable via their distinct slot.
+pub(super) fn resolve_expression_with_index(
+    columns: &[OutputColumn],
+    index: &ColumnIndex<'_>,
+    expr: &Expression,
+    slot_names: Option<&[String]>,
+) -> Option<PathExpr> {
+    let slots = slot_names.filter(|s| s.len() == columns.len());
     columns
         .iter()
         .enumerate()
+        .rev()
         .find(|(position, candidate)| {
-            candidate.expr.as_ref() == Some(expr)
-                && columns.iter().rposition(|other| other.name == candidate.name) == Some(*position)
+            candidate.expr.as_ref() == Some(expr) && (slots.is_some() || index.last(&candidate.name) == Some(*position))
         })
-        .map(|(_, selected)| output_path(&selected.name))
+        .map(|(position, selected)| {
+            let name = slots.map_or(selected.name.as_str(), |s| s[position].as_str());
+            output_path(name)
+        })
 }
 
 /// The name of the `index`-th hidden sort column, distinct from every output name and `extra`.
@@ -159,6 +239,7 @@ pub(super) fn display(path: &PathExpr) -> String {
             }
             PathSegment::Wildcard => text.push_str("[*]"),
             PathSegment::WildcardAttr => text.push_str(".*"),
+            PathSegment::Hidden(name) => text.push_str(&format!("hidden({name})")),
         }
     }
     text
@@ -249,5 +330,27 @@ mod tests {
             PathSegment::AttrName("c".into()),
         ]);
         assert_eq!(display(&key), "a.b[2].c");
+    }
+
+    #[test]
+    fn resolve_with_slots_distinguishes_duplicate_aliases_and_preserves_last_name() {
+        let cols = columns(&[("a", Some("o")), ("a", Some("y"))]);
+        let slots = vec!["__logq_setop_slot_0".to_string(), "__logq_setop_slot_1".to_string()];
+        let empty = hashbrown::HashSet::new();
+        // Bare duplicate alias resolves to the last column's slot.
+        assert_eq!(
+            resolve_with_slots(&cols, &path("a"), &empty, None, Some(&slots)),
+            OrderKey::Output(path("__logq_setop_slot_1"))
+        );
+        // Input path of the overwritten earlier column resolves to its preserved slot.
+        assert_eq!(
+            resolve_with_slots(&cols, &path("o"), &empty, None, Some(&slots)),
+            OrderKey::Output(path("__logq_setop_slot_0"))
+        );
+        // Nested path into the overwritten earlier column also resolves through its slot.
+        assert_eq!(
+            resolve_with_slots(&cols, &path("o.p"), &empty, None, Some(&slots)),
+            OrderKey::Output(path("__logq_setop_slot_0.p"))
+        );
     }
 }

@@ -22,6 +22,7 @@ use crate::execution::grace_join::{
 };
 use crate::execution::group_key::{encode_column, encode_value as encode_key_value};
 use crate::execution::memory::{MemoryTracker, estimate_value};
+use crate::execution::plan_trace::{CapturedPlan, PlanChild, join_plan_children};
 use crate::execution::sort_spill::{SpillRow, SpilledRuns};
 use crate::execution::spill::{
     PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment, choose_hash_partitions, decode_batch,
@@ -342,6 +343,7 @@ struct GraceProbeConfig {
     first_row_present_with_seq: Vec<bool>,
     saw_any_row: bool,
     has_right_seq: bool,
+    check_absent_key_errors: bool,
     residual: Option<Formula>,
     join_type: LogicalJoinType,
     projections: Option<ScopedProjections>,
@@ -362,6 +364,7 @@ struct GracePending {
     left_key_fields: Vec<PathExpr>,
     residual: Option<Formula>,
     join_type: LogicalJoinType,
+    check_absent_key_errors: bool,
     projections: Option<ScopedProjections>,
     variables: Variables,
     registry: Arc<FunctionRegistry>,
@@ -377,7 +380,8 @@ pub(crate) struct GraceHashJoinOperator {
     state: GraceState,
     schema: BatchSchema,
     scopes: Vec<ColumnScope>,
-    child_plans: Vec<crate::execution::plan_trace::CapturedPlan>,
+    left_plan: Option<CapturedPlan>,
+    right_plan: Option<CapturedPlan>,
 }
 
 impl GraceHashJoinOperator {
@@ -386,9 +390,6 @@ impl GraceHashJoinOperator {
         spilled_right: SpilledRightJoinTable,
         spec: JoinProbeSpec<'_>,
     ) -> Self {
-        let left_plan = crate::execution::plan_trace::CapturedPlan::capture(
-            crate::execution::plan_trace::PlanChild::Batch(left.as_ref()),
-        );
         let JoinProbeSpec {
             left_key_fields,
             residual,
@@ -418,28 +419,38 @@ impl GraceHashJoinOperator {
                 left_key_fields,
                 residual,
                 join_type,
+                check_absent_key_errors: false,
                 projections: projections.cloned(),
                 variables,
                 registry,
             })),
             schema,
             scopes,
-            child_plans: vec![left_plan],
+            left_plan: None,
+            right_plan: None,
         }
     }
 
-    pub(crate) fn with_right_plan(mut self, right_plan: crate::execution::plan_trace::CapturedPlan) -> Self {
-        self.child_plans.push(right_plan);
+    pub(crate) fn with_right_plan(mut self, right_plan: CapturedPlan) -> Self {
+        self.right_plan = Some(right_plan);
         self
     }
 
-    fn execute_grace(pending: GracePending) -> StreamResult<GraceDraining> {
+    pub(crate) fn with_absent_key_check(mut self, enable: bool) -> Self {
+        if let GraceState::Pending(ref mut pending) = self.state {
+            pending.check_absent_key_errors = enable && pending.residual.is_some();
+        }
+        self
+    }
+
+    fn execute_grace(pending: GracePending, left_plan_slot: &mut Option<CapturedPlan>) -> StreamResult<GraceDraining> {
         let GracePending {
             mut left,
             spilled_right,
             left_key_fields,
             residual,
             join_type,
+            check_absent_key_errors,
             projections,
             variables,
             registry,
@@ -485,7 +496,7 @@ impl GraceHashJoinOperator {
             LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
         );
         let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut absent_writer = if is_left_outer {
+        let mut absent_writer = if is_left_outer || check_absent_key_errors {
             Some(SpillBlockWriter::create(flush_bytes)?)
         } else {
             None
@@ -509,6 +520,7 @@ impl GraceHashJoinOperator {
                     // while upstream row/I/O errors defer behind `0..left_seq` so earlier rows,
                     // earlier residual errors, or downstream `LIMIT` take precedence.
                     if let Err(fatal) = error_state.record_upstream_left_error(left_seq, err) {
+                        *left_plan_slot = Some(CapturedPlan::capture(PlanChild::Batch(left.as_ref())));
                         left.close();
                         return Err(fatal);
                     }
@@ -563,6 +575,7 @@ impl GraceHashJoinOperator {
                 }
             }
         }
+        *left_plan_slot = Some(CapturedPlan::capture(PlanChild::Batch(left.as_ref())));
         left.close();
 
         let absent_seg = match absent_writer {
@@ -591,6 +604,7 @@ impl GraceHashJoinOperator {
             first_row_present_with_seq,
             saw_any_row: spilled_right.saw_any_row,
             has_right_seq: spilled_right.has_right_seq,
+            check_absent_key_errors,
             residual,
             join_type,
             projections,
@@ -598,6 +612,17 @@ impl GraceHashJoinOperator {
             registry,
             tracker: tracker.clone(),
         };
+
+        if cfg.check_absent_key_errors && (absent_seg.is_some() || spilled_right.absent_segment.is_some()) {
+            check_batch_grace_absent_errors(
+                &cfg,
+                &spilled_right.segments,
+                &left_segs,
+                absent_seg.as_ref(),
+                spilled_right.absent_segment.as_ref(),
+                &mut error_state,
+            )?;
+        }
 
         let drain = execute_grace_partitions(
             &cfg,
@@ -804,7 +829,19 @@ impl GraceBackend for GraceProbeConfig {
                                 prev_seq = Some(seq);
                                 match_idx = 0;
                             }
-                            (seq, match_idx)
+                            let ordered_idx = if let Some(rcol) = right_seq_col {
+                                if is_column_missing(&batch.columns[rcol], row) {
+                                    u32::MAX
+                                } else {
+                                    let TypedColumn::Int64 { data: rseq_data, .. } = &batch.columns[rcol] else {
+                                        unreachable!("grace right sequence column is always Int64");
+                                    };
+                                    rseq_data[row] as u32
+                                }
+                            } else {
+                                match_idx
+                            };
+                            (seq, ordered_idx)
                         } else {
                             // Unmatched right row emitted by `FULL OUTER JOIN` after left EOF.
                             if error_state.exceeds_cutoff(u64::MAX) {
@@ -834,7 +871,7 @@ impl GraceBackend for GraceProbeConfig {
                 Ok(None) => break,
                 Err(err) => {
                     let fail_seq = probe_op.last_failed_left_seq().unwrap_or(0);
-                    error_state.record(fail_seq, err);
+                    error_state.record_at(fail_seq, probe_op.last_failed_right_seq().unwrap_or(u32::MAX), err);
                     break;
                 }
             }
@@ -850,7 +887,7 @@ impl GraceBackend for GraceProbeConfig {
         runs: &mut SpilledRuns,
         error_state: &mut GraceErrorState,
     ) -> StreamResult<()> {
-        if !self.has_right_seq || error_state.exceeds_cutoff(u64::MAX) {
+        if !self.is_right_outer() || !self.has_right_seq || error_state.exceeds_cutoff(u64::MAX) {
             return Ok(());
         }
         let left_schema = BatchSchema {
@@ -935,7 +972,7 @@ impl BatchStream for GraceHashJoinOperator {
             let GraceState::Pending(pending) = prev else {
                 unreachable!();
             };
-            let draining = Self::execute_grace(*pending)?;
+            let draining = Self::execute_grace(*pending, &mut self.left_plan)?;
             self.state = GraceState::Draining(draining);
         }
 
@@ -980,11 +1017,15 @@ impl BatchStream for GraceHashJoinOperator {
         }))
     }
 
-    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
-        self.child_plans
-            .iter()
-            .map(crate::execution::plan_trace::PlanChild::Captured)
-            .collect()
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        let left_child = if let Some(ref lp) = self.left_plan {
+            Some(PlanChild::Captured(lp))
+        } else if let GraceState::Pending(ref pending) = self.state {
+            Some(PlanChild::Batch(pending.left.as_ref()))
+        } else {
+            None
+        };
+        join_plan_children(left_child, self.right_plan.as_ref())
     }
 
     fn schema(&self) -> &BatchSchema {
@@ -1000,4 +1041,110 @@ impl BatchStream for GraceHashJoinOperator {
             pending.left.close();
         }
     }
+}
+
+struct EmptyScopedBatchStream {
+    schema: BatchSchema,
+    scopes: Vec<ColumnScope>,
+}
+
+impl BatchStream for EmptyScopedBatchStream {
+    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        Ok(None)
+    }
+
+    fn schema(&self) -> &BatchSchema {
+        &self.schema
+    }
+
+    fn scopes(&self) -> &[ColumnScope] {
+        &self.scopes
+    }
+
+    fn close(&self) {}
+}
+
+/// Evaluate `residual` across every spilled `(left, right)` pair where at least one side has an
+/// absent (`NULL`/`MISSING`) equi-key and no remaining equi-key is definitely `FALSE`, recording
+/// the earliest failing `(left_seq, right_seq)` into `error_state` in bounded memory.
+fn check_batch_grace_absent_errors(
+    cfg: &GraceProbeConfig,
+    right_segs: &[Option<SpillSegment>],
+    left_segs: &[Option<SpillSegment>],
+    absent_left: Option<&SpillSegment>,
+    absent_right: Option<&SpillSegment>,
+    error_state: &mut GraceErrorState,
+) -> StreamResult<()> {
+    const RIGHT_CHUNK: usize = 256;
+    if cfg.residual.is_none() {
+        return Ok(());
+    }
+    let left_schema = BatchSchema {
+        types: vec![ColumnType::Mixed; cfg.left_names_with_seq.len()],
+        names: cfg.left_names_with_seq.clone(),
+    };
+    let check_pair =
+        |lseg: &SpillSegment, rseg: &SpillSegment, error_state: &mut GraceErrorState| -> StreamResult<()> {
+            let mut r_reader = SpillBlockReader::open(rseg.clone());
+            let mut active_rows = Vec::with_capacity(RIGHT_CHUNK);
+            while !r_reader.is_exhausted() {
+                let r_batch = decode_batch(&mut r_reader, cfg.right_names_with_seq.clone()).map_err(spill_io_error)?;
+                let mut cursor = 0usize;
+                while cursor < r_batch.len {
+                    active_rows.clear();
+                    while cursor < r_batch.len && active_rows.len() < RIGHT_CHUNK {
+                        if r_batch.selection.is_active(cursor, r_batch.len) {
+                            active_rows.push(cursor);
+                        }
+                        cursor += 1;
+                    }
+                    if active_rows.is_empty() {
+                        break;
+                    }
+                    let table = HashJoinTable::from_batch_rows_unindexed(
+                        &r_batch,
+                        &active_rows,
+                        cfg.right_scopes_with_seq.clone(),
+                        cfg.first_row_present_with_seq.clone(),
+                        cfg.saw_any_row,
+                    );
+                    let dummy_left = Box::new(EmptyScopedBatchStream {
+                        schema: left_schema.clone(),
+                        scopes: cfg.left_scopes_with_seq.clone(),
+                    });
+                    let checker = BatchHashJoinOperator::new(
+                        dummy_left,
+                        table,
+                        JoinProbeSpec {
+                            left_key_fields: cfg.left_key_fields.clone(),
+                            residual: cfg.residual.clone(),
+                            join_type: cfg.join_type,
+                            projections: cfg.projections.as_ref(),
+                            variables: cfg.variables.clone(),
+                            registry: cfg.registry.clone(),
+                        },
+                    )
+                    .with_absent_key_check(cfg.right_key_fields.clone());
+                    let mut l_reader = SpillBlockReader::open(lseg.clone());
+                    while !l_reader.is_exhausted() {
+                        let l_batch =
+                            decode_batch(&mut l_reader, cfg.left_names_with_seq.clone()).map_err(spill_io_error)?;
+                        checker.check_grace_absent_batch_errors(&l_batch, cfg.left_num_cols, error_state);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    if let Some(r_abs) = absent_right {
+        for lseg in left_segs.iter().flatten() {
+            check_pair(lseg, r_abs, error_state)?;
+        }
+    }
+    if let Some(l_abs) = absent_left {
+        for rseg in right_segs.iter().flatten().chain(absent_right) {
+            check_pair(l_abs, rseg, error_state)?;
+        }
+    }
+    Ok(())
 }

@@ -573,6 +573,7 @@ fn extract_pipeline(
                 // its inputs are read to build its tables, and the join is the pipeline's
                 // source, emitted in ranges of left rows (`join_build.rs`).
                 if join_build == JoinBuild::Choose
+                    && !crate::execution::types::hash_join_needs_absent_key_check(equi_keys, residual.as_deref())
                     && crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_none()
                     && planned_build_side(left, right, *join_type) == BuildSide::Left
                 {
@@ -705,7 +706,9 @@ fn extract_pipeline(
                     };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
-                let retain_absent = *join_type == crate::execution::types::LogicalJoinType::Full;
+                let is_full = *join_type == crate::execution::types::LogicalJoinType::Full;
+                let check_absent = crate::execution::types::hash_join_needs_absent_key_check(equi_keys, *residual);
+                let retain_absent = is_full || check_absent;
                 let table = match HashJoinTable::build_with_options(
                     right_stream,
                     &right_keys,
@@ -724,11 +727,12 @@ fn extract_pipeline(
                     }
                     Err(err) => return Some(Err(CreateStreamError::from(err))),
                 };
-                let full_state = retain_absent
-                    .then(|| Arc::new(crate::execution::batch_hash_join::FullJoinProbeState::new(table.rows)));
+                let full_state =
+                    is_full.then(|| Arc::new(crate::execution::batch_hash_join::FullJoinProbeState::new(table.rows)));
                 WorkerOp::HashJoinProbe {
                     table,
                     left_key_fields: left_keys,
+                    absent_key_right_fields: check_absent.then_some(right_keys),
                     residual: residual.cloned(),
                     join_type: *join_type,
                     projections: shared_scoped.clone(),

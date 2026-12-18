@@ -881,6 +881,8 @@ fn memory_tracker_releases_to_zero_on_drop_and_error_across_row_operators() {
             in_memory_stream(vec![record_from_pairs(vec![("k", Value::Int(1))])]),
             right_bag,
             false,
+            crate::common::types::SetOpAlignment::ExactNames,
+            tracker.clone(),
         );
         assert!(inter.next().unwrap().is_some());
     }
@@ -894,6 +896,8 @@ fn memory_tracker_releases_to_zero_on_drop_and_error_across_row_operators() {
             in_memory_stream(vec![record_from_pairs(vec![("k", Value::Int(99))])]),
             right_bag,
             false,
+            crate::common::types::SetOpAlignment::ExactNames,
+            tracker.clone(),
         );
         assert!(exc.next().unwrap().is_some());
     }
@@ -1037,4 +1041,113 @@ fn jsonl_row_column_shadows_outer_variable_and_missing_falls_back() {
         vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(42)),]
     );
     assert_eq!(out_rows, expected_rows);
+}
+
+#[test]
+fn row_set_filter_spill_preserves_order_multiplicity_slot_group_and_releases_memory() {
+    use crate::common::types::{SetOpAlignment, SlotGroupId};
+    use crate::execution::memory::MemoryTracker;
+    use crate::execution::stream::{ExceptStream, IntersectStream, build_setop_right_set};
+
+    let tracker = MemoryTracker::new(Some(256 * 1024));
+    let gid = SlotGroupId::new(1).unwrap();
+    let alignment = SetOpAlignment::DynamicPositional {
+        left_uniform: true,
+        right_uniform: false,
+        static_left_targets: Some(vec!["p".into(), "q".into()]),
+        static_left_slot_group: Some(gid),
+    };
+
+    // 3,500 distinct right records (~300 KiB of keys > 256 KiB budget) force real memory spill
+    // without relying on LOGQ_SPILL_SETOP_ROWS.
+    let make_right = || -> Vec<Record> {
+        let mut rows = Vec::with_capacity(3_600);
+        for i in 0..3_500i64 {
+            rows.push(record_from_pairs(vec![
+                ("x", Value::Int(i)),
+                ("y", Value::String(format!("payload-{i:05}-0123456789abcdef").into())),
+            ]));
+        }
+        // Duplicate key 7 so INTERSECT ALL emits 2 copies while EXCEPT ALL consumes 2 copies.
+        rows.push(record_from_pairs(vec![
+            ("x", Value::Int(7)),
+            ("y", Value::String("payload-00007-0123456789abcdef".into())),
+        ]));
+        rows
+    };
+
+    let make_left = || -> Vec<Record> {
+        let keys = [7i64, 9999, 7, 3, 7, 3, 42, 9998];
+        keys.into_iter()
+            .map(|i| {
+                record_from_pairs(vec![
+                    ("p", Value::Int(i)),
+                    ("q", Value::String(format!("payload-{i:05}-0123456789abcdef").into())),
+                ])
+                .with_slot_group(Some(gid))
+            })
+            .collect()
+    };
+
+    // INTERSECT (distinct): [7, 3, 42] in exact left order with slot_group normalized to None.
+    {
+        let right_bag = build_setop_right_set(in_memory_stream(make_right()), &tracker).unwrap();
+        let mut stream = IntersectStream::from_right_set(
+            in_memory_stream(make_left()),
+            right_bag,
+            false,
+            alignment.clone(),
+            tracker.clone(),
+        );
+        let mut out = Vec::new();
+        while let Some(rec) = stream.next().unwrap() {
+            assert_eq!(rec.slot_group(), None, "uniform left must clear slot_group on spill");
+            out.push(rec.get_field_value("p").cloned().unwrap());
+        }
+        assert_eq!(out, vec![Value::Int(7), Value::Int(3), Value::Int(42)]);
+        assert_eq!(tracker.used(), 0, "spilled IntersectStream must release memory at EOF");
+    }
+    assert_eq!(tracker.used(), 0);
+
+    // INTERSECT ALL: [7, 7, 3, 42] (two copies of 7, one copy of 3, one copy of 42).
+    {
+        let right_bag = build_setop_right_set(in_memory_stream(make_right()), &tracker).unwrap();
+        let mut stream = IntersectStream::from_right_set(
+            in_memory_stream(make_left()),
+            right_bag,
+            true,
+            alignment.clone(),
+            tracker.clone(),
+        );
+        let mut out = Vec::new();
+        while let Some(rec) = stream.next().unwrap() {
+            assert_eq!(rec.slot_group(), None);
+            out.push(rec.get_field_value("p").cloned().unwrap());
+        }
+        assert_eq!(out, vec![Value::Int(7), Value::Int(7), Value::Int(3), Value::Int(42)]);
+        assert_eq!(tracker.used(), 0);
+    }
+
+    // EXCEPT ALL: [9999, 7, 3, 9998] (third 7 and second 3 survive alongside unmatched 9999, 9998).
+    {
+        let right_bag = build_setop_right_set(in_memory_stream(make_right()), &tracker).unwrap();
+        let mut stream = ExceptStream::from_right_set(
+            in_memory_stream(make_left()),
+            right_bag,
+            true,
+            alignment,
+            tracker.clone(),
+        );
+        let mut out = Vec::new();
+        while let Some(rec) = stream.next().unwrap() {
+            assert_eq!(rec.slot_group(), None);
+            out.push(rec.get_field_value("p").cloned().unwrap());
+        }
+        assert_eq!(
+            out,
+            vec![Value::Int(9999), Value::Int(7), Value::Int(3), Value::Int(9998)]
+        );
+        assert_eq!(tracker.used(), 0, "spilled ExceptStream must release memory at EOF");
+    }
+    assert_eq!(tracker.used(), 0);
 }

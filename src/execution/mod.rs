@@ -40,6 +40,8 @@ pub mod prefix_sort;
 pub(crate) mod regex_batch_scan;
 pub(crate) mod regex_format;
 pub mod semi_join;
+pub(crate) mod setop_schema;
+pub(crate) mod setop_spill;
 pub(crate) mod sort_spill;
 pub(crate) mod spill;
 pub(crate) mod star_scan;

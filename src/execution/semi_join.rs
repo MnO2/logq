@@ -271,7 +271,7 @@ impl SemiJoinBuilder {
 fn static_output_arity(node: &Node) -> Option<usize> {
     match node {
         Node::Map(named_list, _) => {
-            if named_list.iter().any(Named::is_wildcard) {
+            if named_list.iter().any(Named::is_non_expression) {
                 None
             } else {
                 Some(named_list.len())
@@ -283,13 +283,27 @@ fn static_output_arity(node: &Node) -> Option<usize> {
         | Node::Offset(_, source)
         | Node::OrderBy(_, _, source)
         | Node::Distinct(source) => static_output_arity(source),
-        Node::Union(left, _) | Node::Intersect(left, _, _) | Node::Except(left, _, _) => static_output_arity(left),
+        Node::Union(left, right, _) => {
+            crate::common::union_single_column_arity(static_output_arity(left), static_output_arity(right))
+        }
+        Node::Intersect(left, _, _, _) | Node::Except(left, _, _, _) => static_output_arity(left),
         _ => None,
     }
 }
 
 fn invalid_subquery_arity() -> CreateStreamError {
     CreateStreamError::Stream(Box::new(StreamError::Expression(ExpressionError::InvalidArguments)))
+}
+
+#[inline]
+fn batch_has_active_rows(selection: &crate::simd::selection::SelectionVector, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    match selection {
+        crate::simd::selection::SelectionVector::All => true,
+        crate::simd::selection::SelectionVector::Bitmap(bm) => bm.any(),
+    }
 }
 
 #[inline]
@@ -341,15 +355,18 @@ impl SemiJoinSet {
 
         match stream {
             ExecutionStream::Batches(mut batch_stream) => {
-                if batch_stream.schema().names.len() != 1 {
-                    return Err(invalid_subquery_arity());
-                }
                 while let Some(batch) = batch_stream
                     .next_batch()
                     .map_err(|e| CreateStreamError::Stream(Box::new(e)))?
                 {
-                    if batch.len == 0 {
+                    if !batch_has_active_rows(&batch.selection, batch.len) {
                         continue;
+                    }
+                    // Validate every emitted batch's actual column count (not just the stream's
+                    // header schema, which in mixed-width `BatchUnionOperator` mirrors only the
+                    // left branch) so batch and row execution agree symmetrically.
+                    if batch.columns.len() != 1 {
+                        return Err(invalid_subquery_arity());
                     }
                     let col = &batch.columns[0];
                     match col {
@@ -518,10 +535,10 @@ impl SemiJoinSet {
             return Err(fail(ExpressionError::SubqueryMultipleRows));
         }
         let fields = first.into_variables();
-        if fields.len() > 1 {
+        if fields.len() != 1 {
             return Err(fail(ExpressionError::SubqueryColumns));
         }
-        Ok(fields.into_iter().next().map_or(Value::Missing, |(_, value)| value))
+        Ok(fields.into_iter().next().expect("checked len == 1").1)
     }
 
     /// Build a `SemiJoinSet` directly from values (for unit tests).

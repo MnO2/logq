@@ -204,6 +204,7 @@ fn test_parse_query_with_simple_select_where_with_bindings() {
         name: "e".to_string(),
         idx_name: None,
         preserve_source: false,
+        allow_bare_alias: true,
     }];
 
     let expected = types::Node::Map(
@@ -340,6 +341,7 @@ fn test_parse_query_with_group_by() {
         name: "e".to_string(),
         idx_name: None,
         preserve_source: false,
+        allow_bare_alias: true,
     };
 
     let filter = types::Node::Map(
@@ -1007,9 +1009,10 @@ fn test_equi_predicate_extraction_simple() {
         ]))),
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
-    let (equi_keys, residual) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b");
+    let (equi_keys, residual, needs_absent) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
     assert_eq!(equi_keys.len(), 1);
     assert!(residual.is_none());
+    assert!(!needs_absent);
 }
 
 #[test]
@@ -1026,7 +1029,7 @@ fn test_equi_predicate_extraction_with_residual() {
         ]))),
     );
     let non_equi = ast::Expression::BinaryOperator(
-        ast::BinaryOperator::MoreThan,
+        ast::BinaryOperator::NotEqual,
         Box::new(ast::Expression::Column(ast::PathExpr::new(vec![
             ast::PathSegment::AttrName("a".to_string()),
             ast::PathSegment::AttrName("x".to_string()),
@@ -1035,9 +1038,73 @@ fn test_equi_predicate_extraction_with_residual() {
     );
     let expr = ast::Expression::BinaryOperator(ast::BinaryOperator::And, Box::new(equi), Box::new(non_equi));
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
-    let (equi_keys, residual) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b");
+    let (equi_keys, residual, needs_absent) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
     assert_eq!(equi_keys.len(), 1);
     assert!(residual.is_some());
+    assert!(!needs_absent);
+}
+
+#[test]
+fn test_equi_predicate_extraction_guards_fallible_trailing_residual() {
+    let a_id = ast::PathExpr::new(vec![
+        ast::PathSegment::AttrName("a".to_string()),
+        ast::PathSegment::AttrName("id".to_string()),
+    ]);
+    let b_id = ast::PathExpr::new(vec![
+        ast::PathSegment::AttrName("b".to_string()),
+        ast::PathSegment::AttrName("id".to_string()),
+    ]);
+    let equi = ast::Expression::BinaryOperator(
+        ast::BinaryOperator::Equal,
+        Box::new(ast::Expression::Column(a_id.clone())),
+        Box::new(ast::Expression::Column(b_id.clone())),
+    );
+    let fallible_gt = ast::Expression::BinaryOperator(
+        ast::BinaryOperator::MoreThan,
+        Box::new(ast::Expression::Column(ast::PathExpr::new(vec![
+            ast::PathSegment::AttrName("a".to_string()),
+            ast::PathSegment::AttrName("x".to_string()),
+        ]))),
+        Box::new(ast::Expression::Value(ast::Value::Integral(10))),
+    );
+    let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
+
+    // Without `IS NOT NULL` on both join keys, `UNKNOWN AND (a.x > 10)` must still evaluate `a.x > 10`.
+    // When `allow_absent_key_check` is false (intermediate comma join), do not extract; when true
+    // (`JOIN ... ON` or final comma join), extract and mark `needs_absent = true`.
+    let unguarded = ast::Expression::BinaryOperator(
+        ast::BinaryOperator::And,
+        Box::new(equi.clone()),
+        Box::new(fallible_gt.clone()),
+    );
+    let (keys, residual, needs_absent) = extract_equi_predicates_from_ast(&unguarded, &left_aliases, "b", false);
+    assert!(keys.is_empty());
+    assert!(residual.is_some());
+    assert!(!needs_absent);
+    let (keys, residual, needs_absent) = extract_equi_predicates_from_ast(&unguarded, &left_aliases, "b", true);
+    assert_eq!(keys.len(), 1);
+    assert!(residual.is_some());
+    assert!(needs_absent);
+
+    // Guarding both keys with `IS NOT NULL` in the error-free prefix turns `NULL`/`MISSING` into `FALSE`,
+    // making HashJoin equi-key extraction sound.
+    let guarded = ast::Expression::BinaryOperator(
+        ast::BinaryOperator::And,
+        Box::new(equi),
+        Box::new(ast::Expression::BinaryOperator(
+            ast::BinaryOperator::And,
+            Box::new(ast::Expression::IsNotNull(Box::new(ast::Expression::Column(a_id)))),
+            Box::new(ast::Expression::BinaryOperator(
+                ast::BinaryOperator::And,
+                Box::new(ast::Expression::IsNotNull(Box::new(ast::Expression::Column(b_id)))),
+                Box::new(fallible_gt),
+            )),
+        )),
+    );
+    let (keys, residual, needs_absent) = extract_equi_predicates_from_ast(&guarded, &left_aliases, "b", false);
+    assert_eq!(keys.len(), 1);
+    assert!(residual.is_some());
+    assert!(!needs_absent);
 }
 
 #[test]
@@ -1053,7 +1120,7 @@ fn test_equi_predicate_no_alias_fallback() {
         ]))),
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
-    let (equi_keys, _) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b");
+    let (equi_keys, _, _) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
     assert_eq!(equi_keys.len(), 0);
 }
 
@@ -1072,9 +1139,10 @@ fn test_equi_predicate_swapped_sides() {
         ]))),
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
-    let (equi_keys, residual) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b");
+    let (equi_keys, residual, needs_absent) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
     assert_eq!(equi_keys.len(), 1);
     assert!(residual.is_none());
+    assert!(!needs_absent);
     // Verify that the left path is the one with alias "a"
     assert_eq!(
         equi_keys[0].0.path_segments[0],

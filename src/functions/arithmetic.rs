@@ -720,7 +720,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     // ── Random (Arity::Exact(0)) ──
 
     // rand
-    registry.register(FunctionDef {
+    registry.register_volatile(FunctionDef {
         name: "rand".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,
@@ -728,7 +728,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
     })?;
 
     // random (alias for rand)
-    registry.register(FunctionDef {
+    registry.register_volatile(FunctionDef {
         name: "random".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,

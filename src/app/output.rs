@@ -4,8 +4,8 @@
 use super::AppResult;
 use super::batch_output;
 use super::diagnostics::render_runtime_error;
-use super::row_buffer::{Cells, RowBuffer, cells_bytes};
-use crate::common;
+use super::row_buffer::{Cells, RowBuffer};
+use crate::common::{self, dedup_last_occurrence};
 use crate::execution;
 use crate::syntax;
 use csv::Writer;
@@ -241,15 +241,6 @@ pub(super) fn write_json_stream_threaded<W: Write>(
     Ok(())
 }
 
-/// Deduplicate column names in last-occurrence order, matching `LinkedHashMap::insert` and
-/// [`json_output_columns`].
-pub(super) fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
-    let mut seen = hashbrown::HashSet::with_capacity(cols.len());
-    let mut kept: Vec<String> = cols.into_iter().rev().filter(|c| seen.insert(c.clone())).collect();
-    kept.reverse();
-    kept
-}
-
 /// Statically known output column names of a physical plan node, when independent of row
 /// contents (e.g. explicit `Map`/`GroupBy` projections or `SELECT *` over a fixed schema).
 pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<String>> {
@@ -278,26 +269,25 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
             )
         }
         Node::Map(named_list, source) => {
-            if named_list.iter().any(|n| matches!(n, Named::QualifiedStar(_))) {
+            if named_list.iter().any(|n| {
+                matches!(
+                    n,
+                    Named::QualifiedStar(_) | Named::TagSlotGroup(_) | Named::CollapseSlots(_)
+                )
+            }) {
                 return None;
             }
             let has_star = named_list
                 .iter()
-                .any(|n| matches!(n, Named::Star | Named::StarExcept(_)));
+                .any(|n| matches!(n, Named::Star | Named::DropHidden(_)));
             if has_star {
                 let source_cols = static_plan_columns(source)?;
                 let mut cols = Vec::new();
                 for (i, n) in named_list.iter().enumerate() {
                     match n {
-                        Named::Star => cols.extend(source_cols.iter().cloned()),
-                        Named::StarExcept(excluded) => {
-                            for name in &source_cols {
-                                if !excluded.iter().any(|ex| ex == name) {
-                                    cols.push(name.clone());
-                                }
-                            }
-                        }
-                        Named::QualifiedStar(_) => unreachable!(),
+                        Named::Star | Named::DropHidden(_) => cols.extend(source_cols.iter().cloned()),
+                        Named::Hidden(_, _) => {}
+                        Named::QualifiedStar(_) | Named::TagSlotGroup(_) | Named::CollapseSlots(_) => unreachable!(),
                         Named::Expression(_, Some(name)) => cols.push(name.clone()),
                         Named::Expression(_, None) => cols.push(common::unnamed_column(i)),
                     }
@@ -308,10 +298,17 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
                 named_list
                     .iter()
                     .enumerate()
-                    .map(|(i, n)| match n {
-                        Named::Expression(_, Some(name)) => name.clone(),
-                        Named::Expression(_, None) => common::unnamed_column(i),
-                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
+                    .filter_map(|(i, n)| match n {
+                        Named::Expression(_, Some(name)) => Some(name.clone()),
+                        Named::Expression(_, None) => Some(common::unnamed_column(i)),
+                        Named::Hidden(_, _) => None,
+                        Named::Star
+                        | Named::DropHidden(_)
+                        | Named::QualifiedStar(_)
+                        | Named::TagSlotGroup(_)
+                        | Named::CollapseSlots(_) => {
+                            unreachable!()
+                        }
                     })
                     .collect(),
             ))
@@ -339,14 +336,23 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
         | Node::Offset(_, child)
         | Node::OrderBy(_, _, child)
         | Node::Distinct(child)
-        | Node::Alias(_, true, child)
-        | Node::Intersect(child, _, _)
-        | Node::Except(child, _, _) => static_plan_columns(child),
-        Node::Union(left, right) => {
-            let l = static_plan_columns(left)?;
-            let r = static_plan_columns(right)?;
-            (l == r).then_some(l)
-        }
+        | Node::Alias(_, true, _, child)
+        | Node::Intersect(child, _, _, _)
+        | Node::Except(child, _, _, _) => static_plan_columns(child),
+        Node::Union(left, right, alignment) => match alignment {
+            common::types::SetOpAlignment::ExactNames => {
+                let l = static_plan_columns(left)?;
+                let r = static_plan_columns(right)?;
+                (l == r).then_some(l)
+            }
+            common::types::SetOpAlignment::DynamicPositional {
+                static_left_targets, ..
+            } => {
+                let l = static_plan_columns(left)?;
+                let r = static_plan_columns(right)?;
+                (l == r && static_left_targets.as_ref().is_none_or(|t| t == &l)).then_some(l)
+            }
+        },
         _ => None,
     }
 }
@@ -365,7 +371,7 @@ impl RecordColumns {
     /// yet becomes the next column.
     fn csv_cells(&mut self, record: &execution::stream::Record) -> Cells {
         let fields = record.to_variables();
-        let mut cells = Cells::with_capacity(self.names.len().max(fields.len()));
+        let mut cells = Cells::with_capacity(fields.len());
         for (position, (name, value)) in fields.iter().enumerate() {
             // Most records have the fields of the one before them, in the same order.
             let column = if self.names.get(position) == Some(name) {
@@ -396,7 +402,7 @@ pub(super) fn write_csv_stream<W: Write>(
     max_memory: Option<usize>,
 ) -> AppResult<()> {
     match stream {
-        execution::types::ExecutionStream::Batches(batches) => {
+        execution::types::ExecutionStream::Batches(batches) if static_columns.is_some() => {
             let mut writer = std::io::BufWriter::new(writer);
             let format = if include_header {
                 batch_output::BatchFormat::CsvWithHeader
@@ -421,8 +427,7 @@ pub(super) fn write_csv_stream<W: Write>(
                 let mut kept: RowBuffer<Cells> = RowBuffer::new(max_memory);
                 while let Some(record) = rows.next().map_err(render)? {
                     let cells = columns.csv_cells(&record);
-                    let bytes = cells_bytes(&cells);
-                    kept.push(cells, bytes).map_err(render)?;
+                    kept.push(cells).map_err(render)?;
                 }
                 if include_header && !columns.names.is_empty() {
                     writer.write_record(&columns.names)?;
@@ -460,4 +465,53 @@ pub(super) fn write_csv_stream<W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::types::Value;
+    use crate::execution::stream::Record;
+
+    #[test]
+    fn sparse_csv_cells_allocate_for_record_width_not_full_schema() {
+        let mut columns = RecordColumns::default();
+        let wide_names: Vec<String> = (0..1024).map(|i| format!("c{i}")).collect();
+        let wide_vals: Vec<Value> = (0..1024).map(|i| Value::Int(i as i64)).collect();
+        let wide = Record::new(&wide_names, wide_vals);
+        let wide_cells = columns.csv_cells(&wide);
+        assert_eq!(wide_cells.len(), 1024);
+
+        // Subsequent 1-field records at column 0 must not over-allocate to 1,024 slots.
+        let narrow = Record::new(&["c0".to_string()], vec![Value::Int(42)]);
+        let narrow_cells = columns.csv_cells(&narrow);
+        assert_eq!(narrow_cells, vec!["42"]);
+        assert!(
+            narrow_cells.capacity() <= 8,
+            "narrow sparse CSV row over-allocated capacity={}",
+            narrow_cells.capacity()
+        );
+
+        // A sparse record touching the last column grows on demand and still triggers spill under a tight budget.
+        let mut kept: RowBuffer<Cells> = RowBuffer::new(Some(128 * 1024));
+        kept.push(wide_cells).unwrap();
+        for i in 0..32 {
+            let tail = Record::new(&["c1023".to_string()], vec![Value::Int(i)]);
+            kept.push(columns.csv_cells(&tail)).unwrap();
+        }
+        assert!(
+            kept.has_spilled(),
+            "sparse rows resized to wide column index must spill under max_memory"
+        );
+        let decoded: Vec<Cells> = kept
+            .into_rows()
+            .unwrap()
+            .collect::<execution::types::StreamResult<_>>()
+            .unwrap();
+        assert_eq!(decoded.len(), 33);
+        assert_eq!(decoded[0].len(), 1024);
+        assert_eq!(decoded[32].len(), 1024);
+        assert_eq!(decoded[32][1023], "31");
+        assert!(decoded[32][..1023].iter().all(String::is_empty));
+    }
 }

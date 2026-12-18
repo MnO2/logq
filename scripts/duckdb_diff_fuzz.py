@@ -730,18 +730,190 @@ def gen_subquery(idx: int, rng: random.Random) -> FuzzCase:
 
 def gen_setop(idx: int, rng: random.Random) -> FuzzCase:
     op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"])
-    diff_names = rng.random() < 0.5
-    if diff_names:
-        left = "SELECT t.k AS a, t.g AS b FROM t WHERE t.id <= 30"
-        right = "SELECT u.k AS c, u.id AS d FROM u WHERE u.uid <= 20"
+    kind = rng.choice([
+        "basic_positional",
+        "duplicate_aliases",
+        "star_derived",
+        "raw_star_mixed",
+        "union_limit_prefix",
+        "nested_outer_alias",
+        "distinct_star_union",
+    ])
+    if kind == "basic_positional":
+        diff_names = rng.random() < 0.5
+        if diff_names:
+            left = "SELECT t.k AS a, t.g AS b FROM t WHERE t.id <= 30"
+            right = "SELECT u.k AS c, u.id AS d FROM u WHERE u.uid <= 20"
+        else:
+            left = "SELECT t.k AS a, t.id AS b FROM t WHERE t.id <= 30"
+            right = "SELECT u.k AS a, u.id AS b FROM u WHERE u.uid <= 20"
+        if rng.random() < 0.35:
+            r_lq_ord, r_dk_ord = duck_order([("1", "ASC"), ("2", "DESC")])
+            right_lq = f"({right} {r_lq_ord})"
+            right_dk = f"({right} {r_dk_ord})"
+        else:
+            right_lq = right
+            right_dk = right
+        lq_ord, dk_ord = duck_order([("a", "ASC"), ("b", "ASC")])
+        lim = f"LIMIT {rng.choice([0, 5, 15])}" if rng.random() < 0.4 else ""
+        lq = f"({left} {op} {right_lq}) {lq_ord} {lim}".strip()
+        dk = f"({left} {op} {right_dk}) {dk_ord} {lim}".strip()
+        return FuzzCase(idx, "setop", lq, dk, ("t", "u"), True)
+
+    if kind == "duplicate_aliases":
+        dup = "SELECT t.g AS a, t.id AS a FROM t WHERE t.id <= 25"
+        other = "SELECT u.id AS p, u.uid AS q FROM u WHERE u.uid <= 20"
+        if rng.random() < 0.35:
+            ord_col = rng.choice(["1", "a"])
+            d_lq_ord, d_dk_ord = duck_order([(ord_col, "ASC")])
+            dup_lq = f"({dup} {d_lq_ord})"
+            dup_dk = f"({dup} {d_dk_ord})"
+        else:
+            dup_lq = dup
+            dup_dk = dup
+        placement = rng.choice(["left", "right", "wrapped"])
+        if placement == "left":
+            lq_inner = f"{dup_lq} {op} {other}"
+            dk_inner = f"{dup_dk} {op} {other}"
+        elif placement == "right":
+            lq_inner = f"{other} {op} {dup_lq}"
+            dk_inner = f"{other} {op} {dup_dk}"
+        else:
+            prefix = "SELECT t.g, t.id FROM t WHERE false UNION ALL "
+            lq_inner = f"{prefix}({dup_lq} {op} {other})"
+            dk_inner = f"{prefix}({dup_dk} {op} {other})"
+        lq = f"SELECT COUNT(*) AS n FROM ({lq_inner}) z"
+        dk = f"SELECT COUNT(*) AS n FROM ({dk_inner}) z"
+        return FuzzCase(idx, "setop_dup_alias", lq, dk, ("t", "u"), True)
+
+    if kind == "star_derived":
+        empty_left = rng.random() < 0.4
+        where_empty = " WHERE false" if empty_left else ""
+        star_side = f"SELECT * FROM (SELECT t.k, t.g FROM t WHERE t.id <= 25) s1{where_empty}"
+        explicit_side = "SELECT u.k AS p, u.id AS q FROM u WHERE u.uid <= 20"
+        if rng.random() < 0.4:
+            zero_star = "SELECT * FROM (SELECT t.k, t.g FROM t WHERE false) s0"
+            if rng.random() < 0.5:
+                explicit_side = f"({explicit_side} UNION ALL {zero_star})"
+            else:
+                explicit_side = f"({zero_star} UNION ALL {explicit_side})"
+        if rng.random() < 0.6:
+            body = f"{star_side} {op} {explicit_side}"
+            lq_ord, dk_ord = duck_order([("k", "ASC"), ("g", "ASC")])
+        else:
+            body = f"{explicit_side} {op} {star_side}"
+            lq_ord, dk_ord = duck_order([("1", "ASC"), ("2", "ASC")])
+        if rng.random() < 0.4:
+            lq = f"SELECT COUNT(*) AS n FROM ({body}) z"
+            dk = lq
+            return FuzzCase(idx, "setop_star_derived", lq, dk, ("t", "u"), True)
+        lim = f"LIMIT {rng.choice([3, 10])}" if rng.random() < 0.5 else ""
+        lq = f"({body}) {lq_ord} {lim}".strip()
+        dk = f"({body}) {dk_ord} {lim}".strip()
+        return FuzzCase(idx, "setop_star_derived", lq, dk, ("t", "u"), True)
+
+    if kind == "raw_star_mixed":
+        star = "SELECT * FROM u WHERE u.uid <= 18"
+        fixed = "SELECT u.uid AS c1, u.id AS c2, u.k AS c3, u.v AS c4, u.label AS c5 FROM u WHERE u.uid >= 10"
+        variant = rng.choice(["plain", "zero_star_right", "zero_star_left", "zero_explicit"])
+        if variant == "zero_star_right":
+            rhs = f"{fixed} UNION ALL SELECT * FROM u WHERE false"
+        elif variant == "zero_star_left":
+            rhs = f"SELECT * FROM u WHERE false UNION ALL {fixed}"
+        elif variant == "zero_explicit":
+            rhs = f"{fixed} UNION ALL SELECT u.uid, u.id, u.k, u.v, u.label FROM u WHERE false"
+        else:
+            rhs = fixed
+        star_left = rng.random() < 0.5
+        if star_left:
+            body = f"({star}) {op} ({rhs})"
+            out_cols = ("uid", "id")
+        else:
+            body = f"({rhs}) {op} ({star})"
+            out_cols = ("c1", "c2")
+        # DuckDB keeps `u`'s static column names even when `SELECT * FROM u WHERE false` is on the
+        # left, whereas logq's raw JSONL wildcard is schemaless when empty; compare row values and
+        # column names directly whenever both sides agree on output column names.
+        if (star_left or variant != "zero_star_left") and rng.random() < 0.7:
+            mode = rng.choice(["rows", "sum"])
+            if mode == "sum":
+                lq = f"SELECT COUNT(*) AS n, SUM({out_cols[0]}) AS s0 FROM ({body}) z"
+                dk = lq
+                return FuzzCase(idx, "setop_raw_star", lq, dk, ("u",), True)
+            lq_ord, dk_ord = duck_order([(out_cols[0], "ASC"), (out_cols[1], "ASC")])
+            lim = f"LIMIT {rng.choice([3, 8])}" if rng.random() < 0.5 else ""
+            lq = f"({body}) {lq_ord} {lim}".strip()
+            dk = f"({body}) {dk_ord} {lim}".strip()
+            return FuzzCase(idx, "setop_raw_star", lq, dk, ("u",), True)
+        lq = f"SELECT COUNT(*) AS n FROM ({body}) z"
+        dk = lq
+        return FuzzCase(idx, "setop_raw_star", lq, dk, ("u",), True)
+
+    if kind == "union_limit_prefix":
+        # Prefix LIMIT / OFFSET over DynamicPositional UNION ALL (ordered branches for deterministic
+        # row order), checking exact column names, values, and outer SUM aggregation against DuckDB.
+        left_ord_lq, left_ord_dk = duck_order([("c1", "ASC")])
+        right_ord_lq, right_ord_dk = duck_order([("uid", "ASC")])
+        left_lq = (
+            f"(SELECT u.uid AS c1, u.id AS c2, u.k AS c3, u.v AS c4, u.label AS c5 "
+            f"FROM u WHERE u.uid <= 5 {left_ord_lq})"
+        )
+        left_dk = (
+            f"(SELECT u.uid AS c1, u.id AS c2, u.k AS c3, u.v AS c4, u.label AS c5 "
+            f"FROM u WHERE u.uid <= 5 {left_ord_dk})"
+        )
+        right_lq = f"(SELECT * FROM u WHERE u.uid > 5 AND u.uid <= 20 {right_ord_lq})"
+        right_dk = f"(SELECT * FROM u WHERE u.uid > 5 AND u.uid <= 20 {right_ord_dk})"
+        lim = rng.choice([2, 7, 12])
+        off = f" OFFSET {rng.choice([1, 3])}" if rng.random() < 0.4 else ""
+        if rng.random() < 0.5:
+            lq = f"{left_lq} UNION ALL {right_lq} LIMIT {lim}{off}"
+            dk = f"{left_dk} UNION ALL {right_dk} LIMIT {lim}{off}"
+        else:
+            lq = f"SELECT COUNT(*) AS n, SUM(c1) AS s1 FROM ({left_lq} UNION ALL {right_lq} LIMIT {lim}{off}) z"
+            dk = f"SELECT COUNT(*) AS n, SUM(c1) AS s1 FROM ({left_dk} UNION ALL {right_dk} LIMIT {lim}{off}) z"
+        return FuzzCase(idx, "setop_limit_prefix", lq, dk, ("u",), True)
+
+    if kind == "nested_outer_alias":
+        outer = "SELECT t.k AS p, t.id AS q FROM t WHERE false"
+        if rng.random() < 0.5:
+            inner_op = rng.choice(["UNION", "INTERSECT", "EXCEPT"])
+            inner = (
+                f"SELECT t.k, t.id FROM t WHERE t.id <= 20 {inner_op} "
+                f"SELECT * FROM (SELECT t.k, t.id FROM t WHERE t.id <= 15) s1"
+            )
+            lq = f"SELECT COUNT(*) AS n FROM ({outer} UNION ALL ({inner})) s"
+            dk = lq
+        else:
+            in_lq_ord, in_dk_ord = duck_order([("k", "DESC"), ("id", "DESC")])
+            lim = rng.choice([1, 5])
+            lq_inner = (
+                f"SELECT t.k, t.id FROM t WHERE t.id <= 25 UNION ALL "
+                f"SELECT * FROM (SELECT t.k, t.id FROM t WHERE false) s1 {in_lq_ord} LIMIT {lim}"
+            )
+            dk_inner = (
+                f"SELECT t.k, t.id FROM t WHERE t.id <= 25 UNION ALL "
+                f"SELECT * FROM (SELECT t.k, t.id FROM t WHERE false) s1 {in_dk_ord} LIMIT {lim}"
+            )
+            lq_ord, dk_ord = duck_order([("p", "ASC"), ("q", "ASC")])
+            lq = f"({outer} UNION ALL ({lq_inner})) {lq_ord}"
+            dk = f"({outer} UNION ALL ({dk_inner})) {dk_ord}"
+        return FuzzCase(idx, "setop_nested_alias", lq, dk, ("t",), True)
+
+    # distinct_star_union: `SELECT DISTINCT *` over UNION ALL (including empty derived-table left)
+    where_empty = " WHERE false" if rng.random() < 0.5 else ""
+    inner = (
+        f"SELECT * FROM (SELECT t.k, t.g FROM t WHERE t.id <= 25) s1{where_empty} "
+        f"UNION ALL SELECT u.k AS p, u.id AS q FROM u WHERE u.uid <= 20"
+    )
+    if rng.random() < 0.5:
+        lq = f"SELECT COUNT(*) AS n FROM (SELECT DISTINCT * FROM ({inner}) s) d"
+        dk = lq
     else:
-        left = "SELECT t.k AS a, t.id AS b FROM t WHERE t.id <= 30"
-        right = "SELECT u.k AS a, u.id AS b FROM u WHERE u.uid <= 20"
-    lq_ord, dk_ord = duck_order([("a", "ASC"), ("b", "ASC")])
-    lim = f"LIMIT {rng.choice([0, 5, 15])}" if rng.random() < 0.4 else ""
-    lq = f"({left} {op} {right}) {lq_ord} {lim}".strip()
-    dk = f"({left} {op} {right}) {dk_ord} {lim}".strip()
-    return FuzzCase(idx, "setop", lq, dk, ("t", "u"), True)
+        lq_ord, dk_ord = duck_order([("k", "ASC"), ("g", "ASC")])
+        lq = f"SELECT DISTINCT * FROM ({inner}) s {lq_ord}"
+        dk = f"SELECT DISTINCT * FROM ({inner}) s {dk_ord}"
+    return FuzzCase(idx, "setop_distinct_star", lq, dk, ("t", "u"), True)
 
 
 def gen_datetime_and_strings(idx: int, rng: random.Random) -> FuzzCase:
@@ -1384,25 +1556,66 @@ def generate_cases(n: int, seed: int) -> list[FuzzCase]:
     return [rng.choices(funcs, weights=weights, k=1)[0](i, rng) for i in range(n)]
 
 
-def run_duckdb(duckdb_bin: str, db_path: Path, sql: str) -> tuple[bool, list[dict[str, Any]] | str]:
+DEFAULT_SUBPROCESS_TIMEOUT = 30.0
+CANONICAL_INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
+
+
+def parse_json_arrays(text: str) -> list[list[dict[str, Any]]]:
+    """Decode one or more concatenated JSON arrays emitted by DuckDB `-json`."""
+    decoder = json.JSONDecoder()
+    arrays: list[list[dict[str, Any]]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        while pos < length and text[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        obj, end = decoder.raw_decode(text, pos)
+        if not isinstance(obj, list):
+            raise json.JSONDecodeError("expected JSON array", text, pos)
+        arrays.append(obj)
+        pos = end
+    return arrays
+
+
+def run_duckdb(
+    duckdb_bin: str,
+    db_path: Path,
+    sql: str,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
+) -> tuple[bool, tuple[list[dict[str, Any]], frozenset[str]] | str]:
     duck_env = os.environ.copy()
     duck_env["TZ"] = "UTC"
-    proc = subprocess.run(
-        [duckdb_bin, str(db_path), "-readonly", "-json", "-c", sql],
-        capture_output=True,
-        text=True,
-        env=duck_env,
-        check=False,
-    )
+    body = sql.strip().rstrip(";").strip()
+    script = f"DESCRIBE ({body});\n{body};"
+    try:
+        proc = subprocess.run(
+            [duckdb_bin, str(db_path), "-readonly", "-json", "-c", script],
+            capture_output=True,
+            text=True,
+            env=duck_env,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"DuckDB timed out after {timeout:.1f}s"
     if proc.returncode != 0:
         return False, proc.stderr.strip()
     out = proc.stdout.strip()
     if not out:
-        return True, []
+        return True, ([], frozenset())
     try:
-        return True, json.loads(out)
+        arrays = parse_json_arrays(out)
     except json.JSONDecodeError as exc:
         return False, f"invalid DuckDB JSON ({exc}): {out[:200]!r}"
+    if not arrays:
+        return True, ([], frozenset())
+    desc_rows = arrays[0]
+    col_types = {row["column_name"]: row["column_type"] for row in desc_rows if "column_name" in row}
+    hugeint_cols = frozenset(name for name, typ in col_types.items() if typ in ("HUGEINT", "UHUGEINT"))
+    rows = arrays[1] if len(arrays) >= 2 else []
+    return True, (rows, hugeint_cols)
 
 
 def run_logq(
@@ -1410,6 +1623,7 @@ def run_logq(
     datasets: dict[str, Path],
     case: FuzzCase,
     pipeline: str,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
 ) -> tuple[bool, list[dict[str, Any]] | str]:
     env = os.environ.copy()
     env.pop("LOGQ_STDIN_ROW_READER", None)
@@ -1450,13 +1664,17 @@ def run_logq(
             args += ["--table", f"{name}:jsonl={datasets[name]}"]
     args.append(case.logq_sql)
 
-    proc = subprocess.run(
-        args,
-        input=stdin_bytes,
-        capture_output=True,
-        env=env,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            args,
+            input=stdin_bytes,
+            capture_output=True,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"logq timed out after {timeout:.1f}s"
     if proc.returncode != 0:
         return False, proc.stderr.decode("utf-8", errors="replace").strip()
     raw = proc.stdout.decode("utf-8").strip()
@@ -1538,13 +1756,11 @@ def numbers_equal(a: int | float, b: int | float, approx: bool = False) -> bool:
 
 
 def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool = False) -> bool:
-    # DuckDB `-json` serializes HUGEINT (e.g. SUM(BIGINT)) as a decimal string.
-    if allow_hugeint_str and isinstance(a, str) and is_int(b):
-        try:
-            if numbers_equal(int(a), b, approx):
-                return True
-        except ValueError:
-            pass
+    # DuckDB `-json` serializes top-level HUGEINT/UHUGEINT columns (e.g. SUM(BIGINT)) as canonical
+    # decimal strings. Restrict coercion to canonical integer spellings on HUGEINT columns only.
+    if allow_hugeint_str and isinstance(a, str) and is_int(b) and CANONICAL_INT_RE.match(a):
+        if numbers_equal(int(a), b, approx):
+            return True
     if isinstance(a, dict) and isinstance(b, dict):
         return list(a.keys()) == list(b.keys()) and all(
             values_equal(a[k], b[k], approx=approx, allow_hugeint_str=allow_hugeint_str) for k in a
@@ -1561,13 +1777,13 @@ def values_equal(a: Any, b: Any, approx: bool = False, allow_hugeint_str: bool =
     return na == nb
 
 
-def row_sort_key(row: dict[str, Any], from_duckdb: bool = False) -> tuple[Any, ...]:
-    def key_item(v: Any) -> tuple[int, Any]:
-        if from_duckdb and isinstance(v, str):
-            try:
-                return (2, int(v))
-            except ValueError:
-                pass
+def row_sort_key(
+    row: dict[str, Any],
+    hugeint_cols: frozenset[str] | set[str] = frozenset(),
+) -> tuple[Any, ...]:
+    def key_item(col: str, v: Any) -> tuple[int, Any]:
+        if col in hugeint_cols and isinstance(v, str) and CANONICAL_INT_RE.match(v):
+            return (2, int(v))
         nv = norm_val(v)
         if nv is None:
             return (0, 0)
@@ -1581,7 +1797,7 @@ def row_sort_key(row: dict[str, Any], from_duckdb: bool = False) -> tuple[Any, .
             return (3, nv)
         return (4, json.dumps(nv, sort_keys=True))
 
-    return tuple((k, key_item(v)) for k, v in row.items())
+    return tuple((k, key_item(k, v)) for k, v in row.items())
 
 
 def compare_results(
@@ -1589,11 +1805,13 @@ def compare_results(
     actual: list[dict[str, Any]],
     case: FuzzCase,
     from_duckdb: bool = False,
+    hugeint_cols: frozenset[str] | set[str] = frozenset(),
 ) -> str | None:
     if len(expected) != len(actual):
         return f"row count mismatch: expected {len(expected)}, got {len(actual)}"
-    exp_rows = expected if case.ordered else sorted(expected, key=lambda r: row_sort_key(r, from_duckdb=from_duckdb))
-    act_rows = actual if case.ordered else sorted(actual, key=lambda r: row_sort_key(r, from_duckdb=False))
+    exp_hugeint = hugeint_cols if from_duckdb else frozenset()
+    exp_rows = expected if case.ordered else sorted(expected, key=lambda r: row_sort_key(r, hugeint_cols=exp_hugeint))
+    act_rows = actual if case.ordered else sorted(actual, key=lambda r: row_sort_key(r))
     for row_i, (er, ar) in enumerate(zip(exp_rows, act_rows)):
         ek, ak = list(er.keys()), list(ar.keys())
         if case.check_col_names and case.check_col_order and ek != ak:
@@ -1602,7 +1820,7 @@ def compare_results(
             return f"row {row_i} column names mismatch: expected {ek}, got {ak}"
         for k in ek:
             if from_duckdb:
-                eq = values_equal(er[k], ar[k], approx=case.allow_approx, allow_hugeint_str=True)
+                eq = values_equal(er[k], ar[k], approx=case.allow_approx, allow_hugeint_str=(k in hugeint_cols))
             else:
                 eq = strict_values_equal(er[k], ar[k], approx=case.allow_approx)
             if not eq:
@@ -1617,17 +1835,19 @@ def check_case(
     db_path: Path | None,
     datasets: dict[str, Path],
     pipelines: tuple[str, ...],
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
 ) -> tuple[int, str | None]:
     duck_rows: list[dict[str, Any]] | None = None
+    duck_hugeint_cols: frozenset[str] = frozenset()
     if case.duckdb_sql is not None and duckdb_bin is not None and db_path is not None:
-        ok, res = run_duckdb(duckdb_bin, db_path, case.duckdb_sql)
+        ok, res = run_duckdb(duckdb_bin, db_path, case.duckdb_sql, timeout=timeout)
         if not ok:
             return case.idx, f"[case {case.idx} {case.family}] DuckDB oracle failed: {res}\n  sql: {case.duckdb_sql}"
-        assert isinstance(res, list)
-        duck_rows = res
+        assert isinstance(res, tuple)
+        duck_rows, duck_hugeint_cols = res
 
     ref_pipe = pipelines[0]
-    ok, ref_res = run_logq(logq_bin, datasets, case, ref_pipe)
+    ok, ref_res = run_logq(logq_bin, datasets, case, ref_pipe, timeout=timeout)
     if not ok:
         return case.idx, (
             f"[case {case.idx} {case.family}] logq ({ref_pipe}) failed: {ref_res}\n"
@@ -1636,7 +1856,7 @@ def check_case(
         )
     assert isinstance(ref_res, list)
     if duck_rows is not None:
-        diff = compare_results(duck_rows, ref_res, case, from_duckdb=True)
+        diff = compare_results(duck_rows, ref_res, case, from_duckdb=True, hugeint_cols=duck_hugeint_cols)
         if diff is not None:
             return case.idx, (
                 f"[case {case.idx} {case.family}] logq ({ref_pipe}) diverged from duckdb: {diff}\n"
@@ -1645,7 +1865,7 @@ def check_case(
             )
 
     for pipe in pipelines[1:]:
-        ok, res = run_logq(logq_bin, datasets, case, pipe)
+        ok, res = run_logq(logq_bin, datasets, case, pipe, timeout=timeout)
         if not ok:
             return case.idx, (
                 f"[case {case.idx} {case.family}] logq ({pipe}) error vs logq/{ref_pipe}: {res}\n"
@@ -1664,12 +1884,43 @@ def check_case(
     return case.idx, None
 
 
+def newest_source_mtime(root: Path) -> float:
+    newest = 0.0
+    for candidate in (root / "Cargo.toml", root / "Cargo.lock"):
+        if candidate.exists():
+            newest = max(newest, candidate.stat().st_mtime)
+    src_dir = root / "src"
+    if src_dir.exists():
+        for path in src_dir.rglob("*.rs"):
+            newest = max(newest, path.stat().st_mtime)
+    return newest
+
+
+def warn_if_binary_stale(bin_path: Path, root: Path = ROOT) -> None:
+    if not bin_path.exists():
+        return
+    bin_mtime = bin_path.stat().st_mtime
+    src_mtime = newest_source_mtime(root)
+    if src_mtime > bin_mtime:
+        print(
+            f"warning: logq binary {bin_path} is older than src/ or Cargo.toml; "
+            f"rebuild (`cargo build --release` or pass `--logq`) to test current sources",
+            file=sys.stderr,
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="DuckDB differential fuzzer for logq")
     parser.add_argument("--queries", type=int, default=500, help="Number of randomized queries to run")
     parser.add_argument("--seed", type=int, default=42, help="PRNG seed")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel worker count")
     parser.add_argument("--max-failures", type=int, default=10, help="Stop reporting after N failures")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_SUBPROCESS_TIMEOUT,
+        help="Per-query subprocess timeout in seconds",
+    )
     parser.add_argument("--logq", type=str, default=None, help="Path to logq binary")
     parser.add_argument("--duckdb", type=str, default=None, help="Path to duckdb CLI binary")
     parser.add_argument(
@@ -1684,10 +1935,14 @@ def main() -> int:
     if logq_bin is None:
         release = ROOT / "target" / "release" / "logq"
         debug = ROOT / "target" / "debug" / "logq"
-        logq_bin = str(release if release.exists() else debug)
+        if release.exists() and debug.exists():
+            logq_bin = str(release if release.stat().st_mtime >= debug.stat().st_mtime else debug)
+        else:
+            logq_bin = str(release if release.exists() else debug)
     if not Path(logq_bin).exists():
         print(f"error: logq binary not found at {logq_bin} (run `cargo build --release`)", file=sys.stderr)
         return 2
+    warn_if_binary_stale(Path(logq_bin))
 
     duckdb_bin = args.duckdb or shutil.which("duckdb") or ("/opt/homebrew/bin/duckdb" if Path("/opt/homebrew/bin/duckdb").exists() else None)
     if duckdb_bin is None:
@@ -1711,7 +1966,7 @@ def main() -> int:
 
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futs = [
-                pool.submit(check_case, case, logq_bin, duckdb_bin, db_path, datasets, pipelines)
+                pool.submit(check_case, case, logq_bin, duckdb_bin, db_path, datasets, pipelines, args.timeout)
                 for case in cases
             ]
             for fut in as_completed(futs):

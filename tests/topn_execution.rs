@@ -7,7 +7,6 @@
 //! parallel scan, shards, gzip, stdin). The stdin row pipeline is the reference; grouped
 //! queries emit groups in first-occurrence order on every pipeline, so a tie at the LIMIT
 //! cut under a partial ORDER BY is deterministic there too.
-//! The grammar has no OFFSET, so there is no OFFSET case.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

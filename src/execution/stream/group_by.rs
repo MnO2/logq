@@ -78,7 +78,7 @@ impl RecordStream for GroupByStream {
             while let Some(record) = self.source.next()? {
                 let variables = record.to_variables();
                 let scope: Option<&Variables> = if has_scope { Some(&self.variables) } else { None };
-                let env = EvalEnv::new(variables, record.scopes(), scope);
+                let env = EvalEnv::new(variables, record.scopes(), scope).with_bare_scopes(record.allows_bare_scopes());
 
                 key_bytes.clear();
                 let key = if self.keys.is_empty() {
@@ -125,7 +125,7 @@ impl RecordStream for GroupByStream {
                             state.accumulators[i].accumulate(&val)?;
                         }
                         ExtractionStrategy::ColumnLookup(col_name) => {
-                            let val = common::types::scoped_get_env(variables, record.scopes(), scope, col_name)
+                            let val = common::types::scoped_get_env(variables, record.bare_scopes(), scope, col_name)
                                 .unwrap_or(&missing);
                             state.accumulators[i].accumulate(val)?;
                         }
@@ -163,7 +163,8 @@ impl RecordStream for GroupByStream {
                         ast::PathSegment::AttrName(s) => fields.push(s.clone()),
                         ast::PathSegment::ArrayIndex(_, _)
                         | ast::PathSegment::Wildcard
-                        | ast::PathSegment::WildcardAttr => fields.push(common::unnamed_column(position_idx)),
+                        | ast::PathSegment::WildcardAttr
+                        | ast::PathSegment::Hidden(_) => fields.push(common::unnamed_column(position_idx)),
                     }
                 }
             }

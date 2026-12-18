@@ -29,12 +29,106 @@ const FLAG_COMPRESSED: u32 = 1 << 31;
 const STORED_LEN_MASK: u32 = !FLAG_COMPRESSED;
 /// Hard ceiling on a single decompressed frame so a corrupt spill file cannot OOM.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Smallest read/frame buffer a k-way merge run may receive (shared with `sort_spill.rs`).
+pub(crate) const MIN_MERGE_BUFFER_BYTES: usize = 4 * 1024;
 /// Minimum `--max-memory` budget required to activate external hash-partitioned spill
 /// (`GROUP BY`, `DISTINCT`, `HashJoin`, `INTERSECT`/`EXCEPT`). Smaller budgets fail
 /// cleanly with `MemoryBudgetExceeded` instead of thrashing tiny buffers.
 pub(crate) const MIN_HASH_SPILL_BUDGET: usize = 128 * 1024;
+/// Minimum query-wide memory headroom reserved for downstream external merge and partition
+/// replay buffers (a 2-way `SpilledRuns::into_merge` requires at least `3 * MIN_MERGE_BUFFER_BYTES`
+/// = 12 KiB, plus room for partition hash loading and concurrent stream buffers) so arbitrarily
+/// nested spillable operators (such as multi-branch `INTERSECT` / `EXCEPT` chains) cannot
+/// collectively exhaust `--max-memory` while staying individually below their soft limit.
+pub(crate) const MIN_SPILL_HEADROOM: usize = 48 * 1024;
+const _: () = assert!(MIN_SPILL_HEADROOM >= 3 * MIN_MERGE_BUFFER_BYTES);
+const _: () = assert!(MIN_HASH_SPILL_BUDGET > MIN_SPILL_HEADROOM);
 /// Maximum recursive repartitioning depth for skewed hash-spill partitions.
 pub(crate) const MAX_SPILL_RECURSION_DEPTH: usize = 4;
+
+/// Compute a per-operator soft in-memory limit for a spillable hash table from the query's
+/// *currently available* memory (rather than the static total budget), reserving
+/// [`MIN_SPILL_HEADROOM`] for sibling/downstream merges.
+///
+/// Each operator constructed with this limit gets at most one third of
+/// `(available - MIN_SPILL_HEADROOM)` at construction time. Combined with the live
+/// [`would_breach_spill_headroom`] check in [`try_admit_spillable`], sequential single-threaded
+/// admissions across participating spillable operators stop before reducing `available()` below
+/// `MIN_SPILL_HEADROOM` (this prevents participating operators from collectively starving a
+/// downstream 12 KiB minimum merge, though it does not guarantee every query succeeds when
+/// non-participating allocations, concurrent workers, or single oversized keys exceed the budget).
+pub(crate) fn hash_index_soft_limit(memory: &crate::execution::memory::MemoryTracker) -> Option<usize> {
+    let available = memory.available()?;
+    Some(available.saturating_sub(MIN_SPILL_HEADROOM) / 3)
+}
+
+/// Returns `true` when a hash-spillable operator may spill to disk (either a test hook is
+/// configured or the query memory budget is at least [`MIN_HASH_SPILL_BUDGET`]).
+#[inline]
+pub(crate) fn can_spill_hash(memory: &crate::execution::memory::MemoryTracker, spill_hook: Option<usize>) -> bool {
+    spill_hook.is_some() || memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET)
+}
+
+/// Returns `true` when admitting `additional_bytes` into a spillable operator would leave less
+/// than [`MIN_SPILL_HEADROOM`] available in the shared query-wide [`MemoryTracker`].
+#[inline]
+pub(crate) fn would_breach_spill_headroom(
+    memory: &crate::execution::memory::MemoryTracker,
+    additional_bytes: usize,
+) -> bool {
+    memory
+        .available()
+        .is_some_and(|avail| avail.saturating_sub(additional_bytes) < MIN_SPILL_HEADROOM)
+}
+
+/// Decision returned by [`try_admit_spillable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillAdmission {
+    /// `entry_bytes` was reserved in `reservation` and the entry may stay in memory.
+    Admitted,
+    /// `reservation` was left unchanged; the caller should spill before/with this entry.
+    Spill,
+}
+
+/// Shared admission policy for spillable hash tables and probe buffers (`RightKeyIndexBuilder`,
+/// `DistinctStream`, `BatchDistinctOperator`, and `ProbeBuffer`).
+///
+/// Enforces, in order:
+/// 1. `spill_hook` (`LOGQ_SPILL_*_ROWS` test hook);
+/// 2. `soft_limit` (when `can_spill && current_items > 0`, checking post-insertion bytes so an
+///    entry cannot overshoot `soft_limit` once the table is non-empty);
+/// 3. [`MIN_SPILL_HEADROOM`] (when `can_spill`, spilling if `available() - entry_bytes` would fall
+///    below `MIN_SPILL_HEADROOM`, even on the first entry);
+/// 4. Hard `MemoryReservation::add(entry_bytes)`, converting `MemoryBudgetExceeded` into `Spill`
+///    when `can_spill && current_items > 0` and returning the error otherwise.
+pub(crate) fn try_admit_spillable(
+    reservation: &mut crate::execution::memory::MemoryReservation,
+    entry_bytes: usize,
+    current_items: usize,
+    spill_hook: Option<usize>,
+    can_spill: bool,
+    soft_limit: Option<usize>,
+) -> crate::execution::types::StreamResult<SpillAdmission> {
+    let hook_hit = spill_hook.is_some_and(|n| current_items >= n);
+    let has_items = current_items > 0;
+    let over_soft = can_spill
+        && has_items
+        && soft_limit.is_some_and(|limit| reservation.bytes().saturating_add(entry_bytes) > limit);
+    let headroom_hit = can_spill && would_breach_spill_headroom(reservation.tracker_ref(), entry_bytes);
+    if hook_hit || over_soft || headroom_hit {
+        return Ok(SpillAdmission::Spill);
+    }
+    if reservation.is_enabled() {
+        match reservation.add(entry_bytes) {
+            Ok(()) => {}
+            Err(StreamError::MemoryBudgetExceeded) if can_spill && has_items => {
+                return Ok(SpillAdmission::Spill);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(SpillAdmission::Admitted)
+}
 
 /// Choose `(num_partitions, flush_bytes_per_partition)` so total write-buffer memory across
 /// all partition writers stays comfortably within a fraction of `budget`.
@@ -153,6 +247,42 @@ mod tests {
         assert!(lz4_decompress(&[0x50, b'a', b'b'], 5, &mut out).is_err());
         // Length mismatch
         assert!(lz4_decompress(&[0x20, b'a', b'b'], 3, &mut out).is_err());
+    }
+
+    #[test]
+    fn nested_hash_index_soft_limits_preserve_spill_headroom() {
+        use crate::execution::memory::MemoryTracker;
+        use crate::execution::setop_spill::RightKeyIndexBuilder;
+
+        // Exercise real `RightKeyIndexBuilder` instances with varying-length keys (12 B .. 16 KiB)
+        // across nested live stores, verifying `available()` stays >= `MIN_SPILL_HEADROOM` after
+        // every single insertion and drops cleanly to 0 when released.
+        for budget in [MIN_HASH_SPILL_BUDGET, 192 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024] {
+            let tracker = MemoryTracker::new(Some(budget));
+            let mut live_stores = Vec::new();
+            for depth in 0..16usize {
+                let mut builder = RightKeyIndexBuilder::new(tracker.clone());
+                let key_len = match depth % 4 {
+                    0 => 16,
+                    1 => 128,
+                    2 => 2048,
+                    _ => 16_384,
+                };
+                for i in 0..400usize {
+                    let mut key = vec![b'k'; key_len];
+                    key[..8].copy_from_slice(&((depth as u64) << 32 | i as u64).to_le_bytes());
+                    builder.insert_key(&key).unwrap();
+                    let avail = tracker.available().unwrap();
+                    assert!(
+                        avail >= MIN_SPILL_HEADROOM,
+                        "budget={budget} depth={depth} i={i}: available {avail} < MIN_SPILL_HEADROOM {MIN_SPILL_HEADROOM}"
+                    );
+                }
+                live_stores.push(builder.finish().unwrap());
+            }
+            drop(live_stores);
+            assert_eq!(tracker.used(), 0);
+        }
     }
 
     proptest! {

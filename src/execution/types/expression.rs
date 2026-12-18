@@ -53,12 +53,16 @@ pub enum Expression {
 }
 
 /// Evaluation environment for row expressions and predicates, keeping row attributes separate
-/// from table-alias scope wrappers (`FROM t AS x`, `FROM a JOIN b`).
+/// from table-alias scope wrappers (`FROM t AS x`, `FROM a JOIN b`), out-of-band hidden sort keys,
+/// and planner slot-group provenance.
 #[derive(Clone, Copy)]
 pub(crate) struct EvalEnv<'a> {
     pub(crate) variables: &'a Variables,
     pub(crate) record_scopes: Option<&'a Variables>,
+    pub(crate) allow_bare_scopes: bool,
     pub(crate) outer_scope: Option<&'a Variables>,
+    pub(crate) hidden: Option<&'a Variables>,
+    pub(crate) slot_group: Option<common::types::SlotGroupId>,
 }
 
 impl<'a> EvalEnv<'a> {
@@ -71,8 +75,34 @@ impl<'a> EvalEnv<'a> {
         Self {
             variables,
             record_scopes,
+            allow_bare_scopes: true,
             outer_scope,
+            hidden: None,
+            slot_group: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn with_bare_scopes(mut self, allow: bool) -> Self {
+        self.allow_bare_scopes = allow;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn bare_scopes(&self) -> Option<&'a Variables> {
+        self.allow_bare_scopes.then_some(self.record_scopes).flatten()
+    }
+
+    #[inline]
+    pub(crate) fn with_hidden(mut self, hidden: Option<&'a Variables>) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn with_slot_group(mut self, slot_group: Option<common::types::SlotGroupId>) -> Self {
+        self.slot_group = slot_group;
+        self
     }
 }
 
@@ -110,25 +140,33 @@ impl Expression {
                 }
             }
             Expression::Variable(path_expr) => {
-                // Fast path: single-segment AttrName is the overwhelmingly common case
+                // Fast path: single-segment AttrName or Hidden is the overwhelmingly common case
                 if path_expr.path_segments.len() == 1 {
-                    if let PathSegment::AttrName(ref name) = path_expr.path_segments[0] {
-                        return Ok(common::types::scoped_get_env(
-                            env.variables,
-                            env.record_scopes,
-                            env.outer_scope,
-                            name,
-                        )
-                        .cloned()
-                        .unwrap_or(Value::Missing));
+                    match &path_expr.path_segments[0] {
+                        PathSegment::AttrName(name) => {
+                            return Ok(common::types::scoped_get_env(
+                                env.variables,
+                                env.bare_scopes(),
+                                env.outer_scope,
+                                name,
+                            )
+                            .cloned()
+                            .unwrap_or(Value::Missing));
+                        }
+                        PathSegment::Hidden(name) => {
+                            return Ok(env.hidden.and_then(|h| h.get(name)).cloned().unwrap_or(Value::Missing));
+                        }
+                        _ => {}
                     }
                 }
-                Ok(common::types::get_value_by_path_expr_env(
+                Ok(common::types::get_value_by_path_expr_full(
                     path_expr,
                     0,
                     env.variables,
                     env.record_scopes,
+                    env.bare_scopes(),
                     env.outer_scope,
+                    env.hidden,
                 ))
             }
             Expression::Function(name, arguments) => {
@@ -139,7 +177,12 @@ impl Expression {
                             let value = expr.expression_value_in_env(env, registry)?;
                             values.push(value);
                         }
-                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => {
+                        Named::Star
+                        | Named::Hidden(_, _)
+                        | Named::DropHidden(_)
+                        | Named::QualifiedStar(_)
+                        | Named::TagSlotGroup(_)
+                        | Named::CollapseSlots(_) => {
                             return Err(ExpressionError::InvalidStar);
                         }
                     }
@@ -315,15 +358,20 @@ impl Relation {
 pub enum Named {
     Expression(Expression, Option<VariableName>),
     Star,
-    StarExcept(Vec<VariableName>),
+    Hidden(Expression, VariableName),
+    DropHidden(Vec<VariableName>),
     QualifiedStar(PathExpr),
+    TagSlotGroup(crate::common::types::SlotGroupId),
+    CollapseSlots(Vec<crate::common::types::SlotCollapseRule>),
 }
 
 impl Named {
-    /// Whether this projection item expands dynamically (`*`, `* EXCEPT (...)`, or `x.*`).
+    /// Whether this projection item is a wildcard expansion or internal metadata directive rather
+    /// than a plain [`Named::Expression`] (i.e. `*`, `x.*`, `Hidden`, `DropHidden`, `TagSlotGroup`,
+    /// or `CollapseSlots`).
     #[inline]
-    pub(crate) fn is_wildcard(&self) -> bool {
-        matches!(self, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_))
+    pub(crate) fn is_non_expression(&self) -> bool {
+        !matches!(self, Named::Expression(..))
     }
 }
 
@@ -339,6 +387,7 @@ pub enum Formula {
     IsNotNull(Box<Expression>),
     IsMissing(Box<Expression>),
     IsNotMissing(Box<Expression>),
+    SlotGroupIs(crate::common::types::SlotGroupId),
     ExpressionPredicate(Box<Expression>),
     Like(Box<Expression>, Box<Expression>),
     NotLike(Box<Expression>, Box<Expression>),
@@ -435,6 +484,46 @@ pub(crate) fn with_like_regex<T>(pattern: &str, evaluate: impl FnOnce(&regex::Re
     })
 }
 
+/// Whether a `HashJoin` must retain rows with `NULL`/`MISSING` equi-keys and evaluate `residual`
+/// on candidate pairs whose equi-key conjunction is `UNKNOWN` (not `FALSE`) to preserve three-valued
+/// `UNKNOWN AND err` error semantics.
+///
+/// Returns `false` whenever `residual` is absent, is statically error-free, or guards both sides
+/// of every extracted equi-key with `IS NOT NULL` before the first potentially fallible conjunct.
+pub(crate) fn hash_join_needs_absent_key_check(equi_keys: &[(PathExpr, PathExpr)], residual: Option<&Formula>) -> bool {
+    let Some(residual) = residual else {
+        return false;
+    };
+    if equi_keys.is_empty() {
+        return false;
+    }
+    fn flatten<'a>(f: &'a Formula, out: &mut Vec<&'a Formula>) {
+        match f {
+            Formula::And(l, r) => {
+                flatten(l, out);
+                flatten(r, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut conjuncts = Vec::new();
+    flatten(residual, &mut conjuncts);
+    let Some(first_fallible) = conjuncts.iter().position(|c| !c.is_error_free()) else {
+        return false;
+    };
+    let mut non_null: Vec<&PathExpr> = Vec::new();
+    for c in &conjuncts[..first_fallible] {
+        if let Formula::IsNotNull(inner) = c {
+            if let Expression::Variable(path) = inner.as_ref() {
+                non_null.push(path);
+            }
+        }
+    }
+    !equi_keys
+        .iter()
+        .all(|(l, r)| non_null.contains(&l) && non_null.contains(&r))
+}
+
 /// Evaluate `s LIKE p` (`case_insensitive = false`) or `s ILIKE p` (`case_insensitive = true`).
 pub(crate) fn eval_like_match(s: &str, p: &str, case_insensitive: bool) -> Result<bool, EvaluateError> {
     if !case_insensitive {
@@ -457,6 +546,26 @@ pub(crate) fn eval_like_match(s: &str, p: &str, case_insensitive: bool) -> Resul
 }
 
 impl Formula {
+    /// Whether this physical predicate is guaranteed never to raise a runtime evaluation error
+    /// (mirroring `logical::optimizer::is_error_free_formula` and `Form.ErrorFree` in Lean).
+    pub(crate) fn is_error_free(&self) -> bool {
+        fn is_simple(expr: &Expression) -> bool {
+            matches!(expr, Expression::Constant(_) | Expression::Variable(_))
+        }
+        match self {
+            Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
+            Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
+                is_simple(e)
+            }
+            Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => is_simple(l) && is_simple(r),
+            Formula::In(e, list) | Formula::NotIn(e, list) => is_simple(e) && list.iter().all(is_simple),
+            Formula::InSet { expr, .. } => is_simple(expr),
+            Formula::Not(inner) => inner.is_error_free(),
+            Formula::And(l, r) | Formula::Or(l, r) => l.is_error_free() && r.is_error_free(),
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn evaluate(
         &self,
@@ -527,7 +636,7 @@ impl Formula {
                 match (left_formula.as_ref(), right_formula.as_ref()) {
                     (Expression::Variable(pe), Expression::Constant(constant)) if pe.path_segments.len() == 1 => {
                         if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
-                            match common::types::scoped_get_env(env.variables, env.record_scopes, env.outer_scope, name)
+                            match common::types::scoped_get_env(env.variables, env.bare_scopes(), env.outer_scope, name)
                             {
                                 Some(val) => return Ok(relation.compare_ref(val, constant)?),
                                 None => return Ok(None), // Missing
@@ -536,7 +645,7 @@ impl Formula {
                     }
                     (Expression::Constant(constant), Expression::Variable(pe)) if pe.path_segments.len() == 1 => {
                         if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
-                            match common::types::scoped_get_env(env.variables, env.record_scopes, env.outer_scope, name)
+                            match common::types::scoped_get_env(env.variables, env.bare_scopes(), env.outer_scope, name)
                             {
                                 Some(val) => return Ok(relation.compare_ref(constant, val)?),
                                 None => return Ok(None),
@@ -565,6 +674,7 @@ impl Formula {
                 let val = expr.expression_value_in_env(env, registry)?;
                 Ok(Some(val != Value::Missing))
             }
+            Formula::SlotGroupIs(gid) => Ok(Some(env.slot_group == Some(*gid))),
             Formula::ExpressionPredicate(expr) => {
                 let val = expr.expression_value_in_env(env, registry)?;
                 match val {
@@ -820,7 +930,7 @@ impl Formula {
 
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
-            Formula::Constant(_) => false,
+            Formula::Constant(_) | Formula::SlotGroupIs(_) => false,
             Formula::And(l, r) | Formula::Or(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
             Formula::Not(inner) => inner.has_subquery_formula(),
             Formula::Predicate(_, l, r)
@@ -854,6 +964,7 @@ impl Formula {
     ) -> CreateStreamResult<Formula> {
         match self {
             Formula::Constant(b) => Ok(Formula::Constant(*b)),
+            Formula::SlotGroupIs(gid) => Ok(Formula::SlotGroupIs(*gid)),
             Formula::And(l, r) => Ok(Formula::And(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
@@ -1093,8 +1204,12 @@ impl Expression {
 impl Named {
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
-            Named::Expression(e, _) => e.has_subquery_formula(),
-            Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => false,
+            Named::Expression(e, _) | Named::Hidden(e, _) => e.has_subquery_formula(),
+            Named::Star
+            | Named::DropHidden(_)
+            | Named::QualifiedStar(_)
+            | Named::TagSlotGroup(_)
+            | Named::CollapseSlots(_) => false,
         }
     }
 
@@ -1112,8 +1227,14 @@ impl Named {
                 name.clone(),
             )),
             Named::Star => Ok(Named::Star),
-            Named::StarExcept(excluded) => Ok(Named::StarExcept(excluded.clone())),
+            Named::Hidden(e, name) => Ok(Named::Hidden(
+                e.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
+                name.clone(),
+            )),
+            Named::DropHidden(names) => Ok(Named::DropHidden(names.clone())),
             Named::QualifiedStar(path) => Ok(Named::QualifiedStar(path.clone())),
+            Named::TagSlotGroup(group_id) => Ok(Named::TagSlotGroup(*group_id)),
+            Named::CollapseSlots(rules) => Ok(Named::CollapseSlots(rules.clone())),
         }
     }
 }
@@ -1213,13 +1334,13 @@ impl Node {
             | Node::Offset(_, s)
             | Node::OrderBy(_, _, s)
             | Node::Distinct(s)
-            | Node::Alias(_, _, s) => s.has_subquery_formula(),
+            | Node::Alias(_, _, _, s) => s.has_subquery_formula(),
             Node::Filter(s, f) => f.has_subquery_formula() || s.has_subquery_formula(),
             Node::Map(named_list, s) => named_list.iter().any(Named::has_subquery_formula) || s.has_subquery_formula(),
             Node::GroupBy(_, aggs, s) => {
                 aggs.iter().any(NamedAggregate::has_subquery_formula) || s.has_subquery_formula()
             }
-            Node::CrossJoin(l, r) | Node::Union(l, r) | Node::Intersect(l, r, _) | Node::Except(l, r, _) => {
+            Node::CrossJoin(l, r) | Node::Union(l, r, _) | Node::Intersect(l, r, _, _) | Node::Except(l, r, _, _) => {
                 l.has_subquery_formula() || r.has_subquery_formula()
             }
             Node::LeftJoin(l, r, cond) | Node::RightJoin(l, r, cond) | Node::FullJoin(l, r, cond) => {
@@ -1269,9 +1390,10 @@ impl Node {
                 memory,
                 error_tracker,
             )?))),
-            Node::Alias(alias, preserve_bare, s) => Ok(Node::Alias(
+            Node::Alias(alias, preserve_bare, allow_bare_alias, s) => Ok(Node::Alias(
                 alias.clone(),
                 *preserve_bare,
+                *allow_bare_alias,
                 Box::new(s.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
             Node::Unnest {
@@ -1351,19 +1473,22 @@ impl Node {
                     .transpose()?,
                 join_type: *join_type,
             }),
-            Node::Union(l, r) => Ok(Node::Union(
+            Node::Union(l, r, align) => Ok(Node::Union(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                align.clone(),
             )),
-            Node::Intersect(l, r, all) => Ok(Node::Intersect(
+            Node::Intersect(l, r, all, align) => Ok(Node::Intersect(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 *all,
+                align.clone(),
             )),
-            Node::Except(l, r, all) => Ok(Node::Except(
+            Node::Except(l, r, all, align) => Ok(Node::Except(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 *all,
+                align.clone(),
             )),
         }
     }

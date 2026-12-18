@@ -56,7 +56,7 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
     match formula {
         Formula::IsNull(_) | Formula::IsNotNull(_) | Formula::IsMissing(_) | Formula::IsNotMissing(_) => 1,
 
-        Formula::Constant(_) => 0,
+        Formula::Constant(_) | Formula::SlotGroupIs(_) => 0,
 
         Formula::Predicate(_, left, right) => {
             if involves_function(left) || involves_function(right) {
@@ -111,7 +111,7 @@ fn is_error_free_expr(expr: &Expression) -> bool {
 /// `TypeMismatch` (unlike `<, <=, >, >=`, `LIKE`, `CAST`, or function calls).
 pub(crate) fn is_error_free_formula(formula: &Formula) -> bool {
     match formula {
-        Formula::Constant(_) => true,
+        Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             is_error_free_expr(e)
         }
@@ -142,7 +142,7 @@ fn collect_join_aliases(node: &Node, out: &mut HashSet<String>) -> bool {
             }
             out.insert(b.name.clone())
         }
-        Node::Alias(alias, _, _) => out.insert(alias.clone()),
+        Node::Alias(alias, _, _, _) => out.insert(alias.clone()),
         Node::Filter(_, source) => collect_join_aliases(source, out),
         Node::HashJoin { left, right, .. } => collect_join_aliases(left, out) && collect_join_aliases(right, out),
         _ => false,
@@ -157,7 +157,7 @@ fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) 
         }
     }
     match formula {
-        Formula::Constant(_) => {}
+        Formula::Constant(_) | Formula::SlotGroupIs(_) => {}
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             collect_expr(e, out);
         }
@@ -239,7 +239,7 @@ fn classify_conjunct(
 /// matching `Form.TwoValued` in `lean/Logq/Formula.lean`.
 fn is_two_valued_formula(formula: &Formula) -> bool {
     match formula {
-        Formula::Constant(_) => true,
+        Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             is_error_free_expr(e)
         }
@@ -523,7 +523,7 @@ fn node_may_carry_scopes(node: &Node) -> bool {
         | Node::Offset(_, child)
         | Node::OrderBy(_, _, child)
         | Node::Distinct(child) => node_may_carry_scopes(child),
-        Node::Union(l, r) | Node::Intersect(l, r, _) | Node::Except(l, r, _) => {
+        Node::Union(l, r, _) | Node::Intersect(l, r, _, _) | Node::Except(l, r, _, _) => {
             node_may_carry_scopes(l) || node_may_carry_scopes(r)
         }
     }
@@ -544,9 +544,9 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
                 Node::Map(named, Box::new(child))
             }
         }
-        Node::Alias(alias, true, child) => {
+        Node::Alias(alias, true, allow_bare_alias, child) => {
             let child = eliminate_redundant_star_maps(*child, has_outer_projection);
-            // Collapse `Alias(s, true, DataSource(ds, []))` (e.g. `SELECT s.k FROM (SELECT * FROM it) s`)
+            // Collapse `Alias(s, true, _, DataSource(ds, []))` (e.g. `SELECT s.k FROM (SELECT * FROM it) s`)
             // directly into a scoped `DataSource` so JSON/CSV column pruning and morsel parallelism apply.
             if let Node::DataSource(ds, bindings) = child {
                 if bindings.is_empty() {
@@ -557,12 +557,13 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
                             name: alias,
                             idx_name: None,
                             preserve_source: true,
+                            allow_bare_alias,
                         }],
                     );
                 }
-                return Node::Alias(alias, true, Box::new(Node::DataSource(ds, bindings)));
+                return Node::Alias(alias, true, allow_bare_alias, Box::new(Node::DataSource(ds, bindings)));
             }
-            Node::Alias(alias, true, Box::new(child))
+            Node::Alias(alias, true, allow_bare_alias, Box::new(child))
         }
         Node::GroupBy(keys, aggs, child) => {
             Node::GroupBy(keys, aggs, Box::new(eliminate_redundant_star_maps(*child, true)))
@@ -577,8 +578,12 @@ fn eliminate_redundant_star_maps(node: Node, has_outer_projection: bool) -> Node
 /// Whether an aggregate argument is guaranteed not to fail during row evaluation.
 fn is_total_named_arg(named: &Named) -> bool {
     match named {
-        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => true,
-        Named::Expression(expr, _) => is_error_free_expr(expr),
+        Named::Star
+        | Named::DropHidden(_)
+        | Named::QualifiedStar(_)
+        | Named::TagSlotGroup(_)
+        | Named::CollapseSlots(_) => true,
+        Named::Expression(expr, _) | Named::Hidden(expr, _) => is_error_free_expr(expr),
     }
 }
 
@@ -606,7 +611,12 @@ fn is_total_aggregate(agg: &Aggregate) -> bool {
 /// Output column name of a `Named` projection item when statically known.
 fn named_output_name(named: &Named) -> Option<&str> {
     match named {
-        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
+        Named::Star
+        | Named::Hidden(_, _)
+        | Named::DropHidden(_)
+        | Named::QualifiedStar(_)
+        | Named::TagSlotGroup(_)
+        | Named::CollapseSlots(_) => None,
         Named::Expression(_, Some(alias)) => Some(alias.as_str()),
         Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
             Some(PathSegment::AttrName(name)) => Some(name.as_str()),
@@ -919,12 +929,21 @@ pub(crate) fn push_having_below_groupby(node: Node) -> Node {
 
 /// Cap a `UNION ALL` branch at `bound` rows, recursing into nested `UNION ALL` chains and
 /// tightening any existing `Limit` instead of double-wrapping.
+///
+/// `SetOp.unionAll_take_pushdown` in `lean/Logq/SetOp.lean` models pure row concatenation
+/// (`ExactNames` or a statically uniform right branch); `SetOpAlignment::allows_right_limit_pushdown`
+/// disables right-branch truncation on dynamic `DynamicPositional` branches so `UniformProbe`
+/// observes the full right stream before deciding positional alignment.
 fn bound_union_branch(branch: Node, bound: u64) -> Node {
     match branch {
-        Node::Union(l, r) => Node::Union(
-            Box::new(bound_union_branch(*l, bound)),
-            Box::new(bound_union_branch(*r, bound)),
-        ),
+        Node::Union(l, r, align) => {
+            let right = if align.allows_right_limit_pushdown() {
+                bound_union_branch(*r, bound)
+            } else {
+                *r
+            };
+            Node::Union(Box::new(bound_union_branch(*l, bound)), Box::new(right), align)
+        }
         Node::Limit(existing, inner) => Node::Limit(existing.min(bound), inner),
         other => Node::Limit(bound, Box::new(other)),
     }
@@ -932,17 +951,26 @@ fn bound_union_branch(branch: Node, bound: u64) -> Node {
 
 /// Push a positive row bound (`k`, or `m + k` under `OFFSET m`) through strictly 1-to-1
 /// wrappers (`Map`, `Alias`) into any underlying `Node::Union` (`UNION ALL`). Never crosses
-/// `Distinct` (`UNION`), `Filter`, `GroupBy`, `OrderBy`, joins, `Intersect`, or `Except`.
+/// `Distinct` (`UNION`), `Filter`, `GroupBy`, `OrderBy`, joins, `Intersect`, or `Except`, and
+/// never truncates a `DynamicPositional` dynamic right branch whose full-stream schema must be
+/// observed before positional alignment.
 fn push_bound_into_union_all(node: Node, bound: u64) -> Node {
     match node {
-        Node::Union(l, r) => Node::Union(
-            Box::new(bound_union_branch(*l, bound)),
-            Box::new(bound_union_branch(*r, bound)),
-        ),
-        Node::Map(named, child) => Node::Map(named, Box::new(push_bound_into_union_all(*child, bound))),
-        Node::Alias(alias, preserve_bare, child) => {
-            Node::Alias(alias, preserve_bare, Box::new(push_bound_into_union_all(*child, bound)))
+        Node::Union(l, r, align) => {
+            let right = if align.allows_right_limit_pushdown() {
+                bound_union_branch(*r, bound)
+            } else {
+                *r
+            };
+            Node::Union(Box::new(bound_union_branch(*l, bound)), Box::new(right), align)
         }
+        Node::Map(named, child) => Node::Map(named, Box::new(push_bound_into_union_all(*child, bound))),
+        Node::Alias(alias, preserve_bare, allow_bare_alias, child) => Node::Alias(
+            alias,
+            preserve_bare,
+            allow_bare_alias,
+            Box::new(push_bound_into_union_all(*child, bound)),
+        ),
         other => other,
     }
 }

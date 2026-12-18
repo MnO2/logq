@@ -1041,7 +1041,7 @@ impl Gen<'_> {
     /// - pure group-key HAVING predicates on total aggregates (`push_having_below_groupby`),
     /// - fallible aggregates + group-key HAVING (`having_pushdown_sum_error_unsound`),
     /// - ungrouped HAVING (`having_pushdown_ungrouped_unsound`),
-    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/having.rs`),
+    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/having/`),
     /// - optional `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET`.
     fn having_query(&mut self) -> Query {
         const TOTAL_AGGS: [&str; 7] = ["countstar", "count", "min", "max", "first", "last", "countdistinct"];
@@ -1782,6 +1782,22 @@ fn random_order_dir(rng: &mut Rng) -> OrderDir {
     }
 }
 
+/// Emit SQL `ON` conjuncts matching `lean/Logq/Join.lean`'s `joinRowSpec`, which filters by
+/// `keysMatch` (skipping `NULL`/`MISSING` equi-keys) before evaluating `residual`. Under `logq`'s
+/// three-valued `AND`, `UNKNOWN AND err` surfaces `err`, so `HashJoin` extraction ahead of a
+/// residual only matches `joinRowSpec` when both sides of each equi-key are guarded `IS NOT NULL`.
+fn equi_on_sql_parts<I: IntoIterator<Item = (String, String)>>(pairs: I, has_residual: bool) -> Vec<String> {
+    let mut parts = Vec::new();
+    for (lhs, rhs) in pairs {
+        parts.push(format!("{lhs} = {rhs}"));
+        if has_residual {
+            parts.push(format!("{lhs} is not null"));
+            parts.push(format!("{rhs} is not null"));
+        }
+    }
+    parts
+}
+
 fn push_order_limit<D: IntoOrderDir + Copy>(
     sql: &mut String,
     rng: &mut Rng,
@@ -2460,7 +2476,10 @@ impl Gen<'_> {
 
         let is_agg = self.rng.chance(45);
         let rng = &mut *self.rng;
-        let mut on_parts: Vec<String> = equi_keys.iter().map(|(l, r)| format!("a.{l} = b.{r}")).collect();
+        let mut on_parts = equi_on_sql_parts(
+            equi_keys.iter().map(|(l, r)| (format!("a.{l}"), format!("b.{r}"))),
+            residual.is_some(),
+        );
         if let Some(res) = &residual {
             on_parts.push(format!("({})", res.sql(rng)));
         }
@@ -2644,7 +2663,10 @@ impl Gen<'_> {
         };
         let is_agg = self.rng.chance(35);
         let rng = &mut *self.rng;
-        let mut on_parts: Vec<String> = equi_keys.iter().map(|(l, r)| format!("a.{l} = b.{r}")).collect();
+        let mut on_parts = equi_on_sql_parts(
+            equi_keys.iter().map(|(l, r)| (format!("a.{l}"), format!("b.{r}"))),
+            residual.is_some(),
+        );
         if let Some(res) = &residual {
             on_parts.push(format!("({})", res.sql(rng)));
         }
@@ -3307,11 +3329,17 @@ impl Gen<'_> {
 
         let is_agg = self.rng.chance(40);
         let rng = &mut *self.rng;
-        let mut on1_parts: Vec<String> = keys1.iter().map(|(l, r)| format!("a.{l} = b.{r}")).collect();
+        let mut on1_parts = equi_on_sql_parts(
+            keys1.iter().map(|(l, r)| (format!("a.{l}"), format!("b.{r}"))),
+            res1.is_some(),
+        );
         if let Some(r1) = &res1 {
             on1_parts.push(format!("({})", r1.sql(rng)));
         }
-        let mut on2_parts: Vec<String> = keys2.iter().map(|(l, r)| format!("{l} = c.{r}")).collect();
+        let mut on2_parts = equi_on_sql_parts(
+            keys2.iter().map(|(l, r)| (l.to_string(), format!("c.{r}"))),
+            res2.is_some(),
+        );
         if let Some(r2) = &res2 {
             on2_parts.push(format!("({})", r2.sql(rng)));
         }
@@ -4252,6 +4280,152 @@ fn logq_fixed_format_parity_across_file_stdin_and_shards() {
     assert!(
         failures.is_empty(),
         "{} fixed-format parity divergences; first ones:\n{}",
+        failures.len(),
+        failures.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Differential check for **unguarded** `INNER`/`LEFT`/`RIGHT`/`FULL` equi-joins with fallible
+/// residual predicates over tables containing `NULL`, `MISSING`, and mixed-type values (including
+/// optional `LIMIT`). The Lean model's `joinRowSpec` filters equi-keys ahead of `residual` (so the
+/// main suite guards equi-keys with `IS NOT NULL`); here every `HashJoin` pipeline (`row`,
+/// `batch`, `parallel`, and forced Grace spill `-jspill`) is checked directly against pairwise
+/// nested-loop evaluation (`(a.k = b.k OR FALSE)`).
+#[test]
+fn logq_unguarded_join_residuals_match_pairwise_nested_loop() {
+    let mut failures = Vec::new();
+    let mut queries_checked = 0usize;
+
+    for seed in 0..8u64 {
+        let mut rng = Rng(seed ^ 0x5EED_CAFE_0042_0001);
+        let dir = tempfile::Builder::new()
+            .prefix("logq-diff-unguarded-")
+            .tempdir()
+            .unwrap();
+        let gen_table = |rng: &mut Rng, count: usize| -> Vec<Vec<(&'static str, V)>> {
+            let mut table = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut row = Vec::new();
+                for field in ["k", "b", "x", "y", "s"] {
+                    let v = match field {
+                        "k" => match rng.below(6) {
+                            0 => V::Int(1),
+                            1 => V::Int(2),
+                            2 => V::Float(1.0),
+                            3 => V::Null,
+                            4 => V::Missing,
+                            _ => V::Str("1".into()),
+                        },
+                        "b" => match rng.below(4) {
+                            0 => V::Int(10),
+                            1 => V::Int(20),
+                            2 => V::Null,
+                            _ => V::Missing,
+                        },
+                        "x" | "y" => match rng.below(5) {
+                            0 => V::Int(1),
+                            1 => V::Int(5),
+                            2 => V::Str("oops".into()),
+                            3 => V::Null,
+                            _ => V::Missing,
+                        },
+                        "s" => match rng.below(4) {
+                            0 => V::Str("1".into()),
+                            1 => V::Str("bad".into()),
+                            2 => V::Null,
+                            _ => V::Missing,
+                        },
+                        _ => unreachable!(),
+                    };
+                    if v != V::Missing {
+                        row.push((field, v));
+                    }
+                }
+                table.push(row);
+            }
+            table
+        };
+
+        let len_a = 1 + rng.below(6);
+        let len_b = 1 + rng.below(6);
+        let table_a = gen_table(&mut rng, len_a);
+        let table_b = gen_table(&mut rng, len_b);
+        let write_sharded = |prefix: &str, table: &[Vec<(&str, V)>], rng: &mut Rng| {
+            let rows = table.len();
+            let cut1 = rng.below(rows + 1);
+            let cut2 = cut1 + rng.below(rows - cut1 + 1);
+            let mut full = String::new();
+            for (i, range) in [0..cut1, cut1..cut2, cut2..rows].into_iter().enumerate() {
+                let mut shard = String::new();
+                for row in &table[range] {
+                    let fields: Vec<_> = row.iter().map(|(k, v)| format!("\"{k}\": {}", v.json())).collect();
+                    writeln!(shard, "{{{}}}", fields.join(", ")).unwrap();
+                }
+                full.push_str(&shard);
+                std::fs::write(dir.path().join(format!("{prefix}-part-{i}.jsonl")), shard).unwrap();
+            }
+            std::fs::write(dir.path().join(format!("{prefix}.jsonl")), &full).unwrap();
+        };
+        write_sharded("a", &table_a, &mut rng);
+        write_sharded("b", &table_b, &mut rng);
+        write_sharded("c", &[], &mut rng);
+
+        for join_kw in ["inner join", "left join", "right join", "full outer join"] {
+            let two_key = rng.chance(40);
+            let residual = match rng.below(4) {
+                0 => "a.x < b.y",
+                1 => "a.y >= b.x",
+                2 => "cast(b.s as int) = 1",
+                _ => "(a.x = 1 or cast(b.s as int) = 1)",
+            };
+            let limit_sql = match rng.below(3) {
+                0 => "",
+                1 => " limit 1",
+                _ => " limit 3",
+            };
+            let hash_on = if two_key {
+                format!("a.k = b.k and a.b = b.b and {residual}")
+            } else {
+                format!("a.k = b.k and {residual}")
+            };
+            let nl_on = if two_key {
+                format!("(a.k = b.k or false) and (a.b = b.b or false) and {residual}")
+            } else {
+                format!("(a.k = b.k or false) and {residual}")
+            };
+            let hash_sql =
+                format!("select a.k as ak, b.k as bk, a.x as ax, b.y as by from a {join_kw} b on {hash_on}{limit_sql}");
+            let nl_sql =
+                format!("select a.k as ak, b.k as bk, a.x as ax, b.y as by from a {join_kw} b on {nl_on}{limit_sql}");
+
+            let oracle = run_logq_multi(dir.path(), &nl_sql, "row");
+            queries_checked += 1;
+            for pipeline in [
+                "row",
+                "batch",
+                "parallel",
+                "row-jspill",
+                "batch-jspill",
+                "parallel-jspill",
+            ] {
+                let actual = run_logq_multi(dir.path(), &hash_sql, pipeline);
+                let agree = match (&oracle, &actual) {
+                    (Ok(exp), Ok(got)) => exp == got,
+                    (Err(e1), Err(e2)) => error_kind(e1) == error_kind(e2),
+                    _ => false,
+                };
+                if !agree {
+                    failures.push(format!(
+                        "unguarded join diverge (seed {seed}, {pipeline}):\n  hash:   {hash_sql}\n  oracle: {nl_sql}\n  exp:    {oracle:?}\n  got:    {actual:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(queries_checked >= 32);
+    assert!(
+        failures.is_empty(),
+        "{} unguarded join residual divergences across {queries_checked} queries; first ones:\n{}",
         failures.len(),
         failures.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
     );

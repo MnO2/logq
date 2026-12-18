@@ -9,6 +9,7 @@ use crate::execution::batch::{
 use crate::execution::field_analysis::ScopedProjections;
 use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::plan_trace::{CapturedPlan, PlanChild};
 use crate::execution::spill::{
     MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockWriter, choose_hash_partitions, spill_row_threshold,
 };
@@ -89,6 +90,8 @@ struct BuildAccumulator {
     generic_spans: Vec<(u32, u32)>,
     generic_row_ids: Vec<u32>,
     key_present: Vec<bool>,
+    /// Ascending stored row indices whose join key is `NULL`/`MISSING` (populated when `retain_absent_keys`).
+    absent_rows: Vec<u32>,
     key_buf: Vec<u8>,
     num_stored: usize,
     num_indexed: usize,
@@ -104,6 +107,7 @@ impl BuildAccumulator {
             generic_spans: Vec::new(),
             generic_row_ids: Vec::new(),
             key_present: Vec::new(),
+            absent_rows: Vec::new(),
             key_buf: Vec::new(),
             num_stored: 0,
             num_indexed: 0,
@@ -137,6 +141,9 @@ impl BuildAccumulator {
         }
         if retain_absent_keys {
             self.key_present.push(!key_absent);
+            if key_absent {
+                self.absent_rows.push(self.num_stored as u32);
+            }
         }
         if !key_absent {
             if keys.direct_single_key.is_none() {
@@ -220,12 +227,49 @@ pub(crate) struct HashJoinTable {
     saw_any_row: bool,
     /// Rows stored (those with a present join key, or all rows when `retain_absent_keys`).
     pub(crate) rows: usize,
+    /// Ascending build-row indices with `NULL`/`MISSING` join keys (non-empty only when
+    /// `retain_absent_keys` was enabled and at least one absent key was observed).
+    pub(super) absent_rows: Vec<u32>,
     pub(super) index: JoinHashIndex,
     /// Keeps build-side memory reserved for the lifetime of this table.
     _memory: MemoryReservation,
 }
 
 impl HashJoinTable {
+    #[inline]
+    pub(super) fn has_absent_keys(&self) -> bool {
+        !self.absent_rows.is_empty()
+    }
+
+    /// Wrap a slice of active row indices from `batch` in an unindexed [`HashJoinTable`] so Grace
+    /// Hash Join absent-key residual error checks reuse [`BatchHashJoinOperator`]'s exact candidate
+    /// materialization and bare-column fallback rules without duplicating column logic.
+    pub(super) fn from_batch_rows_unindexed(
+        batch: &ColumnBatch,
+        active_rows: &[usize],
+        scopes: Vec<ColumnScope>,
+        first_row_present: Vec<bool>,
+        saw_any_row: bool,
+    ) -> Arc<Self> {
+        let mut columns: Vec<BuildColumn> = (0..batch.columns.len()).map(|_| BuildColumn::new()).collect();
+        for &row in active_rows {
+            for (c, col) in batch.columns.iter().enumerate() {
+                columns[c].append_from(col, row);
+            }
+        }
+        Arc::new(Self {
+            columns,
+            names: batch.names.clone(),
+            scopes,
+            first_row_present,
+            saw_any_row,
+            rows: active_rows.len(),
+            absent_rows: (0..active_rows.len() as u32).collect(),
+            index: JoinHashIndex::Empty,
+            _memory: MemoryReservation::default(),
+        })
+    }
+
     /// Build an empty [`HashJoinTable`] carrying global build-side metadata (`first_row_present`,
     /// `saw_any_row`) so empty Grace Hash Join partitions and the absent-key LEFT JOIN lane
     /// produce identical bare-column NULL padding.
@@ -243,6 +287,7 @@ impl HashJoinTable {
             first_row_present,
             saw_any_row,
             rows: 0,
+            absent_rows: Vec::new(),
             index: JoinHashIndex::Empty,
             _memory: MemoryReservation::default(),
         })
@@ -264,27 +309,26 @@ impl HashJoinTable {
         Ok(Arc::new(table))
     }
 
-    /// Build or spill the right side of a hash join; when `retain_absent_keys` is true
-    /// (`FULL OUTER JOIN`), rows with `NULL`/`MISSING` join keys are kept in storage (and routed
-    /// to `absent_segment` with global `right_seq` when spilling) so they are emitted unmatched.
+    /// Build or spill the right side of a hash join, returning `(result, right_plan)` where
+    /// `right_plan` is captured after draining `right` (before `close()`) so lazily opened child
+    /// branches such as `BatchUnionOperator` appear in `EXPLAIN --analyze`. When `retain_absent_keys`
+    /// is true (`FULL OUTER JOIN` or `UNKNOWN AND err` residual check), rows with `NULL`/`MISSING`
+    /// join keys are kept in storage (and routed to `absent_segment` with global `right_seq` when
+    /// spilling).
     pub(crate) fn build_or_spill_with_options(
         mut right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         memory: MemoryTracker,
         threads: usize,
         retain_absent_keys: bool,
-    ) -> StreamResult<JoinBuildResult> {
+    ) -> StreamResult<(JoinBuildResult, CapturedPlan)> {
         let spill_hook = spill_row_threshold("LOGQ_SPILL_JOIN_ROWS");
         let can_spill = spill_hook.is_some() || memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
         let tracker = Self::build_tracker(memory.clone());
         if !can_spill {
-            return Ok(JoinBuildResult::InMemory(Self::build_in_with_unmatched_with_threads(
-                right,
-                right_key_fields,
-                tracker,
-                retain_absent_keys,
-                threads,
-            )?));
+            let (table, plan) =
+                Self::build_in_with_plan(right, right_key_fields, tracker, retain_absent_keys, threads)?;
+            return Ok((JoinBuildResult::InMemory(table), plan));
         }
 
         let names = right.schema().names.clone();
@@ -297,7 +341,7 @@ impl HashJoinTable {
                                    current: Option<(&mut ColumnBatch, usize)>,
                                    right: &mut Box<dyn BatchStream>,
                                    reservation: &mut MemoryReservation|
-         -> StreamResult<SpilledRightJoinTable> {
+         -> StreamResult<(SpilledRightJoinTable, CapturedPlan)> {
             let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
             let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
             let mut absent_writer = if retain_absent_keys {
@@ -364,23 +408,27 @@ impl HashJoinTable {
                     &mut key_buf,
                 )?;
             }
+            let right_plan = CapturedPlan::capture(PlanChild::Batch(right.as_ref()));
             right.close();
             let absent_segment = match absent_writer {
                 Some(aw) => aw.finish()?,
                 None => None,
             };
             let segments = writers.finish()?;
-            Ok(SpilledRightJoinTable {
-                names: names.clone(),
-                scopes: scopes.clone(),
-                first_row_present: acc.first_row_present,
-                saw_any_row: acc.saw_any_row,
-                segments,
-                absent_segment,
-                has_right_seq: retain_absent_keys,
-                right_key_fields: right_key_fields.to_vec(),
-                tracker: tracker.clone(),
-            })
+            Ok((
+                SpilledRightJoinTable {
+                    names: names.clone(),
+                    scopes: scopes.clone(),
+                    first_row_present: acc.first_row_present,
+                    saw_any_row: acc.saw_any_row,
+                    segments,
+                    absent_segment,
+                    has_right_seq: retain_absent_keys,
+                    right_key_fields: right_key_fields.to_vec(),
+                    tracker: tracker.clone(),
+                },
+                right_plan,
+            ))
         };
 
         let soft_limit = memory.limit().map(|b| b / 3);
@@ -400,8 +448,9 @@ impl HashJoinTable {
                     acc.num_indexed
                 };
                 if spill_hook.is_some_and(|n| prev_count >= n) {
-                    let spilled = spill_all_and_drain(acc, Some((&mut batch, row)), &mut right, &mut reservation)?;
-                    return Ok(JoinBuildResult::Spilled(spilled));
+                    let (spilled, right_plan) =
+                        spill_all_and_drain(acc, Some((&mut batch, row)), &mut right, &mut reservation)?;
+                    return Ok((JoinBuildResult::Spilled(spilled), right_plan));
                 }
 
                 let row_bytes = acc.append_row(&batch, row, &keys, right_key_fields, retain_absent_keys, key_absent);
@@ -418,12 +467,14 @@ impl HashJoinTable {
                         return Err(StreamError::MemoryBudgetExceeded);
                     }
                     // Current row was already appended into `acc.columns`, so continue from `row + 1`.
-                    let spilled = spill_all_and_drain(acc, Some((&mut batch, row + 1)), &mut right, &mut reservation)?;
-                    return Ok(JoinBuildResult::Spilled(spilled));
+                    let (spilled, right_plan) =
+                        spill_all_and_drain(acc, Some((&mut batch, row + 1)), &mut right, &mut reservation)?;
+                    return Ok((JoinBuildResult::Spilled(spilled), right_plan));
                 }
                 add_res?;
             }
         }
+        let right_plan = CapturedPlan::capture(PlanChild::Batch(right.as_ref()));
         right.close();
 
         let total_rows = if retain_absent_keys {
@@ -463,31 +514,38 @@ impl HashJoinTable {
                     None => None,
                 };
                 let segments = writers.finish()?;
-                return Ok(JoinBuildResult::Spilled(SpilledRightJoinTable {
-                    names,
-                    scopes,
-                    first_row_present: acc.first_row_present,
-                    saw_any_row: acc.saw_any_row,
-                    segments,
-                    absent_segment,
-                    has_right_seq: retain_absent_keys,
-                    right_key_fields: right_key_fields.to_vec(),
-                    tracker,
-                }));
+                return Ok((
+                    JoinBuildResult::Spilled(SpilledRightJoinTable {
+                        names,
+                        scopes,
+                        first_row_present: acc.first_row_present,
+                        saw_any_row: acc.saw_any_row,
+                        segments,
+                        absent_segment,
+                        has_right_seq: retain_absent_keys,
+                        right_key_fields: right_key_fields.to_vec(),
+                        tracker,
+                    }),
+                    right_plan,
+                ));
             }
             Err(err) => return Err(err),
         };
 
-        Ok(JoinBuildResult::InMemory(Arc::new(Self {
-            columns: acc.columns,
-            names,
-            scopes,
-            first_row_present: acc.first_row_present,
-            saw_any_row: acc.saw_any_row,
-            rows: total_rows,
-            index,
-            _memory: reservation,
-        })))
+        Ok((
+            JoinBuildResult::InMemory(Arc::new(Self {
+                columns: acc.columns,
+                names,
+                scopes,
+                first_row_present: acc.first_row_present,
+                saw_any_row: acc.saw_any_row,
+                rows: total_rows,
+                absent_rows: acc.absent_rows,
+                index,
+                _memory: reservation,
+            })),
+            right_plan,
+        ))
     }
 
     /// Materialize `right` into compact columnar storage and build the most specialized
@@ -550,12 +608,22 @@ impl HashJoinTable {
     /// or `MISSING` are still stored in `columns` at their exact input row index so they are
     /// replayed as unmatched rows, without being inserted into the hash index.
     pub(crate) fn build_in_with_unmatched_with_threads(
-        mut right: Box<dyn BatchStream>,
+        right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         tracker: MemoryTracker,
         retain_absent_keys: bool,
         threads: usize,
     ) -> StreamResult<Arc<Self>> {
+        Self::build_in_with_plan(right, right_key_fields, tracker, retain_absent_keys, threads).map(|(t, _)| t)
+    }
+
+    pub(crate) fn build_in_with_plan(
+        mut right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        tracker: MemoryTracker,
+        retain_absent_keys: bool,
+        threads: usize,
+    ) -> StreamResult<(Arc<Self>, CapturedPlan)> {
         let names = right.schema().names.clone();
         let scopes = right.scopes().to_vec();
         let keys = ResolvedBuildKeys::resolve(&names, &scopes, right_key_fields);
@@ -594,20 +662,25 @@ impl HashJoinTable {
                 reservation.add(batch_bytes)?;
             }
         }
+        let right_plan = CapturedPlan::capture(PlanChild::Batch(right.as_ref()));
         right.close();
 
         let index = acc.build_index(keys.direct_single_key, retain_absent_keys, threads, &mut reservation)?;
 
-        Ok(Arc::new(Self {
-            columns: acc.columns,
-            names,
-            scopes,
-            first_row_present: acc.first_row_present,
-            saw_any_row: acc.saw_any_row,
-            rows: acc.num_stored,
-            index,
-            _memory: reservation,
-        }))
+        Ok((
+            Arc::new(Self {
+                columns: acc.columns,
+                names,
+                scopes,
+                first_row_present: acc.first_row_present,
+                saw_any_row: acc.saw_any_row,
+                rows: acc.num_stored,
+                absent_rows: acc.absent_rows,
+                index,
+                _memory: reservation,
+            }),
+            right_plan,
+        ))
     }
 
     /// The right-side table of a join whose hash table was built on the left input.
@@ -619,11 +692,22 @@ impl HashJoinTable {
     /// bucket's chain. Probing it with the rows of `left` in order ([`TableReplayStream`])
     /// yields what probing a table built on the whole right input would
     /// (`bucketJoin_eq_joinSpec`), while retaining only the right rows that match.
+    #[cfg(test)]
     pub(crate) fn build_bucketed(
-        mut tagged: Box<dyn BatchStream>,
+        tagged: Box<dyn BatchStream>,
         left: &HashJoinTable,
         tracker: MemoryTracker,
     ) -> StreamResult<Arc<Self>> {
+        Self::build_bucketed_with_plan(tagged, left, tracker).map(|(t, _)| t)
+    }
+
+    /// Like [`Self::build_bucketed`], also returning the captured execution plan of `tagged`
+    /// recorded immediately before closing it so `explain --analyze` retains the build-side subtree.
+    pub(crate) fn build_bucketed_with_plan(
+        mut tagged: Box<dyn BatchStream>,
+        left: &HashJoinTable,
+        tracker: MemoryTracker,
+    ) -> StreamResult<(Arc<Self>, CapturedPlan)> {
         let mut names = tagged.schema().names.clone();
         let mut scopes = tagged.scopes().to_vec();
         if names.pop().as_deref() != Some(JOIN_BUCKET_COLUMN) {
@@ -662,6 +746,7 @@ impl HashJoinTable {
                 reservation.add(batch_bytes)?;
             }
         }
+        let right_plan = CapturedPlan::capture(PlanChild::Batch(tagged.as_ref()));
         tagged.close();
 
         let index = if buckets.is_empty() {
@@ -701,16 +786,20 @@ impl HashJoinTable {
             JoinHashIndex::ByProbeRow { heads, matches, next }
         };
 
-        Ok(Arc::new(Self {
-            columns: acc.columns,
-            names,
-            scopes,
-            first_row_present: acc.first_row_present,
-            saw_any_row: acc.saw_any_row,
-            rows: buckets.len(),
-            index,
-            _memory: reservation,
-        }))
+        Ok((
+            Arc::new(Self {
+                columns: acc.columns,
+                names,
+                scopes,
+                first_row_present: acc.first_row_present,
+                saw_any_row: acc.saw_any_row,
+                rows: buckets.len(),
+                absent_rows: Vec::new(),
+                index,
+                _memory: reservation,
+            }),
+            right_plan,
+        ))
     }
 
     /// The duplicate chains of the index: `next[row]` is the next stored row with the same key

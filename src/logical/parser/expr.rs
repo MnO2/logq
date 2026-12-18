@@ -1,9 +1,10 @@
 //! Expression, predicate, and aggregate lowering from AST to logical IR.
 
+#[cfg(test)]
+use super::CteBinding;
 use super::binder::validate_input_column;
 use super::error::{ParseError, ParseResult};
-use super::post_select::output_arity;
-use super::{PlanCtx, parse_query_top_with_ctes};
+use super::{PlanCtx, parse_query_top_with_arity, parse_query_top_with_ctes};
 use crate::common::types as common;
 #[cfg(test)]
 use crate::common::types::ParsingContext;
@@ -15,14 +16,14 @@ use hashbrown::{HashMap, HashSet};
 #[cfg(test)]
 fn empty_plan_ctx<'a>(
     ctx: &'a common::ParsingContext,
-    ctes: &'a HashMap<String, types::Node>,
+    ctes: &'a HashMap<String, CteBinding>,
     aliases: &'a HashSet<String>,
     alias_counts: &'a HashMap<String, usize>,
 ) -> PlanCtx<'a> {
     PlanCtx {
         parsing: ctx,
         ctes,
-        uses_cte_source: false,
+        fixed_format: super::binder::single_source_fixed_format(&ctx.data_sources),
         outer_aliases: aliases,
         forbidden_outer_aliases: aliases,
         enclosing_aliases: aliases,
@@ -150,24 +151,12 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
         }
         ast::Expression::InSubquery(inner_expr, subquery) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
-            let sub_node = parse_query_top_with_ctes(
-                *subquery.clone(),
-                ctx.parsing.data_sources.clone(),
-                ctx.parsing.registry.clone(),
-                ctx.ctes,
-                ctx.enclosing_aliases,
-            )?;
+            let sub_node = parse_single_column_subquery(ctx, *subquery.clone(), false)?;
             types::Formula::InSubquery(expr, Box::new(sub_node))
         }
         ast::Expression::NotInSubquery(inner_expr, subquery) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
-            let sub_node = parse_query_top_with_ctes(
-                *subquery.clone(),
-                ctx.parsing.data_sources.clone(),
-                ctx.parsing.registry.clone(),
-                ctx.ctes,
-                ctx.enclosing_aliases,
-            )?;
+            let sub_node = parse_single_column_subquery(ctx, *subquery.clone(), false)?;
             types::Formula::NotInSubquery(expr, Box::new(sub_node))
         }
         ast::Expression::Exists(subquery) => {
@@ -353,7 +342,9 @@ pub(super) fn parse_value_expression_ctx(
     match value_expr {
         ast::Expression::Value(v) => parse_value(v),
         ast::Expression::Column(path_expr) => {
-            validate_input_column(ctx, path_expr)?;
+            if !matches!(path_expr.path_segments.first(), Some(PathSegment::Hidden(_))) {
+                validate_input_column(ctx, path_expr)?;
+            }
             Ok(Box::new(types::Expression::Variable(path_expr.clone())))
         }
         ast::Expression::BinaryOperator(op, left_expr, right_expr) => {
@@ -417,16 +408,7 @@ pub(super) fn parse_value_expression_ctx(
             Ok(Box::new(types::Expression::Cast(expr, cast_type.clone())))
         }
         ast::Expression::Subquery(q) => {
-            let inner_node = parse_query_top_with_ctes(
-                *q.clone(),
-                ctx.parsing.data_sources.clone(),
-                ctx.parsing.registry.clone(),
-                ctx.ctes,
-                ctx.enclosing_aliases,
-            )?;
-            if let Some(columns) = output_arity(&inner_node).filter(|&columns| columns != 1) {
-                return Err(ParseError::ScalarSubqueryColumns(columns));
-            }
+            let inner_node = parse_single_column_subquery(ctx, *q.clone(), true)?;
             Ok(Box::new(types::Expression::Subquery(Box::new(inner_node))))
         }
         ast::Expression::IsNull(_)
@@ -445,6 +427,26 @@ pub(super) fn parse_value_expression_ctx(
         | ast::Expression::Between(_, _, _)
         | ast::Expression::NotBetween(_, _, _) => unreachable!("handled by try_parse_predicate_formula"),
     }
+}
+
+fn parse_single_column_subquery(ctx: &PlanCtx<'_>, query: ast::Query, scalar: bool) -> ParseResult<types::Node> {
+    let (node, arity) = parse_query_top_with_arity(
+        query,
+        ctx.parsing.data_sources.clone(),
+        ctx.parsing.registry.clone(),
+        ctx.ctes,
+        ctx.enclosing_aliases,
+    )?;
+    if let Some(columns) = arity.filter(|&columns| columns != 1) {
+        return Err(if scalar {
+            ParseError::ScalarSubqueryColumns(columns)
+        } else {
+            ParseError::InvalidArguments(format!(
+                "IN subquery must return exactly one column, but its SELECT list has {columns}"
+            ))
+        });
+    }
+    Ok(node)
 }
 
 fn parse_relation(op: &ast::BinaryOperator) -> ParseResult<types::Relation> {
@@ -489,7 +491,7 @@ pub(super) fn parse_expression_ctx(
                     let name = match path_expr.path_segments.last().unwrap() {
                         PathSegment::ArrayIndex(_s, _) => None,
                         PathSegment::AttrName(s) => Some(s.clone()),
-                        PathSegment::Wildcard | PathSegment::WildcardAttr => None,
+                        PathSegment::Wildcard | PathSegment::WildcardAttr | PathSegment::Hidden(_) => None,
                     };
 
                     Ok(Box::new(types::Named::Expression(
@@ -515,6 +517,16 @@ fn from_str(value: &str, named: types::Named) -> ParseResult<types::Aggregate> {
         "approx_count_distinct" => Ok(types::Aggregate::ApproxCountDistinct(named)),
         _ => Err(ParseError::NotAggregateFunction),
     }
+}
+
+/// Returns true for SQL special forms parsed as `ast::Expression::FuncCall` and lowered directly
+/// to dedicated `logical::types::Expression` variants rather than registered in `FunctionRegistry`
+/// (`COALESCE` and 2-argument `NULLIF` without `*`). Both are pure given pure arguments.
+pub(in crate::logical) fn is_special_form_func(name: &str, args: &[ast::SelectExpression]) -> bool {
+    if args.iter().any(|arg| matches!(arg, ast::SelectExpression::Star)) {
+        return false;
+    }
+    name.eq_ignore_ascii_case("coalesce") || (name.eq_ignore_ascii_case("nullif") && args.len() == 2)
 }
 
 /// Returns true if the given function name is an aggregate function.

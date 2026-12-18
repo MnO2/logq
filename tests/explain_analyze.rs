@@ -310,3 +310,247 @@ fn analyze_shows_hidden_sort_columns_keeping_the_parallel_sort() {
         assert_eq!(answers(sql, 1), expected, "{sql}");
     }
 }
+
+#[test]
+fn analyze_shows_star_record_stream_sort_and_scan_children_in_union_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("it.jsonl");
+    std::fs::write(&path, "{\"x\":0,\"y\":0}\n{\"x\":1,\"y\":2}\n").unwrap();
+    let spec = format!("jsonl={}", path.display());
+
+    for cols in ["*", "x, y"] {
+        for (suffix, marker, expected_rows) in [
+            ("", "BatchOrderByOperator [full sort]", "Rows: 4"),
+            (" limit 1", "BatchOrderByOperator [top-N 1]", "Rows: 2"),
+        ] {
+            let branch = format!("(select {cols} from it order by x desc{suffix})");
+            let sql = format!("{branch} union all {branch}");
+            let output = explain_analyze(&[("it", &spec)], &sql, 1, None);
+            assert_eq!(output.matches(marker).count(), 2, "{sql}:\n{output}");
+            assert_eq!(output.matches("JsonBatchScanOperator").count(), 2, "{sql}:\n{output}");
+            if cols == "*" {
+                assert_eq!(output.matches("StarRecordStream").count(), 2, "{sql}:\n{output}");
+            }
+            assert!(output.contains(expected_rows), "{sql}:\n{output}");
+        }
+    }
+}
+
+#[test]
+fn analyze_shows_lazy_union_branches_inside_batch_set_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let it_path = dir.path().join("it.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&it_path, "{\"id\":2}\n{\"id\":1}\n").unwrap();
+    std::fs::write(&b_path, "{\"id\":2}\n").unwrap();
+    let it_spec = format!("jsonl={}", it_path.display());
+    let b_spec = format!("jsonl={}", b_path.display());
+
+    for sql in [
+        "select id from it intersect (select id from b union all select id from it)",
+        "(select id from b union all select id from it) intersect select id from it",
+        "select id from it except (select id from b union all select id from b)",
+        "(select id from it union all select id from b) except select id from b",
+    ] {
+        let output = explain_analyze(&[("it", &it_spec), ("b", &b_spec)], sql, 1, None);
+        assert!(output.contains("BatchSetFilterOperator"), "{sql}:\n{output}");
+        assert_eq!(output.matches("JsonBatchScanOperator").count(), 3, "{sql}:\n{output}");
+    }
+}
+
+#[test]
+fn analyze_shows_both_sides_of_joins_including_lazy_unions_bucket_and_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let it_path = dir.path().join("it.jsonl");
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&it_path, "{\"id\":2}\n{\"id\":1}\n").unwrap();
+    std::fs::write(&b_path, "{\"id\":1}\n{\"id\":3}\n").unwrap();
+    let it_spec = format!("jsonl={}", it_path.display());
+    let b_spec = format!("jsonl={}", b_path.display());
+
+    let run_with_env = |sql: &str, envs: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "explain",
+            "--analyze",
+            "--threads",
+            "1",
+            "--table",
+            &format!("it:{it_spec}"),
+            "--table",
+            &format!("b:{b_spec}"),
+            sql,
+        ]);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // In-memory batch hash join (right-built and left-built BucketJoin).
+    for (envs, marker) in [
+        (&[][..], "BatchHashJoinOperator"),
+        (&[("LOGQ_JOIN_BUILD", "left")][..], "TableReplayStream"),
+    ] {
+        let out = run_with_env("select it.id from it join b on it.id = b.id", envs);
+        assert!(out.contains(marker), "{envs:?}:\n{out}");
+        assert_eq!(out.matches("JsonBatchScanOperator").count(), 2, "{envs:?}:\n{out}");
+    }
+
+    // In-memory batch hash join with a lazily opened UNION ALL right branch.
+    let out = run_with_env(
+        "select it.id from it join (select id from b union all select id from it) u on it.id = u.id",
+        &[],
+    );
+    assert!(out.contains("BatchHashJoinOperator"), "{out}");
+    assert_eq!(out.matches("JsonBatchScanOperator").count(), 3, "{out}");
+
+    // Grace hash join with lazy UNION ALL on left and right sides.
+    for sql in [
+        "select it.id from it join (select id from b union all select id from it) u on it.id = u.id",
+        "select u.id from (select id from it union all select id from b) u join b on u.id = b.id",
+    ] {
+        let out = run_with_env(sql, &[("LOGQ_SPILL_JOIN_ROWS", "1")]);
+        assert!(out.contains("GraceHashJoinOperator"), "{sql}:\n{out}");
+        assert_eq!(out.matches("JsonBatchScanOperator").count(), 3, "{sql}:\n{out}");
+    }
+
+    // Row HashJoinStream, CrossJoinStream, and LeftJoinStream each retain both input scans.
+    for (sql, marker) in [
+        ("select * from it join b on it.id = b.id", "HashJoinStream"),
+        ("select it.id, b.id from it cross join b", "CrossJoinStream"),
+        (
+            "select it.id, b.id from it left join b on it.id < b.id",
+            "LeftJoinStream",
+        ),
+    ] {
+        let out = run_with_env(sql, &[]);
+        assert!(out.contains(marker), "{sql}:\n{out}");
+        assert_eq!(out.matches("LogFileStream").count(), 2, "{sql}:\n{out}");
+    }
+
+    // `LIMIT 0` does not fabricate an unexecuted scan.
+    let out = run_with_env("select it.id, b.id from it cross join b limit 0", &[]);
+    assert_eq!(out.matches("LogFileStream").count(), 0, "{out}");
+    assert_eq!(out.matches("JsonBatchScanOperator").count(), 0, "{out}");
+}
+
+#[test]
+fn plain_explain_matches_analyze_pipeline_for_stdin_limit_joins_and_varying_unions() {
+    let dir = tempfile::tempdir().unwrap();
+    let it_path = dir.path().join("it.jsonl");
+    let raw = "{\"id\":1,\"x\":3}\n{\"id\":2,\"x\":1}\n";
+    std::fs::write(&it_path, raw).unwrap();
+    let file_spec = format!("jsonl={}", it_path.display());
+    let union = "select * from (select id from it) t union all select x, id from it";
+
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str, &'a str);
+    let cases: &[Case<'_>] = &[
+        (
+            &[("it", "jsonl=stdin"), ("b", &file_spec)],
+            &["--max-memory", "256KiB"],
+            "select it.id from it join b on it.id = b.id limit 1",
+            "row",
+        ),
+        (
+            &[("it", "jsonl=stdin"), ("b", &file_spec)],
+            &["--max-memory", "256KiB"],
+            "select a.id from (select id from it) a join b on a.id = b.id limit 1",
+            "row",
+        ),
+        (
+            &[("it", &file_spec), ("b", &file_spec)],
+            &["--max-memory", "256KiB"],
+            "select it.id from it join b on it.id = b.id limit 1",
+            "batch",
+        ),
+        (
+            &[("it", &file_spec)],
+            &[],
+            &format!("select u.id from ({union}) u"),
+            "row",
+        ),
+        (
+            &[("it", &file_spec)],
+            &[],
+            &format!("select u.id, b.id from ({union}) u join it b on u.id = b.id"),
+            "row",
+        ),
+        (
+            &[("it", "jsonl=stdin"), ("b", &file_spec)],
+            &["--max-memory", "256KiB"],
+            "(select it.id from it join b on it.id = b.id limit 1) union all select id from b",
+            "row",
+        ),
+    ];
+
+    for &(tables, extra, sql, expected_pipeline) in cases {
+        let mut explain_cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        explain_cmd.env_remove("LOGQ_STDIN_ROW_READER");
+        explain_cmd.args(["explain", "--threads", "1"]);
+        explain_cmd.args(extra);
+        for &(name, spec) in tables {
+            explain_cmd.args(["--table", &format!("{name}:{spec}")]);
+        }
+        explain_cmd.arg(sql);
+        let explain_out = explain_cmd.output().unwrap();
+        assert!(
+            explain_out.status.success(),
+            "explain failed for `{sql}`: {}",
+            String::from_utf8_lossy(&explain_out.stderr)
+        );
+        let explain_text = String::from_utf8(explain_out.stdout).unwrap();
+        let predicted = explain_text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(2))
+            .unwrap_or("");
+        assert_eq!(
+            predicted, expected_pipeline,
+            "explain mismatch for `{sql}`:\n{explain_text}"
+        );
+
+        let uses_stdin = tables.iter().any(|(_, spec)| *spec == "jsonl=stdin");
+        let mut analyze_cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        analyze_cmd.env_remove("LOGQ_STDIN_ROW_READER");
+        analyze_cmd.args(["explain", "--analyze", "--threads", "1"]);
+        analyze_cmd.args(extra);
+        for &(name, spec) in tables {
+            analyze_cmd.args(["--table", &format!("{name}:{spec}")]);
+        }
+        analyze_cmd.arg(sql);
+        analyze_cmd
+            .stdin(if uses_stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = analyze_cmd.spawn().unwrap();
+        if uses_stdin {
+            child.stdin.take().unwrap().write_all(raw.as_bytes()).unwrap();
+        }
+        let analyze_out = child.wait_with_output().unwrap();
+        assert!(
+            analyze_out.status.success(),
+            "explain --analyze failed for `{sql}`: {}",
+            String::from_utf8_lossy(&analyze_out.stderr)
+        );
+        let analyze_text = String::from_utf8(analyze_out.stdout).unwrap();
+        let actual = analyze_text
+            .lines()
+            .find_map(|l| {
+                l.starts_with("row ")
+                    .then_some("row")
+                    .or_else(|| l.starts_with("batch ").then_some("batch"))
+            })
+            .unwrap_or("");
+        assert_eq!(
+            actual, expected_pipeline,
+            "analyze mismatch for `{sql}`:\n{analyze_text}"
+        );
+    }
+}

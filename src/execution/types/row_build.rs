@@ -174,7 +174,7 @@ impl Node {
                 )?;
                 Ok(Box::new(OffsetStream::new(*count, child)))
             }
-            Node::Alias(alias, preserve_bare, source) => {
+            Node::Alias(alias, preserve_bare, allow_bare_alias, source) => {
                 let child_roots = source.required_json_projection(&variables);
                 let child = source.get_expression_prefix_rows(
                     variables,
@@ -189,8 +189,29 @@ impl Node {
                     name: alias.clone(),
                     idx_name: None,
                     preserve_source: *preserve_bare,
+                    allow_bare_alias: *allow_bare_alias,
                 }];
                 Ok(Box::new(ProjectionStream::new(child, bindings)))
+            }
+            Node::CrossJoin(..)
+            | Node::LeftJoin(..)
+            | Node::RightJoin(..)
+            | Node::FullJoin(..)
+            | Node::HashJoin { .. } => {
+                let own_scoped = crate::execution::field_analysis::extract_scoped_projections(self);
+                self.build_join_rows(
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                    error_tracker,
+                    required_roots,
+                    own_scoped.as_ref(),
+                    true,
+                )
+            }
+            Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
+                self.build_setop_rows(variables, registry, threads, memory, error_tracker, true)
             }
             _ => self.get_with_context(
                 variables,
@@ -384,12 +405,7 @@ impl Node {
             );
         }
         if let Node::Limit(count, source) = self {
-            let join_may_spill = source.has_hash_join()
-                && (memory
-                    .limit()
-                    .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
-                    || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
-            if source.prefix_requires_row_scan() && !join_may_spill {
+            if source.limit_requires_row_prefix(memory.limit()) {
                 let child = source.get_expression_prefix_rows(
                     variables,
                     registry,
@@ -590,11 +606,12 @@ impl Node {
                 error_tracker,
                 required_roots,
                 scoped,
+                false,
             ),
             Node::Union(..) | Node::Intersect(..) | Node::Except(..) => {
-                self.build_setop_rows(variables, registry, threads, memory, error_tracker)
+                self.build_setop_rows(variables, registry, threads, memory, error_tracker, false)
             }
-            Node::Alias(alias, preserve_bare, child) => {
+            Node::Alias(alias, preserve_bare, allow_bare_alias, child) => {
                 let child_roots = child.required_json_projection(&variables);
                 let child_stream = child.get_with_context(
                     variables,
@@ -610,6 +627,7 @@ impl Node {
                     name: alias.clone(),
                     idx_name: None,
                     preserve_source: *preserve_bare,
+                    allow_bare_alias: *allow_bare_alias,
                 }];
                 Ok(Box::new(ProjectionStream::new(child_stream, bindings)))
             }
@@ -654,10 +672,21 @@ impl Node {
         error_tracker: &ErrorTracker,
         required_roots: Option<&JsonProjection>,
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
+        prefix_demand: bool,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
-        match self {
-            Node::CrossJoin(left, right) => {
-                let left_stream = left.get_with_context(
+        let open_probe_side = |probe: &Node| -> CreateStreamResult<Box<dyn RecordStream>> {
+            if prefix_demand {
+                let probe_roots = probe.required_json_projection(&variables);
+                probe.get_expression_prefix_rows(
+                    variables.clone(),
+                    registry.clone(),
+                    threads,
+                    memory.clone(),
+                    error_tracker,
+                    probe_roots.as_ref(),
+                )
+            } else {
+                probe.get_with_context(
                     variables.clone(),
                     registry.clone(),
                     threads,
@@ -665,7 +694,12 @@ impl Node {
                     error_tracker,
                     required_roots,
                     scoped,
-                )?;
+                )
+            }
+        };
+        match self {
+            Node::CrossJoin(left, right) => {
+                let left_stream = open_probe_side(left)?;
                 Ok(Box::new(
                     CrossJoinStream::new_with_memory_tracker(
                         left_stream,
@@ -684,15 +718,7 @@ impl Node {
                 let mut orig_right_aliases = Vec::new();
                 collect_table_aliases(right, &mut orig_right_aliases);
                 // Probe on original right (preserved) and materialize original left (nullable).
-                let right_stream = right.get_with_context(
-                    variables.clone(),
-                    registry.clone(),
-                    threads,
-                    memory.clone(),
-                    error_tracker,
-                    required_roots,
-                    scoped,
-                )?;
+                let right_stream = open_probe_side(right)?;
                 let stream = LeftJoinStream::new_right_with_memory_tracker(
                     right_stream,
                     *left.clone(),
@@ -715,15 +741,7 @@ impl Node {
                 collect_table_aliases(left, &mut left_aliases);
                 let mut right_aliases = Vec::new();
                 collect_table_aliases(right, &mut right_aliases);
-                let left_stream = left.get_with_context(
-                    variables.clone(),
-                    registry.clone(),
-                    threads,
-                    memory.clone(),
-                    error_tracker,
-                    required_roots,
-                    scoped,
-                )?;
+                let left_stream = open_probe_side(left)?;
                 let stream = if is_full {
                     LeftJoinStream::new_full_with_memory_tracker(
                         left_stream,
@@ -761,15 +779,8 @@ impl Node {
                 collect_table_aliases(left, &mut left_aliases);
                 let mut right_aliases = Vec::new();
                 collect_table_aliases(right, &mut right_aliases);
-                let left_stream = left.get_with_context(
-                    variables.clone(),
-                    registry.clone(),
-                    threads,
-                    memory.clone(),
-                    error_tracker,
-                    required_roots,
-                    scoped,
-                )?;
+                let left_is_stdin = left.stdin_reads() > 0;
+                let left_stream = open_probe_side(left)?;
                 let right_stream = right.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -806,7 +817,8 @@ impl Node {
                 )
                 .with_left_aliases(left_aliases)
                 .with_right_aliases(right_aliases)
-                .with_variables(variables);
+                .with_variables(variables)
+                .with_demand_driven(prefix_demand && left_is_stdin);
                 // Build eagerly before streaming output starts, matching BatchHashJoinOperator,
                 // IntersectStream, ExceptStream and OrderBy so failing build inputs do not emit
                 // partial JSON (`[`).
@@ -826,25 +838,48 @@ impl Node {
         threads: usize,
         memory: crate::execution::memory::MemoryTracker,
         error_tracker: &ErrorTracker,
+        prefix_demand: bool,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
-            Node::Union(left, right) => {
+            Node::Union(left, right, alignment) => {
                 let left_roots = left.required_json_projection(&variables);
                 let right_roots = right.required_json_projection(&variables);
-                let left_stream = left.get_with_context(
-                    variables.clone(),
-                    registry.clone(),
-                    threads,
-                    memory.clone(),
-                    error_tracker,
-                    left_roots.as_ref(),
-                    None,
-                )?;
+                let left_stream = if prefix_demand && left.prefix_requires_row_scan() {
+                    left.get_expression_prefix_rows(
+                        variables.clone(),
+                        registry.clone(),
+                        threads,
+                        memory.clone(),
+                        error_tracker,
+                        left_roots.as_ref(),
+                    )?
+                } else {
+                    left.get_with_context(
+                        variables.clone(),
+                        registry.clone(),
+                        threads,
+                        memory.clone(),
+                        error_tracker,
+                        left_roots.as_ref(),
+                        None,
+                    )?
+                };
                 let right_node = (**right).clone();
+                let right_prefix = prefix_demand && right_node.prefix_requires_row_scan();
                 let right_error_tracker = error_tracker.clone();
+                let union_memory = memory.clone();
                 let make_right = Box::new(move || -> StreamResult<Box<dyn RecordStream>> {
-                    right_node
-                        .get_with_context(
+                    let res = if right_prefix {
+                        right_node.get_expression_prefix_rows(
+                            variables,
+                            registry,
+                            threads,
+                            memory,
+                            &right_error_tracker,
+                            right_roots.as_ref(),
+                        )
+                    } else {
+                        right_node.get_with_context(
                             variables,
                             registry,
                             threads,
@@ -853,11 +888,17 @@ impl Node {
                             right_roots.as_ref(),
                             None,
                         )
-                        .map_err(StreamError::from)
+                    };
+                    res.map_err(StreamError::from)
                 });
-                Ok(Box::new(UnionStream::new_lazy(left_stream, make_right)))
+                Ok(Box::new(UnionStream::new_lazy(
+                    left_stream,
+                    make_right,
+                    alignment.clone(),
+                    union_memory,
+                )))
             }
-            Node::Intersect(left, right, all) => {
+            Node::Intersect(left, right, all, alignment) => {
                 let right_roots = right.required_json_projection(&variables);
                 let left_roots = left.required_json_projection(&variables);
                 let right_stream = right.get_with_context(
@@ -870,18 +911,33 @@ impl Node {
                     None,
                 )?;
                 let right_set = build_setop_right_set(right_stream, &memory)?;
-                let left_stream = left.get_with_context(
-                    variables,
-                    registry,
-                    threads,
-                    memory,
-                    error_tracker,
-                    left_roots.as_ref(),
-                    None,
-                )?;
-                Ok(Box::new(IntersectStream::from_right_set(left_stream, right_set, *all)))
+                let left_stream = if prefix_demand {
+                    left.get_expression_prefix_rows(
+                        variables,
+                        registry,
+                        threads,
+                        memory.clone(),
+                        error_tracker,
+                        left_roots.as_ref(),
+                    )?
+                } else {
+                    left.get_with_context(
+                        variables,
+                        registry,
+                        threads,
+                        memory.clone(),
+                        error_tracker,
+                        left_roots.as_ref(),
+                        None,
+                    )?
+                };
+                let demand_driven = prefix_demand && left.stdin_reads() > 0;
+                Ok(Box::new(
+                    IntersectStream::from_right_set(left_stream, right_set, *all, alignment.clone(), memory)
+                        .with_demand_driven(demand_driven),
+                ))
             }
-            Node::Except(left, right, all) => {
+            Node::Except(left, right, all, alignment) => {
                 let right_roots = right.required_json_projection(&variables);
                 let left_roots = left.required_json_projection(&variables);
                 let right_stream = right.get_with_context(
@@ -894,17 +950,31 @@ impl Node {
                     None,
                 )?;
                 let right_set = build_setop_right_set(right_stream, &memory)?;
-                let left_stream = left.get_with_context(
-                    variables,
-                    registry,
-                    threads,
-                    memory.clone(),
-                    error_tracker,
-                    left_roots.as_ref(),
-                    None,
-                )?;
-                let except_stream: Box<dyn RecordStream> =
-                    Box::new(ExceptStream::from_right_set(left_stream, right_set, *all));
+                let left_stream = if prefix_demand {
+                    left.get_expression_prefix_rows(
+                        variables,
+                        registry,
+                        threads,
+                        memory.clone(),
+                        error_tracker,
+                        left_roots.as_ref(),
+                    )?
+                } else {
+                    left.get_with_context(
+                        variables,
+                        registry,
+                        threads,
+                        memory.clone(),
+                        error_tracker,
+                        left_roots.as_ref(),
+                        None,
+                    )?
+                };
+                let demand_driven = prefix_demand && left.stdin_reads() > 0;
+                let except_stream: Box<dyn RecordStream> = Box::new(
+                    ExceptStream::from_right_set(left_stream, right_set, *all, alignment.clone(), memory.clone())
+                        .with_demand_driven(demand_driven),
+                );
                 if *all {
                     Ok(except_stream)
                 } else {
@@ -1028,7 +1098,7 @@ fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
                 }
             }
         }
-        Node::Alias(alias, _, _) => {
+        Node::Alias(alias, _, _, _) => {
             if !out.contains(alias) {
                 out.push(alias.clone());
             }
@@ -1051,9 +1121,9 @@ fn collect_table_aliases(node: &Node, out: &mut Vec<String>) {
         | Node::RightJoin(left, right, _)
         | Node::FullJoin(left, right, _)
         | Node::HashJoin { left, right, .. }
-        | Node::Union(left, right)
-        | Node::Intersect(left, right, _)
-        | Node::Except(left, right, _) => {
+        | Node::Union(left, right, _)
+        | Node::Intersect(left, right, _, _)
+        | Node::Except(left, right, _, _) => {
             collect_table_aliases(left, out);
             collect_table_aliases(right, out);
         }

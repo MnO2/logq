@@ -515,6 +515,77 @@ pub(crate) type Tuple = Vec<Value>;
 pub type VariableName = String;
 pub type Variables = LinkedHashMap<String, Value>;
 
+/// Unique planner-assigned identity for one query block's disambiguated internal output slots
+/// (e.g. `SELECT x AS a, y AS a` inside a set operation). Carried out-of-band on row `Record`s
+/// so different branches cannot collide and raw user JSON keys — even ones sharing an internal
+/// prefix — are never confused with planner-synthesized slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SlotGroupId(pub std::num::NonZeroU32);
+
+impl SlotGroupId {
+    #[inline]
+    pub fn new(id: u32) -> Option<Self> {
+        std::num::NonZeroU32::new(id).map(Self)
+    }
+
+    #[inline]
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Named finalization rule collapsing one [`SlotGroupId`]'s planner-synthesized physical slots
+/// back to their user-visible logical column names (last-occurrence wins).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotCollapseRule {
+    pub group_id: SlotGroupId,
+    pub physical_names: Vec<VariableName>,
+    pub logical_names: Vec<VariableName>,
+}
+
+/// Runtime positional alignment policy for set operations (`UNION`, `INTERSECT`, `EXCEPT`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SetOpAlignment {
+    /// No runtime positional renaming: branches are already statically aligned at plan time, or
+    /// both branches are schemaless `SELECT *` without aligned target slots (PartiQL named-record
+    /// identity).
+    #[default]
+    ExactNames,
+    /// At least one branch is runtime-dynamic while at least one side establishes positional
+    /// target slots: align matching-arity rows/probes **only** when BOTH branches emit a single
+    /// uniform schema across their entire stream (never rewriting heterogeneous PartiQL records).
+    ///
+    /// - `left_uniform`: `true` iff `left` is statically guaranteed uniform (`Static` or
+    ///   `Inferred`), so `INTERSECT`/`EXCEPT` streams `left` without runtime homogeneity probing.
+    /// - `right_uniform`: `true` iff `right` is statically guaranteed uniform, so `UNION` streams
+    ///   `right` without runtime homogeneity probing once `left` completes.
+    /// - `static_left_targets`: known physical column names of `left` when `left` has static or
+    ///   aligned slots, used as the `UNION` alignment target when `left` is statically uniform or
+    ///   empty (`WHERE false`) — never when a dynamic `left` emitted heterogeneous schemas.
+    /// - `static_left_slot_group`: out-of-band [`SlotGroupId`] of `static_left_targets` when
+    ///   `left`'s slots are planner-synthesized internal slots, so aligned right rows inherit the
+    ///   left branch's slot group identity.
+    DynamicPositional {
+        left_uniform: bool,
+        right_uniform: bool,
+        static_left_targets: Option<Vec<VariableName>>,
+        static_left_slot_group: Option<SlotGroupId>,
+    },
+}
+
+impl SetOpAlignment {
+    /// Whether `LIMIT`/`OFFSET` may safely be pushed into the right branch of a `UNION ALL`.
+    /// Disabled when `DynamicPositional` has a runtime-dynamic right branch (`right_uniform: false`)
+    /// whose full-stream schema homogeneity must be observed before deciding positional alignment.
+    #[inline]
+    pub(crate) fn allows_right_limit_pushdown(&self) -> bool {
+        match self {
+            Self::ExactNames => true,
+            Self::DynamicPositional { right_uniform, .. } => *right_uniform,
+        }
+    }
+}
+
 /// Apply remaining path segments (starting at index `from`) to a single Value.
 pub(crate) fn apply_path_to_value(path_expr: &ast::PathExpr, from: usize, value: &Value) -> Value {
     if from >= path_expr.path_segments.len() {
@@ -581,6 +652,7 @@ pub(crate) fn apply_path_to_value(path_expr: &ast::PathExpr, from: usize, value:
                 _ => Value::Missing,
             }
         }
+        ast::PathSegment::Hidden(_) => Value::Missing,
     }
 }
 
@@ -610,18 +682,46 @@ pub(crate) fn get_value_by_path_expr_env(
     record_scopes: Option<&Variables>,
     outer_scope: Option<&Variables>,
 ) -> Value {
+    get_value_by_path_expr_full(path_expr, i, variables, record_scopes, record_scopes, outer_scope, None)
+}
+
+/// Resolve `path_expr` against row attributes (`variables`), table-alias scopes (`record_scopes`,
+/// checked first for qualified `alias.col` paths), bare-fallback alias scopes (`bare_scopes`,
+/// `None` when `record_scopes` is qualifier-only), an optional outer scope (`outer_scope`), and
+/// out-of-band hidden keys (`hidden`, queried strictly by [`ast::PathSegment::Hidden`] and never
+/// mixed with user `variables`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_value_by_path_expr_full(
+    path_expr: &ast::PathExpr,
+    i: usize,
+    variables: &Variables,
+    record_scopes: Option<&Variables>,
+    bare_scopes: Option<&Variables>,
+    outer_scope: Option<&Variables>,
+    hidden: Option<&Variables>,
+) -> Value {
     if i >= path_expr.path_segments.len() {
         return Value::Missing;
     }
 
     match &path_expr.path_segments[i] {
+        ast::PathSegment::Hidden(name) => {
+            if i != 0 {
+                return Value::Missing;
+            }
+            match hidden.and_then(|h| h.get(name)) {
+                Some(val) if i + 1 == path_expr.path_segments.len() => val.clone(),
+                Some(val) => apply_path_to_value(path_expr, i + 1, val),
+                None => Value::Missing,
+            }
+        }
         ast::PathSegment::AttrName(attr_name) => {
             if i == 0 && path_expr.path_segments.len() > 1 {
                 if let Some(val) = record_scopes.and_then(|s| s.get(attr_name)) {
                     return apply_path_to_value(path_expr, 1, val);
                 }
             }
-            if let Some(val) = scoped_get_env(variables, record_scopes, outer_scope, attr_name) {
+            if let Some(val) = scoped_get_env(variables, bare_scopes, outer_scope, attr_name) {
                 if i + 1 == path_expr.path_segments.len() {
                     val.clone()
                 } else {
@@ -633,7 +733,7 @@ pub(crate) fn get_value_by_path_expr_env(
             }
         }
         ast::PathSegment::ArrayIndex(attr_name, idx) => {
-            if let Some(val) = scoped_get_env(variables, record_scopes, outer_scope, attr_name) {
+            if let Some(val) = scoped_get_env(variables, bare_scopes, outer_scope, attr_name) {
                 match val {
                     Value::Array(a) => {
                         if *idx < a.len() {
@@ -693,6 +793,10 @@ pub(crate) struct Binding {
     pub(crate) name: String,
     pub(crate) idx_name: Option<String>,
     pub(crate) preserve_source: bool,
+    /// Whether a bare single-segment reference to `name` may fall back to the whole-row scope
+    /// object when no row attribute named `name` exists. `false` for unaliased single-table
+    /// references (`FROM it`) so `it` acts only as a qualifier (`it.col`, `it.*`).
+    pub(crate) allow_bare_alias: bool,
 }
 
 #[derive(Clone)]

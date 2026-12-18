@@ -13,6 +13,132 @@ fn stringify_json(value: &JsonValue) -> Result<String, ExpressionError> {
     serde_json::to_string(value).map_err(|_| ExpressionError::InvalidArguments)
 }
 
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn skip_json_string(bytes: &[u8], i: &mut usize) {
+    *i += 1; // opening '"'
+    while let Some(&b) = bytes.get(*i) {
+        *i += 1;
+        if b == b'\\' {
+            *i += 1;
+        } else if b == b'"' {
+            break;
+        }
+    }
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) {
+    match bytes.get(*i).copied() {
+        Some(b'"') => skip_json_string(bytes, i),
+        Some(b'[' | b'{') => {
+            let mut depth = 0usize;
+            while let Some(&b) = bytes.get(*i) {
+                match b {
+                    b'"' => skip_json_string(bytes, i),
+                    b'[' | b'{' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b']' | b'}' => {
+                        *i += 1;
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+        }
+        _ => {
+            while let Some(&b) = bytes.get(*i) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}') {
+                    break;
+                }
+                *i += 1;
+            }
+        }
+    }
+}
+
+/// Extract the raw source slices for each top-level member of an already-validated JSON array.
+/// Preserves exact integer tokens outside `i64`/`u64` that `serde_json::Value` rounds to `f64`.
+fn top_level_array_raw_members(json: &str) -> Vec<&str> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'[') {
+        debug_assert_eq!(bytes.get(i), Some(&b'['));
+        return Vec::new();
+    }
+    i += 1;
+    skip_json_ws(bytes, &mut i);
+    let mut members = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        return members;
+    }
+    while i < bytes.len() {
+        let start = i;
+        skip_json_value(bytes, &mut i);
+        members.push(&json[start..i]);
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b',') {
+            i += 1;
+            skip_json_ws(bytes, &mut i);
+        } else {
+            break;
+        }
+    }
+    members
+}
+
+/// Matches `json_tokenizer`'s distinction: tokens without `.`, `e`, or `E` are exact integers;
+/// tokens containing a decimal point or exponent are binary64 floats.
+fn is_json_integer_token(raw: &str) -> bool {
+    !raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+}
+
+fn json_number_matches_int(raw: &str, num: &serde_json::Number, target: i64) -> bool {
+    if is_json_integer_token(raw) {
+        // Valid JSON integers have no leading '+' or leading zeros (aside from "0" / "-0").
+        // `str::parse::<i64>` maps "-0" to 0 and rejects every integer outside `i64::MIN..=i64::MAX`.
+        raw.parse::<i64>() == Ok(target)
+    } else {
+        num.as_f64().and_then(crate::common::types::f64_to_exact_i64) == Some(target)
+    }
+}
+
+fn json_number_matches_float(raw: &str, num: &serde_json::Number, target: ordered_float::OrderedFloat<f64>) -> bool {
+    if is_json_integer_token(raw) {
+        let fv = target.into_inner();
+        if let Some(mi) = num.as_i64() {
+            crate::common::types::f64_to_exact_i64(fv) == Some(mi)
+        } else if let Some(mu) = num.as_u64() {
+            fv.is_finite() && fv.trunc() == fv && (0.0..18_446_744_073_709_551_616.0).contains(&fv) && (fv as u64) == mu
+        } else if !fv.is_finite() || fv.trunc() != fv {
+            false
+        } else {
+            let canonical_raw = if raw == "-0" { "0" } else { raw };
+            if fv == 0.0 {
+                canonical_raw == "0"
+            } else {
+                // `format!("{fv:.0}")` renders the exact mathematical integer of a finite integral f64.
+                canonical_raw == format!("{fv:.0}")
+            }
+        }
+    } else {
+        num.as_f64().is_some_and(|mf| ordered_float::OrderedFloat(mf) == target)
+    }
+}
+
 /// Navigate a JSON value using a simple JSON path.
 ///
 /// Supported path syntax:
@@ -22,7 +148,7 @@ fn stringify_json(value: &JsonValue) -> Result<String, ExpressionError> {
 /// - `$[0]` — array element
 /// - `$.key[0]` — object member then array element
 /// - `$.key[0].name` — chained access
-fn json_navigate(value: &JsonValue, path: &str) -> Option<JsonValue> {
+fn json_navigate<'a>(value: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
     let path = path.trim();
 
     // Strip leading "$"
@@ -30,7 +156,7 @@ fn json_navigate(value: &JsonValue, path: &str) -> Option<JsonValue> {
 
     // If nothing remains after "$", return root
     if rest.is_empty() {
-        return Some(value.clone());
+        return Some(value);
     }
 
     // Strip leading "." if present (e.g. "$.key" -> "key")
@@ -39,16 +165,12 @@ fn json_navigate(value: &JsonValue, path: &str) -> Option<JsonValue> {
     // Parse path into segments: split by "." but also handle "[N]"
     let segments = parse_path_segments(rest)?;
 
-    let mut current = value.clone();
+    let mut current = value;
     for segment in segments {
-        match segment {
-            PathSegment::Key(key) => {
-                current = current.get(&key)?.clone();
-            }
-            PathSegment::Index(idx) => {
-                current = current.get(idx)?.clone();
-            }
-        }
+        current = match segment {
+            PathSegment::Key(key) => current.get(&key)?,
+            PathSegment::Index(idx) => current.get(idx)?,
+        };
     }
 
     Some(current)
@@ -123,7 +245,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(json_str), Value::String(path)) => {
                 let parsed = parse_json(json_str)?;
                 match json_navigate(&parsed, path) {
-                    Some(val) => Ok(Value::String(stringify_json(&val)?.into())),
+                    Some(val) => Ok(Value::String(stringify_json(val)?.into())),
                     None => Ok(Value::Null),
                 }
             }
@@ -140,20 +262,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(json_str), Value::String(path)) => {
                 let parsed = parse_json(json_str)?;
                 match json_navigate(&parsed, path) {
-                    Some(val) => {
-                        if val.is_object() || val.is_array() || val.is_null() {
-                            Ok(Value::Null)
-                        } else if val.is_boolean() {
-                            Ok(Value::String(val.as_bool().unwrap().to_string().into()))
-                        } else if val.is_number() {
-                            Ok(Value::String(stringify_json(&val)?.into()))
-                        } else if val.is_string() {
-                            Ok(Value::String(val.as_str().unwrap().into()))
-                        } else {
-                            Ok(Value::Null)
-                        }
-                    }
-                    None => Ok(Value::Null),
+                    Some(JsonValue::Bool(b)) => Ok(Value::String(b.to_string().into())),
+                    Some(val @ JsonValue::Number(_)) => Ok(Value::String(stringify_json(val)?.into())),
+                    Some(JsonValue::String(s)) => Ok(Value::String(s.as_str().into())),
+                    Some(JsonValue::Object(_) | JsonValue::Array(_) | JsonValue::Null) | None => Ok(Value::Null),
                 }
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -166,14 +278,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
-            Value::String(json_str) => {
-                let parsed = parse_json(json_str)?;
-                if parsed.is_array() {
-                    Ok(Value::Int(parsed.as_array().unwrap().len() as i64))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
+            Value::String(json_str) => match parse_json(json_str)? {
+                JsonValue::Array(arr) => Ok(Value::Int(arr.len() as i64)),
+                _ => Ok(Value::Null),
+            },
             _ => Err(ExpressionError::InvalidArguments),
         }),
     })?;
@@ -185,58 +293,33 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match &args[0] {
             Value::String(json_str) => {
-                let parsed = parse_json(json_str)?;
-                if !parsed.is_array() {
+                let JsonValue::Array(members) = parse_json(json_str)? else {
                     return Ok(Value::Boolean(false));
-                }
-                let search_value = &args[1];
-                for member in parsed.as_array().unwrap() {
-                    match search_value {
-                        Value::String(s) => {
-                            if member.is_string() && member.as_str().unwrap() == s.as_str() {
-                                return Ok(Value::Boolean(true));
-                            }
-                        }
-                        Value::Int(i) => {
-                            if let Some(mi) = member.as_i64() {
-                                if mi == *i {
-                                    return Ok(Value::Boolean(true));
-                                }
-                            } else if member.is_u64() {
-                                // JSON integer > i64::MAX can never equal any Int64.
-                            } else if member.as_f64().and_then(crate::common::types::f64_to_exact_i64) == Some(*i) {
-                                return Ok(Value::Boolean(true));
-                            }
-                        }
-                        Value::Float(f) => {
-                            let fv = f.into_inner();
-                            if member.is_number() {
-                                if let Some(mi) = member.as_i64() {
-                                    if crate::common::types::f64_to_exact_i64(fv) == Some(mi) {
-                                        return Ok(Value::Boolean(true));
-                                    }
-                                } else if let Some(mu) = member.as_u64() {
-                                    if fv.is_finite()
-                                        && fv.fract() == 0.0
-                                        && (0.0..18_446_744_073_709_551_616.0).contains(&fv)
-                                        && (fv as u64) == mu
-                                    {
-                                        return Ok(Value::Boolean(true));
-                                    }
-                                } else if let Some(mf) = member.as_f64() {
-                                    if ordered_float::OrderedFloat(mf) == *f {
-                                        return Ok(Value::Boolean(true));
-                                    }
-                                }
-                            }
-                        }
-                        Value::Boolean(b) if member.is_boolean() && member.as_bool() == Some(*b) => {
-                            return Ok(Value::Boolean(true));
-                        }
-                        _ => {}
+                };
+                let found = match &args[1] {
+                    Value::String(s) => members
+                        .iter()
+                        .any(|member| matches!(member, JsonValue::String(ms) if ms.as_str() == s.as_str())),
+                    Value::Boolean(b) => members
+                        .iter()
+                        .any(|member| matches!(member, JsonValue::Bool(mb) if mb == b)),
+                    Value::Int(i) => {
+                        let raw_members = top_level_array_raw_members(json_str);
+                        debug_assert_eq!(raw_members.len(), members.len());
+                        members.iter().zip(raw_members).any(|(member, raw)| {
+                            matches!(member, JsonValue::Number(num) if json_number_matches_int(raw, num, *i))
+                        })
                     }
-                }
-                Ok(Value::Boolean(false))
+                    Value::Float(f) => {
+                        let raw_members = top_level_array_raw_members(json_str);
+                        debug_assert_eq!(raw_members.len(), members.len());
+                        members.iter().zip(raw_members).any(|(member, raw)| {
+                            matches!(member, JsonValue::Number(num) if json_number_matches_float(raw, num, *f))
+                        })
+                    }
+                    _ => false,
+                };
+                Ok(Value::Boolean(found))
             }
             _ => Err(ExpressionError::InvalidArguments),
         }),
@@ -251,18 +334,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             (Value::String(json_str), Value::String(path)) => {
                 let parsed = parse_json(json_str)?;
                 match json_navigate(&parsed, path) {
-                    Some(val) => {
-                        if val.is_array() || val.is_object() {
-                            let len = val
-                                .as_array()
-                                .map(Vec::len)
-                                .or_else(|| val.as_object().map(serde_json::Map::len))
-                                .unwrap_or(0);
-                            Ok(Value::Int(len as i64))
-                        } else {
-                            Ok(Value::Int(0))
-                        }
-                    }
+                    Some(JsonValue::Array(arr)) => Ok(Value::Int(arr.len() as i64)),
+                    Some(JsonValue::Object(obj)) => Ok(Value::Int(obj.len() as i64)),
+                    Some(_) => Ok(Value::Int(0)),
                     None => Ok(Value::Null),
                 }
             }
@@ -548,5 +622,91 @@ mod tests {
             r.call("json_array_contains", &[Value::String("[1.0]".into()), Value::Int(1)],),
             Ok(Value::Boolean(true))
         );
+    }
+
+    #[test]
+    fn test_json_array_contains_beyond_64bit_integers_and_raw_scan() {
+        let r = make_registry();
+        let f = |v: f64| Value::Float(ordered_float::OrderedFloat(v));
+        let contains = |doc: &str, val: Value| r.call("json_array_contains", &[Value::String(doc.into()), val]);
+
+        // Integers outside i64/u64 must not match via lossy f64 rounding.
+        assert_eq!(
+            contains("[-9223372036854775809]", Value::Int(i64::MIN)),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(
+            contains("[-9223372036854775808]", Value::Int(i64::MIN)),
+            Ok(Value::Boolean(true))
+        );
+        assert_eq!(
+            contains("[-9223372036854775809]", f(-9_223_372_036_854_775_808.0)),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(
+            contains("[-9223372036854775808]", f(-9_223_372_036_854_775_808.0)),
+            Ok(Value::Boolean(true))
+        );
+        assert_eq!(
+            contains("[18446744073709551617]", f(18_446_744_073_709_551_616.0)),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(
+            contains("[18446744073709551616]", f(18_446_744_073_709_551_616.0)),
+            Ok(Value::Boolean(true))
+        );
+        assert_eq!(
+            contains("[18446744073709551616]", Value::Int(i64::MAX)),
+            Ok(Value::Boolean(false))
+        );
+
+        // Exact formatting beyond u128 (2^128) and inexact decimal power of 10 (1e23).
+        assert_eq!(
+            contains(
+                "[340282366920938463463374607431768211456]",
+                f(340_282_366_920_938_463_463_374_607_431_768_211_456.0),
+            ),
+            Ok(Value::Boolean(true))
+        );
+        assert_eq!(
+            contains(
+                "[340282366920938463463374607431768211457]",
+                f(340_282_366_920_938_463_463_374_607_431_768_211_456.0),
+            ),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(
+            contains("[100000000000000000000000]", f(1e23)),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(contains("[1e23]", f(1e23)), Ok(Value::Boolean(true)));
+
+        // Signed zero, decimal/exponent tokens, NaN/Inf, strings, booleans, and non-arrays.
+        assert_eq!(contains("[-0]", Value::Int(0)), Ok(Value::Boolean(true)));
+        assert_eq!(contains("[-0]", f(0.0)), Ok(Value::Boolean(true)));
+        assert_eq!(contains("[-0]", f(-0.0)), Ok(Value::Boolean(true)));
+        assert_eq!(contains("[1e2]", Value::Int(100)), Ok(Value::Boolean(true)));
+        assert_eq!(contains("[0.1]", f(0.1)), Ok(Value::Boolean(true)));
+        assert_eq!(contains("[1]", f(f64::NAN)), Ok(Value::Boolean(false)));
+        assert_eq!(contains("[1]", f(f64::INFINITY)), Ok(Value::Boolean(false)));
+        assert_eq!(contains("[1]", f(f64::NEG_INFINITY)), Ok(Value::Boolean(false)));
+        assert!(contains("[1e309]", f(1.0)).is_err());
+        assert_eq!(contains("{}", Value::Int(1)), Ok(Value::Boolean(false)));
+        assert_eq!(contains(" [ ] ", Value::Int(1)), Ok(Value::Boolean(false)));
+        assert_eq!(
+            contains(r#"["a", true]"#, Value::String("a".into())),
+            Ok(Value::Boolean(true))
+        );
+        assert_eq!(
+            contains(r#"["a", true]"#, Value::Boolean(true)),
+            Ok(Value::Boolean(true))
+        );
+
+        // Raw-member scanner skips strings with escapes/brackets and nested containers.
+        let nested_miss =
+            r#" [ "[-9223372036854775808]", "a\"\\,]", {"k": [-9223372036854775808]}, [1, 2], -9223372036854775809 ] "#;
+        assert_eq!(contains(nested_miss, Value::Int(i64::MIN)), Ok(Value::Boolean(false)));
+        let nested_hit = r#" [ "[-9223372036854775808]", "a\"\\,]", {"k": 1}, [1, 2], -9223372036854775808 ] "#;
+        assert_eq!(contains(nested_hit, Value::Int(i64::MIN)), Ok(Value::Boolean(true)));
     }
 }

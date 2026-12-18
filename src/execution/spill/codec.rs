@@ -547,17 +547,6 @@ pub(crate) struct SpilledSchemaRowDrain {
 }
 
 impl SpilledSchemaRowDrain {
-    pub(crate) fn empty() -> Self {
-        Self {
-            merge: None,
-            schemas: Vec::new(),
-            peeked: None,
-            max_batch_bytes: 0,
-            pending_error: None,
-            done: true,
-        }
-    }
-
     pub(crate) fn new(
         merge: Option<crate::execution::sort_spill::RunMerge<(u64, u32, Vec<Value>)>>,
         schemas: Vec<Vec<String>>,

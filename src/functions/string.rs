@@ -1,7 +1,7 @@
 //! String functions: concatenation, case, length in characters, substring, trim, padding, search and splitting.
 
 use crate::common::types::Value;
-use crate::execution::types::ExpressionError;
+use crate::execution::types::{ExpressionError, ExpressionResult};
 use crate::functions::registry::{Arity, BuiltinKernel, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 
 /// The part of a string that `substring(s, start[, length])` returns, as the number of
@@ -26,6 +26,51 @@ pub(crate) fn substring_window(
     let skip = first.max(0);
     let take = length.map(|length| characters(first.saturating_add(length.max(0)).saturating_sub(skip)));
     (characters(skip), take)
+}
+
+/// Upper bound on dynamically repeated/padded string output to prevent OOM panics from
+/// queries such as `repeat('a', 9223372036854775807)`.
+const MAX_GENERATED_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+fn pad_string(args: &[Value], pad_left: bool) -> ExpressionResult<Value> {
+    let Value::String(s) = &args[0] else {
+        return Err(ExpressionError::InvalidArguments);
+    };
+    let size = match &args[1] {
+        Value::Int(n) if *n <= 0 => 0usize,
+        Value::Int(n) => usize::try_from(*n).map_err(|_| ExpressionError::InvalidArguments)?,
+        _ => return Err(ExpressionError::InvalidArguments),
+    };
+    let pad = match args.get(2) {
+        Some(Value::String(p)) => p.as_str(),
+        Some(_) => return Err(ExpressionError::InvalidArguments),
+        None => " ",
+    };
+    let char_len = s.chars().count();
+    if char_len >= size {
+        return Ok(Value::String(s.chars().take(size).collect::<String>().into()));
+    }
+    let needed = size - char_len;
+    let pad_chars: Vec<char> = pad.chars().collect();
+    if pad_chars.is_empty() {
+        return Ok(Value::String(s.clone()));
+    }
+    let max_pad_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+    if needed
+        .checked_mul(max_pad_char_bytes)
+        .and_then(|b| b.checked_add(s.len()))
+        .is_none_or(|total| total > MAX_GENERATED_STRING_BYTES)
+    {
+        return Err(ExpressionError::InvalidArguments);
+    }
+    let mut result = if pad_left { String::new() } else { s.to_string() };
+    for i in 0..needed {
+        result.push(pad_chars[i % pad_chars.len()]);
+    }
+    if pad_left {
+        result.push_str(s);
+    }
+    Ok(Value::String(result.into()))
 }
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
@@ -195,10 +240,6 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         }),
     })?;
 
-    // Upper bound on dynamically repeated/padded string output to prevent OOM panics from
-    // queries such as `repeat('a', 9223372036854775807)`.
-    const MAX_GENERATED_STRING_BYTES: usize = 16 * 1024 * 1024;
-
     // repeat: repeat(string, count) → String
     registry.register(FunctionDef {
         name: "repeat".to_string(),
@@ -229,49 +270,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "lpad".to_string(),
         arity: Arity::Range(2, 3),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => {
-                let size = match &args[1] {
-                    Value::Int(n) if *n <= 0 => 0usize,
-                    Value::Int(n) => usize::try_from(*n).map_err(|_| ExpressionError::InvalidArguments)?,
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                let pad = if args.len() == 3 {
-                    match &args[2] {
-                        Value::String(p) => p.to_string(),
-                        _ => return Err(ExpressionError::InvalidArguments),
-                    }
-                } else {
-                    " ".to_string()
-                };
-                let char_len = s.chars().count();
-                if char_len >= size {
-                    // Truncate to size
-                    Ok(Value::String(s.chars().take(size).collect::<String>().into()))
-                } else {
-                    let needed = size - char_len;
-                    let pad_chars: Vec<char> = pad.chars().collect();
-                    if pad_chars.is_empty() {
-                        return Ok(Value::String(s.clone()));
-                    }
-                    let max_pad_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
-                    if needed
-                        .checked_mul(max_pad_char_bytes)
-                        .and_then(|b| b.checked_add(s.len()))
-                        .is_none_or(|total| total > MAX_GENERATED_STRING_BYTES)
-                    {
-                        return Err(ExpressionError::InvalidArguments);
-                    }
-                    let mut prefix = String::new();
-                    for i in 0..needed {
-                        prefix.push(pad_chars[i % pad_chars.len()]);
-                    }
-                    prefix.push_str(s);
-                    Ok(Value::String(prefix.into()))
-                }
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| pad_string(args, true)),
     })?;
 
     // rpad: rpad(string, size [, pad_string]) → String
@@ -279,47 +278,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         name: "rpad".to_string(),
         arity: Arity::Range(2, 3),
         null_handling: NullHandling::Propagate,
-        func: Box::new(|args| match &args[0] {
-            Value::String(s) => {
-                let size = match &args[1] {
-                    Value::Int(n) if *n <= 0 => 0usize,
-                    Value::Int(n) => usize::try_from(*n).map_err(|_| ExpressionError::InvalidArguments)?,
-                    _ => return Err(ExpressionError::InvalidArguments),
-                };
-                let pad = if args.len() == 3 {
-                    match &args[2] {
-                        Value::String(p) => p.to_string(),
-                        _ => return Err(ExpressionError::InvalidArguments),
-                    }
-                } else {
-                    " ".to_string()
-                };
-                let char_len = s.chars().count();
-                if char_len >= size {
-                    Ok(Value::String(s.chars().take(size).collect::<String>().into()))
-                } else {
-                    let needed = size - char_len;
-                    let pad_chars: Vec<char> = pad.chars().collect();
-                    if pad_chars.is_empty() {
-                        return Ok(Value::String(s.clone()));
-                    }
-                    let max_pad_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
-                    if needed
-                        .checked_mul(max_pad_char_bytes)
-                        .and_then(|b| b.checked_add(s.len()))
-                        .is_none_or(|total| total > MAX_GENERATED_STRING_BYTES)
-                    {
-                        return Err(ExpressionError::InvalidArguments);
-                    }
-                    let mut result = s.to_string();
-                    for i in 0..needed {
-                        result.push(pad_chars[i % pad_chars.len()]);
-                    }
-                    Ok(Value::String(result.into()))
-                }
-            }
-            _ => Err(ExpressionError::InvalidArguments),
-        }),
+        func: Box::new(|args| pad_string(args, false)),
     })?;
 
     // ltrim: trim leading whitespace

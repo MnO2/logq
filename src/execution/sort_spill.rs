@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use std::io;
 
 /// The smallest read/frame buffer a run may get; below it the budget cannot hold a merge.
-const MIN_BUFFER_BYTES: usize = 4 * 1024;
+const MIN_BUFFER_BYTES: usize = crate::execution::spill::MIN_MERGE_BUFFER_BYTES;
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 /// Frame buffer per run when no budget limits the merge (e.g. test hooks).
 const DEFAULT_BUFFER_BYTES: usize = 64 * 1024;
@@ -114,7 +114,8 @@ impl SpillRow for (u64, u32, Vec<Value>) {
     }
 }
 
-/// A row-pipeline record: its fields in order, plus optional table-alias `scopes`.
+/// A row-pipeline record: its fields in order, plus optional table-alias `scopes`,
+/// out-of-band `slot_group` identity, and out-of-band `hidden` sort keys.
 impl SpillRow for Record {
     fn encode(&self, out: &mut Vec<u8>) {
         let fields = self.to_variables();
@@ -123,15 +124,26 @@ impl SpillRow for Record {
             put_bytes(out, name.as_bytes());
             encode_value(value, out);
         }
-        match self.scopes() {
-            None => out.push(0),
-            Some(scopes) => {
-                out.push(1);
-                put_len(out, scopes.len());
-                for (name, value) in scopes.iter() {
-                    put_bytes(out, name.as_bytes());
-                    encode_value(value, out);
-                }
+        let flags = u8::from(self.scopes().is_some())
+            | (u8::from(self.slot_group().is_some()) << 1)
+            | (u8::from(self.hidden().is_some()) << 2)
+            | (u8::from(self.scopes().is_some() && !self.allows_bare_scopes()) << 3);
+        out.push(flags);
+        if let Some(scopes) = self.scopes() {
+            put_len(out, scopes.len());
+            for (name, value) in scopes.iter() {
+                put_bytes(out, name.as_bytes());
+                encode_value(value, out);
+            }
+        }
+        if let Some(group) = self.slot_group() {
+            out.extend_from_slice(&group.get().to_le_bytes());
+        }
+        if let Some(hidden) = self.hidden() {
+            put_len(out, hidden.len());
+            for (name, value) in hidden.iter() {
+                put_bytes(out, name.as_bytes());
+                encode_value(value, out);
             }
         }
     }
@@ -143,20 +155,44 @@ impl SpillRow for Record {
             let name = reader.string()?;
             fields.insert(name, reader.value()?);
         }
-        let scopes = match reader.byte()? {
-            0 => None,
-            1 => {
-                let sc_count = reader.len()?;
-                let mut sc = LinkedHashMap::with_capacity(sc_count);
-                for _ in 0..sc_count {
-                    let name = reader.string()?;
-                    sc.insert(name, reader.value()?);
-                }
-                Some(Box::new(sc))
+        let flags = reader.byte()?;
+        if flags > 15 {
+            return Err(crate::execution::spill::corrupt("Record metadata tag"));
+        }
+        let scopes = if (flags & 1) != 0 {
+            let sc_count = reader.len()?;
+            let mut sc = LinkedHashMap::with_capacity(sc_count);
+            for _ in 0..sc_count {
+                let name = reader.string()?;
+                sc.insert(name, reader.value()?);
             }
-            _ => return Err(crate::execution::spill::corrupt("Record scopes tag")),
+            Some(Box::new(sc))
+        } else {
+            None
         };
-        Ok(Record::new_with_variables_and_scopes(fields, scopes))
+        let slot_group = if (flags & 2) != 0 {
+            let raw = u32::from_le_bytes(reader.fixed()?);
+            let gid = crate::common::types::SlotGroupId::new(raw)
+                .ok_or_else(|| crate::execution::spill::corrupt("Record slot_group zero"))?;
+            Some(gid)
+        } else {
+            None
+        };
+        let hidden = if (flags & 4) != 0 {
+            let hid_count = reader.len()?;
+            let mut hid = LinkedHashMap::with_capacity(hid_count);
+            for _ in 0..hid_count {
+                let name = reader.string()?;
+                hid.insert(name, reader.value()?);
+            }
+            Some(Box::new(hid))
+        } else {
+            None
+        };
+        Ok(Record::new_with_variables_and_scopes(fields, scopes)
+            .with_bare_scopes((flags & 8) == 0)
+            .with_slot_group(slot_group)
+            .with_hidden(hidden))
     }
 }
 

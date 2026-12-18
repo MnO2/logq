@@ -10,10 +10,11 @@ use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{MAX_SPILL_RECURSION_DEPTH, SpillSegment, choose_hash_partitions};
 use crate::execution::types::{StreamError, StreamResult};
 
-/// Tracks the globally earliest failing left sequence number across all Grace partitions
-/// so both probing and draining apply one identical cutoff rule (`seq > err_seq`).
+/// Tracks the globally earliest failing `(left_seq, right_seq)` across all Grace partitions (and
+/// optional absent-key `UNKNOWN AND err` residual checks) so probing and draining apply one
+/// identical cutoff rule.
 pub(crate) struct GraceErrorState {
-    earliest: Option<(u64, StreamError)>,
+    earliest: Option<(u64, u32, StreamError)>,
 }
 
 impl GraceErrorState {
@@ -21,10 +22,15 @@ impl GraceErrorState {
         Self { earliest: None }
     }
 
-    /// Record an error observed on `fail_seq`, retaining the strictly earliest failing `left_seq`.
-    pub(crate) fn record(&mut self, fail_seq: u64, err: StreamError) {
-        if self.earliest.as_ref().is_none_or(|(prev, _)| fail_seq < *prev) {
-            self.earliest = Some((fail_seq, err));
+    /// Record an error observed at `(fail_seq, fail_right_seq)`, retaining the strictly earliest
+    /// position in `(left_seq, right_seq)` order.
+    pub(crate) fn record_at(&mut self, fail_seq: u64, fail_right_seq: u32, err: StreamError) {
+        if self
+            .earliest
+            .as_ref()
+            .is_none_or(|(prev_seq, prev_right, _)| (fail_seq, fail_right_seq) < (*prev_seq, *prev_right))
+        {
+            self.earliest = Some((fail_seq, fail_right_seq, err));
         }
     }
 
@@ -35,21 +41,26 @@ impl GraceErrorState {
         if matches!(err, StreamError::MemoryBudgetExceeded) {
             return Err(err);
         }
-        self.record(left_seq, err);
+        self.record_at(left_seq, 0, err);
         Ok(())
     }
 
     /// Whether `seq` lies strictly after the earliest known failing left row.
-    ///
-    /// Matches at `seq == err_seq` that succeeded *before* the failing match on the same left row
-    /// are kept (`!exceeds_cutoff(err_seq)`); everything at `seq > err_seq` is truncated.
     #[inline]
     pub(crate) fn exceeds_cutoff(&self, seq: u64) -> bool {
-        self.earliest.as_ref().is_some_and(|(err_seq, _)| seq > *err_seq)
+        self.earliest.as_ref().is_some_and(|(err_seq, _, _)| seq > *err_seq)
+    }
+
+    /// Whether `(seq, match_idx)` lies at or after the earliest known failing `(left_seq, right_seq)`.
+    #[inline]
+    pub(crate) fn exceeds_cutoff_at(&self, seq: u64, match_idx: u32) -> bool {
+        self.earliest.as_ref().is_some_and(|(err_seq, err_right, _)| {
+            seq > *err_seq || (seq == *err_seq && *err_right != u32::MAX && match_idx >= *err_right)
+        })
     }
 
     pub(crate) fn take_error(&mut self) -> Option<StreamError> {
-        self.earliest.take().map(|(_, err)| err)
+        self.earliest.take().map(|(_, _, err)| err)
     }
 }
 
@@ -155,8 +166,8 @@ where
     pub(crate) fn next_item(&mut self) -> StreamResult<Option<T>> {
         if let Some(merge) = self.merge.as_mut() {
             match merge.next()? {
-                Some((seq, _match_idx, item)) => {
-                    if !self.error_state.exceeds_cutoff(seq) {
+                Some((seq, match_idx, item)) => {
+                    if !self.error_state.exceeds_cutoff_at(seq, match_idx) {
                         return Ok(Some(item));
                     }
                     self.merge = None;
@@ -189,8 +200,8 @@ where
         if let Some(merge) = self.merge.as_mut() {
             while out.len() < max_rows && (out.is_empty() || bytes < max_bytes) {
                 match merge.next()? {
-                    Some((seq, _match_idx, item)) => {
-                        if self.error_state.exceeds_cutoff(seq) {
+                    Some((seq, match_idx, item)) => {
+                        if self.error_state.exceeds_cutoff_at(seq, match_idx) {
                             self.merge = None;
                             break;
                         }
@@ -230,9 +241,12 @@ where
 {
     let mut runs = SpilledRuns::create(SpillHook::from_env())?;
 
-    // 1. Emit absent-key unmatched outer-join left lane (cannot match or fail residual).
+    // 1. Emit absent-key unmatched outer-join left lane (for inner joins, `absent_left_seg` is
+    //    only kept for absent-key residual error checking and must not emit unmatched rows).
     if let Some(aseg) = absent_left_seg {
-        backend.probe_partition(None, aseg, &mut runs, &mut error_state)?;
+        if backend.is_outer() {
+            backend.probe_partition(None, aseg, &mut runs, &mut error_state)?;
+        }
     }
 
     // 2. Process each hash partition pair independently; drop unused segments immediately.

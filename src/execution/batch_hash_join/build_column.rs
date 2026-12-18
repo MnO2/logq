@@ -645,7 +645,7 @@ impl BuildColumn {
         bytes
     }
 
-    fn extract_value(&self, row: usize) -> Value {
+    pub(super) fn extract_value(&self, row: usize) -> Value {
         match self {
             Self::Absent { null, missing } => {
                 if !missing[row] {

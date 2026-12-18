@@ -723,7 +723,15 @@ impl BatchStream for ScopedBatchStream {
     }
 
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        self.child.next_batch()
+        let batch = self.child.next_batch()?;
+        if let Some(batch) = &batch {
+            debug_assert_eq!(
+                batch.names.len(),
+                self.scopes.len(),
+                "ScopedBatchStream requires a uniform batch schema"
+            );
+        }
+        Ok(batch)
     }
 
     fn schema(&self) -> &BatchSchema {

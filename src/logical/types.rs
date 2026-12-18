@@ -37,11 +37,12 @@ pub(crate) enum Node {
         residual: Option<Box<Formula>>,
         join_type: LogicalJoinType,
     },
-    Union(Box<Node>, Box<Node>),           // Concatenate two result sets
-    Intersect(Box<Node>, Box<Node>, bool), // Rows in both (bool = ALL)
-    Except(Box<Node>, Box<Node>, bool),    // Rows in left not in right (bool = ALL)
-    /// Wraps a non-DataSource subtree (e.g. a CTE) with a table alias scope `(alias, preserve_bare)`.
-    Alias(String, bool, Box<Node>),
+    Union(Box<Node>, Box<Node>, common::SetOpAlignment), // Concatenate two result sets
+    Intersect(Box<Node>, Box<Node>, bool, common::SetOpAlignment), // Rows in both (bool = ALL)
+    Except(Box<Node>, Box<Node>, bool, common::SetOpAlignment), // Rows in left not in right (bool = ALL)
+    /// Wraps a non-DataSource subtree (e.g. a CTE) with a table alias scope
+    /// `(alias, preserve_bare, allow_bare_alias)`.
+    Alias(String, bool, bool, Box<Node>),
     /// Lateral unnest (`FROM t AS x, x.arr AS a [AT idx]` or `LEFT/INNER JOIN x.arr AS a ON ...`):
     /// evaluates `path` against each incoming row and emits one row per element (or a NULL-padded
     /// row when `left_outer` is true and no elements match).
@@ -85,10 +86,14 @@ impl Node {
                 residual,
                 join_type,
             },
-            Node::Union(left, right) => Node::Union(Box::new(f(*left)), Box::new(f(*right))),
-            Node::Intersect(left, right, all) => Node::Intersect(Box::new(f(*left)), Box::new(f(*right)), all),
-            Node::Except(left, right, all) => Node::Except(Box::new(f(*left)), Box::new(f(*right)), all),
-            Node::Alias(alias, preserve_bare, source) => Node::Alias(alias, preserve_bare, Box::new(f(*source))),
+            Node::Union(left, right, align) => Node::Union(Box::new(f(*left)), Box::new(f(*right)), align),
+            Node::Intersect(left, right, all, align) => {
+                Node::Intersect(Box::new(f(*left)), Box::new(f(*right)), all, align)
+            }
+            Node::Except(left, right, all, align) => Node::Except(Box::new(f(*left)), Box::new(f(*right)), all, align),
+            Node::Alias(alias, preserve_bare, allow_bare_alias, source) => {
+                Node::Alias(alias, preserve_bare, allow_bare_alias, Box::new(f(*source)))
+            }
             Node::Unnest {
                 path,
                 alias,
@@ -124,15 +129,15 @@ impl Node {
                 | Node::Offset(_, child)
                 | Node::OrderBy(_, _, child)
                 | Node::Distinct(child)
-                | Node::Alias(_, _, child)
+                | Node::Alias(_, _, _, child)
                 | Node::Unnest { source: child, .. } => visit(child, acc, cap),
                 Node::CrossJoin(l, r)
                 | Node::LeftJoin(l, r, _)
                 | Node::RightJoin(l, r, _)
                 | Node::FullJoin(l, r, _)
-                | Node::Union(l, r)
-                | Node::Intersect(l, r, _)
-                | Node::Except(l, r, _) => {
+                | Node::Union(l, r, _)
+                | Node::Intersect(l, r, _, _)
+                | Node::Except(l, r, _, _) => {
                     visit(l, acc, cap);
                     visit(r, acc, cap);
                 }
@@ -213,16 +218,27 @@ impl Node {
                     join_type: exec_join_type,
                 })
             }
-            Node::Union(left, right) => Box::new(execution::Node::Union(left.physical(), right.physical())),
-            Node::Intersect(left, right, all) => {
-                Box::new(execution::Node::Intersect(left.physical(), right.physical(), *all))
+            Node::Union(left, right, align) => {
+                Box::new(execution::Node::Union(left.physical(), right.physical(), align.clone()))
             }
-            Node::Except(left, right, all) => {
-                Box::new(execution::Node::Except(left.physical(), right.physical(), *all))
-            }
-            Node::Alias(alias, preserve_bare, source) => {
-                Box::new(execution::Node::Alias(alias.clone(), *preserve_bare, source.physical()))
-            }
+            Node::Intersect(left, right, all, align) => Box::new(execution::Node::Intersect(
+                left.physical(),
+                right.physical(),
+                *all,
+                align.clone(),
+            )),
+            Node::Except(left, right, all, align) => Box::new(execution::Node::Except(
+                left.physical(),
+                right.physical(),
+                *all,
+                align.clone(),
+            )),
+            Node::Alias(alias, preserve_bare, allow_bare_alias, source) => Box::new(execution::Node::Alias(
+                alias.clone(),
+                *preserve_bare,
+                *allow_bare_alias,
+                source.physical(),
+            )),
             Node::Unnest {
                 path,
                 alias,
@@ -246,25 +262,43 @@ impl Node {
 pub(crate) enum Named {
     Expression(Expression, Option<VariableName>),
     Star,
-    StarExcept(Vec<VariableName>),
+    /// Evaluates `Expression` and stores it into `Record::hidden` (out-of-band from user columns)
+    /// under `VariableName`, queried strictly via [`ast::PathSegment::Hidden`] so arbitrary user
+    /// JSON keys (including `\u0000`) can never be overwritten or deleted.
+    Hidden(Expression, VariableName),
+    /// Removes planner-synthesized hidden keys from `Record::hidden` while leaving user columns
+    /// and `Record::slot_group` completely untouched.
+    DropHidden(Vec<VariableName>),
     /// Qualified wildcard projection (`SELECT x.*` / `SELECT nested.*`, PartiQL §6.3.2):
     /// expands the object/table-scope value reached by `PathExpr` into output attributes.
     QualifiedStar(ast::PathExpr),
+    /// Stamps planner-synthesized internal slot group provenance onto every record emitted by a
+    /// duplicate-alias set-operation branch before it enters a dynamic set operation.
+    TagSlotGroup(common::SlotGroupId),
+    /// Collapses planner-synthesized internal set-operation slots back to their logical column
+    /// names (last occurrence wins) ONLY on records stamped with a matching [`common::SlotGroupId`]
+    /// — leaving user records and aligned rows completely untouched.
+    CollapseSlots(Vec<common::SlotCollapseRule>),
 }
 
 impl Named {
-    /// Whether this projection item expands dynamically (`*`, `* EXCEPT (...)`, or `x.*`).
+    /// Whether this projection item is a wildcard expansion or internal metadata directive rather
+    /// than a plain [`Named::Expression`] (i.e. `*`, `x.*`, `Hidden`, `DropHidden`, `TagSlotGroup`,
+    /// or `CollapseSlots`).
     #[inline]
-    pub(crate) fn is_wildcard(&self) -> bool {
-        matches!(self, Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_))
+    pub(crate) fn is_non_expression(&self) -> bool {
+        !matches!(self, Named::Expression(..))
     }
 
     pub(crate) fn physical(&self) -> Box<execution::Named> {
         match self {
             Named::Expression(expr, name) => Box::new(execution::Named::Expression(*expr.physical(), name.clone())),
             Named::Star => Box::new(execution::Named::Star),
-            Named::StarExcept(excluded) => Box::new(execution::Named::StarExcept(excluded.clone())),
+            Named::Hidden(expr, name) => Box::new(execution::Named::Hidden(*expr.physical(), name.clone())),
+            Named::DropHidden(names) => Box::new(execution::Named::DropHidden(names.clone())),
             Named::QualifiedStar(path) => Box::new(execution::Named::QualifiedStar(path.clone())),
+            Named::TagSlotGroup(group_id) => Box::new(execution::Named::TagSlotGroup(*group_id)),
+            Named::CollapseSlots(rules) => Box::new(execution::Named::CollapseSlots(rules.clone())),
         }
     }
 }
@@ -319,6 +353,66 @@ impl Expression {
             }
         }
     }
+
+    /// Rebuild `self` by applying `f` to every direct child [`Expression`] (including expressions
+    /// inside nested [`Formula`]s and [`Named`] arguments), without descending into scalar/IN/
+    /// EXISTS subqueries (which own independent scopes).
+    pub(crate) fn map_children(self, f: &mut impl FnMut(Expression) -> Expression) -> Expression {
+        match self {
+            Expression::Constant(_) | Expression::Variable(_) | Expression::Subquery(_) => self,
+            Expression::Logic(formula) => Expression::Logic(Box::new(formula.map_exprs(f))),
+            Expression::Function(name, args) => Expression::Function(
+                name,
+                args.into_iter()
+                    .map(|arg| match arg {
+                        Named::Expression(e, alias) => Named::Expression(f(e), alias),
+                        Named::Hidden(e, hidden_name) => Named::Hidden(f(e), hidden_name),
+                        other => other,
+                    })
+                    .collect(),
+            ),
+            Expression::Branch(branches, otherwise) => Expression::Branch(
+                branches
+                    .into_iter()
+                    .map(|(cond, val)| (Box::new(cond.map_exprs(f)), Box::new(f(*val))))
+                    .collect(),
+                otherwise.map(|e| Box::new(f(*e))),
+            ),
+            Expression::Cast(inner, ty) => Expression::Cast(Box::new(f(*inner)), ty),
+            Expression::Coalesce(exprs) => Expression::Coalesce(exprs.into_iter().map(&mut *f).collect()),
+            Expression::NullIf(l, r) => Expression::NullIf(Box::new(f(*l)), Box::new(f(*r))),
+        }
+    }
+
+    /// Whether repeated evaluation of `self` on the same row is guaranteed to yield the same value.
+    /// Scalar calls check `registry.is_deterministic`; scalar subqueries return `false` conservatively.
+    pub(crate) fn is_deterministic(&self, registry: &crate::functions::FunctionRegistry) -> bool {
+        match self {
+            Expression::Constant(_) | Expression::Variable(_) => true,
+            Expression::Subquery(_) => false,
+            Expression::Logic(formula) => formula.is_deterministic(registry),
+            Expression::Function(name, args) => {
+                registry.is_deterministic(name)
+                    && args.iter().all(|arg| match arg {
+                        Named::Expression(e, _) | Named::Hidden(e, _) => e.is_deterministic(registry),
+                        Named::Star
+                        | Named::DropHidden(_)
+                        | Named::QualifiedStar(_)
+                        | Named::TagSlotGroup(_)
+                        | Named::CollapseSlots(_) => true,
+                    })
+            }
+            Expression::Branch(branches, otherwise) => {
+                branches
+                    .iter()
+                    .all(|(cond, val)| cond.is_deterministic(registry) && val.is_deterministic(registry))
+                    && otherwise.as_deref().is_none_or(|e| e.is_deterministic(registry))
+            }
+            Expression::Cast(inner, _) => inner.is_deterministic(registry),
+            Expression::Coalesce(exprs) => exprs.iter().all(|e| e.is_deterministic(registry)),
+            Expression::NullIf(l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +441,8 @@ pub(crate) enum Formula {
         upper: Box<Expression>,
         negated: bool,
     },
+    /// True iff the current record's out-of-band `slot_group` equals this [`common::SlotGroupId`].
+    SlotGroupIs(common::SlotGroupId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,6 +511,70 @@ impl Formula {
                 upper: upper.physical(),
                 negated: *negated,
             }),
+            Formula::SlotGroupIs(gid) => Box::new(execution::Formula::SlotGroupIs(*gid)),
+        }
+    }
+
+    /// Rebuild `self` by applying `f` to every [`Expression`] reachable inside this formula
+    /// (without descending into subqueries).
+    /// Whether repeated evaluation of `self` on the same row is guaranteed to yield the same result.
+    pub(crate) fn is_deterministic(&self, registry: &crate::functions::FunctionRegistry) -> bool {
+        match self {
+            Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
+            Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => false,
+            Formula::InfixOperator(_, l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
+            Formula::PrefixOperator(_, inner) => inner.is_deterministic(registry),
+            Formula::Predicate(_, l, r)
+            | Formula::Like(l, r)
+            | Formula::NotLike(l, r)
+            | Formula::ILike(l, r)
+            | Formula::NotILike(l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
+            Formula::IsNull(e)
+            | Formula::IsNotNull(e)
+            | Formula::IsMissing(e)
+            | Formula::IsNotMissing(e)
+            | Formula::ExpressionPredicate(e) => e.is_deterministic(registry),
+            Formula::In(e, list) | Formula::NotIn(e, list) => {
+                e.is_deterministic(registry) && list.iter().all(|item| item.is_deterministic(registry))
+            }
+            Formula::Between { expr, lower, upper, .. } => {
+                expr.is_deterministic(registry) && lower.is_deterministic(registry) && upper.is_deterministic(registry)
+            }
+        }
+    }
+
+    pub(crate) fn map_exprs(self, f: &mut impl FnMut(Expression) -> Expression) -> Formula {
+        match self {
+            Formula::InfixOperator(op, l, r) => {
+                Formula::InfixOperator(op, Box::new(l.map_exprs(f)), Box::new(r.map_exprs(f)))
+            }
+            Formula::PrefixOperator(op, inner) => Formula::PrefixOperator(op, Box::new(inner.map_exprs(f))),
+            Formula::Predicate(rel, l, r) => Formula::Predicate(rel, Box::new(f(*l)), Box::new(f(*r))),
+            Formula::IsNull(e) => Formula::IsNull(Box::new(f(*e))),
+            Formula::IsNotNull(e) => Formula::IsNotNull(Box::new(f(*e))),
+            Formula::IsMissing(e) => Formula::IsMissing(Box::new(f(*e))),
+            Formula::IsNotMissing(e) => Formula::IsNotMissing(Box::new(f(*e))),
+            Formula::ExpressionPredicate(e) => Formula::ExpressionPredicate(Box::new(f(*e))),
+            Formula::Like(e, p) => Formula::Like(Box::new(f(*e)), Box::new(f(*p))),
+            Formula::NotLike(e, p) => Formula::NotLike(Box::new(f(*e)), Box::new(f(*p))),
+            Formula::ILike(e, p) => Formula::ILike(Box::new(f(*e)), Box::new(f(*p))),
+            Formula::NotILike(e, p) => Formula::NotILike(Box::new(f(*e)), Box::new(f(*p))),
+            Formula::In(e, list) => Formula::In(Box::new(f(*e)), list.into_iter().map(&mut *f).collect()),
+            Formula::NotIn(e, list) => Formula::NotIn(Box::new(f(*e)), list.into_iter().map(&mut *f).collect()),
+            Formula::InSubquery(e, sub) => Formula::InSubquery(Box::new(f(*e)), sub),
+            Formula::NotInSubquery(e, sub) => Formula::NotInSubquery(Box::new(f(*e)), sub),
+            Formula::Between {
+                expr,
+                lower,
+                upper,
+                negated,
+            } => Formula::Between {
+                expr: Box::new(f(*expr)),
+                lower: Box::new(f(*lower)),
+                upper: Box::new(f(*upper)),
+                negated,
+            },
+            other @ (Formula::Constant(_) | Formula::Exists(_) | Formula::SlotGroupIs(_)) => other,
         }
     }
 }
@@ -589,6 +749,7 @@ mod test {
             name: "e".to_string(),
             idx_name: None,
             preserve_source: false,
+            allow_bare_alias: true,
         };
 
         let filter = Node::Filter(
@@ -619,6 +780,7 @@ mod test {
             name: "e".to_string(),
             idx_name: None,
             preserve_source: false,
+            allow_bare_alias: true,
         };
         let expected_source = execution::Node::Map(
             vec![
@@ -659,6 +821,7 @@ mod test {
             name: "e".to_string(),
             idx_name: None,
             preserve_source: false,
+            allow_bare_alias: true,
         };
         let filter = Node::Filter(
             Box::new(filtered_formula),
@@ -708,6 +871,7 @@ mod test {
             name: "e".to_string(),
             idx_name: None,
             preserve_source: false,
+            allow_bare_alias: true,
         };
 
         let expected_source = execution::Node::Map(

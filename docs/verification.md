@@ -75,7 +75,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Value`](../lean/Logq/Value.lean) | Int (i64), Float (f64 bits), Bool, String, NULL, MISSING; unified numeric equality; exact comparison; ORDER BY order; arithmetic; O(1) Rust helpers | `Value` (`src/common/types.rs`), `cmp_i64_f64`, `f64_to_exact_i64`, `Relation::compare_ref`, `compare_values` (`src/execution/prefix_sort.rs`), `value_less_than`, `src/functions/arithmetic.rs`, `FunctionDef::call` |
 | [`Aggregate`](../lean/Logq/Aggregate.lean) | Accumulators (`COUNT(*)`, `COUNT`, exact integer `i128` / float `SUM`, `AVG`, exact `COUNT`/`SUM`/`AVG(DISTINCT)`, family-partitioned `MIN`/`MAX`, `FIRST`, `LAST`) and their merge | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator`, `PartialAggregateState` (`src/execution/types/accumulator/`, `src/execution/batch_groupby/`) |
 | [`GroupMerge`](../lean/Logq/GroupMerge.lean) | Merging worker-local grouping states in task order, serially or by key partition, fused lazy top-N, partitioned external hash-spill grouping (including recursive skew repartitioning & first-occurrence order restoration), and verified `HAVING` group-key pushdown for total aggregates | `PartialAggregateState::merge`, `finish_merged_with_top_n`, `finish_segment_top_n`, `GroupSpillPartitions`, `SpilledGroupOutputStream`, `MorselAggregateStream`, `push_having_below_groupby` |
-| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order, partitioned external hash-spill DISTINCT, and DISTINCT over a grouping that returns its keys | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`), `rewrite_distinct_order` (`src/logical/having.rs`) |
+| [`Distinct`](../lean/Logq/Distinct.lean) | DISTINCT as grouping without aggregates, merged in task order, partitioned external hash-spill DISTINCT, and DISTINCT over a grouping that returns its keys | `try_build_parallel_distinct` (`src/execution/pipeline/planner.rs`), `BatchDistinctOperator` (`src/execution/batch_distinct.rs`), `rewrite_distinct_order` (`src/logical/having/distinct_order.rs`) |
 | [`Join`](../lean/Logq/Join.lean) | INNER/LEFT equi-join + residual, hash table lookup, morsel-parallel probing, pure filter pushdown (and unsound LEFT-right counterexample); left-side bucketed build (`INNER` and `LEFT`) and the swapped join as a permutation (with order and `FIRST` counterexamples); batch semi-join / anti-join (`IN`/`NOT IN (SELECT …)`) with NULL/MISSING counterexample and `EXISTS` `LIMIT 1`; external Grace Hash Join spill with `(left_seq, match_idx)` order & earliest-error restoration; `ColumnScope` scoped column resolution and pipelined 3-table chained hash joins | `HashJoinTable`, `BatchHashJoinOperator`, `GraceHashJoinOperator`, `JoinKeyTagOperator`, `TableReplayStream` (`src/execution/batch_hash_join/`), `src/execution/join_build.rs`, `resolve_column_path` (`src/execution/batch.rs`), `SemiJoinSet` (`src/execution/semi_join.rs`), `push_filters_below_joins` (`src/logical/optimizer.rs`) |
 | [`SetOp`](../lean/Logq/SetOp.lean) | UNION ALL, INTERSECT [ALL], EXCEPT [ALL] chunked batch execution, multiset multiplicities, partitioned hash-spill execution, and verified `LIMIT [OFFSET]` pushdown into `UNION ALL` (with unsound `UNION` distinct counterexample) | `BatchUnionOperator`, `RightRowBag`, `RightRowIndex::Spilled`, `BatchSetFilterOperator` (`src/execution/batch_setop.rs`), `push_limit_into_union_all` (`src/logical/optimizer.rs`) |
 | [`Like`](../lean/Logq/Like.lean) | SQL LIKE, the regex text and its language | `like_pattern_to_regex`, `with_like_regex` |
@@ -85,7 +85,7 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 | [`Bitmap`](../lean/Logq/Bitmap.lean) | Bitmaps, selection vectors, byte and i64/f64 kernels | `src/simd/bitmap.rs`, `src/simd/selection.rs`, `src/simd/kernels.rs` |
 | [`Kernel`](../lean/Logq/Kernel.lean) | Column evaluation of projections: the error frontier, conditions over bitmaps, `CASE` on selection masks, checked `Int64` arithmetic, `DictUtf8` dictionary pushdown, columnar `CAST`, and order-independent disjoint branch merging | `BoundExpression::evaluate_column`, `Frontier`, `truth`, `arithmetic`, `map_string_unary`, `cast_column`, `merge_branches` (`src/execution/batch_kernels/`), the kernel pass of `BatchExpressionOperator` |
 | [`Split`](../lean/Logq/Split.lean) | Newline-aligned parallel file range partitioning (`alignedRange`, `nextLineStart`, exact byte concatenation and line-boundary preservation) | `aligned_range`, `FileRangeReader` (`src/execution/pipeline/source.rs`) |
-| [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`), including `HAVING` + hidden aggregates (with rewrite soundness and pushdown counterexamples), `SELECT *`, `OFFSET`, no-aggregate `GROUP BY`, `COUNT`/`SUM`/`AVG(DISTINCT)`, and nested JSON projection pruning equivalence | the planner, `having.rs`, `field_analysis.rs`, `json_reader.rs`, and single-table operators |
+| [`Query`](../lean/Logq/Query.lean) | Single-table reference interpreter (sequential and chunked parallel `runQueryChunked`), including `HAVING` + hidden aggregates (with rewrite soundness and pushdown counterexamples), `SELECT *`, `OFFSET`, no-aggregate `GROUP BY`, `COUNT`/`SUM`/`AVG(DISTINCT)`, and nested JSON projection pruning equivalence | the planner, `having/`, `field_analysis.rs`, `json_reader.rs`, and single-table operators |
 | [`MultiQuery`](../lean/Logq/MultiQuery.lean) | Multi-table reference interpreter (2-table and 3-table chained `INNER`/`LEFT`/`RIGHT` joins, set operations, `WITH` CTEs, `[NOT] IN (SELECT …)`, `[NOT] EXISTS (SELECT …)`, sequential and chunked `runMultiQueryChunked`) | `BatchHashJoinOperator`, `HashJoinStream`, `BatchUnionOperator`, `BatchSetFilterOperator`, `SemiJoinSet`, `Node::Alias` |
 
 Floats are modelled by their IEEE-754 binary64 (`UInt64`) bit patterns. Everything that decides a result through an
@@ -400,7 +400,7 @@ found so far (the frontier).
   `having_pushdown_sum_error_unsound`, `having_pushdown_isMissing_unsound`:
   PartiQL §8 `IS [NOT] NULL` treats `NULL` and `MISSING` identically (`evalCond_isNull_absent`);
   evaluating `HAVING` over visible + hidden aggregates and stripping trailing hidden columns
-  (`src/logical/having.rs`) matches direct `(visible, hidden)` evaluation with exact first-group
+  (`src/logical/having/mod.rs`) matches direct `(visible, hidden)` evaluation with exact first-group
   error precedence; counterexamples prove `HAVING` pushdown is unsound for ungrouped aggregates
   (`keys = []`), for fallible aggregates (`SUM`), and for predicates distinguishing `MISSING`
   from `NULL` (`HAVING k IS MISSING`, since `GROUP BY` coerces `MISSING` keys to `NULL` first).
@@ -512,8 +512,12 @@ found so far (the frontier).
   sequential left-input order and multiset multiplicities.
 * `SetOp.unionAll_take_pushdown`, `SetOp.unionAll_offset_limit_pushdown`,
   `SetOp.union_distinct_take_pushdown_unsound`: capping both branches of `UNION ALL` at `k`
-  (or `m + k` under `OFFSET m`) preserves the exact output (`push_limit_into_union_all`), whereas
-  pushing `LIMIT` into `UNION` (distinct) branches before deduplication is proved unsound by
+  (or `m + k` under `OFFSET m`) preserves the exact output when branches are plain row sequences
+  (`ExactNames` or statically uniform right branches in `push_limit_into_union_all` and
+  `batch_build::build_union_batch`; pushdown into the right branch is disabled for
+  `SetOpAlignment::DynamicPositional { right_uniform: false, .. }` because runtime schema
+  homogeneity probing depends on the entire right stream rather than a prefix), whereas pushing
+  `LIMIT` into `UNION` (distinct) branches before deduplication is proved unsound by
   counterexample.
 
 ### The reference interpreter and nested JSON pruning
@@ -1050,7 +1054,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |
-| `rewrite_distinct_order` (`logical/having.rs`) | `dedup`, `dedup_groups_of_returned_keys` |
+| `rewrite_distinct_order` (`logical/having/distinct_order.rs`) | `dedup`, `dedup_groups_of_returned_keys` |
 | `rewrite_count_distinct`, `push_having_below_groupby` (`logical/optimizer.rs`) | `distinctPresentKeys`, `countDistinct_eq_count_of_dedup`, `groupAcc_filter_keyPred`, `finalize_count_isInt`, `compareRel_int_numeric_ok` |
 | `PartialAggregateState::finish_distinct_counts`, `MorselAggregateStream::with_distinct_counts` | `countDistinct_eq_sum_partition_counts`, `countDistinct_eq_count_of_dedup` |
 | `DistinctKeySet::parallel_count_union`, `DistinctNumState::parallel_sum_int_only`, `PartialAggregateState::merge_states_parallel_distinct` | `countDistinct_partitioned_merge`, `sumDistinct_intOnly_partitioned_merge` |

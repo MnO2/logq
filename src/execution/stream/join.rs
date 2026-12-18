@@ -7,16 +7,20 @@ use crate::execution::grace_join::{
     GraceBackend, GraceDrain, GraceErrorState, RightRepartition, execute_grace_partitions,
 };
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_record};
+use crate::execution::plan_trace::{CapturedPlan, PlanChild, join_plan_children};
 use crate::execution::sort_spill::{SpillRow, SpilledRuns};
 use crate::execution::spill::{
     MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment,
     choose_hash_partitions, partition_hash, put_bytes, spill_io_error, spill_row_threshold,
 };
-use crate::execution::types::{EvalEnv, Formula, LogicalJoinType, Node, StreamError, StreamResult};
+use crate::execution::types::{
+    EvalEnv, Formula, LogicalJoinType, Node, Relation, StreamError, StreamResult, hash_join_needs_absent_key_check,
+};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{self, PathSegment};
 use hashbrown::HashMap;
 use smallvec::SmallVec;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,7 @@ pub(crate) struct CrossJoinStream {
     memory: crate::execution::memory::MemoryTracker,
     error_tracker: crate::execution::datasource::ErrorTracker,
     right_reservation: MemoryReservation,
+    right_plan: Option<CapturedPlan>,
 }
 
 impl CrossJoinStream {
@@ -121,6 +126,7 @@ impl CrossJoinStream {
             memory,
             error_tracker: crate::execution::datasource::ErrorTracker::default(),
             right_reservation,
+            right_plan: None,
         }
     }
 
@@ -146,14 +152,16 @@ impl CrossJoinStream {
                 .add(crate::execution::memory::estimate_record(&record))?;
             rows.push(record);
         }
+        self.right_plan = Some(CapturedPlan::capture(PlanChild::Row(right_stream.as_ref())));
+        right_stream.close();
         self.right_rows = Some(rows);
         Ok(())
     }
 }
 
 impl RecordStream for CrossJoinStream {
-    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
-        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        join_plan_children(Some(PlanChild::Row(self.left.as_ref())), self.right_plan.as_ref())
     }
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
@@ -219,6 +227,7 @@ pub(crate) struct LeftJoinStream {
     memory: crate::execution::memory::MemoryTracker,
     error_tracker: crate::execution::datasource::ErrorTracker,
     right_reservation: MemoryReservation,
+    right_plan: Option<CapturedPlan>,
 }
 
 impl LeftJoinStream {
@@ -319,6 +328,7 @@ impl LeftJoinStream {
             memory,
             error_tracker: crate::execution::datasource::ErrorTracker::default(),
             right_reservation,
+            right_plan: None,
         }
     }
 
@@ -361,6 +371,8 @@ impl LeftJoinStream {
         if self.kind == NestedLoopJoinKind::Full {
             self.right_matched = vec![false; rows.len()];
         }
+        self.right_plan = Some(CapturedPlan::capture(PlanChild::Row(right_stream.as_ref())));
+        right_stream.close();
         self.right_rows = Some(rows);
         Ok(())
     }
@@ -409,8 +421,8 @@ impl RecordStream for LeftJoinStream {
         }
     }
 
-    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
-        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        join_plan_children(Some(PlanChild::Row(self.left.as_ref())), self.right_plan.as_ref())
     }
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
@@ -520,6 +532,16 @@ enum RowGraceJoinState {
         absent_right: Option<SpillSegment>,
         num_parts: usize,
     },
+    /// Demand-driven probe over spilled right partitions (used under prefix `LIMIT` when the left
+    /// input reads from `stdin` so an open pipe exits as soon as `LIMIT` is satisfied).
+    StreamingSpilled {
+        right_parts: Vec<Option<SpillSegment>>,
+        absent_right: Option<SpillSegment>,
+        num_parts: usize,
+        pending: VecDeque<Record>,
+        pending_error: Option<StreamError>,
+        key_buf: Vec<u8>,
+    },
     Draining(GraceDrain<Record>),
 }
 
@@ -535,6 +557,14 @@ pub(crate) struct HashJoinStream {
     left_aliases: Vec<String>,
     right_aliases: Vec<String>,
     residual: Option<Formula>,
+    /// When true, retain build rows with `NULL`/`MISSING` equi-keys and evaluate `residual` on
+    /// `UNKNOWN` candidate pairs whose remaining equi-keys are not definitely `FALSE`.
+    check_absent_key_errors: bool,
+    /// Ascending build-row indices with `NULL`/`MISSING` equi-keys (non-empty only when
+    /// `check_absent_key_errors` is true and at least one absent right key was seen).
+    absent_build_indices: Vec<u32>,
+    absent_cursor: usize,
+    current_left_absent: bool,
     variables: Variables,
     registry: Arc<FunctionRegistry>,
     // Iteration state
@@ -554,6 +584,8 @@ pub(crate) struct HashJoinStream {
     memory: crate::execution::memory::MemoryTracker,
     build_reservation: MemoryReservation,
     build_input: Option<Box<dyn RecordStream>>,
+    right_plan: Option<CapturedPlan>,
+    demand_driven: bool,
     spilled: Option<RowGraceJoinState>,
 }
 
@@ -591,6 +623,13 @@ impl HashJoinStream {
         registry: Arc<FunctionRegistry>,
     ) -> Self {
         let build_reservation = MemoryReservation::new(memory.clone());
+        let key_pairs: Vec<_> = spec
+            .left_key_fields
+            .iter()
+            .cloned()
+            .zip(spec.right_key_fields.iter().cloned())
+            .collect();
+        let check_absent_key_errors = hash_join_needs_absent_key_check(&key_pairs, spec.residual.as_ref());
         HashJoinStream {
             left,
             build_records: Vec::new(),
@@ -601,6 +640,10 @@ impl HashJoinStream {
             left_aliases: Vec::new(),
             right_aliases: Vec::new(),
             residual: spec.residual,
+            check_absent_key_errors,
+            absent_build_indices: Vec::new(),
+            absent_cursor: 0,
+            current_left_absent: false,
             variables: Variables::default(),
             registry,
             current_left: None,
@@ -617,8 +660,15 @@ impl HashJoinStream {
             memory,
             build_reservation,
             build_input: Some(right),
+            right_plan: None,
+            demand_driven: false,
             spilled: None,
         }
+    }
+
+    pub(crate) fn with_demand_driven(mut self, demand_driven: bool) -> Self {
+        self.demand_driven = demand_driven;
+        self
     }
 
     pub(crate) fn with_left_aliases(mut self, left_aliases: Vec<String>) -> Self {
@@ -650,6 +700,7 @@ impl HashJoinStream {
         let can_spill = self.memory.limit().is_some_and(|b| b >= MIN_HASH_SPILL_BUDGET) || row_threshold.is_some();
 
         let is_full = self.join_type == LogicalJoinType::Full;
+        let retain_absent = is_full || self.check_absent_key_errors;
         while let Some(record) = build_stream.next()? {
             if first_record {
                 self.right_field_names = record.to_variables().keys().cloned().collect();
@@ -657,14 +708,15 @@ impl HashJoinStream {
             }
 
             // Check for NULL/Missing keys — skip indexing (NULL != NULL in SQL),
-            // but retain the row in `build_records` for FULL OUTER JOIN unmatched emission.
+            // but retain the row in `build_records` for FULL OUTER JOIN unmatched emission
+            // or `UNKNOWN AND err` residual error checking.
             let has_null_key = self.right_key_fields.iter().any(|field| {
                 matches!(
                     join_value(&record, field, &self.right_aliases),
                     Value::Null | Value::Missing
                 )
             });
-            if has_null_key && !is_full {
+            if has_null_key && !retain_absent {
                 continue;
             }
 
@@ -690,10 +742,14 @@ impl HashJoinStream {
             if !has_null_key {
                 let key = extract_key_with_aliases(&record, &self.right_key_fields, &self.right_aliases);
                 self.hash_table.entry(key).or_default().push(idx);
+            } else if self.check_absent_key_errors {
+                self.absent_build_indices.push(idx);
             }
             self.build_records.push(record);
         }
 
+        self.right_plan = Some(CapturedPlan::capture(PlanChild::Row(build_stream.as_ref())));
+        build_stream.close();
         if is_full {
             self.right_matched = vec![false; self.build_records.len()];
         }
@@ -705,9 +761,9 @@ impl HashJoinStream {
     /// into hash-partitioned spill segments for row-level Grace Hash Join.
     fn spill_build_side(&mut self, overflow: Record, mut build_stream: Box<dyn RecordStream>) -> StreamResult<()> {
         let (num_parts, flush_bytes) = choose_hash_partitions(self.memory.limit());
-        let is_full = self.join_type == LogicalJoinType::Full;
+        let retain_absent = self.join_type == LogicalJoinType::Full || self.check_absent_key_errors;
         let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut absent_right_writer = if is_full {
+        let mut absent_right_writer = if retain_absent {
             Some(SpillBlockWriter::create(flush_bytes)?)
         } else {
             None
@@ -741,6 +797,8 @@ impl HashJoinStream {
         }
         self.hash_table.clear();
         self.hash_table.shrink_to_fit();
+        self.absent_build_indices.clear();
+        self.absent_build_indices.shrink_to_fit();
         self.build_records.shrink_to_fit();
         self.build_reservation.resize(0)?;
 
@@ -748,6 +806,8 @@ impl HashJoinStream {
         while let Some(record) = build_stream.next()? {
             write_right(&record)?;
         }
+        self.right_plan = Some(CapturedPlan::capture(PlanChild::Row(build_stream.as_ref())));
+        build_stream.close();
 
         let absent_right = match absent_right_writer {
             Some(aw) => aw.finish()?,
@@ -778,7 +838,7 @@ impl HashJoinStream {
         );
         let is_full = self.join_type == LogicalJoinType::Full;
         let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut absent_writer = if is_outer {
+        let mut absent_writer = if is_outer || self.check_absent_key_errors {
             Some(SpillBlockWriter::create(flush_bytes)?)
         } else {
             None
@@ -826,6 +886,16 @@ impl HashJoinStream {
         };
         let left_parts = left_writer.finish()?;
 
+        if self.check_absent_key_errors && (absent_seg.is_some() || absent_right.is_some()) {
+            self.check_row_grace_absent_errors(
+                &right_parts,
+                &left_parts,
+                absent_seg.as_ref(),
+                absent_right.as_ref(),
+                &mut error_state,
+            )?;
+        }
+
         let backend = RowGraceBackend {
             stream: self,
             null_right: is_outer.then(|| self.null_padded_right_record()),
@@ -864,6 +934,188 @@ impl HashJoinStream {
             Box::new(s)
         });
         Record::new_with_variables_and_scopes(variables, scopes)
+    }
+
+    fn eval_residual_pair(&self, merged: &Record, left: &Record, right: &Record) -> StreamResult<Option<bool>> {
+        let Some(ref residual) = self.residual else {
+            return Ok(Some(true));
+        };
+        let extra_scopes = self.residual_scopes(merged, left, right);
+        let scopes_ref = extra_scopes.as_ref().or_else(|| merged.scopes());
+        let outer = (!self.variables.is_empty()).then_some(&self.variables);
+        let env = EvalEnv::new(merged.to_variables(), scopes_ref, outer);
+        Ok(residual.evaluate_in_env(env, &self.registry)?)
+    }
+
+    fn equi_keys_not_false(&self, left: &Record, right: &Record) -> bool {
+        if self.left_key_fields.len() <= 1 {
+            return true;
+        }
+        for (lf, rf) in self.left_key_fields.iter().zip(&self.right_key_fields) {
+            let lv = join_value(left, lf, &self.left_aliases);
+            if matches!(lv, Value::Null | Value::Missing) {
+                continue;
+            }
+            let rv = join_value(right, rf, &self.right_aliases);
+            if matches!(rv, Value::Null | Value::Missing) {
+                continue;
+            }
+            if matches!(Relation::Equal.compare_ref(&lv, &rv), Ok(Some(false))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_row_grace_absent_errors(
+        &self,
+        right_parts: &[Option<SpillSegment>],
+        left_parts: &[Option<SpillSegment>],
+        absent_left: Option<&SpillSegment>,
+        absent_right: Option<&SpillSegment>,
+        error_state: &mut GraceErrorState,
+    ) -> StreamResult<()> {
+        if self.residual.is_none() {
+            return Ok(());
+        }
+        let check_pair =
+            |lseg: &SpillSegment, rseg: &SpillSegment, error_state: &mut GraceErrorState| -> StreamResult<()> {
+                let mut l_reader = SpillBlockReader::open(lseg.clone());
+                while !l_reader.is_exhausted() {
+                    let (left_seq, _, left_rec) = decode_left_spill_row(&mut l_reader).map_err(spill_io_error)?;
+                    if error_state.exceeds_cutoff_at(left_seq, 0) {
+                        break;
+                    }
+                    let mut r_reader = SpillBlockReader::open(rseg.clone());
+                    while !r_reader.is_exhausted() {
+                        let (right_seq, _, right_rec) =
+                            decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
+                        if error_state.exceeds_cutoff_at(left_seq, right_seq) {
+                            continue;
+                        }
+                        if !self.equi_keys_not_false(&left_rec, &right_rec) {
+                            continue;
+                        }
+                        let merged = self.merge_records(&left_rec, &right_rec);
+                        if let Err(err) = self.eval_residual_pair(&merged, &left_rec, &right_rec) {
+                            error_state.record_at(left_seq, right_seq, err);
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            };
+        if let Some(r_abs) = absent_right {
+            for lseg in left_parts.iter().flatten() {
+                check_pair(lseg, r_abs, error_state)?;
+            }
+        }
+        if let Some(l_abs) = absent_left {
+            for rseg in right_parts.iter().flatten().chain(absent_right) {
+                check_pair(l_abs, rseg, error_state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_one_left_streaming_spilled(
+        &self,
+        left_record: &Record,
+        right_parts: &[Option<SpillSegment>],
+        absent_right: Option<&SpillSegment>,
+        num_parts: usize,
+        key_buf: &mut Vec<u8>,
+        pending: &mut VecDeque<Record>,
+    ) -> StreamResult<Option<StreamError>> {
+        let is_left_outer = matches!(
+            self.join_type,
+            LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
+        );
+        if !encode_record_join_key(left_record, &self.left_key_fields, &self.left_aliases, key_buf) {
+            if self.check_absent_key_errors && self.residual.is_some() {
+                let mut earliest: Option<(u32, StreamError)> = None;
+                for rseg in right_parts.iter().flatten().chain(absent_right) {
+                    let mut r_reader = SpillBlockReader::open(rseg.clone());
+                    while !r_reader.is_exhausted() {
+                        let (rseq, _, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
+                        if earliest.as_ref().is_some_and(|(prev, _)| rseq >= *prev) {
+                            break;
+                        }
+                        if !self.equi_keys_not_false(left_record, &right_rec) {
+                            continue;
+                        }
+                        let merged = self.merge_records(left_record, &right_rec);
+                        if let Err(err) = self.eval_residual_pair(&merged, left_record, &right_rec) {
+                            earliest = Some((rseq, err));
+                            break;
+                        }
+                    }
+                }
+                if let Some((_, err)) = earliest {
+                    return Ok(Some(err));
+                }
+            }
+            if is_left_outer {
+                let null_right = self.null_padded_right_record();
+                pending.push_back(self.merge_unmatched_records(left_record, &null_right));
+            }
+            return Ok(None);
+        }
+
+        let p = (partition_hash(key_buf, 0) as usize) % num_parts;
+        let mut absent_err: Option<(u32, StreamError)> = None;
+        if self.check_absent_key_errors && self.residual.is_some() {
+            if let Some(r_abs) = absent_right {
+                let mut r_reader = SpillBlockReader::open(r_abs.clone());
+                while !r_reader.is_exhausted() {
+                    let (rseq, _, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
+                    if !self.equi_keys_not_false(left_record, &right_rec) {
+                        continue;
+                    }
+                    let merged = self.merge_records(left_record, &right_rec);
+                    if let Err(err) = self.eval_residual_pair(&merged, left_record, &right_rec) {
+                        absent_err = Some((rseq, err));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut matched = false;
+        let mut match_err: Option<(u32, StreamError)> = None;
+        if let Some(ref rseg) = right_parts[p] {
+            let mut r_reader = SpillBlockReader::open(rseg.clone());
+            while !r_reader.is_exhausted() {
+                let (rseq, rkey, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
+                if absent_err.as_ref().is_some_and(|(err_seq, _)| rseq >= *err_seq) {
+                    break;
+                }
+                if rkey != key_buf.as_slice() {
+                    continue;
+                }
+                let merged = self.merge_records(left_record, &right_rec);
+                match self.eval_residual_pair(&merged, left_record, &right_rec) {
+                    Ok(Some(true)) => {
+                        matched = true;
+                        pending.push_back(merged);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        match_err = Some((rseq, err));
+                        break;
+                    }
+                }
+            }
+        }
+        let first_err = match (match_err, absent_err) {
+            (Some((rs1, e1)), Some((rs2, e2))) => Some(if rs1 <= rs2 { e1 } else { e2 }),
+            (Some((_, e)), None) | (None, Some((_, e))) => Some(e),
+            (None, None) => None,
+        };
+        if first_err.is_none() && !matched && is_left_outer {
+            let null_right = self.null_padded_right_record();
+            pending.push_back(self.merge_unmatched_records(left_record, &null_right));
+        }
+        Ok(first_err)
     }
 
     fn merge_records(&self, left: &Record, right: &Record) -> Record {
@@ -1095,35 +1347,27 @@ impl GraceBackend for RowGraceBackend<'_> {
                 break;
             }
             let mut matched = false;
-            let mut match_ordinal = 0u32;
             let mut row_failed = false;
             if let Some((ref right_records, ref map, _)) = table {
                 if let Some(indices) = map.get(&key) {
                     for &idx in indices {
-                        let (_, ref right_rec) = right_records[idx];
+                        let (right_seq, ref right_rec) = right_records[idx];
                         let merged = self.stream.merge_records(&left_rec, right_rec);
-                        if let Some(ref residual) = self.stream.residual {
-                            let extra_scopes = self.stream.residual_scopes(&merged, &left_rec, right_rec);
-                            let scopes_ref = extra_scopes.as_ref().or_else(|| merged.scopes());
-                            let outer = (!self.stream.variables.is_empty()).then_some(&self.stream.variables);
-                            let env = EvalEnv::new(merged.to_variables(), scopes_ref, outer);
-                            match residual.evaluate_in_env(env, &self.stream.registry) {
-                                Ok(Some(true)) => {}
-                                Ok(_) => continue,
-                                Err(err) => {
-                                    error_state.record(left_seq, err.into());
-                                    row_failed = true;
-                                    break;
-                                }
+                        match self.stream.eval_residual_pair(&merged, &left_rec, right_rec) {
+                            Ok(Some(true)) => {}
+                            Ok(_) => continue,
+                            Err(err) => {
+                                error_state.record_at(left_seq, right_seq, err);
+                                row_failed = true;
+                                break;
                             }
                         }
                         matched = true;
                         if !right_matched.is_empty() {
                             right_matched[idx] = true;
                         }
-                        (left_seq, match_ordinal, merged).encode(run_writer.row());
+                        (left_seq, right_seq, merged).encode(run_writer.row());
                         run_writer.end_row()?;
-                        match_ordinal = match_ordinal.saturating_add(1);
                     }
                 }
             }
@@ -1135,7 +1379,12 @@ impl GraceBackend for RowGraceBackend<'_> {
             if !matched {
                 if let Some(ref nr) = self.null_right {
                     let merged = self.stream.merge_unmatched_records(&left_rec, nr);
-                    (left_seq, 0u32, merged).encode(run_writer.row());
+                    let unmatched_idx = if self.stream.check_absent_key_errors {
+                        u32::MAX
+                    } else {
+                        0u32
+                    };
+                    (left_seq, unmatched_idx, merged).encode(run_writer.row());
                     run_writer.end_row()?;
                 }
             }
@@ -1193,8 +1442,8 @@ fn add_join_scopes(scopes: &mut Variables, record: &Record, key_fields: &[ast::P
 }
 
 impl RecordStream for HashJoinStream {
-    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
-        vec![crate::execution::plan_trace::PlanChild::Row(self.left.as_ref())]
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        join_plan_children(Some(PlanChild::Row(self.left.as_ref())), self.right_plan.as_ref())
     }
 
     fn next(&mut self) -> StreamResult<Option<Record>> {
@@ -1212,7 +1461,73 @@ impl RecordStream for HashJoinStream {
                 else {
                     unreachable!()
                 };
-                self.execute_grace_probe(right_parts, absent_right, num_parts)?;
+                if self.demand_driven && self.join_type != LogicalJoinType::Full {
+                    self.spilled = Some(RowGraceJoinState::StreamingSpilled {
+                        right_parts,
+                        absent_right,
+                        num_parts,
+                        pending: VecDeque::new(),
+                        pending_error: None,
+                        key_buf: Vec::new(),
+                    });
+                } else {
+                    self.execute_grace_probe(right_parts, absent_right, num_parts)?;
+                }
+            }
+            if matches!(self.spilled, Some(RowGraceJoinState::StreamingSpilled { .. })) {
+                loop {
+                    let Some(RowGraceJoinState::StreamingSpilled {
+                        right_parts,
+                        absent_right,
+                        num_parts,
+                        mut pending,
+                        mut pending_error,
+                        mut key_buf,
+                    }) = self.spilled.take()
+                    else {
+                        unreachable!()
+                    };
+                    if let Some(rec) = pending.pop_front() {
+                        self.spilled = Some(RowGraceJoinState::StreamingSpilled {
+                            right_parts,
+                            absent_right,
+                            num_parts,
+                            pending,
+                            pending_error,
+                            key_buf,
+                        });
+                        return Ok(Some(rec));
+                    }
+                    if let Some(err) = pending_error.take() {
+                        return Err(err);
+                    }
+                    match self.left.next()? {
+                        Some(left_record) => {
+                            if !self.left_saw_any_row {
+                                self.left_field_names = left_record.to_variables().keys().cloned().collect();
+                                self.left_saw_any_row = true;
+                            }
+                            let err = self.probe_one_left_streaming_spilled(
+                                &left_record,
+                                &right_parts,
+                                absent_right.as_ref(),
+                                num_parts,
+                                &mut key_buf,
+                                &mut pending,
+                            )?;
+                            pending_error = err;
+                            self.spilled = Some(RowGraceJoinState::StreamingSpilled {
+                                right_parts,
+                                absent_right,
+                                num_parts,
+                                pending,
+                                pending_error,
+                                key_buf,
+                            });
+                        }
+                        None => return Ok(None),
+                    }
+                }
             }
             if let Some(RowGraceJoinState::Draining(drain)) = self.spilled.as_mut() {
                 return drain.next_item();
@@ -1238,24 +1553,56 @@ impl RecordStream for HashJoinStream {
         let is_full = self.join_type == LogicalJoinType::Full;
 
         loop {
-            // If we have pending matches from a previous probe, yield them
+            // If we have pending matches from a previous probe, yield them (merging ascending
+            // hash-matched and absent-key candidates when `check_absent_key_errors` is active).
             if let Some(left) = self.current_left.as_ref() {
-                if self.match_index < self.current_match_indices.len() {
-                    let right_idx = self.current_match_indices[self.match_index] as usize;
-                    self.match_index += 1;
-                    let right = &self.build_records[right_idx];
-                    let merged = self.merge_records(left, right);
-
-                    // Apply residual filter if present
-                    if let Some(ref residual) = self.residual {
-                        let extra_scopes = self.residual_scopes(&merged, left, right);
-                        let scopes_ref = extra_scopes.as_ref().or_else(|| merged.scopes());
-                        let outer = (!self.variables.is_empty()).then_some(&self.variables);
-                        let env = EvalEnv::new(merged.to_variables(), scopes_ref, outer);
-                        let predicate = residual.evaluate_in_env(env, &self.registry)?;
-                        if predicate != Some(true) {
-                            continue;
+                let next_cand: Option<(usize, bool)> = if self.current_left_absent {
+                    (self.absent_cursor < self.build_records.len()).then(|| {
+                        let idx = self.absent_cursor;
+                        self.absent_cursor += 1;
+                        (idx, true)
+                    })
+                } else if self.check_absent_key_errors {
+                    match (
+                        self.current_match_indices.get(self.match_index).copied(),
+                        self.absent_build_indices.get(self.absent_cursor).copied(),
+                    ) {
+                        (Some(b), Some(a)) if b < a => {
+                            self.match_index += 1;
+                            Some((b as usize, false))
                         }
+                        (Some(_), Some(a)) => {
+                            self.absent_cursor += 1;
+                            Some((a as usize, true))
+                        }
+                        (Some(b), None) => {
+                            self.match_index += 1;
+                            Some((b as usize, false))
+                        }
+                        (None, Some(a)) => {
+                            self.absent_cursor += 1;
+                            Some((a as usize, true))
+                        }
+                        (None, None) => None,
+                    }
+                } else {
+                    self.current_match_indices.get(self.match_index).map(|&b| {
+                        self.match_index += 1;
+                        (b as usize, false)
+                    })
+                };
+                if let Some((right_idx, is_absent)) = next_cand {
+                    let right = &self.build_records[right_idx];
+                    if is_absent {
+                        if self.equi_keys_not_false(left, right) {
+                            let merged = self.merge_records(left, right);
+                            let _ = self.eval_residual_pair(&merged, left, right)?;
+                        }
+                        continue;
+                    }
+                    let merged = self.merge_records(left, right);
+                    if self.eval_residual_pair(&merged, left, right)? != Some(true) {
+                        continue;
                     }
 
                     self.matched = true;
@@ -1293,6 +1640,15 @@ impl RecordStream for HashJoinStream {
                     });
 
                     if has_null_key {
+                        if self.check_absent_key_errors && !self.build_records.is_empty() {
+                            self.current_left = Some(left_record);
+                            self.current_left_absent = true;
+                            self.current_match_indices.clear();
+                            self.match_index = 0;
+                            self.absent_cursor = 0;
+                            self.matched = false;
+                            continue;
+                        }
                         // NULL keys never match
                         if is_left_outer {
                             let null_right = self.null_padded_right_record();
@@ -1306,7 +1662,9 @@ impl RecordStream for HashJoinStream {
                     // Copy only the small index vec, not the full Records
                     self.current_match_indices = self.hash_table.get(&key).cloned().unwrap_or_else(SmallVec::new);
                     self.current_left = Some(left_record);
+                    self.current_left_absent = false;
                     self.match_index = 0;
+                    self.absent_cursor = 0;
                     self.matched = false;
                 }
                 None => {

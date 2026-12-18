@@ -25,3 +25,24 @@ pub(crate) fn last_occurrence_indices<'a, T>(items: &'a [T], key: impl Fn(&'a T)
     indices.reverse();
     indices
 }
+
+/// Deduplicate column names in last-occurrence order, matching `LinkedHashMap::insert` and
+/// `Record` duplicate-column overwrite semantics.
+pub(crate) fn dedup_last_occurrence(cols: Vec<String>) -> Vec<String> {
+    let mut seen = hashbrown::HashSet::with_capacity(cols.len());
+    let mut kept: Vec<String> = cols.into_iter().rev().filter(|c| seen.insert(c.clone())).collect();
+    kept.reverse();
+    kept
+}
+
+/// Combine the statically known single-column arities of a `UNION` node's two branches: any branch
+/// known to differ from 1 surfaces its violating width, two 1-column branches yield `Some(1)`, and
+/// otherwise arity remains runtime-checked (`None`).
+pub(crate) fn union_single_column_arity(left: Option<usize>, right: Option<usize>) -> Option<usize> {
+    match (left, right) {
+        (Some(l), _) if l != 1 => Some(l),
+        (_, Some(r)) if r != 1 => Some(r),
+        (Some(1), Some(1)) => Some(1),
+        _ => None,
+    }
+}

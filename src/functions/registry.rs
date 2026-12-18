@@ -1,6 +1,7 @@
-//! The scalar function registry: definitions with arity and NULL handling, case-insensitive
-//! lookup, and resolved handles for repeated calls. With `NullHandling::Propagate`, any MISSING
-//! argument gives MISSING, otherwise any NULL gives NULL.
+//! The scalar function registry: definitions with arity, NULL handling, and volatility,
+//! case-insensitive lookup, and resolved handles for repeated calls. With `NullHandling::Propagate`,
+//! any MISSING argument gives MISSING, otherwise any NULL gives NULL. Public registrations default
+//! to [`Volatility::Volatile`] so custom UDFs are never silently deduplicated.
 
 use crate::common::types::Value;
 use crate::execution::types::{ExpressionError, ExpressionResult};
@@ -13,6 +14,18 @@ pub type ScalarFunction = dyn Fn(&[Value]) -> ExpressionResult<Value> + Send + S
 pub enum NullHandling {
     Propagate,
     Custom,
+}
+
+/// Whether repeated calls with identical arguments are guaranteed to return the same value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Volatility {
+    /// Pure function whose output depends solely on its arguments; safe for the planner to reuse
+    /// across identical calls.
+    Immutable,
+    /// May return different values across calls even with identical arguments (for example
+    /// `random()`, `rand()`, `shuffle()`, `now()`, or opaque custom UDFs); never deduplicated.
+    #[default]
+    Volatile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,11 +77,12 @@ impl FunctionDef {
     }
 }
 
-/// Own the definition selected from one registry, including its null policy.
+/// Own the definition selected from one registry, including its null policy and volatility.
 /// No name lookup or registry identity check is needed at execution time.
 struct RegisteredFunction {
     definition: FunctionDef,
     kernel: Option<BuiltinKernel>,
+    volatility: Volatility,
 }
 
 /// A built-in function that has a typed column kernel (`execution::batch_kernels`). The tag is
@@ -164,6 +178,7 @@ pub enum RegistryError {
 
 pub struct FunctionRegistry {
     functions: HashMap<String, Arc<RegisteredFunction>>,
+    default_volatility: Volatility,
 }
 
 // Manual Debug impl because FunctionDef contains closures
@@ -185,20 +200,50 @@ impl FunctionRegistry {
     pub fn new() -> Self {
         FunctionRegistry {
             functions: HashMap::with_capacity(150),
+            default_volatility: Volatility::Volatile,
         }
     }
 
+    /// Register a scalar function using the registry's default volatility ([`Volatility::Volatile`]
+    /// for public callers, so custom UDFs are not deduplicated by the planner). Use
+    /// [`Self::register_with_volatility`] to mark a pure custom UDF as [`Volatility::Immutable`].
     pub fn register(&mut self, def: FunctionDef) -> Result<(), RegistryError> {
-        self.register_entry(def, None)
+        self.register_entry(def, None, self.default_volatility)
+    }
+
+    /// Register a scalar function with an explicit [`Volatility`].
+    pub fn register_with_volatility(&mut self, def: FunctionDef, volatility: Volatility) -> Result<(), RegistryError> {
+        self.register_entry(def, None, volatility)
+    }
+
+    // Explicitly mark volatile built-in functions inside `register_all()`.
+    pub(super) fn register_volatile(&mut self, def: FunctionDef) -> Result<(), RegistryError> {
+        self.register_entry(def, None, Volatility::Volatile)
     }
 
     // Only the function library's own registration supplies this trusted implementation tag.
+    // Every `BuiltinKernel` is pure; volatile built-ins must use `register_volatile`.
     // Public registration is always opaque, including functions named Plus or lower.
     pub(super) fn register_builtin(&mut self, kernel: BuiltinKernel, def: FunctionDef) -> Result<(), RegistryError> {
-        self.register_entry(def, Some(kernel))
+        self.register_entry(def, Some(kernel), Volatility::Immutable)
     }
 
-    fn register_entry(&mut self, def: FunctionDef, kernel: Option<BuiltinKernel>) -> Result<(), RegistryError> {
+    // Temporarily override the default volatility while `register_all()` registers pure built-ins,
+    // restoring the previous default (`Volatile`) before returning.
+    pub(super) fn with_default_volatility<T>(&mut self, volatility: Volatility, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.default_volatility;
+        self.default_volatility = volatility;
+        let result = f(self);
+        self.default_volatility = previous;
+        result
+    }
+
+    fn register_entry(
+        &mut self,
+        def: FunctionDef,
+        kernel: Option<BuiltinKernel>,
+        volatility: Volatility,
+    ) -> Result<(), RegistryError> {
         let key = def.name.to_ascii_lowercase();
         if self.functions.contains_key(&key) {
             return Err(RegistryError::DuplicateFunction(def.name.clone()));
@@ -208,9 +253,21 @@ impl FunctionRegistry {
             Arc::new(RegisteredFunction {
                 definition: def,
                 kernel,
+                volatility,
             }),
         );
         Ok(())
+    }
+
+    /// Return the registered [`Volatility`] of `name`, if known.
+    pub fn volatility(&self, name: &str) -> Option<Volatility> {
+        self.lookup(name).map(|entry| entry.volatility)
+    }
+
+    /// Return `true` iff `name` is registered and marked [`Volatility::Immutable`].
+    /// Unknown functions and default-registered custom UDFs return `false`.
+    pub fn is_deterministic(&self, name: &str) -> bool {
+        self.volatility(name) == Some(Volatility::Immutable)
     }
 
     pub(crate) fn function_names(&self) -> impl Iterator<Item = &str> {
@@ -499,5 +556,54 @@ mod tests {
             missing.is_empty(),
             "registered scalar functions missing from docs/functions.md: {missing:?}"
         );
+    }
+
+    #[test]
+    fn volatility_defaults_and_builtin_classification() {
+        let mut empty = FunctionRegistry::new();
+        assert_eq!(empty.volatility("missing"), None);
+        assert!(!empty.is_deterministic("missing"));
+        empty
+            .register(FunctionDef {
+                name: "custom_default".into(),
+                arity: Arity::Exact(0),
+                null_handling: NullHandling::Propagate,
+                func: Box::new(|_| Ok(Value::Int(1))),
+            })
+            .unwrap();
+        assert_eq!(empty.volatility("custom_default"), Some(Volatility::Volatile));
+        assert!(!empty.is_deterministic("custom_default"));
+
+        let mut registry = crate::functions::register_all().unwrap();
+        for name in ["rand", "random", "RANDOM", "shuffle", "now"] {
+            assert_eq!(registry.volatility(name), Some(Volatility::Volatile), "{name}");
+            assert!(!registry.is_deterministic(name), "{name}");
+        }
+        for name in ["plus", "abs", "upper", "position", "split_part", "json_array_contains"] {
+            assert_eq!(registry.volatility(name), Some(Volatility::Immutable), "{name}");
+            assert!(registry.is_deterministic(name), "{name}");
+        }
+        // `register_all` must restore the default volatility back to `Volatile`.
+        registry
+            .register(FunctionDef {
+                name: "user_opaque".into(),
+                arity: Arity::Exact(0),
+                null_handling: NullHandling::Propagate,
+                func: Box::new(|_| Ok(Value::Int(2))),
+            })
+            .unwrap();
+        registry
+            .register_with_volatility(
+                FunctionDef {
+                    name: "user_pure".into(),
+                    arity: Arity::Exact(0),
+                    null_handling: NullHandling::Propagate,
+                    func: Box::new(|_| Ok(Value::Int(3))),
+                },
+                Volatility::Immutable,
+            )
+            .unwrap();
+        assert_eq!(registry.volatility("user_opaque"), Some(Volatility::Volatile));
+        assert_eq!(registry.volatility("user_pure"), Some(Volatility::Immutable));
     }
 }

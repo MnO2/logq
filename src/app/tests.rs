@@ -198,7 +198,21 @@ fn write_output(
     let mut bytes = Vec::new();
     let result = match array {
         Some(array) => super::write_json_stream_threaded(&mut bytes, stream, array, "select 1", threads),
-        None => super::write_csv_stream(&mut bytes, stream, "select 1", threads, false, None, None),
+        None => {
+            let static_cols = match &stream {
+                execution::types::ExecutionStream::Batches(batches) => Some(batches.schema().names.clone()),
+                _ => None,
+            };
+            super::write_csv_stream(
+                &mut bytes,
+                stream,
+                "select 1",
+                threads,
+                false,
+                static_cols.as_deref(),
+                None,
+            )
+        }
     };
     (bytes, result)
 }
@@ -758,7 +772,18 @@ fn run_to_bytes(
     match output_mode {
         OutputMode::Json => write_json_stream_threaded(&mut bytes, stream, true, query_str, threads)?,
         OutputMode::Ndjson => write_json_stream_threaded(&mut bytes, stream, false, query_str, threads)?,
-        OutputMode::Csv => write_csv_stream(&mut bytes, stream, query_str, threads, false, None, None)?,
+        OutputMode::Csv => {
+            let static_cols = static_plan_columns(&physical_plan);
+            write_csv_stream(
+                &mut bytes,
+                stream,
+                query_str,
+                threads,
+                false,
+                static_cols.as_deref(),
+                None,
+            )?
+        }
         OutputMode::Table => {
             let static_cols = static_plan_columns(&physical_plan);
             table_output::write_table_stream(&mut bytes, stream, query_str, static_cols.as_deref(), None)?;
@@ -3254,12 +3279,14 @@ fn test_p0_unnest_empty_array_does_not_truncate_remaining_rows() {
             name: "x".into(),
             idx_name: None,
             preserve_source: false,
+            allow_bare_alias: true,
         },
         common::types::Binding {
             path_expr: syntax::ast::PathExpr::new(vec![syntax::ast::PathSegment::AttrName("other".into())]),
             name: "y".into(),
             idx_name: None,
             preserve_source: false,
+            allow_bare_alias: true,
         },
     ];
     let mut proj = ProjectionStream::new(
@@ -3398,6 +3425,8 @@ fn test_row_grace_hash_join_emits_earlier_matches_of_failing_left_row() {
     );
 
     // `SELECT *` over a join forces the row `HashJoinStream` pipeline; 256 KiB budget forces Grace spill.
+    // Even without `IS NOT NULL` guards, `HashJoin` stays eligible and preserves three-valued
+    // `UNKNOWN AND err` semantics whenever `NULL`/`MISSING` keys occur.
     let query = "SELECT * FROM a JOIN b ON a.k = b.k AND a.x > b.y";
     let registry = Arc::new(functions::register_all().unwrap());
     let parsed = parse_query_input(query).unwrap();

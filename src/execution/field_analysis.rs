@@ -445,7 +445,7 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
             // reads fields from the outer table.
             collect_expr_fields(expr, out);
         }
-        Formula::Exists(_) => {}
+        Formula::Exists(_) | Formula::SlotGroupIs(_) => {}
         Formula::Between { expr, lower, upper, .. } => {
             collect_expr_fields(expr, out);
             collect_expr_fields(lower, out);
@@ -457,10 +457,10 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
 /// Handle Named::Expression and Named::Star.
 fn collect_named_fields(named: &Named, out: &mut impl FieldCollector) {
     match named {
-        Named::Expression(expr, _) => {
+        Named::Expression(expr, _) | Named::Hidden(expr, _) => {
             collect_expr_fields(expr, out);
         }
-        Named::Star | Named::StarExcept(_) => {
+        Named::Star | Named::DropHidden(_) | Named::TagSlotGroup(_) | Named::CollapseSlots(_) => {
             out.star();
         }
         Named::QualifiedStar(_) => {
@@ -474,7 +474,9 @@ fn collect_named_fields(named: &Named, out: &mut impl FieldCollector) {
 /// only to `node`'s output columns rather than raw leaf columns.
 fn has_closed_projection(node: &Node) -> bool {
     match node {
-        Node::Map(named_list, source) => !named_list.iter().any(Named::is_wildcard) || has_closed_projection(source),
+        Node::Map(named_list, source) => {
+            !named_list.iter().any(Named::is_non_expression) || has_closed_projection(source)
+        }
         Node::GroupBy(..) => true,
         Node::Filter(source, _)
         | Node::Limit(_, source)
@@ -532,7 +534,7 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
             }
             collect_node_fields(source, out);
         }
-        Node::DataSource(_, _) | Node::Alias(_, _, _) => {
+        Node::DataSource(_, _) | Node::Alias(_, _, _, _) => {
             // Base / scope boundary — `Alias` computes its own independent projection for its child.
         }
         Node::Unnest {
@@ -547,7 +549,7 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
             }
             collect_node_fields(source, out);
         }
-        Node::CrossJoin(left, right) | Node::Union(left, right) => {
+        Node::CrossJoin(left, right) | Node::Union(left, right, _) => {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
         }
@@ -558,7 +560,7 @@ fn collect_node_fields(node: &Node, out: &mut impl FieldCollector) {
             collect_node_fields(right, out);
             collect_formula_fields(condition, out);
         }
-        Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
+        Node::Intersect(left, right, _, _) | Node::Except(left, right, _, _) => {
             collect_node_fields(left, out);
             collect_node_fields(right, out);
         }
@@ -742,8 +744,8 @@ impl ScopedProjections {
 }
 
 struct ScopedCollector<'a> {
-    /// `(alias, preserve_bare)` for every leaf table in the scoped subtree.
-    aliases: &'a [(String, bool)],
+    /// `(alias, preserve_bare, allow_bare_alias)` for every leaf table in the scoped subtree.
+    aliases: &'a [(String, bool, bool)],
     /// `true` when every scoped leaf is a `Node::Alias` (CTE or derived table with its own closed
     /// projection) rather than a dynamic `DataSource`, so outer `SELECT *` can still run in batch.
     allow_star: bool,
@@ -768,32 +770,36 @@ impl FieldCollector for ScopedCollector<'_> {
             self.unsupported = true;
             return;
         };
-        // Qualified path: `alias.field...`
+        // Qualified path: `alias.field...` (or bare whole-alias reference when `allow_bare_alias`).
         if let PathSegment::AttrName(alias) = first {
-            if self.aliases.iter().any(|(a, _)| a == alias) {
-                if path.path_segments.len() < 2 {
+            if let Some((_, _, allow_bare_alias)) = self.aliases.iter().find(|(a, _, _)| a == alias) {
+                if path.path_segments.len() >= 2 {
+                    let stripped = PathExpr::new(path.path_segments[1..].to_vec());
+                    let Some(PathSegment::AttrName(root) | PathSegment::ArrayIndex(root, _)) =
+                        stripped.path_segments.first()
+                    else {
+                        self.unsupported = true;
+                        return;
+                    };
+                    self.projections
+                        .qualified_cols
+                        .entry(alias.clone())
+                        .or_default()
+                        .insert(root.clone());
+                    let proj = self.projections.by_alias.entry(alias.clone()).or_default();
+                    proj.path(&stripped);
+                    if proj.all {
+                        self.unsupported = true;
+                    }
+                    return;
+                }
+                if *allow_bare_alias {
                     // Whole-alias reference (e.g. `SELECT a FROM a JOIN b`) requires row Object.
                     self.unsupported = true;
                     return;
                 }
-                let stripped = PathExpr::new(path.path_segments[1..].to_vec());
-                let Some(PathSegment::AttrName(root) | PathSegment::ArrayIndex(root, _)) =
-                    stripped.path_segments.first()
-                else {
-                    self.unsupported = true;
-                    return;
-                };
-                self.projections
-                    .qualified_cols
-                    .entry(alias.clone())
-                    .or_default()
-                    .insert(root.clone());
-                let proj = self.projections.by_alias.entry(alias.clone()).or_default();
-                proj.path(&stripped);
-                if proj.all {
-                    self.unsupported = true;
-                }
-                return;
+                // Qualifier-only scope (unaliased single-table `FROM it`): bare `it` resolves as
+                // an ordinary row attribute rather than a whole-row Object; fall through below.
             }
         }
         // Bare path: could come from any leaf table with `preserve_bare == true`.
@@ -802,7 +808,7 @@ impl FieldCollector for ScopedCollector<'_> {
             return;
         };
         self.projections.bare_cols.insert(root.clone());
-        for (alias, preserve_bare) in self.aliases {
+        for (alias, preserve_bare, _) in self.aliases {
             if *preserve_bare {
                 let proj = self.projections.by_alias.entry(alias.clone()).or_default();
                 proj.path(path);
@@ -864,13 +870,13 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
         }
     }
 
-    // Collect `(alias, preserve_bare)` for all leaf `DataSource`s under the scoped root,
+    // Collect `(alias, preserve_bare, allow_bare_alias)` for all leaf `DataSource`s under the scoped root,
     // tracking aliases that can be NULL-padded by an enclosing outer join and whether any
     // leaf is a direct `DataSource` (which cannot run `SELECT *` in batch without column pruning).
     fn collect_aliases(
         node: &Node,
         nullable: bool,
-        out: &mut Vec<(String, bool)>,
+        out: &mut Vec<(String, bool, bool)>,
         nullable_aliases: &mut HashSet<String>,
         has_datasource_leaf: &mut bool,
     ) -> bool {
@@ -883,7 +889,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                 if !b.path_expr.path_segments.is_empty() || b.idx_name.is_some() {
                     return false;
                 }
-                if out.iter().any(|(a, _)| a == &b.name) {
+                if out.iter().any(|(a, _, _)| a == &b.name) {
                     // Duplicate aliases in the same join tree stay on row fallback.
                     return false;
                 }
@@ -891,17 +897,17 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
                     nullable_aliases.insert(b.name.clone());
                 }
                 *has_datasource_leaf = true;
-                out.push((b.name.clone(), b.preserve_source));
+                out.push((b.name.clone(), b.preserve_source, b.allow_bare_alias));
                 true
             }
-            Node::Alias(alias, preserve_bare, _) => {
-                if out.iter().any(|(a, _)| a == alias) {
+            Node::Alias(alias, preserve_bare, allow_bare_alias, _) => {
+                if out.iter().any(|(a, _, _)| a == alias) {
                     return false;
                 }
                 if nullable {
                     nullable_aliases.insert(alias.clone());
                 }
-                out.push((alias.clone(), *preserve_bare));
+                out.push((alias.clone(), *preserve_bare, *allow_bare_alias));
                 true
             }
             Node::Filter(source, _)
@@ -958,7 +964,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
         projections: ScopedProjections::default(),
         unsupported: false,
     };
-    for (alias, _) in &aliases {
+    for (alias, _, _) in &aliases {
         collector.projections.by_alias.entry(alias.clone()).or_default();
     }
     collect_node_fields(scoped_root, &mut collector);

@@ -675,7 +675,7 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
             segments.push(PathSegment::AttrName(first_id.to_string()));
             segments.push(PathSegment::AttrName(attr));
         }
-        Some(PathSegment::WildcardAttr) => unreachable!(),
+        Some(PathSegment::WildcardAttr | PathSegment::Hidden(_)) => unreachable!(),
         None => {
             segments.push(PathSegment::AttrName(first_id.to_string()));
         }
@@ -699,7 +699,7 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
                     segments.push(PathSegment::AttrName(name));
                     segments.push(PathSegment::AttrName(attr));
                 }
-                Some(PathSegment::WildcardAttr) => unreachable!(),
+                Some(PathSegment::WildcardAttr | PathSegment::Hidden(_)) => unreachable!(),
                 None => {
                     segments.push(PathSegment::AttrName(name));
                 }
@@ -722,7 +722,7 @@ fn path_expr(i: &str) -> IResult<&str, PathExpr, nom::error::Error<&str>> {
                 PathSegment::AttrName(attr) => {
                     segments.push(PathSegment::AttrName(attr));
                 }
-                PathSegment::WildcardAttr => unreachable!(),
+                PathSegment::WildcardAttr | PathSegment::Hidden(_) => unreachable!(),
             },
         }
     }

@@ -24,10 +24,10 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names}.rs`), `HAVING`, grouped `ORDER BY` & compound aggregate binding (`having.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), unified expression matching & table scoping (`expr_match.rs`), `HAVING`, grouped `ORDER BY`, `DISTINCT` & compound aggregate binding (`having/{mod,compound,distinct_order}.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
-| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`) |
+| `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/`, `setop_schema.rs` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`), and shared generic `UniformProbe` row/batch/spill set-op schema alignment with a 2 MiB default spill cap (`setop_schema.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels/` | Bound scalar expressions for batch projections; typed column kernels (`mod.rs`, `case.rs`, `arithmetic.rs`, `cast.rs`, `string.rs`, `datetime.rs`) with the error frontier |
 | `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `cardinality_tail.rs`, `planner.rs`) |
@@ -133,7 +133,7 @@ bypassing spooling under `LIMIT 0` or single-read queries, and cleaning up on dr
 Comma-join chains of 2 or more tables extract equi-join predicates directly into left-deep
 `HashJoin` trees across all aliases accumulated on the left side.
 
-`logical/having.rs` binds HAVING to the columns of the grouping before ordinary planning. It walks
+`logical/having/` (sharing `logical/expr_match.rs`) binds HAVING to the columns of the grouping before ordinary planning. It walks
 HAVING once from the top and looks up each part as the query writes it (`HavingBinder`), because
 the column that takes its place can have the name of something else (`count(*)` becomes `id` under
 `SELECT id AS x, count(*) AS id ... GROUP BY id`, and `id` becomes `x`):
@@ -143,13 +143,14 @@ the column that takes its place can have the name of something else (`count(*)` 
    rejected. HAVING-only aggregates require explicit GROUP BY when SELECT contains no aggregate,
    matching the current grouped-projection subset rather than silently discarding SELECT expressions.
 2. A name that `GROUP BY ... AS` gives, an expression that GROUP BY names, or a path into one reads
-   the key (`find_group_key`, which SELECT and ORDER BY share). Expressions are the same whatever
-   the case of their function names and whether or not their columns come with the table
-   (`same_expression`); with several tables, `a.k` and `b.k` differ.
+   the key (`expr_match::find_group_key`, which SELECT, HAVING, DISTINCT, and ORDER BY share).
+   Expressions are equivalent regardless of function-name ASCII case, and a column may omit or
+   include its table qualifier only when `FROM` binds a single simple table (`TableScope::bare_table`);
+   in multi-table joins, `t.id`, `u.id`, and bare `id` stay distinct.
 3. The GROUP AS variable reads its column, which is added like a hidden aggregate if it is not
    selected.
-4. Any other name is an output column, the last one if several have it, or else the implicit name of
-   a path (`p` for `GROUP BY o.p`).
+4. Any other name is an output column, the last one if several have it, or else the unambiguous
+   implicit name of a nested path (`p` for `GROUP BY o.p`).
 
 What is left is a planning error (`HavingNotGrouped`): above the grouping such a column would be
 MISSING in every group. No two columns of a grouping have one name; a SELECT list that repeats a name
@@ -161,15 +162,16 @@ columns with one name, as in a query without GROUP BY.
 `logical/order_by.rs` resolves ORDER BY keys against the query block's output as SQL scopes
 them (DuckDB and PostgreSQL agree): a single name is an output column when the SELECT list
 has one by that name, and any other key is an input expression. A key equal to a selected
-path or GROUP BY key, or a path into a column selected under its own name, reads that output
-column. Any other input key of a SELECT list without aggregates or DISTINCT is projected as a
-hidden column after the SELECT list (a name no output column has); `OrderBy` sorts by it and a
-final `Map` above `Limit` keeps the visible columns, so `LIMIT` over `ORDER BY` stays one top-N
-operator and the parallel scan projects the key (`runQuery_orderInput`). Under DISTINCT or an
-aggregate such a key is a planning error (`OrderByNotInDistinct`, `OrderByNotGrouped`).
+path or GROUP BY key, or a path into a non-overwritten selected column (using
+`expr_match::read_from_scoped`), reads that output column. Any other input key of a SELECT list
+without aggregates or DISTINCT is projected as a hidden column after the SELECT list (a name no
+output column has); `OrderBy` sorts by it and a final `Map` above `Limit` keeps the visible
+columns, so `LIMIT` over `ORDER BY` stays one top-N operator and the parallel scan projects the
+key (`runQuery_orderInput`). Under DISTINCT or an aggregate such a key is a planning error
+(`OrderByNotInDistinct`, `OrderByNotGrouped`).
 
-In a grouped query, `having.rs` first rewrites every expression that GROUP BY names, alone or
-inside a larger ORDER BY expression, into the column that holds the key
+In a grouped query, `having/distinct_order.rs` first rewrites every expression that GROUP BY names,
+alone or inside a larger ORDER BY expression, into the column that holds the key
 (`rewrite_order_group_keys`): the output column that returns it, or a hidden column that the
 projection above the grouping passes on, under another name if an output column has the key's.
 Such a hidden column also holds what a position means if a later column replaces the one that stands
@@ -194,8 +196,10 @@ after logical planning:
    and `LIMIT k OFFSET m` (`bound = m + k`) through 1-to-1 `Map`/`Alias` wrappers into
    `UNION ALL` branches (enabling bounded Top-N heaps inside branches and tightening
    existing branch limits), while refusing `UNION` distinct (`Distinct`), `Filter`,
-   `OrderBy`, `GroupBy`, and `LIMIT 0` (`SetOp.unionAll_take_pushdown`,
-   `SetOp.unionAll_offset_limit_pushdown`, and `SetOp.union_distinct_take_pushdown_unsound`).
+   `OrderBy`, `GroupBy`, `LIMIT 0`, and any `SetOpAlignment::DynamicPositional { right_uniform: false, .. }`
+   right branch (whose full-stream schema homogeneity must be observed before deciding positional
+   renaming) (`SetOp.unionAll_take_pushdown`, `SetOp.unionAll_offset_limit_pushdown`, and
+   `SetOp.union_distinct_take_pushdown_unsound`).
 3. **Verified `HAVING` group-key pushdown** (`push_having_below_groupby`): pushes error-free
    `HAVING` group-key conjuncts below `GroupBy` (and below error-free `Map`s, rewriting key
    output names to source paths so downstream join pushdown composes automatically) when
@@ -611,10 +615,13 @@ per-pass / per-partition `Arc<File>` disk reclamation and `TypedColumnBuilder` s
   spill externally (`ungrouped_spill.rs`).
   `MemoryTracker` is lock-free (`AtomicUsize`) with per-reservation chunked local headroom
   (`MemoryReservation::add_buffered` / `flush_headroom`) to avoid cross-core contention.
-- **External `DISTINCT` (`batch_distinct.rs`, `stream/setop.rs`)**: when the seen-key set reaches the spill
-  threshold on either the batch pipeline (`BatchDistinctOperator`) or the row pipeline
-  (`DistinctStream`, covering `SELECT DISTINCT *` and `stdin`), seen keys and remaining rows are
-  hash-partitioned into `P` LZ4-compressed buckets inside one shared `SpillFile`,
+- **External `DISTINCT` (`batch_distinct.rs`, `stream/setop.rs`)**: both the batch pipeline
+  (`BatchDistinctOperator`) and the row pipeline (`DistinctStream`, covering `SELECT DISTINCT *`
+  and `stdin`) gate in-memory seen-key growth through the shared `spill::try_admit_spillable`
+  policy (`spill::hash_index_soft_limit` + `MIN_SPILL_HEADROOM` = 48 KiB) so an outer `UNION`
+  leaves merge/spill headroom for lazily opened sibling or child operators, and release their
+  seen-key table and reservation immediately upon reaching EOF. On overflow, seen keys and
+  remaining rows are hash-partitioned into `P` LZ4-compressed buckets inside one shared `SpillFile`,
   deduplicated independently per bucket (with recursive skew repartitioning), and k-way merged
   by input sequence number (`spillDistinct_eq_dedup`).
 - **External Grace Hash Join (`grace_join.rs`, `batch_hash_join/grace_spill.rs`, `stream/join.rs`)**:
@@ -630,11 +637,18 @@ per-pass / per-partition `Arc<File>` disk reclamation and `TypedColumnBuilder` s
   right rows ordered after all left rows by `(u64::MAX, right_seq)`) using one shared
   `seq > err_seq` cutoff rule so output order and globally earliest residual error match
   in-memory execution (`graceHashJoin_eq_joinSpec`, `fullHashJoin_eq_fullJoinSpec`).
-- **External `INTERSECT` / `EXCEPT` (`batch_setop.rs`)**: when `RightRowBag` outgrows
-  `--max-memory`, both sides are hash-partitioned into `P` LZ4-compressed buckets, evaluated
-  per partition with exact multiset/distinct semantics (`EXCEPT` without `ALL` deduplicates
-  left rows in first-occurrence order), and k-way merged by left sequence number
-  (`partitionedIntersect_eq_intersect`, `partitionedExcept_eq_except`).
+- **External `INTERSECT` / `EXCEPT` (`setop_spill.rs`, `batch_setop.rs`, `stream/setop.rs`)**:
+  both the batch (`BatchSetFilterOperator` / `RightRowBag`) and row (`IntersectStream` /
+  `ExceptStream` / `TrackedSetOpRightBag`) pipelines share `RightKeyIndexBuilder`,
+  `SetFilterMode`, `SetOpLeftPayload`, and `eval_spilled_setop_partition` in `setop_spill.rs`.
+  Each builder derives its soft limit from the query's *currently available* memory while reserving
+  `MIN_SPILL_HEADROOM` (48 KiB) for sibling/downstream merges (`spill::hash_index_soft_limit` /
+  `spill::would_breach_spill_headroom`), transitions to `P` LZ4-compressed hash-partitioned buckets
+  on overflow (with recursive skew repartitioning), evaluates each partition with exact
+  multiset/distinct semantics and dynamic schema alignment (`EXCEPT` without `ALL` deduplicates
+  left rows in first-occurrence order), drops its state immediately upon reaching EOF (`Done`), and
+  k-way merges by left sequence number (`partitionedIntersect_eq_intersect`,
+  `partitionedExcept_eq_except`).
 
 Streaming queries that fit within a tight budget still run below `MIN_HASH_SPILL_BUDGET`
 (128 KiB), whereas stateful hash-spill operators that exceed a budget below 128 KiB, single

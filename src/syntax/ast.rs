@@ -145,6 +145,9 @@ pub enum PathSegment {
     ArrayIndex(String, usize),
     Wildcard,     // [*] — iterate all array elements
     WildcardAttr, // .* — iterate all tuple values
+    /// Planner-synthesized out-of-band hidden key (e.g. dynamic `ORDER BY` sort key) resolved
+    /// strictly against `Record::hidden`, never colliding with any user JSON attribute name.
+    Hidden(String),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash, PartialOrd, Ord)]
@@ -163,6 +166,7 @@ impl PathExpr {
             PathSegment::ArrayIndex(s, _idx) => s.clone(),
             PathSegment::Wildcard => "[*]".to_string(),
             PathSegment::WildcardAttr => ".*".to_string(),
+            PathSegment::Hidden(s) => s.clone(),
         }
     }
 }
@@ -265,6 +269,10 @@ pub(crate) enum Expression {
 impl Expression {
     /// Invoke `f` on every direct child [`Expression`] in evaluation order (not descending into
     /// inner subqueries, which own their own scopes).
+    ///
+    /// Note: this omits non-expression syntax such as `SelectExpression::Star` and argument aliases;
+    /// callers checking structural equivalence must inspect AST variants directly (see
+    /// `logical::expr_match::same_expression`).
     pub(crate) fn for_each_child<'a>(&'a self, mut f: impl FnMut(&'a Expression)) {
         match self {
             Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}

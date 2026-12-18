@@ -443,6 +443,10 @@ impl StarRecordStream {
 }
 
 impl RecordStream for StarRecordStream {
+    fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
+        vec![crate::execution::plan_trace::PlanChild::Batch(self.source.as_ref())]
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         loop {
             if self.batch.is_none() {

@@ -108,7 +108,12 @@ impl BoundExpression {
                         Named::Expression(expression, _) => {
                             Self::bind_scoped(expression, schema, scopes, scope, registry)
                         }
-                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => {
+                        Named::Star
+                        | Named::Hidden(_, _)
+                        | Named::DropHidden(_)
+                        | Named::QualifiedStar(_)
+                        | Named::TagSlotGroup(_)
+                        | Named::CollapseSlots(_) => {
                             unreachable!("planner checks function arguments")
                         }
                     })
@@ -395,6 +400,7 @@ impl BoundFormula {
             Formula::Between { expr, lower, upper, .. } => {
                 BoundExpression::supports(expr) && BoundExpression::supports(lower) && BoundExpression::supports(upper)
             }
+            Formula::SlotGroupIs(_) => false,
         }
     }
 
@@ -467,6 +473,9 @@ impl BoundFormula {
             },
             Formula::InSubquery(..) | Formula::NotInSubquery(..) | Formula::Exists(..) => {
                 unreachable!("subquery formulas are materialized before batch binding")
+            }
+            Formula::SlotGroupIs(_) => {
+                unreachable!("SlotGroupIs requires row-pipeline slot-group provenance")
             }
         }
     }
@@ -664,7 +673,7 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
                 rewrite_expression(lower, scope);
                 rewrite_expression(upper, scope);
             }
-            Formula::Constant(_) | Formula::Exists(_) => {}
+            Formula::Constant(_) | Formula::Exists(_) | Formula::SlotGroupIs(_) => {}
         }
     }
     let mut resolved = expression.clone();

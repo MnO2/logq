@@ -18,7 +18,7 @@ pub(crate) use setop::{DistinctStream, ExceptStream, IntersectStream, UnionStrea
 use super::datasource::RecordRead;
 use super::types::StreamResult;
 use crate::common;
-use crate::common::types::{Value, VariableName, Variables};
+use crate::common::types::{SlotGroupId, Value, VariableName, Variables};
 use crate::syntax::ast;
 use linked_hash_map::LinkedHashMap;
 use std::collections::VecDeque;
@@ -30,6 +30,16 @@ pub struct Record {
     /// row attributes so `SELECT *`, `DISTINCT`, set operations, and output writers
     /// never emit alias wrapper objects or overwrite real fields sharing an alias name.
     scopes: Option<Box<Variables>>,
+    /// Whether bare identifiers may fall back to `scopes` when absent from `variables`.
+    /// Canonicalized to `true` whenever `scopes` is `None`.
+    allow_bare_scopes: bool,
+    /// Out-of-band identity of planner-synthesized internal set-operation slots carried by this
+    /// record (`None` for all user-data records and finalized outputs).
+    slot_group: Option<SlotGroupId>,
+    /// Out-of-band planner-synthesized hidden values (e.g. dynamic `ORDER BY` sort expressions)
+    /// kept completely separate from user `variables` so arbitrary JSON keys (including `\u0000`)
+    /// are never overwritten or stripped.
+    hidden: Option<Box<Variables>>,
 }
 
 impl Record {
@@ -42,6 +52,9 @@ impl Record {
         Record {
             variables,
             scopes: None,
+            allow_bare_scopes: true,
+            slot_group: None,
+            hidden: None,
         }
     }
 
@@ -49,11 +62,60 @@ impl Record {
         Record {
             variables,
             scopes: None,
+            allow_bare_scopes: true,
+            slot_group: None,
+            hidden: None,
         }
     }
 
     pub(crate) fn new_with_variables_and_scopes(variables: Variables, scopes: Option<Box<Variables>>) -> Self {
-        Record { variables, scopes }
+        Record {
+            variables,
+            scopes,
+            allow_bare_scopes: true,
+            slot_group: None,
+            hidden: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slot_group(&self) -> Option<SlotGroupId> {
+        self.slot_group
+    }
+
+    #[inline]
+    pub(crate) fn with_slot_group(mut self, slot_group: Option<SlotGroupId>) -> Self {
+        self.slot_group = slot_group;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn hidden(&self) -> Option<&Variables> {
+        self.hidden.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn into_hidden(self) -> Option<Box<Variables>> {
+        self.hidden
+    }
+
+    #[inline]
+    pub(crate) fn with_hidden(mut self, hidden: Option<Box<Variables>>) -> Self {
+        self.hidden = hidden.filter(|h| !h.is_empty());
+        self
+    }
+
+    #[inline]
+    pub(crate) fn drop_hidden(mut self, names: &[String]) -> Self {
+        if let Some(ref mut h) = self.hidden {
+            for name in names {
+                h.remove(name);
+            }
+            if h.is_empty() {
+                self.hidden = None;
+            }
+        }
+        self
     }
 
     pub(crate) fn into_variables(self) -> Variables {
@@ -64,19 +126,52 @@ impl Record {
         (self.variables, self.scopes)
     }
 
+    pub(crate) fn into_bare_parts(self) -> (Variables, Option<Box<Variables>>) {
+        (self.variables, self.allow_bare_scopes.then_some(self.scopes).flatten())
+    }
+
     #[inline]
     pub(crate) fn scopes(&self) -> Option<&Variables> {
         self.scopes.as_deref()
     }
 
     #[inline]
+    pub(crate) fn allows_bare_scopes(&self) -> bool {
+        self.allow_bare_scopes
+    }
+
+    #[inline]
+    pub(crate) fn bare_scopes(&self) -> Option<&Variables> {
+        if self.allow_bare_scopes {
+            self.scopes.as_deref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_bare_scopes(mut self, allow: bool) -> Self {
+        self.allow_bare_scopes = self.scopes.is_none() || allow;
+        self
+    }
+
+    #[inline]
     pub(crate) fn without_scopes(mut self) -> Self {
         self.scopes = None;
+        self.allow_bare_scopes = true;
         self
     }
 
     pub(crate) fn get(&self, field_name: &ast::PathExpr) -> Value {
-        common::types::get_value_by_path_expr_env(field_name, 0, &self.variables, self.scopes(), None)
+        common::types::get_value_by_path_expr_full(
+            field_name,
+            0,
+            &self.variables,
+            self.scopes(),
+            self.bare_scopes(),
+            None,
+            self.hidden(),
+        )
     }
 
     /// Get a reference to a value for a single-segment path. Returns None for
@@ -84,8 +179,14 @@ impl Record {
     #[inline]
     pub(crate) fn get_ref(&self, field_name: &ast::PathExpr) -> Option<&Value> {
         if field_name.path_segments.len() == 1 {
-            if let ast::PathSegment::AttrName(ref name) = field_name.path_segments[0] {
-                return common::types::scoped_get_env(&self.variables, self.scopes(), None, name);
+            match &field_name.path_segments[0] {
+                ast::PathSegment::AttrName(name) => {
+                    return common::types::scoped_get_env(&self.variables, self.bare_scopes(), None, name);
+                }
+                ast::PathSegment::Hidden(name) => {
+                    return self.hidden.as_deref().and_then(|h| h.get(name));
+                }
+                _ => {}
             }
         }
         None
@@ -100,20 +201,24 @@ impl Record {
 
     pub(crate) fn alias(&mut self, bindings: &[common::types::Binding]) {
         let mut table_scopes: Option<Variables> = None;
+        let mut allow_bare = false;
         for binding in bindings.iter() {
             if binding.path_expr.path_segments.is_empty() && binding.preserve_source {
                 table_scopes
                     .get_or_insert_with(Variables::default)
                     .insert(binding.name.clone(), Value::Object(Box::new(self.variables.clone())));
+                allow_bare |= binding.allow_bare_alias;
             } else {
                 let val = if binding.path_expr.path_segments.is_empty() {
                     Value::Object(Box::new(self.variables.clone()))
                 } else {
-                    common::types::get_value_by_path_expr_env(
+                    common::types::get_value_by_path_expr_full(
                         &binding.path_expr,
                         0,
                         &self.variables,
                         self.scopes(),
+                        self.bare_scopes(),
+                        None,
                         None,
                     )
                 };
@@ -122,6 +227,7 @@ impl Record {
         }
         if let Some(scopes) = table_scopes {
             self.scopes = Some(Box::new(scopes));
+            self.allow_bare_scopes = allow_bare;
         }
     }
 
@@ -162,7 +268,14 @@ impl Record {
             variables.insert(k.clone(), v.clone());
         }
         let scopes = Self::merge_scopes(&self.scopes, &other.scopes);
-        Record { variables, scopes }
+        let allow_bare_scopes = Self::merge_allow_bare(self, other, scopes.is_none());
+        Record {
+            variables,
+            scopes,
+            allow_bare_scopes,
+            slot_group: None,
+            hidden: None,
+        }
     }
 
     /// Merge a preserved outer-join row (`self`) with a NULL-padded unmatched row (`null_other`):
@@ -176,7 +289,21 @@ impl Record {
             }
         }
         let scopes = Self::merge_scopes(&self.scopes, &null_other.scopes);
-        Record { variables, scopes }
+        let allow_bare_scopes = Self::merge_allow_bare(self, null_other, scopes.is_none());
+        Record {
+            variables,
+            scopes,
+            allow_bare_scopes,
+            slot_group: None,
+            hidden: None,
+        }
+    }
+
+    #[inline]
+    fn merge_allow_bare(left: &Record, right: &Record, empty: bool) -> bool {
+        empty
+            || ((left.scopes.is_none() || left.allow_bare_scopes)
+                && (right.scopes.is_none() || right.allow_bare_scopes))
     }
 
     fn merge_scopes(left: &Option<Box<Variables>>, right: &Option<Box<Variables>>) -> Option<Box<Variables>> {

@@ -2,11 +2,104 @@
 
 use super::{Record, RecordStream};
 use crate::common;
-use crate::common::types::{Value, VariableName, Variables};
+use crate::common::types::{SlotCollapseRule, SlotGroupId, Value, VariableName, Variables};
 use crate::execution::types::{EvalEnv, Expression, Formula, Named, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathSegment;
 use std::sync::Arc;
+
+struct CompiledCollapseRule {
+    group_id: SlotGroupId,
+    expected_len: usize,
+    /// Strictly ascending `(source_index, logical_name)` pairs precomputed once from
+    /// `last_occurrence_indices(&rule.logical_names)` at stream construction time.
+    kept_slots: Vec<(usize, String)>,
+}
+
+struct CompiledCollapseTable {
+    rules: Vec<CompiledCollapseRule>,
+}
+
+impl CompiledCollapseTable {
+    fn compile(rules: &[SlotCollapseRule]) -> Self {
+        let compiled = rules
+            .iter()
+            .map(|rule| {
+                let kept_slots = common::last_occurrence_indices(&rule.logical_names, String::as_str)
+                    .into_iter()
+                    .map(|idx| (idx, rule.logical_names[idx].clone()))
+                    .collect();
+                CompiledCollapseRule {
+                    group_id: rule.group_id,
+                    expected_len: rule.logical_names.len(),
+                    kept_slots,
+                }
+            })
+            .collect();
+        Self { rules: compiled }
+    }
+
+    #[inline]
+    fn find(&self, gid: SlotGroupId) -> Option<&CompiledCollapseRule> {
+        self.rules.iter().find(|r| r.group_id == gid)
+    }
+
+    /// Move-based collapse for the `CollapseSlots`-only fast path (zero per-record index
+    /// recomputation and zero intermediate value cloning).
+    fn collapse_owned(&self, record: Record) -> Record {
+        let Some(rule) = record.slot_group().and_then(|gid| self.find(gid)) else {
+            return record.without_scopes();
+        };
+        let (vars, _) = record.into_parts();
+        if vars.len() != rule.expected_len {
+            return Record::new_with_variables(vars);
+        }
+        let mut out = Variables::with_capacity(rule.kept_slots.len());
+        let mut kept = rule.kept_slots.iter().peekable();
+        for (idx, (_, value)) in vars.into_iter().enumerate() {
+            if let Some(&&(kept_idx, ref name)) = kept.peek() {
+                if idx == kept_idx {
+                    out.insert(name.clone(), value);
+                    kept.next();
+                }
+            } else {
+                break;
+            }
+        }
+        Record::new_with_variables(out)
+    }
+
+    /// Borrowed collapse for general projection loops, writing into `out` and returning the
+    /// `slot_group` to attach to the output record.
+    fn collapse_into(&self, record: &Record, out: &mut Variables) -> Option<SlotGroupId> {
+        let vars = record.to_variables();
+        if let Some(rule) = record.slot_group().and_then(|gid| self.find(gid)) {
+            if vars.len() == rule.expected_len {
+                let mut kept = rule.kept_slots.iter().peekable();
+                for (idx, value) in vars.values().enumerate() {
+                    if let Some(&&(kept_idx, ref name)) = kept.peek() {
+                        if idx == kept_idx {
+                            out.insert(name.clone(), value.clone());
+                            kept.next();
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                for (k, v) in vars.iter() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            None
+        } else {
+            for (k, v) in vars.iter() {
+                out.insert(k.clone(), v.clone());
+            }
+            record.slot_group()
+        }
+    }
+}
 
 pub struct MapStream {
     pub(crate) named_list: Vec<Named>,
@@ -16,8 +109,15 @@ pub struct MapStream {
     pub(crate) registry: Arc<FunctionRegistry>,
     simple_projection: bool,
     is_star_only: bool,
-    /// Pre-computed (source_field, output_column) pairs for simple_projection fast path
-    projection_map: Vec<(String, String)>,
+    tag_slot_group_only: Option<SlotGroupId>,
+    collapse_slots_only: Option<CompiledCollapseTable>,
+    /// Pre-compiled collapse tables aligned by index with `named_list` (empty when `named_list`
+    /// contains no `Named::CollapseSlots`, avoiding allocation on ordinary projections).
+    compiled_collapses: Vec<Option<CompiledCollapseTable>>,
+    drop_hidden_only: Option<Vec<String>>,
+    /// Pre-computed `(source_field, output_column, is_last_use)` triples for the
+    /// `simple_projection` fast path so per-row lookup runs in O(n) instead of scanning forward.
+    projection_map: Vec<(String, String, bool)>,
 }
 
 impl MapStream {
@@ -32,7 +132,12 @@ impl MapStream {
             .enumerate()
             .map(|(idx, named)| match named {
                 Named::Expression(_, name_opt) => Some(name_opt.clone().unwrap_or_else(|| common::unnamed_column(idx))),
-                Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => None,
+                Named::Star
+                | Named::Hidden(_, _)
+                | Named::DropHidden(_)
+                | Named::QualifiedStar(_)
+                | Named::TagSlotGroup(_)
+                | Named::CollapseSlots(_) => None,
             })
             .collect();
         // Pre-compute: can we use the move-based fast path?
@@ -47,21 +152,66 @@ impl MapStream {
             });
         // Also check for pure SELECT * (single Star, no extra variables)
         let is_star_only = variables.is_empty() && named_list.len() == 1 && matches!(&named_list[0], Named::Star);
-        // Pre-compute (source_field, output_column) pairs for simple_projection
-        let projection_map: Vec<(String, String)> = if simple_projection {
-            named_list
+        let tag_slot_group_only = if variables.is_empty() && named_list.len() == 1 {
+            match &named_list[0] {
+                Named::TagSlotGroup(gid) => Some(*gid),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let collapse_slots_only = if variables.is_empty() && named_list.len() == 1 {
+            match &named_list[0] {
+                Named::CollapseSlots(rules) => Some(CompiledCollapseTable::compile(rules)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let compiled_collapses =
+            if collapse_slots_only.is_none() && named_list.iter().any(|n| matches!(n, Named::CollapseSlots(_))) {
+                named_list
+                    .iter()
+                    .map(|n| match n {
+                        Named::CollapseSlots(rules) => Some(CompiledCollapseTable::compile(rules)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let drop_hidden_only = if variables.is_empty() && named_list.len() == 1 {
+            match &named_list[0] {
+                Named::DropHidden(names) => Some(names.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Pre-compute `(source_field, output_column, is_last_use)` for `simple_projection`.
+        let projection_map: Vec<(String, String, bool)> = if simple_projection {
+            let mut pairs: Vec<(String, String, bool)> = named_list
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, named)| {
                     if let Named::Expression(Expression::Variable(pe), _) = named {
                         if let PathSegment::AttrName(ref field_name) = pe.path_segments[0] {
                             let out_name = column_names[idx].as_ref().unwrap().clone();
-                            return Some((field_name.clone(), out_name));
+                            return Some((field_name.clone(), out_name, true));
                         }
                     }
                     None
                 })
-                .collect()
+                .collect();
+            if pairs.len() > 1 {
+                let mut seen: hashbrown::HashSet<&str> = hashbrown::HashSet::with_capacity(pairs.len());
+                for (src_field, _, is_last_use) in pairs.iter_mut().rev() {
+                    if !seen.insert(src_field.as_str()) {
+                        *is_last_use = false;
+                    }
+                }
+            }
+            pairs
         } else {
             Vec::new()
         };
@@ -73,6 +223,10 @@ impl MapStream {
             registry,
             simple_projection,
             is_star_only,
+            tag_slot_group_only,
+            collapse_slots_only,
+            compiled_collapses,
+            drop_hidden_only,
             projection_map,
         }
     }
@@ -94,26 +248,39 @@ impl RecordStream for MapStream {
                 return Ok(Some(record.without_scopes()));
             }
 
+            // Fast path: stamp internal slot-group provenance without rebuilding field maps.
+            if let Some(gid) = self.tag_slot_group_only {
+                return Ok(Some(record.without_scopes().with_slot_group(Some(gid))));
+            }
+
+            // Fast path: drop out-of-band hidden sort keys in place without touching user columns.
+            if let Some(ref names) = self.drop_hidden_only {
+                return Ok(Some(record.without_scopes().drop_hidden(names)));
+            }
+
+            // Fast path: collapse planner-tagged internal slots strictly by out-of-band `SlotGroupId`,
+            // leaving untagged user records (even those sharing internal key names) untouched.
+            if let Some(ref table) = self.collapse_slots_only {
+                return Ok(Some(table.collapse_owned(record)));
+            }
+
             // Fast path: all expressions are simple variable projections, no merge needed.
             if self.simple_projection {
                 // Move values out of the source in SELECT-list order, falling back to table-alias
                 // scopes for whole-alias projections (e.g. `SELECT a FROM a JOIN b`).
-                let (mut source_vars, mut source_scopes) = record.into_parts();
+                let (mut source_vars, mut source_scopes) = record.into_bare_parts();
                 let mut out = Variables::with_capacity(self.projection_map.len());
-                for (index, (src_field, out_name)) in self.projection_map.iter().enumerate() {
-                    let repeated = self.projection_map[index + 1..]
-                        .iter()
-                        .any(|(source, _)| source == src_field);
-                    let v = if repeated {
+                for (src_field, out_name, is_last_use) in &self.projection_map {
+                    let v = if *is_last_use {
+                        source_vars
+                            .remove(src_field)
+                            .or_else(|| source_scopes.as_deref_mut().and_then(|s| s.remove(src_field)))
+                            .unwrap_or(Value::Missing)
+                    } else {
                         source_vars
                             .get(src_field)
                             .or_else(|| source_scopes.as_deref().and_then(|s| s.get(src_field)))
                             .cloned()
-                            .unwrap_or(Value::Missing)
-                    } else {
-                        source_vars
-                            .remove(src_field)
-                            .or_else(|| source_scopes.as_deref_mut().and_then(|s| s.remove(src_field)))
                             .unwrap_or(Value::Missing)
                     };
                     out.insert(out_name.clone(), v);
@@ -127,10 +294,16 @@ impl RecordStream for MapStream {
             } else {
                 Some(&self.variables)
             };
-            let env = EvalEnv::new(record_vars, record.scopes(), scope);
+            let env = EvalEnv::new(record_vars, record.scopes(), scope)
+                .with_bare_scopes(record.allows_bare_scopes())
+                .with_hidden(record.hidden())
+                .with_slot_group(record.slot_group());
 
             let mut out = Variables::with_capacity(self.named_list.len());
             let mut synthetic_star_idx = 0usize;
+            let mut out_slot_group = None;
+            let mut added_hidden: Option<Variables> = None;
+            let mut drop_hidden_names: Vec<&[String]> = Vec::new();
             for (idx, named) in self.named_list.iter().enumerate() {
                 match named {
                     Named::Expression(expr, _) => {
@@ -139,32 +312,61 @@ impl RecordStream for MapStream {
                         out.insert(name, v);
                     }
                     Named::Star => {
+                        out_slot_group = record.slot_group();
                         for (k, v) in record.to_variables().iter() {
                             out.insert(k.clone(), v.clone());
                         }
                     }
-                    Named::StarExcept(excluded) => {
+                    Named::Hidden(expr, name) => {
+                        let v = expr.expression_value_in_env(env, &self.registry)?;
+                        added_hidden
+                            .get_or_insert_with(Variables::default)
+                            .insert(name.clone(), v);
+                    }
+                    Named::DropHidden(names) => {
+                        out_slot_group = record.slot_group();
                         for (k, v) in record.to_variables().iter() {
-                            if !excluded.iter().any(|name| name == k) {
-                                out.insert(k.clone(), v.clone());
-                            }
+                            out.insert(k.clone(), v.clone());
                         }
+                        drop_hidden_names.push(names.as_slice());
+                    }
+                    Named::TagSlotGroup(gid) => {
+                        out_slot_group = Some(*gid);
+                        for (k, v) in record.to_variables().iter() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Named::CollapseSlots(_) => {
+                        let table = self.compiled_collapses[idx]
+                            .as_ref()
+                            .expect("compiled collapse table for CollapseSlots item");
+                        out_slot_group = table.collapse_into(&record, &mut out);
                     }
                     Named::QualifiedStar(prefix) => {
                         let target = if let [PathSegment::AttrName(alias)] = prefix.path_segments.as_slice() {
                             if let Some(scoped_val) = record.scopes().and_then(|s| s.get(alias.as_str())) {
                                 scoped_val.clone()
                             } else {
-                                common::types::get_value_by_path_expr_env(
+                                common::types::get_value_by_path_expr_full(
                                     prefix,
                                     0,
                                     record_vars,
                                     record.scopes(),
+                                    record.bare_scopes(),
                                     scope,
+                                    None,
                                 )
                             }
                         } else {
-                            common::types::get_value_by_path_expr_env(prefix, 0, record_vars, record.scopes(), scope)
+                            common::types::get_value_by_path_expr_full(
+                                prefix,
+                                0,
+                                record_vars,
+                                record.scopes(),
+                                record.bare_scopes(),
+                                scope,
+                                None,
+                            )
                         };
                         match target {
                             Value::Object(fields) => {
@@ -190,7 +392,27 @@ impl RecordStream for MapStream {
                 }
             }
 
-            Ok(Some(Record::new_with_variables(out)))
+            let mut out_hidden = record.into_hidden();
+            if let Some(added) = added_hidden {
+                let target = out_hidden.get_or_insert_with(|| Box::new(Variables::default()));
+                for (k, v) in added {
+                    target.insert(k, v);
+                }
+            }
+            if !drop_hidden_names.is_empty() {
+                if let Some(ref mut hidden) = out_hidden {
+                    for names in drop_hidden_names {
+                        for name in names {
+                            hidden.remove(name);
+                        }
+                    }
+                }
+            }
+            Ok(Some(
+                Record::new_with_variables(out)
+                    .with_slot_group(out_slot_group)
+                    .with_hidden(out_hidden),
+            ))
         } else {
             Ok(None)
         }
@@ -222,15 +444,11 @@ impl RecordStream for LimitStream {
         if self.curr >= self.row_count {
             return Ok(None);
         }
-
-        while let Some(record) = self.source.next()? {
-            if self.curr < self.row_count {
-                self.curr += 1;
-                return Ok(Some(record));
-            }
+        let next = self.source.next()?;
+        if next.is_some() {
+            self.curr += 1;
         }
-
-        Ok(None)
+        Ok(next)
     }
 
     fn close(&self) {
@@ -329,7 +547,10 @@ impl RecordStream for FilterStream {
         while let Some(record) = self.source.next()? {
             let vars = record.to_variables();
             let scope = if self.has_scope { Some(&self.variables) } else { None };
-            let env = EvalEnv::new(vars, record.scopes(), scope);
+            let env = EvalEnv::new(vars, record.scopes(), scope)
+                .with_bare_scopes(record.allows_bare_scopes())
+                .with_hidden(record.hidden())
+                .with_slot_group(record.slot_group());
             let passed = match &self.formula {
                 Some(formula) => formula.evaluate_in_env(env, &self.registry)? == Some(true),
                 None => {
@@ -563,12 +784,14 @@ impl RecordStream for UnnestStream {
             } else {
                 Some(&self.variables)
             };
-            let val = common::types::get_value_by_path_expr_env(
+            let val = common::types::get_value_by_path_expr_full(
                 &self.path,
                 0,
                 record.to_variables(),
                 record.scopes(),
+                record.bare_scopes(),
                 outer_scope,
+                None,
             );
             let candidates: Vec<(Value, Value)> = match val {
                 Value::Array(items) => items
@@ -583,7 +806,8 @@ impl RecordStream for UnnestStream {
             for (elem, idx_val) in candidates {
                 let candidate = self.augment(&record, elem, idx_val);
                 let keep = if let Some(ref cond) = self.condition {
-                    let env = EvalEnv::new(candidate.to_variables(), candidate.scopes(), outer_scope);
+                    let env = EvalEnv::new(candidate.to_variables(), candidate.scopes(), outer_scope)
+                        .with_bare_scopes(candidate.allows_bare_scopes());
                     cond.evaluate_in_env(env, &self.registry)? == Some(true)
                 } else {
                     true

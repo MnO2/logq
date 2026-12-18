@@ -167,15 +167,15 @@ pub(crate) fn explain_lines(plan: &Node, batch: bool) -> Vec<String> {
             | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::Distinct(source)
-            | Node::Alias(_, _, source)
+            | Node::Alias(_, _, _, source)
             | Node::Unnest { source, .. } => walk(source, batch, lines),
             Node::CrossJoin(left, right)
             | Node::LeftJoin(left, right, _)
             | Node::RightJoin(left, right, _)
             | Node::FullJoin(left, right, _)
-            | Node::Union(left, right)
-            | Node::Intersect(left, right, _)
-            | Node::Except(left, right, _) => {
+            | Node::Union(left, right, _)
+            | Node::Intersect(left, right, _, _)
+            | Node::Except(left, right, _, _) => {
                 walk(left, batch, lines);
                 walk(right, batch, lines);
             }
@@ -218,7 +218,7 @@ pub(crate) fn bucket_join_source(
         options,
     };
     match build_tables(spec.left, spec.right, &left_keys, right_keys, spec.join_type, ctx) {
-        Some((left_table, right_table)) => Ok(BucketJoinSource::new(
+        Some((left_table, right_table, left_plan, right_plan)) => Ok(BucketJoinSource::new(
             left_table,
             right_table,
             crate::execution::batch_hash_join::JoinProbeSpec {
@@ -229,7 +229,8 @@ pub(crate) fn bucket_join_source(
                 variables: variables.clone(),
                 registry: registry.clone(),
             },
-        )),
+        )
+        .with_plans(left_plan, right_plan)),
         None if hook() == Some(Hook::RequireLeft) => Err(Some(CreateStreamError::Stream(Box::new(
             StreamError::General("LOGQ_JOIN_BUILD=require-left: the left-side build did not complete".into()),
         )))),
@@ -245,7 +246,12 @@ fn build_tables(
     right_keys: Vec<PathExpr>,
     join_type: LogicalJoinType,
     ctx: crate::execution::types::BatchPlanCtx<'_>,
-) -> Option<(Arc<HashJoinTable>, Arc<HashJoinTable>)> {
+) -> Option<(
+    Arc<HashJoinTable>,
+    Arc<HashJoinTable>,
+    crate::execution::plan_trace::CapturedPlan,
+    crate::execution::plan_trace::CapturedPlan,
+)> {
     let tracker = HashJoinTable::build_tracker(ctx.options.memory.clone());
     let is_left_outer = matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right);
 
@@ -254,7 +260,7 @@ fn build_tables(
     let left_stream = left
         .try_get_batch_limited(ctx.variables, ctx.registry, left_fields.as_deref(), None, ctx.options)?
         .ok()?;
-    let left_table = HashJoinTable::build_in_with_unmatched_with_threads(
+    let (left_table, left_plan) = HashJoinTable::build_in_with_plan(
         left_stream,
         left_keys,
         tracker.clone(),
@@ -288,8 +294,8 @@ fn build_tables(
             ))
         }
     };
-    let right_table = HashJoinTable::build_bucketed(tagged, &left_table, tracker).ok()?;
-    Some((left_table, right_table))
+    let (right_table, right_plan) = HashJoinTable::build_bucketed_with_plan(tagged, &left_table, tracker).ok()?;
+    Some((left_table, right_table, left_plan, right_plan))
 }
 
 #[cfg(test)]

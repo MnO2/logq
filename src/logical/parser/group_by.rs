@@ -10,11 +10,20 @@ use crate::logical::{aggregate_input, having, types};
 use crate::syntax::ast::{self, PathExpr, PathSegment};
 use hashbrown::{HashMap, HashSet};
 
+pub(super) struct ResolvedGroupKey {
+    pub(super) name: String,
+    pub(super) expr: types::Expression,
+    /// Whether a bare single-segment `SELECT` column matching `name` may bind to this key.
+    /// False for table-qualified keys in a multi-table `JOIN` without an explicit `GROUP BY ... AS`
+    /// or `SELECT`-alias substitution, so bare `x` does not accidentally match `GROUP BY t.x`.
+    pub(super) bare_name_allowed: bool,
+}
+
 pub(super) struct SelectPlanState {
     pub(super) named_aggregates: Vec<types::NamedAggregate>,
     pub(super) named_list: Vec<types::Named>,
     pub(super) non_aggregates: Vec<types::Named>,
-    pub(super) resolved_group_by: Vec<(String, types::Expression)>,
+    pub(super) resolved_group_by: Vec<ResolvedGroupKey>,
     /// Output column names in the exact order written in the user's `SELECT` clause,
     /// used to resolve positional `ORDER BY 1, 2` even when aggregates precede group keys.
     pub(super) select_output_names: Vec<String>,
@@ -85,24 +94,60 @@ fn check_contains_group_as_var(named_list: &[types::Named], group_as_var: &str) 
     })
 }
 
-fn matching_group_by_var(named: &Named, resolved_group_by: &[(String, types::Expression)]) -> Option<String> {
+fn logical_expr_eq_scoped(a: &types::Expression, b: &types::Expression, bare_table: Option<&str>) -> bool {
+    match (a, b) {
+        (types::Expression::Variable(pa), types::Expression::Variable(pb)) => {
+            crate::logical::expr_match::strip_bare_table(pa, bare_table)
+                == crate::logical::expr_match::strip_bare_table(pb, bare_table)
+        }
+        (types::Expression::Function(na, args_a), types::Expression::Function(nb, args_b)) => {
+            na.eq_ignore_ascii_case(nb)
+                && args_a.len() == args_b.len()
+                && args_a.iter().zip(args_b.iter()).all(|(la, lb)| match (la, lb) {
+                    (types::Named::Expression(ea, _), types::Named::Expression(eb, _)) => {
+                        logical_expr_eq_scoped(ea, eb, bare_table)
+                    }
+                    _ => la == lb,
+                })
+        }
+        (types::Expression::Cast(ea, ta), types::Expression::Cast(eb, tb)) => {
+            ta == tb && logical_expr_eq_scoped(ea, eb, bare_table)
+        }
+        (types::Expression::Coalesce(la), types::Expression::Coalesce(lb)) => {
+            la.len() == lb.len()
+                && la
+                    .iter()
+                    .zip(lb.iter())
+                    .all(|(ea, eb)| logical_expr_eq_scoped(ea, eb, bare_table))
+        }
+        (types::Expression::NullIf(la1, la2), types::Expression::NullIf(lb1, lb2)) => {
+            logical_expr_eq_scoped(la1, lb1, bare_table) && logical_expr_eq_scoped(la2, lb2, bare_table)
+        }
+        _ => a == b,
+    }
+}
+
+fn matching_group_by_var(
+    named: &Named,
+    resolved_group_by: &[ResolvedGroupKey],
+    bare_table: Option<&str>,
+) -> Option<String> {
     let Named::Expression(expr, _) = named else {
         return None;
     };
-    if let Some((name, _)) = resolved_group_by.iter().find(|(_, gb_expr)| gb_expr == expr) {
-        return Some(name.clone());
+    if let Some(key) = resolved_group_by
+        .iter()
+        .find(|key| logical_expr_eq_scoped(&key.expr, expr, bare_table))
+    {
+        return Some(key.name.clone());
     }
     if let types::Expression::Variable(path_expr) = expr {
-        if let Some(PathSegment::AttrName(s)) = path_expr.path_segments.last() {
-            if path_expr.path_segments.len() == 1 {
-                if let Some((name, _)) = resolved_group_by.iter().find(|(name, _)| name == s) {
-                    return Some(name.clone());
-                }
-            }
-            if let Some((name, _)) = resolved_group_by.iter().find(|(name, gb_expr)| {
-                name == s && matches!(gb_expr, types::Expression::Variable(gb_path) if gb_path == path_expr)
-            }) {
-                return Some(name.clone());
+        if let [PathSegment::AttrName(s)] = path_expr.path_segments.as_slice() {
+            if let Some(key) = resolved_group_by
+                .iter()
+                .find(|key| key.bare_name_allowed && key.name == *s)
+            {
+                return Some(key.name.clone());
             }
         }
     }
@@ -114,6 +159,8 @@ pub(super) fn resolve_group_by_keys(
     select_clause: &ast::SelectClause,
     group_by: &ast::GroupByExpression,
     referenced_input_columns: &HashSet<String>,
+    table_aliases: &HashSet<String>,
+    bare_table: Option<&str>,
     state: &mut SelectPlanState,
 ) -> ParseResult<()> {
     // Collect aliased non-aggregate SELECT expressions so `GROUP BY <select_alias>`
@@ -158,26 +205,47 @@ pub(super) fn resolve_group_by_keys(
             }
         }
 
+        let is_distinct_qualified = matches!(
+            &expr,
+            types::Expression::Variable(path_expr)
+                if crate::logical::expr_match::is_self_named_qualified(path_expr, bare_table)
+                    || (bare_table.is_none()
+                        && path_expr.path_segments.len() >= 2
+                        && matches!(
+                            path_expr.path_segments.first(),
+                            Some(PathSegment::AttrName(first)) if table_aliases.contains(first)
+                        ))
+        );
+        let bare_name_allowed = substituted_alias.is_some() || r.as_clause.is_some() || !is_distinct_qualified;
+
         let key_name = if let Some(alias) = substituted_alias {
             alias
         } else if let Some(alias) = &r.as_clause {
             alias.clone()
-        } else if let Some((_, select_alias)) = select_expr_to_alias.iter().find(|(se, _)| se == &expr) {
+        } else if let Some((_, select_alias)) = select_expr_to_alias
+            .iter()
+            .find(|(se, _)| logical_expr_eq_scoped(se, &expr, bare_table))
+        {
             select_alias.clone()
         } else {
             match &expr {
                 types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
                     PathSegment::AttrName(s) => s.clone(),
-                    PathSegment::ArrayIndex(_, _) | PathSegment::Wildcard | PathSegment::WildcardAttr => {
-                        unnamed_column(position)
-                    }
+                    PathSegment::ArrayIndex(_, _)
+                    | PathSegment::Wildcard
+                    | PathSegment::WildcardAttr
+                    | PathSegment::Hidden(_) => unnamed_column(position),
                 },
                 _ => unnamed_column(position),
             }
         };
 
         let named = types::Named::Expression(expr.clone(), Some(key_name.clone()));
-        state.resolved_group_by.push((key_name, expr));
+        state.resolved_group_by.push(ResolvedGroupKey {
+            name: key_name,
+            expr,
+            bare_name_allowed,
+        });
         state.non_aggregates.push(named.clone());
         state.named_list.push(named);
     }
@@ -246,6 +314,7 @@ pub(super) fn bind_select_clause(
     root: types::Node,
     select_clause: ast::SelectClause,
     group_by_opt: Option<&ast::GroupByExpression>,
+    bare_table: Option<&str>,
     aggregate_inputs: &mut aggregate_input::InputSlots,
     state: &mut SelectPlanState,
 ) -> ParseResult<types::Node> {
@@ -295,7 +364,7 @@ pub(super) fn bind_select_clause(
                                 continue;
                             }
                         }
-                        let Some(key_name) = matching_group_by_var(&named, &state.resolved_group_by) else {
+                        let Some(key_name) = matching_group_by_var(&named, &state.resolved_group_by, bare_table) else {
                             return Err(ParseError::GroupByFieldsMismatch);
                         };
                         state.select_output_names.push(key_name);
@@ -332,16 +401,10 @@ pub(super) fn bind_select_clause(
                     }
                 }
                 ast::ValueConstructor::ArrayConstructor(ac) => {
-                    for (idx, val_expr) in ac.values.iter().enumerate() {
+                    let names = super::array_constructor_names(&ac.values);
+                    for (val_expr, name) in ac.values.iter().zip(names) {
                         let e = parse_value_expression_ctx(plan_ctx, val_expr)?;
-                        let name = match &*e {
-                            types::Expression::Variable(path_expr) => match path_expr.path_segments.last().unwrap() {
-                                ast::PathSegment::AttrName(s) => Some(s.clone()),
-                                _ => Some(unnamed_column(idx)),
-                            },
-                            _ => Some(unnamed_column(idx)),
-                        };
-                        state.named_list.push(types::Named::Expression(*e, name));
+                        state.named_list.push(types::Named::Expression(*e, Some(name)));
                     }
                 }
             }
@@ -378,7 +441,7 @@ pub(super) fn apply_group_by_and_having(
         let fields: Vec<PathExpr> = state
             .resolved_group_by
             .iter()
-            .map(|(name, _)| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
+            .map(|key| PathExpr::new(vec![PathSegment::AttrName(key.name.clone())]))
             .collect();
 
         if state.non_aggregates.iter().any(|n| matches!(n, types::Named::Star))
@@ -428,8 +491,13 @@ fn is_match_group_by_fields(variables: &[ast::PathExpr], named_list: &[types::Na
                     }
                 }
             }
-            types::Named::QualifiedStar(_) => return false,
-            types::Named::Star | types::Named::StarExcept(_) => {
+            types::Named::Hidden(_, _)
+            | types::Named::QualifiedStar(_)
+            | types::Named::TagSlotGroup(_)
+            | types::Named::CollapseSlots(_) => {
+                return false;
+            }
+            types::Named::Star | types::Named::DropHidden(_) => {
                 if file_format == "elb" {
                     for field_name in execution::datasource::ClassicLoadBalancerLogField::field_names().iter() {
                         b.insert(PathExpr::new(vec![PathSegment::AttrName(field_name.clone())]));

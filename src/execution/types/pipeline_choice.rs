@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::common::types::{DataSource, Variables};
-use crate::common::{row_count, unnamed_column};
+use crate::common::{dedup_last_occurrence, row_count, unnamed_column};
 use crate::execution::batch::BatchStream;
 use crate::execution::batch_project::BatchExpressionOperator;
 use crate::execution::field_analysis::JsonProjection;
@@ -19,6 +19,22 @@ struct StarPlan<'a> {
     order: Option<(&'a [PathExpr], &'a [Ordering])>,
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+/// Static uniformity of the column-name sequence emitted by a batch-executed [`Node`] across
+/// successive [`ColumnBatch`]es.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchSchemaShape {
+    /// Every emitted batch carries these exact column names in this exact order.
+    Fixed(Vec<String>),
+    /// Every emitted batch from one execution carries the same column names (e.g. a single scan
+    /// or a join over uniform inputs), though the exact projected list is not tracked here.
+    UniformOpaque,
+    /// Successive batches may carry differing column names or widths (e.g. a heterogeneous
+    /// `UNION ALL` or runtime `DynamicPositional` union). Operators that freeze `schema()` or
+    /// `scopes()` at construction (`ScopedBatchStream`, `BatchHashJoinOperator`,
+    /// `BatchOrderByOperator`, wildcard `Map`, and streaming CSV) must fall back to row execution.
+    Varying,
 }
 
 impl Node {
@@ -293,10 +309,7 @@ impl Node {
                 source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
             Node::Limit(_, source) => {
-                let join_may_spill = source.has_hash_join()
-                    && (max_memory.is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
-                        || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
-                if source.prefix_requires_row_scan() && !join_may_spill {
+                if source.limit_requires_row_prefix(max_memory) {
                     return Err(BatchFallback {
                         node: "Limit",
                         reason: "prefix LIMIT keeps expression evaluation and JSON parsing demand-driven".into(),
@@ -313,7 +326,7 @@ impl Node {
                         reason: "nested sort keys require row path evaluation".into(),
                     });
                 }
-                if source.contains_union() && source.static_batch_output_names().is_none() {
+                if source.has_varying_batch_schema() {
                     return Err(BatchFallback {
                         node: "OrderBy",
                         reason: "UNION with dynamic or differing branch schemas requires row sort".into(),
@@ -329,10 +342,17 @@ impl Node {
                         reason: "unsupported projection expression (subquery or wildcard scope)".to_string(),
                     });
                 }
-                if named_list.iter().any(Named::is_wildcard) && matches!(source.as_ref(), Node::DataSource(..)) {
+                if named_list.iter().any(Named::is_non_expression) && matches!(source.as_ref(), Node::DataSource(..)) {
                     return Err(BatchFallback {
                         node: "Map",
                         reason: "bare SELECT * avoids a column-to-row round trip".to_string(),
+                    });
+                }
+                if named_list.iter().any(Named::is_non_expression) && source.has_varying_batch_schema() {
+                    return Err(BatchFallback {
+                        node: "Map",
+                        reason: "wildcard projection over dynamic or differing UNION schemas requires row execution"
+                            .to_string(),
                     });
                 }
                 source.batch_support_with_memory(projected_json, scoped, variables, max_memory)
@@ -384,10 +404,16 @@ impl Node {
                         reason: "unsupported join residual predicate".to_string(),
                     });
                 }
+                if left.has_varying_batch_schema() || right.has_varying_batch_schema() {
+                    return Err(BatchFallback {
+                        node: "HashJoin",
+                        reason: "join input with varying batch schema requires row execution".to_string(),
+                    });
+                }
                 left.batch_support_with_memory(projected_json, scoped, variables, max_memory)?;
                 right.batch_support_with_memory(projected_json, scoped, variables, max_memory)
             }
-            Node::Union(left, right) | Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
+            Node::Union(left, right, _) | Node::Intersect(left, right, _, _) | Node::Except(left, right, _, _) => {
                 // Each branch of a set operation is an independent query with its own
                 // required JSON / scoped projections.
                 let left_proj = left.required_json_projection(variables);
@@ -397,11 +423,17 @@ impl Node {
                 let right_scoped = crate::execution::field_analysis::extract_scoped_projections(right);
                 right.batch_support_with_memory(right_proj.is_some(), right_scoped.as_ref(), variables, max_memory)
             }
-            Node::Alias(alias, _, child) => {
+            Node::Alias(alias, _, _, child) => {
                 if !scoped.is_some_and(|sp| sp.by_alias.contains_key(alias)) {
                     return Err(BatchFallback {
                         node: "Alias",
                         reason: "aliased CTE or subquery requires explicit column projection".to_string(),
+                    });
+                }
+                if child.has_varying_batch_schema() {
+                    return Err(BatchFallback {
+                        node: "Alias",
+                        reason: "aliased input with varying batch schema requires row execution".to_string(),
                     });
                 }
                 let child_proj = child.required_json_projection(variables);
@@ -428,7 +460,7 @@ impl Node {
             | Node::Offset(_, source)
             | Node::Distinct(source)
             | Node::OrderBy(_, _, source)
-            | Node::Alias(_, _, source)
+            | Node::Alias(_, _, _, source)
             | Node::Unnest { source, .. } => source.find_datasource_format(),
             Node::GroupBy(_, _, source) => source.find_datasource_format(),
             _ => None,
@@ -445,7 +477,7 @@ impl Node {
             | Node::Offset(_, source)
             | Node::OrderBy(_, _, source)
             | Node::GroupBy(_, _, source)
-            | Node::Alias(_, _, source)
+            | Node::Alias(_, _, _, source)
             | Node::Unnest { source, .. } => source.has_hash_join(),
             _ => false,
         }
@@ -465,61 +497,84 @@ impl Node {
             | Node::Distinct(source)
             | Node::Limit(_, source)
             | Node::Offset(_, source)
-            | Node::Alias(_, _, source)
+            | Node::Alias(_, _, _, source)
             | Node::Unnest { source, .. } => source.prefix_requires_row_scan(),
-            Node::HashJoin { left, .. } => left.prefix_requires_row_scan(),
+            Node::HashJoin { left, .. }
+            | Node::CrossJoin(left, _)
+            | Node::LeftJoin(left, _, _)
+            | Node::FullJoin(left, _, _) => left.prefix_requires_row_scan(),
+            Node::RightJoin(_, right, _) => right.prefix_requires_row_scan(),
             // These operators must consume all input before LIMIT can emit.
             Node::OrderBy(..) | Node::GroupBy(..) => false,
             // UNION ALL streams left then right lazily; preserve demand-driven prefix LIMIT.
-            Node::Union(left, right) => left.prefix_requires_row_scan() || right.prefix_requires_row_scan(),
-            _ => false,
+            Node::Union(left, right, _) => left.prefix_requires_row_scan() || right.prefix_requires_row_scan(),
+            // INTERSECT / EXCEPT materialize right first, then stream left on demand (matching HashJoin).
+            Node::Intersect(left, _, _, _) | Node::Except(left, _, _, _) => left.prefix_requires_row_scan(),
         }
     }
 
-    pub(super) fn contains_union(&self) -> bool {
-        match self {
-            Node::Union(..) => true,
-            Node::Map(_, source)
-            | Node::Filter(source, _)
-            | Node::Distinct(source)
-            | Node::Limit(_, source)
-            | Node::Offset(_, source)
-            | Node::OrderBy(_, _, source)
-            | Node::GroupBy(_, _, source)
-            | Node::Alias(_, _, source)
-            | Node::Unnest { source, .. } => source.contains_union(),
-            Node::Intersect(left, right, _) | Node::Except(left, right, _) => {
-                left.contains_union() || right.contains_union()
+    /// Whether `Node::Limit(_, self)` must run on the demand-driven row reader instead of entering
+    /// the batch pipeline. Shared between `EXPLAIN` (`batch_support_with_memory`) and execution
+    /// (`row_build`) so both make the exact same decision: file-backed `HashJoin`s under a
+    /// spill-eligible budget stay on batch Grace Hash Join, while open-`stdin` joins stay on the
+    /// row reader so prefix `LIMIT` exits as soon as satisfied without waiting for EOF.
+    pub(super) fn limit_requires_row_prefix(&self, max_memory: Option<usize>) -> bool {
+        let join_may_spill = self.has_hash_join()
+            && self.stdin_reads() == 0
+            && (max_memory.is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
+                || crate::execution::spill::spill_row_threshold("LOGQ_SPILL_JOIN_ROWS").is_some());
+        self.prefix_requires_row_scan() && !join_may_spill
+    }
+
+    pub(super) fn has_varying_batch_schema(&self) -> bool {
+        matches!(self.batch_schema_shape(), BatchSchemaShape::Varying)
+    }
+
+    pub(crate) fn batch_schema_shape(&self) -> BatchSchemaShape {
+        fn expr_col_name(item: &Named, idx: usize) -> String {
+            match item {
+                Named::Expression(_, Some(alias)) => alias.clone(),
+                Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
+                    Some(PathSegment::AttrName(name)) => name.clone(),
+                    _ => unnamed_column(idx),
+                },
+                Named::Expression(_, None) => unnamed_column(idx),
+                _ => unreachable!("caller verified Named::Expression"),
             }
-            Node::HashJoin { left, right, .. }
-            | Node::CrossJoin(left, right)
-            | Node::LeftJoin(left, right, _)
-            | Node::RightJoin(left, right, _)
-            | Node::FullJoin(left, right, _) => left.contains_union() || right.contains_union(),
-            Node::DataSource(..) => false,
         }
-    }
-
-    pub(super) fn static_batch_output_names(&self) -> Option<Vec<String>> {
         match self {
-            Node::Map(named_list, _) => {
-                if named_list.is_empty() || named_list.iter().any(Named::is_wildcard) {
-                    return None;
+            Node::Map(named_list, source) => {
+                if named_list.is_empty() {
+                    return BatchSchemaShape::Varying;
                 }
-                let names = named_list
+                if named_list.iter().all(|n| matches!(n, Named::Expression(..))) {
+                    let names = named_list
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, item)| expr_col_name(item, idx))
+                        .collect();
+                    return BatchSchemaShape::Fixed(dedup_last_occurrence(names));
+                }
+                if named_list
                     .iter()
-                    .enumerate()
-                    .map(|(idx, item)| match item {
-                        Named::Expression(_, Some(alias)) => alias.clone(),
-                        Named::Expression(Expression::Variable(path), None) => match path.path_segments.last() {
-                            Some(PathSegment::AttrName(name)) => name.clone(),
-                            _ => unnamed_column(idx),
-                        },
-                        Named::Expression(_, None) => unnamed_column(idx),
-                        Named::Star | Named::StarExcept(_) | Named::QualifiedStar(_) => unreachable!(),
-                    })
-                    .collect();
-                Some(names)
+                    .all(|n| matches!(n, Named::Star | Named::Expression(..)))
+                {
+                    return match source.batch_schema_shape() {
+                        BatchSchemaShape::Fixed(src_names) => {
+                            let mut names = Vec::new();
+                            for (idx, item) in named_list.iter().enumerate() {
+                                match item {
+                                    Named::Star => names.extend(src_names.iter().cloned()),
+                                    Named::Expression(..) => names.push(expr_col_name(item, idx)),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            BatchSchemaShape::Fixed(dedup_last_occurrence(names))
+                        }
+                        other => other,
+                    };
+                }
+                BatchSchemaShape::Varying
             }
             Node::GroupBy(fields, aggregates, _) => {
                 let mut names: Vec<String> = fields
@@ -536,26 +591,33 @@ impl Node {
                             .unwrap_or_else(|| unnamed_column(fields.len() + idx)),
                     );
                 }
-                Some(names)
+                BatchSchemaShape::Fixed(dedup_last_occurrence(names))
             }
             Node::Filter(child, _)
             | Node::Limit(_, child)
             | Node::Offset(_, child)
             | Node::OrderBy(_, _, child)
-            | Node::Distinct(child) => child.static_batch_output_names(),
-            Node::Union(left, right) => match (left.static_batch_output_names(), right.static_batch_output_names()) {
-                (Some(ln), Some(rn)) if ln == rn => Some(ln),
-                _ => None,
+            | Node::Distinct(child)
+            | Node::Alias(_, _, _, child)
+            | Node::Intersect(child, _, _, _)
+            | Node::Except(child, _, _, _) => child.batch_schema_shape(),
+            Node::Union(left, right, alignment) => match (left.batch_schema_shape(), right.batch_schema_shape()) {
+                (BatchSchemaShape::Fixed(ln), BatchSchemaShape::Fixed(rn)) if ln == rn => match alignment {
+                    crate::common::types::SetOpAlignment::ExactNames => BatchSchemaShape::Fixed(ln),
+                    crate::common::types::SetOpAlignment::DynamicPositional {
+                        static_left_targets, ..
+                    } if static_left_targets.as_ref().is_none_or(|t| t == &ln) => BatchSchemaShape::Fixed(ln),
+                    _ => BatchSchemaShape::Varying,
+                },
+                _ => BatchSchemaShape::Varying,
             },
-            Node::Intersect(left, _, _) | Node::Except(left, _, _) => left.static_batch_output_names(),
             Node::DataSource(..)
-            | Node::Alias(..)
-            | Node::Unnest { .. }
             | Node::CrossJoin(..)
             | Node::LeftJoin(..)
             | Node::RightJoin(..)
             | Node::FullJoin(..)
-            | Node::HashJoin { .. } => None,
+            | Node::HashJoin { .. } => BatchSchemaShape::UniformOpaque,
+            Node::Unnest { .. } => BatchSchemaShape::Varying,
         }
     }
 }

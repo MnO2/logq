@@ -18,9 +18,9 @@ use crate::execution::group_key::encode_column;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::sort_spill::{SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillSegment, SpilledSchemaRowDrain,
-    choose_hash_partitions, encode_value, partition_hash, put_bytes, put_len, repartition_paired_segments,
-    spill_io_error, spill_output_batch_bytes, spill_row_threshold,
+    PartitionedSpillWriter, SpillAdmission, SpillBlockReader, SpillSegment, SpilledSchemaRowDrain, can_spill_hash,
+    choose_hash_partitions, encode_value, hash_index_soft_limit, partition_hash, put_bytes, put_len,
+    repartition_paired_segments, spill_io_error, spill_output_batch_bytes, spill_row_threshold, try_admit_spillable,
 };
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -51,6 +51,9 @@ pub(crate) struct BatchDistinctOperator {
     output_memory: MemoryReservation,
     spilled: Option<SpilledSchemaRowDrain>,
     spill_hook_rows: Option<usize>,
+    can_spill: bool,
+    soft_limit: Option<usize>,
+    exhausted: bool,
 }
 
 impl BatchDistinctOperator {
@@ -59,6 +62,7 @@ impl BatchDistinctOperator {
             names: child.schema().names.clone(),
             types: child.schema().types.clone(),
         };
+        let spill_hook_rows = spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS");
         Self {
             child,
             schema,
@@ -68,23 +72,19 @@ impl BatchDistinctOperator {
             memory: MemoryReservation::default(),
             output_memory: MemoryReservation::default(),
             spilled: None,
-            spill_hook_rows: spill_row_threshold("LOGQ_SPILL_DISTINCT_ROWS"),
+            can_spill: spill_hook_rows.is_some(),
+            spill_hook_rows,
+            soft_limit: None,
+            exhausted: false,
         }
     }
 
     pub(crate) fn with_memory_tracker(mut self, memory: MemoryTracker) -> Self {
+        self.can_spill = can_spill_hash(&memory, self.spill_hook_rows);
+        self.soft_limit = hash_index_soft_limit(&memory);
         self.memory = MemoryReservation::new(memory.clone());
         self.output_memory = MemoryReservation::new(memory);
         self
-    }
-
-    fn can_spill(&self) -> bool {
-        self.spill_hook_rows.is_some()
-            || self
-                .memory
-                .tracker()
-                .limit()
-                .is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET)
     }
 
     fn schema_id(&mut self, names: &[String]) -> u32 {
@@ -141,7 +141,7 @@ impl BatchDistinctOperator {
 
     fn transition_to_spill(&mut self, current_batch: Option<(&ColumnBatch, u32, usize)>) -> StreamResult<()> {
         let tracker = self.memory.tracker();
-        let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
+        let (num_parts, flush_bytes) = choose_hash_partitions(tracker.available().or_else(|| tracker.limit()));
         let mut key_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
         let mut row_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
 
@@ -325,8 +325,16 @@ impl BatchStream for BatchDistinctOperator {
     }
 
     fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         if self.spilled.is_some() {
-            return self.next_spilled_batch();
+            let next = self.next_spilled_batch()?;
+            if next.is_none() {
+                self.spilled = None;
+                self.exhausted = true;
+            }
+            return Ok(next);
         }
         while let Some(batch) = self.child.next_batch()? {
             let sid = self.schema_id(&batch.names);
@@ -337,30 +345,22 @@ impl BatchStream for BatchDistinctOperator {
                     continue;
                 }
                 Self::encode_row_key(&batch, sid, row, &mut self.key);
-                let hook_spill = self.spill_hook_rows.is_some_and(|limit| self.seen.len() >= limit);
-                let can_spill_now = self.can_spill() && !self.seen.is_empty();
+                let current_items = self.seen.len();
                 let EntryRef::Vacant(entry) = self.seen.entry_ref(self.key.as_slice()) else {
                     continue;
                 };
                 let key_charge = KEY_OVERHEAD.saturating_add(self.key.len());
-                let soft_spill = can_spill_now
-                    && self
-                        .memory
-                        .tracker()
-                        .limit()
-                        .is_some_and(|b| self.memory.bytes().saturating_add(key_charge) >= b / 3);
-                let need_spill = if hook_spill || soft_spill {
-                    true
-                } else if self.memory.is_enabled() {
-                    match self.memory.add(key_charge) {
-                        Ok(()) => false,
-                        Err(StreamError::MemoryBudgetExceeded) if can_spill_now => true,
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    false
-                };
-                if need_spill {
+                if matches!(
+                    try_admit_spillable(
+                        &mut self.memory,
+                        key_charge,
+                        current_items,
+                        self.spill_hook_rows,
+                        self.can_spill,
+                        self.soft_limit,
+                    )?,
+                    SpillAdmission::Spill
+                ) {
                     self.transition_to_spill(Some((&batch, sid, row)))?;
                     if let Some(selected) = selected {
                         return Ok(Some(ColumnBatch {
@@ -389,7 +389,7 @@ impl BatchStream for BatchDistinctOperator {
                 // keys, replacing the previous batch's charge on each call.
                 match self.output_memory.resize(estimate_batch(&result)) {
                     Ok(()) => {}
-                    Err(StreamError::MemoryBudgetExceeded) if self.can_spill() && !self.seen.is_empty() => {
+                    Err(StreamError::MemoryBudgetExceeded) if self.can_spill && !self.seen.is_empty() => {
                         self.transition_to_spill(None)?;
                         return Ok(Some(result));
                     }
@@ -398,7 +398,11 @@ impl BatchStream for BatchDistinctOperator {
             }
             return Ok(Some(result));
         }
+        self.seen = HashMap::new();
+        self.key = Vec::new();
+        let _ = self.memory.resize(0);
         self.output_memory.resize(0)?;
+        self.exhausted = true;
         Ok(None)
     }
 

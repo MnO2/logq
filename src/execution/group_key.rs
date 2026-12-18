@@ -53,9 +53,19 @@ pub(crate) fn coerce_missing_to_null(value: Value) -> Value {
     }
 }
 
-/// Encode a named `Record` (column names and canonical values in order) into `out` for
-/// row-pipeline `DISTINCT`, `INTERSECT`, and `EXCEPT`, matching `BatchDistinctOperator`,
-/// `BatchSetFilterOperator`, and Lean's `SetOp.namedRowKey`.
+fn encode_slot_group_tag(slot_group: Option<crate::common::types::SlotGroupId>, out: &mut Vec<u8>) {
+    match slot_group {
+        None => out.push(0),
+        Some(gid) => {
+            out.push(1);
+            out.extend_from_slice(&gid.get().to_le_bytes());
+        }
+    }
+}
+
+/// Encode a named `Record` (column names, canonical values in order, and out-of-band `slot_group`)
+/// into `out` for row-pipeline `DISTINCT`, `INTERSECT`, and `EXCEPT`, matching
+/// `BatchDistinctOperator`, `BatchSetFilterOperator`, and Lean's `SetOp.namedRowKey`.
 pub(crate) fn encode_named_record_key(record: &crate::execution::stream::Record, out: &mut Vec<u8>) {
     out.clear();
     let vars = record.to_variables();
@@ -64,6 +74,27 @@ pub(crate) fn encode_named_record_key(record: &crate::execution::stream::Record,
         encode_bytes(name.as_bytes(), out);
         encode_value(value, out);
     }
+    encode_slot_group_tag(record.slot_group(), out);
+}
+
+/// Encode `record`'s field values in positional order paired with `target_names` and
+/// `target_slot_group` (1-to-1 with `record`'s fields) so uniform-schema `INTERSECT`/`EXCEPT`
+/// probes align positionally without mutating the emitted `record`.
+pub(crate) fn encode_aligned_record_key(
+    record: &crate::execution::stream::Record,
+    target_names: &[String],
+    target_slot_group: Option<crate::common::types::SlotGroupId>,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let vars = record.to_variables();
+    debug_assert_eq!(vars.len(), target_names.len());
+    out.extend_from_slice(&(target_names.len() as u64).to_le_bytes());
+    for (name, (_, value)) in target_names.iter().zip(vars.iter()) {
+        encode_bytes(name.as_bytes(), out);
+        encode_value(value, out);
+    }
+    encode_slot_group_tag(target_slot_group, out);
 }
 
 /// Append the GROUP BY (and DISTINCT) key encoding of one cell: equal encodings under

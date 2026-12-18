@@ -39,10 +39,19 @@ impl SpillRow for Cells {
     }
 }
 
-/// The memory that a row of cells takes.
-pub(super) fn cells_bytes(row: &[String]) -> usize {
-    let own = std::mem::size_of::<Cells>() + std::mem::size_of_val(row);
-    row.iter().fold(own, |bytes, cell| bytes.saturating_add(cell.len()))
+/// A row kept in a [`RowBuffer`]: knows how to serialize for spilling and how many resident
+/// bytes (including reserved heap capacity) it holds in memory.
+pub(super) trait BufferedRow: SpillRow {
+    fn memory_bytes(&self) -> usize;
+}
+
+impl BufferedRow for Cells {
+    fn memory_bytes(&self) -> usize {
+        let vec_heap = self.capacity().saturating_mul(std::mem::size_of::<String>());
+        let own = std::mem::size_of::<Self>().saturating_add(vec_heap);
+        self.iter()
+            .fold(own, |bytes, cell| bytes.saturating_add(cell.capacity()))
+    }
 }
 
 /// Rows kept until all of them are known. They come back in the order they went in.
@@ -54,12 +63,12 @@ pub(super) struct RowBuffer<T> {
     file: Option<SpillBlockWriter>,
 }
 
-impl<T: SpillRow> RowBuffer<T> {
+impl<T: BufferedRow> RowBuffer<T> {
     pub(super) fn new(max_memory: Option<usize>) -> Self {
         Self::with_cap(max_memory.map_or(DEFAULT_CAP, |budget| (budget / 2).max(MIN_CAP)))
     }
 
-    fn with_cap(cap: usize) -> Self {
+    pub(super) fn with_cap(cap: usize) -> Self {
         Self {
             rows: Vec::new(),
             bytes: 0,
@@ -73,11 +82,18 @@ impl<T: SpillRow> RowBuffer<T> {
         self.rows.is_empty() && self.file.is_none()
     }
 
-    /// Keeps `row`, which takes `bytes` of memory. The first row that does not fit under the
-    /// cap beside the rows before it moves them to the file, and follows them there with every
+    /// Whether buffered rows have spilled to temporary storage.
+    #[cfg(test)]
+    pub(super) fn has_spilled(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Keeps `row`, accounting for its own memory usage. The first row that does not fit under
+    /// the cap beside the rows before it moves them to the file, and follows them there with every
     /// later row. A single row is kept in memory whatever its size.
-    pub(super) fn push(&mut self, row: T, bytes: usize) -> StreamResult<()> {
+    pub(super) fn push(&mut self, row: T) -> StreamResult<()> {
         if self.file.is_none() {
+            let bytes = row.memory_bytes();
             if self.rows.is_empty() || self.bytes.saturating_add(bytes) <= self.cap {
                 self.bytes = self.bytes.saturating_add(bytes);
                 self.rows.push(row);
@@ -145,9 +161,7 @@ mod tests {
     fn pushed(cap: usize, count: usize) -> RowBuffer<Cells> {
         let mut buffer = RowBuffer::with_cap(cap);
         for id in 0..count {
-            let cells = row(id);
-            let bytes = cells_bytes(&cells);
-            buffer.push(cells, bytes).unwrap();
+            buffer.push(row(id)).unwrap();
         }
         buffer
     }
@@ -166,7 +180,7 @@ mod tests {
     #[test]
     fn rows_past_the_cap_all_go_to_the_file_and_keep_their_order() {
         // The cap holds a few rows; the blocks of the file hold a few thousand.
-        let cap = 4 * cells_bytes(&row(0));
+        let cap = 4 * row(0).memory_bytes();
         for count in [5, 6, 20_000] {
             let buffer = pushed(cap, count);
             assert!(
@@ -185,7 +199,7 @@ mod tests {
     fn a_row_larger_than_the_cap_is_kept_until_another_comes() {
         let mut buffer = pushed(1, 1);
         assert!(buffer.file.is_none());
-        buffer.push(Vec::new(), cells_bytes(&[])).unwrap();
+        buffer.push(Vec::new()).unwrap();
         assert!(buffer.file.is_some());
         assert_eq!(rows(buffer), [row(0), Vec::new()]);
         let none = pushed(1, 0);
@@ -199,5 +213,34 @@ mod tests {
         assert_eq!(cap(Some(1024 * 1024)), 512 * 1024);
         assert_eq!(cap(Some(100 * 1024)), 64 * 1024);
         assert_eq!(cap(Some(0)), 64 * 1024);
+    }
+
+    #[test]
+    fn reserved_vec_and_string_capacity_is_charged_and_triggers_spill() {
+        let mut wide_vec = Cells::with_capacity(1024);
+        wide_vec.push("x".to_string());
+        assert!(
+            wide_vec.memory_bytes() >= 1024 * std::mem::size_of::<String>(),
+            "reserved Vec capacity must be charged, got {}",
+            wide_vec.memory_bytes()
+        );
+        let mut wide_str = String::with_capacity(4096);
+        wide_str.push('a');
+        let str_row = vec![wide_str];
+        assert!(
+            str_row.memory_bytes() >= 4096,
+            "reserved String capacity must be charged, got {}",
+            str_row.memory_bytes()
+        );
+
+        // Over-allocated sparse rows must spill well before holding unbounded capacity in memory.
+        let mut buffer = RowBuffer::<Cells>::with_cap(64 * 1024);
+        for _ in 0..8 {
+            let mut sparse = Cells::with_capacity(1024);
+            sparse.push("1".to_string());
+            buffer.push(sparse).unwrap();
+        }
+        assert!(buffer.has_spilled(), "over-allocated Vec capacity must trigger spill");
+        assert_eq!(rows(buffer).len(), 8);
     }
 }

@@ -753,3 +753,63 @@ fn csv_header_flag_writes_column_headers_on_batch_row_empty_and_error_cases() {
         String::from_utf8_lossy(&bad.stdout)
     );
 }
+
+#[test]
+fn sparse_wide_jsonl_csv_output_spills_cleanly_under_max_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let wide_first = dir.path().join("wide_first.jsonl");
+    let wide_last = dir.path().join("wide_last.jsonl");
+
+    let mut wide_fields = String::from("{");
+    for i in 0..256 {
+        if i > 0 {
+            wide_fields.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(wide_fields, "\"c{i}\":{i}");
+    }
+    wide_fields.push_str("}\n");
+
+    let mut narrow_block = String::new();
+    for i in 0..400 {
+        use std::fmt::Write as _;
+        let _ = writeln!(narrow_block, "{{\"c0\":{i}}}");
+    }
+
+    std::fs::write(&wide_first, format!("{wide_fields}{narrow_block}")).unwrap();
+    std::fs::write(&wide_last, format!("{narrow_block}{wide_fields}")).unwrap();
+
+    for (label, path) in [("wide_first", &wide_first), ("wide_last", &wide_last)] {
+        for header in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+            cmd.args([
+                "query",
+                "SELECT * FROM it",
+                "--table",
+                &format!("it:jsonl={}", path.display()),
+                "--output",
+                "csv",
+                "--threads",
+                "1",
+                "--max-memory",
+                "256KiB",
+            ]);
+            if header {
+                cmd.arg("--header");
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{label} header={header}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 401 + usize::from(header), "{label} header={header}");
+            for line in &lines {
+                // Every row (and header) must have all 256 columns (255 commas).
+                assert_eq!(line.matches(',').count(), 255, "{label} header={header}");
+            }
+        }
+    }
+}

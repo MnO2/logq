@@ -224,6 +224,15 @@ mod tests {
         } else {
             panic!("Expected Object");
         }
+        // Object entries `{"key": ..., "value": ...}` are rejected; only `[key, value]` pairs are accepted.
+        let obj_entries = Value::Array(vec![make_object(&[
+            ("key", Value::String("x".into())),
+            ("value", Value::Int(1)),
+        ])]);
+        assert_eq!(
+            r.call("map_from_entries", &[obj_entries]),
+            Err(ExpressionError::InvalidArguments)
+        );
     }
 
     #[test]

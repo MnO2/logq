@@ -271,6 +271,32 @@ fn test_rpad_truncate() {
         r.call("rpad", &[Value::String("hello".into()), Value::Int(3)]),
         Ok(Value::String("hel".into()))
     );
+    // Shared pad_string edge cases: custom pad, empty pad, non-positive size, multibyte pad.
+    assert_eq!(
+        r.call(
+            "rpad",
+            &[Value::String("hi".into()), Value::Int(5), Value::String("xy".into())]
+        ),
+        Ok(Value::String("hixyx".into()))
+    );
+    assert_eq!(
+        r.call(
+            "lpad",
+            &[Value::String("hi".into()), Value::Int(5), Value::String("".into())]
+        ),
+        Ok(Value::String("hi".into()))
+    );
+    assert_eq!(
+        r.call("rpad", &[Value::String("hi".into()), Value::Int(-3)]),
+        Ok(Value::String("".into()))
+    );
+    assert_eq!(
+        r.call(
+            "lpad",
+            &[Value::String("a".into()), Value::Int(3), Value::String("★".into())]
+        ),
+        Ok(Value::String("★★a".into()))
+    );
 }
 
 #[test]
@@ -306,6 +332,15 @@ fn test_position() {
             "position",
             &[Value::String("hello".into()), Value::String("xyz".into())]
         ),
+        Ok(Value::Int(0))
+    );
+    // `position` takes `(haystack, needle)`, matching `strpos`.
+    assert_eq!(
+        r.call("position", &[Value::String("abc".into()), Value::String("b".into())]),
+        Ok(Value::Int(2))
+    );
+    assert_eq!(
+        r.call("position", &[Value::String("b".into()), Value::String("abc".into())]),
         Ok(Value::Int(0))
     );
 }
