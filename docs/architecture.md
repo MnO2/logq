@@ -24,13 +24,13 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), unified expression matching & table scoping (`expr_match.rs`), `HAVING`, grouped `ORDER BY`, `DISTINCT` & compound aggregate binding (`having/{mod,compound,distinct_order}.rs`), `ORDER BY` key scoping (`order_by.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), name binding (`binding/{mod,projection,grouping}.rs`), expression equivalence & table scoping (`expr_match.rs`), the input rows of a grouping (`aggregate_input.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/`, `setop_schema.rs` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`), and shared generic `UniformProbe` row/batch/spill set-op schema alignment with a 2 MiB default spill cap (`setop_schema.rs`) |
 | `src/execution/group_key.rs` | The key encoding of GROUP BY, DISTINCT, hash joins and set operations: equal encodings exactly when the values are equal |
 | `src/execution/batch_expression.rs`, `batch_kernels/` | Bound scalar expressions for batch projections; typed column kernels (`mod.rs`, `case.rs`, `arithmetic.rs`, `cast.rs`, `string.rs`, `datetime.rs`) with the error frontier |
-| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`, `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `cardinality_tail.rs`, `planner.rs`) |
+| `src/execution/pipeline/` | Unified morsel-driven parallel pipeline (`source.rs`, `chunked.rs`, `operators.rs`; what a scan may do next in `progress.rs`; morsels for workers and the end of their threads in `feed.rs`; `streaming_sink.rs`, `aggregate_sink.rs`, `top_n_sink.rs`, `cardinality_tail.rs`, `planner.rs`) |
 | `src/execution/json_tokenizer.rs`, `json_reader.rs`, `json_column_builder.rs`, `json_batch_scan.rs` | SIMD (`aarch64` NEON / `x86_64` SSE2) JSON scanning, predicted raw-key matching, zero-multiply number skipping, full validation, selective retention, direct column construction |
 | `src/execution/csv_batch_scan.rs` | Shared RFC 4180 CSV/TSV parser, dynamic cell typer, row reader, and columnar batch scanner with column pruning |
 | `src/execution/datasource/`, `regex_format.rs` | Readers, gzip/zstd compression detection, fixed-format schemas/timestamp parsers, built-in and custom formats; the line matcher shared with the regex-format batch scan (pattern, `clf`/`combined` tokenizer, access-log timestamp) |
@@ -133,58 +133,71 @@ bypassing spooling under `LIMIT 0` or single-read queries, and cleaning up on dr
 Comma-join chains of 2 or more tables extract equi-join predicates directly into left-deep
 `HashJoin` trees across all aliases accumulated on the left side.
 
-`logical/having/` (sharing `logical/expr_match.rs`) binds HAVING to the columns of the grouping before ordinary planning. It walks
-HAVING once from the top and looks up each part as the query writes it (`HavingBinder`), because
-the column that takes its place can have the name of something else (`count(*)` becomes `id` under
-`SELECT id AS x, count(*) AS id ... GROUP BY id`, and `id` becomes `x`):
+#### Binding names to columns (`logical/binding/`)
 
-1. An aggregate call reads a selected aggregate, or a hidden one that is added under a collision-free
-   name and removed after HAVING and before DISTINCT/ORDER/LIMIT. Nested aggregate calls are
-   rejected. HAVING-only aggregates require explicit GROUP BY when SELECT contains no aggregate,
-   matching the current grouped-projection subset rather than silently discarding SELECT expressions.
-2. A name that `GROUP BY ... AS` gives, an expression that GROUP BY names, or a path into one reads
-   the key (`expr_match::find_group_key`, which SELECT, HAVING, DISTINCT, and ORDER BY share).
-   Expressions are equivalent regardless of function-name ASCII case, and a column may omit or
-   include its table qualifier only when `FROM` binds a single simple table (`TableScope::bare_table`);
-   in multi-table joins, `t.id`, `u.id`, and bare `id` stay distinct.
-3. The GROUP AS variable reads its column, which is added like a hidden aggregate if it is not
-   selected.
-4. Any other name is an output column, the last one if several have it, or else the unambiguous
-   implicit name of a nested path (`p` for `GROUP BY o.p`).
+A name does not identify a column: `SELECT id AS x, count(*) AS id FROM t GROUP BY id HAVING id >= 3
+ORDER BY id` has a key and a count called `id`, HAVING means the key, and ORDER BY the count. So
+every name is looked up once, as the query writes it, and becomes an identity. A `ProjectionId` is a
+position in the SELECT list, a `KeyId` a position in GROUP BY. Later steps read `Bound` expressions,
+whose columns are physical columns of the rows that they are evaluated on, and never look one up.
 
-What is left is a planning error (`HavingNotGrouped`): above the grouping such a column would be
-MISSING in every group. No two columns of a grouping have one name; a SELECT list that repeats a name
-is computed by a projection above it (`rewrite_compound_select`). The projection also gives the
-columns their names, which are those of the SELECT list: under `GROUP BY a.id, b.id` the grouping
-calls its keys `id` and `__logq_gk_1`, and `SELECT b.id` returns `id`. A row holds the last of several
-columns with one name, as in a query without GROUP BY.
+A block has up to three kinds of rows. *Input* rows are what FROM and WHERE leave. *Group* rows hold
+the keys and what the grouping computes. *Projected* rows hold the SELECT list. The steps of a block
+(`parse_query_with_ctes_aligned`) are:
 
-`logical/order_by.rs` resolves ORDER BY keys against the query block's output as SQL scopes
-them (DuckDB and PostgreSQL agree): a single name is an output column when the SELECT list
-has one by that name, and any other key is an input expression. A key equal to a selected
-path or GROUP BY key, or a path into a non-overwritten selected column (using
-`expr_match::read_from_scoped`), reads that output column. Any other input key of a SELECT list
-without aggregates or DISTINCT is projected as a hidden column after the SELECT list (a name no
-output column has); `OrderBy` sorts by it and a final `Map` above `Limit` keeps the visible
-columns, so `LIMIT` over `ORDER BY` stays one top-N operator and the parallel scan projects the
-key (`runQuery_orderInput`). Under DISTINCT or an aggregate such a key is a planning error
-(`OrderByNotInDistinct`, `OrderByNotGrouped`).
+1. `select_names.rs` names the items, and `GroupedSelect::bind_select` binds GROUP BY and SELECT.
+   A block without a grouping has a `SelectList` instead: a `Projection` if every column is known, or
+   a `StarList` that says which written items no star can replace.
+2. Below a set operation, `setop::keep_positions` gives columns that share a name slots of their own.
+3. `GroupedSelect::bind_clauses` binds HAVING, DISTINCT and ORDER BY.
+4. The clauses are lowered in SQL's order. A grouped block is always planned as input projection,
+   `GroupBy`, HAVING and projection. The last one is left out if the group rows are the SELECT list
+   already (`GroupedBlock::is_grouping_itself`), so `SELECT k, count(*) ... GROUP BY k` has no extra step.
+5. `parser/post_select.rs` places DISTINCT, ORDER BY, OFFSET and LIMIT, and drops hidden columns.
 
-In a grouped query, `having/distinct_order.rs` first rewrites every expression that GROUP BY names,
-alone or inside a larger ORDER BY expression, into the column that holds the key
-(`rewrite_order_group_keys`): the output column that returns it, or a hidden column that the
-projection above the grouping passes on, under another name if an output column has the key's.
-Such a hidden column also holds what a position means if a later column replaces the one that stands
-there (`SELECT a.id, b.id ... GROUP BY a.id, b.id ORDER BY 1`).
-This precedes the binding of aggregates to their output names, because such a name can be a key's
-column too (`SELECT k AS x, sum(v) AS k ... GROUP BY k ORDER BY sum(v) + length(k)`).
+| Decision | Owner |
+| --- | --- |
+| which column a name or `ORDER BY 2` means, which columns the rows still hold when names repeat, where the projected rows hold an input path | `Projection` (`named`, `at`, `is_held`, `read`) |
+| what a GROUP BY key is, what a group computes, under which column each is | `GroupedSelect` (`resolve_keys`, `compute`) |
+| where SELECT, HAVING and ORDER BY look a name up above a grouping, and in which order | `Clause::tiers`, one table |
+| input row or projected row for ORDER BY without a grouping | `SortSource::of` (`parser/binder.rs`) |
+| names that no query can write | `PrivateNames`; columns beside rows whose fields are unknown are out of band (`Record::hidden`) |
+| whether two expressions are the same | `expr_match::same_expression`, `expr_is_deterministic` |
+| positions across set operations | `OutputLayout` (`parser/setop.rs`), built from the `Projection` |
 
-Under DISTINCT only the returned rows are left to sort, and one of them can stand for many groups.
-`rewrite_distinct_order` rewrites each expression of the SELECT list in ORDER BY, alone or inside a
-larger one, into the column that returns it. A key or an aggregate that is not returned is a planning
-error (`OrderByKeyNotInDistinct`, `OrderByNotInDistinct`), because a hidden column would be compared by
-DISTINCT. If the SELECT list returns every GROUP BY key, its rows are distinct already: DISTINCT is
-dropped (`dedup_groups_of_returned_keys`), and ORDER BY can use whatever a group has.
+The clauses differ on purpose, and the table in `Clause::tiers` is where they do:
+
+- A name that the query writes (`GROUP BY ... AS`, `GROUP AS`) comes before one that is only implied.
+- HAVING and expressions in ORDER BY find a GROUP BY key first: an expression that GROUP BY names, a
+  path into one, or the name that `GROUP BY ... AS` gives it. An output column comes after that, and
+  last the attribute that one key's path ends in (`p` for `GROUP BY o.p`). A name that is a whole sort
+  key is the output column first, as in DuckDB and PostgreSQL.
+- An aggregate is computed once, however often and in whichever clause it is written, unless it is
+  volatile. HAVING-only aggregates need an explicit GROUP BY if SELECT has none.
+- What ORDER BY reads and SELECT does not return (another key, another aggregate, the column at a
+  position whose name a later one takes) is carried beside the SELECT list and dropped at the end.
+- Under DISTINCT only the returned rows are left, and one stands for many groups. A sort key has to be
+  returned (`OrderByNotInDistinct`, `OrderByKeyNotInDistinct`). If the SELECT list returns every key,
+  its rows are distinct already: DISTINCT is dropped (`dedup_groups_of_returned_keys`) and ORDER BY can
+  use whatever a group has.
+- Without a grouping, ORDER BY looks a whole key up in the SELECT list first, and the columns of an
+  expression in the input first. On a format without a schema only the row knows its fields, so such
+  a column is `CASE WHEN <input> IS NOT MISSING THEN <input> ELSE <output> END`. A key that no output
+  column holds is a hidden column (`runQuery_orderInput`), and the `Map` that drops it stands above
+  `Limit`, so `LIMIT` over `ORDER BY` stays one top-N operator.
+
+A column omits its table only if FROM binds a single simple table (`TableScope::bare_table`): in a join,
+`t.id`, `u.id` and `id` are three expressions. The rows that `GROUP AS` collects are the input's: keys
+and aggregate arguments beside them are hidden columns, never fields.
+
+Names of strings still decide in three places, because nothing better is known there: fields of rows
+without a schema, the slots by which executors address columns, and the names of a derived table, which
+the query around it can only read by name.
+
+**To add a clause that reads names**, give it a row in `Clause::tiers` and bind it in
+`GroupedSelect::bind_clauses`; without a grouping, bind it in `SortBinder`. **To add a kind of SELECT
+item**, build its `ProjectedColumn` in `SelectList::of_scan` and `GroupedSelect::bind_select`. Both
+need no change in other clauses, in set operations or in the executor.
 
 `logical/optimizer.rs` runs five semantics-preserving logical passes (`optimize_plan`)
 after logical planning:
@@ -468,10 +481,7 @@ scan operator:
   first-failing-row error cutoff, demand-driven `LIMIT` cancellation, and shared
   `--max-memory` tracking. Filters, simple/expression projections, and hash-join
   probing all execute inside workers without serializing intermediate batches onto
-  the consumer thread. The consumer wakes one waiting worker per morsel it emits. Any
-  worker can claim the next file morsel, but a chunk already received belongs to one: a
-  worker keeps a `ChunkedStream`'s receiver locked until its chunk is inside the window,
-  so the only worker waiting there is the one that is due.
+  the consumer thread.
 - **Parallel Batch Hash Join** (`batch_hash_join/` + `WorkerOp::HashJoinProbe`):
   builds a read-only `Arc<HashJoinTable>` once from the right-hand batch stream
   (using specialized `Empty`, `DenseInt64` L1 array lookup, `SparseInt64`,
@@ -509,6 +519,59 @@ scan operator:
   `(keys, position)`. A failing morsel stops later morsels from being claimed or finished,
   while every earlier one is read to its end, so the error is the first failing row's in
   input order.
+
+#### Progress of a parallel scan (`progress.rs`, `feed.rs`)
+
+Every sink works on morsels ahead of a consumer that takes their output in input order, under one
+budget with operators above that may keep most of it. Four concerns are kept apart:
+
+| Concern | Owner |
+| --- | --- |
+| Accounting: how many bytes are held, by whom, given back on drop | `MemoryTracker`, `MemoryReservation` (`execution/memory.rs`) |
+| Admission: what a batch or chunk does that finds no room | `Turn::when_refused`, `Turn::headroom`; retained state asks `spill::try_admit_spillable` |
+| Progress: which morsel may be worked on, which is due, which are useless after a failure | `MorselWindow` |
+| Synchronization: locks, condition variables, who wakes whom | `OrderedExchange`; the table at the top of `progress.rs` lists every wait |
+
+The first three are plain functions of plain data. The streaming, aggregation and top-N sinks and
+`ordered_parallel.rs` share them.
+
+**Why a scan goes on.** The due morsel is always inside the window. An item in flight that is refused
+memory waits only while an earlier one is left whose reader will give its room back
+(`Turn::ReadAhead`, `Turn::Queued`). The one that its reader waits for (`Turn::Next`) passes uncharged,
+because the operators above keep their state until they have it. At most one batch and one chunk of a
+scan can be next, so no more than these two are ever outside the budget, and below
+`MIN_HASH_SPILL_BUDGET`, where nothing above can spill, the query fails instead. A top-N worker reads
+its batches itself, so each of them is next: it spills its heap, tries once more, and goes on, which
+makes one batch for each worker there (`reserve_worker_batch`).
+
+**Who wakes whom.** The consumer wakes one worker per morsel that it takes. Any worker can claim the
+next file morsel, but a chunk already received belongs to one: `ChunkFeed::next` keeps the receiver
+locked until its chunk is inside the window, so the only worker waiting there is the one that is due.
+Failures, the end of the input and cancellation wake everybody. Waits have no timeout:
+`MemoryTracker::wait_until` registers the waiter before it looks, so a release cannot fall between.
+
+**Ending a scan.** `OrderedExchange::cancel`, then `ScanThreads::stop`: stop the framer, join the
+workers, end the framer. A pipe can stay open and silent for ever, so nobody waits for a read. Around
+every read the framer leaves the channel's sender and the charge of its unfinished chunk in
+`FramerLink`; a stop takes both, which ends the workers that wait for a chunk and gives the memory
+back. The thread itself ends with the next byte, the end of the pipe or the process. A morsel is opened
+inside the code that reports its errors, so a panic there is an error of the query too.
+
+**To add a sink**, give it an `OrderedExchange` with a slot type, get morsels from `MorselFeed::next`,
+report through `update`, `finish` and `MorselFeed::fail`, and end with `cancel` and `ScanThreads::stop`.
+`MorselFeed::next` takes a `Worker`, which a thread gets from its `WorkerGuard` on itself and cannot
+send on: the consumer is the one that opens the window, so it must never wait for it. To hand each
+worker a first morsel before it starts, as the aggregation sink does so that a thread that starts late
+still has work, the starting thread uses `MorselFeed::first`, which takes what the window holds and
+does not wait.
+Charge batches that wait to be taken with a `Turn`; state that is retained has to spill. A new wait
+belongs in the table in `progress.rs`, with the event that ends it.
+
+**Giving memory back.** Every charge is a `MemoryReservation` that its owner drops, so nothing counts
+them together but a test: `app/reservation_tests.rs` runs a query for each stateful operator and each
+sink to its end, to an input error and to a reader that goes away, on one thread and on several, with
+and without spilling, and expects the query's tracker at zero once the stream is dropped. Give a new
+operator that keeps state a query there.
 
 `COUNT(DISTINCT x)` is planned as two groupings when every aggregate of a GROUP BY is
 `COUNT(DISTINCT x)` of one plain column that is not a key (`rewrite_count_distinct` in
@@ -698,20 +761,15 @@ LZ4-compressed temporary files (above); smaller budgets or unspillable operators
 `MemoryBudgetExceeded`.
 
 A batch moving between operators is in flight, not retained, and never fails a query that can
-spill. The sinks of parallel workers account for the batches they hold. In the reorder buffer
-of `MorselStreamingStream`, batches read ahead wait for room, and so does a second batch of
-the morsel whose turn it is; that morsel's next batch is the one the consumer is waiting for,
-so it passes uncharged when it does not fit beside what the operators above keep. The framer
-of a `ChunkedStream` likewise waits for room while a chunk cut earlier is still queued or
-scanned (`ChunkCharge`); with none left the workers wait for the chunk being cut, and it
-passes, even if it is a single record larger than the budget. A `MorselTopNStream` worker
-spills its heap and then offers the batch row by row. The projection stage of a worker
-(`WorkerOp::ExpressionProject`) therefore charges nothing itself, and on one thread a computed
-batch that does not fit beside the operators above it passes uncharged, as a scanned batch
-does. More threads, or a larger budget that admits more workers, must not fail where one
-thread or a smaller budget succeeds. Likewise the rows a top-N has kept are its answer: they
-are cut into batches as they are asked for and stay charged as rows, without a second
-reservation for the output.
+spill. The sinks of parallel workers account for the batches they hold, and what does not fit waits or
+passes by the rule of [its turn](#progress-of-a-parallel-scan-progressrs-feedrs), even a single record
+larger than the budget. A `MorselTopNStream` worker spills its heap and then offers the batch row by
+row. The projection stage of a worker (`WorkerOp::ExpressionProject`) therefore charges nothing itself,
+and on one thread a computed batch that does not fit beside the operators above it passes uncharged, as
+a scanned batch does. More threads, or a larger budget that admits more workers, must not fail where
+one thread or a smaller budget succeeds. Likewise the rows a top-N has kept are its answer: they are
+cut into batches as they are asked for and stay charged as rows, without a second reservation for the
+output.
 
 A hash join's tables are charged to the budget, or to a 512 MiB build ceiling when no
 budget is set. Built on the right input, a join retains every right row with a present

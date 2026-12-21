@@ -1041,7 +1041,7 @@ impl Gen<'_> {
     /// - pure group-key HAVING predicates on total aggregates (`push_having_below_groupby`),
     /// - fallible aggregates + group-key HAVING (`having_pushdown_sum_error_unsound`),
     /// - ungrouped HAVING (`having_pushdown_ungrouped_unsound`),
-    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/having/`),
+    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/binding/grouping.rs`),
     /// - optional `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET`.
     fn having_query(&mut self) -> Query {
         const TOTAL_AGGS: [&str; 7] = ["countstar", "count", "min", "max", "first", "last", "countdistinct"];

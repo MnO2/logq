@@ -153,7 +153,7 @@ private theorem foldl_dedupStep_of_new (rows : List (List Value)) :
 
 /-- **DISTINCT does nothing to the rows of a grouping that hold every key.** `row` is what the SELECT
 list makes of a group, `pick` reads the group's key back from it, and `kept` are the groups that
-HAVING keeps. Justifies `rewrite_distinct_order` (`src/logical/having.rs`), which drops DISTINCT
+HAVING keeps. Justifies `GroupedSelect::bind_clauses` (`src/logical/binding/grouping.rs`), which drops DISTINCT
 from such a query, so that ORDER BY can use whatever a group has. -/
 theorem dedup_groups_of_returned_keys {σ : Type} (ops : SumOps σ) (kinds : List AggKind)
     (rows : List (List Value × List Value)) (gs kept : List (Group σ))

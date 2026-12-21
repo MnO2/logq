@@ -414,7 +414,7 @@ inductive Query where
       (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
   /-- `SELECT k, …, agg AS c, … FROM it [WHERE p] [GROUP BY k, …] [HAVING h] [ORDER BY …]
   [LIMIT n] [OFFSET m]`; no keys is a global aggregate, which yields one row even for an empty
-  input. `hiddenAggs` models `src/logical/having.rs`'s hidden-aggregate rewrite: extra aggregates
+  input. `hiddenAggs` models the aggregates that `src/logical/binding/grouping.rs` adds: extra aggregates
   computed only for `HAVING` and stripped before `ORDER BY`/`LIMIT`. -/
   | agg (keys : List String) (aggs : List (String × AggCall)) (where_ : Option Cond)
       (order : List (String × Dir)) (limit : Option Nat) (offset : Option Nat := none)
@@ -487,7 +487,8 @@ def selectsCol (c : String) (item : String × Expr) : Bool :=
   | .col n => n == c
   | _ => false
 
-/-- The output position an ORDER BY key of a scan reads (`src/logical/order_by.rs`): the output
+/-- The output position an ORDER BY key of a scan reads (`Projection::read` in
+`src/logical/binding/projection.rs`): the output
 column of that name, or else an output column that selects the input column of that name
 (`SELECT v AS w … ORDER BY v`); `none` for an input column outside the SELECT list. -/
 def orderSlot (proj : List (String × Expr)) (c : String) : Option Nat :=
@@ -994,7 +995,7 @@ private theorem orderScan_ext (proj : List (String × Expr)) (order : List (Stri
   simp only [Function.comp_apply, orderExt]
   rw [List.take_append_of_le_length (by omega), ← hlen, List.take_length]
 
-/-- **ORDER BY keys outside the SELECT list are SQL's (`src/logical/order_by.rs`).** A scan
+/-- **ORDER BY keys outside the SELECT list are SQL's (`src/logical/parser/post_select.rs`).** A scan
 without DISTINCT whose ORDER BY names input columns that the SELECT list does not output under
 that name (`SELECT id FROM t ORDER BY v`, `SELECT v AS w … ORDER BY v`) projects those columns
 after the SELECT list, sorts by them and drops them. The result is SQL's ORDER BY: the passing
@@ -1090,7 +1091,7 @@ theorem finalize_count_isInt (a : Acc ExactSum) (v : Value)
     · cases hfin; exact ⟨↑seen.length, rfl⟩
     · cases hfin
 
-/-- **Soundness of `src/logical/having.rs`'s hidden-aggregate rewrite.**
+/-- **Soundness of the hidden aggregates that `src/logical/binding/grouping.rs` adds for HAVING.**
 Computing hidden aggregates alongside visible aggregates in `GroupBy`, filtering by `HAVING` over
 `visibleCols ++ hiddenCols`, and stripping the trailing hidden columns (`List.take visibleCols.length`)
 returns the exact same rows (and exact same first-failing-group error) as evaluating `HAVING`
