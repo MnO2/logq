@@ -411,4 +411,6 @@ pub fn run_to_records_with_registry(
 }
 
 #[cfg(test)]
+mod reservation_tests;
+#[cfg(test)]
 mod tests;
