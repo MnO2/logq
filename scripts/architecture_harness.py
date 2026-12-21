@@ -30,6 +30,9 @@ SUITES = {
         "lib": [
             PROJECTION + "a_name_is_its_last_column_and_a_position_is_the_one_that_stands_there",
             PROJECTION + "only_the_items_after_the_last_star_are_certain",
+            GROUPING + "a_key_has_every_alias_that_select_gives_it",
+            GROUPING + "an_alias_of_two_keys_is_the_first_of_them_in_group_by",
+            GROUPING + "a_lost_alias_of_a_key_changes_what_the_items_read",
             GROUPING + "a_name_means_what_its_clause_says",
             GROUPING + "an_alias_that_group_by_names_does_not_change_what_its_item_is",
             GROUPING + "clauses_look_names_up_in_their_own_order",

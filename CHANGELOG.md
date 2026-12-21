@@ -23,6 +23,10 @@
 
 ### Bug Fixes
 
+- **A `GROUP BY` key has every alias that `SELECT` gives it**:
+  - `SELECT id AS a, id AS p, p + 1 AS r FROM t GROUP BY id, o.p` returned `o.p + 1` as `r` without an error, and `id + 1` once `p` stood before `a`. `SELECT id AS a, id AS z, z + 1 AS r FROM t GROUP BY id` was rejected, and accepted with `z` first. The planner kept one alias for each key, the first in the list; another one was unknown to the other items, or was taken for the name that the path of another key ends in. Every alias now names its key, wherever the items stand, also where `GROUP BY` names one of the items (`GROUP BY a`) or spells the key differently (`it.id`, `UPPER(s)`).
+  - An alias means what its item returns. `SELECT v AS w, w + 1 AS r FROM t GROUP BY k + 1 AS v` was rejected and is `k + 2`. After `GROUP BY u AS w, w AS u`, the item `u AS m` is the input's `w`, and `m.f` read the input's `u`; it now reads `w.f`.
+  - Unchanged: a name that `GROUP BY ... AS` or `GROUP AS` gives comes first, an alias before the name that a path ends in, and one alias that two items give to two keys means the first of them in `GROUP BY`. Only a key has aliases that other items can read: an alias of an expression, of an aggregate or of another alias is still an error there.
 - **An error ends a query whose `stdin` pipe stays open**:
   - `tail -f app.log | logq query ... "SELECT v, count(*) FROM it GROUP BY v"` with several threads knew of a malformed line or a type error, and then hung until somebody closed the pipe: ending the scan waited for the thread that reads, and that thread for the next byte. Streaming, aggregation, `DISTINCT`, top-N and `ORDER BY` were affected, and so were named pipes. The reading thread now leaves what it holds where whoever stops the scan can take it, so workers end and memory comes back at once. An error in the part of the input that does not fill a chunk yet is still reported only when the chunk is full or the pipe ends.
 - **`GROUP AS` collects the rows of the input**:

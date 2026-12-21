@@ -418,8 +418,8 @@ fn every_alias_of_a_key_names_it_wherever_the_items_stand() {
                 json!(int(row, &["o", "q"]) - int(row, &["o", "p"]))
             }),
         ],
-        "group by o order by z.q desc",
-        by_id,
+        "group by o order by o.q desc",
+        |row| -int(row, &["o", "q"]),
     );
     // GROUP BY names one item, and another one has the same expression.
     assert_every_order(
