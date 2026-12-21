@@ -73,13 +73,14 @@ enum Tier {
 impl Clause {
     /// Where the clause looks, in this order. The clauses differ on purpose:
     /// - `SELECT` cannot see its own columns, but a key goes by its alias there;
+    /// - a name that `GROUP BY` or `GROUP AS` gives comes before one that is only implied;
     /// - `HAVING` finds the key `id` before the output column `id`, as SQL does;
     /// - so does an expression in `ORDER BY`. A name that is the whole sort key is the output
     ///   column first ([`GroupedSelect::bind_order_by`]);
     /// - above `DISTINCT` the groups are gone, so a key counts only if it is returned.
     const fn tiers(self) -> &'static [Tier] {
         match self {
-            Clause::Select => &[Tier::Key, Tier::KeyAlias, Tier::ImpliedKeyName, Tier::GroupAs],
+            Clause::Select => &[Tier::Key, Tier::GroupAs, Tier::KeyAlias, Tier::ImpliedKeyName],
             Clause::Having => &[Tier::Key, Tier::GroupAs, Tier::Output, Tier::ImpliedKeyName],
             Clause::OrderBy => &[Tier::Key, Tier::Output, Tier::ImpliedKeyName],
             Clause::DistinctOrderBy => &[Tier::Key, Tier::Output],
@@ -103,7 +104,8 @@ pub(in crate::logical) struct Carried {
     pub(in crate::logical) column: String,
 }
 
-/// A sort key with its direction, or the error that its term is.
+/// A sort key with its direction. An error waits until `ORDER BY` is planned, so that it does not
+/// hide one of a clause that SQL evaluates before.
 pub(in crate::logical) type SortTerm = (ParseResult<SortKey>, ast::Ordering);
 
 /// A `SELECT` block that groups rows, with every name bound.
@@ -451,7 +453,7 @@ impl<'a> GroupedSelect<'a> {
         if let Some(order) = &query.order_by_expr_opt {
             let mut terms = Vec::with_capacity(order.ordering_terms.len());
             for term in &order.ordering_terms {
-                terms.push((self.bind_order_by(&term.expr)?, term.ordering));
+                terms.push((self.bind_order_by(&term.expr), term.ordering));
             }
             self.block.order_by = Some(terms);
         }
@@ -557,7 +559,7 @@ impl<'a> GroupedSelect<'a> {
         let bound = match self.look_up(Clause::Having, expr) {
             Some(Meaning::Key(key, path)) => Some(self.read_key(key, &path)),
             Some(Meaning::GroupAs(path)) => Some(self.read_group_as(&path, None)),
-            Some(Meaning::Output(id, path)) => match &self.block.items[Projection::position(id)].0 {
+            Some(Meaning::Output(id, path)) => match &self.block.items[id.index()].0 {
                 item if single_name(&path).is_some() => Some(item.clone()),
                 // A path leads into a column that is one of the group rows as it is.
                 Expression::Column(held) => single_name(held).map(|held| Expression::Column(with_root(&path, held))),
@@ -585,7 +587,7 @@ impl<'a> GroupedSelect<'a> {
     /// `SELECT` does not return it, the projection carries it under `name`.
     fn projected(&mut self, expr: &Expression, name: impl FnOnce(&mut PrivateNames) -> String) -> String {
         if expr_is_deterministic(expr, self.registry) {
-            let is_expr = |id: &ProjectionId| self.block.items[Projection::position(*id)].0 == *expr;
+            let is_expr = |id: &ProjectionId| self.block.items[id.index()].0 == *expr;
             if let Some(id) = self.block.projection.held().find(is_expr) {
                 return self.block.projection.slot(id).to_string();
             }
@@ -607,32 +609,23 @@ impl<'a> GroupedSelect<'a> {
         self.projected(&column(group_column), |_| group_column.to_string())
     }
 
-    /// Bind a sort key to the projected rows. An error of the outer result is one that no later
-    /// step can come before; the inner one waits for its turn among the terms.
-    fn bind_order_by(&mut self, expr: &Expression) -> ParseResult<ParseResult<SortKey>> {
+    /// Bind a sort key to the projected rows.
+    fn bind_order_by(&mut self, expr: &Expression) -> ParseResult<SortKey> {
         let whole_name = match expr {
             Expression::Value(ast::Value::Integral(position)) => {
-                return Ok(self
-                    .block
-                    .projection
-                    .at(*position)
-                    .map(|id| SortKey::Column(self.read_position(id))));
+                let id = self.block.projection.at(*position)?;
+                return Ok(SortKey::Column(self.read_position(id)));
             }
-            Expression::Value(ast::Value::Float(position)) => {
-                return Ok(Err(ParseError::float_order_position(position)));
-            }
+            Expression::Value(ast::Value::Float(position)) => return Err(ParseError::float_order_position(position)),
             Expression::Column(path) => single_name(path).and_then(|name| self.block.projection.named(name)),
             _ => None,
         };
         if let Some(id) = whole_name {
-            return Ok(Ok(SortKey::Column(name_path(self.block.projection.slot(id)))));
+            return Ok(SortKey::Column(name_path(self.block.projection.slot(id))));
         }
-        let mut unknown = None;
-        let bound = self.bind_sort_expr(expr.clone(), &mut unknown)?;
-        Ok(match (unknown, bound) {
-            (Some(path), _) => Err(ParseError::OrderByNotGrouped(display(&path))),
-            (None, Expression::Column(path)) => Ok(SortKey::Column(path)),
-            (None, bound) => Ok(SortKey::Expression(Bound(bound))),
+        Ok(match self.bind_sort_expr(expr.clone())? {
+            Expression::Column(path) => SortKey::Column(path),
+            bound => SortKey::Expression(Bound(bound)),
         })
     }
 
@@ -642,11 +635,11 @@ impl<'a> GroupedSelect<'a> {
         if self.block.distinct || self.block.projection.is_held(id) {
             return name_path(self.block.projection.slot(id));
         }
-        let expr = self.block.items[Projection::position(id)].0.clone();
+        let expr = self.block.items[id.index()].0.clone();
         name_path(&self.projected(&expr, |names| names.fresh(PrivateColumn::Sort)))
     }
 
-    fn bind_sort_expr(&mut self, expr: Expression, unknown: &mut Option<PathExpr>) -> ParseResult<Expression> {
+    fn bind_sort_expr(&mut self, expr: Expression) -> ParseResult<Expression> {
         if matches!(expr, Expression::Value(_)) {
             return Ok(expr);
         }
@@ -686,11 +679,8 @@ impl<'a> GroupedSelect<'a> {
         };
         match (bound, expr) {
             (Some(path), _) => Ok(Expression::Column(path)),
-            (None, Expression::Column(path)) => {
-                unknown.get_or_insert_with(|| path.clone());
-                Ok(Expression::Column(path))
-            }
-            (None, expr) => expr.try_map_children(|child| self.bind_sort_expr(child, unknown)),
+            (None, Expression::Column(path)) => Err(ParseError::OrderByNotGrouped(display(&path))),
+            (None, expr) => expr.try_map_children(|child| self.bind_sort_expr(child)),
         }
     }
 }
@@ -788,6 +778,23 @@ mod tests {
             .collect()
     }
 
+    /// Two items that are the same expression are the same column of the group rows, whatever
+    /// they are called. `GROUP BY o` means the item called `o` here, and that item used to return
+    /// this second key, the input's `x`, instead of the `x` that SELECT sees.
+    #[test]
+    fn an_alias_that_group_by_names_does_not_change_what_its_item_is() {
+        let block = bind("select x, x as o from it group by k + 1 as x, o");
+        let [first, second] = block.keys.as_slice() else {
+            panic!("{:?}", block.keys)
+        };
+        assert_eq!(second.expr, column("x"));
+        assert_ne!(first.column, second.column);
+        assert_eq!(
+            block.items,
+            [Bound(column(&first.column)), Bound(column(&first.column))]
+        );
+    }
+
     /// One name, three meanings: a key in HAVING and inside an ORDER BY expression, the output
     /// column where it is the whole sort key.
     #[test]
@@ -841,6 +848,36 @@ mod tests {
                 _ => unreachable!(),
             });
             assert_eq!(sort_keys(&block), expected, "{query}");
+        }
+    }
+
+    /// In `GROUP AS g`, `g` is the group in every clause, also if a key is selected as `g` or its path
+    /// ends in `g`. SELECT and HAVING used to disagree, and SELECT with itself when it was reordered.
+    #[test]
+    fn the_group_as_variable_comes_before_names_that_are_implied() {
+        for (query, items) in [
+            (
+                "select id as g, g as id from it group by id group as g having g is not null",
+                ["g", "id"],
+            ),
+            (
+                "select g as id, id as g from it group by id group as g having g is not null",
+                ["id", "g"],
+            ),
+            (
+                "select g as x, o.g as y from it group by o.g group as g having g is not null",
+                ["x", "y"],
+            ),
+        ] {
+            let block = bind(query);
+            let [group] = block.computed.as_slice() else {
+                panic!("{query}: {:?}", block.computed)
+            };
+            assert_eq!(group.call, column("g"), "{query}");
+            let held: Vec<_> = block.items.iter().map(|item| item.0.clone()).collect();
+            assert_eq!(held, items.map(column), "{query}");
+            let is_group = Expression::IsNotNull(Box::new(column(&group.column)));
+            assert_eq!(block.having, Some(Bound(is_group)), "{query}");
         }
     }
 
@@ -979,7 +1016,10 @@ mod tests {
 
     #[test]
     fn names_that_a_group_does_not_have_are_errors_in_every_clause() {
-        let fails = |query: &str| bind_with_slots(query, None).err();
+        let fails = |query: &str| match bind_with_slots(query, None) {
+            Ok(block) => block.order_by?.into_iter().find_map(|(key, _)| key.err()),
+            Err(error) => Some(error),
+        };
         assert_eq!(
             fails("select v, count(*) as n from it group by k"),
             Some(ParseError::GroupByFieldsMismatch)

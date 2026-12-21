@@ -26,7 +26,7 @@
 use super::error::{ParseError, ParseResult};
 use crate::common::last_occurrence_indices;
 use crate::common::types::{SetOpAlignment, SlotCollapseRule, SlotGroupId, Value};
-use crate::logical::binding::{Projection, SelectList};
+use crate::logical::binding::{Projection, SelectList, name_path};
 #[cfg(test)]
 use crate::logical::expr_match::collect_select_identifiers;
 use crate::logical::expr_match::{collect_query_identifiers, with_root};
@@ -227,17 +227,17 @@ impl OutputLayout {
         Self::static_slots(slots.collect(), slot_group)
     }
 
+    /// The known columns, for whoever reads the rows by name.
+    fn projection(&self) -> Option<Projection> {
+        let columns = self.slots()?.iter();
+        let columns = columns.map(|slot| (slot.logical_name.as_str(), slot.physical_name.as_str()));
+        Some(Projection::of_output(columns))
+    }
+
     /// The columns that an enclosing `ORDER BY` can read.
     pub(super) fn select_list(&self) -> SelectList {
-        match self.slots() {
-            Some(slots) if self.is_guaranteed_uniform() => {
-                let columns = slots
-                    .iter()
-                    .map(|slot| (slot.logical_name.as_str(), slot.physical_name.as_str()));
-                SelectList::Static(Projection::of_output(columns))
-            }
-            _ => SelectList::Unknown,
-        }
+        let uniform = self.projection().filter(|_| self.is_guaranteed_uniform());
+        uniform.map_or(SelectList::Unknown, SelectList::Static)
     }
 
     pub(super) fn inferred_slots(slots: Vec<OutputSlot>) -> Self {
@@ -313,11 +313,10 @@ impl OutputLayout {
     /// Deduplicated user-visible logical column names (last-occurrence wins for duplicate aliases)
     /// propagated across CTE and derived-table boundaries.
     pub(super) fn derived_schema(&self) -> DerivedSchema {
-        let Some(slots) = self.slots.as_deref() else {
+        let Some(projection) = self.projection() else {
             return DerivedSchema::Dynamic;
         };
-        let kept = last_occurrence_indices(slots, |slot| slot.logical_name.as_str());
-        let cols: Vec<String> = kept.into_iter().map(|idx| slots[idx].logical_name.clone()).collect();
+        let cols: Vec<String> = projection.meant_by_name().map(|column| column.name.clone()).collect();
         if self.is_guaranteed_uniform() {
             DerivedSchema::Uniform(cols)
         } else {
@@ -633,18 +632,14 @@ pub(super) fn finalize_slots(plan: AlignedPlan) -> (types::Node, DerivedSchema) 
         return (plan.node, schema);
     }
     if plan.layout.is_guaranteed_uniform() {
-        let slots = plan.layout.slots.as_deref().expect("uniform layout has slots");
-        let kept = last_occurrence_indices(slots, |slot| slot.logical_name.as_str());
-        let items: Vec<types::Named> = kept
-            .into_iter()
-            .map(|idx| {
-                let slot = &slots[idx];
-                types::Named::Expression(
-                    types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(slot.physical_name.clone())])),
-                    Some(slot.logical_name.clone()),
-                )
-            })
-            .collect();
+        let projection = plan.layout.projection().expect("uniform layout has slots");
+        let items = projection.meant_by_name().map(|column| {
+            types::Named::Expression(
+                types::Expression::Variable(name_path(&column.slot)),
+                Some(column.name.clone()),
+            )
+        });
+        let items = items.collect();
         (types::Node::Map(items, Box::new(plan.node)), schema)
     } else {
         let rules = plan.layout.collect_collapse_rules();

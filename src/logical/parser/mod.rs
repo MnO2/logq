@@ -649,7 +649,7 @@ fn parse_query_with_ctes_aligned(
 
     let parsing_context = common::ParsingContext {
         data_sources,
-        registry: registry.clone(),
+        registry,
         query_aliases: scope.query_aliases,
     };
     let plan_ctx = PlanCtx {

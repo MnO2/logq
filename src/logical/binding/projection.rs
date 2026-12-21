@@ -18,6 +18,13 @@ use hashbrown::{HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::logical) struct ProjectionId(usize);
 
+impl ProjectionId {
+    /// The index of the column in every list that has one entry per column.
+    pub(in crate::logical) fn index(self) -> usize {
+        self.0
+    }
+}
+
 /// Where the value of an output column comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::logical) enum ColumnOrigin {
@@ -120,11 +127,6 @@ impl Projection {
         &self.columns[id.0]
     }
 
-    /// The index of a column in every list that has one entry per column.
-    pub(in crate::logical) fn position(id: ProjectionId) -> usize {
-        id.0
-    }
-
     pub(in crate::logical) fn slot(&self, id: ProjectionId) -> &str {
         &self.columns[id.0].slot
     }
@@ -148,6 +150,12 @@ impl Projection {
     /// Whether the rows hold the column. A later one with the same slot takes its place.
     pub(in crate::logical) fn is_held(&self, id: ProjectionId) -> bool {
         self.by_slot[self.slot(id)] == id.0
+    }
+
+    /// The columns that a query around this one can name, in their order.
+    pub(in crate::logical) fn meant_by_name(&self) -> impl Iterator<Item = &ProjectedColumn> {
+        let columns = self.columns.iter().enumerate();
+        columns.filter_map(|(index, column)| (self.by_name[&column.name] == index).then_some(column))
     }
 
     /// The columns that the rows hold, in their order.
@@ -388,6 +396,8 @@ mod tests {
         assert_eq!(read(&list, "o"), Some(path("s0")));
         assert_eq!(read(&list, "o.p"), Some(path("s0.p")));
         assert_eq!(list.visible(), [pass_through("s0"), pass_through("s1")]);
+        let named: Vec<_> = list.meant_by_name().map(|column| column.slot.as_str()).collect();
+        assert_eq!(named, ["s1"], "a query around it can name the last one only");
     }
 
     #[test]
