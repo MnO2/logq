@@ -128,7 +128,7 @@ impl Node {
                 )?;
                 Ok(Box::new(MapStream::new(named.clone(), variables, child, registry)))
             }
-            Node::Filter(source, formula) => {
+            Node::Filter(source, formula) if !matches!(**source, Node::CrossJoin(..)) => {
                 let child = source.get_expression_prefix_rows(
                     variables.clone(),
                     registry.clone(),
@@ -199,7 +199,8 @@ impl Node {
                 }];
                 Ok(Box::new(ProjectionStream::new(child, bindings)))
             }
-            Node::CrossJoin(..)
+            Node::Filter(..)
+            | Node::CrossJoin(..)
             | Node::LeftJoin(..)
             | Node::RightJoin(..)
             | Node::FullJoin(..)
@@ -490,7 +491,7 @@ impl Node {
         scoped: Option<&crate::execution::field_analysis::ScopedProjections>,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
         match self {
-            Node::Filter(source, formula) => {
+            Node::Filter(source, formula) if !matches!(**source, Node::CrossJoin(..)) => {
                 let record_stream = source.get_with_context(
                     variables.clone(),
                     registry.clone(),
@@ -599,7 +600,8 @@ impl Node {
                 )?;
                 Ok(Box::new(DistinctStream::new_with_memory_tracker(record_stream, memory)))
             }
-            Node::CrossJoin(..)
+            Node::Filter(..)
+            | Node::CrossJoin(..)
             | Node::LeftJoin(..)
             | Node::RightJoin(..)
             | Node::FullJoin(..)
@@ -702,20 +704,27 @@ impl Node {
                 )
             }
         };
-        match self {
+        // A cross join tests its pairs itself, before it merges them.
+        let (join, filter) = match self {
+            Node::Filter(join, formula) => (&**join, Some(formula)),
+            join => (join, None),
+        };
+        match join {
             Node::CrossJoin(left, right) => {
                 let left_stream = open_probe_side(left)?;
-                Ok(Box::new(
-                    CrossJoinStream::new_with_memory_tracker(
-                        left_stream,
-                        *right.clone(),
-                        variables,
-                        registry,
-                        threads,
-                        memory,
-                    )
-                    .with_error_tracker(error_tracker.clone()),
-                ))
+                let stream = CrossJoinStream::new_with_memory_tracker(
+                    left_stream,
+                    *right.clone(),
+                    variables,
+                    registry,
+                    threads,
+                    memory,
+                )
+                .with_error_tracker(error_tracker.clone());
+                Ok(Box::new(match filter {
+                    Some(formula) => stream.with_filter(*formula.clone()),
+                    None => stream,
+                }))
             }
             Node::RightJoin(left, right, condition) => {
                 let mut orig_left_aliases = Vec::new();

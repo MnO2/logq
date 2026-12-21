@@ -36,6 +36,9 @@ the reference nested-loop join semantics (`HashJoinStream`, `src/execution/strea
 * `hashJoin_inner_empty_right`: `INNER JOIN` with an empty right table yields `[]`.
 * `join_push_left_filter`: pushing an error-free left-only filter below `INNER JOIN` produces
   the exact same result as filtering after the join.
+* `joinSpec_no_keys`, `cross_push_filters`, `cross_push_semifilters`: a filter above a cross join is
+  an inner join without keys, so its pairs can be tested before they are merged and its one-sided
+  conditions can filter the inputs.
 -/
 
 namespace Logq.Join
@@ -616,6 +619,128 @@ theorem join_push_right_semifilter_fallible
     exact filterList_filter_of_sound semiOut outer hsound rows
 
 end HashJoin
+
+/-! ## Cross joins
+
+`CrossJoinStream` (`src/execution/stream/join.rs`) pairs every left row with every right row. A
+comma join without an equality, `FROM a, b WHERE cond`, and `a JOIN b ON cond` are planned as a
+filter above it. That is the inner join without keys whose residual is `cond`
+(`joinSpec_no_keys`): so a pair can be tested before it is merged, and the pushdown theorems above
+hold for it, with no key and no residual (`cross_push_filters`, `cross_push_semifilters`). -/
+
+section CrossJoin
+
+variable {α β γ ε : Type}
+variable (merge : α → β → γ) (nullPad : α → γ)
+
+/-- Every pair of rows, merged: for each left row in order, all right rows in order. -/
+def crossRows (left : List α) (right : List β) : List γ :=
+  left.flatMap fun l => right.map (merge l)
+
+theorem filterList_append (p : γ → Except ε Bool) (xs ys : List γ) :
+    filterList p (xs ++ ys) =
+      match filterList p xs with
+      | .error e => .error e
+      | .ok a => (filterList p ys).map (a ++ ·) := by
+  induction xs with
+  | nil =>
+    simp only [List.nil_append, filterList]
+    cases filterList p ys <;> rfl
+  | cons x xs ih =>
+    simp only [List.cons_append, filterList, ih, Bind.bind, Except.bind]
+    cases p x with
+    | error e => rfl
+    | ok keep =>
+      cases filterList p xs with
+      | error e => rfl
+      | ok a =>
+        cases filterList p ys with
+        | error e => rfl
+        | ok b => cases keep <;> rfl
+
+private theorem keysMatch_nil : keysMatch [] [] = true := by
+  simp [keysMatch, hasAbsent, joinKey]
+
+/-- **A filter above a cross join is an inner join without keys**, with the same rows in the same
+order and the same first error. `residual l r` is `cond` on the merged row, and need not merge it:
+any `residual` that agrees with `cond` will do. -/
+theorem joinSpec_no_keys (cond : γ → Except ε Truth) (residual : α → β → Except ε Truth)
+    (hpair : ∀ l r, residual l r = cond (merge l r)) (left : List α) (right : List β) :
+    joinSpec (fun _ => []) (fun _ => []) merge nullPad residual .inner left right =
+      filterList (fun row => (cond row).map passes) (crossRows merge left right) := by
+  have hcs : ∀ l : α, (right.filter fun r => keysMatch ((fun _ : α => []) l) ((fun _ : β => []) r)) = right := by
+    intro l
+    simp [keysMatch_nil]
+  have hprobe : ∀ l (cs : List β),
+      finishRow merge nullPad residual .inner l cs =
+        filterList (fun row => (cond row).map passes) (cs.map (merge l)) := by
+    intro l cs
+    induction cs with
+    | nil => rfl
+    | cons r rs ih =>
+      simp only [finishRow] at ih
+      simp only [finishRow, probeCandidates, hpair, List.map_cons, filterList, Bind.bind, Except.bind, ← ih]
+      cases cond (merge l r) with
+      | error e => rfl
+      | ok t =>
+        cases probeCandidates merge residual l rs with
+        | error e => rfl
+        | ok out =>
+          simp only [Except.map]
+          cases passes t <;> rfl
+  unfold joinSpec crossRows
+  induction left with
+  | nil => rfl
+  | cons l ls ih =>
+    simp only [joinRows, joinRowSpec, List.flatMap_cons, filterList_append]
+    rw [hcs l, hprobe l right]
+    rw [ih]
+    cases filterList (fun row => (cond row).map passes) (right.map (merge l)) with
+    | error e => rfl
+    | ok a =>
+      cases filterList (fun row => (cond row).map passes) (ls.flatMap fun l => right.map (merge l)) <;> rfl
+
+/-- **Filters on one table each, moved below a cross join.** If they are error-free, testing them on
+the inputs returns exactly the merged rows that pass both. -/
+theorem cross_push_filters (predL : α → Bool) (predR : β → Bool) (outL outR : γ → Bool)
+    (hl : ∀ l r, outL (merge l r) = predL l) (hr : ∀ l r, outR (merge l r) = predR r)
+    (left : List α) (right : List β) :
+    crossRows merge (left.filter predL) (right.filter predR) =
+      ((crossRows merge left right).filter outR).filter outL := by
+  have one : ∀ l, (right.filter predR).map (merge l) = (right.map (merge l)).filter outR := by
+    intro l
+    rw [List.filter_map]
+    congr 1
+    exact List.filter_congr fun r _ => (hr l r).symm
+  unfold crossRows
+  induction left with
+  | nil => rfl
+  | cons l ls ih =>
+    simp only [List.filter_cons, List.flatMap_cons, List.filter_append, ← ih, ← one]
+    have side : ((right.filter predR).map (merge l)).filter outL =
+        if predL l then (right.filter predR).map (merge l) else [] := by
+      rw [List.filter_map]
+      have : (outL ∘ merge l) = fun _ => predL l := funext fun r => hl l r
+      rw [this]
+      cases predL l <;> simp
+    rw [side]
+    cases predL l <;> simp
+
+/-- **Semi-filters below a cross join, before a `WHERE` that can fail.** A test of one table that
+is false only where the whole `WHERE` is false without an error can filter that table: the rows and
+the first error stay (`push_filters_below_joins` in `src/logical/optimizer.rs`). -/
+theorem cross_push_semifilters (semiL : α → Bool) (semiR : β → Bool) (outL outR : γ → Bool)
+    (outer : γ → Except ε Bool)
+    (hl : ∀ l r, outL (merge l r) = semiL l) (hr : ∀ l r, outR (merge l r) = semiR r)
+    (hsoundL : ∀ row, outL row = false → outer row = .ok false)
+    (hsoundR : ∀ row, outR row = false → outer row = .ok false)
+    (left : List α) (right : List β) :
+    filterList outer (crossRows merge (left.filter semiL) (right.filter semiR)) =
+      filterList outer (crossRows merge left right) := by
+  rw [cross_push_filters merge semiL semiR outL outR hl hr,
+    filterList_filter_of_sound outL outer hsoundL, filterList_filter_of_sound outR outer hsoundR]
+
+end CrossJoin
 
 /-! ## Building on the left input
 

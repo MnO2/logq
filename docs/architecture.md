@@ -102,7 +102,8 @@ names (aggregate inputs, library plans) fall back to the same numbering
 Plans include `DataSource`, `Filter`, `Map`, `GroupBy`, `Distinct`, `OrderBy`,
 `Offset`, `Limit`, `Alias` (for scoped/aliased CTEs), cross/outer/hash joins, and
 set operations. Equality join keys can use a hash join with an optional residual
-predicate; other joins use nested loops. Non-recursive `WITH` CTEs are resolved
+predicate; other joins use nested loops, which test a pair of rows before they merge it
+(`PairFilter` in `stream/join.rs`). Non-recursive `WITH` CTEs are resolved
 sequentially into a CTE scope map: an unaliased single-table CTE reference inlines
 its logical subtree directly (preserving morsel-parallel batch execution), while
 aliased or joined CTEs wrap their subtree in `Node::Alias` (backed by
@@ -239,6 +240,8 @@ after logical planning:
    `join_push_right_semifilter_fallible`) while keeping error-raising conjuncts in written order
    above the join. Neither side is pushed below `FULL OUTER JOIN`
    (`join_push_left_filter_full_unsound`, `join_push_right_filter_full_unsound`).
+   A `CrossJoin` is an inner join without keys here (`joinSpec_no_keys`, `cross_push_filters`,
+   `cross_push_semifilters`): it compares every pair of rows, so it gains the most.
 5. **GroupBy projection deduplication** (`dedup_groupby_map_projections`): collapses
    identical variable entries in a `GroupBy`'s child `Map` (e.g. `AVG(x), MIN(x), MAX(x)`)
    so each referenced column is materialized once.

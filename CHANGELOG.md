@@ -147,6 +147,14 @@
   - On one thread, a computed batch wider than the budget (long strings, nested objects) passes to the operators above it, which spill, instead of failing the query. The former `384 KiB` floor for Top-N over nested sort keys is gone: every budget from `128 KiB` works.
   - The rows a Top-N kept are emitted without reserving room for a second copy of them as columns. A result that just fit its heap used to fail (NULL-heavy rows, `LIMIT 6000` at `4 MiB`), while smaller budgets spilled and succeeded.
 
+### Performance
+
+- **Joins without an equality (`FROM a, b WHERE a.k < b.k`, `LEFT JOIN b ON a.k < b.k`) no longer copy every pair of rows**:
+  - Each pair of rows was merged into a new one before its condition was tested. 90,000 pairs of rows with 12 fields that did not match allocated 440 MB. A pair is now tested in place and merged only if it passes.
+  - `FROM a, b WHERE a.v = 3 AND b.v = 4` tested the condition on every pair. Conditions on one table now filter that table below a cross join, by the rules that `HashJoin` has: only where no error can be hidden. A condition on one table that can fail (`a.v > 3`), and so has to stay, is evaluated once for each row instead of once for each pair. This holds for `ON` of outer joins too.
+  - Two tables of 20,000 rows with `a.v = 3 AND b.v = 4` took more than a minute and take 0.05 s, with `a.v > 98 AND b.v < 1` 2.8 s. Of two tables of 3,000 rows, `a.k < b.k` returned half of the pairs in 15.7 s and does in 9 s, most of it for the 4.5 million rows that it returns.
+  - The filter that a condition like `a.v = 3 AND a.k < b.k` puts below a join was put there twice.
+
 ### Testing, Refactoring & Documentation
 
 - **Metamorphic fuzzer for grouped queries (`scripts/metamorphic_fuzz.py`)**:

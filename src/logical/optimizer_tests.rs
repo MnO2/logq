@@ -301,6 +301,75 @@ fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
     }
 }
 
+/// A comma join without an equality is an inner join without keys: a condition on one table filters
+/// that table, not every pair of rows, under the same rules as for `HashJoin`.
+#[test]
+fn push_filters_below_cross_join_as_below_an_inner_join_without_keys() {
+    let equal = |alias: &str, value: i64| Formula::Predicate(Relation::Equal, scoped_var(alias, "v"), int_const(value));
+    let less = || Formula::Predicate(Relation::LessThan, scoped_var("a", "k"), scoped_var("b", "k"));
+    let or_null = |formula: Formula, alias: &str| {
+        let is_null = Formula::IsNull(scoped_var(alias, "v"));
+        Formula::InfixOperator(LogicInfixOp::Or, Box::new(formula), Box::new(is_null))
+    };
+    let filter = |formula: Formula, node: Node| Node::Filter(Box::new(formula), Box::new(node));
+    let cross = |left: Node, right: Node| Node::CrossJoin(Box::new(left), Box::new(right));
+    let table = |alias: &str| *aliased_source(alias);
+    let pushed =
+        |conjuncts: Vec<Formula>, node: Node| push_filters_below_joins(filter(rebuild_conjunction(conjuncts), node));
+
+    // Each side is filtered, and nothing is left to test on the pairs.
+    assert_eq!(
+        pushed(vec![equal("a", 1), equal("b", 2)], cross(table("a"), table("b"))),
+        cross(filter(equal("a", 1), table("a")), filter(equal("b", 2), table("b")))
+    );
+    // `a.k < b.k` can fail on a pair that the equalities do not decide, so they stay above too.
+    let all = || vec![equal("a", 1), equal("b", 2), less()];
+    assert_eq!(
+        pushed(all(), cross(table("a"), table("b"))),
+        filter(
+            rebuild_conjunction(all()),
+            cross(
+                filter(or_null(equal("a", 1), "a"), table("a")),
+                filter(or_null(equal("b", 2), "b"), table("b"))
+            )
+        )
+    );
+    // A subquery is planned before the query around it, and its plan is optimized again.
+    let once = pushed(all(), cross(cross(table("c"), table("a")), table("b")));
+    assert_eq!(push_filters_below_joins(once.clone()), once);
+    // Behind it, an equality must not hide its error. A name without a table can be of either side.
+    let bare = Formula::Predicate(Relation::Equal, var("v"), int_const(1));
+    for conjuncts in [vec![less(), equal("a", 1)], vec![bare], vec![Formula::Constant(true)]] {
+        let plan = filter(rebuild_conjunction(conjuncts), cross(table("a"), table("b")));
+        assert_eq!(push_filters_below_joins(plan.clone()), plan);
+    }
+    // Two tables of one name cannot be told apart.
+    let plan = filter(equal("a", 1), cross(table("a"), table("a")));
+    assert_eq!(push_filters_below_joins(plan.clone()), plan);
+    // Down a chain of three tables, and through a hash join above a cross join.
+    assert_eq!(
+        pushed(
+            vec![equal("a", 1), equal("c", 3), equal("b", 2)],
+            cross(cross(table("a"), table("b")), table("c"))
+        ),
+        cross(
+            cross(filter(equal("a", 1), table("a")), filter(equal("b", 2), table("b"))),
+            filter(equal("c", 3), table("c"))
+        )
+    );
+    let hash = |left: Node| Node::HashJoin {
+        left: Box::new(left),
+        right: aliased_source("c"),
+        equi_keys: vec![],
+        residual: None,
+        join_type: LogicalJoinType::Inner,
+    };
+    assert_eq!(
+        pushed(vec![equal("b", 2)], hash(cross(table("a"), table("b")))),
+        hash(cross(table("a"), filter(equal("b", 2), table("b"))))
+    );
+}
+
 #[test]
 fn push_having_below_groupby_composes_with_join_pushdown() {
     let equi = vec![(

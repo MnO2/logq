@@ -150,3 +150,43 @@ fn sequential_distinct_allocates_keys_only_for_new_rows() {
     // A key per row is at least two Values, 64 bytes, for each of the 32,768 rows.
     assert!(allocated < 16 * 1024, "DISTINCT allocated {allocated} bytes");
 }
+
+/// A nested loop join looks at every pair of rows, and must not copy the two rows to find out that
+/// a pair does not match: 90,000 pairs of rows with 12 fields took 440 MB for nothing.
+#[cfg(feature = "bench-internals")]
+#[test]
+fn a_nested_loop_join_allocates_for_the_pairs_that_it_returns_only() {
+    use logq::common::types::{DataSource, DataSourceRegistry};
+    const ROWS: usize = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let mut tables = DataSourceRegistry::new();
+    for (name, first) in [("a", ROWS), ("b", 0)] {
+        let row = |k: usize| {
+            let fields: String = (0..10).map(|i| format!(",\"f{i}\":\"{name}-{k}-value-{i}\"")).collect();
+            format!("{{\"k\":{},\"s\":\"{name}\"{fields}}}\n", first + k)
+        };
+        let path = dir.path().join(format!("{name}.jsonl"));
+        std::fs::write(&path, (0..ROWS).map(row).collect::<String>()).unwrap();
+        tables.insert(name.into(), DataSource::File(path, "jsonl".into(), name.into()));
+    }
+    let registry = std::sync::Arc::new(register_all().unwrap());
+    // Every `a.k` is greater than every `b.k`, but one pair is not in the last two conditions.
+    for (sql, rows) in [
+        ("select * from a, b where a.k < b.k", 0),
+        ("select * from a join b on a.k + 0 < b.k", 0),
+        ("select * from a, b where a.k <= b.k + 1", 1),
+        ("select * from a left join b on a.k < b.k", ROWS),
+        ("select * from a right join b on a.k < b.k", ROWS),
+        ("select * from a full join b on a.k < b.k", 2 * ROWS),
+    ] {
+        let mut found = 0;
+        let allocated = allocated_during(|| {
+            let records = logq::app::run_to_records_with_registry(sql, tables.clone(), registry.clone(), 1);
+            found = records.unwrap().len();
+        });
+        assert_eq!(found, rows, "{sql}");
+        eprintln!("{} pairs allocated {allocated} bytes: {sql}", ROWS * ROWS);
+        // Reading and returning 600 rows takes a few megabytes.
+        assert!(allocated < 200 * ROWS * ROWS, "{allocated} bytes: {sql}");
+    }
+}

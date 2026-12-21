@@ -92,6 +92,155 @@ fn extract_key_with_aliases(record: &Record, key_fields: &[ast::PathExpr], known
     }
 }
 
+/// The rows that a conjunct of a join's condition reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Probe,
+    Build,
+    Pair,
+}
+
+struct PairConjunct {
+    formula: Formula,
+    /// The tables whose columns it reads, if it reads nothing else and calls no volatile function.
+    tables: Option<Vec<String>>,
+    /// Whether every build row has all of these tables, and whether none has any.
+    in_every_build_row: bool,
+    in_no_build_row: bool,
+    /// What it reads beside the current probe row, and its answers so far.
+    reads: Reads,
+    probe_answer: Option<Option<bool>>,
+    /// A byte for each build row, which is charged with far more.
+    build_answers: Vec<Option<Option<bool>>>,
+}
+
+/// What a [`PairFilter`] says about a pair of rows.
+enum Verdict {
+    Passes,
+    Fails,
+    /// The probe row fails beside every build row.
+    ProbeRowFails,
+}
+
+/// The condition of a nested loop join: `ON`, or the `WHERE` above a cross join.
+///
+/// A pair is tested before its rows are merged: a merged row is a copy of both, and most pairs do
+/// not match. A conjunct that reads one of the rows only has the same answer in each of its pairs,
+/// so it is evaluated once for the row. The planner cannot filter the input with it if it can fail
+/// (`a.v > 3`), but here nothing moves: every pair takes the conjuncts in written order, as
+/// [`FilterStream`](super::FilterStream) does, with the same first error.
+struct PairFilter {
+    conjuncts: Vec<PairConjunct>,
+    outer: Variables,
+    registry: Arc<FunctionRegistry>,
+    /// In `ON`, a bare name can mean a table whatever the rows allow.
+    is_on: bool,
+}
+
+impl PairFilter {
+    fn new(formula: Formula, outer: Variables, registry: Arc<FunctionRegistry>, is_on: bool) -> Self {
+        let conjuncts = formula.flatten_and().into_iter().map(|formula| {
+            let mut tables = Vec::new();
+            let has_tables = formula.reads_columns_of(&registry, &mut tables);
+            PairConjunct {
+                formula,
+                tables: has_tables.then_some(tables),
+                in_every_build_row: false,
+                in_no_build_row: false,
+                reads: Reads::Pair,
+                probe_answer: None,
+                build_answers: Vec::new(),
+            }
+        });
+        PairFilter {
+            conjuncts: conjuncts.collect(),
+            outer,
+            registry,
+            is_on,
+        }
+    }
+
+    fn has_table(row: &Record, table: &String) -> bool {
+        row.scopes().is_some_and(|scopes| scopes.contains_key(table))
+    }
+
+    fn start_build(&mut self, rows: &[Record]) {
+        for conjunct in &mut self.conjuncts {
+            let tables = conjunct.tables.as_deref().unwrap_or_default();
+            let mut found = rows
+                .iter()
+                .flat_map(|row| tables.iter().map(|table| Self::has_table(row, table)));
+            conjunct.in_every_build_row = found.clone().all(|has| has);
+            conjunct.in_no_build_row = !found.any(|has| has);
+            conjunct.build_answers = Vec::new();
+        }
+    }
+
+    fn start_probe(&mut self, row: &Record) {
+        for conjunct in &mut self.conjuncts {
+            conjunct.probe_answer = None;
+            // A table is looked up in both rows. One that a single row has is that row's.
+            conjunct.reads = match conjunct.tables.as_deref() {
+                Some(tables) if conjunct.in_no_build_row && tables.iter().all(|table| Self::has_table(row, table)) => {
+                    Reads::Probe
+                }
+                Some(tables)
+                    if conjunct.in_every_build_row && !tables.iter().any(|table| Self::has_table(row, table)) =>
+                {
+                    Reads::Build
+                }
+                _ => Reads::Pair,
+            };
+        }
+    }
+
+    /// Test the current probe row beside `build_rows[index]`. `below` and `above` are the two rows as
+    /// they would be merged.
+    fn test(&mut self, below: &Record, above: &Record, index: usize, build_rows: usize) -> StreamResult<Verdict> {
+        let outer = (!self.outer.is_empty()).then_some(&self.outer);
+        let mut env = None;
+        let mut passes = true;
+        let mut probe_only = true;
+        for conjunct in &mut self.conjuncts {
+            probe_only &= conjunct.reads == Reads::Probe;
+            let answer = match conjunct.reads {
+                Reads::Probe => Some(&mut conjunct.probe_answer),
+                Reads::Build => {
+                    conjunct.build_answers.resize(build_rows, None);
+                    Some(&mut conjunct.build_answers[index])
+                }
+                Reads::Pair => None,
+            };
+            let known = answer.as_deref().copied().flatten();
+            let value = match known {
+                Some(value) => value,
+                None => {
+                    let env = *env.get_or_insert_with(|| {
+                        if self.is_on {
+                            EvalEnv::of_pair(below, above, outer)
+                        } else {
+                            below.pair_env(above, outer)
+                        }
+                    });
+                    let value = conjunct.formula.evaluate_in_env(env, &self.registry)?;
+                    if let Some(answer) = answer {
+                        *answer = Some(value);
+                    }
+                    value
+                }
+            };
+            match value {
+                Some(true) => {}
+                Some(false) if probe_only => return Ok(Verdict::ProbeRowFails),
+                Some(false) => return Ok(Verdict::Fails),
+                // UNKNOWN: the pair is rejected, but `a AND b` still evaluates `b`.
+                None => passes = false,
+            }
+        }
+        Ok(if passes { Verdict::Passes } else { Verdict::Fails })
+    }
+}
+
 pub(crate) struct CrossJoinStream {
     left: Box<dyn RecordStream>,
     right_node: Node,
@@ -99,6 +248,7 @@ pub(crate) struct CrossJoinStream {
     current_left: Option<Record>,
     right_rows: Option<Vec<Record>>,
     right_index: usize,
+    filter: Option<PairFilter>,
     registry: Arc<FunctionRegistry>,
     threads: usize,
     memory: crate::execution::memory::MemoryTracker,
@@ -124,6 +274,7 @@ impl CrossJoinStream {
             current_left: None,
             right_rows: None,
             right_index: 0,
+            filter: None,
             registry,
             threads,
             memory,
@@ -135,6 +286,15 @@ impl CrossJoinStream {
 
     pub(crate) fn with_error_tracker(mut self, error_tracker: crate::execution::datasource::ErrorTracker) -> Self {
         self.error_tracker = error_tracker;
+        self
+    }
+
+    /// Return the pairs that pass `formula` only, the `WHERE` above the join.
+    pub(crate) fn with_filter(mut self, formula: Formula) -> Self {
+        // Fold constant sub-expressions before execution, as `FilterStream` does.
+        let formula = formula.fold_constants();
+        let filter = PairFilter::new(formula, self.right_variables.clone(), self.registry.clone(), false);
+        self.filter = Some(filter);
         self
     }
 
@@ -163,6 +323,13 @@ impl CrossJoinStream {
 }
 
 impl RecordStream for CrossJoinStream {
+    fn describe(&self) -> String {
+        match self.filter {
+            Some(_) => "CrossJoinStream [filtered]".to_string(),
+            None => "CrossJoinStream".to_string(),
+        }
+    }
+
     fn plan_children(&self) -> Vec<PlanChild<'_>> {
         join_plan_children(Some(PlanChild::Row(self.left.as_ref())), self.right_plan.as_ref())
     }
@@ -171,24 +338,37 @@ impl RecordStream for CrossJoinStream {
         // Materialize right side on first call
         if self.right_rows.is_none() {
             self.materialize_right()?;
+            if let (Some(filter), Some(rows)) = (&mut self.filter, &self.right_rows) {
+                filter.start_build(rows);
+            }
         }
-
-        let right_rows = self.right_rows.as_ref().unwrap();
+        let right_rows = self.right_rows.as_deref().unwrap_or_default();
 
         loop {
             // If we have a current left record, try to get next right record by index
-            if let Some(left) = self.current_left.as_ref() {
-                if self.right_index < right_rows.len() {
-                    let right_record = &right_rows[self.right_index];
+            if let Some(left) = &self.current_left {
+                while let Some(right) = right_rows.get(self.right_index) {
+                    let index = self.right_index;
                     self.right_index += 1;
-                    return Ok(Some(left.merge(right_record)));
+                    let verdict = match &mut self.filter {
+                        Some(filter) => filter.test(left, right, index, right_rows.len())?,
+                        None => Verdict::Passes,
+                    };
+                    match verdict {
+                        Verdict::Passes => return Ok(Some(left.merge(right))),
+                        Verdict::Fails => {}
+                        Verdict::ProbeRowFails => break,
+                    }
                 }
             }
 
             // Get next left record and reset right index
             match self.left.next()? {
-                Some(left_record) => {
-                    self.current_left = Some(left_record);
+                Some(left) => {
+                    if let Some(filter) = &mut self.filter {
+                        filter.start_probe(&left);
+                    }
+                    self.current_left = Some(left);
                     self.right_index = 0;
                 }
                 None => return Ok(None),
@@ -212,7 +392,7 @@ pub(crate) struct LeftJoinStream {
     left: Box<dyn RecordStream>,
     right_node: Node,
     right_variables: Variables,
-    condition: Formula,
+    condition: PairFilter,
     kind: NestedLoopJoinKind,
     current_left: Option<Record>,
     right_rows: Option<Vec<Record>>,
@@ -309,6 +489,7 @@ impl LeftJoinStream {
         memory: crate::execution::memory::MemoryTracker,
     ) -> Self {
         let right_reservation = MemoryReservation::new(memory.clone());
+        let condition = PairFilter::new(condition, right_variables.clone(), registry.clone(), true);
         LeftJoinStream {
             left,
             right_node,
@@ -374,6 +555,7 @@ impl LeftJoinStream {
         if self.kind == NestedLoopJoinKind::Full {
             self.right_matched = vec![false; rows.len()];
         }
+        self.condition.start_build(&rows);
         self.right_plan = Some(CapturedPlan::capture(PlanChild::Row(right_stream.as_ref())));
         right_stream.close();
         self.right_rows = Some(rows);
@@ -435,7 +617,6 @@ impl RecordStream for LeftJoinStream {
         }
 
         let right_rows = self.right_rows.as_ref().unwrap();
-        let outer_scope = (!self.right_variables.is_empty()).then_some(&self.right_variables);
         let is_full = self.kind == NestedLoopJoinKind::Full;
         let is_right = self.kind == NestedLoopJoinKind::Right;
 
@@ -461,22 +642,21 @@ impl RecordStream for LeftJoinStream {
                     // For RIGHT JOIN, `left` is the preserved original-right probe row and
                     // `right_record` is the nullable original-left build row; merge as
                     // `original_left.merge(original_right)` to match SQL column order and shadowing.
-                    let merged = if is_right {
-                        right_record.merge(left)
+                    let (below, above) = if is_right {
+                        (right_record, left)
                     } else {
-                        left.merge(right_record)
+                        (left, right_record)
                     };
-
-                    // Evaluate ON condition
-                    let env = EvalEnv::new(merged.to_variables(), merged.scopes(), outer_scope);
-                    let predicate = self.condition.evaluate_in_env(env, &self.registry)?;
-
-                    if predicate == Some(true) {
-                        self.matched = true;
-                        if is_full {
-                            self.right_matched[right_idx] = true;
+                    match self.condition.test(below, above, right_idx, right_rows.len())? {
+                        Verdict::Passes => {
+                            self.matched = true;
+                            if is_full {
+                                self.right_matched[right_idx] = true;
+                            }
+                            return Ok(Some(below.merge(above)));
                         }
-                        return Ok(Some(merged));
+                        Verdict::Fails => {}
+                        Verdict::ProbeRowFails => self.right_index = right_rows.len(),
                     }
                     // Condition didn't match; continue to next right row
                     continue;
@@ -502,6 +682,7 @@ impl RecordStream for LeftJoinStream {
                     if is_full && self.left_field_names.is_none() {
                         self.left_field_names = Some(left_record.to_variables().keys().cloned().collect());
                     }
+                    self.condition.start_probe(&left_record);
                     self.current_left = Some(left_record);
                     self.matched = false;
                     self.right_index = 0;

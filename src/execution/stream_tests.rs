@@ -1151,3 +1151,101 @@ fn row_set_filter_spill_preserves_order_multiplicity_slot_group_and_releases_mem
     }
     assert_eq!(tracker.used(), 0);
 }
+
+/// A join tests a pair of rows without merging them. What it reads has to be what the merged row
+/// has: for each way to write a path, for names that both rows, one or none have as a field or as a
+/// table, whether a bare name can mean a table or not, and beside names from outside.
+#[test]
+fn a_pair_of_rows_reads_like_the_merged_row() {
+    use crate::execution::types::{EvalEnv, Formula, Relation};
+    use ast::PathSegment::{ArrayIndex, AttrName, Hidden, Wildcard, WildcardAttr};
+
+    let registry = Arc::new(crate::functions::register_all().unwrap());
+    let mut seed = 42u64;
+    let mut random = |bound: u64| {
+        // SplitMix64
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % bound
+    };
+    const NAMES: [&str; 4] = ["a", "b", "x", "y"];
+    fn value(next: &mut impl FnMut(u64) -> u64, depth: u32) -> Value {
+        match next(if depth == 0 { 4 } else { 7 }) {
+            0 => Value::Null,
+            1 => Value::Missing,
+            2 => Value::Int(next(5) as i64),
+            3 => Value::String("s".into()),
+            4 => Value::Array((0..next(3)).map(|_| value(next, depth - 1)).collect()),
+            _ => Value::Object(Box::new(fields(next, depth - 1))),
+        }
+    }
+    fn fields(next: &mut impl FnMut(u64) -> u64, depth: u32) -> Variables {
+        let mut fields = Variables::default();
+        for _ in 0..next(4) {
+            fields.insert(NAMES[next(4) as usize].to_string(), value(next, depth));
+        }
+        fields
+    }
+
+    let name = |index: u64| NAMES[index as usize].to_string();
+    let mut paths = Vec::new();
+    for first in 0..4 {
+        paths.push(vec![AttrName(name(first))]);
+        paths.push(vec![ArrayIndex(name(first), 0)]);
+        paths.push(vec![Hidden(name(first))]);
+        paths.push(vec![AttrName(name(first)), WildcardAttr]);
+        paths.push(vec![AttrName(name(first)), Wildcard, AttrName(name(0))]);
+        for second in 0..4 {
+            paths.push(vec![AttrName(name(first)), AttrName(name(second))]);
+            paths.push(vec![AttrName(name(first)), ArrayIndex(name(second), 1)]);
+            paths.push(vec![ArrayIndex(name(first), 1), AttrName(name(second))]);
+        }
+    }
+    paths.push(vec![WildcardAttr, AttrName(name(0))]);
+    paths.push(vec![Wildcard, AttrName(name(0))]);
+    let paths: Vec<ast::PathExpr> = paths.into_iter().map(ast::PathExpr::new).collect();
+
+    let mut present = 0;
+    for _ in 0..2000 {
+        let record = |next: &mut dyn FnMut(u64) -> u64| {
+            let mut next = |bound| next(bound);
+            let variables = fields(&mut next, 2);
+            let scopes = (next(4) > 0).then(|| Box::new(fields(&mut next, 2)));
+            let bare = next(2) == 0;
+            Record::new_with_variables_and_scopes(variables, scopes).with_bare_scopes(bare)
+        };
+        let (left, right) = (record(&mut random), record(&mut random));
+        let outside = fields(&mut random, 1);
+        let outer = (random(2) == 0).then_some(&outside);
+        let merged = left.merge(&right);
+        // A join's ON lets a bare name mean a table, WHERE only if the rows do.
+        for (pair, whole) in [
+            (left.pair_env(&right, outer), merged.allows_bare_scopes()),
+            (EvalEnv::of_pair(&left, &right, outer), true),
+        ] {
+            let whole = EvalEnv::new(merged.to_variables(), merged.scopes(), outer).with_bare_scopes(whole);
+            for path in &paths {
+                let variable = Expression::Variable(path.clone());
+                let expected = variable.expression_value_in_env(whole, &registry).unwrap();
+                let found = variable.expression_value_in_env(pair, &registry).unwrap();
+                present += usize::from(expected != Value::Missing);
+                assert_eq!(
+                    found, expected,
+                    "{path:?}\nleft={left:?}\nright={right:?}\nouter={outer:?}"
+                );
+                // A comparison with a constant looks the column up by itself.
+                let two = || Box::new(Expression::Constant(Value::Int(2)));
+                for formula in [
+                    Formula::Predicate(Relation::Equal, Box::new(variable.clone()), two()),
+                    Formula::Predicate(Relation::Equal, two(), Box::new(variable)),
+                ] {
+                    let expected = formula.evaluate_in_env(whole, &registry).unwrap();
+                    assert_eq!(formula.evaluate_in_env(pair, &registry).unwrap(), expected, "{path:?}");
+                }
+            }
+        }
+    }
+    assert!(present > 20_000, "most lookups found nothing: {present}");
+}

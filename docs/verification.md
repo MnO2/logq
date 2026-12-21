@@ -112,7 +112,7 @@ operations Rust uses; the theorems never depend on the values of scalar float ar
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 367 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 371 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -439,6 +439,13 @@ found so far (the frontier).
   two-valued prefix conjunct as a semi-filter below the join preserves exact output rows and
   first-error semantics (`join_push_left_semifilter_fallible`,
   `join_push_right_semifilter_fallible`).
+* `Join.joinSpec_no_keys`, `Join.cross_push_filters`, and `Join.cross_push_semifilters`: a `WHERE`
+  above a cross join is an inner join without keys whose residual is that condition, with the same
+  rows in the same order and the same first error. So `CrossJoinStream` can test a pair of rows
+  without merging it, and error-free conditions on one table, or semi-filters in front of a
+  condition that can fail, can filter that table below the cross join. That a pair reads like the
+  merged row (`EvalEnv::of_pair`) is not modelled; `a_pair_of_rows_reads_like_the_merged_row`
+  compares the two on random rows.
 * `Join.bucketJoin_eq_joinSpec`: the join built on its **left** input — build the table on
   `left`, tag each row of `right` with the bucket of that table its key falls in and drop the
   rows without one (`tagRow`), collect the tagged rows per bucket in arrival order
@@ -550,7 +557,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 367 headline theorems depends on anything other than Lean's three standard
+build if any of the 371 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -1164,7 +1171,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `like_pattern_to_regex` | `Like.likePatternToRegex`, `Like.tokenize` |
 | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `insertDistinctKey`/`mergeDistinctKeys`, `insertDistinctVal`/`mergeDistinctVals`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |
-| `HashJoinTable`, `BatchHashJoinOperator`, `FullJoinProbeState`, `gather_bare_prefer_left`, `push_filters_below_joins` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.fullHashJoin_eq_fullJoinSpec`, `Join.scopedRightJoin_bare_eq`, `Join.gatherBarePreferLeft_eq_merge`, `Join.join_push_left_filter_pure`, `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible` |
+| `HashJoinTable`, `BatchHashJoinOperator`, `FullJoinProbeState`, `gather_bare_prefer_left`, `push_filters_below_joins`, `CrossJoinStream` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.fullHashJoin_eq_fullJoinSpec`, `Join.scopedRightJoin_bare_eq`, `Join.gatherBarePreferLeft_eq_merge`, `Join.join_push_left_filter_pure`, `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible`, `Join.joinSpec_no_keys`, `Join.cross_push_semifilters` |
 | `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |

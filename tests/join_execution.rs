@@ -738,6 +738,222 @@ fn non_equi_right_join_and_join_using_match_across_pipelines() {
     }
 }
 
+/// Joins without an equality compare every pair of rows. Conditions on one table filter that table
+/// first, and a pair is tested before its rows are merged. Neither may show: the expected rows are
+/// computed here, pair by pair, and an error that a pair causes is still reported.
+#[test]
+fn nested_loop_joins_return_the_pairs_that_pass_in_order() {
+    use serde_json::{Value, json};
+    let a_rows = [
+        json!({"id": 1, "v": 3, "k": 10, "s": "x"}),
+        json!({"id": 2, "v": 3, "k": 30, "s": "y"}),
+        json!({"id": 3, "v": null, "k": 20, "s": "x"}),
+        json!({"id": 4, "k": 5}),
+        json!({"id": 5, "v": 4, "k": 15, "s": null}),
+    ];
+    let b_rows = [
+        json!({"id": 11, "v": 4, "k": 20, "t": "p"}),
+        json!({"id": 12, "v": 3, "k": 12}),
+        json!({"id": 13, "v": 4, "k": 40, "t": null}),
+        json!({"id": 14, "v": null, "k": 11, "t": "q"}),
+    ];
+    let lines = |rows: &[Value]| rows.iter().map(|row| format!("{row}\n")).collect::<String>();
+    let dir = tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+    fs::write(&a, lines(&a_rows)).unwrap();
+    fs::write(&b, lines(&b_rows)).unwrap();
+    let query = |a: &Path, sql: &str| {
+        let row = run_join_row_oracle("a", &fs::read(a).unwrap(), &[("b", &b)], sql, "ndjson");
+        for threads in [1, 4] {
+            let out = run_join_files(&[("a", a), ("b", &b)], sql, threads, "ndjson");
+            assert_eq!(out.status.success(), row.status.success(), "{threads} threads: {sql}");
+            assert_eq!(out.stdout, row.stdout, "{threads} threads: {sql}");
+        }
+        row
+    };
+    let rows = |out: Output, sql: &str| -> Vec<Value> {
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+
+    let int = |row: &Value, name: &str| row[name].as_i64();
+    let less = |a: Option<i64>, b: Option<i64>| a.zip(b).is_some_and(|(a, b)| a < b);
+    type Passes<'a> = &'a dyn Fn(&Value, &Value) -> bool;
+    let conditions: [(&str, Passes<'_>); 13] = [
+        ("a.k > 12 and b.k < 20", &|a, b| {
+            less(Some(12), int(a, "k")) && less(int(b, "k"), Some(20))
+        }),
+        ("b.v < 4 and a.v > 2 and a.k > b.k", &|a, b| {
+            less(int(b, "v"), Some(4)) && less(Some(2), int(a, "v")) && less(int(b, "k"), int(a, "k"))
+        }),
+        ("not (a.v > 3) and lower(b.t) != 'p'", &|a, b| {
+            int(a, "v").is_some_and(|v| v <= 3) && b["t"].as_str().is_some_and(|t| t != "p")
+        }),
+        ("a.v = 3 and b.v = 4", &|a, b| {
+            int(a, "v") == Some(3) && int(b, "v") == Some(4)
+        }),
+        ("b.v = 4 and a.v = 3", &|a, b| {
+            int(a, "v") == Some(3) && int(b, "v") == Some(4)
+        }),
+        ("a.v = 3 and a.k < b.k", &|a, b| {
+            int(a, "v") == Some(3) && less(int(a, "k"), int(b, "k"))
+        }),
+        ("a.k < b.k and a.v = 3", &|a, b| {
+            int(a, "v") == Some(3) && less(int(a, "k"), int(b, "k"))
+        }),
+        ("a.v is null and a.k < b.k", &|a, b| {
+            int(a, "v").is_none() && less(int(a, "k"), int(b, "k"))
+        }),
+        ("b.t is not null and b.k < a.k", &|a, b| {
+            b["t"].is_string() && less(int(b, "k"), int(a, "k"))
+        }),
+        ("a.v != b.v", &|a, b| {
+            int(a, "v").zip(int(b, "v")).is_some_and(|(a, b)| a != b)
+        }),
+        ("a.v = 3 or b.v = 3", &|a, b| {
+            int(a, "v") == Some(3) || int(b, "v") == Some(3)
+        }),
+        // Both tables have a `v`, and the name alone is the right one's. `s` is in the left one only.
+        ("v = 3 and s = 'x'", &|a, b| int(b, "v") == Some(3) && a["s"] == "x"),
+        ("a.k + 5 > b.k and b.id in (12, 14)", &|a, b| {
+            less(int(b, "k"), int(a, "k").map(|k| k + 5)) && [12, 14].contains(&int(b, "id").unwrap())
+        }),
+    ];
+    for (condition, passes) in conditions {
+        let pair = |a: &Value, b: &Value| json!({"x": a["id"], "y": b["id"], "v": b["v"], "s": a["s"]});
+        let list = "a.id as x, b.id as y, v, s";
+        let mut inner = Vec::new();
+        let (mut left, mut right, mut full) = (Vec::new(), Vec::new(), Vec::new());
+        for a in &a_rows {
+            let matches: Vec<Value> = b_rows.iter().filter(|b| passes(a, b)).map(|b| pair(a, b)).collect();
+            inner.extend(matches.iter().cloned());
+            // A row without a partner keeps its own `v`.
+            let alone = matches
+                .is_empty()
+                .then(|| json!({"x": a["id"], "y": null, "v": a["v"], "s": a["s"]}));
+            left.extend(matches.into_iter().chain(alone));
+        }
+        full.extend(left.iter().cloned());
+        for b in &b_rows {
+            let matches: Vec<Value> = a_rows.iter().filter(|a| passes(a, b)).map(|a| pair(a, b)).collect();
+            if matches.is_empty() {
+                full.push(json!({"x": null, "y": b["id"], "v": b["v"], "s": null}));
+                right.push(json!({"x": null, "y": b["id"], "v": b["v"], "s": null}));
+            }
+            right.extend(matches);
+        }
+        for (from, expected) in [
+            (format!("a, b where {condition}"), &inner),
+            (format!("a cross join b where {condition}"), &inner),
+            (format!("a join b on {condition}"), &inner),
+            (format!("a left join b on {condition}"), &left),
+            (format!("a right join b on {condition}"), &right),
+            (format!("a full join b on {condition}"), &full),
+        ] {
+            let sql = format!("select {list} from {from}");
+            // `MISSING` is left out of a row; this compares it as NULL.
+            let mut found = rows(query(&a, &sql), &sql);
+            for row in &mut found {
+                for name in ["x", "y", "v", "s"] {
+                    row.as_object_mut().unwrap().entry(name).or_insert(Value::Null);
+                }
+            }
+            assert_eq!(&found, expected, "{sql}");
+        }
+    }
+
+    // `a.k < b.k` fails for the text in the last row. A condition before it that is false for the
+    // row hides that. One that is unknown does not, nor does one that comes after it.
+    for (v, sql, fails) in [
+        ("5", "select a.id as x from a, b where a.v = 3 and a.k < b.k", false),
+        ("null", "select a.id as x from a, b where a.v = 3 and a.k < b.k", true),
+        ("3", "select a.id as x from a, b where a.v = 3 and a.k < b.k", true),
+        ("5", "select a.id as x from a, b where a.k < b.k and a.v = 3", true),
+        (
+            "5",
+            "select a.id as x from a left join b on a.v = 3 and a.k < b.k",
+            false,
+        ),
+        (
+            "5",
+            "select a.id as x from a left join b on a.k < b.k and a.v = 3",
+            true,
+        ),
+        (
+            "5",
+            "select a.id as x from a full join b on a.k < b.k and a.v = 3",
+            true,
+        ),
+        (
+            "5",
+            "select a.id as x from a right join b on a.k < b.k and a.v = 3",
+            true,
+        ),
+        // The same holds for conditions on one table each, in either order.
+        ("5", "select a.id as x from a, b where a.v > 3 and a.k > 1", true),
+        ("2", "select a.id as x from a, b where a.v > 3 and a.k > 1", false),
+        (
+            "2",
+            "select a.id as x from a left join b on a.v > 3 and b.k > 1 and a.k > 1",
+            false,
+        ),
+        (
+            "null",
+            "select a.id as x from a, b where a.v > 3 and b.k > 1 and a.k > 1",
+            true,
+        ),
+        ("5", "select a.id as x from a, b where b.id > 99 and a.k > 1", false),
+        (
+            "5",
+            "select a.id as x from a right join b on b.id > 99 and a.k > 1",
+            false,
+        ),
+        ("5", "select a.id as x from a, b where b.k > 39 and a.k > 1", true),
+        // `b.v` is NULL in one row, so this is unknown there.
+        ("5", "select a.id as x from a, b where b.v > 99 and a.k > 1", true),
+        ("5", "select a.id as x from a full join b on b.v > 99 and a.k > 1", true),
+    ] {
+        let bad = dir.path().join("bad.jsonl");
+        fs::write(
+            &bad,
+            format!("{}{{\"id\":9,\"v\":{v},\"k\":\"ten\"}}\n", lines(&a_rows)),
+        )
+        .unwrap();
+        let out = query(&bad, sql);
+        assert_eq!(out.status.success(), !fails, "v={v}: {sql}");
+        assert!(
+            !fails || String::from_utf8_lossy(&out.stderr).contains("type"),
+            "v={v}: {sql}"
+        );
+    }
+
+    // LIMIT reads the left table no further than it has to, with a filter on it too.
+    let cut = dir.path().join("cut.jsonl");
+    fs::write(&cut, lines(&a_rows) + "not json\n").unwrap();
+    for condition in ["a.v = 3", "a.v = 3 and b.v = 4", "a.v = 3 and a.k < b.k"] {
+        let sql = format!("select a.id as x, b.id as y from a, b where {condition} limit 2");
+        assert_eq!(rows(query(&cut, &sql), &sql).len(), 2, "{sql}");
+        let all = format!("select a.id as x, b.id as y from a, b where {condition}");
+        assert!(!query(&cut, &all).status.success(), "{all}");
+    }
+
+    // The plan says where a condition is tested.
+    for (condition, below, above) in [
+        ("a.v = 3 and b.v = 4", 2, 0),
+        ("a.v = 3 and a.k < b.k", 1, 1),
+        ("a.k < b.k and a.v = 3", 0, 1),
+    ] {
+        let sql = format!("select a.id as x from a, b where {condition}");
+        let tables = [format!("a:jsonl={}", a.display()), format!("b:jsonl={}", b.display())];
+        let out = run_cli(&["explain", "--table", &tables[0], "--table", &tables[1], &sql], None);
+        let plan = String::from_utf8(out.stdout).unwrap();
+        let (top, bottom) = plan.rsplit_once("CrossJoin").unwrap_or_else(|| panic!("{sql}\n{plan}"));
+        let filters = (bottom.matches("Filter(").count(), top.matches("Filter(").count());
+        assert_eq!(filters, (below, above), "{sql}\n{plan}");
+    }
+}
+
 #[test]
 fn join_pure_prefix_pushdown_and_three_table_comma_join_hash_extraction() {
     let dir = tempdir().unwrap();
