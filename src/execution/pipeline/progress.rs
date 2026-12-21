@@ -21,6 +21,11 @@
 //! never waits. (It once claimed a first morsel for each worker as a worker does. One that was
 //! already running took the last morsel inside the window, and the scan hung.)
 //!
+//! Two models try every order of events of a small scan with these rules (`progress_tests.rs`):
+//! one of a stream under a budget, and one of files, from the first morsels that the starter claims
+//! to the end, with workers that start late or not at all, morsels that fail and a consumer that
+//! stops. Each model also runs rules that are wrong on purpose, and has to find what they break.
+//!
 //! | Who waits | For what | Ended by |
 //! | --- | --- | --- |
 //! | worker, [`Worker::claim`] and [`Worker::admit`] | its morsel inside the window | the consumer when it advances (one worker each time); a failure, the end of the input or cancellation (all) |
@@ -92,6 +97,26 @@ impl MorselWindow {
         } else {
             Admission::Wait
         }
+    }
+
+    /// Claim the first morsel that no worker has, where workers claim them by number: the morsel,
+    /// or why there is none to work on now.
+    pub(crate) fn claim(&mut self) -> Result<usize, Admission> {
+        let morsel = self.unclaimed;
+        match self.admission(morsel) {
+            Admission::Admit => {
+                self.unclaimed += 1;
+                Ok(morsel)
+            }
+            refused => Err(refused),
+        }
+    }
+
+    /// Claim a morsel for each of `workers`, as far as the window holds them now.
+    pub(crate) fn claim_first(&mut self, workers: usize) -> std::ops::Range<usize> {
+        let first = self.unclaimed;
+        while self.unclaimed - first < workers && self.claim().is_ok() {}
+        first..self.unclaimed
     }
 
     /// Whether the consumer still wants output of an admitted morsel. Of one that failed it wants
@@ -281,16 +306,11 @@ impl<S: Default> OrderedExchange<S> {
     /// are inside the window and never waits, so the thread that starts the workers can call it.
     pub(crate) fn claim_first(&self, workers: usize) -> std::ops::Range<usize> {
         let mut slots = self.lock();
-        let first = slots.window.unclaimed;
-        for _ in 0..workers {
-            let morsel = slots.window.unclaimed;
-            if slots.window.admission(morsel) != Admission::Admit {
-                break;
-            }
-            slots.window.unclaimed += 1;
-            slots.open(morsel);
+        let claimed = slots.window.claim_first(workers);
+        if let Some(last) = claimed.clone().last() {
+            slots.open(last);
         }
-        first..slots.window.unclaimed
+        claimed
     }
 
     /// Claim the next morsel. Waits for the window; `None` if no morsel is left to work on. Any
@@ -298,15 +318,13 @@ impl<S: Default> OrderedExchange<S> {
     fn claim(&self) -> Option<usize> {
         let mut slots = self.lock();
         loop {
-            let morsel = slots.window.unclaimed;
-            match slots.window.admission(morsel) {
-                Admission::Stop => return None,
-                Admission::Admit => {
-                    slots.window.unclaimed += 1;
+            match slots.window.claim() {
+                Ok(morsel) => {
                     slots.open(morsel);
                     return Some(morsel);
                 }
-                Admission::Wait => slots = self.wait_for_window(slots),
+                Err(Admission::Wait) => slots = self.wait_for_window(slots),
+                Err(_) => return None,
             }
         }
     }
