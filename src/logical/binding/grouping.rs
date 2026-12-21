@@ -18,7 +18,7 @@ use crate::syntax::ast::{self, Expression, PathExpr, SelectExpression};
 use hashbrown::{HashMap, HashSet};
 
 /// A `GROUP BY` key: its position there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::logical) struct KeyId(usize);
 
 #[derive(Debug, Clone)]
@@ -29,11 +29,42 @@ pub(in crate::logical) struct GroupKey {
     pub(in crate::logical) column: String,
     /// The name that `GROUP BY` gives the key: `u` in `GROUP BY upper(s) AS u`.
     as_name: Option<String>,
-    /// The first alias that `SELECT` gives the key: `u` in `SELECT upper(s) AS u ... GROUP BY upper(s)`.
-    select_alias: Option<String>,
     /// The attribute that the key's path ends in: `p` in `GROUP BY o.p`. Not set where `p` is a
     /// column of its own beside it (`t.p` in a join), or where the query names the key.
     implied_name: Option<String>,
+}
+
+/// The names that `SELECT` gives the keys: `a` and `z` in `SELECT id AS a, id AS z ... GROUP BY id`.
+///
+/// A key has as many of them as there are items that return it, wherever these stand, so the names
+/// are kept here and not with the key: a key that kept one of them lost the others, and which one
+/// it kept depended on the order of the items. An item gives its alias to the key that the item
+/// itself is to `SELECT` ([`key_itself`]), so an alias never means anything but what its item returns.
+#[derive(Debug, Default)]
+struct KeyAliases(HashMap<String, KeyId>);
+
+impl KeyAliases {
+    fn of(items: &[SelectExpression], keys: &[GroupKey], scope: &TableScope) -> Self {
+        let mut aliases: HashMap<String, KeyId> = HashMap::new();
+        for item in items {
+            let SelectExpression::Expression(expr, Some(alias)) = item else {
+                continue;
+            };
+            let Some(key) = key_itself(find_key(expr, keys, scope)) else {
+                continue;
+            };
+            // Two items can give one alias to two keys. It then means the first of them in
+            // GROUP BY, whichever item stands first.
+            let held = aliases.entry_ref(alias.as_str()).or_insert(key);
+            *held = key.min(*held);
+        }
+        KeyAliases(aliases)
+    }
+
+    /// The key that `SELECT` calls `name`.
+    fn named(&self, name: &str) -> Option<KeyId> {
+        self.0.get(name).copied()
+    }
 }
 
 /// Something that the grouping computes beside its keys.
@@ -60,7 +91,7 @@ enum Clause {
 enum Tier {
     /// A `GROUP BY` expression, a path into one, or the name that `GROUP BY ... AS` gives it.
     Key,
-    /// The alias that `SELECT` gives a key.
+    /// An alias that `SELECT` gives a key ([`KeyAliases`]).
     KeyAlias,
     /// The last attribute of a key's path, if only one key ends in it.
     ImpliedKeyName,
@@ -72,7 +103,7 @@ enum Tier {
 
 impl Clause {
     /// Where the clause looks, in this order. The clauses differ on purpose:
-    /// - `SELECT` cannot see its own columns, but a key goes by its alias there;
+    /// - `SELECT` cannot see its own columns, but a key goes by each of its aliases there;
     /// - a name that `GROUP BY` or `GROUP AS` gives comes before one that is only implied;
     /// - `HAVING` finds the key `id` before the output column `id`, as SQL does;
     /// - so does an expression in `ORDER BY`. A name that is the whole sort key is the output
@@ -130,6 +161,7 @@ pub(in crate::logical) struct GroupedSelect<'a> {
     scope: &'a TableScope,
     registry: &'a FunctionRegistry,
     names: &'a mut PrivateNames,
+    key_aliases: KeyAliases,
     block: GroupedBlock,
 }
 
@@ -229,7 +261,16 @@ fn canonical_aggregate(expression: &Expression) -> Expression {
     expression
 }
 
-/// The keys of `GROUP BY`. Their columns get names later ([`name_key_columns`]).
+/// The `SELECT` list of a block that groups rows.
+fn select_items(query: &ast::SelectStatement) -> &[SelectExpression] {
+    match &query.select_clause {
+        ast::SelectClause::SelectExpressions(items) => items,
+        ast::SelectClause::ValueConstructor(_) => unreachable!("SELECT VALUE groups nothing"),
+    }
+}
+
+/// The keys of `GROUP BY`. Their columns get names later ([`name_key_columns`]), and what `SELECT`
+/// calls them is no part of them ([`KeyAliases`]).
 fn resolve_keys(query: &ast::SelectStatement, scope: &TableScope, fixed_schema: Option<&LogSchema>) -> Vec<GroupKey> {
     let Some(group_by) = &query.group_by_exprs_opt else {
         return Vec::new();
@@ -238,10 +279,7 @@ fn resolve_keys(query: &ast::SelectStatement, scope: &TableScope, fixed_schema: 
     let is_input = |name: &str| {
         input_columns.contains(name) || fixed_schema.is_some_and(|schema| schema.field_index(name).is_some())
     };
-    let ast::SelectClause::SelectExpressions(items) = &query.select_clause else {
-        unreachable!("SELECT VALUE groups nothing")
-    };
-    let aliased: Vec<(&str, &Expression)> = items
+    let aliased: Vec<(&str, &Expression)> = select_items(query)
         .iter()
         .filter_map(|item| match item {
             SelectExpression::Expression(expr, Some(alias)) if !has_aggregate(expr) => Some((alias.as_str(), &**expr)),
@@ -259,13 +297,6 @@ fn resolve_keys(query: &ast::SelectStatement, scope: &TableScope, fixed_schema: 
             .filter(|name| !is_input(name))
             .and_then(|name| aliased.iter().find(|(alias, _)| *alias == name));
         let expr = item.map_or(&reference.column_expr, |(_, expr)| expr).clone();
-        let select_alias = item
-            .or_else(|| {
-                aliased
-                    .iter()
-                    .find(|(_, selected)| same_expression(selected, &expr, scope))
-            })
-            .map(|(alias, _)| alias.to_string());
         // In a join, `t.p` and `p` are different expressions, and so are `t.t` and `t`.
         let is_qualified = matches!(&expr, Expression::Column(path)
             if is_self_named_qualified(path, scope.bare_table())
@@ -277,7 +308,6 @@ fn resolve_keys(query: &ast::SelectStatement, scope: &TableScope, fixed_schema: 
             expr,
             column: String::new(),
             as_name: reference.as_clause.clone(),
-            select_alias,
             implied_name,
         }
     };
@@ -303,6 +333,11 @@ fn find_key(expr: &Expression, keys: &[GroupKey], scope: &TableScope) -> Option<
         Expression::Column(held) => Some((KeyId(key), read_from_scoped("", held, path, scope.bare_table())?)),
         _ => None,
     })
+}
+
+/// The key that an expression is as a whole, of what [`find_key`] says about it.
+fn key_itself(found: Option<(KeyId, PathExpr)>) -> Option<KeyId> {
+    found.and_then(|(key, path)| single_name(&path).map(|_| key))
 }
 
 /// Name the key columns. A key is called like the output column that returns it, if only that one
@@ -374,9 +409,20 @@ impl<'a> GroupedSelect<'a> {
         registry: &'a FunctionRegistry,
         names: &'a mut PrivateNames,
     ) -> ParseResult<Self> {
-        let ast::SelectClause::SelectExpressions(items) = &query.select_clause else {
-            unreachable!("SELECT VALUE groups nothing")
-        };
+        let mut binder = Self::of_keys(query, scope, fixed_schema, registry, names);
+        binder.bind_list(select_items(query))?;
+        Ok(binder)
+    }
+
+    /// The binder of a block whose keys are resolved and have their aliases.
+    fn of_keys(
+        query: &ast::SelectStatement,
+        scope: &'a TableScope,
+        fixed_schema: Option<&LogSchema>,
+        registry: &'a FunctionRegistry,
+        names: &'a mut PrivateNames,
+    ) -> Self {
+        let items = select_items(query);
         let group_by = query.group_by_exprs_opt.as_ref();
         let block = GroupedBlock {
             keys: resolve_keys(query, scope, fixed_schema),
@@ -390,12 +436,17 @@ impl<'a> GroupedSelect<'a> {
             order_by: None,
             carried: Vec::new(),
         };
-        let mut binder = GroupedSelect {
+        GroupedSelect {
             scope,
             registry,
             names,
+            key_aliases: KeyAliases::of(items, &block.keys, scope),
             block,
-        };
+        }
+    }
+
+    /// Bind the `SELECT` list: which column each item is, and what it reads from a group row.
+    fn bind_list(&mut self, items: &[SelectExpression]) -> ParseResult<()> {
         let mut columns = Vec::with_capacity(items.len());
         for (position, item) in items.iter().enumerate() {
             // No star is a key: it would need a known list of columns.
@@ -403,17 +454,17 @@ impl<'a> GroupedSelect<'a> {
                 SelectExpression::Expression(expr, _) if qualified_star_prefix(item).is_none() => &**expr,
                 _ => return Err(ParseError::GroupByFieldsMismatch),
             };
-            let key = match binder.look_up(Clause::Select, expr) {
-                Some(Meaning::Key(id, path)) if single_name(&path).is_some() => Some(id),
+            let key = match self.look_up(Clause::Select, expr) {
+                Some(Meaning::Key(id, path)) => key_itself(Some((id, path))),
                 _ => None,
             };
             let alias = match (item, key) {
-                (SelectExpression::Expression(_, None), Some(KeyId(key))) => binder.block.keys[key].as_name.clone(),
+                (SelectExpression::Expression(_, None), Some(KeyId(key))) => self.block.keys[key].as_name.clone(),
                 _ => None,
             };
             let name = alias.unwrap_or_else(|| item_name(item, position));
             let origin = match key {
-                Some(id) => ColumnOrigin::Key(id, binder.block.keys[id.0].expr.clone()),
+                Some(id) => ColumnOrigin::Key(id, self.block.keys[id.0].expr.clone()),
                 None => ColumnOrigin::Grouping,
             };
             columns.push(ProjectedColumn::new(name, expr.clone(), origin));
@@ -422,16 +473,16 @@ impl<'a> GroupedSelect<'a> {
         for column in &columns {
             *name_counts.entry_ref(column.name.as_str()).or_default() += 1;
         }
-        name_key_columns(&mut binder.block.keys, &columns, &name_counts, binder.names);
-        binder.block.projection = Projection::new(columns);
-        for index in 0..binder.block.projection.columns().len() {
-            let item = &binder.block.projection.columns()[index];
+        name_key_columns(&mut self.block.keys, &columns, &name_counts, self.names);
+        self.block.projection = Projection::new(columns);
+        for index in 0..self.block.projection.columns().len() {
+            let item = &self.block.projection.columns()[index];
             // The grouping calls an aggregate like the column that returns it, as it does a key.
             let own_name = (name_counts[&item.name] == 1).then(|| item.name.clone());
-            let bound = binder.bind_item(item.source.clone(), own_name.as_deref())?;
-            binder.block.items.push(Bound(bound));
+            let bound = self.bind_item(item.source.clone(), own_name.as_deref())?;
+            self.block.items.push(Bound(bound));
         }
-        Ok(binder)
+        Ok(())
     }
 
     pub(in crate::logical) fn projection_mut(&mut self) -> &mut Projection {
@@ -471,9 +522,8 @@ impl<'a> GroupedSelect<'a> {
         clause.tiers().iter().find_map(|tier| match tier {
             Tier::Key => find_key(expr, &self.block.keys, self.scope).map(|(key, path)| Meaning::Key(key, path)),
             Tier::KeyAlias => {
-                let is_alias = |key: &GroupKey| root.is_some() && key.select_alias.as_deref() == root;
-                let key = self.block.keys.iter().position(is_alias)?;
-                Some(Meaning::Key(KeyId(key), path?.clone()))
+                let key = self.key_aliases.named(root?)?;
+                Some(Meaning::Key(key, path?.clone()))
             }
             Tier::ImpliedKeyName => {
                 let is_implied = |key: &GroupKey| root.is_some() && key.implied_name.as_deref() == root;
@@ -793,6 +843,139 @@ mod tests {
             block.items,
             [Bound(column(&first.column)), Bound(column(&first.column))]
         );
+    }
+
+    /// The aliases that SELECT gives the keys of a query, as `alias=position of the key`, sorted.
+    fn key_aliases(text: &str) -> String {
+        let query = select(text);
+        let scope = TableScope::from_query(&query);
+        let keys = resolve_keys(&query, &scope, None);
+        let aliases = KeyAliases::of(select_items(&query), &keys, &scope);
+        let mut aliases: Vec<_> = aliases
+            .0
+            .iter()
+            .map(|(alias, key)| format!("{alias}={}", key.0))
+            .collect();
+        aliases.sort();
+        aliases.join(" ")
+    }
+
+    /// What the items of a query read from a group row. `lost` is an alias that the binder is
+    /// made to forget before, which is how the planner used to lose all but one alias of a key.
+    fn items_without(text: &str, lost: Option<&str>) -> ParseResult<Vec<Expression>> {
+        let query = select(text);
+        let scope = TableScope::from_query(&query);
+        let mut names = PrivateNames::for_select(&query);
+        let registry = registry();
+        let mut binder = GroupedSelect::of_keys(&query, &scope, None, &registry, &mut names);
+        if let Some(lost) = lost {
+            binder.key_aliases.0.remove(lost).expect("an alias of a key");
+        }
+        binder.bind_list(select_items(&query))?;
+        Ok(binder.block.items.into_iter().map(|item| item.0).collect())
+    }
+
+    /// Every item that is a key gives the key its alias, wherever it stands and however it spells
+    /// the key. Nothing else does: an expression over a key, an aggregate, an alias of an alias.
+    #[test]
+    fn a_key_has_every_alias_that_select_gives_it() {
+        for (query, aliases) in [
+            (
+                "select id as a, count(*) as n, it.id as b, upper(s) as u, id + 1 as d, UPPER(it.s) as v, o.p as e, \
+                 v as w, id as c, p as f from it group by id, upper(s), o.p",
+                "a=0 b=0 c=0 e=2 u=1 v=1",
+            ),
+            (
+                "select id as a, id as p, p + 1 as r from it group by id, o.p",
+                "a=0 p=0",
+            ),
+            (
+                "select id as p, id as a, p + 1 as r from it group by id, o.p",
+                "a=0 p=0",
+            ),
+            // GROUP BY names the first item, and the second one is the same key.
+            ("select id + 1 as a, id + 1 as z from it group by a", "a=0 z=0"),
+            // An item that returns a key by the name that GROUP BY gives it.
+            ("select v as a, k + 1 as z from it group by k + 1 as v", "a=0 z=0"),
+            // After `GROUP BY u AS w, w AS u` the item `u` is the second key.
+            ("select u as m, w as n from it group by u as w, w as u", "m=1 n=0"),
+            // Function names ignore case, and a volatile key is the expression that GROUP BY writes.
+            (
+                "select random() as a, RANDOM() as b from it group by random()",
+                "a=0 b=0",
+            ),
+            (
+                "select a.id as x, b.id as y, id as z from a join b on a.k = b.k group by a.id, b.id",
+                "x=0 y=1",
+            ),
+            // `z` is read as a column, so GROUP BY means the input's.
+            ("select id as z, z + 1 as r from it group by z", ""),
+        ] {
+            assert_eq!(key_aliases(query), aliases, "{query}");
+        }
+    }
+
+    /// One alias for two keys means the first of them in GROUP BY, in every order of the items.
+    #[test]
+    fn an_alias_of_two_keys_is_the_first_of_them_in_group_by() {
+        for (query, aliases) in [
+            ("select id as x, o.p as x, id as b from it group by id, o.p", "b=0 x=0"),
+            ("select o.p as x, id as b, id as x from it group by id, o.p", "b=0 x=0"),
+            ("select id as b, id as x, o.p as x from it group by o.p, id", "b=1 x=0"),
+            ("select o.p as x, id as x, id as b from it group by o.p, id", "b=1 x=0"),
+        ] {
+            assert_eq!(key_aliases(query), aliases, "{query}");
+        }
+    }
+
+    /// The control of the tests of aliases: a binder that forgets any one alias of a key, as the
+    /// planner did, binds another block or none. `p` is then the name that the other key's path
+    /// ends in, and the query has other values without an error.
+    #[test]
+    fn a_lost_alias_of_a_key_changes_what_the_items_read() {
+        let key = |block: &str| bind(block).keys[0].column.clone();
+        for (query, items, lost) in [
+            (
+                "select id as a, id as p, p + a as r from it group by id, o.p",
+                "#, #, # + #",
+                &[("p", true), ("a", false)][..],
+            ),
+            (
+                "select id as p, p + a as r, id as a from it group by id, o.p",
+                "#, # + #, #",
+                &[("p", true), ("a", false)],
+            ),
+            (
+                "select o as a, a.p + z.q + b.p as r, o as z, it.o as b from it group by o",
+                "#, #.p + #.q + #.p, #, #",
+                &[("a", false), ("z", false), ("b", false)],
+            ),
+        ] {
+            let read = |items: &str| -> Vec<Expression> {
+                let list = items.replace('#', &key(query));
+                let ast::SelectClause::SelectExpressions(items) =
+                    select(&format!("select {list} from it")).select_clause
+                else {
+                    unreachable!()
+                };
+                let exprs = items.into_iter().map(|item| match item {
+                    SelectExpression::Expression(expr, _) => *expr,
+                    SelectExpression::Star => unreachable!(),
+                });
+                exprs.collect()
+            };
+            assert_eq!(items_without(query, None), Ok(read(items)), "{query}");
+            for (alias, is_silent) in lost {
+                // Without an error the items read the other key.
+                match items_without(query, Some(alias)) {
+                    Ok(bound) => assert!(*is_silent && bound != read(items), "{query} without {alias}"),
+                    Err(error) => assert!(
+                        !is_silent && error == ParseError::GroupByFieldsMismatch,
+                        "{query} without {alias}"
+                    ),
+                }
+            }
+        }
     }
 
     /// One name, three meanings: a key in HAVING and inside an ORDER BY expression, the output

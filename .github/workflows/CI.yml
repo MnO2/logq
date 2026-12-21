@@ -69,6 +69,16 @@ jobs:
       - run: cargo test --locked
       - run: python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      # `cargo test` built the binary. Every pair of queries has an answer worked out from its rows.
+      - name: Metamorphic fuzz smoke
+        id: metamorphic
+        run: python3 scripts/metamorphic_fuzz.py --binary target/debug/logq --seed 42 --cases 100 --modes file --out target/meta --shrink
+      - name: Keep the failing pairs
+        if: failure() && steps.metamorphic.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: metamorphic-failures
+          path: target/meta
 
   msrv:
     name: MSRV (Rust 1.85)

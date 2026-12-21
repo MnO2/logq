@@ -23,6 +23,10 @@
 
 ### Bug Fixes
 
+- **A `GROUP BY` key has every alias that `SELECT` gives it**:
+  - `SELECT id AS a, id AS p, p + 1 AS r FROM t GROUP BY id, o.p` returned `o.p + 1` as `r` without an error, and `id + 1` once `p` stood before `a`. `SELECT id AS a, id AS z, z + 1 AS r FROM t GROUP BY id` was rejected, and accepted with `z` first. The planner kept one alias for each key, the first in the list; another one was unknown to the other items, or was taken for the name that the path of another key ends in. Every alias now names its key, wherever the items stand, also where `GROUP BY` names one of the items (`GROUP BY a`) or spells the key differently (`it.id`, `UPPER(s)`).
+  - An alias means what its item returns. `SELECT v AS w, w + 1 AS r FROM t GROUP BY k + 1 AS v` was rejected and is `k + 2`. After `GROUP BY u AS w, w AS u`, the item `u AS m` is the input's `w`, and `m.f` read the input's `u`; it now reads `w.f`.
+  - Unchanged: a name that `GROUP BY ... AS` or `GROUP AS` gives comes first, an alias before the name that a path ends in, and one alias that two items give to two keys means the first of them in `GROUP BY`. Only a key has aliases that other items can read: an alias of an expression, of an aggregate or of another alias is still an error there.
 - **An error ends a query whose `stdin` pipe stays open**:
   - `tail -f app.log | logq query ... "SELECT v, count(*) FROM it GROUP BY v"` with several threads knew of a malformed line or a type error, and then hung until somebody closed the pipe: ending the scan waited for the thread that reads, and that thread for the next byte. Streaming, aggregation, `DISTINCT`, top-N and `ORDER BY` were affected, and so were named pipes. The reading thread now leaves what it holds where whoever stops the scan can take it, so workers end and memory comes back at once. An error in the part of the input that does not fill a chunk yet is still reported only when the chunk is full or the pipe ends.
 - **`GROUP AS` collects the rows of the input**:
@@ -139,6 +143,11 @@
 
 ### Testing, Refactoring & Documentation
 
+- **Metamorphic fuzzer for grouped queries (`scripts/metamorphic_fuzz.py`)**:
+  - Random pairs of equivalent queries (another order of the `SELECT` list or of the keys, one more alias of a key, another table alias, qualified paths), each checked against an answer that is worked out from the input rows. So it sees what comparing pipelines or the two queries cannot: both wrong alike. Python 3.9 and a logq binary are enough.
+  - A pair depends on its seed and index only. Failing pairs are saved with their rows, queries, answers and output, run again with `--replay`, and made smaller with `--shrink`, which keeps the way in which they fail.
+  - On the revision before the fix of the `GROUP BY` aliases (see above), 50 of the 100 pairs of seed 42 fail, with wrong values and with rejections, all from that one defect. They pass now, as do 2,800 pairs of other seeds.
+  - CI runs the 100 pairs on one pipeline (200 queries, a few seconds) and keeps the failing ones as a build artifact.
 - **Name binding has one owner (`src/logical/binding/`)**:
   - Planner passes rewrote the query and looked the rewritten names up again. GROUP BY keys were resolved and named twice, the output columns of a block were derived in eight places, and HAVING, DISTINCT and ORDER BY each had a copy of the rules for repeated names. `Projection` now identifies the columns of a SELECT list by position and alone decides what a name or a position means. `GroupedSelect` binds a grouped block once, by one table of where each clause looks (`Clause::tiers`), and bound expressions are not looked up again. Every grouped block is planned as grouping, `HAVING` and projection, without the projection where it would change nothing. Replaces `having/{mod,compound,distinct_order}.rs`, `order_by.rs` and the second key resolver in `parser/group_by.rs`.
   - A query with two planning errors can report the other one than before. `HAVING` comes before `ORDER BY`.

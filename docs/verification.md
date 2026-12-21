@@ -727,6 +727,93 @@ its `--threads` and `--max-memory` from a list on both sides of the budgets at w
 worker is admitted, and the 12,000-row table `b` holds strings and nested objects whose batches
 are several hundred KiB, so those budgets bind.
 
+### Metamorphic fuzzing of grouped queries (`scripts/metamorphic_fuzz.py`)
+
+All pipelines share one planner, so a name that it reads wrong is wrong in each of them and no
+comparison of pipelines shows it. [`scripts/metamorphic_fuzz.py`](../scripts/metamorphic_fuzz.py)
+asks one question in two ways and works out the answer to each from the input rows. It needs Python
+3.9 and a logq binary, and neither DuckDB nor Lean.
+
+```bash
+cargo build --locked --all-features --bin logq
+python3 scripts/metamorphic_fuzz.py --binary target/debug/logq --seed 42 --cases 100 --out target/meta --shrink
+python3 scripts/metamorphic_fuzz.py --binary target/debug/logq --seed 42 --index 17
+python3 scripts/metamorphic_fuzz.py --binary target/debug/logq --replay target/meta/first.json   # after a failure
+python3 -m unittest discover -s scripts -p 'test_metamorphic_fuzz.py'                            # the tool itself
+```
+
+**Pairs.** A query is a small tree ([`metamorphic_model.py`](../scripts/metamorphic_model.py)), and
+the SQL is rendered from it. A relation changes nodes of the tree and nothing else. A pair is only
+run if its precondition holds and every item and sort key means the same key after the change as
+before.
+
+| Relation | Scenarios | Changes | Holds if |
+| --- | --- | --- | --- |
+| `permute-items` | `permute`, `explicit` | the order of the `SELECT` list | output names are distinct, no position is used, and every item is deterministic |
+| `add-key-alias` | `duplicate`, `qualified` | one more item that returns a key | the key is returned already, and nothing reads or defines the new name |
+| `rename-table` | `rename` | the table alias and what it qualifies | the new name is no column, path part, alias or `GROUP BY` name |
+| `qualify-paths` | `path` | `p` to `t.p`, for some paths into the input | there is one table, and no column has its name |
+| `permute-keys` | `keys` | the order of the `GROUP BY` keys | the keys are distinct, and `ORDER BY` covers all of them |
+
+`permute` has an alias that is also the last name of another key's path, and swaps the aliases of
+its key. `explicit` is its control: `GROUP BY o.p AS p` gives the name, and no item reads an alias.
+`qualified` is `duplicate` with the key written `it.id` in `GROUP BY`. The scenarios take turns by
+index. Drawn at random are 1 to 3 keys and aliases of a key, where and how names are read, nested
+paths, qualifiers, `GROUP BY ... AS`, aggregates over integers, the sort keys and the rows. The rows
+have several values of the second key beside one of the first, duplicates, and other values wherever
+a name could be read wrong, often with input fields that are called like the aliases.
+
+**Answers.** `answer` groups, computes and sorts the rows itself, by the order in which a `SELECT`
+item looks a name up: a name from `GROUP BY ... AS`, a key column, an alias of a key, the last name
+of one key's path. Each result is held against its own answer first: exit status, NDJSON, field
+names and order, integer type, values, number and order of rows. Then the new column is checked and
+the variant mapped back to the base. Two results that agree and are both wrong fail, and so do two
+rejections.
+
+**Failures.** The exit code is 0 if all pairs passed, 1 if one failed, could not be generated or a
+requested scenario has no pair, and 2 for wrong arguments. `--out` holds `summary.json` (counts,
+structures and coverage of each scenario) and `case-N.json` for each failing pair, the first one also
+as `first.json`: the rows, both queries, the column map, the answers, and exit code, output and
+verdict of each run. `--replay` runs these rows and queries; the binary comes from the command line,
+modes only from `file` and `row`, and nothing in the file is executed. `--shrink` adds
+`case-N.min.json` for the first failure of each kind in each scenario: it removes rows, items, keys
+and unused fields and makes values small, for at most `--shrink-attempts` candidates (300). A
+candidate counts only if every mode and side fails as before, with the same error where it was
+rejected, so a wrong value cannot turn into a syntax error, a timeout or an empty input.
+
+**Does it detect bugs?** Before `d049ee7` a key kept one alias only. Build the revision before it and
+run the same pairs:
+
+```bash
+old=$(mktemp -d)
+git archive 9cafee0 | tar -x -C "$old"
+(cd "$old" && cargo build --locked --all-features --bin logq)
+python3 scripts/metamorphic_fuzz.py --binary "$old/target/debug/logq" --seed 42 --cases 100 --out target/meta-old --shrink
+python3 scripts/metamorphic_fuzz.py --binary "$old/target/debug/logq" --replay target/meta-old/case-7.min.json   # wrong value
+python3 scripts/metamorphic_fuzz.py --binary target/debug/logq --replay target/meta-old/case-7.min.json          # passes
+```
+
+| Scenario | Pairs = structures | Failed at `9cafee0` | of these wrong values / rejected | Failed at `409269d` |
+| --- | ---: | ---: | ---: | ---: |
+| `permute` | 15 | 15 | 13 / 4 | 0 |
+| `duplicate` | 15 | 12 | 0 / 12 | 0 |
+| `qualified` | 14 | 8 | 0 / 8 | 0 |
+| `explicit` | 14 | 0 | 0 / 0 | 0 |
+| `rename` | 14 | 5 | 0 / 5 | 0 |
+| `path` | 14 | 5 | 0 / 5 | 0 |
+| `keys` | 14 | 5 | 0 / 5 | 0 |
+
+A pair counts as both if one side is wrong and the other rejected. The 50 pairs are one defect: a
+model of it (`with_lost_aliases` in the tests) predicts all 200 results of the old binary, row by
+row. In pairs 84 and 98 the two queries succeed, agree and are wrong. A further 2,800 pairs (seeds 7,
+99, 137 and 2026) found nothing at `409269d`.
+
+**Cost and limits.** On an M4 Pro under other load, 100 pairs took 2.3 s in `file` mode (200
+executions) and 4.6 s in both (400), with a debug build. CI runs the `file` mode after the tests and
+keeps the failing pairs as a build artifact. Both modes ask for one thread: the parallel, spilled and
+budgeted pipelines are not run here. Joins, CTEs, `HAVING`, `DISTINCT`, `LIMIT`, positions, stars,
+`NULL`/`MISSING`, floats and queries without a total order are not generated.
+
 ## 6. Defects found and fixed
 
 Each fix has a regression test in [`tests/verified_semantics.rs`](../tests/verified_semantics.rs)
