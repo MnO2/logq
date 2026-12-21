@@ -18,95 +18,21 @@ use crate::execution::batch::{BATCH_SIZE, BatchSchema, BatchStream, ColumnBatch}
 use crate::execution::columnar_sort::SortKey;
 use crate::execution::columnar_top_n::{ColumnTopN, HeldRow, held_bytes, held_rows_to_batch, next_held_batch};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
-use crate::execution::pipeline::chunked::{
-    ChunkReceiver, ChunkedStreamSource, chunk_params, max_chunk_bytes, spawn_chunked_feeder,
-};
+use crate::execution::pipeline::feed::{MorselFeed, MorselPlan, ScanThreads};
 use crate::execution::pipeline::operators::{
     WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, wrap_chain_for_morsel,
 };
+use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::types::{Ordering, StreamError, StreamResult};
 use crate::syntax::ast::{PathExpr, PathSegment};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
-/// Where workers get their morsels.
-#[derive(Clone)]
-enum TopNFeeder {
-    /// Morsels `0..total` of a file source, claimed in increasing order.
-    Fixed {
-        source: PipelineSource,
-        total_morsels: usize,
-        morsel_bytes: usize,
-        next: Arc<AtomicUsize>,
-    },
-    /// Chunks of a stream source, received in increasing order from its framer.
-    Chunked {
-        source: ChunkedStreamSource,
-        rx: ChunkReceiver,
-    },
-}
-
-impl TopNFeeder {
-    fn next_morsel(&self, cancelled: &Arc<AtomicBool>) -> Option<(usize, StreamResult<Box<dyn BatchStream>>)> {
-        if cancelled.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
-        match self {
-            TopNFeeder::Fixed {
-                source,
-                total_morsels,
-                morsel_bytes,
-                next,
-            } => {
-                let morsel = next.fetch_add(1, AtomicOrdering::Relaxed);
-                if morsel >= *total_morsels {
-                    return None;
-                }
-                let leaf = source.open_morsel(
-                    morsel,
-                    *total_morsels,
-                    *morsel_bytes,
-                    MorselSplit::WorkerRanges,
-                    cancelled.clone(),
-                );
-                Some((morsel, Ok(leaf)))
-            }
-            TopNFeeder::Chunked { source, rx } => {
-                let received = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let (morsel, chunk) = received.ok()?;
-                Some((
-                    morsel,
-                    chunk.map(|chunk| source.format.open_chunk(chunk, cancelled.clone())),
-                ))
-            }
-        }
-    }
-}
-
-/// The first failing morsel and its error.
-struct FirstError {
-    /// Morsels from this one on need not be read; `usize::MAX` while nothing failed.
-    cutoff: AtomicUsize,
-    error: Mutex<Option<(usize, StreamError)>>,
-}
-
-impl FirstError {
-    fn record(&self, morsel: usize, error: StreamError) {
-        let mut first = self.error.lock().unwrap_or_else(|e| e.into_inner());
-        if first.as_ref().is_none_or(|(earlier, _)| morsel < *earlier) {
-            *first = Some((morsel, error));
-            self.cutoff.fetch_min(morsel, AtomicOrdering::Relaxed);
-        }
-    }
-
-    fn reaches(&self, morsel: usize) -> bool {
-        morsel >= self.cutoff.load(AtomicOrdering::Relaxed)
-    }
-}
+/// The errors of the morsels that failed. No output is handed on in order, so the window has no
+/// bound and the consumer takes nothing before the end.
+type TopNExchange = OrderedExchange<Option<StreamError>>;
 
 /// The settings every worker shares.
 struct WorkerPlan {
@@ -115,8 +41,7 @@ struct WorkerPlan {
     limit: usize,
     workers: usize,
     memory: MemoryTracker,
-    cancelled: Arc<AtomicBool>,
-    first_error: FirstError,
+    exchange: Arc<TopNExchange>,
 }
 
 fn spill_worker_heap(
@@ -175,7 +100,7 @@ fn reserve_worker_batch(
     // transient batch, then process row-by-row with bounded heap spilling instead of stalling.
     let target_bytes = batch_bytes.min(budget);
     for _ in 0..4 {
-        if plan.cancelled.load(AtomicOrdering::Relaxed) || input.add(target_bytes).is_ok() {
+        if plan.exchange.is_cancelled() || input.add(target_bytes).is_ok() {
             return Ok(());
         }
         std::thread::yield_now();
@@ -186,7 +111,7 @@ fn reserve_worker_batch(
 /// One worker: claim morsels until there are none (or they come after a failed one), offering
 /// every batch to one heap and spilling sorted candidate runs to disk if the worker's share of
 /// `--max-memory` fills.
-fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<SpilledRuns>, MemoryReservation) {
+fn run_worker(plan: &WorkerPlan, feed: &MorselFeed) -> (Vec<HeldRow>, Option<SpilledRuns>, MemoryReservation) {
     let mut heap = ColumnTopN::new(plan.limit, plan.keys.clone());
     let mut reservation = MemoryReservation::new(plan.memory.clone());
     let mut worker_runs: Option<SpilledRuns> = None;
@@ -198,14 +123,14 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<S
                 .map(|b| (b / (plan.workers.saturating_mul(2).max(2))).max(64 * 1024))
         })
         .flatten();
-    while let Some((morsel, leaf)) = feeder.next_morsel(&plan.cancelled) {
-        if plan.first_error.reaches(morsel) {
-            break;
-        }
+    let exchange = &plan.exchange;
+    let is_wanted = |morsel: usize| exchange.lock().window.wants(morsel);
+    while let Some((morsel, claimed)) = feed.next(exchange) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut stream = wrap_chain_for_morsel(leaf?, &plan.ops, morsel);
+            let leaf = claimed.open(morsel, exchange.cancelled())?;
+            let mut stream = wrap_chain_for_morsel(leaf, &plan.ops, morsel);
             let mut first_row = 0u64;
-            while !plan.first_error.reaches(morsel) && !plan.cancelled.load(AtomicOrdering::Relaxed) {
+            while is_wanted(morsel) {
                 let Some(mut batch) = stream.next_batch()? else {
                     break;
                 };
@@ -247,10 +172,9 @@ fn run_worker(plan: &WorkerPlan, feeder: &TopNFeeder) -> (Vec<HeldRow>, Option<S
         }))
         .unwrap_or_else(|_| Err(StreamError::General("parallel top-N worker panicked".into())));
         if let Err(error) = result {
-            if morsel == 0 {
-                plan.cancelled.store(true, AtomicOrdering::Release);
-            }
-            plan.first_error.record(morsel, error);
+            let mut slots = exchange.lock();
+            feed.fail(exchange, &mut slots, morsel);
+            exchange.finish(slots, morsel, |slot| *slot = Some(error));
         }
     }
     (heap.finish(), worker_runs, reservation)
@@ -406,67 +330,48 @@ impl MorselTopNStream {
             }
             return Ok(no_rows());
         }
+        let exchange = Arc::new(TopNExchange::new(MorselWindow::new(total_morsels, usize::MAX)));
         let plan = Arc::new(WorkerPlan {
             ops: std::mem::take(&mut self.ops),
             keys: self.keys.clone(),
             limit: self.limit,
             workers,
             memory: self.memory.clone(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            first_error: FirstError {
-                cutoff: AtomicUsize::new(usize::MAX),
-                error: Mutex::new(None),
-            },
+            exchange: exchange.clone(),
         });
-        let mut framer: Option<JoinHandle<()>> = None;
-        let feeder = match source {
-            PipelineSource::ChunkedStream(chunked) => {
-                let (chunk_bytes, capacity) = chunk_params(morsel_bytes, workers, &self.memory);
-                let (rx, handle) = spawn_chunked_feeder(
-                    chunked.clone(),
-                    chunk_bytes,
-                    max_chunk_bytes(chunk_bytes, &self.memory),
-                    capacity,
-                    self.memory.clone(),
-                    plan.cancelled.clone(),
-                    Box::new(|_| {}),
-                )?;
-                framer = Some(handle);
-                TopNFeeder::Chunked { source: chunked, rx }
-            }
-            source => TopNFeeder::Fixed {
-                source,
-                total_morsels,
-                morsel_bytes,
-                next: Arc::new(AtomicUsize::new(0)),
-            },
+        let morsels = MorselPlan {
+            workers,
+            total: total_morsels,
+            bytes: morsel_bytes,
+            split: MorselSplit::WorkerRanges,
         };
-
+        let mut threads = ScanThreads::default();
+        let feed = threads.start_feed(source, morsels, &exchange, &self.memory)?;
         let mut handles = Vec::with_capacity(workers);
-        let mut spawn_error = None;
+        let mut failure = None;
         for worker in 0..workers {
-            let (worker_plan, worker_feeder) = (plan.clone(), feeder.clone());
+            let (worker_plan, worker_feed) = (plan.clone(), feed.clone());
             match std::thread::Builder::new()
                 .name(format!("logq-scan-{worker}"))
-                .spawn(move || run_worker(&worker_plan, &worker_feeder))
+                .spawn(move || run_worker(&worker_plan, &worker_feed))
             {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
-                    spawn_error = Some(StreamError::General(format!(
+                    failure = Some(StreamError::General(format!(
                         "could not start parallel top-N worker: {error}"
                     )));
-                    plan.cancelled.store(true, AtomicOrdering::Relaxed);
+                    exchange.cancel();
+                    feed.end_input();
                     break;
                 }
             }
         }
-        // Only the workers hold the chunk receiver now: when they are done, the framer's next
-        // send fails and it stops.
-        drop(feeder);
+        // Only the workers have the feed now: when they are done, the framer's next send fails and
+        // it stops.
+        drop(feed);
         let mut parts = Vec::with_capacity(handles.len());
         let mut worker_spills = Vec::new();
         let mut reservations = Vec::with_capacity(handles.len());
-        let mut panicked = false;
         for handle in handles {
             match handle.join() {
                 Ok((rows, spilled, reservation)) => {
@@ -476,22 +381,16 @@ impl MorselTopNStream {
                     }
                     reservations.push(reservation);
                 }
-                Err(_) => panicked = true,
+                Err(_) => {
+                    failure.get_or_insert_with(|| StreamError::General("parallel top-N worker panicked".into()));
+                }
             }
         }
-        plan.cancelled.store(true, AtomicOrdering::Relaxed);
-        if let Some(handle) = framer {
-            let _ = handle.join();
-        }
-        if let Some(error) = spawn_error {
+        threads.stop();
+        // Every morsel before the first one that failed was read to its end.
+        let first_error = exchange.cancel().into_iter().flatten().next();
+        if let Some(error) = first_error.or(failure) {
             return Err(error);
-        }
-        let first_error = plan.first_error.error.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((_, error)) = first_error {
-            return Err(error);
-        }
-        if panicked {
-            return Err(StreamError::General("parallel top-N worker panicked".into()));
         }
         if let Some(post_stream) = build_full_join_post_eof_stream(&plan.ops, &leaf_schema, &leaf_scopes) {
             let (rows, spilled, reservation) = self.consume_post_eof_top_n(post_stream)?;

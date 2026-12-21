@@ -451,7 +451,7 @@ impl<'a> GroupedSelect<'a> {
         if let Some(order) = &query.order_by_expr_opt {
             let mut terms = Vec::with_capacity(order.ordering_terms.len());
             for term in &order.ordering_terms {
-                terms.push((self.bind_order_by(&term.expr)?, term.ordering.clone()));
+                terms.push((self.bind_order_by(&term.expr)?, term.ordering));
             }
             self.block.order_by = Some(terms);
         }

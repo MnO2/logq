@@ -11,144 +11,56 @@ use crate::execution::batch_groupby::{
 use crate::execution::batch_orderby::BatchOrderByOperator;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
 use crate::execution::pipeline::cardinality_tail::HighCardinalityTail;
-use crate::execution::pipeline::chunked::{ChunkReceiver, ChunkedStreamSource, chunk_params, spawn_chunked_feeder};
+use crate::execution::pipeline::feed::{ClaimedMorsel, MorselPlan, ScanThreads};
 use crate::execution::pipeline::operators::{
     WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, wrap_chain_for_morsel,
 };
+use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillSegment, choose_hash_partitions, spill_row_threshold};
 use crate::execution::types::{Aggregate, AggregateDef, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::PathExpr;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
 type WorkerMorselResult = Result<GroupConsumeResult, (Option<GroupConsumeResult>, StreamError)>;
 
-struct AggSlot {
-    result: Option<WorkerMorselResult>,
+/// Partial states by morsel, `None` while a morsel is aggregated.
+type AggregateExchange = OrderedExchange<Option<WorkerMorselResult>>;
+
+/// What a worker needs to aggregate morsels.
+struct AggregateContext {
+    ops: Vec<WorkerOp>,
+    keys: Vec<PathExpr>,
+    aggregates: Vec<NamedAggregate>,
+    variables: Variables,
+    registry: Arc<FunctionRegistry>,
+    memory: MemoryTracker,
+    preserve_missing_keys: bool,
+    preserve_prefix_on_error: bool,
+    spill_cfg: Option<(usize, usize)>,
+    soft_flush_bytes: Option<usize>,
 }
 
-struct AggReorderState {
-    next_emit: usize,
-    next_claim: usize,
-    total_morsels: usize,
-    window: usize,
-    slots: VecDeque<AggSlot>,
-    error_cutoff: usize,
-    cancelled: bool,
-    active_workers: usize,
-}
-
-struct AggShared {
-    state: Mutex<AggReorderState>,
-    consumer_cv: Condvar,
-    producer_cv: Condvar,
-    cancelled_atomic: Arc<AtomicBool>,
-}
-
-struct AggWorkerGuard {
-    shared: Arc<AggShared>,
-}
-
-impl Drop for AggWorkerGuard {
-    fn drop(&mut self) {
-        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.active_workers = st.active_workers.saturating_sub(1);
-        self.shared.consumer_cv.notify_one();
-    }
-}
-
-enum AggFeeder {
-    Fixed {
-        source: PipelineSource,
-        total_morsels: usize,
-        morsel_bytes: usize,
-        initial_morsel: Option<usize>,
-    },
-    Chunked {
-        source: ChunkedStreamSource,
-        rx: ChunkReceiver,
-    },
-}
-
-impl AggFeeder {
-    fn next_morsel(&mut self, shared: &AggShared) -> Option<(usize, StreamResult<Box<dyn BatchStream>>)> {
-        match self {
-            AggFeeder::Fixed {
-                source,
-                total_morsels,
-                morsel_bytes,
-                initial_morsel,
-            } => {
-                let morsel = if let Some(m) = initial_morsel.take() {
-                    let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.cancelled || m >= st.total_morsels || m >= st.error_cutoff {
-                        return None;
-                    }
-                    m
-                } else {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if st.cancelled || st.next_claim >= st.total_morsels || st.next_claim >= st.error_cutoff {
-                            return None;
-                        }
-                        if st.next_claim < st.next_emit.saturating_add(st.window) {
-                            let m = st.next_claim;
-                            st.next_claim += 1;
-                            let offset = m - st.next_emit;
-                            while st.slots.len() <= offset {
-                                st.slots.push_back(AggSlot { result: None });
-                            }
-                            break m;
-                        }
-                        st = shared.producer_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                let leaf = source.open_morsel(
-                    morsel,
-                    *total_morsels,
-                    *morsel_bytes,
-                    MorselSplit::WorkerRanges,
-                    shared.cancelled_atomic.clone(),
-                );
-                Some((morsel, Ok(leaf)))
-            }
-            AggFeeder::Chunked { source, rx } => {
-                if shared.cancelled_atomic.load(AtomicOrdering::Relaxed) {
-                    return None;
-                }
-                let received = {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                    if shared.cancelled_atomic.load(AtomicOrdering::Relaxed) {
-                        return None;
-                    }
-                    guard.recv()
-                };
-                let Ok((morsel, chunk_res)) = received else {
-                    return None;
-                };
-                {
-                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if st.cancelled || morsel >= st.error_cutoff {
-                            return None;
-                        }
-                        if morsel < st.next_emit.saturating_add(st.window) {
-                            let offset = morsel - st.next_emit;
-                            while st.slots.len() <= offset {
-                                st.slots.push_back(AggSlot { result: None });
-                            }
-                            break;
-                        }
-                        st = shared.producer_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                }
-                let stream = chunk_res.map(|chunk| source.format.open_chunk(chunk, shared.cancelled_atomic.clone()));
-                Some((morsel, stream))
-            }
+impl AggregateContext {
+    fn aggregate(&self, exchange: &AggregateExchange, morsel: usize, claimed: ClaimedMorsel) -> WorkerMorselResult {
+        let leaf = claimed.open(morsel, exchange.cancelled()).map_err(|e| (None, e))?;
+        let stream = wrap_chain_for_morsel(leaf, &self.ops, morsel);
+        let op = BatchGroupByOperator::new(
+            stream,
+            self.keys.clone(),
+            self.aggregates.clone(),
+            self.variables.clone(),
+            self.registry.clone(),
+        )
+        .with_memory_tracker(self.memory.clone())
+        .with_preserve_missing_keys(self.preserve_missing_keys);
+        if self.preserve_prefix_on_error {
+            op.consume_partial_or_spill_preserving_prefix(self.spill_cfg, self.soft_flush_bytes)
+        } else {
+            op.consume_partial_or_spill(self.spill_cfg, self.soft_flush_bytes)
+                .map_err(|e| (None, e))
         }
     }
 }
@@ -391,148 +303,51 @@ impl MorselAggregateStream {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Start the workers. On failure the ones already started are for the caller to stop.
     fn spawn_workers(
         &self,
-        source: &PipelineSource,
-        shared: &Arc<AggShared>,
-        workers: usize,
-        total_morsels: usize,
-        morsel_bytes: usize,
-        spill_cfg: Option<(usize, usize)>,
-        soft_flush_bytes: Option<usize>,
-    ) -> StreamResult<SpawnedWorkers> {
-        let ops = Arc::new(self.ops.clone());
-        let keys = Arc::new(self.keys.clone());
-        let aggregates = Arc::new(self.aggregates.clone());
-        let variables = Arc::new(self.variables.clone());
-        let registry = self.registry.clone();
-        let memory = self.memory.clone();
-
-        let mut framer_handle: Option<JoinHandle<()>> = None;
-        let chunked_rx: Option<(ChunkedStreamSource, ChunkReceiver)> =
-            if let PipelineSource::ChunkedStream(chunked_source) = source {
-                let (chunk_bytes, chan_cap) = chunk_params(morsel_bytes, workers, &self.memory);
-                let eof_shared = shared.clone();
-                let on_eof = Box::new(move |produced: usize| {
-                    let mut st = eof_shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.total_morsels = produced;
-                    drop(st);
-                    eof_shared.consumer_cv.notify_all();
-                    eof_shared.producer_cv.notify_all();
-                });
-                let (rx, framer) = spawn_chunked_feeder(
-                    chunked_source.clone(),
-                    chunk_bytes,
-                    crate::execution::pipeline::chunked::max_chunk_bytes(chunk_bytes, &self.memory),
-                    chan_cap,
-                    self.memory.clone(),
-                    shared.cancelled_atomic.clone(),
-                    on_eof,
-                )?;
-                framer_handle = Some(framer);
-                Some((chunked_source.clone(), rx))
-            } else {
-                None
-            };
-
-        let mut handles = Vec::with_capacity(workers);
-        for worker_idx in 0..workers {
-            let worker_shared = shared.clone();
-            let mut feeder = match &chunked_rx {
-                Some((src, rx)) => AggFeeder::Chunked {
-                    source: src.clone(),
-                    rx: rx.clone(),
-                },
-                None => AggFeeder::Fixed {
-                    source: source.clone(),
-                    total_morsels,
-                    morsel_bytes,
-                    initial_morsel: Some(worker_idx),
-                },
-            };
-            let ops = ops.clone();
-            let keys = keys.clone();
-            let aggregates = aggregates.clone();
-            let variables = variables.clone();
-            let registry = registry.clone();
-            let memory = memory.clone();
-            let preserve_missing_keys = self.preserve_missing_keys;
-            let preserve_prefix_on_error = self.preserve_prefix_on_error;
-            let spawn_res = std::thread::Builder::new()
+        source: PipelineSource,
+        plan: MorselPlan,
+        exchange: &Arc<AggregateExchange>,
+        context: AggregateContext,
+        threads: &mut ScanThreads,
+    ) -> StreamResult<()> {
+        // Only the workers keep the feed.
+        let feed = threads.start_feed(source, plan, exchange, &self.memory)?;
+        let context = Arc::new(context);
+        for worker_idx in 0..plan.workers {
+            let (exchange, feed, context) = (exchange.clone(), feed.clone(), context.clone());
+            let guard = exchange.enter();
+            let handle = std::thread::Builder::new()
                 .name(format!("logq-scan-{worker_idx}"))
                 .spawn(move || {
-                    let _guard = AggWorkerGuard {
-                        shared: worker_shared.clone(),
-                    };
-                    while let Some((morsel, leaf_res)) = feeder.next_morsel(&worker_shared) {
-                        let res: WorkerMorselResult = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let leaf = leaf_res.map_err(|e| (None, e))?;
-                            let stream = wrap_chain_for_morsel(leaf, &ops, morsel);
-                            let op = BatchGroupByOperator::new(
-                                stream,
-                                (*keys).clone(),
-                                (*aggregates).clone(),
-                                (*variables).clone(),
-                                registry.clone(),
-                            )
-                            .with_memory_tracker(memory.clone())
-                            .with_preserve_missing_keys(preserve_missing_keys);
-                            if preserve_prefix_on_error {
-                                op.consume_partial_or_spill_preserving_prefix(spill_cfg, soft_flush_bytes)
-                            } else {
-                                op.consume_partial_or_spill(spill_cfg, soft_flush_bytes)
-                                    .map_err(|e| (None, e))
-                            }
+                    let _guard = guard;
+                    while let Some((morsel, claimed)) = feed.next(&exchange) {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            context.aggregate(&exchange, morsel, claimed)
                         }))
                         .unwrap_or_else(|_| {
                             Err((None, StreamError::General("parallel aggregate worker panicked".into())))
                         });
-
-                        let mut st = worker_shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if !st.cancelled && morsel >= st.next_emit {
-                            let offset = morsel - st.next_emit;
-                            if offset < st.slots.len() {
-                                if res.is_err() && morsel < st.error_cutoff {
-                                    st.error_cutoff = morsel;
-                                    for later in st.slots.iter_mut().skip(offset + 1) {
-                                        later.result = None;
-                                    }
-                                    worker_shared.producer_cv.notify_all();
-                                }
-                                st.slots[offset].result = Some(res);
-                                if offset == 0 {
-                                    worker_shared.consumer_cv.notify_one();
-                                }
-                            }
+                        let mut slots = exchange.lock();
+                        // States of morsels after the failed one, dropped without the lock.
+                        let mut useless = Vec::new();
+                        if result.is_err() && feed.fail(&exchange, &mut slots, morsel) {
+                            useless.extend(slots.after(morsel).filter_map(Option::take));
                         }
+                        exchange.finish(slots, morsel, |slot| *slot = Some(result));
                     }
-                });
-            match spawn_res {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    // Drop the local `ChunkReceiver` clone before joining workers and the framer,
-                    // so a framer blocked on a full `sync_channel` unblocks once active workers exit.
-                    drop(chunked_rx);
-                    stop_and_join_workers(shared, handles, framer_handle.take());
-                    return Err(StreamError::General(format!(
-                        "could not start parallel aggregate worker: {error}"
-                    )));
-                }
-            }
+                })
+                .map_err(|error| StreamError::General(format!("could not start parallel aggregate worker: {error}")))?;
+            threads.workers.push(handle);
         }
-        // Drop local `ChunkReceiver` clone so only active workers retain it.
-        drop(chunked_rx);
-        Ok(SpawnedWorkers {
-            handles,
-            framer: framer_handle,
-        })
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn drain_worker_results(
         &self,
-        shared: &Arc<AggShared>,
+        exchange: &AggregateExchange,
         workers: usize,
         collect: bool,
         can_spill: bool,
@@ -626,26 +441,21 @@ impl MorselAggregateStream {
 
         loop {
             let item = {
-                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slots = exchange.lock();
                 loop {
-                    if st.next_emit >= st.total_morsels {
+                    if slots.window.is_complete() {
                         break None;
                     }
-                    if let Some(front) = st.slots.front_mut() {
-                        if let Some(res) = front.result.take() {
-                            st.slots.pop_front();
-                            st.next_emit += 1;
-                            shared.producer_cv.notify_all();
-                            break Some(res);
-                        }
+                    if slots.due().is_some_and(|slot| slot.is_some()) {
+                        break exchange.advance(&mut slots).flatten();
                     }
-                    if st.active_workers == 0 {
+                    if slots.is_abandoned() {
                         break Some(Err((
                             None,
                             StreamError::General("parallel aggregate worker exited without completing".into()),
                         )));
                     }
-                    st = shared.consumer_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    slots = exchange.wait_for_due(slots);
                 }
             };
 
@@ -736,26 +546,7 @@ impl MorselAggregateStream {
         } else {
             workers.max(1)
         };
-        let initial_slots = if is_chunked { 0 } else { total_morsels.min(workers) };
-        let mut slots = VecDeque::with_capacity(window);
-        for _ in 0..initial_slots {
-            slots.push_back(AggSlot { result: None });
-        }
-        let shared = Arc::new(AggShared {
-            state: Mutex::new(AggReorderState {
-                next_emit: 0,
-                next_claim: initial_slots,
-                total_morsels,
-                window,
-                slots,
-                error_cutoff: usize::MAX,
-                cancelled: false,
-                active_workers: workers,
-            }),
-            consumer_cv: Condvar::new(),
-            producer_cv: Condvar::new(),
-            cancelled_atomic: Arc::new(AtomicBool::new(false)),
-        });
+        let exchange = Arc::new(AggregateExchange::new(MorselWindow::new(total_morsels, window)));
 
         let soft_flush_bytes = if can_spill {
             budget.map(|b| (b / workers.saturating_mul(2).max(1)).max(16 * 1024))
@@ -763,17 +554,30 @@ impl MorselAggregateStream {
             None
         };
 
-        let spawned = self.spawn_workers(
-            &source,
-            &shared,
-            workers,
-            total_morsels,
-            morsel_bytes,
+        let context = AggregateContext {
+            ops: self.ops.clone(),
+            keys: self.keys.clone(),
+            aggregates: self.aggregates.clone(),
+            variables: self.variables.clone(),
+            registry: self.registry.clone(),
+            memory: self.memory.clone(),
+            preserve_missing_keys: self.preserve_missing_keys,
+            preserve_prefix_on_error: self.preserve_prefix_on_error,
             spill_cfg,
             soft_flush_bytes,
-        )?;
-        let drain_res = self.drain_worker_results(&shared, workers, collect, can_spill, budget, spill_cfg);
-        stop_and_join_workers(&shared, spawned.handles, spawned.framer);
+        };
+        let plan = MorselPlan {
+            workers,
+            total: total_morsels,
+            bytes: morsel_bytes,
+            split: MorselSplit::WorkerRanges,
+        };
+        let mut threads = ScanThreads::default();
+        let drain_res = self
+            .spawn_workers(source, plan, &exchange, context, &mut threads)
+            .and_then(|()| self.drain_worker_results(&exchange, workers, collect, can_spill, budget, spill_cfg));
+        drop(exchange.cancel());
+        threads.stop();
 
         let (mut outcome, deferred_err) = drain_res?;
         self.pending_error = deferred_err;
@@ -884,30 +688,9 @@ impl MorselAggregateStream {
 
 type SpilledCollector = (Vec<Vec<(SpillSegment, u64)>>, u64);
 
-struct SpawnedWorkers {
-    handles: Vec<JoinHandle<()>>,
-    framer: Option<JoinHandle<()>>,
-}
-
 enum AggDrainOutcome {
     InMemory(Vec<PartialAggregateState>),
     Spilled(Vec<Vec<(SpillSegment, u64)>>, u64),
-}
-
-fn stop_and_join_workers(shared: &Arc<AggShared>, handles: Vec<JoinHandle<()>>, framer_handle: Option<JoinHandle<()>>) {
-    shared.cancelled_atomic.store(true, AtomicOrdering::Relaxed);
-    {
-        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.cancelled = true;
-        st.slots.clear();
-        shared.producer_cv.notify_all();
-    }
-    for handle in handles {
-        let _ = handle.join();
-    }
-    if let Some(fh) = framer_handle {
-        let _ = fh.join();
-    }
 }
 
 fn flush_in_memory_into_collector(

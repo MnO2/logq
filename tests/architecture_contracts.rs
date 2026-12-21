@@ -61,3 +61,72 @@ fn union_right_alias_collision_preserves_both_positions() {
         r#"[{"x":4,"y":5},{"x":3,"y":4},{"x":3,"y":4}]"#,
     );
 }
+
+/// A query whose error is known ends, although nobody closes the pipe that it reads. The thread that
+/// reads used to be waited for, so with several threads the query hung until the pipe was closed.
+#[test]
+fn an_error_ends_a_query_whose_pipe_stays_open() {
+    use std::time::{Duration, Instant};
+    // The bad line is in the first chunk of either size (256 and 512 KiB), and the pipe goes quiet
+    // in the middle of a later one.
+    let mut rows: Vec<String> = (0..14_000)
+        .map(|id| format!("{{\"id\":{id},\"v\":{},\"pad\":\"{}\"}}\n", id % 7, "x".repeat(60)))
+        .collect();
+    let good = rows.concat();
+    rows.insert(3_000, "{bad}\n".into());
+    let bad = rows.concat();
+    let logq = |command: &[&str], threads: &str, sql: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.env_remove("LOGQ_STDIN_ROW_READER")
+            .args(command)
+            .args(["--threads", threads, "--table", "it:jsonl=stdin", sql])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.spawn().unwrap()
+    };
+    let mut hung = Vec::new();
+    for (sink, sql) in [
+        ("MorselStreamingStream", "select id from it where v = 3"),
+        ("MorselAggregateStream", "select v, count(*) as n from it group by v"),
+        ("MorselAggregateStream", "select distinct v from it"),
+        ("MorselTopNStream", "select id from it order by v, id limit 3"),
+        ("MorselStreamingStream", "select id from it order by v, id"),
+    ] {
+        // The query runs on the sink that this is about.
+        let mut child = logq(&["explain", "--analyze"], "4", sql);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(good.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        let plan = String::from_utf8(output.stdout).unwrap();
+        assert!(plan.contains(sink) && plan.contains("ChunkedStream"), "{sql}: {plan}");
+
+        for threads in ["1", "4"] {
+            let mut child = logq(&["query", "--output", "json"], threads, sql);
+            let mut stdin = child.stdin.take().unwrap();
+            let input = bad.clone();
+            // The query can end before it has read everything.
+            let writer = std::thread::spawn(move || {
+                let _ = stdin.write_all(input.as_bytes());
+                stdin
+            });
+            let started = Instant::now();
+            while child.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if child.try_wait().unwrap().is_none() {
+                hung.push((threads, sql));
+                child.kill().unwrap();
+            }
+            drop(writer.join().unwrap());
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !hung.is_empty() || stderr.contains("stdin:3001: invalid JSON"),
+                "{sql}: {stderr}"
+            );
+        }
+    }
+    assert!(hung.is_empty(), "waits for the pipe: {hung:?}");
+}
