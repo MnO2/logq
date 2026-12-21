@@ -1,6 +1,6 @@
 //! Transformations of a query that must not change what its names mean. Each states when it is an
 //! equivalence, and the queries are built so that the condition holds.
-use crate::helpers::{ExecutionConfig, run_tables};
+use crate::helpers::{CONFIGS, ExecutionConfig, run_tables};
 use serde_json::{Value, json};
 
 /// Rows with fields called like the aliases below, so that a name read from the wrong place has a value.
@@ -253,5 +253,332 @@ fn group_as_collects_the_rows_of_the_input() {
         ),
     ] {
         assert_eq!(both(sql).map(Value::Array), Some(expected), "{sql}");
+    }
+}
+
+/// One group per row, so that the value of a column is a function of the row that it stands for.
+/// `z`, `a` and `p` are fields too: a name that is read from the input instead has another value.
+const KEY_ROWS: &str = "\
+{\"id\":1,\"k\":7,\"s\":\"a\",\"z\":100,\"a\":-1,\"p\":-2,\"o\":{\"p\":2,\"q\":5},\"u\":{\"f\":10},\"w\":{\"f\":20}}
+{\"id\":2,\"k\":8,\"s\":\"B\",\"z\":200,\"a\":-3,\"p\":-4,\"o\":{\"p\":1,\"q\":6},\"u\":{\"f\":11},\"w\":{\"f\":21}}
+{\"id\":3,\"k\":9,\"s\":\"c\",\"z\":300,\"a\":-5,\"p\":-6,\"o\":{\"p\":3,\"q\":4},\"u\":{\"f\":12},\"w\":{\"f\":22}}
+";
+
+/// A `SELECT` item: its alias, what the query writes, and what it is on the row of its group.
+type KeyItem = (&'static str, &'static str, fn(&Value) -> Value);
+
+fn int(row: &Value, path: &[&str]) -> i64 {
+    let value = path.iter().fold(row, |value, name| &value[*name]);
+    value.as_i64().unwrap_or_else(|| panic!("{path:?} of {row}"))
+}
+
+/// What a query over [`KEY_ROWS`] returns in each configuration: its rows, or its error.
+fn key_rows(sql: &str, config: ExecutionConfig) -> Result<Vec<Value>, String> {
+    let out = run_tables(&[("it", KEY_ROWS)], sql, config);
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    let text = String::from_utf8(out.stdout).unwrap();
+    Ok(serde_json::from_str(&text).unwrap_or_else(|error| panic!("{sql}: {error}: {text}")))
+}
+
+/// Every order of `items` returns, in every configuration, the rows that the functions of the items
+/// give for the fixture, with the columns in the order of the list. The rows are sorted by `sort`,
+/// a column whose values are distinct. The expected values come from the fixture and never from
+/// another order or another pipeline: all of them share one planner.
+fn assert_every_order(items: &[KeyItem], clause: &str, sort: fn(&Value) -> i64) {
+    let mut input: Vec<Value> = KEY_ROWS
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    input.sort_by_key(sort);
+    let written: Vec<&'static str> = items.iter().map(|(alias, ..)| *alias).collect();
+    for order in permutations(&written) {
+        let item = |alias: &&str| items.iter().find(|(name, ..)| name == alias).unwrap();
+        let list: Vec<String> = order
+            .iter()
+            .map(item)
+            .map(|(alias, sql, _)| format!("{sql} as {alias}"))
+            .collect();
+        let sql = format!("select {} from it {clause}", list.join(", "));
+        let expected: Vec<Value> = input
+            .iter()
+            .map(|row| {
+                let fields = order
+                    .iter()
+                    .map(item)
+                    .map(|(alias, _, value)| (alias.to_string(), value(row)));
+                Value::Object(fields.collect())
+            })
+            .collect();
+        for config in CONFIGS {
+            let found = key_rows(&sql, config).unwrap_or_else(|error| panic!("{config:?} rejected: {sql}\n{error}"));
+            assert_eq!(found, expected, "{config:?}: {sql}");
+            for row in &found {
+                let names: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+                assert_eq!(names, order, "{config:?}: {sql}");
+            }
+        }
+    }
+}
+
+/// Every order of `items` is rejected with the same kind of error.
+fn assert_no_order(items: &[&'static str], clause: &str, error: &str) {
+    for order in permutations(items) {
+        let sql = format!("select {} from it {clause}", order.join(", "));
+        for config in [ExecutionConfig::File1, ExecutionConfig::StdinRow] {
+            let found = key_rows(&sql, config).expect_err(&sql);
+            assert!(
+                found.contains(error) && !found.contains("panicked"),
+                "{config:?}: {sql}\n{found}"
+            );
+        }
+    }
+}
+
+/// A key has every alias that `SELECT` gives it, wherever the items stand. The planner used to
+/// keep the first one only: `p` below was then the last name of the other key's path, and the
+/// query returned `o.p + 1` without an error; `z` was unknown, and the query was rejected.
+#[test]
+fn every_alias_of_a_key_names_it_wherever_the_items_stand() {
+    let id: KeyItem = ("a", "id", |row| json!(int(row, &["id"])));
+    let by_id = |row: &Value| int(row, &["id"]);
+    // The alias comes before the name that the path of another key ends in.
+    assert_every_order(
+        &[
+            id,
+            ("p", "id", |row| json!(int(row, &["id"]))),
+            ("r", "p + 1", |row| json!(int(row, &["id"]) + 1)),
+        ],
+        "group by id, o.p order by a",
+        by_id,
+    );
+    // No key but this one could be meant. The input's `z` is not grouped.
+    for keys in ["id", "it.id", "id, id", "id, k"] {
+        assert_every_order(
+            &[
+                id,
+                ("z", "id", |row| json!(int(row, &["id"]))),
+                ("r", "z + 1", |row| json!(int(row, &["id"]) + 1)),
+            ],
+            &format!("group by {keys} order by a"),
+            by_id,
+        );
+    }
+    // Three names of one key, all read by a fourth item.
+    assert_every_order(
+        &[
+            id,
+            ("b", "it.id", |row| json!(int(row, &["id"]))),
+            ("c", "id", |row| json!(int(row, &["id"]))),
+            ("r", "a + b * 10 + c * 100", |row| json!(int(row, &["id"]) * 111)),
+        ],
+        "group by id order by a",
+        by_id,
+    );
+    // A key that is an expression, and one that functions and qualifiers spell differently.
+    assert_every_order(
+        &[
+            ("a", "id + k", |row| json!(int(row, &["id"]) + int(row, &["k"]))),
+            ("z", "it.id + it.k", |row| json!(int(row, &["id"]) + int(row, &["k"]))),
+            ("r", "z * 2", |row| json!((int(row, &["id"]) + int(row, &["k"])) * 2)),
+        ],
+        "group by id + k order by a",
+        by_id,
+    );
+    let upper = |row: &Value| json!(row["s"].as_str().unwrap().to_uppercase());
+    assert_every_order(
+        &[
+            ("a", "upper(s)", upper),
+            ("z", "UPPER(it.s)", upper),
+            ("r", "z || '!'", |row| {
+                json!(row["s"].as_str().unwrap().to_uppercase() + "!")
+            }),
+        ],
+        "group by Upper(s) order by a",
+        by_id,
+    );
+    // A key that is a path: its aliases, and the name that the path ends in, beside each other.
+    assert_every_order(
+        &[
+            ("a", "o.p", |row| json!(int(row, &["o", "p"]))),
+            ("z", "it.o.p", |row| json!(int(row, &["o", "p"]))),
+            ("r", "z + 1", |row| json!(int(row, &["o", "p"]) + 1)),
+            ("t", "p + 2", |row| json!(int(row, &["o", "p"]) + 2)),
+        ],
+        "group by it.o.p order by a",
+        |row| int(row, &["o", "p"]),
+    );
+    // A path into a key, read through an alias.
+    assert_every_order(
+        &[
+            ("a", "o", |row| row["o"].clone()),
+            ("z", "o", |row| row["o"].clone()),
+            ("r", "z.q - a.p", |row| {
+                json!(int(row, &["o", "q"]) - int(row, &["o", "p"]))
+            }),
+        ],
+        "group by o order by z.q desc",
+        by_id,
+    );
+    // GROUP BY names one item, and another one has the same expression.
+    assert_every_order(
+        &[
+            ("a", "id + 1", |row| json!(int(row, &["id"]) + 1)),
+            ("z", "id + 1", |row| json!(int(row, &["id"]) + 1)),
+            ("r", "z + 1", |row| json!(int(row, &["id"]) + 2)),
+        ],
+        "group by a order by a",
+        by_id,
+    );
+}
+
+/// The other clauses, and what else a group has, do not change what an alias of a key is: an
+/// aggregate reads its argument from the input, where `z` is a field.
+#[test]
+fn an_alias_of_a_key_is_the_key_beside_every_other_clause() {
+    let id = |row: &Value| json!(int(row, &["id"]));
+    let next = |row: &Value| json!(int(row, &["id"]) + 1);
+    let by_id = |row: &Value| int(row, &["id"]);
+    let items: [KeyItem; 3] = [("a", "id", id), ("z", "id", id), ("r", "z + 1", next)];
+    let descending = |row: &Value| -int(row, &["id"]);
+    assert_every_order(
+        &items,
+        "group by id having z >= 1 and a < 9 order by z + 0 desc",
+        descending,
+    );
+    assert_every_order(
+        &items,
+        "group by id group as g having cardinality(g) = 1 order by r",
+        by_id,
+    );
+    // DISTINCT stands before the first item, whichever that is.
+    for order in permutations(&["id as a", "id as z", "z + 1 as r"]) {
+        let sql = format!("select distinct {} from it group by id order by z", order.join(", "));
+        for config in CONFIGS {
+            let found = key_rows(&sql, config).unwrap_or_else(|error| panic!("{sql}\n{error}"));
+            let values: Vec<_> = found
+                .iter()
+                .map(|row| (int(row, &["a"]), int(row, &["z"]), int(row, &["r"])))
+                .collect();
+            assert_eq!(values, [(1, 1, 2), (2, 2, 3), (3, 3, 4)], "{config:?}: {sql}");
+        }
+    }
+    // An aggregate reads its argument from the input, where `z` is a field.
+    assert_every_order(
+        &[
+            items[1],
+            items[2],
+            ("n", "count(*)", |_| json!(1)),
+            ("t", "sum(z)", |row| json!(int(row, &["z"]))),
+        ],
+        "group by id order by z",
+        by_id,
+    );
+}
+
+/// A name that `GROUP BY ... AS` gives comes before every alias and every implied name, in every
+/// order of the items. This is the control of the test above: a planner that lets an alias of
+/// `SELECT` win everywhere fails here.
+#[test]
+fn a_name_that_group_by_gives_comes_before_an_alias_of_select() {
+    let id: KeyItem = ("a", "id", |row| json!(int(row, &["id"])));
+    let by_id = |row: &Value| int(row, &["id"]);
+    assert_every_order(
+        &[
+            id,
+            ("p", "id", |row| json!(int(row, &["id"]))),
+            ("r", "p + 1", |row| json!(int(row, &["o", "p"]) + 1)),
+        ],
+        "group by id, o.p as p order by a",
+        by_id,
+    );
+    // An item that returns the key under the name that GROUP BY gives has that key's aliases.
+    assert_every_order(
+        &[
+            ("a", "v", |row| json!(int(row, &["id"]) + 1)),
+            ("z", "id + 1", |row| json!(int(row, &["id"]) + 1)),
+            ("r", "z + a", |row| json!((int(row, &["id"]) + 1) * 2)),
+        ],
+        "group by id + 1 as v order by v",
+        by_id,
+    );
+    // After `GROUP BY u AS w, w AS u`, the item `u` returns the input's `w`, and so does its alias.
+    assert_every_order(
+        &[
+            ("m", "u", |row| row["w"].clone()),
+            ("r", "m.f", |row| json!(int(row, &["w", "f"]))),
+        ],
+        "group by u as w, w as u order by r",
+        by_id,
+    );
+    // The GROUP AS variable comes before an alias too.
+    assert_every_order(
+        &[
+            id,
+            ("g", "id", |row| json!(int(row, &["id"]))),
+            ("n", "cardinality(g)", |_| json!(1)),
+        ],
+        "group by id group as g order by a",
+        by_id,
+    );
+}
+
+/// Only a key has aliases that `SELECT` can read. Everything else that an item is called stays
+/// unknown beside it, in every order: an input column that is not grouped, an expression over a
+/// key, an aggregate, an alias of an alias, and an alias that the input has a column for.
+#[test]
+fn a_name_that_is_no_alias_of_a_key_is_an_error_wherever_the_items_stand() {
+    let mismatch = "Group By statement mismatch";
+    assert_no_order(&["id as a", "q + 1 as r"], "group by id", mismatch);
+    assert_no_order(&["id as a", "id as z", "k + 1 as r"], "group by id", mismatch);
+    assert_no_order(&["id + 1 as z", "z + 1 as r", "id as a"], "group by id", mismatch);
+    assert_no_order(&["count(*) as n", "n + 1 as r", "id as a"], "group by id", mismatch);
+    assert_no_order(&["id as a", "a as b", "b + 1 as r"], "group by id", mismatch);
+    assert_no_order(&["o.p as b", "p as c", "c + 1 as r"], "group by o.p", mismatch);
+    // `z` is read as a column, so GROUP BY means the input's `z`, and `id` is not grouped.
+    assert_no_order(&["id as z", "z + 1 as r"], "group by z", mismatch);
+    // The input's `z` is the key here, under two more names.
+    assert_every_order(
+        &[
+            ("y", "z", |row| json!(int(row, &["z"]))),
+            ("x", "it.z", |row| json!(int(row, &["z"]))),
+            ("r", "x + y", |row| json!(int(row, &["z"]) * 2)),
+        ],
+        "group by z order by z",
+        |row| int(row, &["id"]),
+    );
+}
+
+/// One alias for two keys: the query is ambiguous, and the rule is the first of the keys in GROUP BY,
+/// whichever item stands first. The row holds the last column of the name, as everywhere.
+#[test]
+fn an_alias_of_two_keys_is_the_first_of_them_in_group_by() {
+    for (items, keys, expected) in [
+        ("id as x, o.p as x, x * 10 as r", "id, o.p", [(2, 10), (1, 20), (3, 30)]),
+        ("o.p as x, id as x, x * 10 as r", "id, o.p", [(1, 10), (2, 20), (3, 30)]),
+        (
+            "x * 10 as r, id as b, o.p as x, id as x",
+            "id, o.p",
+            [(1, 10), (2, 20), (3, 30)],
+        ),
+        (
+            "id as x, id as b, o.p as x, x * 10 as r",
+            "id, o.p",
+            [(2, 10), (1, 20), (3, 30)],
+        ),
+        ("id as x, o.p as x, x * 10 as r", "o.p, id", [(1, 10), (2, 20), (3, 30)]),
+        (
+            "o.p as x, id as b, id as x, x * 10 as r",
+            "o.p, id",
+            [(2, 10), (1, 20), (3, 30)],
+        ),
+    ] {
+        let sql = format!("select {items} from it group by {keys} order by r");
+        for config in CONFIGS {
+            let found = key_rows(&sql, config).unwrap_or_else(|error| panic!("{sql}\n{error}"));
+            let values: Vec<_> = found.iter().map(|row| (int(row, &["x"]), int(row, &["r"]))).collect();
+            assert_eq!(values, expected, "{config:?}: {sql}");
+        }
     }
 }
