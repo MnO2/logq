@@ -12,7 +12,6 @@ use crate::functions::FunctionRegistry;
 use crate::logical::expr_match::{
     TableScope, expr_is_deterministic, is_self_named_qualified, read_from_scoped, same_expression, with_root,
 };
-use crate::logical::parser::binder::collect_referenced_input_columns;
 use crate::logical::parser::{ParseError, ParseResult, is_aggregate_name, path_name, qualified_star_prefix};
 use crate::syntax::ast::{self, Expression, PathExpr, SelectExpression};
 use hashbrown::{HashMap, HashSet};
@@ -186,6 +185,25 @@ pub(in crate::logical) fn has_aggregate(expression: &Expression) -> bool {
     found
 }
 
+/// Whether `expression` reads the input's column `name`, with or without the table before it.
+fn reads_column(expression: &Expression, name: &str, scope: &TableScope) -> bool {
+    let mut found = false;
+    visit(expression, &mut |child| {
+        found |= matches!(child, Expression::Column(path) if scope.column_name(path) == Some(name));
+    });
+    found
+}
+
+/// Whether `expression` reads the `GROUP AS` variable.
+fn reads_group(expression: &Expression, group_as: Option<&str>, scope: &TableScope) -> bool {
+    let mut found = false;
+    visit(expression, &mut |child| {
+        found |= matches!(child, Expression::Column(path)
+            if group_as.is_some() && scope.unqualified_root(path) == group_as);
+    });
+    found
+}
+
 /// Whether the block groups rows: with `GROUP BY`, or all of them for an aggregate in `SELECT`.
 pub(in crate::logical) fn is_grouped(query: &ast::SelectStatement) -> bool {
     let ast::SelectClause::SelectExpressions(items) = &query.select_clause else {
@@ -269,34 +287,56 @@ fn select_items(query: &ast::SelectStatement) -> &[SelectExpression] {
     }
 }
 
+/// The item that `GROUP BY name` means, or `None` if it means a column of the input.
+///
+/// It is the item with that alias, if a grouping can have it as a key: not an aggregate, and not
+/// something of the `GROUP AS` variable. But `SELECT k + 1 AS k ... GROUP BY k` groups by the
+/// input's `k`, as in SQL: an item that the result calls `name` reads that column itself. A format
+/// that has the column settles it too. Nothing else in the query does. Rows without a schema do not
+/// tell which fields they have, and a condition in `WHERE` that reads one of them must not change
+/// what the groups are.
+fn item_of_alias<'q>(
+    name: &str,
+    query: &'q ast::SelectStatement,
+    scope: &TableScope,
+    fixed_schema: Option<&LogSchema>,
+) -> Option<&'q Expression> {
+    if fixed_schema.is_some_and(|schema| schema.field_index(name).is_some()) {
+        return None;
+    }
+    let group_as = query.group_by_exprs_opt.as_ref()?.group_as_clause.as_deref();
+    let mut meant = None;
+    for item in select_items(query) {
+        let SelectExpression::Expression(expr, alias) = item else {
+            continue;
+        };
+        if alias.as_deref().or_else(|| path_name(expr)) != Some(name) {
+            continue;
+        }
+        if reads_column(expr, name, scope) {
+            return None;
+        }
+        if meant.is_none() && alias.is_some() && !has_aggregate(expr) && !reads_group(expr, group_as, scope) {
+            meant = Some(&**expr);
+        }
+    }
+    meant
+}
+
 /// The keys of `GROUP BY`. Their columns get names later ([`name_key_columns`]), and what `SELECT`
 /// calls them is no part of them ([`KeyAliases`]).
 fn resolve_keys(query: &ast::SelectStatement, scope: &TableScope, fixed_schema: Option<&LogSchema>) -> Vec<GroupKey> {
     let Some(group_by) = &query.group_by_exprs_opt else {
         return Vec::new();
     };
-    let input_columns = collect_referenced_input_columns(query, &scope.tables);
-    let is_input = |name: &str| {
-        input_columns.contains(name) || fixed_schema.is_some_and(|schema| schema.field_index(name).is_some())
-    };
-    let aliased: Vec<(&str, &Expression)> = select_items(query)
-        .iter()
-        .filter_map(|item| match item {
-            SelectExpression::Expression(expr, Some(alias)) if !has_aggregate(expr) => Some((alias.as_str(), &**expr)),
-            _ => None,
-        })
-        .collect();
     let resolve = |reference: &ast::GroupByReference| {
-        // `GROUP BY u` means the item called `u` unless the input has a column of that name:
-        // `SELECT k + 1 AS k ... GROUP BY k` groups by the input's `k`, as in SQL.
-        let alias = match &reference.column_expr {
-            Expression::Column(path) if reference.as_clause.is_none() => single_name(path),
+        let item = match &reference.column_expr {
+            Expression::Column(path) if reference.as_clause.is_none() && !reference.is_item => {
+                single_name(path).and_then(|name| item_of_alias(name, query, scope, fixed_schema))
+            }
             _ => None,
         };
-        let item = alias
-            .filter(|name| !is_input(name))
-            .and_then(|name| aliased.iter().find(|(alias, _)| *alias == name));
-        let expr = item.map_or(&reference.column_expr, |(_, expr)| expr).clone();
+        let expr = item.unwrap_or(&reference.column_expr).clone();
         // In a join, `t.p` and `p` are different expressions, and so are `t.t` and `t`.
         let is_qualified = matches!(&expr, Expression::Column(path)
             if is_self_named_qualified(path, scope.bare_table())
@@ -908,8 +948,18 @@ mod tests {
                 "select a.id as x, b.id as y, id as z from a join b on a.k = b.k group by a.id, b.id",
                 "x=0 y=1",
             ),
-            // `z` is read as a column, so GROUP BY means the input's.
-            ("select id as z, z + 1 as r from it group by z", ""),
+            // GROUP BY means the item, whatever else reads a column of that name.
+            ("select id as z, z + 1 as r from it group by z", "z=0"),
+            ("select id as z, max(z) as r from it where z > 1 group by z", "z=0"),
+            ("select a.v as k from a join b on a.k = b.k group by k", "k=0"),
+            // An item that reads the input's `z` is not that column, which GROUP BY means here.
+            ("select z + 1 as z from it group by z", ""),
+            ("select it.z + 1 as z from it group by z", ""),
+            // It is enough that one of the items of the name does, in both orders.
+            ("select z + 1 as z, id as z from it group by z", ""),
+            ("select id as z, z + 1 as z from it group by z", ""),
+            // `p` of `o` is no column of the input.
+            ("select o.p as p from it group by p", "p=0"),
         ] {
             assert_eq!(key_aliases(query), aliases, "{query}");
         }
@@ -1001,7 +1051,7 @@ mod tests {
         for (query, having, sort) in [
             // The key `v` comes before the output column `v`, except as the whole sort key.
             (
-                "select id + 1 as v, v as w, count(*) as n from it group by id + 1, v having v > 0 order by v, v + 0",
+                "select id + 1 as v, v as w, count(*) as n from it group by id + 1, it.v having v > 0 order by v, v + 0",
                 "w > 0",
                 ["v", "w + 0"],
             ),

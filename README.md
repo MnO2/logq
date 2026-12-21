@@ -209,6 +209,8 @@ select percentile_disc(0.95) within group (order by latency) as p95,
 from it
 ```
 
+A name in `GROUP BY` is the `SELECT` item with that alias (`select lower(host) as h ... group by h`). It is the input's column if there is no such item, if an item of that name reads the column itself (`select v + 1 as v ... group by v` groups by the input's `v`), or if the format has fixed columns and one is called so. No other part of the query matters. Write `group by it.v` to mean the input's column in any case.
+
 `HAVING` supports aggregate aliases and aggregate calls — including aggregates omitted from `SELECT` (e.g., `select category from it group by category having sum(score) > 25`). Outside an aggregate, a name in `HAVING` is a `GROUP BY` key first and an output column second; any other column is an error, because a group has no single value for it. `SELECT`, `HAVING`, and `ORDER BY` recognize a `GROUP BY` expression whatever the case of its function names, and with or without the table before its columns (`group by upper(host) having UPPER(it.host) != 'DB'`). See [tests/conformance/README.md](tests/conformance/README.md) for executable PartiQL examples.
 
 ### ORDER BY, LIMIT, and OFFSET

@@ -60,6 +60,7 @@ pub(super) fn expand_group_by_ordinals(query: &mut ast::SelectStatement) -> Pars
                 )));
             }
             r.column_expr = (**expr).clone();
+            r.is_item = true;
         }
     }
     Ok(())

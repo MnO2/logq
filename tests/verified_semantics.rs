@@ -9158,7 +9158,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
         ),
         // `v` is the second key, not the first one, which is returned as `v`.
         (
-            "select id + 1 as v, v as w, count(*) as n from it group by id + 1, v having v = 5",
+            "select id + 1 as v, v as w, count(*) as n from it group by id + 1, it.v having v = 5",
             r#"[{"v":2,"w":5,"n":1}]"#,
         ),
         (
@@ -9166,7 +9166,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
             r#"[{"v":2,"w":5,"n":1}]"#,
         ),
         (
-            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v having v = 5",
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, it.v having v = 5",
             r#"[{"v":2,"w":5,"n":2}]"#,
         ),
         (
@@ -9221,7 +9221,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
         ),
         // The SELECT list had the same mistake: `w` is the key `v`, and `e` is made from the key `s`.
         (
-            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v order by w",
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, it.v order by w",
             r#"[{"v":3,"w":1,"n":2},{"v":6,"w":2,"n":2},{"v":3,"w":3,"n":2},{"v":4,"w":4,"n":2},{"v":2,"w":5,"n":2},{"v":2,"w":7,"n":2},{"v":4,"w":8,"n":2},{"v":5,"w":9,"n":2}]"#,
         ),
         (
@@ -9230,7 +9230,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
         ),
         // In an ORDER BY expression, `v` is the key too.
         (
-            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v order by v * 10 desc",
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, it.v order by v * 10 desc",
             r#"[{"v":5,"w":9,"n":2},{"v":4,"w":8,"n":2},{"v":2,"w":7,"n":2},{"v":2,"w":5,"n":2},{"v":4,"w":4,"n":2},{"v":3,"w":3,"n":2},{"v":6,"w":2,"n":2},{"v":3,"w":1,"n":2}]"#,
         ),
     ] {

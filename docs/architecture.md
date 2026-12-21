@@ -159,6 +159,7 @@ the keys and what the grouping computes. *Projected* rows hold the SELECT list. 
 | --- | --- |
 | which column a name or `ORDER BY 2` means, which columns the rows still hold when names repeat, where the projected rows hold an input path | `Projection` (`named`, `at`, `is_held`, `read`) |
 | what a GROUP BY key is, what a group computes, under which column each is | `GroupedSelect` (`resolve_keys`, `compute`) |
+| whether `GROUP BY u` means an item or a column of the input | `item_of_alias` (`binding/grouping.rs`): the items called `u` and a fixed schema decide, no other clause |
 | where SELECT, HAVING and ORDER BY look a name up above a grouping, and in which order | `Clause::tiers`, one table |
 | input row or projected row for ORDER BY without a grouping | `SortSource::of` (`parser/binder.rs`) |
 | names that no query can write | `PrivateNames`; columns beside rows whose fields are unknown are out of band (`Record::hidden`) |

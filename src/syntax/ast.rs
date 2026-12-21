@@ -651,11 +651,18 @@ impl WhereExpression {
 pub(crate) struct GroupByReference {
     pub(crate) column_expr: Expression,
     pub(crate) as_clause: Option<String>,
+    /// Whether `column_expr` is the `SELECT` item that `GROUP BY 2` stands for. Its columns are the
+    /// input's, and no name in it is looked up in the `SELECT` list again.
+    pub(crate) is_item: bool,
 }
 
 impl GroupByReference {
     pub fn new(column_expr: Expression, as_clause: Option<String>) -> Self {
-        GroupByReference { column_expr, as_clause }
+        GroupByReference {
+            column_expr,
+            as_clause,
+            is_item: false,
+        }
     }
 }
 

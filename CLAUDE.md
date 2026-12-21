@@ -32,7 +32,7 @@ Core CI surface:
 - `cargo clippy --all-targets -- -D warnings` (and `--all-features`)
 - `cargo test --all-features`
 - `python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'` (when benchmark scripts change)
-- `python3 scripts/architecture_harness.py` (64 architecture contracts, about 40 s; `--suite binding|progress|alignment`, `--repeat 5` for thread schedules)
+- `python3 scripts/architecture_harness.py` (66 architecture contracts, about 40 s; `--suite binding|progress|alignment`, `--repeat 5` for thread schedules)
 - `./scripts/verify.sh` (`lake build` + `cargo test --all-features` with `LOGQ_REQUIRE_LEAN_MODEL=1`)
 - `python3 scripts/duckdb_diff_fuzz.py --queries 1500 --seed 42` (DuckDB SQL oracle + 5-pipeline differential fuzzing, when `duckdb` CLI is installed)
 
